@@ -1667,6 +1667,74 @@ async fn secure_cursors_keep_their_snapshot_and_end_when_authority_changes() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_commit_that_ends_an_authority_ends_it_before_refreshing_its_readers_and_only_once_committed()
+ {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let alice = t
+        .open(
+            &dir.path().join("a.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &both,
+        )
+        .await;
+    let session = sql(&alice, &both).await;
+    let before = session.read_epoch();
+    let touch = "UPDATE secure_metadata SET revision=revision WHERE id=1";
+    let mut inner = alice.inner.lock(crate::replica::Class::Background).await;
+    let authority = inner.authority;
+    let failed: Result<(), Error> = transaction!(inner, |inner| {
+        inner.move_authority_on_commit();
+        inner.conn.execute(touch, ()).await?;
+        Err(Error::Corrupt("injected before commit".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        inner.authority, authority,
+        "a rolled-back commit keeps the authority"
+    );
+    transaction!(inner, |inner| {
+        inner.conn.execute(touch, ()).await?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        inner.authority, authority,
+        "a rolled-back commit's request never moves the authority of a later commit"
+    );
+    let refreshed = session.read_epoch();
+    assert!(
+        refreshed > before,
+        "a commit that keeps the authority refreshes its readers"
+    );
+    transaction!(inner, |inner| {
+        inner.move_authority_on_commit();
+        inner.conn.execute(touch, ()).await?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(inner.authority, authority + 1);
+    assert_eq!(
+        session.read_epoch(),
+        refreshed,
+        "the commit that ends an authority never refreshes that authority's readers"
+    );
+    drop(inner);
+    assert!(matches!(
+        session
+            .cursor(
+                "SELECT key FROM items",
+                vec![],
+                crate::cursor::CursorLimits::default()
+            )
+            .await,
+        Err(Error::Sql(SqlError::AuthorityChanged))
+    ));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_cursor_pinning_the_log_past_its_limit_is_preempted() {
     use crate::cursor::CursorLimits;
     let t = Typed::new();

@@ -275,6 +275,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.secure_delete(true).await?;
         let forgotten = transaction!(self, |inner| {
+            inner.move_authority_on_commit();
             let mut ids = Vec::new();
             for scope in &scopes {
                 ids.extend(inner.forget_scope_data(*scope).await?);
@@ -292,13 +293,14 @@ impl<A: RowApplication> Inner<A> {
             inner.cause(crate::observe::Cause::Authority);
             Ok(ids)
         });
-        self.secure_delete(false).await?;
+        let restored = self.secure_delete(false).await;
         let ids = forgotten?;
         if let Some(narrowed) = narrowed {
             self.workspace.typed = Some(Arc::new(narrowed));
             self.start_events();
         }
-        self.settle_forgotten(&scopes, ids).await
+        self.settle_forgotten(&scopes, ids).await?;
+        restored
     }
     pub(super) async fn forget_unreadable_by_credentials(&mut self) -> Result<(), Error> {
         let allowed = match self.workspace.typed.clone() {

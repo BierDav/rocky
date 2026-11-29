@@ -18,6 +18,8 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -96,7 +98,9 @@ def build(harness, locked):
                    and message['target']['name'] == 'rocky-sdk-perf']
     if not executables:
         raise SystemExit(f'cargo reported no rocky-sdk-perf executable in {harness}')
-    return Path(executables[-1]), 'locked' if flags else 're-resolved'
+    binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
+    shutil.copy2(executables[-1], binary)
+    return binary, 'locked' if flags else 're-resolved'
 
 
 def checkout(revision, worktrees):
@@ -139,7 +143,8 @@ class Side:
         self.out.parent.mkdir(parents=True, exist_ok=True)
         with self.out.open('a') as results:
             results.write(json.dumps({**environment(self.rev, self.work),
-                                      'cargo_lock': self.lock}) + '\n')
+                                      'cargo_lock': self.lock, 'seed': arguments.seed,
+                                      'invocation': uuid.uuid4().hex}) + '\n')
         for size in sorted({size for _, size in selected}):
             directory, rows = self.fixtures[size]
             subprocess.run([self.binary, 'seed', '--dir', directory, '--rows', str(rows),
@@ -151,15 +156,25 @@ class Side:
             flags.append('--drop-caches')
         print(f'== run {repeat}/{arguments.repeats}: {scenario} ({size}) at {self.rev}',
               file=sys.stderr, flush=True)
+        finished = subprocess.run([self.binary, 'run', '--scenario', scenario,
+                                   '--fixture', self.fixtures[size][0],
+                                   '--work', self.work / 'scenario',
+                                   '--seed', str(arguments.seed), '--run', str(repeat),
+                                   '--rev', self.rev, *flags], stdout=subprocess.PIPE, text=True)
         with self.out.open('a') as results:
-            finished = subprocess.run([self.binary, 'run', '--scenario', scenario,
-                                       '--fixture', self.fixtures[size][0],
-                                       '--work', self.work / 'scenario',
-                                       '--seed', str(arguments.seed), '--run', str(repeat),
-                                       '--rev', self.rev, *flags], stdout=results)
-        return None if finished.returncode == 0 else f'{scenario} run {repeat} at {self.rev}'
+            if finished.returncode == 0:
+                results.write(finished.stdout)
+                return None
+            errors = [record.get('error', '') for record in map(json.loads, (
+                line for line in finished.stdout.splitlines() if '"failure"' in line))]
+            results.write(json.dumps({'kind': 'failure', 'rev': self.rev, 'run': repeat,
+                                      'scenario': scenario, 'fixture': size,
+                                      'error': '; '.join(errors) or f'exit {finished.returncode}'})
+                          + '\n')
+        return f'{scenario} ({size}) run {repeat} at {self.rev}'
 
     def clean(self, arguments):
+        shutil.rmtree(self.binary.parent, ignore_errors=True)
         if not arguments.keep_fixtures:
             shutil.rmtree(self.work, ignore_errors=True)
 

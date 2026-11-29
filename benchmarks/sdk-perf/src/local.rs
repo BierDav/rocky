@@ -185,10 +185,10 @@ pub struct PacedReads {
 
 pub fn paced_reads(
     context: &Context,
-    database: &Database,
-    ids: &[RowIdentity],
+    (database, ids): (&Database, &[RowIdentity]),
     kind: ReadKind,
     rng: &mut SplitMix,
+    mut pacer: Pacer,
     warmup: usize,
     done: impl Fn(usize, Instant) -> bool,
 ) -> Result<PacedReads, Failure> {
@@ -196,7 +196,6 @@ pub fn paced_reads(
         latency: Samples::default(),
         service: Samples::default(),
     };
-    let mut pacer = Pacer::new(READ_INTERVAL);
     let mut index = 0;
     while !done(reads.latency.len(), pacer.upcoming()) {
         let scheduled = pacer.wait();
@@ -265,9 +264,15 @@ pub fn read(context: &Context) -> Result<(), Failure> {
     let closed_samples = context.scaled(2000);
     let base = json!({ "rows": context.fixture.rows, "interval_us": READ_INTERVAL.as_micros() });
     for kind in [ReadKind::Point, ReadKind::List] {
-        let idle = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n, _| {
-            n >= samples
-        })?;
+        let idle = paced_reads(
+            context,
+            (&database, &ids),
+            kind,
+            &mut rng,
+            Pacer::new(READ_INTERVAL),
+            warmup,
+            |n, _| n >= samples,
+        )?;
         context.report.emit(
             kind.scenario(),
             "idle",
@@ -296,9 +301,15 @@ pub fn read(context: &Context) -> Result<(), Failure> {
         );
 
         let writer = Writer::start(context, &database, &ids, context.seed + 7);
-        let contended = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n, _| {
-            n >= samples
-        })?;
+        let contended = paced_reads(
+            context,
+            (&database, &ids),
+            kind,
+            &mut rng,
+            Pacer::new(READ_INTERVAL),
+            warmup,
+            |n, _| n >= samples,
+        )?;
         let commits = writer.stop(context)?;
         let mut extra = base.clone();
         extra["writer_commits_per_s"] = json!(commits);

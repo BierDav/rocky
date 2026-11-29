@@ -13,10 +13,12 @@ from collections import defaultdict
 STATS = ('p50', 'p95', 'p99', 'max')
 HIGHER_IS_BETTER = ('ops_per_s',)
 MIN_RUNS = 3
+MIN_SAMPLES = {'p95': 20, 'p99': 100}
+SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache')
 
 
 def load(paths):
-    environments, groups, failures = [], defaultdict(list), []
+    environments, results, failures = [], [], []
     for path in paths:
         with open(path) as lines:
             for line in lines:
@@ -25,13 +27,34 @@ def load(paths):
                 record = json.loads(line)
                 if record.get('kind') == 'environment':
                     environments.append(record)
-                elif record.get('kind') == 'failure':
+                    continue
+                record['invocation'] = (path, len(environments))
+                if record.get('kind') == 'failure':
                     failures.append(record)
                 elif record.get('kind') == 'result':
-                    key = (record['scenario'], record['variant'], record.get('rows', 0),
-                           record['metric'])
-                    groups[key].append(record)
+                    results.append(record)
+    failed = {(record['invocation'], record['rev'], record['run'], record['scenario'])
+              for record in failures}
+    groups, seen = defaultdict(list), set()
+    for record in results:
+        if (record['invocation'], record['rev'], record['run'], record.get('process')) in failed:
+            continue
+        key = (record['scenario'], record['variant'], record.get('rows', 0), record['metric'])
+        identity = (key, record['invocation'], record['rev'], record['run'])
+        if identity in seen:
+            raise SystemExit(f'{"/".join(map(str, key))} has run {record["run"]} twice in one '
+                             'invocation; keep one result file per invocation')
+        seen.add(identity)
+        groups[key].append(record)
     return environments, groups, failures
+
+
+def sparse(records, stat):
+    return (median(records, 'n') or 0) < MIN_SAMPLES.get(stat, 0)
+
+
+def settings(records):
+    return {tuple(record.get(field) for field in SETTINGS) for record in records}
 
 
 def median(records, stat):
@@ -90,7 +113,8 @@ def table(arguments):
         print('| ' + ' | '.join([
             scenario, variant, number(rows), metric, str(len(records)),
             number(median(records, 'n')),
-            *(duration(median(records, stat)) for stat in STATS),
+            *('–' if sparse(records, stat) else duration(median(records, stat))
+              for stat in STATS),
             number(median(records, 'ops_per_s')),
             percent(spread(records, 'p50')),
         ]) + ' |')
@@ -110,25 +134,38 @@ def overlap(base, head, stat):
     return max(before) >= min(after) and max(after) >= min(before)
 
 
-def verdict(delta, noise, overlapping, runs, better_when_higher):
-    if runs < MIN_RUNS:
-        return f'fewer than {MIN_RUNS} runs'
-    if noise is None or abs(delta) <= noise or overlapping:
+def paired(base, head, stat):
+    before = {record['run']: record[stat] for record in base if record.get(stat)}
+    after = {record['run']: record[stat] for record in head if stat in record}
+    return [(after[run] - before[run]) / before[run] for run in sorted(before.keys() & after.keys())]
+
+
+def verdict(delta, noise, overlapping, pairs, better_when_higher):
+    if len(pairs) < MIN_RUNS:
+        return f'fewer than {MIN_RUNS} paired runs'
+    consistent = all(pair > 0 for pair in pairs) or all(pair < 0 for pair in pairs)
+    if noise is None or abs(delta) <= noise or overlapping or not consistent:
         return 'within noise'
     improved = delta > 0 if better_when_higher else delta < 0
-    return 'better' if improved else 'worse'
+    return ('better' if improved else 'worse') + (' (exploratory)' if len(pairs) < 5 else '')
 
 
 def compare(arguments):
     _, base, base_failures = load([arguments.base])
     _, head, head_failures = load([arguments.head])
+    for name, side in (('base', base), ('head', head)):
+        revs = {record['rev'] for records in side.values() for record in records}
+        if len(revs) > 1:
+            raise SystemExit(f'{name} mixes revisions {sorted(revs)}')
     print(f'base: {arguments.base} · head: {arguments.head}')
     print()
-    print('| scenario | variant | rows | metric | stat | base | head | delta | noise | verdict |')
-    print('| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |')
+    print('| scenario | variant | rows | metric | stat | base | head | delta | paired | noise | verdict |')
+    print('| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |')
     for key in sorted(base.keys() & head.keys()):
         scenario, variant, rows, metric = key
         for stat in arguments.stats.split(','):
+            if sparse(base[key], stat) or sparse(head[key], stat):
+                continue
             before, after = median(base[key], stat), median(head[key], stat)
             if not before or after is None:
                 continue
@@ -136,12 +173,15 @@ def compare(arguments):
             noises = [value for value in (spread(base[key], stat), spread(head[key], stat))
                       if value is not None]
             noise = max(noises) if noises else None
-            runs = min(len(base[key]), len(head[key]))
+            pairs = paired(base[key], head[key], stat)
             shown = number if stat in HIGHER_IS_BETTER else duration
             print('| ' + ' | '.join([
                 scenario, variant, number(rows), metric, stat, shown(before), shown(after),
-                f'{delta * 100:+.1f}%', percent(noise),
-                verdict(delta, noise, overlap(base[key], head[key], stat), runs,
+                f'{delta * 100:+.1f}%',
+                f'{min(pairs) * 100:+.0f}…{max(pairs) * 100:+.0f}%' if pairs else '',
+                percent(noise),
+                'settings differ' if settings(base[key]) != settings(head[key]) else
+                verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
                         stat in HIGHER_IS_BETTER),
             ]) + ' |')
     missing = sorted(base.keys() ^ head.keys())

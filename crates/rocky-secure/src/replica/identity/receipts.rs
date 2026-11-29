@@ -31,7 +31,9 @@ pub(in crate::replica) struct AdmissionContext {
     version: u8,
     #[serde(with = "serde_bytes")]
     lineage: Commitment,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     publisher: PublicKey,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     node: PublicKey,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +71,7 @@ pub(in crate::replica) enum ReceiptAllocation {
 #[serde(deny_unknown_fields)]
 pub(in crate::replica) struct FrameReceipt {
     pub(in crate::replica) frame: Hash,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub(in crate::replica) signer: PublicKey,
     pub(in crate::replica) author: Option<WriterId>,
     pub(in crate::replica) scope: ResourceScope,
@@ -105,6 +108,7 @@ pub(in crate::replica) enum Disposition {
         identity: rocky_core::RowIdentity,
         #[serde(with = "serde_bytes")]
         provenance: Commitment,
+        #[serde(with = "rocky_credentials::decoded_public_key")]
         signer: PublicKey,
     },
 }
@@ -131,6 +135,7 @@ pub(in crate::replica) struct CarryObservation {
     pub identity: rocky_core::RowIdentity,
     #[serde(with = "serde_bytes")]
     pub provenance: Commitment,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub signer: PublicKey,
     pub target: TipId,
 }
@@ -556,6 +561,17 @@ fn verify<T: Serialize>(
     }
     Ok(())
 }
+fn verify_remembered<T: Serialize>(
+    key: PublicKey,
+    purpose: &str,
+    value: &T,
+    signature: &Signature,
+) -> Result<(), Error> {
+    if !rocky_credentials::verify_signature(&key, &signing_bytes(purpose, value)?, signature) {
+        return Err(corrupt("signature does not verify"));
+    }
+    Ok(())
+}
 
 impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn create_admission_context(&self) -> Result<(), Error> {
@@ -640,8 +656,8 @@ impl<A: RowApplication> Inner<A> {
         {
             return Err(corrupt("context names another file"));
         }
-        verify(context.node, CONTEXT, &context, &signature_of(signature)?)?;
-        verify(context.node, HEAD, &head, &signature_of(head_signature)?)?;
+        verify_remembered(context.node, CONTEXT, &context, &signature_of(signature)?)?;
+        verify_remembered(context.node, HEAD, &head, &signature_of(head_signature)?)?;
         Ok((context, head))
     }
     pub(in crate::replica) async fn verify_admission_head(&self) -> Result<(), Error> {

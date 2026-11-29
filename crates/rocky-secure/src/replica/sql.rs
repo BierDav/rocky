@@ -1139,6 +1139,7 @@ impl<A: RowApplication> SecureSql<A> {
         }
         #[cfg(test)]
         if std::mem::take(&mut inner.fail_sql_commit) {
+            inner.admission_context().await?;
             return Err(Error::InjectedFailure);
         }
         conn.run_now("COMMIT").map_err(Error::from)?;

@@ -55,26 +55,13 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let (order, domain) = least.ok_or_else(corrupt)?;
-        let after_seal = match collect_rows(
-            self.conn
-                .query(
-                    "SELECT seal FROM secure_finalized WHERE domain=? AND depth=?",
-                    bindings(vec![
-                        SqlValue::Blob(encode(&domain)?),
-                        SqlValue::Integer(order.0),
-                    ]),
-                )
-                .await?,
-        )
-        .await?
-        .first()
-        .map(Vec::as_slice)
-        {
-            Some([SqlValue::Blob(seal)]) => {
-                Some(Commitment::try_from(seal.as_slice()).map_err(|_| corrupt())?)
-            }
-            None if order.0 == 0 => None,
-            _ => return Err(corrupt()),
+        let after_seal = match order.0 {
+            0 => None,
+            era => Some(
+                self.finalized_seal_at(domain, era)
+                    .await?
+                    .ok_or_else(corrupt)?,
+            ),
         };
         Ok(ReplayPosition { order, after_seal })
     }

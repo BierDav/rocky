@@ -15,7 +15,10 @@ STATS = ('p50', 'p95', 'p99', 'max')
 HIGHER_IS_BETTER = ('ops_per_s',)
 MIN_RUNS = 3
 MIN_SAMPLES = {'p95': 20, 'p99': 100}
-SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'cargo_lock')
+SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'cargo_lock',
+            'lockfile', 'warmup')
+INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup')
+NOTICES = ('never_notified', 'unconfirmed')
 
 
 def load(paths):
@@ -34,8 +37,8 @@ def load(paths):
                     continue
                 environment = environments[-1] if environments else {}
                 record['invocation'] = environment.get('invocation') or (path, len(environments))
-                record['seed'] = environment.get('seed')
-                record['cargo_lock'] = environment.get('cargo_lock')
+                for field in INVOCATION:
+                    record[field] = environment.get(field)
                 if record.get('kind') == 'failure':
                     failures.append(record)
                 elif record.get('kind') == 'result':
@@ -148,6 +151,15 @@ def paired(base, head, stat):
     return [(after[run] - before[run]) / before[run] for run in sorted(before.keys() & after.keys())]
 
 
+def notices(records):
+    return tuple(sum(record.get(field, 0) for record in records) for field in NOTICES)
+
+
+def failed(records, failures):
+    return any(record.get('process') == failure['scenario'] for record in records
+               for failure in failures)
+
+
 def invocations(records):
     return len({record['invocation'] for record in records})
 
@@ -170,7 +182,7 @@ def compare(arguments):
         if len(revs) > 1:
             raise SystemExit(f'{name} mixes revisions {sorted(revs)}')
     print(f'base: {arguments.base} · head: {arguments.head}')
-    for field in ('seed', 'cargo_lock'):
+    for field in INVOCATION:
         values = [sorted({str(record.get(field)) for records in side.values() for record in records})
                   for side in (base, head)]
         if values[0] != values[1]:
@@ -178,6 +190,7 @@ def compare(arguments):
     print()
     print('| scenario | variant | rows | metric | stat | base | head | delta | paired | noise | verdict |')
     print('| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |')
+    failures = base_failures + head_failures
     for key in sorted(base.keys() & head.keys()):
         scenario, variant, rows, metric = key
         for stat in arguments.stats.split(','):
@@ -203,7 +216,10 @@ def compare(arguments):
                 percent(noise),
                 'settings differ' if settings(base[key]) != settings(head[key]) else
                 'several invocations' if invocations(base[key]) > 1 or invocations(head[key]) > 1
-                else
+                else 'a run failed' if failed(base[key] + head[key], failures)
+                else 'missed notifications {} → {}'.format(*map(sum, (notices(base[key]),
+                                                                       notices(head[key]))))
+                if notices(base[key]) != notices(head[key]) else
                 verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
                         stat in HIGHER_IS_BETTER),
             ]) + ' |')
@@ -211,7 +227,7 @@ def compare(arguments):
     if missing:
         print()
         print('Only in one file: ' + ', '.join('/'.join(map(str, key)) for key in missing))
-    print_failures(base_failures + head_failures)
+    print_failures(failures)
 
 
 def main():

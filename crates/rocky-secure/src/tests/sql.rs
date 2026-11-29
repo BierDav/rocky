@@ -2997,3 +2997,65 @@ async fn a_direct_replayed_import_blocks_the_full_audit_until_its_switch() {
     b.finish_rebootstrap(f.items).await.unwrap();
     assert_eq!(b.audit(f.items).await.unwrap().rows, 1);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_narrowing_projection_ends_the_old_authority_before_its_readers_see_the_dropped_tables() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let alice = EncryptedReplica::open(
+        dir.path().join("a.db"),
+        t.app(),
+        t.config(&PrivateKey::new(), t.full(), &both),
+    )
+    .await
+    .unwrap();
+    alice
+        .install_readable_tables(
+            t.schema.clone(),
+            t.domain,
+            [
+                ("items".to_string(), t.items.encryption),
+                ("salaries".to_string(), t.salaries.encryption),
+            ]
+            .into(),
+        )
+        .await
+        .unwrap();
+    let old = sql(&alice, &both).await;
+    let before = old.read_epoch();
+    let salaries = "SELECT amount FROM salaries";
+    assert!(
+        old.cursor(salaries, vec![], crate::cursor::CursorLimits::default())
+            .await
+            .is_ok()
+    );
+    let refused = alice
+        .install_readable_tables(
+            t.schema.clone(),
+            t.domain,
+            [
+                ("items".to_string(), t.items.encryption),
+                ("salaries".to_string(), [77; 32]),
+            ]
+            .into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("a projection plan keeps the domain and reader scopes"),
+        "a reader scope without a grant narrows the projection before the install refuses it: {refused}"
+    );
+    assert_eq!(
+        old.read_epoch(),
+        before,
+        "the commit that drops unreadable tables never hands its state to a reader of the authority it ends"
+    );
+    assert!(matches!(
+        old.cursor(salaries, vec![], crate::cursor::CursorLimits::default())
+            .await,
+        Err(Error::Sql(crate::sql::SqlError::AuthorityChanged))
+    ));
+}

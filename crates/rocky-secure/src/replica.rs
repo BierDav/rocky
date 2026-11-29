@@ -451,6 +451,7 @@ pub(super) struct Inner<A> {
     domains: HashSet<rocky_core::DomainId>,
     pub(super) revision: u64,
     pub(super) authority: u64,
+    authority_moves_on_commit: bool,
     membership_events: watch::Sender<()>,
     pub(super) authority_events: watch::Sender<u64>,
     recovery_events: watch::Sender<i64>,
@@ -1122,6 +1123,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             definition: manifest,
             revision: 0,
             authority: 1,
+            authority_moves_on_commit: false,
             membership_events: watch::channel(()).0,
             authority_events: watch::channel(1).0,
             recovery_events: watch::channel(0).0,
@@ -2605,6 +2607,7 @@ impl<A: RowApplication> Inner<A> {
             inner.conn.execute(update, [bytes.clone()]).await?;
             if authority_changed {
                 inner.resolve_revoked(&merged).await?;
+                inner.move_authority_on_commit();
             }
             Ok(())
         });
@@ -2620,9 +2623,6 @@ impl<A: RowApplication> Inner<A> {
         }
         self.invalidate_context();
         self.config.revocations = merged;
-        if authority_changed {
-            self.bump_authority();
-        }
         if authority_changed {
             self.publish_revision().await?;
         }

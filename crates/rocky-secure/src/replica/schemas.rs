@@ -1200,6 +1200,9 @@ impl<A: RowApplication> Inner<A> {
             reinstalled = Some((definition, staged));
         }
         let restored = transaction!(self, |inner| {
+            if reinstalled.is_some() {
+                inner.move_authority_on_commit();
+            }
             inner.discard_schema_stage(stage).await?;
             inner.discard_tip_writes(stage.target).await?;
             inner
@@ -1226,7 +1229,6 @@ impl<A: RowApplication> Inner<A> {
     async fn reload_withdrawn_source(&mut self) -> Result<(), Error> {
         let loaded = self.load_withdrawn_schemas().await;
         self.start_events();
-        self.bump_authority();
         loaded
     }
     async fn load_withdrawn_schemas(&mut self) -> Result<(), Error> {

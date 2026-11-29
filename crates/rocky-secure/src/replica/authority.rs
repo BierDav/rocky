@@ -267,6 +267,7 @@ impl<A: RowApplication> Inner<A> {
                 inner.conn.execute(update, [bytes.clone()]).await?;
                 if *authority_changed {
                     inner.resolve_revoked(merged).await?;
+                    inner.move_authority_on_commit();
                 }
             }
             Ok(())
@@ -288,7 +289,6 @@ impl<A: RowApplication> Inner<A> {
             self.invalidate_context();
             self.config.revocations = merged;
             if authority_changed {
-                self.bump_authority();
                 self.publish_revision().await?;
                 should_settle = true;
             }

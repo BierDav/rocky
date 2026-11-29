@@ -1572,6 +1572,7 @@ mod generations;
 mod group;
 mod header_scans;
 mod lanes;
+mod memoized_decoding;
 mod open_audit;
 mod partitions;
 mod placements;

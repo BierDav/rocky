@@ -48,6 +48,17 @@ async fn a_failed_sql_commit_changes_nothing_and_the_same_handle_retries_once() 
     assert_eq!(tables.try_next().unwrap(), None);
     assert_eq!(begin_two(&sql).await, ids);
     let committed = sql.commit([201; 32]).await.unwrap().committed.unwrap();
+    let head = |state: &[(String, Vec<Vec<SqlValue>>)]| {
+        state
+            .iter()
+            .find(|(name, _)| name == "secure_admission_context")
+            .map(|(_, rows)| rows.clone())
+    };
+    assert_ne!(
+        head(&snapshot(&replica).await),
+        head(&before),
+        "the commit stages a new admission head, so the failed attempt verified one and rolled it back"
+    );
     assert_eq!(committed.handle, [201; 32]);
     assert_eq!(committed.frames.len(), 1);
     assert!(observer.has_changed().unwrap());

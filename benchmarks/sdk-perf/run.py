@@ -5,10 +5,30 @@
   run.py rev REV [same options]                                       any git revision
   run.py compare BASE [HEAD] [same options]                           A/B, HEAD defaults to this checkout
 
-`rev` checks REV out in a reusable worktree, copies this harness into it and
-builds it there against REV's crates, so base and branch run the same harness.
-`compare` alternates base and head scenario by scenario, at least 3 repeats,
-and prints the comparison.
+Each side builds with `cargo build --release --locked`, runs the executable
+Cargo reports from a copy of its own, seeds a 10k and a 200k row fixture with
+seed 1 and syncs them to disk, runs every selected scenario once unrecorded as
+a warm-up, then repeats the selection --repeats times, each scenario in its own
+process on a copy of its fixture. `open_cold` drops the page cache with
+`sudo -n`; --no-drop-caches skips that.
+
+`rev` checks REV out in a worktree under ~/.cache/rocky-sdk-perf/worktrees/,
+copies this harness into it and builds it there against REV's crates, so base
+and branch run the same harness; sccache shares compiled dependencies. It
+refuses a cached worktree that is not a clean checkout of REV and records
+`cargo_lock: re-resolved` when the copied lockfile does not fit REV.
+
+`compare` builds both sides, runs them in ABBA order scenario by scenario with
+an even number of repeats (default 6) and prints `summarize.py compare`. That
+takes each side's median over runs and the paired per-run deltas, from one
+invocation per side with the same seed, settings and lockfile state. A delta
+is within noise when it is no larger than the bigger p50 spread
+((max - min) / median of the per-run values), when the per-run ranges overlap,
+or when the pairs disagree in sign. Verdicts from fewer than 5 pairs are marked
+exploratory. At 6 repeats an A/A comparison of one revision with itself is in
+results/baseline-v0.1.0-beta.10.md. `sync_converge/per_change` pools 3
+correlated bursts per run, so gate sync on `total` or the `per_change` p50,
+not its tail.
 """
 import argparse
 import datetime
@@ -77,8 +97,8 @@ def environment(rev, work):
 
 def describe(checkout):
     rev = output('git', 'rev-parse', 'HEAD', cwd=checkout)
-    dirty = output('git', 'status', '--porcelain', '--', 'crates', 'vendor', 'Cargo.lock',
-                   cwd=checkout)
+    dirty = output('git', 'status', '--porcelain', '--', 'crates', 'vendor', 'Cargo.toml',
+                   'Cargo.lock', cwd=checkout)
     return rev[:12] + ('-dirty' if dirty else '')
 
 
@@ -149,18 +169,24 @@ class Side:
             directory, rows = self.fixtures[size]
             subprocess.run([self.binary, 'seed', '--dir', directory, '--rows', str(rows),
                             '--seed', str(arguments.seed)], check=True)
+        os.sync()
 
     def execute(self, scenario, size, repeat, arguments):
         flags = ['--quick'] if arguments.quick else []
         if not arguments.no_drop_caches:
             flags.append('--drop-caches')
-        print(f'== run {repeat}/{arguments.repeats}: {scenario} ({size}) at {self.rev}',
-              file=sys.stderr, flush=True)
+        label = f'run {repeat}/{arguments.repeats}' if repeat else 'warm-up'
+        print(f'== {label}: {scenario} ({size}) at {self.rev}', file=sys.stderr, flush=True)
         finished = subprocess.run([self.binary, 'run', '--scenario', scenario,
                                    '--fixture', self.fixtures[size][0],
                                    '--work', self.work / 'scenario',
                                    '--seed', str(arguments.seed), '--run', str(repeat),
                                    '--rev', self.rev, *flags], stdout=subprocess.PIPE, text=True)
+        if not repeat:
+            if finished.returncode == 0:
+                return None
+            print(finished.stdout, file=sys.stderr)
+            return f'{scenario} ({size}) warm-up at {self.rev}'
         with self.out.open('a') as results:
             if finished.returncode == 0:
                 results.write(finished.stdout)
@@ -189,9 +215,9 @@ def measure(sides, arguments):
     for side in sides:
         side.seed(selected, arguments)
     failures = []
-    for repeat in range(1, arguments.repeats + 1):
+    for repeat in range(0 if arguments.warmup else 1, arguments.repeats + 1):
         for scenario, size in selected:
-            order = sides if repeat % 2 else sides[::-1]
+            order = sides if repeat % 4 in (0, 1) else sides[::-1]
             failures += [failure for side in order
                          if (failure := side.execute(scenario, size, repeat, arguments))]
     for side in sides:
@@ -217,8 +243,8 @@ def rev(arguments):
 
 
 def compare(arguments):
-    if arguments.repeats < 3:
-        raise SystemExit('compare needs --repeats 3 or more to estimate noise')
+    if arguments.repeats < 4 or arguments.repeats % 2:
+        raise SystemExit('compare needs an even --repeats of 4 or more for its ABBA order')
     base_rev, base_harness = checkout(arguments.base, arguments.worktrees)
     base_build = build(base_harness, locked=False)
     if arguments.head:
@@ -256,7 +282,8 @@ def main():
             command.add_argument('--append', action='store_true')
         if name != 'run':
             command.add_argument('--worktrees', default=str(CACHE / 'worktrees'))
-        command.add_argument('--repeats', type=int, default=3)
+        command.add_argument('--repeats', type=int, default=6 if name == 'compare' else 3)
+        command.add_argument('--no-warmup', dest='warmup', action='store_false')
         command.add_argument('--scenarios', default='')
         command.add_argument('--seed', type=int, default=1)
         command.add_argument('--work', default=str(Path(os.environ.get('TMPDIR', '/tmp'))

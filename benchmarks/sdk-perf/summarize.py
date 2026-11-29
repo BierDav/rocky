@@ -6,6 +6,7 @@
 """
 import argparse
 import json
+import os
 import statistics
 import sys
 from collections import defaultdict
@@ -14,11 +15,14 @@ STATS = ('p50', 'p95', 'p99', 'max')
 HIGHER_IS_BETTER = ('ops_per_s',)
 MIN_RUNS = 3
 MIN_SAMPLES = {'p95': 20, 'p99': 100}
-SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache')
+SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed')
 
 
 def load(paths):
     environments, results, failures = [], [], []
+    resolved = [os.path.realpath(path) for path in paths]
+    if len(set(resolved)) != len(resolved):
+        raise SystemExit('the same result file was given twice')
     for path in paths:
         with open(path) as lines:
             for line in lines:
@@ -28,17 +32,15 @@ def load(paths):
                 if record.get('kind') == 'environment':
                     environments.append(record)
                     continue
-                record['invocation'] = (path, len(environments))
+                environment = environments[-1] if environments else {}
+                record['invocation'] = environment.get('invocation') or (path, len(environments))
+                record['seed'] = environment.get('seed')
                 if record.get('kind') == 'failure':
                     failures.append(record)
                 elif record.get('kind') == 'result':
                     results.append(record)
-    failed = {(record['invocation'], record['rev'], record['run'], record['scenario'])
-              for record in failures}
     groups, seen = defaultdict(list), set()
     for record in results:
-        if (record['invocation'], record['rev'], record['run'], record.get('process')) in failed:
-            continue
         key = (record['scenario'], record['variant'], record.get('rows', 0), record['metric'])
         identity = (key, record['invocation'], record['rev'], record['run'])
         if identity in seen:
@@ -50,20 +52,25 @@ def load(paths):
 
 
 def sparse(records, stat):
-    return (median(records, 'n') or 0) < MIN_SAMPLES.get(stat, 0)
+    return not usable(records, stat)
 
 
 def settings(records):
     return {tuple(record.get(field) for field in SETTINGS) for record in records}
 
 
+def usable(records, stat):
+    return [record for record in records
+            if stat in record and record.get('n', 0) >= max(1, MIN_SAMPLES.get(stat, 0))]
+
+
 def median(records, stat):
-    values = [record[stat] for record in records if stat in record]
+    values = [record[stat] for record in usable(records, stat)]
     return statistics.median(values) if values else None
 
 
 def spread(records, stat):
-    values = [record[stat] for record in records if stat in record]
+    values = [record[stat] for record in usable(records, stat)]
     if len(values) < 2:
         return None
     middle = statistics.median(values)
@@ -129,15 +136,19 @@ def print_failures(failures):
 
 
 def overlap(base, head, stat):
-    before = [record[stat] for record in base if stat in record]
-    after = [record[stat] for record in head if stat in record]
+    before = [record[stat] for record in usable(base, stat)]
+    after = [record[stat] for record in usable(head, stat)]
     return max(before) >= min(after) and max(after) >= min(before)
 
 
 def paired(base, head, stat):
-    before = {record['run']: record[stat] for record in base if record.get(stat)}
-    after = {record['run']: record[stat] for record in head if stat in record}
+    before = {record['run']: record[stat] for record in usable(base, stat) if record[stat]}
+    after = {record['run']: record[stat] for record in usable(head, stat)}
     return [(after[run] - before[run]) / before[run] for run in sorted(before.keys() & after.keys())]
+
+
+def invocations(records):
+    return len({record['invocation'] for record in records})
 
 
 def verdict(delta, noise, overlapping, pairs, better_when_higher):
@@ -164,7 +175,11 @@ def compare(arguments):
     for key in sorted(base.keys() & head.keys()):
         scenario, variant, rows, metric = key
         for stat in arguments.stats.split(','):
+            if sparse(base[key], stat) and sparse(head[key], stat):
+                continue
             if sparse(base[key], stat) or sparse(head[key], stat):
+                print(f'| {scenario} | {variant} | {number(rows)} | {metric} | {stat} '
+                      '|  |  |  |  |  | too few samples |')
                 continue
             before, after = median(base[key], stat), median(head[key], stat)
             if not before or after is None:
@@ -181,6 +196,8 @@ def compare(arguments):
                 f'{min(pairs) * 100:+.0f}…{max(pairs) * 100:+.0f}%' if pairs else '',
                 percent(noise),
                 'settings differ' if settings(base[key]) != settings(head[key]) else
+                'several invocations' if invocations(base[key]) > 1 or invocations(head[key]) > 1
+                else
                 verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
                         stat in HIGHER_IS_BETTER),
             ]) + ' |')

@@ -21,11 +21,17 @@ pub(crate) struct Reads {
     home: std::sync::OnceLock<rocky_platform::task::Home>,
     #[cfg(test)]
     ahead: Mutex<Skew>,
+    #[cfg(test)]
+    held: Mutex<Option<Hold>>,
 }
+#[cfg(test)]
+type Hold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 pub(crate) struct Reader {
     pub(crate) node: Arc<Node>,
     pub(crate) registry: Arc<Registry>,
-    _counted: Counted,
 }
 struct Counted(tokio::sync::watch::Sender<usize>);
 impl Drop for Counted {
@@ -46,16 +52,12 @@ impl Reads {
             *served = Some((Arc::downgrade(node), Arc::downgrade(registry)));
         }
     }
-    fn enter(&self) -> Option<Reader> {
+    fn enter(&self) -> Option<(Reader, Counted)> {
         let served = self.served.lock().ok()?;
         let (node, registry) = served.as_ref()?;
         let (node, registry) = (node.upgrade()?, registry.upgrade()?);
         self.active.send_modify(|active| *active += 1);
-        Some(Reader {
-            node,
-            registry,
-            _counted: Counted(self.active.clone()),
-        })
+        Some((Reader { node, registry }, Counted(self.active.clone())))
     }
     pub(crate) fn stop(&self) {
         if let Ok(mut served) = self.served.lock() {
@@ -66,18 +68,43 @@ impl Reads {
         let mut active = self.active.subscribe();
         let _no_reader_left = active.wait_for(|active| *active == 0).await;
     }
-    pub(crate) async fn read<T: ReadOutput, F>(&self, read: impl FnOnce(Reader) -> F) -> Option<T>
+    pub(crate) async fn read<T, Kept, F, A>(
+        &self,
+        read: impl FnOnce(Reader) -> F,
+        abandoned: impl FnOnce(Kept) -> A + ReadOutput,
+    ) -> Option<T>
     where
-        F: std::future::Future<Output = T> + ReadOutput,
+        T: ReadOutput,
+        Kept: ReadOutput,
+        F: Future<Output = (T, Kept)> + ReadOutput,
+        A: Future<Output = ()> + ReadOutput,
     {
-        let reader = self.enter()?;
+        let (reader, counted) = self.enter()?;
         let (reply, answer) = tokio::sync::oneshot::channel();
         #[cfg(test)]
-        let read = on_node_clock(self.skew(), read(reader));
-        #[cfg(not(test))]
+        let ahead = self.skew();
+        #[cfg(test)]
+        let held = self.held.lock().ok().and_then(|mut held| held.take());
         let read = read(reader);
         let served = async move {
-            let _unread_reply_drops_its_connection = reply.send(read.await);
+            #[cfg(test)]
+            if let Some((reached, release)) = held {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            #[cfg(test)]
+            let (value, kept) = on_node_clock(ahead.clone(), read).await;
+            #[cfg(not(test))]
+            let (value, kept) = read.await;
+            if reply.send(value).is_err() {
+                #[cfg(test)]
+                on_node_clock(ahead, abandoned(kept)).await;
+                #[cfg(not(test))]
+                abandoned(kept).await;
+            } else {
+                drop(kept);
+            }
+            drop(counted);
         };
         #[cfg(not(target_family = "wasm"))]
         match self.home.get() {
@@ -95,12 +122,30 @@ impl Reads {
         }
     }
     #[cfg(test)]
+    pub(crate) fn hold_next_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, reaching) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        if let Ok(mut held) = self.held.lock() {
+            *held = Some((reached, released));
+        }
+        (reaching, release)
+    }
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        *self.active.borrow()
+    }
+    #[cfg(test)]
     fn skew(&self) -> Skew {
         self.ahead.lock().ok().and_then(|ahead| ahead.clone())
     }
 }
 #[cfg(test)]
-async fn on_node_clock<T>(ahead: Skew, read: impl std::future::Future<Output = T>) -> T {
+async fn on_node_clock<T>(ahead: Skew, read: impl Future<Output = T>) -> T {
     let Some(ahead) = ahead else {
         return read.await;
     };

@@ -262,6 +262,7 @@ impl<A: RowApplication> Inner<A> {
                     "an injected incompatible switch".into(),
                 ));
             }
+            inner.move_authority_on_commit();
             inner.finish_switch(&record).await
         });
         if let Err(error) = switched {
@@ -272,7 +273,6 @@ impl<A: RowApplication> Inner<A> {
             };
         }
         self.start_events();
-        self.bump_authority();
         self.publish_revision().await?;
         Ok(Ok(()))
     }

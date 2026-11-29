@@ -1211,6 +1211,36 @@ async fn with_a_draft(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rebuilding_switch_ends_the_old_authority_before_its_readers_see_the_rebuilt_state() {
+    let mut lineage = Lineage::new();
+    lineage.local_draft = true;
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let alice = with_a_draft(&lineage, &dir, &key).await;
+    let old = session(&alice).await;
+    assert!(
+        lineage
+            .advance(&alice, lineage.config(4, &key), 4)
+            .await
+            .unwrap()
+    );
+    let fresh = session(&alice).await;
+    assert!(
+        old.read_epoch() < fresh.read_epoch(),
+        "the commit that installs the rebuilt projection never hands its state to a reader of the authority it ends"
+    );
+    assert!(matches!(
+        old.cursor(
+            "SELECT key FROM items",
+            vec![],
+            crate::cursor::CursorLimits::default(),
+        )
+        .await,
+        Err(Error::Sql(crate::sql::SqlError::AuthorityChanged))
+    ));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_switch_that_removes_a_field_keeps_local_values_of_the_rows_it_rebuilds() {
     let mut lineage = Lineage::new();
     lineage.local_draft = true;

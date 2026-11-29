@@ -145,6 +145,67 @@ async fn a_seal_frontier_ends_before_a_transaction_whose_later_member_has_not_ar
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_open_transaction_behind_a_compacted_seal_still_publishes_its_outcome() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::new()).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "base", "first").await;
+    let first = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_arrived(lineage.domain).await.unwrap();
+    let bundle = item_and_tag(&a).await;
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        for table in ["secure_outcomes", "secure_outcome_members"] {
+            inner
+                .conn
+                .execute(&format!("DELETE FROM {table}"), ())
+                .await
+                .unwrap();
+        }
+    }
+    seal(&lineage, &a).await;
+    a.finalize_arrived(lineage.domain).await.unwrap();
+    assert_eq!(
+        a.awaiting_outcomes().await.unwrap(),
+        vec![bundle],
+        "without its record the transaction stays open at the second seal"
+    );
+    a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        stored(&a, "SELECT depth,compacted FROM secure_finalized").await,
+        vec![vec![SqlValue::Integer(2), SqlValue::Integer(1)]],
+        "compaction at the second seal prunes the first seal's finalized row"
+    );
+
+    a.publish_missing_outcomes().await.unwrap();
+    let records: Vec<rocky_core::replay::OutcomeRecord> =
+        stored(&a, "SELECT record FROM secure_outcomes")
+            .await
+            .iter()
+            .map(|row| match row.as_slice() {
+                [SqlValue::Blob(record)] => crate::decode(record).unwrap(),
+                other => panic!("outcome record {other:?}"),
+            })
+            .filter(|record: &rocky_core::replay::OutcomeRecord| record.transaction == bundle)
+            .collect();
+    assert!(!records.is_empty());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.after_seal == Some(first)),
+        "the record names the seal its era follows: {records:?}"
+    );
+    seal(&lineage, &a).await;
+    a.finalize_arrived(lineage.domain).await.unwrap();
+    assert!(a.awaiting_outcomes().await.unwrap().is_empty());
+    assert_eq!(
+        a.transaction_outcome(bundle).await.unwrap(),
+        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_base_at_a_seal_that_left_a_member_open_converges_at_the_next_seal() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

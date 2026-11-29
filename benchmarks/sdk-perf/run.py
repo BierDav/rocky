@@ -21,17 +21,20 @@ refuses a cached worktree that is not a clean checkout of REV and records
 `compare` builds both sides, runs them in ABBA order scenario by scenario with
 an even number of repeats (default 6) and prints `summarize.py compare`. That
 takes each side's median over runs and the paired per-run deltas, from one
-invocation per side with the same seed, settings and lockfile state. A delta
+invocation per side with the same seed, settings, warm-up and resolved
+lockfile, and none for a process that failed on either side. A delta
 is within noise when it is no larger than the bigger p50 spread
 ((max - min) / median of the per-run values), when the per-run ranges overlap,
 or when the pairs disagree in sign. Verdicts from fewer than 5 pairs are marked
 exploratory. At 6 repeats an A/A comparison of one revision with itself is in
-results/baseline-v0.1.0-beta.10.md. `sync_converge/per_change` pools 3
-correlated bursts per run, so gate sync on `total` or the `per_change` p50,
-not its tail.
+results/baseline-v0.1.0-beta.10.md. A sync metric gets no verdict when the
+sides missed or left unconfirmed different numbers of notifications.
+`sync_converge/per_change` pools 3 correlated bursts per run, so gate sync on
+`total` or the `per_change` p50, not its tail.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -120,7 +123,8 @@ def build(harness, locked):
         raise SystemExit(f'cargo reported no rocky-sdk-perf executable in {harness}')
     binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
     shutil.copy2(executables[-1], binary)
-    return binary, 'locked' if flags else 're-resolved'
+    lockfile = hashlib.sha256((Path(harness) / 'Cargo.lock').read_bytes()).hexdigest()[:16]
+    return binary, 'locked' if flags else 're-resolved', lockfile
 
 
 def checkout(revision, worktrees):
@@ -150,7 +154,8 @@ def checkout(revision, worktrees):
 
 class Side:
     def __init__(self, rev, build, work, out, arguments):
-        (self.binary, self.lock), self.rev, self.work, self.out = build, rev, Path(work), Path(out)
+        (self.binary, self.lock, self.lockfile), self.rev = build, rev
+        self.work, self.out = Path(work), Path(out)
         if self.out.exists() and not arguments.append:
             raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
         small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
@@ -163,7 +168,8 @@ class Side:
         self.out.parent.mkdir(parents=True, exist_ok=True)
         with self.out.open('a') as results:
             results.write(json.dumps({**environment(self.rev, self.work),
-                                      'cargo_lock': self.lock, 'seed': arguments.seed,
+                                      'cargo_lock': self.lock, 'lockfile': self.lockfile,
+                                      'warmup': arguments.warmup, 'seed': arguments.seed,
                                       'invocation': uuid.uuid4().hex}) + '\n')
         for size in sorted({size for _, size in selected}):
             directory, rows = self.fixtures[size]

@@ -47,12 +47,15 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 
 `service` metrics measure from the actual start of a read, not its scheduled
 instant. B finds synced rows with a query of the rows still missing after each
-`observe` event and after 20 ms without one; `found_by_timeout` counts measured
-rows only that recheck found, `recheck_to_event` is how long after it the next
-event came, and `never_notified` counts those with no event within 5 s. `retried_queries` counts the
-process's watcher queries refused as `Blocked` or `Busy`. If a
-round stalls, the error names the missing range, the watcher's state, a direct
-count on B before and after one `sync_now`, and stderr holds both statuses.
+`observe` event and after 20 ms without one; a separate task timestamps each
+event as it becomes ready. Of the measured rows only that recheck found
+(`found_by_timeout`), `recheck_to_event` is how long after the query returned
+the next event came, `event_during_query` counts rows whose event came while
+the query ran (`unconfirmed` if none followed), and `never_notified` those
+with no event within 5 s. `retried_queries` counts the process's watcher
+queries refused as `Blocked` or `Busy`. A stalled round's error names the
+range the watcher has not seen, the watcher's state and a direct count on B
+before and after one `sync_now`; stderr holds both statuses.
 Variants of one scenario run in order in one process and inherit its state.
 
 ## Gaps

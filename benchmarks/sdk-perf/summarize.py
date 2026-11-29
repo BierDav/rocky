@@ -19,6 +19,8 @@ SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'carg
             'lockfile', 'warmup')
 INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup')
 NOTICES = ('never_notified', 'unconfirmed')
+NOTIFIED = ('recheck_to_event',)
+RECORDED = ('lockfile', 'warmup')
 
 
 def load(paths):
@@ -152,12 +154,37 @@ def paired(base, head, stat):
 
 
 def notices(records):
-    return tuple(sum(record.get(field, 0) for record in records) for field in NOTICES)
+    if any(field not in record for record in records for field in NOTICES):
+        return None
+    return tuple(sum(record[field] for record in records) for field in NOTICES)
+
+
+def unrecorded(records):
+    return any(record.get(field) is None for record in records for field in RECORDED)
 
 
 def failed(records, failures):
-    return any(record.get('process') == failure['scenario'] for record in records
-               for failure in failures)
+    return any(record.get('process') == failure['scenario']
+               and failure.get('rows', record.get('rows', 0)) == record.get('rows', 0)
+               for record in records for failure in failures)
+
+
+def gate(key, base, head, failures):
+    if unrecorded(base) or unrecorded(head):
+        return 'settings not recorded'
+    if settings(base) != settings(head):
+        return 'settings differ'
+    if invocations(base) > 1 or invocations(head) > 1:
+        return 'several invocations'
+    if failed(base + head, failures):
+        return 'a run failed'
+    if key[3] in NOTIFIED:
+        before, after = notices(base), notices(head)
+        if before is None or after is None:
+            return 'notifications not recorded'
+        if before != after:
+            return f'missed notifications {sum(before)} → {sum(after)}'
+    return None
 
 
 def invocations(records):
@@ -214,14 +241,9 @@ def compare(arguments):
                 f'{delta * 100:+.1f}%',
                 f'{min(pairs) * 100:+.0f}…{max(pairs) * 100:+.0f}%' if pairs else '',
                 percent(noise),
-                'settings differ' if settings(base[key]) != settings(head[key]) else
-                'several invocations' if invocations(base[key]) > 1 or invocations(head[key]) > 1
-                else 'a run failed' if failed(base[key] + head[key], failures)
-                else 'missed notifications {} → {}'.format(*map(sum, (notices(base[key]),
-                                                                       notices(head[key]))))
-                if notices(base[key]) != notices(head[key]) else
-                verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
-                        stat in HIGHER_IS_BETTER),
+                gate(key, base[key], head[key], failures)
+                or verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
+                           stat in HIGHER_IS_BETTER),
             ]) + ' |')
     missing = sorted(base.keys() ^ head.keys())
     if missing:

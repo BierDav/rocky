@@ -7,10 +7,7 @@ use crate::{
 use rocky_sdk::{Database, SyncMode};
 use serde_json::json;
 use std::{
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -87,25 +84,27 @@ fn is_blocked(error: &Failure) -> bool {
         .is_some_and(|error| matches!(error.kind(), rocky_sdk::ErrorKind::Blocked { .. }))
 }
 
+#[derive(Clone, Copy)]
+struct Seen {
+    at: Instant,
+    by_timeout: bool,
+}
+
 struct Round {
     low: u64,
-    seen: Vec<Option<Instant>>,
+    seen: Vec<Option<Seen>>,
     missing: usize,
     complete: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Default)]
-struct Arrivals {
-    round: Arc<Mutex<Option<Round>>>,
-    polled: Arc<AtomicUsize>,
-}
+struct Arrivals(Arc<Mutex<Option<Round>>>);
 
 impl Arrivals {
     fn expect(&self, low: u64, count: u64) -> Result<tokio::sync::oneshot::Receiver<()>, Failure> {
         let (complete, completed) = tokio::sync::oneshot::channel();
         let count = usize::try_from(count)?;
-        self.polled.store(0, Ordering::Relaxed);
-        *self.round.lock().map_err(|_| "arrivals poisoned")? = Some(Round {
+        *self.0.lock().map_err(|_| "arrivals poisoned")? = Some(Round {
             low,
             seen: vec![None; count],
             missing: count,
@@ -113,23 +112,22 @@ impl Arrivals {
         });
         Ok(completed)
     }
-    fn take(&self) -> Result<(Vec<Instant>, usize), Failure> {
+    fn take(&self) -> Result<Vec<Seen>, Failure> {
         let round = self
-            .round
+            .0
             .lock()
             .map_err(|_| "arrivals poisoned")?
             .take()
             .ok_or("no round")?;
-        let seen = round
+        round
             .seen
             .into_iter()
             .map(|seen| seen.ok_or_else(|| Failure::from("a change never arrived")))
-            .collect::<Result<_, _>>()?;
-        Ok((seen, self.polled.load(Ordering::Relaxed)))
+            .collect()
     }
     fn missing(&self) -> Result<usize, Failure> {
         Ok(self
-            .round
+            .0
             .lock()
             .map_err(|_| "arrivals poisoned")?
             .as_ref()
@@ -137,7 +135,7 @@ impl Arrivals {
     }
     fn unresolved(&self) -> Result<Option<(u64, u64)>, Failure> {
         Ok(self
-            .round
+            .0
             .lock()
             .map_err(|_| "arrivals poisoned")?
             .as_ref()
@@ -147,8 +145,8 @@ impl Arrivals {
                 Some((round.low + first as u64, round.low + last as u64 + 1))
             }))
     }
-    fn mark(&self, numbers: &[u64], at: Instant, by_event: bool) -> Result<(), Failure> {
-        let mut guard = self.round.lock().map_err(|_| "arrivals poisoned")?;
+    fn mark(&self, numbers: &[u64], seen: Seen) -> Result<(), Failure> {
+        let mut guard = self.0.lock().map_err(|_| "arrivals poisoned")?;
         let Some(round) = guard.as_mut() else {
             return Ok(());
         };
@@ -159,11 +157,8 @@ impl Arrivals {
             if let Some(slot) = round.seen.get_mut(usize::try_from(offset)?)
                 && slot.is_none()
             {
-                *slot = Some(at);
+                *slot = Some(seen);
                 round.missing -= 1;
-                if !by_event {
-                    self.polled.fetch_add(1, Ordering::Relaxed);
-                }
             }
         }
         if round.missing == 0
@@ -175,16 +170,20 @@ impl Arrivals {
     }
 }
 
+fn found_by_timeout(seen: &[Seen]) -> usize {
+    seen.iter().filter(|seen| seen.by_timeout).count()
+}
+
 fn watch(
     context: &Context,
     database: &Database,
     arrivals: Arrivals,
-) -> tokio::task::JoinHandle<Result<(), Failure>> {
+) -> Result<tokio::task::JoinHandle<Result<(), Failure>>, Failure> {
     let database = database.clone();
-    context.runtime.spawn(async move {
-        let mut events = database.observe(&["entries"]).await?;
+    let mut events = context.block_on(database.observe(&["entries"]))?;
+    Ok(context.runtime.spawn(async move {
         loop {
-            let by_event = tokio::time::timeout(RECHECK, events.next()).await.is_ok();
+            let by_timeout = tokio::time::timeout(RECHECK, events.next()).await.is_err();
             let Some((low, high)) = arrivals.unresolved()? else {
                 continue;
             };
@@ -205,9 +204,9 @@ fn watch(
                         .and_then(|n| Ok(u64::try_from(n)?))
                 })
                 .collect::<Result<_, _>>()?;
-            arrivals.mark(&numbers, at, by_event)?;
+            arrivals.mark(&numbers, Seen { at, by_timeout })?;
         }
-    })
+    }))
 }
 
 fn await_round(
@@ -229,7 +228,7 @@ fn await_round(
 pub fn sync(context: &Context) -> Result<(), Failure> {
     let pair = Pair::open(context, SyncMode::Live)?;
     let arrivals = Arrivals::default();
-    let watcher = watch(context, &pair.joiner, arrivals.clone());
+    let watcher = watch(context, &pair.joiner, arrivals.clone())?;
     let seed = context.seed;
     let mut next = context.fixture.rows + 1_000_000;
     let changes = if context.quick { 100 } else { CONVERGE_CHANGES };
@@ -237,7 +236,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
     let mut total = Samples::default();
     let mut per_change = Samples::default();
     let mut commits = Samples::default();
-    let mut detected_by_poll = 0;
+    let mut by_timeout = 0;
     for round in 0..rounds {
         let completed = arrivals.expect(next, changes)?;
         let mut started = Vec::new();
@@ -247,25 +246,31 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         }
         let committed = started[0].elapsed();
         await_round(context, &arrivals, completed)?;
-        let (seen, polled) = arrivals.take()?;
+        let seen = arrivals.take()?;
         next += changes;
         if round == 0 {
             continue;
         }
-        detected_by_poll += polled;
-        let last = seen.iter().max().ok_or("no arrivals")?;
-        total.push(*last - started[0]);
+        by_timeout += found_by_timeout(&seen);
+        let last = seen.iter().map(|seen| seen.at).max().ok_or("no arrivals")?;
+        total.push(last - started[0]);
         commits.push(committed);
         for (start, seen) in started.iter().zip(&seen) {
-            per_change.push(seen.saturating_duration_since(*start));
+            per_change.push(seen.at.saturating_duration_since(*start));
         }
     }
     let converge_seconds = total.summary()["p50"].as_f64().unwrap_or(0.0) / 1e6;
     let extra = json!({
         "rows": context.fixture.rows,
         "changes": changes,
-        "detected_by_poll": detected_by_poll,
-        "ops_per_s": if converge_seconds > 0.0 { (changes as f64 / converge_seconds).round() } else { 0.0 },
+        "found_by_timeout": by_timeout,
+        "measured_changes": per_change.len(),
+    });
+    let mut total_extra = extra.clone();
+    total_extra["ops_per_s"] = json!(if converge_seconds > 0.0 {
+        (changes as f64 / converge_seconds).round()
+    } else {
+        0.0
     });
     let report = &context.report;
     report.emit(
@@ -273,7 +278,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         &format!("changes_{changes}"),
         "total",
         &total,
-        extra.clone(),
+        total_extra,
     );
     report.emit(
         "sync_converge",
@@ -300,17 +305,22 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         context.block_on(workload::insert_one(&pair.issuer, seed, number))?;
     }
     await_round(context, &arrivals, completed)?;
-    let (seen, polled) = arrivals.take()?;
+    let seen = arrivals.take()?;
+    let measured = &seen[usize::try_from(warmup)?..];
     let mut latency = Samples::default();
-    for (start, seen) in scheduled.iter().zip(&seen).skip(usize::try_from(warmup)?) {
-        latency.push(seen.saturating_duration_since(*start));
+    for (start, seen) in scheduled
+        .iter()
+        .skip(seen.len() - measured.len())
+        .zip(measured)
+    {
+        latency.push(seen.at.saturating_duration_since(*start));
     }
     report.emit(
         "sync_latency",
         "paced_20_per_s",
         "latency",
         &latency,
-        json!({ "rows": context.fixture.rows, "interval_us": LATENCY_INTERVAL.as_micros(), "detected_by_poll": polled }),
+        json!({ "rows": context.fixture.rows, "interval_us": LATENCY_INTERVAL.as_micros(), "found_by_timeout": found_by_timeout(measured) }),
     );
     watcher.abort();
     pair.close(context)
@@ -380,34 +390,43 @@ pub fn read_import(context: &Context) -> Result<(), Failure> {
         let joiner = pair.joiner.clone();
         let last = next - 1;
         let finished = Arc::new(OnceLock::new());
+        let (began, beginning) = tokio::sync::oneshot::channel();
         let import = context.runtime.spawn({
             let finished = finished.clone();
             async move {
                 let started = Instant::now();
-                joiner.sync_now().await?;
-                wait_until(&joiner, Arrival::Row(last)).await?;
-                let _ = finished.set(Instant::now());
-                Ok::<_, Failure>(started.elapsed())
+                let _ = began.send(started);
+                let outcome = async {
+                    joiner.sync_now().await?;
+                    wait_until(&joiner, Arrival::Row(last)).await?;
+                    Ok::<_, Failure>(Instant::now())
+                }
+                .await;
+                let _ = finished.set(outcome.as_ref().ok().copied());
+                outcome.map(|end| end - started)
             }
         });
+        let started = context
+            .block_on(beginning)
+            .map_err(|_| "import ended before it began")?;
         let kind = if round % 2 == 0 {
             ReadKind::Point
         } else {
             ReadKind::List
         };
-        let reads =
-            paced_reads(
-                context,
-                &pair.joiner,
-                &ids,
-                kind,
-                &mut rng,
-                0,
-                |_, slot| match finished.get() {
-                    Some(finished) => slot > *finished,
-                    None => import.is_finished(),
-                },
-            )?;
+        let reads = paced_reads(
+            context,
+            (&pair.joiner, &ids),
+            kind,
+            &mut rng,
+            Pacer::starting(started, READ_INTERVAL),
+            0,
+            |_, slot| match finished.get() {
+                Some(Some(finished)) => slot >= *finished,
+                Some(None) => true,
+                None => false,
+            },
+        )?;
         imports.push(context.block_on(import)??);
         let count = context.block_on(workload::count(&pair.joiner))?;
         if count != expected {

@@ -585,12 +585,14 @@ fn start_snapshot(
     }
 }
 const SCHEMA_PROBE: &str = "SELECT 1 FROM sqlite_schema LIMIT 1";
+const SCHEMA_VERSION: &str = "PRAGMA schema_version";
 
 #[derive(Default)]
 struct Readable {
     enforced: bool,
     tables: Vec<String>,
     cached_unconfined: std::collections::BTreeSet<String>,
+    schema_version: Option<i64>,
 }
 type SharedReadable = Arc<Mutex<Readable>>;
 
@@ -628,6 +630,21 @@ fn enforce(
         readable.tables = tables.to_vec();
     }
     readable.enforced = true;
+    Ok(())
+}
+fn prepare_for_snapshot_schema(
+    raw: &rusqlite::Connection,
+    readable: &SharedReadable,
+) -> Result<(), Error> {
+    let version: i64 = prepare_unconfined(raw, readable, SCHEMA_VERSION)?
+        .query_row([], |row| row.get(0))
+        .map_err(engine)?;
+    let mut readable = readable.lock().map_err(|_| Error::Closed)?;
+    if readable.schema_version != Some(version) {
+        raw.flush_prepared_statement_cache();
+        readable.cached_unconfined.clear();
+        readable.schema_version = Some(version);
+    }
     Ok(())
 }
 fn relax(readable: &SharedReadable) -> Result<(), Error> {
@@ -778,6 +795,7 @@ async fn run(
             .execute([])
             .map_err(engine)?;
         let revision = start_snapshot(raw, readable, plan.revision.as_deref())?;
+        prepare_for_snapshot_schema(raw, readable)?;
         if let Some((sql, expected)) = &plan.epoch {
             let epoch: i64 = prepare_unconfined(raw, readable, sql)?
                 .query_row([], |row| row.get(0))
@@ -1342,6 +1360,49 @@ mod tests {
         assert_eq!(
             cursor.next().await.unwrap().rows,
             vec![vec![SqlValue::Integer(1)]]
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn a_cached_statement_reports_the_columns_of_its_snapshot_schema() {
+        let file = file(1).await;
+        let host = CursorHost::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let read = || {
+            SnapshotCursor::open(
+                &host,
+                count.clone(),
+                plan(&file, "SELECT * FROM items", small(1), open()),
+            )
+        };
+        let names = |cursor: &SnapshotCursor| {
+            cursor
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut cursor = read().await.unwrap();
+        assert_eq!(names(&cursor), ["id", "title"]);
+        assert_eq!(cursor.next().await.unwrap().rows[0].len(), 2);
+        drop(cursor);
+        file.writer
+            .run_now("ALTER TABLE items ADD COLUMN rank INTEGER DEFAULT 7")
+            .unwrap();
+        let mut cursor = read().await.unwrap();
+        assert_eq!(host.workers(), 1, "both reads ran on one cached connection");
+        assert_eq!(
+            names(&cursor),
+            ["id", "title", "rank"],
+            "a statement cached before a schema change is prepared again for the new schema"
+        );
+        assert_eq!(
+            cursor.next().await.unwrap().rows,
+            vec![vec![
+                SqlValue::Integer(0),
+                SqlValue::Text("t0".into()),
+                SqlValue::Integer(7)
+            ]]
         );
     }
 

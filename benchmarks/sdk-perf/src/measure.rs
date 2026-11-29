@@ -64,6 +64,13 @@ impl Pacer {
             next: 0,
         }
     }
+    pub fn starting(start: Instant, interval: Duration) -> Self {
+        Self {
+            start,
+            interval,
+            next: 0,
+        }
+    }
     pub fn upcoming(&self) -> Instant {
         self.start + self.interval * self.next
     }

@@ -35,9 +35,10 @@ memory, OS, rustc, load) and one `result` line per distribution with `n`,
 `p50`, `p95`, `p99`, `max` and `mean` in µs, plus `ops_per_s` where it applies.
 `table` prints the median over runs and the p50 spread, `(max − min) / median`
 of the per-run p50s; it leaves p95 out below 20 samples and p99 below 100,
-where they are just the maximum. Results of a process that failed are
-dropped, and a run counted twice is an error. `compare` takes each side's run
-medians and the paired per-run deltas. It calls a delta within noise when it
+where they are just the maximum. A process that fails leaves only a
+`failure` line, and a run counted twice is an error. `compare` takes each side's run
+medians and the paired per-run deltas, from one invocation per side with
+the same seed and settings. It calls a delta within noise when it
 is no larger than the bigger spread, the per-run ranges overlap or the pairs
 disagree in sign. Verdicts from fewer than 5 pairs are marked exploratory:
 an A/A comparison of one revision with itself at 3 runs flagged 1 of 48 stats.
@@ -64,8 +65,8 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 scheduled instant. `import` reads count every slot scheduled before the import
 finished, including a backlog after a stall. A device sees another's rows
 through `observe` and a query of the rows still missing, as an app does; a
-20 ms recheck backs up a missed event, and `detected_by_poll` counts the rows
-only the recheck found. Variants of one scenario run in order in one process
+20 ms recheck backs up a missed event, and `found_by_timeout` counts measured
+rows first found by a query that the recheck, not an event, triggered. Variants of one scenario run in order in one process
 and inherit its state: `update_flush` follows `update` and `insert`, list
 reads follow point reads, `sync_latency` follows the convergence rounds, and
 import rounds grow one replica.

@@ -49,7 +49,8 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 instant. B finds synced rows with a query of the rows still missing after each
 `observe` event and after 20 ms without one; `found_by_timeout` counts measured
 rows only that recheck found, `recheck_to_event` is how long after it the next
-event came, and `never_notified` counts those with no event within 5 s. If a
+event came, and `never_notified` counts those with no event within 5 s. `retried_queries` counts the
+process's watcher queries refused as `Blocked` or `Busy`. If a
 round stalls, the error names the missing range, the watcher's state, a direct
 count on B before and after one `sync_now`, and stderr holds both statuses.
 Variants of one scenario run in order in one process and inherit its state.

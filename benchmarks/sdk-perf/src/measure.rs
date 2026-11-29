@@ -64,8 +64,11 @@ impl Pacer {
             next: 0,
         }
     }
+    pub fn upcoming(&self) -> Instant {
+        self.start + self.interval * self.next
+    }
     pub fn wait(&mut self) -> Instant {
-        let scheduled = self.start + self.interval * self.next;
+        let scheduled = self.upcoming();
         self.next += 1;
         let now = Instant::now();
         if scheduled > now + SPIN_MARGIN {
@@ -81,6 +84,7 @@ impl Pacer {
 pub struct Report {
     pub rev: String,
     pub run: u32,
+    pub process: String,
 }
 
 impl Report {
@@ -106,6 +110,7 @@ impl Report {
             "kind": "result",
             "rev": self.rev,
             "run": self.run,
+            "process": self.process,
             "scenario": scenario,
             "variant": variant,
             "metric": metric,

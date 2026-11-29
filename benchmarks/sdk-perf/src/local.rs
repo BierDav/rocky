@@ -190,7 +190,7 @@ pub fn paced_reads(
     kind: ReadKind,
     rng: &mut SplitMix,
     warmup: usize,
-    until: impl Fn(usize) -> bool,
+    done: impl Fn(usize, Instant) -> bool,
 ) -> Result<PacedReads, Failure> {
     let mut reads = PacedReads {
         latency: Samples::default(),
@@ -198,10 +198,13 @@ pub fn paced_reads(
     };
     let mut pacer = Pacer::new(READ_INTERVAL);
     let mut index = 0;
-    while !until(reads.latency.len()) {
+    while !done(reads.latency.len(), pacer.upcoming()) {
         let scheduled = pacer.wait();
         let started = Instant::now();
         kind.once(context, database, ids, rng)?;
+        if done(reads.latency.len(), scheduled) {
+            break;
+        }
         if index >= warmup {
             reads.latency.push(scheduled.elapsed());
             reads.service.push(started.elapsed());
@@ -262,7 +265,7 @@ pub fn read(context: &Context) -> Result<(), Failure> {
     let closed_samples = context.scaled(2000);
     let base = json!({ "rows": context.fixture.rows, "interval_us": READ_INTERVAL.as_micros() });
     for kind in [ReadKind::Point, ReadKind::List] {
-        let idle = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n| {
+        let idle = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n, _| {
             n >= samples
         })?;
         context.report.emit(
@@ -293,7 +296,7 @@ pub fn read(context: &Context) -> Result<(), Failure> {
         );
 
         let writer = Writer::start(context, &database, &ids, context.seed + 7);
-        let contended = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n| {
+        let contended = paced_reads(context, &database, &ids, kind, &mut rng, warmup, |n, _| {
             n >= samples
         })?;
         let commits = writer.stop(context)?;
@@ -338,7 +341,9 @@ pub fn writes_sustained(context: &Context) -> Result<(), Failure> {
                         }
                         let id = &ids[rng.index(ids.len())];
                         match workload::update(&database, id, workload::fresh_amount()).await {
-                            Ok(()) if begun >= measuring => latency.push(begun.elapsed()),
+                            Ok(()) if begun >= measuring && Instant::now() <= deadline => {
+                                latency.push(begun.elapsed());
+                            }
                             Ok(()) => {}
                             Err(error) if is_busy(&error) => busy += 1,
                             Err(error) => return Err(error),

@@ -204,3 +204,34 @@ async fn an_abandoned_page_request_ends_its_statement_instead_of_skipping_the_pa
     database.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_paged_reads_free_their_cursors_while_the_database_thread_is_held()
+-> Result<(), Failure> {
+    let directory = rocky_platform::fs::Scratch::new().await;
+    let database = Configuration::new(directory.path(), schema())?
+        .create()
+        .await?
+        .database;
+    insert_accounts(&database, ROWS_ACROSS_TWO_PAGES).await?;
+    let reads = database.shared.reads.clone();
+    let release = database.hold_database_thread().await?;
+    for _ in 0..2 * rocky_storage::cursor::MAX_SESSION_CURSORS {
+        let rows = without_the_database_thread(
+            database.query("SELECT key FROM accounts ORDER BY key", Vec::new()),
+        )
+        .await??;
+        drop(rows);
+        reads.finished().await;
+    }
+    assert_eq!(
+        without_the_database_thread(rows(&database, "SELECT key FROM accounts ORDER BY key"))
+            .await??
+            .len(),
+        usize::try_from(ROWS_ACROSS_TWO_PAGES)?,
+        "abandoned paged reads release their cursors without the database thread"
+    );
+    release.send(())?;
+    database.close().await?;
+    Ok(())
+}

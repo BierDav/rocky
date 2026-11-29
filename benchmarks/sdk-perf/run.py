@@ -3,9 +3,12 @@
 
   run.py run [--out FILE] [--repeats N] [--scenarios a,b] [--quick]   this checkout
   run.py rev REV [same options]                                       any git revision
+  run.py compare BASE [HEAD] [same options]                           A/B, HEAD defaults to this checkout
 
 `rev` checks REV out in a reusable worktree, copies this harness into it and
 builds it there against REV's crates, so base and branch run the same harness.
+`compare` alternates base and head scenario by scenario, at least 3 repeats,
+and prints the comparison.
 """
 import argparse
 import datetime
@@ -77,58 +80,17 @@ def describe(checkout):
     return rev[:12] + ('-dirty' if dirty else '')
 
 
-def build(locked):
+def build(harness, locked):
     command = ['cargo', 'build', '--release'] + (['--locked'] if locked else [])
-    subprocess.run(command, cwd=HERE, check=True)
-    return HERE / 'target' / 'release' / 'rocky-sdk-perf'
+    subprocess.run(command, cwd=harness, check=True)
+    return harness / 'target' / 'release' / 'rocky-sdk-perf'
 
 
-def run(arguments):
-    binary = build(locked=not arguments.unlocked)
-    rev = arguments.rev or describe(REPOSITORY)
-    work = Path(arguments.work)
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
-    fixtures = {'small': (work / 'fixture-small', small), 'large': (work / 'fixture-large', large)}
-    selected = [entry for entry in MATRIX
-                if not arguments.scenarios or entry[0] in arguments.scenarios.split(',')]
-    out = Path(arguments.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open('a') as results:
-        results.write(json.dumps(environment(rev, work)) + '\n')
-    for size in sorted({size for _, size in selected}):
-        directory, rows = fixtures[size]
-        subprocess.run([binary, 'seed', '--dir', directory, '--rows', str(rows),
-                        '--seed', str(arguments.seed)], check=True)
-    flags = ['--quick'] if arguments.quick else []
-    if not arguments.no_drop_caches:
-        flags.append('--drop-caches')
-    failures = []
-    for repeat in range(1, arguments.repeats + 1):
-        for scenario, size in selected:
-            print(f'== run {repeat}/{arguments.repeats}: {scenario} ({size})', file=sys.stderr,
-                  flush=True)
-            with out.open('a') as results:
-                finished = subprocess.run([binary, 'run', '--scenario', scenario,
-                                           '--fixture', fixtures[size][0],
-                                           '--work', work / 'scenario',
-                                           '--seed', str(arguments.seed), '--run', str(repeat),
-                                           '--rev', rev, *flags], stdout=results)
-            if finished.returncode:
-                failures.append(f'{scenario} run {repeat}')
-    if not arguments.keep_fixtures:
-        shutil.rmtree(work, ignore_errors=True)
-    print(f'results appended to {out}', file=sys.stderr)
-    if failures:
-        raise SystemExit('failed: ' + ', '.join(failures))
-
-
-def rev(arguments):
-    sha = output('git', 'rev-parse', '--verify', f'{arguments.rev}^{{commit}}', cwd=REPOSITORY)
+def checkout(revision, worktrees):
+    sha = output('git', 'rev-parse', '--verify', f'{revision}^{{commit}}', cwd=REPOSITORY)
     if not sha:
-        raise SystemExit(f'unknown revision {arguments.rev}')
-    worktree = Path(arguments.worktrees) / sha[:12]
+        raise SystemExit(f'unknown revision {revision}')
+    worktree = Path(worktrees) / sha[:12]
     if not worktree.exists():
         worktree.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['git', 'worktree', 'add', '--detach', worktree, sha], cwd=REPOSITORY,
@@ -140,28 +102,121 @@ def rev(arguments):
         if target.is_dir():
             shutil.rmtree(target)
         (shutil.copytree if source.is_dir() else shutil.copy2)(source, target)
-    out = Path(arguments.out).resolve()
-    command = [sys.executable, harness / 'run.py', 'run', '--rev', sha[:12], '--out', out,
-               '--repeats', str(arguments.repeats), '--seed', str(arguments.seed),
-               '--work', arguments.work, '--unlocked']
-    for switch in ('quick', 'no_drop_caches', 'keep_fixtures'):
-        if getattr(arguments, switch):
-            command.append('--' + switch.replace('_', '-'))
-    if arguments.scenarios:
-        command += ['--scenarios', arguments.scenarios]
-    subprocess.run(command, check=True)
+    return sha[:12], harness
+
+
+class Side:
+    def __init__(self, rev, binary, work, out, arguments):
+        self.rev, self.binary, self.work, self.out = rev, binary, Path(work), Path(out)
+        small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
+        self.fixtures = {'small': (self.work / 'fixture-small', small),
+                         'large': (self.work / 'fixture-large', large)}
+
+    def seed(self, selected, arguments):
+        shutil.rmtree(self.work, ignore_errors=True)
+        self.work.mkdir(parents=True)
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        with self.out.open('a') as results:
+            results.write(json.dumps(environment(self.rev, self.work)) + '\n')
+        for size in sorted({size for _, size in selected}):
+            directory, rows = self.fixtures[size]
+            subprocess.run([self.binary, 'seed', '--dir', directory, '--rows', str(rows),
+                            '--seed', str(arguments.seed)], check=True)
+
+    def execute(self, scenario, size, repeat, arguments):
+        flags = ['--quick'] if arguments.quick else []
+        if not arguments.no_drop_caches:
+            flags.append('--drop-caches')
+        print(f'== run {repeat}/{arguments.repeats}: {scenario} ({size}) at {self.rev}',
+              file=sys.stderr, flush=True)
+        with self.out.open('a') as results:
+            finished = subprocess.run([self.binary, 'run', '--scenario', scenario,
+                                       '--fixture', self.fixtures[size][0],
+                                       '--work', self.work / 'scenario',
+                                       '--seed', str(arguments.seed), '--run', str(repeat),
+                                       '--rev', self.rev, *flags], stdout=results)
+        return None if finished.returncode == 0 else f'{scenario} run {repeat} at {self.rev}'
+
+    def clean(self, arguments):
+        if not arguments.keep_fixtures:
+            shutil.rmtree(self.work, ignore_errors=True)
+
+
+def selection(arguments):
+    return [entry for entry in MATRIX
+            if not arguments.scenarios or entry[0] in arguments.scenarios.split(',')]
+
+
+def measure(sides, arguments):
+    selected = selection(arguments)
+    for side in sides:
+        side.seed(selected, arguments)
+    failures = []
+    for repeat in range(1, arguments.repeats + 1):
+        for scenario, size in selected:
+            order = sides if repeat % 2 else sides[::-1]
+            failures += [failure for side in order
+                         if (failure := side.execute(scenario, size, repeat, arguments))]
+    for side in sides:
+        side.clean(arguments)
+        print(f'results appended to {side.out}', file=sys.stderr)
+    if failures:
+        raise SystemExit('failed: ' + ', '.join(failures))
+
+
+def this_checkout(arguments):
+    binary = build(HERE, locked=not arguments.unlocked)
+    return arguments.rev or describe(REPOSITORY), binary
+
+
+def run(arguments):
+    rev, binary = this_checkout(arguments)
+    measure([Side(rev, binary, arguments.work, arguments.out, arguments)], arguments)
+
+
+def rev(arguments):
+    rev, harness = checkout(arguments.rev, arguments.worktrees)
+    binary = build(harness, locked=False)
+    measure([Side(rev, binary, arguments.work, arguments.out, arguments)], arguments)
+
+
+def compare(arguments):
+    if arguments.repeats < 3:
+        raise SystemExit('compare needs --repeats 3 or more to estimate noise')
+    base_rev, base_harness = checkout(arguments.base, arguments.worktrees)
+    base_binary = build(base_harness, locked=False)
+    if arguments.head:
+        head_rev, head_harness = checkout(arguments.head, arguments.worktrees)
+        head_binary = build(head_harness, locked=False)
+    else:
+        head_rev, head_binary = this_checkout(arguments)
+    out = Path(arguments.out_dir)
+    stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
+    base = Side(base_rev, base_binary, Path(arguments.work) / 'base',
+                out / f'{stamp}-base-{base_rev}.jsonl', arguments)
+    head = Side(head_rev, head_binary, Path(arguments.work) / 'head',
+                out / f'{stamp}-head-{head_rev}.jsonl', arguments)
+    measure([base, head], arguments)
+    subprocess.run([sys.executable, HERE / 'summarize.py', 'compare', base.out, head.out],
+                   check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('run', 'rev'):
+    for name in ('run', 'rev', 'compare'):
         command = commands.add_parser(name)
         if name == 'rev':
             command.add_argument('rev')
+        if name == 'compare':
+            command.add_argument('base')
+            command.add_argument('head', nargs='?', default='')
+            command.add_argument('--out-dir', default=str(HERE / 'results' / 'compare'))
+        else:
+            command.add_argument('--out', default=str(HERE / 'results' / 'local.jsonl'))
+        if name != 'run':
             command.add_argument('--worktrees', default=str(CACHE / 'worktrees'))
-        command.add_argument('--out', default=str(HERE / 'results' / 'local.jsonl'))
         command.add_argument('--repeats', type=int, default=3)
         command.add_argument('--scenarios', default='')
         command.add_argument('--seed', type=int, default=1)
@@ -170,7 +225,7 @@ def main():
         command.add_argument('--quick', action='store_true')
         command.add_argument('--no-drop-caches', action='store_true')
         command.add_argument('--keep-fixtures', action='store_true')
-        if name == 'run':
+        if name != 'rev':
             command.add_argument('--rev', default='')
             command.add_argument('--unlocked', action='store_true')
         command.set_defaults(handler=globals()[name])

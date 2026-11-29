@@ -4,6 +4,7 @@ use std::{sync::LazyLock, time::Duration};
 
 const A_READ_THAT_WAITS_FOR_THE_DATABASE_THREAD_HANGS: Duration = Duration::from_secs(30);
 const ROWS_ACROSS_TWO_PAGES: i64 = 300;
+const PAGE: i64 = 256;
 
 fn schema() -> &'static Schema {
     static PARSED: LazyLock<Schema> = LazyLock::new(|| {
@@ -128,6 +129,77 @@ async fn a_read_beside_a_commit_sees_all_of_it_or_none_of_it() -> Result<(), Fai
         balances(&database).await?,
         [balance("000", -5), balance("001", 5)],
         "a read after the commit returned sees both of its updates"
+    );
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_in_flight_counts_until_it_ends_and_close_waits_for_it() -> Result<(), Failure> {
+    let directory = rocky_platform::fs::Scratch::new().await;
+    let database = Configuration::new(directory.path(), schema())?
+        .create()
+        .await?
+        .database;
+    insert_accounts(&database, 2).await?;
+    let reads = database.shared.reads.clone();
+    let (reached, release) = reads.hold_next_read();
+    let reader = database.clone();
+    let read = tokio::spawn(async move { balances(&reader).await });
+    reached.await?;
+    assert_eq!(
+        reads.in_flight(),
+        1,
+        "a spawned read stays counted while it runs, so teardown waits for it"
+    );
+    let closer = database.clone();
+    let closing = tokio::spawn(async move { closer.close().await });
+    release
+        .send(())
+        .map_err(|()| "the held read ended before its release")?;
+    let read = read.await?;
+    assert!(
+        read.as_ref()
+            .is_ok_and(|rows| *rows == [balance("000", 0), balance("001", 0)])
+            || read
+                .as_ref()
+                .is_err_and(|error| *error.kind() == crate::ErrorKind::Closed),
+        "{read:?}"
+    );
+    closing.await??;
+    assert_eq!(reads.in_flight(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_page_request_ends_its_statement_instead_of_skipping_the_page()
+-> Result<(), Failure> {
+    let directory = rocky_platform::fs::Scratch::new().await;
+    let database = Configuration::new(directory.path(), schema())?
+        .create()
+        .await?
+        .database;
+    insert_accounts(&database, 3 * PAGE).await?;
+    let mut rows = database
+        .query("SELECT key FROM accounts ORDER BY key", Vec::new())
+        .await?;
+    for _ in 0..PAGE {
+        rows.next().await?.ok_or("the first page ended early")?;
+    }
+    let reads = database.shared.reads.clone();
+    let (reached, release) = reads.hold_next_read();
+    tokio::select! {
+        biased;
+        reached = reached => reached?,
+        _ = rows.next() => return Err("a held page request was answered".into()),
+    }
+    release
+        .send(())
+        .map_err(|()| "the abandoned request ended before its release")?;
+    reads.finished().await;
+    assert!(
+        rows.next().await.is_err(),
+        "the statement whose page went undelivered is finished, so no page is skipped silently"
     );
     database.close().await?;
     Ok(())

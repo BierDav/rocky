@@ -22,20 +22,19 @@ impl Quarantine {
 }
 
 pub(super) fn quarantines(error: &Error) -> bool {
-    !retryable(error)
-        && !identity::receipts::semantic_refusal(error)
-        && !matches!(
+    !local_failure(error) && !identity::receipts::semantic_refusal(error)
+}
+pub(super) fn local_failure(error: &Error) -> bool {
+    retryable(error)
+        || matches!(
             error,
             Error::Io(_)
                 | Error::Storage(_)
                 | Error::Closed
                 | Error::Durability(_)
                 | Error::Rollback { .. }
+                | Error::InjectedFailure
         )
-        && !injected(error)
-}
-fn injected(error: &Error) -> bool {
-    matches!(error, Error::InjectedFailure)
 }
 
 impl<A: RowApplication> Inner<A> {

@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 pub(crate) mod fault;
 pub(crate) mod incarnation;
+mod reads;
 mod residence;
 
 /// A new database and the keys that own it, returned once.
@@ -97,15 +98,17 @@ struct Serving {
     input: mpsc::Receiver<Command>,
     cleanups: mpsc::UnboundedReceiver<Command>,
     predecessor: residence::Predecessor,
+    reads: Arc<reads::Reads>,
 }
 struct Senders {
     input: mpsc::Sender<Command>,
     cleanup: mpsc::UnboundedSender<Command>,
     handles: residence::Handles,
+    reads: Arc<reads::Reads>,
 }
 enum Command {
     Request(Box<crate::request::Request>),
-    #[cfg(all(test, feature = "qualification"))]
+    #[cfg(test)]
     BlockReactor(
         oneshot::Sender<()>,
         std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -119,12 +122,6 @@ enum Command {
         #[cfg(feature = "qualification")]
         queued: web_time::Instant,
         reply: oneshot::Sender<Result<Connection, Failure>>,
-    },
-    Query {
-        sql: String,
-        params: Vec<crate::SqlValue>,
-        shared: Arc<Shared>,
-        reply: oneshot::Sender<Result<(Page, Option<Connection>), Failure>>,
     },
     Sql {
         connection: u64,
@@ -184,6 +181,7 @@ struct Shared {
     budget: Semaphore,
     closed: AtomicBool,
     worker: Mutex<Option<Worker>>,
+    reads: Arc<reads::Reads>,
     _handles: residence::Handles,
 }
 impl Shared {
@@ -403,6 +401,7 @@ impl Database {
         let claimed = residence::claim(&setup.directory)?;
         let (input, receiver) = mpsc::channel(32);
         let (cleanup, cleanups) = mpsc::unbounded_channel();
+        let reads = Arc::new(reads::Reads::default());
         Ok((
             Serving {
                 setup,
@@ -410,12 +409,14 @@ impl Database {
                 input: receiver,
                 cleanups,
                 predecessor: claimed.predecessor,
+                reads: reads.clone(),
             },
             claimed.claim,
             Senders {
                 input,
                 cleanup,
                 handles: claimed.handles,
+                reads,
             },
         ))
     }
@@ -427,6 +428,7 @@ impl Database {
                 budget: Semaphore::new(ACTIVE_CALL_QUOTA),
                 closed: AtomicBool::new(false),
                 worker: Mutex::new(Some(worker)),
+                reads: senders.reads,
                 _handles: senders.handles,
             }),
             scope,
@@ -500,14 +502,22 @@ impl Database {
         sql: String,
         params: Vec<crate::SqlValue>,
     ) -> Result<(Page, Option<Connection>), Failure> {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(ServiceError::Closed("database").into());
+        }
+        let shared = self.shared.clone();
+        let read = |reader: reads::Reader| async move {
+            let (page, id) = reader
+                .registry
+                .query_once(reader.node.clone(), sql, params)
+                .await?;
+            Ok((page, id.map(|id| Connection::reading(shared, id))))
+        };
         self.shared
-            .request(|reply| Command::Query {
-                sql,
-                params,
-                shared: self.shared.clone(),
-                reply,
-            })
-            .await?
+            .reads
+            .read(read)
+            .await
+            .unwrap_or_else(|| Err(ServiceError::Closed("database").into()))
     }
     /// Whether a committed transaction applied or was dropped on replay, or `None` while unknown.
     pub async fn transaction_outcome(
@@ -574,6 +584,7 @@ impl Database {
         ahead: Arc<AtomicU64>,
     ) -> Result<Hosted, Failure> {
         let (mut serving, claim, senders) = Self::serving(configuration, install, None)?;
+        serving.reads.skew_with(ahead.clone());
         let (expose, exposed) = std::sync::mpsc::channel();
         serving.setup.expose = Some(expose);
         let (hello, greeting) = Hello::new();
@@ -611,6 +622,23 @@ impl Database {
     ) -> Result<Self, Failure> {
         Self::launch_in(configuration, install, None, Worker::local).await
     }
+    pub(crate) async fn hold_database_thread(
+        &self,
+    ) -> Result<std::sync::mpsc::Sender<()>, Failure> {
+        let (entered, held) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        self.shared
+            .input
+            .send(Command::BlockReactor(
+                entered,
+                std::sync::Mutex::new(released),
+            ))
+            .await
+            .map_err(|_| "the database thread is gone")?;
+        held.await
+            .map_err(|_| "the database thread never took the hold")?;
+        Ok(release)
+    }
     pub(crate) async fn crash(&self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         if let Some(Worker::Task(task)) = self.shared.worker.lock().await.take() {
@@ -625,8 +653,18 @@ pub(crate) struct Connection {
     id: u64,
     statements: AtomicU64,
     closed: AtomicBool,
+    reads_directly: bool,
 }
 impl Connection {
+    fn reading(shared: Arc<Shared>, id: u64) -> Self {
+        Self {
+            shared,
+            id,
+            statements: AtomicU64::new(2),
+            closed: AtomicBool::new(false),
+            reads_directly: true,
+        }
+    }
     #[cfg(feature = "qualification")]
     pub(crate) fn measurement_id(&self) -> u64 {
         self.id
@@ -639,6 +677,21 @@ impl Connection {
             return Err(crate::Error::closed("the connection is closed"));
         }
         let connection = self.id;
+        if self.reads_directly {
+            let read = |reader: reads::Reader| async move {
+                let state = reader
+                    .registry
+                    .get(connection)
+                    .map_err(crate::Error::failed)?;
+                connection::serve(state, call).await
+            };
+            return self
+                .shared
+                .reads
+                .read(read)
+                .await
+                .unwrap_or_else(|| Err(ServiceError::Closed("database").into()));
+        }
         self.shared
             .request(|reply| Command::Sql {
                 connection,
@@ -1103,6 +1156,11 @@ fn serve_on_thread(serving: Serving, hello: &Hello) {
             .thread_stack_size(rocky_platform::task::THREAD_STACK)
             .enable_all()
             .build()?;
+        let home = {
+            let _in_runtime = runtime.enter();
+            rocky_platform::task::Home::current()
+        };
+        serving.reads.run_on(home);
         let local = tokio::task::LocalSet::new();
         runtime.block_on(local.run_until(run(serving, hello)))
     })();
@@ -1125,6 +1183,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         mut input,
         mut cleanups,
         predecessor,
+        reads,
     } = serving;
     let directory = setup.directory.clone();
     predecessor.departed(&directory).await?;
@@ -1339,6 +1398,8 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         None => false,
     };
     node.observe_status_before_writes().await;
+    let connections = Arc::new(connection::Registry::default());
+    reads.serve(&node, &connections);
     if hello.send(Ok(scope)).is_err() {
         let abandoned: Failure = "database opener abandoned".into();
         let created_root_undelivered = fresh && matches!(setup.install, Install::Create { .. });
@@ -1364,7 +1425,6 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         node.first_pull.send_replace(true);
     }
     let budget = Arc::new(Semaphore::new(ACTIVE_CALL_QUOTA));
-    let connections = Arc::new(connection::Registry::default());
     let mut tasks = rocky_platform::task::JoinSet::new();
     let mut shutdown = None;
     let settling = crate::reactor::spawn_local("settle_commits", settle_commits(replica.clone()));
@@ -1377,7 +1437,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         };
         let node = node.clone();
         match command {
-            #[cfg(all(test, feature = "qualification"))]
+            #[cfg(test)]
             Command::BlockReactor(entered, resume) => {
                 crate::reactor::spawn_in(&mut tasks, "test_blocking", async move {
                     let _ = entered.send(());
@@ -1409,30 +1469,6 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 shutdown = Some(reply);
                 break;
             }
-            Command::Query {
-                sql,
-                params,
-                shared,
-                reply,
-            } => {
-                let connections = connections.clone();
-                crate::reactor::spawn_in(&mut tasks, "query", async move {
-                    let result = connections.query_once(node, sql, params).await.map(
-                        |(page, connection)| {
-                            let connection = connection.map(|id| Connection {
-                                shared,
-                                id,
-                                statements: AtomicU64::new(2),
-                                closed: AtomicBool::new(false),
-                            });
-                            (page, connection)
-                        },
-                    );
-                    if let Err(Ok((_, Some(unread_connection)))) = reply.send(result) {
-                        drop(unread_connection);
-                    }
-                });
-            }
             Command::Connect {
                 options,
                 shared,
@@ -1452,6 +1488,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                             id,
                             statements: AtomicU64::new(1),
                             closed: AtomicBool::new(false),
+                            reads_directly: false,
                         });
                     #[cfg(feature = "qualification")]
                     if let Ok(connection) = &result {
@@ -1560,12 +1597,13 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         }
         while tasks.try_join_next().is_some() {}
     }
+    reads.stop();
     pause::at(&directory, pause::Point::Teardown).await;
     for background in std::iter::once(recovering).chain(bootstrapping) {
         background.abort();
         let _ = background.await;
     }
-    end_users_of_file(&node, &connections, &mut tasks).await;
+    end_users_of_file(&node, &connections, &reads, &mut tasks).await;
     let purge = node.lifecycle.lock().await.purge_on_close();
     let released = Arc::into_inner(node).is_some();
     settling.abort();
@@ -1589,12 +1627,14 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
 async fn end_users_of_file(
     node: &Node,
     connections: &connection::Registry,
+    reads: &reads::Reads,
     tasks: &mut rocky_platform::task::JoinSet<()>,
 ) {
     node.end_waits();
     connections.close(None);
     node.detach().await;
     while tasks.join_next().await.is_some() {}
+    reads.finished().await;
     node.detach().await;
     node.background.finish().await;
 }
@@ -1715,6 +1755,8 @@ async fn discard(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod driver_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod read_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1963,6 +2005,7 @@ mod tests {
             budget: Semaphore::new(1),
             closed: AtomicBool::new(false),
             worker: Mutex::new(None),
+            reads: Arc::default(),
             _handles: residence::claim(Path::new("unread-connection-reply"))?.handles,
         });
         let connection = Connection {
@@ -1970,6 +2013,7 @@ mod tests {
             id: 7,
             statements: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            reads_directly: false,
         };
         let (reply, unread) = oneshot::channel::<Result<Connection, Failure>>();
         assert!(reply.send(Ok(connection)).is_ok());

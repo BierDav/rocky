@@ -121,9 +121,8 @@ impl<A: RowApplication> Inner<A> {
                 .map_or(first_unsealed, |runs| runs.through(first_unsealed));
             let reach = match first_unaccounted.checked_sub(1) {
                 Some(last) if first_unaccounted > first_unsealed => self
-                    .before_open_transaction(&open, author, mark.min(last))
+                    .before_open_transaction(&open, author, first_unsealed..=mark.min(last))
                     .await?
-                    .filter(|reach| *reach >= first_unsealed)
                     .or(sealed),
                 _ => sealed,
             };
@@ -164,7 +163,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(continued)
     }
-    async fn pending_scopes(&self, domain: Scope) -> Result<Vec<Vec<u8>>, Error> {
+    async fn pending_scopes(&self, domain: Scope) -> Result<Vec<PendingScope>, Error> {
         let mut pending = Vec::new();
         for row in rows(
             &self.conn,
@@ -175,8 +174,12 @@ impl<A: RowApplication> Inner<A> {
             let [SqlValue::Blob(bytes)] = row.as_slice() else {
                 return Err(Error::Corrupt("pending position scope".into()));
             };
-            if decode::<ResourceScope>(bytes)?.domain == domain {
-                pending.push(bytes.clone());
+            let scope: ResourceScope = decode(bytes)?;
+            if scope.domain == domain {
+                pending.push(PendingScope {
+                    encoded: bytes.clone(),
+                    keyed: self.opening_keys().any(|key| key.scope == scope),
+                });
             }
         }
         Ok(pending)
@@ -185,11 +188,12 @@ impl<A: RowApplication> Inner<A> {
         &self,
         open: &OpenMembers,
         author: WriterId,
-        mut reach: u64,
+        unsealed: std::ops::RangeInclusive<u64>,
     ) -> Result<Option<u64>, Error> {
+        let (first_unsealed, mut reach) = unsealed.into_inner();
         loop {
             let mut behind = Vec::new();
-            for sequence in (0..=reach).rev().take(MAX_BUNDLE_FRAMES) {
+            for sequence in (first_unsealed..=reach).rev().take(MAX_BUNDLE_FRAMES) {
                 let membership = match open.replayed.get(&(author, sequence)) {
                     Some(membership) => *membership,
                     None => {
@@ -203,17 +207,15 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
             match open_transaction_start(reach, &behind) {
-                Some(start) => match start.checked_sub(1) {
-                    Some(before) => reach = before,
-                    None => return Ok(None),
-                },
+                Some(start) if start > first_unsealed => reach = start - 1,
+                Some(_) => return Ok(None),
                 None => return Ok(Some(reach)),
             }
         }
     }
     async fn pending_membership(
         &self,
-        pending: &[Vec<u8>],
+        pending: &[PendingScope],
         author: WriterId,
         sequence: u64,
     ) -> Result<Membership, Error> {
@@ -225,7 +227,7 @@ impl<A: RowApplication> Inner<A> {
                     .query(
                         "SELECT hash FROM secure_position_sources WHERE scope=? AND author=? AND sequence=? AND kind=0 AND pending=1",
                         bindings(vec![
-                            SqlValue::Blob(scope.clone()),
+                            SqlValue::Blob(scope.encoded.clone()),
                             writer_value(author),
                             SqlValue::Integer(sequence),
                         ]),
@@ -239,13 +241,21 @@ impl<A: RowApplication> Inner<A> {
             let [SqlValue::Blob(hash)] = row.as_slice() else {
                 return Err(Error::Corrupt("pending position".into()));
             };
+            if !scope.keyed {
+                return Ok(Membership::Unreadable);
+            }
             let Some(frame) = self.frame(checkpoint::hash_of(hash)?).await? else {
-                return Ok(Membership::Boundary);
-            };
-            let Ok(payload) = self.row_payload(&frame) else {
                 return Ok(Membership::Unreadable);
             };
-            return Ok(payload
+            let extension = &frame.operation_ref()?.header.extensions;
+            if self
+                .opening_key(extension.scope, extension.generation)
+                .is_none()
+            {
+                return Ok(Membership::Unreadable);
+            }
+            return Ok(self
+                .row_payload(&frame)?
                 .membership()
                 .filter(|membership| membership.members.len() > 1)
                 .map_or(Membership::Boundary, |membership| Membership::Member {
@@ -372,7 +382,11 @@ impl<A: RowApplication> Inner<A> {
 
 struct OpenMembers {
     replayed: BTreeMap<(WriterId, u64), Membership>,
-    pending_scopes: Vec<Vec<u8>>,
+    pending_scopes: Vec<PendingScope>,
+}
+struct PendingScope {
+    encoded: Vec<u8>,
+    keyed: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Membership {

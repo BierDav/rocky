@@ -144,6 +144,103 @@ async fn a_seal_frontier_ends_before_a_transaction_whose_later_member_has_not_ar
     );
 }
 
+async fn hold_tag_partitions(lineage: &Lineage, replica: &Replica, labels: &[&str]) {
+    for (index, label) in labels.iter().enumerate() {
+        let (scope, tuple) = lineage.tag_partition(label);
+        replica
+            .register_partition(scope, tuple, crate::tests::PARTITION_NAME)
+            .await
+            .unwrap();
+        replica
+            .install_key(KeyMaterial::new(scope, 1, [60 + index as u8; 32]))
+            .await
+            .unwrap();
+    }
+}
+
+async fn an_item_and_two_tag_partitions(replica: &Replica, labels: &[&str]) {
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    identity_insert(
+        &sql,
+        "INSERT INTO items(key,title) VALUES(?,?)",
+        vec![text("x"), text("bundled")],
+    )
+    .await
+    .unwrap();
+    for label in labels {
+        let id = sql.next_id_partition("tags", &[text(label)]).await.unwrap();
+        sql.run(
+            "INSERT INTO tags(label,key,id) VALUES(?,'t',?)",
+            vec![text(label), id.sql()],
+        )
+        .await
+        .unwrap();
+    }
+    sql.run("COMMIT", vec![]).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_first() {
+    let mut lineage = Lineage::new();
+    lineage.partitioned = true;
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 2] = std::array::from_fn(|_| PrivateKey::new());
+    let labels = ["a", "b"];
+    let mut scopes = vec![lineage.scope("items")];
+    scopes.extend(labels.map(|label| lineage.tag_partition(label).0));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    hold_tag_partitions(&lineage, &a, &labels).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "base", "first").await;
+    an_item_and_two_tag_partitions(&a, &labels).await;
+    let p = open(&lineage, &dir, "p", &keys[1]).await;
+    hold_tag_partitions(&lineage, &p, &labels).await;
+    exchange_graphs(&a, &p, lineage.domain).await;
+    p.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let sequence = |frame: &crate::EncryptedFrame| {
+        frame
+            .operation_ref()
+            .unwrap()
+            .header
+            .extensions
+            .author_sequence
+    };
+    let mut frames = Vec::new();
+    for scope in &scopes {
+        frames.extend(frames_of(&lineage, &a, &p, &keys[1], *scope).await);
+    }
+    frames.sort_by_key(sequence);
+    let [base, first, middle, _last] = &frames[..4] else {
+        unreachable!("a base row and a three-member transaction")
+    };
+    assert_eq!(sequence(base) + 1, sequence(first));
+    assert_eq!(sequence(first) + 1, sequence(middle));
+    let keyless = middle.scope().unwrap();
+    p.inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .config
+        .keys
+        .retain(|key| key.scope != keyless);
+    let author = crate::writer::writer(&base.operation_ref().unwrap().header.public_key);
+    for status in p
+        .receive_all(vec![base.clone(), first.clone(), middle.clone()])
+        .await
+    {
+        status.unwrap();
+    }
+    let frontier = p.seal_frontier(lineage.domain, false).await.unwrap();
+    assert_eq!(
+        frontier
+            .iter()
+            .find(|mark| mark.author == author)
+            .map(|mark| mark.sequence),
+        Some(sequence(base)),
+        "a seal through the unreadable middle member would split the transaction: {frontier:?}"
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_open_transaction_behind_a_compacted_seal_still_publishes_its_outcome() {
     let lineage = Lineage::new();

@@ -132,6 +132,63 @@ impl<A: RowApplication> Inner<A> {
             .find(|known| known.seal == seal)
             .map(|known| known.depth))
     }
+    async fn finalized_row(
+        &self,
+        sql: &str,
+        values: Vec<SqlValue>,
+    ) -> Result<Option<(i64, Commitment)>, Error> {
+        match collect_rows(self.conn.query(sql, bindings(values)).await?)
+            .await?
+            .first()
+            .map(Vec::as_slice)
+        {
+            Some([SqlValue::Integer(depth), SqlValue::Blob(seal)]) => {
+                Ok(Some((*depth, checkpoint::row_of(seal)?)))
+            }
+            None => Ok(None),
+            _ => Err(Error::Corrupt("finalized seal".into())),
+        }
+    }
+    pub(super) async fn finalized_seal_at(
+        &self,
+        domain: Scope,
+        depth: i64,
+    ) -> Result<Option<Commitment>, Error> {
+        let blob = SqlValue::Blob(encode(&domain)?);
+        if let Some((_, seal)) = self
+            .finalized_row(
+                "SELECT depth,seal FROM secure_finalized WHERE domain=? AND depth=?",
+                vec![blob.clone(), SqlValue::Integer(depth)],
+            )
+            .await?
+        {
+            return Ok(Some(seal));
+        }
+        let Some((oldest, seal)) = self
+            .finalized_row(
+                "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth LIMIT 1",
+                vec![blob],
+            )
+            .await?
+            .filter(|(oldest, _)| *oldest > depth)
+        else {
+            return Ok(None);
+        };
+        let Some(at) = self.path_index(domain, seal)? else {
+            return Ok(None);
+        };
+        let Some(index) = oldest
+            .checked_sub(depth)
+            .and_then(|behind| usize::try_from(behind).ok())
+            .and_then(|behind| at.checked_sub(behind))
+        else {
+            return Ok(None);
+        };
+        self.path_seals(domain)?
+            .get(index)
+            .map(|seal| seal.id().map_err(credential))
+            .transpose()
+    }
     async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
         let records = collect_rows(
             self.conn

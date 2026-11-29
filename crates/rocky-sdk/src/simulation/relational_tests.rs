@@ -1012,4 +1012,28 @@ mod regressions {
         )
         .await
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seal_ends_before_a_transaction_its_sealer_holds_only_part_of() -> Result<(), Failure>
+    {
+        holds_at(
+            185183,
+            soak_at(185183, Wall::Moving),
+            vec![
+                InviteTo(0, 2, "l0".into()),
+                Change(
+                    2,
+                    Change::Pair {
+                        list: "l0".into(),
+                        code: 1,
+                        name: 1,
+                        points: 5,
+                    },
+                ),
+                Restart(0),
+                Seal(0),
+            ],
+        )
+        .await
+    }
 }

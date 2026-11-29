@@ -60,16 +60,8 @@ async fn partial(replica: &Replica, full: &Replica, scope: ResourceScope) {
         .unwrap();
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_base_at_a_seal_that_left_a_member_open_converges_at_the_next_seal() {
-    let lineage = Lineage::new();
-    let dir = Scratch::new().await;
-    let keys: [PrivateKey; 4] = std::array::from_fn(|_| PrivateKey::new());
-    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
-    let a = open(&lineage, &dir, "a", &keys[0]).await;
-    follow_main(&lineage, &a).await;
-    insert(&a, "base", "first").await;
-    let sql = session(&a).await;
+async fn item_and_tag(replica: &Replica) -> Commitment {
+    let sql = session(replica).await;
     sql.run("BEGIN", vec![]).await.unwrap();
     identity_insert(
         &sql,
@@ -92,7 +84,76 @@ async fn a_base_at_a_seal_that_left_a_member_open_converges_at_the_next_seal() {
         .committed
         .expect("a replicated commit")
         .handle;
-    let bundle = a.transaction_of(handle);
+    replica.transaction_of(handle)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_frontier_ends_before_a_transaction_whose_later_member_has_not_arrived() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 2] = std::array::from_fn(|_| PrivateKey::new());
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "base", "first").await;
+    item_and_tag(&a).await;
+    let p = open(&lineage, &dir, "p", &keys[1]).await;
+    exchange_graphs(&a, &p, lineage.domain).await;
+    p.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let item_frames = frames_of(&lineage, &a, &p, &keys[1], items).await;
+    let tag_frames = frames_of(&lineage, &a, &p, &keys[1], tags).await;
+    let sequence = |frame: &crate::EncryptedFrame| {
+        frame
+            .operation_ref()
+            .unwrap()
+            .header
+            .extensions
+            .author_sequence
+    };
+    let base = &item_frames[0];
+    let (first, later) = match sequence(&item_frames[1]) < sequence(&tag_frames[0]) {
+        true => (&item_frames[1], &tag_frames[0]),
+        false => (&tag_frames[0], &item_frames[1]),
+    };
+    assert_eq!(sequence(first), sequence(base) + 1);
+    assert_eq!(sequence(later), sequence(first) + 1);
+    let author = crate::writer::writer(&base.operation_ref().unwrap().header.public_key);
+    let reach = |frontier: &[rocky_credentials::AuthorMark]| {
+        frontier
+            .iter()
+            .find(|mark| mark.author == author)
+            .map(|mark| mark.sequence)
+    };
+    for status in p.receive_all(vec![base.clone(), first.clone()]).await {
+        status.unwrap();
+    }
+    let frontier = p.seal_frontier(lineage.domain, false).await.unwrap();
+    assert_eq!(
+        reach(&frontier),
+        Some(sequence(base)),
+        "a seal through the first member alone would split the transaction"
+    );
+
+    for status in p.receive_all(vec![later.clone()]).await {
+        status.unwrap();
+    }
+    let frontier = p.seal_frontier(lineage.domain, false).await.unwrap();
+    assert!(
+        reach(&frontier) >= Some(sequence(later)),
+        "with every member held the seal covers the transaction: {frontier:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_base_at_a_seal_that_left_a_member_open_converges_at_the_next_seal() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 4] = std::array::from_fn(|_| PrivateKey::new());
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "base", "first").await;
+    let bundle = item_and_tag(&a).await;
     let p = open(&lineage, &dir, "p", &keys[1]).await;
     exchange_graphs(&a, &p, lineage.domain).await;
 

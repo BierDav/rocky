@@ -130,6 +130,7 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
             run: u32::try_from(arguments.number("run", 1)?)?,
+            process: scenario.into(),
         },
         fixture: Fixture::load(Path::new(arguments.required("fixture")?))?,
         work: work.clone(),

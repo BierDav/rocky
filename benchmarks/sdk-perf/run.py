@@ -81,9 +81,22 @@ def describe(checkout):
 
 
 def build(harness, locked):
-    command = ['cargo', 'build', '--release'] + (['--locked'] if locked else [])
-    subprocess.run(command, cwd=harness, check=True)
-    return harness / 'target' / 'release' / 'rocky-sdk-perf'
+    attempts = [['--locked']] if locked else [['--locked'], []]
+    for flags in attempts:
+        finished = subprocess.run(['cargo', 'build', '--release', '--message-format=json-render-diagnostics',
+                                   *flags], cwd=harness, stdout=subprocess.PIPE, text=True)
+        if finished.returncode == 0:
+            break
+        if flags:
+            print('Cargo.lock does not fit this revision; re-resolving it', file=sys.stderr)
+    else:
+        raise SystemExit(f'build failed in {harness}')
+    executables = [message['executable'] for message in map(json.loads, finished.stdout.splitlines())
+                   if message.get('reason') == 'compiler-artifact' and message.get('executable')
+                   and message['target']['name'] == 'rocky-sdk-perf']
+    if not executables:
+        raise SystemExit(f'cargo reported no rocky-sdk-perf executable in {harness}')
+    return Path(executables[-1]), 'locked' if flags else 're-resolved'
 
 
 def checkout(revision, worktrees):
@@ -95,6 +108,12 @@ def checkout(revision, worktrees):
         worktree.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['git', 'worktree', 'add', '--detach', worktree, sha], cwd=REPOSITORY,
                        check=True)
+    if output('git', 'rev-parse', 'HEAD', cwd=worktree) != sha:
+        subprocess.run(['git', 'checkout', '--quiet', '--detach', sha], cwd=worktree, check=True)
+    dirty = output('git', 'status', '--porcelain', '--', '.', ':!benchmarks/sdk-perf', cwd=worktree)
+    if output('git', 'rev-parse', 'HEAD', cwd=worktree) != sha or dirty:
+        raise SystemExit(f'{worktree} is not a clean checkout of {sha}; remove it with '
+                         f'git worktree remove --force {worktree}')
     harness = worktree / 'benchmarks' / 'sdk-perf'
     harness.mkdir(parents=True, exist_ok=True)
     for name in ('Cargo.toml', 'Cargo.lock', 'run.py', 'summarize.py', 'src'):
@@ -106,8 +125,10 @@ def checkout(revision, worktrees):
 
 
 class Side:
-    def __init__(self, rev, binary, work, out, arguments):
-        self.rev, self.binary, self.work, self.out = rev, binary, Path(work), Path(out)
+    def __init__(self, rev, build, work, out, arguments):
+        (self.binary, self.lock), self.rev, self.work, self.out = build, rev, Path(work), Path(out)
+        if self.out.exists() and not arguments.append:
+            raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
         small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
         self.fixtures = {'small': (self.work / 'fixture-small', small),
                          'large': (self.work / 'fixture-large', large)}
@@ -117,7 +138,8 @@ class Side:
         self.work.mkdir(parents=True)
         self.out.parent.mkdir(parents=True, exist_ok=True)
         with self.out.open('a') as results:
-            results.write(json.dumps(environment(self.rev, self.work)) + '\n')
+            results.write(json.dumps({**environment(self.rev, self.work),
+                                      'cargo_lock': self.lock}) + '\n')
         for size in sorted({size for _, size in selected}):
             directory, rows = self.fixtures[size]
             subprocess.run([self.binary, 'seed', '--dir', directory, '--rows', str(rows),
@@ -165,36 +187,35 @@ def measure(sides, arguments):
 
 
 def this_checkout(arguments):
-    binary = build(HERE, locked=not arguments.unlocked)
-    return arguments.rev or describe(REPOSITORY), binary
+    return arguments.rev or describe(REPOSITORY), build(HERE, locked=not arguments.unlocked)
 
 
 def run(arguments):
-    rev, binary = this_checkout(arguments)
-    measure([Side(rev, binary, arguments.work, arguments.out, arguments)], arguments)
+    rev, built = this_checkout(arguments)
+    measure([Side(rev, built, arguments.work, arguments.out, arguments)], arguments)
 
 
 def rev(arguments):
     rev, harness = checkout(arguments.rev, arguments.worktrees)
-    binary = build(harness, locked=False)
-    measure([Side(rev, binary, arguments.work, arguments.out, arguments)], arguments)
+    measure([Side(rev, build(harness, locked=False), arguments.work, arguments.out, arguments)],
+            arguments)
 
 
 def compare(arguments):
     if arguments.repeats < 3:
         raise SystemExit('compare needs --repeats 3 or more to estimate noise')
     base_rev, base_harness = checkout(arguments.base, arguments.worktrees)
-    base_binary = build(base_harness, locked=False)
+    base_build = build(base_harness, locked=False)
     if arguments.head:
         head_rev, head_harness = checkout(arguments.head, arguments.worktrees)
-        head_binary = build(head_harness, locked=False)
+        head_build = build(head_harness, locked=False)
     else:
-        head_rev, head_binary = this_checkout(arguments)
+        head_rev, head_build = this_checkout(arguments)
     out = Path(arguments.out_dir)
     stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
-    base = Side(base_rev, base_binary, Path(arguments.work) / 'base',
+    base = Side(base_rev, base_build, Path(arguments.work) / 'base',
                 out / f'{stamp}-base-{base_rev}.jsonl', arguments)
-    head = Side(head_rev, head_binary, Path(arguments.work) / 'head',
+    head = Side(head_rev, head_build, Path(arguments.work) / 'head',
                 out / f'{stamp}-head-{head_rev}.jsonl', arguments)
     measure([base, head], arguments)
     subprocess.run([sys.executable, HERE / 'summarize.py', 'compare', base.out, head.out],
@@ -213,8 +234,11 @@ def main():
             command.add_argument('base')
             command.add_argument('head', nargs='?', default='')
             command.add_argument('--out-dir', default=str(HERE / 'results' / 'compare'))
+            command.set_defaults(append=False)
         else:
-            command.add_argument('--out', default=str(HERE / 'results' / 'local.jsonl'))
+            command.add_argument('--out', default=str(
+                HERE / 'results' / f"local-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.jsonl"))
+            command.add_argument('--append', action='store_true')
         if name != 'run':
             command.add_argument('--worktrees', default=str(CACHE / 'worktrees'))
         command.add_argument('--repeats', type=int, default=3)

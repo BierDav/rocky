@@ -35,7 +35,7 @@ impl Default for Queries {
 pub(super) struct ReadAccess {
     authority: u64,
     status: SessionStatus,
-    state: std::sync::RwLock<Result<ReadState, Error>>,
+    state: std::sync::RwLock<Result<Arc<ReadState>, Error>>,
     pub(super) host: Arc<CursorHost>,
     current: Arc<AtomicU64>,
 }
@@ -52,27 +52,12 @@ impl ReadAccess {
             && self.authority == authority
             && now().is_ok_and(|time| time < expires)
     }
-    fn snapshot(&self) -> Result<ReadState, Error> {
+    fn snapshot(&self) -> Result<Arc<ReadState>, Error> {
         if !self.current(self.authority, self.status.expires) {
             return Err(Error::Sql(SqlError::AuthorityChanged));
         }
         let state = self.state.read().map_err(|_| Error::Closed)?;
-        state.as_ref().map(Clone::clone).map_err(group::shared)
-    }
-}
-impl Clone for ReadState {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            epoch: self.epoch,
-            views: self.views.clone(),
-            rules: self.rules.clone(),
-            unavailable: self
-                .unavailable
-                .iter()
-                .map(|(name, error)| (name.clone(), group::shared(error)))
-                .collect(),
-        }
+        state.as_ref().map(Arc::clone).map_err(group::shared)
     }
 }
 impl ReadState {
@@ -94,7 +79,7 @@ impl ReadState {
     }
 }
 impl<A: RowApplication> Inner<A> {
-    async fn read_state(&self, status: &SessionStatus) -> Result<ReadState, Error> {
+    async fn read_state(&self, status: &SessionStatus) -> Result<Arc<ReadState>, Error> {
         let mut unavailable = BTreeMap::new();
         let views = match &self.workspace.typed {
             Some(typed) => {
@@ -124,13 +109,13 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .ok_or_else(|| Error::Corrupt("read epoch missing".into()))?
             .get::<i64>(0)? as u64;
-        Ok(ReadState {
+        Ok(Arc::new(ReadState {
             path: self.path().to_path_buf(),
             epoch,
             views,
             rules: self.partition_rules(None, status).await?,
             unavailable,
-        })
+        }))
     }
     pub(super) async fn register_reader(
         &self,
@@ -392,41 +377,65 @@ impl<A: RowApplication> SecureSql<A> {
         params: Vec<SqlValue>,
         limits: CursorLimits,
     ) -> Result<SnapshotCursor, Error> {
-        let open = async || {
-            let readiness = self.reads.snapshot()?;
-            let checked = readiness.statement(sql, &params)?;
-            let analyzed = self.read_statement(&checked.sql)?;
-            self.open_cursor(analyzed.sql, checked.params, &analyzed.tables, limits)
-                .await
-        };
-        self.current_read(open).await
-    }
-    async fn current_read(
-        &self,
-        mut open: impl AsyncFnMut() -> Result<SnapshotCursor, Error>,
-    ) -> Result<SnapshotCursor, Error> {
-        for _ in 0..READ_ATTEMPTS {
-            match open().await {
-                Err(Error::Conflict) => {
-                    drop(
-                        self.session
-                            .replica
-                            .inner
-                            .lock(crate::replica::Class::Interactive)
-                            .await,
-                    );
+        let mut conflicts = 0;
+        loop {
+            match self.open_statement(sql, &params, limits).await {
+                Err(Error::Conflict) if conflicts < READ_ATTEMPTS => {
+                    conflicts += 1;
+                    self.wait_out_conflict().await;
                 }
                 result => return result,
             }
         }
-        open().await
+    }
+    async fn open_statement(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: CursorLimits,
+    ) -> Result<SnapshotCursor, Error> {
+        let readiness = self.reads.snapshot()?;
+        let checked = readiness.statement(sql, params)?;
+        let analyzed = self.read_statement(&checked.sql)?;
+        self.open_cursor(
+            &readiness,
+            analyzed.sql,
+            checked.params,
+            &analyzed.tables,
+            limits,
+        )
+        .await
+    }
+    async fn wait_out_conflict(&self) {
+        drop(
+            self.session
+                .replica
+                .inner
+                .lock(crate::replica::Class::Interactive)
+                .await,
+        );
     }
     pub async fn snapshot(&self, limits: CursorLimits) -> Result<SnapshotCursor, Error> {
-        self.current_read(async || {
-            self.open_cursor("SELECT 1".into(), Vec::new(), &BTreeSet::new(), limits)
+        let mut conflicts = 0;
+        loop {
+            let readiness = self.reads.snapshot()?;
+            match self
+                .open_cursor(
+                    &readiness,
+                    "SELECT 1".into(),
+                    Vec::new(),
+                    &BTreeSet::new(),
+                    limits,
+                )
                 .await
-        })
-        .await
+            {
+                Err(Error::Conflict) if conflicts < READ_ATTEMPTS => {
+                    conflicts += 1;
+                    self.wait_out_conflict().await;
+                }
+                result => return result,
+            }
+        }
     }
     pub async fn snapshot_rows(
         &self,
@@ -454,12 +463,12 @@ impl<A: RowApplication> SecureSql<A> {
     }
     async fn open_cursor(
         &self,
+        readiness: &ReadState,
         sql: String,
         params: Vec<SqlValue>,
         tables: &BTreeSet<String>,
         limits: CursorLimits,
     ) -> Result<SnapshotCursor, Error> {
-        let readiness = self.reads.snapshot()?;
         readiness.available(tables)?;
         let plan = {
             let authority = self.reads.current.clone();
@@ -471,7 +480,7 @@ impl<A: RowApplication> SecureSql<A> {
                 .map(|table| table.physical.clone())
                 .collect();
             CursorPlan {
-                path: readiness.path,
+                path: readiness.path.clone(),
                 epoch: Some((
                     "SELECT epoch FROM secure_read_epoch WHERE id=1".into(),
                     readiness.epoch,

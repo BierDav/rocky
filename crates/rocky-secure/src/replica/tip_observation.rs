@@ -193,7 +193,7 @@ impl<A: RowApplication> Inner<A> {
         let (first_unsealed, mut reach) = unsealed.into_inner();
         loop {
             let mut behind = Vec::new();
-            for sequence in (first_unsealed..=reach).rev().take(MAX_BUNDLE_FRAMES) {
+            for sequence in (0..=reach).rev().take(MAX_BUNDLE_FRAMES) {
                 let membership = match open.replayed.get(&(author, sequence)) {
                     Some(membership) => *membership,
                     None => {
@@ -254,8 +254,12 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Membership::Unreadable);
             }
-            return Ok(self
-                .row_payload(&frame)?
+            let payload = match self.row_payload(&frame) {
+                Ok(payload) => payload,
+                Err(error) if quarantine::local_failure(&error) => return Err(error),
+                Err(_) => return Ok(Membership::Unreadable),
+            };
+            return Ok(payload
                 .membership()
                 .filter(|membership| membership.members.len() > 1)
                 .map_or(Membership::Boundary, |membership| Membership::Member {

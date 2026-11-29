@@ -9,7 +9,9 @@ const BINDING_VERSION: u8 = 6;
 #[serde(deny_unknown_fields)]
 pub struct AuthorBinding {
     version: u8,
+    #[serde(with = "crate::decoded_public_key")]
     issuer: PublicKey,
+    #[serde(with = "crate::decoded_public_key")]
     subject: PublicKey,
     kind: PrincipalKind,
     #[serde(with = "rocky_core::byte_arrays::each")]

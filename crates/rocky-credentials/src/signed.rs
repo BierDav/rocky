@@ -435,6 +435,7 @@ impl SignedManifest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capability {
+    #[serde(with = "crate::decoded_public_key")]
     pub subject: PublicKey,
     pub kind: PrincipalKind,
     pub grants: Vec<ResourceGrant>,
@@ -452,6 +453,7 @@ const CAPABILITY_LABEL: &str = "rocky.capability.v3";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedCapability {
     pub author_binding: crate::AuthorBinding,
+    #[serde(with = "crate::decoded_public_key")]
     pub issuer: PublicKey,
     pub capability: Capability,
     attestation: Attestation,

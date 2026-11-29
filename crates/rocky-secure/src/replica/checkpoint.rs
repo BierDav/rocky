@@ -95,6 +95,7 @@ pub const MAX_CHECKPOINT_LOGS: usize = 256;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IdentityMark {
     pub author: WriterId,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub signer: PublicKey,
     pub sequence: u64,
 }
@@ -103,6 +104,7 @@ pub struct IdentityMark {
 #[serde(deny_unknown_fields)]
 pub struct CoveredMark {
     pub author: WriterId,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub signer: PublicKey,
     pub sequence: u64,
     pub own: u64,
@@ -126,6 +128,7 @@ impl CoveredMark {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogPosition {
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub author: PublicKey,
     pub sequence: u64,
     pub hash: Hash,
@@ -292,6 +295,7 @@ impl CheckpointStatement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedCheckpoint {
     pub statement: CheckpointStatement,
+    #[serde(with = "rocky_credentials::decoded_public_key")]
     node: PublicKey,
     credentials: CredentialChain,
     signature: Signature,

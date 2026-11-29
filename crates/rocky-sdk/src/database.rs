@@ -746,6 +746,20 @@ impl Connection {
         }
     }
     pub(crate) fn discard(&self, statement: u64) {
+        let connection = self.id;
+        if self.reads_directly
+            && self
+                .shared
+                .reads
+                .release_off_the_database_thread(|reader| async move {
+                    if let Ok(state) = reader.registry.get(connection) {
+                        let _ =
+                            connection::serve(state, connection::Call::Finish { statement }).await;
+                    }
+                })
+        {
+            return;
+        }
         let _ = self.shared.cleanup.send(Command::Sql {
             connection: self.id,
             call: connection::Call::Finish { statement },
@@ -792,7 +806,16 @@ impl Connection {
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
+        let connection = self.id;
+        if !self.closed.swap(true, Ordering::SeqCst)
+            && !(self.reads_directly
+                && self
+                    .shared
+                    .reads
+                    .release_off_the_database_thread(|reader| async move {
+                        reader.registry.close(Some(connection));
+                    }))
+        {
             let _ = self.shared.cleanup.send(Command::Disconnect {
                 connection: self.id,
                 #[cfg(feature = "qualification")]

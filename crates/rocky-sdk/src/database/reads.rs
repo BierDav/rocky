@@ -115,6 +115,37 @@ impl Reads {
         drop(rocky_platform::task::spawn_local(served));
         answer.await.ok()
     }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn release_off_the_database_thread<F>(
+        &self,
+        release: impl FnOnce(Reader) -> F,
+    ) -> bool
+    where
+        F: Future<Output = ()> + ReadOutput,
+    {
+        let Some(home) = self.home.get() else {
+            return false;
+        };
+        let Some((reader, counted)) = self.enter() else {
+            return false;
+        };
+        let released = release(reader);
+        drop(home.spawn(async move {
+            released.await;
+            drop(counted);
+        }));
+        true
+    }
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn release_off_the_database_thread<F>(
+        &self,
+        _release: impl FnOnce(Reader) -> F,
+    ) -> bool
+    where
+        F: Future<Output = ()> + ReadOutput,
+    {
+        false
+    }
     #[cfg(test)]
     pub(crate) fn skew_with(&self, ahead: Arc<std::sync::atomic::AtomicU64>) {
         if let Ok(mut skewed) = self.ahead.lock() {

@@ -1014,6 +1014,30 @@ mod regressions {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_transaction_open_behind_a_compacted_seal_publishes_its_outcome()
+    -> Result<(), Failure> {
+        holds_at(
+            185088,
+            soak_at(185088, Wall::Moving),
+            vec![
+                Seal(0),
+                Partition("l7".into()),
+                Change(
+                    0,
+                    Change::Pair {
+                        list: "l7".into(),
+                        code: 1,
+                        name: 3,
+                        points: 4,
+                    },
+                ),
+                Revoke(1),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_seal_ends_before_a_transaction_its_sealer_holds_only_part_of() -> Result<(), Failure>
     {
         holds_at(

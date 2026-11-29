@@ -15,7 +15,7 @@ STATS = ('p50', 'p95', 'p99', 'max')
 HIGHER_IS_BETTER = ('ops_per_s',)
 MIN_RUNS = 3
 MIN_SAMPLES = {'p95': 20, 'p99': 100}
-SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed')
+SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'cargo_lock')
 
 
 def load(paths):
@@ -35,6 +35,7 @@ def load(paths):
                 environment = environments[-1] if environments else {}
                 record['invocation'] = environment.get('invocation') or (path, len(environments))
                 record['seed'] = environment.get('seed')
+                record['cargo_lock'] = environment.get('cargo_lock')
                 if record.get('kind') == 'failure':
                     failures.append(record)
                 elif record.get('kind') == 'result':
@@ -169,6 +170,11 @@ def compare(arguments):
         if len(revs) > 1:
             raise SystemExit(f'{name} mixes revisions {sorted(revs)}')
     print(f'base: {arguments.base} · head: {arguments.head}')
+    for field in ('seed', 'cargo_lock'):
+        values = [sorted({str(record.get(field)) for records in side.values() for record in records})
+                  for side in (base, head)]
+        if values[0] != values[1]:
+            print(f'{field} differs: base {", ".join(values[0])}, head {", ".join(values[1])}')
     print()
     print('| scenario | variant | rows | metric | stat | base | head | delta | paired | noise | verdict |')
     print('| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |')

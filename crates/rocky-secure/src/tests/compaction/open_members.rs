@@ -180,8 +180,7 @@ async fn an_item_and_two_tag_partitions(replica: &Replica, labels: &[&str]) {
     sql.run("COMMIT", vec![]).await.unwrap();
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_first() {
+async fn frontier_past_an_unopenable_middle_member(middle_key: Option<[u8; 32]>) {
     let mut lineage = Lineage::new();
     lineage.partitioned = true;
     let dir = Scratch::new().await;
@@ -216,13 +215,18 @@ async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_
     };
     assert_eq!(sequence(base) + 1, sequence(first));
     assert_eq!(sequence(first) + 1, sequence(middle));
-    let keyless = middle.scope().unwrap();
-    p.inner
-        .lock(crate::replica::Class::Background)
-        .await
-        .config
-        .keys
-        .retain(|key| key.scope != keyless);
+    let unopenable = middle.scope().unwrap();
+    let generation = middle.operation_ref().unwrap().header.extensions.generation;
+    {
+        let mut inner = p.inner.lock(crate::replica::Class::Background).await;
+        inner.config.keys.retain(|key| key.scope != unopenable);
+        if let Some(bytes) = middle_key {
+            inner
+                .config
+                .keys
+                .push(KeyMaterial::at(unopenable, generation, bytes));
+        }
+    }
     let author = crate::writer::writer(&base.operation_ref().unwrap().header.public_key);
     for status in p
         .receive_all(vec![base.clone(), first.clone(), middle.clone()])
@@ -239,6 +243,16 @@ async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_
         Some(sequence(base)),
         "a seal through the unreadable middle member would split the transaction: {frontier:?}"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_first() {
+    frontier_past_an_unopenable_middle_member(None).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_frontier_treats_a_pending_member_that_fails_to_open_as_unreadable() {
+    frontier_past_an_unopenable_middle_member(Some([99; 32])).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

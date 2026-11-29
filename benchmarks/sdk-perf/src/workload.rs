@@ -1,7 +1,7 @@
 use crate::Failure;
 use rocky_sdk::{
-    Access, Affinity, Column, Configuration, Database, IdentityKey, Index, IntoSqlValue, Invite,
-    Network, RowIdentity, Schema, SqlValue, SyncMode, Table,
+    Access, Affinity, Column, Configuration, Database, IdentityKey, Index, IntoSqlValue,
+    InvitationCode, Invite, Network, RowIdentity, Schema, SqlValue, SyncMode, Table,
 };
 use std::{
     net::SocketAddr,
@@ -264,21 +264,44 @@ impl Fixture {
     }
 }
 
+pub struct Joining {
+    configuration: Configuration,
+    code: InvitationCode,
+}
+
+impl Joining {
+    pub async fn prepare(
+        issuer: &Database,
+        directory: &Path,
+        mode: SyncMode,
+    ) -> Result<Self, Failure> {
+        let invitation = issuer.invite(Invite::new(Access::Full)).await?;
+        if directory.exists() {
+            std::fs::remove_dir_all(directory)?;
+        }
+        let configuration = Configuration::new(directory, &schema()?)?
+            .network(loopback())
+            .identity(Arc::new(IdentityKey::generate()))
+            .sync(mode);
+        Ok(Self {
+            configuration,
+            code: invitation.code,
+        })
+    }
+    pub async fn join(&self) -> Result<Database, Failure> {
+        Ok(self.configuration.join(&self.code).await?)
+    }
+}
+
 pub async fn join(
     issuer: &Database,
     directory: &Path,
     mode: SyncMode,
 ) -> Result<Database, Failure> {
-    let invitation = issuer.invite(Invite::new(Access::Full)).await?;
-    if directory.exists() {
-        std::fs::remove_dir_all(directory)?;
-    }
-    Ok(Configuration::new(directory, &schema()?)?
-        .network(loopback())
-        .identity(Arc::new(IdentityKey::generate()))
-        .sync(mode)
-        .join(&invitation.code)
-        .await?)
+    Joining::prepare(issuer, directory, mode)
+        .await?
+        .join()
+        .await
 }
 
 fn copy_tree(source: &Path, target: &Path) -> Result<(), Failure> {

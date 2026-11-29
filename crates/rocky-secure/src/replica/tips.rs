@@ -1152,7 +1152,16 @@ impl<A: RowApplication> Inner<A> {
                     "a staged schema switch must finish or be withdrawn first",
                 )),
                 None => inner.switch_tip(scope, name, target).await,
+            }?;
+            if inner.workspace.tip != tip
+                && !inner
+                    .graph_for(scope)?
+                    .continues_any(tip, inner.workspace.tip)
+                    .map_err(credential)?
+            {
+                inner.move_authority_on_commit();
             }
+            Ok(())
         });
         if let Err(error) = result {
             self.invalidate_context();
@@ -1774,6 +1783,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
             for domain in graphs.keys() {
                 inner.reseed_domain_ledgers(*domain).await?;
             }
+            if inner.workspace.tip != old_tip
+                && old_followed.as_ref().is_some_and(|(scope, _)| {
+                    inner.graphs.get(scope).is_none_or(|graph| {
+                        !graph
+                            .continues_any(old_tip, inner.workspace.tip)
+                            .unwrap_or(false)
+                    })
+                })
+            {
+                inner.move_authority_on_commit();
+            }
             inner.publication_fault(3)
         });
         inner.untrack_seeded_ledgers();
@@ -1785,15 +1805,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.line_nodes = old_nodes;
             inner.workspace.followed = old_followed;
             return Err(error);
-        }
-        if inner.workspace.tip != old_tip
-            && old_followed.as_ref().is_some_and(|(scope, _)| {
-                !inner.graphs[scope]
-                    .continues_any(old_tip, inner.workspace.tip)
-                    .unwrap_or(false)
-            })
-        {
-            inner.bump_authority();
         }
         inner.publish_revision().await?;
         drop(flush_guard(inner, &self.inner).await?);
@@ -1836,7 +1847,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn follow_bookmark(&self, scope: Scope, name: &str) -> Result<TipId, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        let previous = inner.workspace.tip;
         let target = inner
             .graph_for(scope)?
             .bookmark(name)
@@ -1844,14 +1854,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .ok_or_else(|| denied("bookmark does not exist"))?;
         inner.require_held_start(scope, target).await?;
         inner.follow_target(scope, name, target).await?;
-        if previous != inner.workspace.tip
-            && !inner
-                .graph_for(scope)?
-                .continues_any(previous, inner.workspace.tip)
-                .map_err(credential)?
-        {
-            inner.bump_authority();
-        }
         drop(flush_guard(inner, &self.inner).await?);
         Ok(target)
     }

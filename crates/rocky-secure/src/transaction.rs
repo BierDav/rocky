@@ -57,6 +57,7 @@ impl<A: RowApplication> Inner<A> {
         attempt: usize,
         result: Result<T, Error>,
     ) -> Option<Result<T, Error>> {
+        self.move_authority_if_committed(result.is_ok());
         if result.is_err() {
             self.invalidate_context();
             self.invalidate_held_refresh();

@@ -188,6 +188,14 @@ impl<A: RowApplication> Inner<A> {
             self.workspace.queries.events = Some(events);
         }
     }
+    pub(crate) fn move_authority_on_commit(&mut self) {
+        self.authority_moves_on_commit = true;
+    }
+    pub(crate) fn move_authority_if_committed(&mut self, committed: bool) {
+        if std::mem::take(&mut self.authority_moves_on_commit) && committed {
+            self.bump_authority();
+        }
+    }
     pub(super) fn bump_authority(&mut self) {
         self.authority += 1;
         self.authority_events.send_replace(self.authority);
@@ -365,6 +373,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
 const READ_ATTEMPTS: usize = 16;
 
 impl<A: RowApplication> SecureSql<A> {
+    #[cfg(test)]
+    pub(crate) fn read_epoch(&self) -> Option<u64> {
+        let state = self.reads.state.read().ok()?;
+        state.as_ref().ok().map(|state| state.epoch)
+    }
     pub fn catalog(&self) -> Vec<crate::capture::CatalogTable> {
         self.plan.catalog(
             |table| Some(table.name.to_ascii_lowercase()),

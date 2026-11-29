@@ -14,7 +14,7 @@ use std::{
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const RECHECK: Duration = Duration::from_millis(20);
 const NOTIFY_GRACE: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONVERGE_CHANGES: u64 = 1000;
 const LATENCY_INTERVAL: Duration = Duration::from_millis(50);
 const IMPORT_ROWS: u64 = 10_000;
@@ -124,9 +124,23 @@ struct Round {
 }
 
 impl Round {
-    fn event_after(&self, seen: &Seen) -> Option<Instant> {
-        let first = self.events.partition_point(|event| *event < seen.queried);
+    fn first_event(&self, from: Instant) -> Option<Instant> {
+        let first = self.events.partition_point(|event| *event < from);
         self.events.get(first).copied()
+    }
+    fn notice(&self, seen: &Seen) -> Notice {
+        let deadline = seen.at + NOTIFY_GRACE;
+        let after = self.first_event(seen.at).filter(|event| *event <= deadline);
+        let during = self
+            .first_event(seen.queried)
+            .is_some_and(|event| event < seen.at);
+        match (after, during) {
+            (_, true) => Notice::DuringQuery {
+                confirmed: after.is_some(),
+            },
+            (Some(event), false) => Notice::After(event - seen.at),
+            (None, false) => Notice::Never,
+        }
     }
     fn settle(&mut self) {
         if self.missing > 0 {
@@ -139,16 +153,23 @@ impl Round {
             .seen
             .iter()
             .flatten()
-            .any(|seen| seen.by_timeout && self.event_after(seen).is_none());
+            .any(|seen| seen.by_timeout && self.first_event(seen.at).is_none());
         if !unnotified && let Some(settled) = self.settled.take() {
             let _ = settled.send(());
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum Notice {
+    After(Duration),
+    DuringQuery { confirmed: bool },
+    Never,
+}
+
 struct Arrived {
     seen: Vec<Seen>,
-    events: Vec<Option<Instant>>,
+    notices: Vec<Notice>,
 }
 
 struct Waiting {
@@ -196,8 +217,8 @@ impl Arrivals {
             .iter()
             .map(|seen| seen.ok_or_else(|| Failure::from("a change never arrived")))
             .collect::<Result<_, _>>()?;
-        let events = seen.iter().map(|seen| round.event_after(seen)).collect();
-        Ok(Arrived { seen, events })
+        let notices = seen.iter().map(|seen| round.notice(seen)).collect();
+        Ok(Arrived { seen, notices })
     }
     fn missing(&self) -> Result<Vec<u64>, Failure> {
         Ok(self.lock()?.as_ref().map_or_else(Vec::new, |round| {
@@ -265,26 +286,34 @@ impl Arrivals {
 #[derive(Default)]
 struct Recheck {
     found: usize,
-    unnotified: usize,
+    during_query: usize,
+    unconfirmed: usize,
+    never: usize,
     delay: Samples,
 }
 
 impl Recheck {
-    fn add(&mut self, seen: &[Seen], events: &[Option<Instant>]) {
-        for (seen, event) in seen.iter().zip(events) {
+    fn add(&mut self, seen: &[Seen], notices: &[Notice]) {
+        for (seen, notice) in seen.iter().zip(notices) {
             if !seen.by_timeout {
                 continue;
             }
             self.found += 1;
-            match event {
-                Some(event) => self.delay.push(event.saturating_duration_since(seen.at)),
-                None => self.unnotified += 1,
+            match *notice {
+                Notice::After(delay) => self.delay.push(delay),
+                Notice::DuringQuery { confirmed } => {
+                    self.during_query += 1;
+                    self.unconfirmed += usize::from(!confirmed);
+                }
+                Notice::Never => self.never += 1,
             }
         }
     }
     fn annotate(&self, mut extra: serde_json::Value) -> serde_json::Value {
         extra["found_by_timeout"] = json!(self.found);
-        extra["never_notified"] = json!(self.unnotified);
+        extra["event_during_query"] = json!(self.during_query);
+        extra["unconfirmed"] = json!(self.unconfirmed);
+        extra["never_notified"] = json!(self.never);
         extra
     }
 }
@@ -299,36 +328,54 @@ fn bounded<F: Future>(
 
 type Watcher = tokio::task::JoinHandle<Result<(), Failure>>;
 
-fn watch(context: &Context, database: &Database, arrivals: Arrivals) -> Result<Watcher, Failure> {
-    let database = database.clone();
-    let mut events = context.block_on(database.observe(&["entries"]))?;
-    Ok(context.runtime.spawn(async move {
-        loop {
-            let by_timeout = match tokio::time::timeout(RECHECK, events.next()).await {
-                Ok(Ok(_)) => {
-                    arrivals.event(Instant::now())?;
-                    false
-                }
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => true,
-            };
-            let Some((low, high)) = arrivals.unresolved()? else {
-                continue;
-            };
-            let queried = Instant::now();
-            match present(&database, low, high).await {
-                Ok(numbers) => arrivals.mark(
-                    &numbers,
-                    Seen {
-                        queried,
-                        at: Instant::now(),
-                        by_timeout,
-                    },
-                )?,
-                Err(error) if is_retryable(&error) => arrivals.retried(&error)?,
-                Err(error) => return Err(error),
-            }
+async fn drain(
+    mut events: rocky_sdk::TableEvents,
+    arrivals: Arrivals,
+    woken: Arc<tokio::sync::Notify>,
+) -> Result<(), Failure> {
+    loop {
+        events.next().await?;
+        arrivals.event(Instant::now())?;
+        woken.notify_one();
+    }
+}
+
+async fn recheck(
+    database: Database,
+    arrivals: Arrivals,
+    woken: Arc<tokio::sync::Notify>,
+) -> Result<(), Failure> {
+    loop {
+        let by_timeout = tokio::time::timeout(RECHECK, woken.notified())
+            .await
+            .is_err();
+        let Some((low, high)) = arrivals.unresolved()? else {
+            continue;
+        };
+        let queried = Instant::now();
+        match present(&database, low, high).await {
+            Ok(numbers) => arrivals.mark(
+                &numbers,
+                Seen {
+                    queried,
+                    at: Instant::now(),
+                    by_timeout,
+                },
+            )?,
+            Err(error) if is_retryable(&error) => arrivals.retried(&error)?,
+            Err(error) => return Err(error),
         }
+    }
+}
+
+fn watch(context: &Context, database: &Database, arrivals: Arrivals) -> Result<Watcher, Failure> {
+    let events = context.block_on(database.observe(&["entries"]))?;
+    let woken = Arc::new(tokio::sync::Notify::new());
+    let draining = drain(events, arrivals.clone(), woken.clone());
+    let rechecking = recheck(database.clone(), arrivals, woken);
+    Ok(context.runtime.spawn(async move {
+        tokio::try_join!(draining, rechecking)?;
+        Ok(())
     }))
 }
 
@@ -353,9 +400,10 @@ impl Watched<'_> {
     fn stalled(&mut self) -> Failure {
         let context = self.context;
         let missing = self.arrivals.missing().unwrap_or_default();
-        let (Some(low), Some(high)) = (missing.first(), missing.last()) else {
-            return "the round timed out with no change missing".into();
-        };
+        let (low, high) = (
+            missing.first().copied().unwrap_or_default(),
+            missing.last().copied().unwrap_or_default(),
+        );
         let watcher = if self.watcher.is_finished() {
             match context.block_on(&mut self.watcher) {
                 Ok(Ok(())) => "the watcher returned".into(),
@@ -372,7 +420,7 @@ impl Watched<'_> {
         let count = |database: &Database| match bounded(
             context,
             PROBE_TIMEOUT,
-            present(database, *low, high + 1),
+            present(database, low, high + 1),
         ) {
             Ok(Ok(numbers)) => format!(
                 "holds {} of them",
@@ -402,8 +450,8 @@ impl Watched<'_> {
         };
         let after = count(joiner);
         format!(
-            "{} changes in {low}..={high} had not arrived after {ARRIVAL_TIMEOUT:?}; {watcher}; \
-             a direct query on B {before}; {sync}; afterwards B {after}",
+            "the watcher had not seen {} changes in {low}..={high} after {ARRIVAL_TIMEOUT:?}; \
+             {watcher}; a direct query on B {before}; {sync}; afterwards B {after}",
             missing.len()
         )
         .into()
@@ -444,7 +492,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         if round == 0 {
             continue;
         }
-        recheck.add(&arrived.seen, &arrived.events);
+        recheck.add(&arrived.seen, &arrived.notices);
         let last = arrived
             .seen
             .iter()
@@ -511,7 +559,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         latency.push(seen.at.saturating_duration_since(*start));
     }
     let mut recheck = Recheck::default();
-    recheck.add(&arrived.seen[skip..], &arrived.events[skip..]);
+    recheck.add(&arrived.seen[skip..], &arrived.notices[skip..]);
     let extra = recheck.annotate(
         json!({ "rows": context.fixture.rows, "interval_us": LATENCY_INTERVAL.as_micros(), "retried_queries": arrivals.retried_queries()? }),
     );

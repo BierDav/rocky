@@ -22,13 +22,16 @@ refuses a cached worktree that is not a clean checkout of REV and records
 an even number of repeats (default 6) and prints `summarize.py compare`. That
 takes each side's median over runs and the paired per-run deltas, from one
 invocation per side with the same seed, settings, warm-up and resolved
-lockfile, and none for a process that failed on either side. A delta
+lockfile, and none for a process and fixture that failed on either side,
+warm-up included, or for files that predate those fields. A delta
 is within noise when it is no larger than the bigger p50 spread
 ((max - min) / median of the per-run values), when the per-run ranges overlap,
 or when the pairs disagree in sign. Verdicts from fewer than 5 pairs are marked
 exploratory. At 6 repeats an A/A comparison of one revision with itself is in
-results/baseline-v0.1.0-beta.10.md. A sync metric gets no verdict when the
-sides missed or left unconfirmed different numbers of notifications.
+results/baseline-v0.1.0-beta.10.md. `recheck_to_event` gets no verdict when the
+sides missed or left unconfirmed different numbers of notifications. `observe`
+events are coalesced per table, so any later event counts as delivering a row
+the 20 ms recheck found first; a dropped event shows as a longer delay there.
 `sync_converge/per_change` pools 3 correlated bursts per run, so gate sync on
 `total` or the `per_change` p50, not its tail.
 """
@@ -188,22 +191,19 @@ class Side:
                                    '--work', self.work / 'scenario',
                                    '--seed', str(arguments.seed), '--run', str(repeat),
                                    '--rev', self.rev, *flags], stdout=subprocess.PIPE, text=True)
-        if not repeat:
-            if finished.returncode == 0:
-                return None
-            print(finished.stdout, file=sys.stderr)
-            return f'{scenario} ({size}) warm-up at {self.rev}'
         with self.out.open('a') as results:
             if finished.returncode == 0:
-                results.write(finished.stdout)
+                if repeat:
+                    results.write(finished.stdout)
                 return None
             errors = [record.get('error', '') for record in map(json.loads, (
                 line for line in finished.stdout.splitlines() if '"failure"' in line))]
             results.write(json.dumps({'kind': 'failure', 'rev': self.rev, 'run': repeat,
                                       'scenario': scenario, 'fixture': size,
+                                      'rows': self.fixtures[size][1],
                                       'error': '; '.join(errors) or f'exit {finished.returncode}'})
                           + '\n')
-        return f'{scenario} ({size}) run {repeat} at {self.rev}'
+        return f'{scenario} ({size}) {label} at {self.rev}'
 
     def clean(self, arguments):
         shutil.rmtree(self.binary.parent, ignore_errors=True)

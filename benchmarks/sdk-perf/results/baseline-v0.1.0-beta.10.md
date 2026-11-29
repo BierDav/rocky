@@ -2,11 +2,12 @@
 
 Raw lines: [baseline-v0.1.0-beta.10.jsonl](baseline-v0.1.0-beta.10.jsonl), from
 `./run.py run --repeats 3`. The Rocky crates are those of 69a15cb62. The
-file is labelled 848d06fe64c1, the harness commit, which changes no crate.
+file is labelled 716ad8cc5e85, the harness commit, which changes no crate.
 
 Host: 12th Gen Intel Core i5-1235U, 12 vCPUs under KVM, 11.7 GiB RAM, NixOS
 26.11, kernel 7.3.5, ext4, rustc 1.99.0. The host is shared with other agents.
-The 1-minute load average was 1.7 when the run started.
+The 1-minute load average was 1.4 when the run started. Load was not
+recorded per run.
 
 ## Results
 
@@ -16,70 +17,71 @@ against. `–` marks a p95 or p99 with too few samples to differ from the max.
 
 | scenario | variant | rows | metric | runs | n | p50 | p95 | p99 | max | ops/s | p50 spread |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| bootstrap | default | 200,000 | close | 3 | 3 | 78.20 ms | – | – | 234.96 ms |  | 17% |
-| bootstrap | default | 200,000 | join | 3 | 3 | 31.70 s | – | – | 34.73 s |  | 2% |
-| bootstrap | default | 200,000 | readable | 3 | 3 | 31.70 s | – | – | 34.74 s |  | 2% |
-| commit_small | insert | 10,000 | latency | 3 | 500 | 5.13 ms | 10.47 ms | 26.91 ms | 81.75 ms |  | 8% |
-| commit_small | insert | 200,000 | latency | 3 | 500 | 5.95 ms | 10.88 ms | 19.99 ms | 50.43 ms |  | 2% |
-| commit_small | update | 10,000 | latency | 3 | 500 | 4.25 ms | 9.54 ms | 23.08 ms | 62.71 ms |  | 6% |
-| commit_small | update | 200,000 | latency | 3 | 500 | 4.78 ms | 10.27 ms | 16.51 ms | 44.57 ms |  | 4% |
-| commit_small | update_flush | 10,000 | latency | 3 | 40 | 16.13 ms | 20.65 ms | – | 29.32 ms |  | 46% |
-| commit_small | update_flush | 200,000 | latency | 3 | 40 | 17.54 ms | 24.29 ms | – | 31.24 ms |  | 19% |
-| commit_to_event | update | 10,000 | commit | 3 | 500 | 4.17 ms | 9.68 ms | 15.86 ms | 43.50 ms |  | 2% |
-| commit_to_event | update | 10,000 | event | 3 | 500 | 3.55 ms | 8.32 ms | 13.44 ms | 42.99 ms |  | 3% |
-| commit_to_event | update | 10,000 | event_reread | 3 | 500 | 4.74 ms | 11.27 ms | 18.85 ms | 43.88 ms |  | 2% |
-| open_cold | default | 200,000 | close | 3 | 5 | 18.14 ms | – | – | 24.67 ms |  | 19% |
-| open_cold | default | 200,000 | open | 3 | 5 | 192.43 ms | – | – | 275.46 ms |  | 80% |
-| open_cold | default | 200,000 | readable | 3 | 5 | 195.95 ms | – | – | 282.54 ms |  | 80% |
-| read_list_50 | idle | 10,000 | latency | 3 | 750 | 874 µs | 1.98 ms | 2.79 ms | 20.97 ms |  | 37% |
-| read_list_50 | idle | 200,000 | latency | 3 | 750 | 833 µs | 2.12 ms | 3.72 ms | 33.78 ms |  | 11% |
-| read_list_50 | idle_closed | 10,000 | latency | 3 | 2,000 | 218 µs | 386 µs | 597 µs | 1.16 ms | 4,126 | 11% |
-| read_list_50 | idle_closed | 200,000 | latency | 3 | 2,000 | 220 µs | 423 µs | 873 µs | 1.50 ms | 3,987 | 181% |
-| read_list_50 | import | 10,000 | latency | 3 | 526 | 13.07 ms | 60.29 ms | 110.60 ms | 169.83 ms |  | 181% |
-| read_list_50 | import | 10,000 | service | 3 | 526 | 704 µs | 58.31 ms | 69.20 ms | 147.00 ms |  | 79% |
-| read_list_50 | writer | 10,000 | latency | 3 | 750 | 11.87 ms | 20.72 ms | 41.52 ms | 78.75 ms |  | 4% |
-| read_list_50 | writer | 10,000 | service | 3 | 750 | 11.64 ms | 19.43 ms | 26.60 ms | 72.59 ms |  | 5% |
-| read_list_50 | writer | 200,000 | latency | 3 | 750 | 13.98 ms | 23.76 ms | 46.70 ms | 69.71 ms |  | 60% |
-| read_list_50 | writer | 200,000 | service | 3 | 750 | 13.48 ms | 22.53 ms | 29.90 ms | 61.52 ms |  | 28% |
-| read_point | idle | 10,000 | latency | 3 | 750 | 598 µs | 1.53 ms | 2.74 ms | 8.99 ms |  | 11% |
-| read_point | idle | 200,000 | latency | 3 | 750 | 632 µs | 1.55 ms | 2.32 ms | 7.76 ms |  | 27% |
-| read_point | idle_closed | 10,000 | latency | 3 | 2,000 | 146 µs | 282 µs | 420 µs | 802 µs | 5,916 | 15% |
-| read_point | idle_closed | 200,000 | latency | 3 | 2,000 | 164 µs | 316 µs | 753 µs | 2.12 ms | 5,232 | 14% |
-| read_point | import | 10,000 | latency | 3 | 505 | 13.89 ms | 51.38 ms | 68.70 ms | 78.90 ms |  | 190% |
-| read_point | import | 10,000 | service | 3 | 505 | 536 µs | 49.37 ms | 68.66 ms | 78.90 ms |  | 82% |
-| read_point | writer | 10,000 | latency | 3 | 750 | 7.39 ms | 14.83 ms | 41.81 ms | 83.44 ms |  | 0% |
-| read_point | writer | 10,000 | service | 3 | 750 | 7.33 ms | 14.25 ms | 21.93 ms | 52.93 ms |  | 1% |
-| read_point | writer | 200,000 | latency | 3 | 750 | 8.71 ms | 15.91 ms | 25.15 ms | 40.12 ms |  | 5% |
-| read_point | writer | 200,000 | service | 3 | 750 | 8.65 ms | 15.51 ms | 21.63 ms | 40.12 ms |  | 5% |
-| reopen | default | 200,000 | close | 3 | 10 | 17.21 ms | – | – | 132.55 ms |  | 41% |
-| reopen | default | 200,000 | open | 3 | 10 | 146.38 ms | – | – | 424.09 ms |  | 34% |
-| reopen | default | 200,000 | readable | 3 | 10 | 150.28 ms | – | – | 444.44 ms |  | 36% |
-| sync_converge | changes_1000 | 10,000 | issuer_commits | 3 | 3 | 10.61 s | – | – | 11.42 s | 53 | 12% |
-| sync_converge | changes_1000 | 10,000 | per_change | 3 | 3,000 | 9.92 s | 11.92 s | 12.25 s | 12.43 s | 53 | 22% |
-| sync_converge | changes_1000 | 10,000 | total | 3 | 3 | 18.98 s | – | – | 20.93 s | 53 | 14% |
-| sync_import | rows_10000 | 10,000 | duration | 3 | 12 | 1.59 s | – | – | 2.29 s | 6,271 | 63% |
-| sync_latency | paced_20_per_s | 10,000 | latency | 3 | 200 | 1.07 s | 3.15 s | 3.55 s | 3.65 s |  | 81% |
-| writes_sustained | writers_1 | 10,000 | latency | 3 | 1,952 | 4.79 ms | 7.92 ms | 11.03 ms | 68.90 ms | 195 | 25% |
-| writes_sustained | writers_4 | 10,000 | latency | 3 | 1,602 | 23.69 ms | 36.73 ms | 47.99 ms | 66.59 ms | 160 | 22% |
+| bootstrap | default | 200,000 | close | 3 | 3 | 93.59 ms | – | – | 205.34 ms |  | 117% |
+| bootstrap | default | 200,000 | join | 3 | 3 | 31.76 s | – | – | 37.15 s |  | 2% |
+| bootstrap | default | 200,000 | readable | 3 | 3 | 31.77 s | – | – | 37.16 s |  | 2% |
+| commit_small | insert | 10,000 | latency | 3 | 500 | 5.63 ms | 11.65 ms | 21.47 ms | 44.52 ms |  | 10% |
+| commit_small | insert | 200,000 | latency | 3 | 500 | 6.11 ms | 12.66 ms | 35.42 ms | 83.38 ms |  | 3% |
+| commit_small | update | 10,000 | latency | 3 | 500 | 4.38 ms | 10.07 ms | 24.22 ms | 76.49 ms |  | 4% |
+| commit_small | update | 200,000 | latency | 3 | 500 | 5.00 ms | 11.67 ms | 19.92 ms | 71.39 ms |  | 8% |
+| commit_small | update_flush | 10,000 | latency | 3 | 40 | 18.85 ms | 30.44 ms | – | 69.40 ms |  | 2% |
+| commit_small | update_flush | 200,000 | latency | 3 | 40 | 21.06 ms | 40.20 ms | – | 84.24 ms |  | 47% |
+| commit_to_event | update | 10,000 | commit | 3 | 500 | 4.36 ms | 9.26 ms | 15.96 ms | 45.70 ms |  | 2% |
+| commit_to_event | update | 10,000 | event | 3 | 500 | 3.69 ms | 7.64 ms | 13.68 ms | 45.25 ms |  | 1% |
+| commit_to_event | update | 10,000 | event_reread | 3 | 500 | 4.85 ms | 10.32 ms | 17.45 ms | 46.12 ms |  | 4% |
+| open_cold | default | 200,000 | close | 3 | 5 | 19.23 ms | – | – | 94.29 ms |  | 34% |
+| open_cold | default | 200,000 | open | 3 | 5 | 187.20 ms | – | – | 429.71 ms |  | 16% |
+| open_cold | default | 200,000 | readable | 3 | 5 | 190.52 ms | – | – | 433.57 ms |  | 16% |
+| read_list_50 | idle | 10,000 | latency | 3 | 750 | 763 µs | 1.88 ms | 2.74 ms | 18.51 ms |  | 15% |
+| read_list_50 | idle | 200,000 | latency | 3 | 750 | 877 µs | 1.95 ms | 2.66 ms | 10.18 ms |  | 27% |
+| read_list_50 | idle_closed | 10,000 | latency | 3 | 2,000 | 234 µs | 511 µs | 946 µs | 1.98 ms | 3,699 | 88% |
+| read_list_50 | idle_closed | 200,000 | latency | 3 | 2,000 | 215 µs | 393 µs | 610 µs | 1.20 ms | 4,204 | 2% |
+| read_list_50 | import | 10,000 | latency | 3 | 508 | 12.76 ms | 52.56 ms | 71.34 ms | 87.42 ms |  | 241% |
+| read_list_50 | import | 10,000 | service | 3 | 508 | 683 µs | 49.35 ms | 71.34 ms | 87.42 ms |  | 94% |
+| read_list_50 | writer | 10,000 | latency | 3 | 750 | 11.85 ms | 21.41 ms | 31.03 ms | 60.39 ms |  | 22% |
+| read_list_50 | writer | 10,000 | service | 3 | 750 | 11.75 ms | 20.85 ms | 26.04 ms | 57.06 ms |  | 19% |
+| read_list_50 | writer | 200,000 | latency | 3 | 750 | 14.16 ms | 22.93 ms | 33.87 ms | 59.75 ms |  | 5% |
+| read_list_50 | writer | 200,000 | service | 3 | 750 | 13.69 ms | 22.11 ms | 28.76 ms | 51.79 ms |  | 5% |
+| read_point | idle | 10,000 | latency | 3 | 750 | 691 µs | 1.57 ms | 2.58 ms | 23.74 ms |  | 22% |
+| read_point | idle | 200,000 | latency | 3 | 750 | 666 µs | 1.58 ms | 2.06 ms | 9.06 ms |  | 6% |
+| read_point | idle_closed | 10,000 | latency | 3 | 2,000 | 150 µs | 385 µs | 739 µs | 1.23 ms | 5,393 | 54% |
+| read_point | idle_closed | 200,000 | latency | 3 | 2,000 | 161 µs | 347 µs | 824 µs | 1.93 ms | 5,473 | 10% |
+| read_point | import | 10,000 | latency | 3 | 481 | 12.51 ms | 49.22 ms | 77.03 ms | 106.30 ms |  | 261% |
+| read_point | import | 10,000 | service | 3 | 481 | 546 µs | 48.34 ms | 68.43 ms | 106.30 ms |  | 95% |
+| read_point | writer | 10,000 | latency | 3 | 750 | 7.52 ms | 14.60 ms | 22.51 ms | 65.69 ms |  | 8% |
+| read_point | writer | 10,000 | service | 3 | 750 | 7.49 ms | 13.89 ms | 17.57 ms | 52.58 ms |  | 8% |
+| read_point | writer | 200,000 | latency | 3 | 750 | 8.74 ms | 16.73 ms | 27.55 ms | 58.43 ms |  | 3% |
+| read_point | writer | 200,000 | service | 3 | 750 | 8.69 ms | 15.69 ms | 22.22 ms | 45.72 ms |  | 3% |
+| reopen | default | 200,000 | close | 3 | 10 | 20.29 ms | – | – | 27.25 ms |  | 13% |
+| reopen | default | 200,000 | open | 3 | 10 | 139.06 ms | – | – | 157.18 ms |  | 7% |
+| reopen | default | 200,000 | readable | 3 | 10 | 143.59 ms | – | – | 162.24 ms |  | 8% |
+| sync_converge | changes_1000 | 10,000 | issuer_commits | 3 | 3 | 11.22 s | – | – | 12.55 s |  | 16% |
+| sync_converge | changes_1000 | 10,000 | per_change | 3 | 3,000 | 9.15 s | 12.44 s | 13.01 s | 13.13 s |  | 13% |
+| sync_converge | changes_1000 | 10,000 | total | 3 | 3 | 19.19 s | – | – | 21.01 s | 52 | 14% |
+| sync_import | rows_10000 | 10,000 | duration | 3 | 12 | 1.55 s | – | – | 2.28 s | 6,440 | 87% |
+| sync_latency | paced_20_per_s | 10,000 | latency | 3 | 200 | 725.90 ms | 3.06 s | 3.46 s | 3.56 s |  | 190% |
+| writes_sustained | writers_1 | 10,000 | latency | 3 | 2,098 | 4.45 ms | 7.48 ms | 11.69 ms | 45.28 ms | 210 | 78% |
+| writes_sustained | writers_4 | 10,000 | latency | 3 | 1,557 | 24.13 ms | 37.47 ms | 49.24 ms | 68.90 ms | 156 | 27% |
 
 ## Noise
 
-- Run 1 was disturbed by other load on the shared host. In it, several rows ran
-  1.3–3× slower than in runs 2 and 3: `open_cold` 323 vs 170–192 ms, import
-  reads 34–36 vs 8–14 ms, `sync_import` 2.5 vs 1.5–1.6 s, `idle_closed` list
-  reads at 200k 607 vs 209–220 µs. Outside sync, runs 2 and 3 agree to within
-  about 10 % with an earlier 3-run baseline of the same code, taken with the
-  harness before review and not committed. The medians absorb one
-  disturbed run, but the spreads above overstate the harness's own noise.
-- Noisy even without that run: `sync_latency` (0.29–1.16 s p50), reads during
-  `import` on `latency`, `update_flush` (15–23 ms), `reopen` and `open_cold`.
-  Run 5 or more repeats for these, and gate on the paired compare.
-- Stable across all runs (≤ 8 % spread): `commit_small` update and insert,
-  `commit_to_event`, point reads beside a writer, list reads beside a writer
-  at 10k, and `bootstrap/join`.
-- Tails: an earlier run had `commit_small/update` stalls of up to 0.58 s in 3
-  of 6 runs, with load 3.5. This run had none above 0.1 s, so they look like
-  host interference, but that is not confirmed.
+- Run 1 is slower for some scenarios, here and in an earlier rerun of the
+  same code. Here: import reads 42 vs 9–13 ms p50 (3.3–4.6×), `sync_import`
+  2.7 vs 1.4–1.6 s, `writes_sustained` 126 vs 210–228 commits/s, and
+  `sync_latency` 1.6 vs 0.24–0.73 s. The earlier rerun hit `open_cold` and
+  `idle_closed` list reads instead. The cause is not known: other load on
+  the host, or writeback after seeding the fixtures. The medians absorb one
+  slow run, but the spreads overstate the noise of runs 2 and 3. For an A/B
+  gate, use 5 or more repeats with `compare`, which pairs runs by number.
+- Noisy in every run: `sync_latency` (p50 0.24–1.62 s), reads during
+  `import` on `latency`, `update_flush` (15–25 ms), `open_cold`, and
+  `close` everywhere.
+- Stable across all three runs (≤ 10 % spread): `commit_small` update and
+  insert, `commit_to_event`, point reads beside a writer, list reads beside
+  a writer at 200k, `reopen/open` and `bootstrap/join`.
+- Tails: in an earlier run at load 3.5, `commit_small/update` stalled for up
+  to 0.58 s in 3 of 6 runs. Neither rerun had a stall above 0.1 s, so the
+  stalls look like host interference, but that is not confirmed.
 
 ## Hotspots
 
@@ -90,7 +92,7 @@ unless stated. Off-CPU reasons came from `sched:sched_switch` with stacks.
 
 ### Commit (`commit_small`, `commit_to_event`, `writes_sustained`)
 
-A one-row commit takes 4.2–4.8 ms at p50, or 195 commits/s back to back. Each
+A one-row commit takes 4.2–5.0 ms at p50, or 210 commits/s back to back. Each
 commit runs on the single `rocky-sdk` database thread. That thread takes 93 %
 of process samples and is busy all the time in a closed loop.
 
@@ -105,17 +107,17 @@ of process samples and is busy all the time in a closed loop.
 | `sqlite3Prepare` | 6.9 | Statements are prepared again instead of coming from a cache |
 | `sqlite3BtreeCommitPhaseOne` | 6.2 | WAL write of the commit |
 
-With 4 writers, throughput falls to 160 commits/s and p50 rises to 24 ms with
+With 4 writers, throughput falls to 156 commits/s and p50 rises to 24 ms with
 no `Busy` errors, so writers queue on the one database thread. A commit with
-`flush` takes 16–18 ms, against 4.3–4.8 ms without. That comparison is only
+`flush` takes 19–21 ms, against 4.4–5.0 ms without. That comparison is only
 indicative: `update_flush` is closed loop and follows two other variants.
-`observe` delivers the `Local` change at 3.6 ms, before `write` returns at
-4.2 ms, so local notification is not the bottleneck; the commit is.
+`observe` delivers the `Local` change at 3.7 ms, before `write` returns at
+4.4 ms, so local notification is not the bottleneck; the commit is.
 
 ### Reads (`read_point`, `read_list_50`)
 
-A closed-loop point read costs 146–164 µs (5.2–5.9k reads/s). Paced every
-20 ms, it costs 0.60–0.63 ms. Not isolated, but the likely cause is waking
+A closed-loop point read costs 150–161 µs (5.4–5.5k reads/s). Paced every
+20 ms, it costs 0.67–0.69 ms. Not isolated, but the likely cause is waking
 three parked threads per read: the caller, the database thread and
 `rocky-reader`.
 
@@ -123,29 +125,33 @@ three parked threads per read: the caller, the database thread and
   statement cache across queries) and `cursor::start_snapshot` 17.6 %.
 - On the database thread, for each read: `Inner::readiness` 10.6 %,
   `read_state` 6.4 % and `admit_sql`.
-- Beside a writer, a point read takes 7.4 ms and a list read 11.9 ms, with
+- Beside a writer, a point read takes 7.5 ms and a list read 11.9 ms, with
   `service` ≈ `latency`, so the pacing does not cause it. `Database::query`
   is a `Command::Query` that runs as a task on the database thread
   (`database.rs` `Command::Query`, `connection.rs` `query_once` →
   `State::execute`). It waits for the commit in flight (about 4.3 ms) before
   it can start.
-- During a 10k-row import, the median read is still 0.5–0.7 ms, but p95 is
-  49–58 ms. Reads wait for replay batches on the same thread.
+- During a 10k-row import, a read's median service time is 0.55–0.68 ms,
+  but its p95 is 48–49 ms. Measured from the scheduled instant, the median
+  is 12.5–12.8 ms, because reads queue behind replay batches on the same
+  thread.
 
 ### Sync (`sync_converge`, `sync_latency`, `sync_import`)
 
-1000 changes converge in a median 19.0 s (53 changes/s; per-run medians
-17.9–20.5 s over 3 measured rounds each). Of that, 10.6 s is A committing:
-while A syncs, a commit takes about 10 ms instead of 4.3 ms. At 20 changes/s
-paced, B first reads a change after 0.29–1.16 s at p50.
+1000 changes converge in a median 19.2 s (52 changes/s; per-run medians
+16.7–19.3 s over 3 measured rounds each). Of that, 11.2 s is A committing the
+inserts, about 11 ms each, against 5.6 ms for `commit_small/insert` without a
+peer. This is suggestive, not attributed: `commit_small` paces its inserts and
+this loop does not. At 20 changes/s paced, B first reads a change after a
+median 0.73 s (0.24–1.62 s per run).
 
-- **`observe` misses remote changes.** The watcher queries after each event
-  and after every 20 ms without one. 30–37 % of converge arrivals (911–1102
-  of 3000 per run) and 35–71 % of paced arrivals were found only by the
-  20 ms recheck. So `observe` events for synced changes are missing or arrive
-  before the rows are readable. An app that relies on `observe` alone would
-  see those changes late or not at all.
-
+- **Many synced rows are found without an event.** The watcher queries
+  after each `observe` event and after every 20 ms without one. 26–36 % of
+  measured converge rows (768–1073 of 3000 per run) and 36–64 % of measured
+  paced rows (71–128 of 200) were first found by a query the 20 ms timeout
+  triggered. An event can arrive while such a query runs, so this is an
+  upper bound on missed events. It still suggests `observe` lags or skips
+  synced changes, which an app relying on it alone would see late.
 - **Mostly CPU, not timers, but serialised.** Over the converge window, the
   two database threads used 0.53 and 0.47 cores, 0.996 cores together. Each
   was about 80 % busy while the other was about 10 %, and they swap. Only 2
@@ -166,12 +172,12 @@ paced, B first reads a change after 0.29–1.16 s at p50.
   120 s. From about 40 s until the timeout, neither database thread was
   scheduled once, so nothing retried. The first baseline attempt failed the
   same way. That is 2 failures in about 8 full sync runs.
-- A 10k-row `sync_now` import takes 1.59 s (6.3k rows/s), with paced reads
+- A 10k-row `sync_now` import takes 1.55 s (6.4k rows/s), with paced reads
   running beside it.
 
 ### Open (`reopen`, `open_cold`)
 
-Opening the 200k-row replica takes 146 ms warm and 192 ms with a dropped
+Opening the 200k-row replica takes 139 ms warm and 187 ms with a dropped
 page cache. Most of it is verification, not row data. Of the database
 thread's samples:
 
@@ -185,7 +191,7 @@ thread's samples:
 
 ### Bootstrap (`bootstrap`)
 
-`join` of the 200k-row replica takes 31.7 s, about 6.3k rows/s. The joiner's
+`join` of the 200k-row replica takes 31.8 s, about 6.3k rows/s. The joiner's
 database thread was only 31–54 % busy during a join, using about 37 CPU-s
 under the profiler, and the issuer's was 22 % busy. So about half of
 bootstrap is off-CPU on both sides; round trips are the likely cause but were
@@ -201,6 +207,8 @@ host load, so use the percentages, not the times.
 ## Gaps
 
 - No browser or wasm numbers (see the README).
+- The slow first run is not explained, and the runner has no discarded
+  warm-up pass to absorb it.
 - `sync_latency` paced at 20/s is too noisy to gate on with 3 runs.
 - Hotspots come from one profile each, of runs 1.5–4× slower under the
   profiler. Treat the percentages as rankings, not exact shares.

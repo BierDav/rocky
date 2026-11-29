@@ -108,6 +108,10 @@ impl<A: RowApplication> Inner<A> {
         inherited: &BTreeMap<WriterId, u64>,
     ) -> Result<Vec<AuthorMark>, Error> {
         let accounted = self.accounted_positions(scope).await?;
+        let open = OpenMembers {
+            replayed: self.continued_transactions().await?,
+            pending_scopes: self.pending_scopes(scope).await?,
+        };
         let mut gap_free = BTreeMap::new();
         for (author, mark) in marks {
             let sealed = inherited.get(&author).copied();
@@ -116,7 +120,11 @@ impl<A: RowApplication> Inner<A> {
                 .get(&author)
                 .map_or(first_unsealed, |runs| runs.through(first_unsealed));
             let reach = match first_unaccounted.checked_sub(1) {
-                Some(last) if first_unaccounted > first_unsealed => Some(mark.min(last)),
+                Some(last) if first_unaccounted > first_unsealed => self
+                    .before_open_transaction(&open, author, mark.min(last))
+                    .await?
+                    .filter(|reach| *reach >= first_unsealed)
+                    .or(sealed),
                 _ => sealed,
             };
             if let Some(reach) = reach {
@@ -124,6 +132,128 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(into_marks(gap_free))
+    }
+    async fn continued_transactions(&self) -> Result<BTreeMap<(WriterId, u64), Membership>, Error> {
+        let corrupt = || Error::Corrupt("replayed member".into());
+        let mut continued = BTreeMap::new();
+        for row in rows(
+            &self.conn,
+            "SELECT author,sequence,member,members FROM secure_replayed WHERE sealed=0 AND members>1",
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
+                SqlValue::Integer(member),
+                SqlValue::Integer(members),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            continued.insert(
+                (
+                    stored_writer(author)?,
+                    u64::try_from(*sequence).map_err(|_| corrupt())?,
+                ),
+                Membership::Member {
+                    index: u64::try_from(*member).map_err(|_| corrupt())?,
+                    count: u64::try_from(*members).map_err(|_| corrupt())?,
+                },
+            );
+        }
+        Ok(continued)
+    }
+    async fn pending_scopes(&self, domain: Scope) -> Result<Vec<Vec<u8>>, Error> {
+        let mut pending = Vec::new();
+        for row in rows(
+            &self.conn,
+            "SELECT DISTINCT scope FROM secure_position_ranges WHERE kind=0 AND pending=1",
+        )
+        .await?
+        {
+            let [SqlValue::Blob(bytes)] = row.as_slice() else {
+                return Err(Error::Corrupt("pending position scope".into()));
+            };
+            if decode::<ResourceScope>(bytes)?.domain == domain {
+                pending.push(bytes.clone());
+            }
+        }
+        Ok(pending)
+    }
+    async fn before_open_transaction(
+        &self,
+        open: &OpenMembers,
+        author: WriterId,
+        mut reach: u64,
+    ) -> Result<Option<u64>, Error> {
+        loop {
+            let mut behind = Vec::new();
+            for sequence in (0..=reach).rev().take(MAX_BUNDLE_FRAMES) {
+                let membership = match open.replayed.get(&(author, sequence)) {
+                    Some(membership) => *membership,
+                    None => {
+                        self.pending_membership(&open.pending_scopes, author, sequence)
+                            .await?
+                    }
+                };
+                behind.push(membership);
+                if membership != Membership::Unreadable {
+                    break;
+                }
+            }
+            match open_transaction_start(reach, &behind) {
+                Some(start) => match start.checked_sub(1) {
+                    Some(before) => reach = before,
+                    None => return Ok(None),
+                },
+                None => return Ok(Some(reach)),
+            }
+        }
+    }
+    async fn pending_membership(
+        &self,
+        pending: &[Vec<u8>],
+        author: WriterId,
+        sequence: u64,
+    ) -> Result<Membership, Error> {
+        let sequence =
+            i64::try_from(sequence).map_err(|_| Error::Corrupt("author sequence".into()))?;
+        for scope in pending {
+            let rows = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT hash FROM secure_position_sources WHERE scope=? AND author=? AND sequence=? AND kind=0 AND pending=1",
+                        bindings(vec![
+                            SqlValue::Blob(scope.clone()),
+                            writer_value(author),
+                            SqlValue::Integer(sequence),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?;
+            let Some(row) = rows.first() else {
+                continue;
+            };
+            let [SqlValue::Blob(hash)] = row.as_slice() else {
+                return Err(Error::Corrupt("pending position".into()));
+            };
+            let Some(frame) = self.frame(checkpoint::hash_of(hash)?).await? else {
+                return Ok(Membership::Boundary);
+            };
+            let Ok(payload) = self.row_payload(&frame) else {
+                return Ok(Membership::Unreadable);
+            };
+            return Ok(payload
+                .membership()
+                .filter(|membership| membership.members.len() > 1)
+                .map_or(Membership::Boundary, |membership| Membership::Member {
+                    index: u64::from(membership.index),
+                    count: membership.members.len() as u64,
+                }));
+        }
+        Ok(Membership::Boundary)
     }
     async fn refuse_pruned_close(&self, scope: Scope) -> Result<(), Error> {
         for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
@@ -240,6 +370,29 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+struct OpenMembers {
+    replayed: BTreeMap<(WriterId, u64), Membership>,
+    pending_scopes: Vec<Vec<u8>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Membership {
+    Member { index: u64, count: u64 },
+    Boundary,
+    Unreadable,
+}
+fn open_transaction_start(reach: u64, behind: &[Membership]) -> Option<u64> {
+    let (offset, Membership::Member { index, count }) = behind
+        .iter()
+        .enumerate()
+        .find(|(_, membership)| **membership != Membership::Unreadable)
+        .map(|(offset, membership)| (offset as u64, *membership))?
+    else {
+        return None;
+    };
+    let start = reach.checked_sub(offset)?.checked_sub(index)?;
+    let last = start.checked_add(count.checked_sub(1)?)?;
+    (last > reach).then_some(start)
+}
 fn into_marks(marks: BTreeMap<WriterId, u64>) -> Vec<AuthorMark> {
     marks
         .into_iter()
@@ -439,5 +592,40 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.workspace.followed.is_some() && inner.node_author.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Membership, open_transaction_start};
+
+    #[test]
+    fn a_mark_on_an_unreadable_middle_member_steps_back_before_a_known_first_member() {
+        let first_of_three = Membership::Member { index: 0, count: 3 };
+        assert_eq!(
+            open_transaction_start(11, &[Membership::Unreadable, first_of_three]),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn a_mark_past_a_whole_transaction_or_on_unknown_ciphertext_stays() {
+        let last_of_two = Membership::Member { index: 1, count: 2 };
+        assert_eq!(
+            open_transaction_start(11, &[Membership::Unreadable, last_of_two]),
+            None
+        );
+        assert_eq!(open_transaction_start(11, &[last_of_two]), None);
+        assert_eq!(
+            open_transaction_start(11, &[Membership::Unreadable, Membership::Boundary]),
+            None
+        );
+        assert_eq!(open_transaction_start(11, &[Membership::Unreadable]), None);
+    }
+
+    #[test]
+    fn a_mark_on_a_non_last_member_steps_back_before_its_first() {
+        let second_of_three = Membership::Member { index: 1, count: 3 };
+        assert_eq!(open_transaction_start(11, &[second_of_three]), Some(10));
     }
 }

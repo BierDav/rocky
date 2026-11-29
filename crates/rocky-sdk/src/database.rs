@@ -507,15 +507,17 @@ impl Database {
         }
         let shared = self.shared.clone();
         let read = |reader: reads::Reader| async move {
-            let (page, id) = reader
+            let read = reader
                 .registry
                 .query_once(reader.node.clone(), sql, params)
-                .await?;
-            Ok((page, id.map(|id| Connection::reading(shared, id))))
+                .await
+                .map(|(page, id)| (page, id.map(|id| Connection::reading(shared, id))));
+            (read, ())
         };
+        let unread_rows_drop_their_connection = |()| async {};
         self.shared
             .reads
-            .read(read)
+            .read(read, unread_rows_drop_their_connection)
             .await
             .unwrap_or_else(|| Err(ServiceError::Closed("database").into()))
     }
@@ -678,17 +680,29 @@ impl Connection {
         }
         let connection = self.id;
         if self.reads_directly {
+            let statement = match &call {
+                connection::Call::Execute { statement, .. }
+                | connection::Call::Next { statement } => Some(*statement),
+                _ => None,
+            };
             let read = |reader: reads::Reader| async move {
-                let state = reader
-                    .registry
-                    .get(connection)
-                    .map_err(crate::Error::failed)?;
-                connection::serve(state, call).await
+                match reader.registry.get(connection) {
+                    Ok(state) => {
+                        let served = connection::serve(state.clone(), call).await;
+                        (served, statement.map(|statement| (state, statement)))
+                    }
+                    Err(error) => (Err(crate::Error::failed(error)), None),
+                }
+            };
+            let undelivered_page_ends_its_statement = |pending: Option<_>| async move {
+                if let Some((state, statement)) = pending {
+                    let _ = connection::serve(state, connection::Call::Finish { statement }).await;
+                }
             };
             return self
                 .shared
                 .reads
-                .read(read)
+                .read(read, undelivered_page_ends_its_statement)
                 .await
                 .unwrap_or_else(|| Err(ServiceError::Closed("database").into()));
         }

@@ -563,17 +563,18 @@ fn free(
 }
 fn start_snapshot(
     raw: &rusqlite::Connection,
+    readable: &SharedReadable,
     revision: Option<&str>,
 ) -> Result<Option<u64>, Error> {
     match revision {
         Some(sql) => Ok(Some(
-            raw.prepare_cached(sql)
-                .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
+            prepare_unconfined(raw, readable, sql)?
+                .query_row([], |row| row.get::<_, i64>(0))
                 .map_err(engine)? as u64,
         )),
         None => {
-            raw.prepare_cached(SCHEMA_PROBE)
-                .and_then(|mut statement| statement.query_row([], |_| Ok(())))
+            prepare_unconfined(raw, readable, SCHEMA_PROBE)?
+                .query_row([], |_| Ok(()))
                 .or_else(|error| match error {
                     rusqlite::Error::QueryReturnedNoRows => Ok(()),
                     error => Err(error),
@@ -589,6 +590,7 @@ const SCHEMA_PROBE: &str = "SELECT 1 FROM sqlite_schema LIMIT 1";
 struct Readable {
     enforced: bool,
     tables: Vec<String>,
+    cached_unconfined: std::collections::BTreeSet<String>,
 }
 type SharedReadable = Arc<Mutex<Readable>>;
 
@@ -622,6 +624,7 @@ fn enforce(
     let mut readable = readable.lock().map_err(|_| Error::Closed)?;
     if readable.tables != tables {
         raw.flush_prepared_statement_cache();
+        readable.cached_unconfined.clear();
         readable.tables = tables.to_vec();
     }
     readable.enforced = true;
@@ -660,21 +663,29 @@ fn snapshot_authorizer(
         }
     }
 }
-fn prepare_authorized<'c>(
+fn prepare_unconfined<'c>(
     raw: &'c rusqlite::Connection,
-    plan: &CursorPlan,
+    readable: &SharedReadable,
     sql: &str,
 ) -> Result<rusqlite::CachedStatement<'c>, Error> {
-    let internal = [Some("BEGIN"), Some("ROLLBACK"), Some(SCHEMA_PROBE)]
-        .into_iter()
-        .chain([
-            plan.revision.as_deref(),
-            plan.epoch.as_ref().map(|(sql, _)| sql.as_str()),
-        ])
-        .flatten()
-        .any(|internal| internal.trim() == sql.trim());
-    if internal {
-        raw.flush_prepared_statement_cache();
+    readable
+        .lock()
+        .map_err(|_| Error::Closed)?
+        .cached_unconfined
+        .insert(sql.trim().to_owned());
+    raw.prepare_cached(sql).map_err(engine)
+}
+fn prepare_confined<'c>(
+    raw: &'c rusqlite::Connection,
+    readable: &SharedReadable,
+    sql: &str,
+) -> Result<rusqlite::CachedStatement<'c>, Error> {
+    {
+        let mut readable = readable.lock().map_err(|_| Error::Closed)?;
+        if readable.cached_unconfined.contains(sql.trim()) {
+            raw.flush_prepared_statement_cache();
+            readable.cached_unconfined.clear();
+        }
     }
     raw.prepare_cached(sql).map_err(engine)
 }
@@ -740,12 +751,15 @@ fn clean(raw: &rusqlite::Connection, readable: &SharedReadable) -> Result<(), Er
     raw.progress_handler(0, None::<fn() -> bool>)
         .map_err(engine)?;
     if !raw.is_autocommit() {
-        end_snapshot(raw).map_err(engine)?;
+        end_snapshot(raw, readable)?;
     }
     Ok(())
 }
-fn end_snapshot(raw: &rusqlite::Connection) -> rusqlite::Result<()> {
-    raw.prepare_cached("ROLLBACK")?.execute([]).map(drop)
+fn end_snapshot(raw: &rusqlite::Connection, readable: &SharedReadable) -> Result<(), Error> {
+    prepare_unconfined(raw, readable, "ROLLBACK")?
+        .execute([])
+        .map(drop)
+        .map_err(engine)
 }
 
 async fn run(
@@ -760,14 +774,13 @@ async fn run(
     let expires = started + plan.limits.lifetime;
     let cancelled = control.cancelled.clone();
     let prepared = (|| {
-        raw.prepare_cached("BEGIN")
-            .and_then(|mut statement| statement.execute([]))
+        prepare_unconfined(raw, readable, "BEGIN")?
+            .execute([])
             .map_err(engine)?;
-        let revision = start_snapshot(raw, plan.revision.as_deref())?;
+        let revision = start_snapshot(raw, readable, plan.revision.as_deref())?;
         if let Some((sql, expected)) = &plan.epoch {
-            let epoch: i64 = raw
-                .prepare_cached(sql)
-                .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+            let epoch: i64 = prepare_unconfined(raw, readable, sql)?
+                .query_row([], |row| row.get(0))
                 .map_err(engine)?;
             if u64::try_from(epoch).ok() != Some(*expected) {
                 return Err(Error::Conflict);
@@ -781,7 +794,7 @@ async fn run(
         )
         .map_err(engine)?;
         (plan.guard)()?;
-        let statement = prepare_authorized(raw, plan, &plan.sql)?;
+        let statement = prepare_confined(raw, readable, &plan.sql)?;
         if !statement.readonly() {
             return Err(Error::Sql(SqlError::Denied));
         }
@@ -850,6 +863,7 @@ async fn run(
                 Ok(Some(Request::Run(statement))) => {
                     let result = whole(
                         raw,
+                        readable,
                         plan,
                         statement.sql,
                         statement.params,
@@ -873,19 +887,20 @@ async fn run(
     };
     drop(statement);
     let _ = relax(readable);
-    let _ = end_snapshot(raw);
+    let _ = end_snapshot(raw, readable);
     end
 }
 
 fn whole(
     raw: &rusqlite::Connection,
+    readable: &SharedReadable,
     plan: &CursorPlan,
     sql: String,
     params: Vec<SqlValue>,
     max_bytes: usize,
 ) -> Result<SnapshotRows, Error> {
     (plan.guard)()?;
-    let mut statement = prepare_authorized(raw, plan, &sql)?;
+    let mut statement = prepare_confined(raw, readable, &sql)?;
     if !statement.readonly() {
         return Err(Error::Sql(SqlError::Denied));
     }
@@ -1308,6 +1323,18 @@ mod tests {
                 .await
                 .is_err(),
             "a read with the text of the internal revision query is authorized as a read"
+        );
+        let mut cursor = read(&["secret"], "SELECT id FROM secret").await.unwrap();
+        assert!(cursor.next().await.unwrap().done);
+        drop(cursor);
+        let mut later = plan(&file, "SELECT count(*) FROM items", small(1), open());
+        later.readable = vec!["secret".into()];
+        later.revision = Some("SELECT count(*) FROM secret".into());
+        assert!(
+            SnapshotCursor::open(&host, count.clone(), later)
+                .await
+                .is_err(),
+            "a read with the text of an earlier cursor's revision query is authorized as a read"
         );
         let mut cursor = read(&["items"], "SELECT count(*) FROM items")
             .await

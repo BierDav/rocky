@@ -12,6 +12,7 @@ host and compare. Baselines and hotspots are in [results/](results/).
 ./run.py run --scenarios read,sync --repeats 5     # a subset
 ./run.py run --quick --no-drop-caches              # smoke test, small fixtures, about 2 min
 ./run.py rev origin/main --out results/base.jsonl  # any revision, same harness
+./run.py compare origin/main --scenarios read      # A/B: origin/main against this checkout
 ./summarize.py table results/mine.jsonl
 ./summarize.py compare results/base.jsonl results/mine.jsonl
 ```
@@ -23,14 +24,19 @@ drops the page cache with `sudo -n`; pass `--no-drop-caches` where that is not
 allowed, which skips it. `rev` checks the revision out in a worktree under
 `~/.cache/rocky-sdk-perf/worktrees/`, copies this harness into it and builds it
 against that revision's crates; sccache shares compiled dependencies. Remove
-old worktrees with `git worktree remove`.
+old worktrees with `git worktree remove`. `compare BASE [HEAD]` builds both
+sides (HEAD defaults to this checkout), alternates them scenario by scenario
+with at least 3 repeats, writes `results/compare/` and prints the comparison.
 
 Output is JSON lines: one `environment` line per invocation (CPU, cores,
 memory, OS, rustc, load) and one `result` line per distribution with `n`,
 `p50`, `p95`, `p99`, `max` and `mean` in µs, plus `ops_per_s` where it applies.
 `table` prints the median over runs and the p50 spread, `(max − min) / median`
 of the per-run p50s. `compare` takes each side's run medians, and calls a delta
-within noise when it is no larger than the bigger spread of the two sides.
+within noise when it is no larger than the bigger spread of the two sides or
+the per-run ranges overlap. With 3 runs, an A/A comparison of one revision
+with itself still flagged 1 of 48 stats, so gate on 5 repeats or on a gain
+that holds across stats.
 
 ## Scenarios
 

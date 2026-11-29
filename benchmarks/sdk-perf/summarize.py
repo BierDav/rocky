@@ -104,10 +104,16 @@ def print_failures(failures):
             print(f"Failed: {failure['scenario']} run {failure['run']}: {failure['error']}")
 
 
-def verdict(delta, noise, runs, better_when_higher):
+def overlap(base, head, stat):
+    before = [record[stat] for record in base if stat in record]
+    after = [record[stat] for record in head if stat in record]
+    return max(before) >= min(after) and max(after) >= min(before)
+
+
+def verdict(delta, noise, overlapping, runs, better_when_higher):
     if runs < MIN_RUNS:
         return f'fewer than {MIN_RUNS} runs'
-    if noise is None or abs(delta) <= noise:
+    if noise is None or abs(delta) <= noise or overlapping:
         return 'within noise'
     improved = delta > 0 if better_when_higher else delta < 0
     return 'better' if improved else 'worse'
@@ -135,7 +141,8 @@ def compare(arguments):
             print('| ' + ' | '.join([
                 scenario, variant, number(rows), metric, stat, shown(before), shown(after),
                 f'{delta * 100:+.1f}%', percent(noise),
-                verdict(delta, noise, runs, stat in HIGHER_IS_BETTER),
+                verdict(delta, noise, overlap(base[key], head[key], stat), runs,
+                        stat in HIGHER_IS_BETTER),
             ]) + ' |')
     missing = sorted(base.keys() ^ head.keys())
     if missing:

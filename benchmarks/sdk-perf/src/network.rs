@@ -228,6 +228,9 @@ impl Arrivals {
         retries.last = error.to_string();
         Ok(())
     }
+    fn retried_queries(&self) -> Result<u64, Failure> {
+        Ok(self.retries.lock().map_err(|_| "retries poisoned")?.count)
+    }
     fn retries(&self) -> Result<String, Failure> {
         let retries = self.retries.lock().map_err(|_| "retries poisoned")?;
         Ok(match retries.count {
@@ -459,6 +462,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
         "rows": context.fixture.rows,
         "changes": changes,
         "measured_changes": per_change.len(),
+        "retried_queries": arrivals.retried_queries()?,
     }));
     let mut total_extra = extra.clone();
     total_extra["ops_per_s"] = json!(if converge_seconds > 0.0 {
@@ -509,7 +513,7 @@ pub fn sync(context: &Context) -> Result<(), Failure> {
     let mut recheck = Recheck::default();
     recheck.add(&arrived.seen[skip..], &arrived.events[skip..]);
     let extra = recheck.annotate(
-        json!({ "rows": context.fixture.rows, "interval_us": LATENCY_INTERVAL.as_micros() }),
+        json!({ "rows": context.fixture.rows, "interval_us": LATENCY_INTERVAL.as_micros(), "retried_queries": arrivals.retried_queries()? }),
     );
     report.emit(
         "sync_latency",

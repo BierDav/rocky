@@ -183,13 +183,42 @@ struct Retries {
     last: String,
 }
 
+#[derive(Default)]
+struct Signals {
+    pending: Option<Instant>,
+    last: Option<Instant>,
+}
+
 #[derive(Clone, Default)]
 struct Arrivals {
     round: Arc<Mutex<Option<Round>>>,
     retries: Arc<Mutex<Retries>>,
+    signals: Arc<Mutex<Signals>>,
 }
 
 impl Arrivals {
+    fn signalled(&self) {
+        if let Ok(mut signals) = self.signals.lock() {
+            signals.pending.get_or_insert_with(Instant::now);
+        }
+    }
+    fn unsignalled(&self, polled: Instant) {
+        if let Ok(mut signals) = self.signals.lock()
+            && signals.pending.is_some_and(|at| at < polled)
+        {
+            signals.pending = None;
+        }
+    }
+    fn delivered(&self) -> Result<Instant, Failure> {
+        let mut signals = self.signals.lock().map_err(|_| "signals poisoned")?;
+        let at = signals.pending.take().unwrap_or_else(Instant::now);
+        signals.last = Some(at);
+        Ok(at)
+    }
+    fn signalled_since(&self, from: Instant) -> Result<bool, Failure> {
+        let signals = self.signals.lock().map_err(|_| "signals poisoned")?;
+        Ok(signals.pending.is_some() || signals.last.is_some_and(|at| at >= from))
+    }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<Round>>, Failure> {
         self.round.lock().map_err(|_| "arrivals poisoned".into())
     }
@@ -334,9 +363,39 @@ async fn drain(
     woken: Arc<tokio::sync::Notify>,
 ) -> Result<(), Failure> {
     loop {
-        events.next().await?;
-        arrivals.event(Instant::now())?;
+        let mut next = std::pin::pin!(events.next());
+        std::future::poll_fn(|cx| {
+            let polled = Instant::now();
+            let waker = std::task::Waker::from(Arc::new(Stamp {
+                inner: cx.waker().clone(),
+                arrivals: arrivals.clone(),
+            }));
+            let poll = next
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker));
+            if poll.is_pending() {
+                arrivals.unsignalled(polled);
+            }
+            poll
+        })
+        .await?;
+        arrivals.event(arrivals.delivered()?)?;
         woken.notify_one();
+    }
+}
+
+struct Stamp {
+    inner: std::task::Waker,
+    arrivals: Arrivals,
+}
+
+impl std::task::Wake for Stamp {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.arrivals.signalled();
+        self.inner.wake_by_ref();
     }
 }
 
@@ -346,9 +405,11 @@ async fn recheck(
     woken: Arc<tokio::sync::Notify>,
 ) -> Result<(), Failure> {
     loop {
-        let by_timeout = tokio::time::timeout(RECHECK, woken.notified())
+        let waited = Instant::now();
+        let timed_out = tokio::time::timeout(RECHECK, woken.notified())
             .await
             .is_err();
+        let by_timeout = timed_out && !arrivals.signalled_since(waited)?;
         let Some((low, high)) = arrivals.unresolved()? else {
             continue;
         };

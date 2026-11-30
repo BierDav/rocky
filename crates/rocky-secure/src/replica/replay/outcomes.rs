@@ -474,7 +474,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> Inner<A> {
     pub(crate) async fn replayed_prefix_for_test(
         &self,

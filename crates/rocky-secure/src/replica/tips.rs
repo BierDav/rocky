@@ -766,6 +766,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         revocations: &rocky_credentials::RevocationSet,
     ) -> Result<bool, Error> {
+        self.forget_revoked_peers(revocations).await?;
         self.invalidate_context();
         let mut changed = false;
         for graph in self.graphs.values_mut() {

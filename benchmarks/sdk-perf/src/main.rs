@@ -1,6 +1,8 @@
 mod local;
 mod measure;
 mod network;
+#[cfg(feature = "probes")]
+mod rebootstrap;
 mod workload;
 
 use measure::Report;
@@ -18,9 +20,10 @@ const USAGE: &str = "usage:
   rocky-sdk-perf run --scenario NAME --fixture DIR --work DIR [--seed S] [--run R] [--rev REV] [--quick] [--drop-caches]
   rocky-sdk-perf scenarios";
 
-const SCENARIOS: [&str; 8] = [
+const SCENARIOS: [&str; 9] = [
     "commit_small",
     "commit_to_event",
+    "commit_rebootstrap",
     "read",
     "read_import",
     "writes_sustained",
@@ -141,6 +144,8 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
     let result = match scenario {
         "commit_small" => local::commit_small(&context),
         "commit_to_event" => local::commit_to_event(&context),
+        #[cfg(feature = "probes")]
+        "commit_rebootstrap" => rebootstrap::commit_rebootstrap(&context),
         "read" => local::read(&context),
         "writes_sustained" => local::writes_sustained(&context),
         "open" => local::open(&context),

@@ -70,12 +70,18 @@ pub struct CompactionStatus {
 }
 
 impl<A: RowApplication> Inner<A> {
-    pub(super) fn path_seals(&self, domain: Scope) -> Result<Vec<SignedSeal>, Error> {
+    pub(super) fn path_seals(&self, domain: Scope) -> Result<Arc<[SignedSeal]>, Error> {
+        Ok(self.followed_path(domain)?.seals)
+    }
+    pub(super) fn path_ids(&self, domain: Scope) -> Result<Arc<[Commitment]>, Error> {
+        Ok(self.followed_path(domain)?.ids)
+    }
+    fn followed_path(&self, domain: Scope) -> Result<super::tips::FollowedPath, Error> {
         let Some(graph) = self.graphs.get(&domain) else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
         if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let mut cache = self
             .graph_cache
@@ -85,7 +91,15 @@ impl<A: RowApplication> Inner<A> {
         if let Some(path) = cache.paths.get(&key) {
             return Ok(path.clone());
         }
-        let path = tip_path_seals(graph, self.workspace.tip)?;
+        let seals = tip_path_seals(graph, self.workspace.tip)?;
+        let ids = seals
+            .iter()
+            .map(|seal| seal.id().map_err(credential))
+            .collect::<Result<Vec<_>, _>>()?;
+        let path = super::tips::FollowedPath {
+            seals: seals.into(),
+            ids: ids.into(),
+        };
         cache.paths.insert(key, path.clone());
         Ok(path)
     }
@@ -94,10 +108,7 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: Commitment,
     ) -> Result<Option<usize>, Error> {
-        Ok(self
-            .path_seals(domain)?
-            .iter()
-            .position(|known| known.id().is_ok_and(|id| id == seal)))
+        Ok(self.path_ids(domain)?.iter().position(|id| *id == seal))
     }
     async fn finalized(&self, domain: Scope) -> Result<Vec<Finalized>, Error> {
         let records = collect_rows(
@@ -189,10 +200,7 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Ok(None);
         };
-        self.path_seals(domain)?
-            .get(index)
-            .map(|seal| seal.id().map_err(credential))
-            .transpose()
+        Ok(self.path_ids(domain)?.get(index).copied())
     }
     async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
         let records = collect_rows(
@@ -2247,6 +2255,10 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn path_position(&self, domain: Scope, seal: Commitment) -> Option<usize> {
+        let inner = self.inner.lock(Class::Background).await;
+        inner.path_index(domain, seal).unwrap()
+    }
     pub(crate) async fn removing_seal(&self, domain: Scope) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;
         inner.last_removing_seal(domain).unwrap()

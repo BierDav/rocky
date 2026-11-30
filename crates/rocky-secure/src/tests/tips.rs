@@ -267,10 +267,17 @@ async fn walking_the_followed_path_lists_its_seals_in_order() {
     let replica = open(&f, &dir.path().join("path.db"), &PrivateKey::new()).await;
     main(&f, &replica).await;
     let mut seals = Vec::new();
-    for _ in 0..16 {
+    for at in 0..16 {
         let TipStatement::Seal(seal) = advance(&f, &replica).await.remove(0) else {
             panic!("a seal first");
         };
+        assert_eq!(
+            replica
+                .path_position(f.public.domain, seal.id().unwrap())
+                .await,
+            Some(at),
+            "each seal that moves the tip is found on the path at once"
+        );
         seals.push(seal);
     }
     assert_eq!(replica.walk_path_seals(f.public.domain).await, seals);

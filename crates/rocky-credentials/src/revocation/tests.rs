@@ -808,3 +808,88 @@ fn an_unlink_hands_a_shared_node_to_the_other_identity_in_every_order_and_path()
     assert_eq!(cases, 48);
     assert_eq!(digests.len(), 1, "every order and path converges");
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn an_unlink_cut_requires_the_issuers_delegating_chain_to_remain_unrevoked() {
+    use crate::testing::UntrustedIssuer as _;
+
+    let publisher = PrivateKey::new();
+    let (admin, admin_chain) = issuer(&publisher);
+    let database = admin_chain
+        .database_context(publisher.public_key())
+        .unwrap();
+    let identity = PrivateKey::new();
+    let node = PrivateKey::new();
+    let authority = crate::testing::authority(&admin, &admin_chain);
+    let grant = authority
+        .issue_untrusted_issuer(
+            identity.public_key(),
+            crate::Validity {
+                issued_at: NOW,
+                lifetime: std::time::Duration::from_secs(DAY),
+                clock_skew: std::time::Duration::ZERO,
+            },
+        )
+        .unwrap();
+    let chain = authority.chain_of(grant).certify(&identity, &node).unwrap();
+    let unlink = SignedRevocation::sign(
+        Revocation {
+            app: APP,
+            issuer: identity.public_key(),
+            time: NOW,
+            mode: RevocationMode::Lost,
+            nodes: [crate::PeerId::of(node.public_key())].into(),
+            identities: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            cut: vec![Cut {
+                identity: identity.public_key(),
+                lane: node.public_key(),
+                statements: vec![Head {
+                    sequence: 1,
+                    id: [1; 32],
+                }],
+            }],
+        },
+        &identity,
+        &chain,
+    )
+    .unwrap();
+    assert_eq!(
+        unlink.trusted_cut(&single(&unlink)).unwrap(),
+        &unlink.statement.cut
+    );
+
+    let end_admin = SignedRevocation::sign_in(
+        Revocation {
+            identities: [admin.public_key()].into(),
+            ..statement(&publisher, NOW, admin.public_key())
+        },
+        &publisher,
+        &CredentialChain::default(),
+        database,
+    )
+    .unwrap();
+    let revoked = RevocationSet::try_from(vec![unlink.clone(), end_admin]).unwrap();
+    assert!(unlink.trusted_cut(&revoked).unwrap().is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn removing_the_last_revocation_preserves_the_database_binding() {
+    let publisher = PrivateKey::new();
+    let (key, chain) = issuer(&publisher);
+    let database = chain.database_context(publisher.public_key()).unwrap();
+    let signed = signed(
+        statement(&key, NOW, PrivateKey::new().public_key()),
+        &(key, chain),
+    );
+    let trimmed = single(&signed).without(&[signed.id().unwrap()].into());
+    assert_eq!(trimmed, RevocationSet::new_in(database));
+    assert!(
+        trimmed
+            .verify_in(crate::DatabaseContext {
+                publisher: PrivateKey::new().public_key(),
+                ..database
+            })
+            .is_err()
+    );
+}

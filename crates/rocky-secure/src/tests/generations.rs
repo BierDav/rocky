@@ -530,6 +530,32 @@ impl Lineage {
     ) -> CredentialChain {
         self.certified_for(generation, user, node, trusted, None)
     }
+    pub(super) fn admin_credentials(
+        &self,
+        node: &PrivateKey,
+        expires: Option<u64>,
+    ) -> CredentialChain {
+        let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
+        self.certified_until(
+            3,
+            &PrivateKey::from_bytes(&user),
+            node,
+            Some(self.domain),
+            None,
+            expires,
+        )
+    }
+    pub(super) async fn open_admin(
+        &self,
+        path: &std::path::Path,
+        node: &PrivateKey,
+        expires: Option<u64>,
+    ) -> Result<EncryptedReplica<TypedRows>, Error> {
+        let mut config = self.config(3, node);
+        config.credentials = self.admin_credentials(node, expires);
+        self.open_with(path, config, 3, Some(self.projection(3)))
+            .await
+    }
     fn certified_for(
         &self,
         generation: u32,
@@ -538,7 +564,19 @@ impl Lineage {
         trusted: Option<rocky_core::Scope>,
         tables: Option<&[&str]>,
     ) -> CredentialChain {
+        self.certified_until(generation, user, node, trusted, tables, None)
+    }
+    fn certified_until(
+        &self,
+        generation: u32,
+        user: &PrivateKey,
+        node: &PrivateKey,
+        trusted: Option<rocky_core::Scope>,
+        tables: Option<&[&str]>,
+        until: Option<u64>,
+    ) -> CredentialChain {
         let (not_before, expires) = crate::tests::lifetime();
+        let expires = until.unwrap_or(expires);
         let capability = |subject, kind, delegations| Capability {
             subject,
             kind,

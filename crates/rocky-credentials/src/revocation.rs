@@ -17,6 +17,16 @@ pub const SIGNATURE_OVERHEAD: usize = 1024;
 pub const MAX_REVOCATION_SET_BYTES: usize = 4 * 1024 * 1024;
 pub const REVOCATION_SET_FULL: &str = "revocation set full: 1,024 live statements";
 
+fn lease_expiry_day(expires: u64) -> u64 {
+    match expires {
+        crate::NEVER => u64::MAX,
+        expires => expires.saturating_add(LIFETIME_SKEW).div_ceil(DAY),
+    }
+}
+pub(crate) fn lease_live(expires: u64, time: u64) -> bool {
+    time / DAY < lease_expiry_day(expires)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationMode {
@@ -259,11 +269,15 @@ impl SignedRevocation {
         self.chain.0.is_empty()
     }
     pub fn live(&self, time: u64) -> bool {
-        self.root() || self.identity_unlink() || self.statement.live(time)
+        time / DAY < self.expiry_day()
     }
     pub fn expiry_day(&self) -> u64 {
-        if self.root() || self.identity_unlink() {
+        if self.root() {
             u64::MAX
+        } else if self.identity_unlink() {
+            self.chain.certificate().map_or(u64::MAX, |certificate| {
+                lease_expiry_day(certificate.capability.expires)
+            })
         } else {
             self.statement.expiry_day()
         }
@@ -725,7 +739,12 @@ impl RevocationSet {
     pub fn pruned(&self, time: u64) -> Self {
         let mut set = Self {
             database: self.database.clone(),
-            certificates: self.certificates.clone(),
+            certificates: self
+                .certificates
+                .iter()
+                .filter(|(_, certificate)| lease_live(certificate.capability.expires, time))
+                .map(|(id, certificate)| (*id, certificate.clone()))
+                .collect(),
             ..Self::default()
         };
         for signed in self.statements.values() {
@@ -972,5 +991,7 @@ impl RevocationSet {
     }
 }
 
+#[cfg(test)]
+mod leases;
 #[cfg(test)]
 mod tests;

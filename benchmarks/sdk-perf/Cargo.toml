@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[features]
+# commit_rebootstrap seals and renews through rocky-sdk's test-support probes.
+probes = ["rocky-sdk/test-support"]
+
 [dependencies]
 rocky-sdk = { path = "../../crates/rocky-sdk" }
 rocky-tcp = { path = "../../crates/rocky-tcp" }

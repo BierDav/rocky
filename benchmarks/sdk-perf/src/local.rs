@@ -14,6 +14,7 @@ use std::{
 };
 
 const COMMIT_INTERVAL: Duration = Duration::from_millis(20);
+const PACED_WRITER_INTERVAL: Duration = Duration::from_millis(25);
 pub const READ_INTERVAL: Duration = Duration::from_millis(20);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -221,7 +222,13 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(context: &Context, database: &Database, ids: &[RowIdentity], seed: u64) -> Self {
+    fn start(
+        context: &Context,
+        database: &Database,
+        ids: &[RowIdentity],
+        seed: u64,
+        interval: Option<Duration>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let commits = Arc::new(AtomicUsize::new(0));
         let task = context.runtime.spawn({
@@ -233,7 +240,15 @@ impl Writer {
             );
             async move {
                 let mut rng = SplitMix::new(seed);
+                let mut ticks = interval.map(|interval| {
+                    let mut ticks = tokio::time::interval(interval);
+                    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticks
+                });
                 while !stop.load(Ordering::Relaxed) {
+                    if let Some(ticks) = ticks.as_mut() {
+                        ticks.tick().await;
+                    }
                     let id = &ids[rng.index(ids.len())];
                     workload::update(&database, id, workload::fresh_amount()).await?;
                     commits.fetch_add(1, Ordering::Relaxed);
@@ -300,30 +315,38 @@ pub fn read(context: &Context) -> Result<(), Failure> {
             json!({ "rows": context.fixture.rows, "ops_per_s": ops }),
         );
 
-        let writer = Writer::start(context, &database, &ids, context.seed + 7);
-        let contended = paced_reads(
-            context,
-            (&database, &ids),
-            kind,
-            &mut rng,
-            Pacer::new(READ_INTERVAL),
-            warmup,
-            |n, _| n >= samples,
-        )?;
-        let commits = writer.stop(context)?;
-        let mut extra = base.clone();
-        extra["writer_commits_per_s"] = json!(commits);
-        let scenario = kind.scenario();
-        context.report.emit(
-            scenario,
-            "writer",
-            "latency",
-            &contended.latency,
-            extra.clone(),
-        );
-        context
-            .report
-            .emit(scenario, "writer", "service", &contended.service, extra);
+        for (variant, interval) in [
+            ("writer", None),
+            ("writer_paced", Some(PACED_WRITER_INTERVAL)),
+        ] {
+            let writer = Writer::start(context, &database, &ids, context.seed + 7, interval);
+            let contended = paced_reads(
+                context,
+                (&database, &ids),
+                kind,
+                &mut rng,
+                Pacer::new(READ_INTERVAL),
+                warmup,
+                |n, _| n >= samples,
+            )?;
+            let commits = writer.stop(context)?;
+            let mut extra = base.clone();
+            extra["writer_commits_per_s"] = json!(commits);
+            if let Some(interval) = interval {
+                extra["writer_interval_us"] = json!(interval.as_micros());
+            }
+            let scenario = kind.scenario();
+            context.report.emit(
+                scenario,
+                variant,
+                "latency",
+                &contended.latency,
+                extra.clone(),
+            );
+            context
+                .report
+                .emit(scenario, variant, "service", &contended.service, extra);
+        }
     }
     context.block_on(database.close())?;
     Ok(())

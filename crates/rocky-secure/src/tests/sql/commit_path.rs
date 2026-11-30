@@ -38,10 +38,10 @@ async fn a_commit_on_an_analyzed_file_prepares_no_statement_again() {
         .await
         .unwrap();
     updated(&session, 20).await;
-    crate::sqlite::take_reprepared();
+    crate::sqlite::trace_reprepared(true);
     updated(&session, 21).await;
     assert_eq!(
-        crate::sqlite::take_reprepared(),
+        crate::sqlite::trace_reprepared(false),
         Vec::<String>::new(),
         "statistics must not make a commit compile its cached statements again"
     );

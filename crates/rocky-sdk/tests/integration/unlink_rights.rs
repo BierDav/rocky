@@ -1,6 +1,7 @@
-use crate::common::{Device, Failure, introduce};
+use crate::common::{Device, Failure, build, introduce, items, required, shopping};
 use rocky_sdk::{
-    DenyReason, DeviceId, ErrorKind, Network, PersonId, Right, transport::memory::Hub,
+    Access, Affinity, DenyReason, DeviceId, ErrorKind, Invite, Network, Partition, PersonId, Right,
+    Schema, SqlValue, Table, transport::memory::Hub,
 };
 use std::sync::Arc;
 
@@ -12,18 +13,38 @@ struct Members {
     other: Device,
 }
 
+fn wards() -> Schema {
+    build(
+        shopping(1).table(items()).table(
+            Table::replayed("charts")
+                .column(required("ward", Affinity::Text))
+                .column(required("note", Affinity::Text))
+                .primary_key(["ward"])
+                .partition_by(["ward"])
+                .partition_group("ward"),
+        ),
+    )
+}
+
+fn ward() -> Partition {
+    Partition::new("ward", vec![SqlValue::Text("A".into())])
+}
+
 async fn members() -> Result<Members, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
-    let owner = Device::create(
+    let schema = wards();
+    let owner = Device::create_with(
         &root.path().join("owner"),
+        &schema,
         Some(Network::Owned(hub.connector("owner"))),
     )
     .await?;
     let mut joined = Vec::new();
     for name in ["admin", "member", "other"] {
-        let device = Device::join(
+        let device = Device::join_with(
             &root.path().join(name),
+            &schema,
             &owner.invite().await,
             Network::Owned(hub.connector(name)),
         )
@@ -85,6 +106,13 @@ async fn an_admin_unlinks_a_members_lost_device() -> Result<(), Failure> {
 async fn a_revoked_admin_cannot_unlink_a_members_device() -> Result<(), Failure> {
     let members = members().await?;
     members.owner.admit(&members.admin).await;
+    assert!(members.admin.database.me().await?.admin);
+    let pending = members
+        .admin
+        .database
+        .invite(Invite::new(Access::Full))
+        .await?
+        .id;
     let demoted = members.admin.identity().await;
     members
         .owner
@@ -119,5 +147,38 @@ async fn a_revoked_admin_cannot_unlink_a_members_device() -> Result<(), Failure>
         .await
         .expect_err("a removed admin removes no one");
     assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    let refused = members
+        .admin
+        .database
+        .invite(Invite::new(Access::Full))
+        .await
+        .expect_err("a removed admin invites no one");
+    assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    let refused = members
+        .admin
+        .database
+        .invitations()
+        .await
+        .expect_err("a removed admin lists no invitations");
+    assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    let refused = members
+        .admin
+        .database
+        .cancel_invitation(pending)
+        .await
+        .expect_err("a removed admin cancels no invitation");
+    assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    let refused = members
+        .admin
+        .database
+        .create_partition(&ward())
+        .await
+        .expect_err("a removed admin creates no partition");
+    assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    members.owner.database.create_partition(&ward()).await?;
+    assert!(
+        !members.admin.database.me().await?.admin,
+        "a removed admin no longer reports itself an admin"
+    );
     Ok(())
 }

@@ -425,6 +425,7 @@ pub(super) struct Inner<A> {
     applied_heads: std::sync::Mutex<AppliedHeads>,
     latest_replayed_clock: std::sync::Mutex<Option<u64>>,
     pub(crate) readiness: blockers::Readiness,
+    position_ranges: positions::PositionRangeCache,
     metadata: metadata::Metadata,
     held_refresh: std::sync::Mutex<BTreeMap<ResourceScope, Commitment>>,
     author_sets: std::sync::Mutex<author_sets::Cache>,
@@ -1118,6 +1119,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         });
         let file = wal::OwnedFile::open(owner)?;
         let readiness = blockers::Readiness::new(&conn)?;
+        let position_ranges = positions::PositionRangeCache::new(&conn)?;
         let metadata = metadata::Metadata::new(&conn)?;
         let mut inner = Inner {
             conn,
@@ -1131,6 +1133,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             applied_heads: Default::default(),
             latest_replayed_clock: Default::default(),
             readiness,
+            position_ranges,
             metadata,
             held_refresh: Default::default(),
             record_dictionary: Default::default(),

@@ -104,20 +104,34 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) fn lists_checkpoints(&self) -> bool {
         self.unlisted.lists
     }
-    pub(in crate::replica) fn release_unlisted(&mut self, scope: ResourceScope) {
-        if let Some(held) = self.unlisted.held.get_mut(&scope) {
-            let approved = &mut self.unlisted.approved;
+    async fn release_unlisted(&mut self, scope: ResourceScope) -> Result<(), Error> {
+        if !self.unlisted.held.contains_key(&scope) {
+            return Ok(());
+        }
+        let frontier = self.frontier(scope).await?;
+        let caught_up = |held: &Held| {
+            held.signed.statement.frontier.iter().all(|position| {
+                frontier
+                    .log(position.author)
+                    .is_some_and(|log| log.held > position.sequence)
+            })
+        };
+        let gate = &mut self.unlisted;
+        if let Some(held) = gate.held.get_mut(&scope) {
+            let approved = &mut gate.approved;
             held.retain(|id, held| {
-                if !held.repair {
+                let keep = held.repair || !caught_up(held);
+                if !keep {
                     approved.remove(id);
                 }
-                held.repair
+                keep
             });
             if held.is_empty() {
-                self.unlisted.held.remove(&scope);
+                gate.held.remove(&scope);
             }
-            self.readiness.invalidate();
         }
+        self.readiness.invalidate();
+        Ok(())
     }
     pub(in crate::replica) fn installed_unlisted(
         &mut self,
@@ -275,19 +289,15 @@ impl<A: RowApplication> Inner<A> {
         signed: &SignedCheckpoint,
     ) -> Result<UnlistedRepair, Error> {
         let scope = signed.statement.scope;
-        let Some(need) = self
+        let peers = self
             .seal_need(scope)
             .await?
-            .filter(|need| need.replay == FrameReplay::Peers)
-        else {
-            return Ok(UnlistedRepair::Refused);
-        };
-        if !self.repair_clears(signed, true).await? {
+            .is_some_and(|need| need.replay == FrameReplay::Peers);
+        if !peers || !self.repair_clears(signed, true).await? {
             return Ok(UnlistedRepair::Refused);
         }
         let holds = self.holds_scope(scope).await?;
-        let prefers_listed = !need.listed.is_empty() && !self.approved(signed).await?;
-        if prefers_listed || self.waits_for_approval(signed, holds).await? {
+        if self.waits_for_approval(signed, holds).await? {
             self.hold_unlisted(signed, true)?;
             return Ok(UnlistedRepair::AwaitsApproval);
         }
@@ -345,9 +355,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(named)
     }
-    pub(crate) async fn release_unlisted(&self, scope: ResourceScope) {
+    pub(crate) async fn release_unlisted(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.release_unlisted(scope);
+        inner.release_unlisted(scope).await
     }
     pub async fn lists_checkpoints(&self) -> bool {
         self.inner

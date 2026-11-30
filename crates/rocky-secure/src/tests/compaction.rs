@@ -1013,6 +1013,7 @@ mod measurement;
 mod open_members;
 mod own;
 mod partial_reads;
+mod pruned_peers;
 mod readiness;
 mod receipts;
 mod revoked_signers;

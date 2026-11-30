@@ -255,9 +255,28 @@ impl NativeSession {
             FrameReplay::Peers if shared && self.retains_history(replica, scope).await? => {
                 replica.replay_at_seals(scope, true).await?
             }
+            FrameReplay::Peers if shared => {
+                return self.import_sealed_on_path(replica, scope).await;
+            }
             FrameReplay::Peers | FrameReplay::Never => {}
         }
         Ok(true)
+    }
+    async fn import_sealed_on_path<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let Some(signed) = self.checkpoint_offer(scope).await? else {
+            return Ok(true);
+        };
+        if !replica.sealed_on_followed_path(&signed).await? {
+            return Ok(true);
+        }
+        Ok(self
+            .import_within(replica, signed, CHECKPOINT_PAGE)
+            .await?
+            .is_some())
     }
     pub async fn replace_with_listed<A: RowApplication>(
         &mut self,

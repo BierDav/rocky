@@ -38,6 +38,7 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | `commit_small` | `write` of one row, paced every 20 ms: `update` sets a new amount by id, `insert` adds a row, `update_flush` adds `flush`, back to back after a 20 ms pause |
 | `commit_to_event` | start of a `write` to: `commit` its return, `event` the `observe` change with `Local` cause, `event_reread` a read of the row once both have happened |
 | `commit_rebootstrap` | one update while seal rebootstrap is pending, after commits to alternating tables fragment the held ranges |
+| `rebootstrap_steady` | that device with the owner sealing every 100 spread commits, a path of about 40 seals, then Live with every peer closed: `idle` the process's CPU time per second with no writes (µs/s, 10 000 is 1% of a core), `status` one `status()` read, back to back |
 | `read_point`, `read_list_50` | a read by id, or 50 rows of one account through an index, paced every 20 ms: `idle`; `idle_closed` back to back for ops/s; `writer_fresh` beside a task committing updates back to back; `writer_paced_fresh` with that writer paced at 40 commits/s; `import` on a joined device while `sync_now` pulls 10k rows |
 | `sync_import` | `sync_now` plus replay of 10k rows on the joined device, until they are readable, with the `import` reads running |
 | `writes_sustained` | one committed update with 1 or 4 writers back to back; ops/s is commits that finish in the 10 s window |
@@ -47,8 +48,9 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | `bootstrap` | `join` to the 200k replica with the invitation already issued, `readable` until B counts all rows |
 | `open_rebootstrap` | `open` of a copy of a 40k-row replica with a `Peers` `SealRebootstrap`: 32 earlier authors, a seal, then 8000 single-row commits alternating two tables; `readable` adds a point read, `status` the first `status()`, `settled` until process CPU stays under 15% for 10 s; `cpu` and `rchar` (KiB) cover open to settled; `first` opens the fresh copy, `again` reopens it. The fixture is seeded once per row count and seed under `~/.cache/rocky-sdk-perf/fixtures` and shared by both sides |
 
-Run `commit_rebootstrap` on its own with `--scenarios commit_rebootstrap`.
-It enables the SDK's test probes, so the default matrix excludes it.
+Run `commit_rebootstrap` and `rebootstrap_steady` on their own, as in
+`--scenarios commit_rebootstrap,rebootstrap_steady`.
+They enable the SDK's test probes, so the default matrix excludes them.
 
 Each read phase with a writer opens a fresh fixture before timing begins.
 The `_fresh` suffix distinguishes these results from earlier read

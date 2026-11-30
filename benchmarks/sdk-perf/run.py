@@ -119,7 +119,11 @@ def describe(checkout):
 
 # Scenarios that drive Rocky through its test-support probes (seal, renew). They build rocky-sdk
 # with that feature, so they run apart from the rest of the matrix.
-PROBED = (('commit_rebootstrap', 'small'), ('open_rebootstrap', 'rebootstrap'))
+PROBED = (
+    ('commit_rebootstrap', 'small'),
+    ('open_rebootstrap', 'rebootstrap'),
+    ('rebootstrap_steady', 'small'),
+)
 
 
 def features(arguments):

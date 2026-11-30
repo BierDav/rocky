@@ -22,11 +22,12 @@ const USAGE: &str = "usage:
   rocky-sdk-perf run --scenario NAME --fixture DIR --work DIR [--seed S] [--run R] [--rev REV] [--quick] [--drop-caches]
   rocky-sdk-perf scenarios";
 
-const SCENARIOS: [&str; 10] = [
+const SCENARIOS: [&str; 11] = [
     "commit_small",
     "commit_to_event",
     "commit_rebootstrap",
     "open_rebootstrap",
+    "rebootstrap_steady",
     "read",
     "read_import",
     "writes_sustained",
@@ -161,6 +162,7 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
         "commit_rebootstrap" => rebootstrap::commit_rebootstrap(&context),
         #[cfg(feature = "probes")]
         "open_rebootstrap" => reopen::open_rebootstrap(&context),
+        "rebootstrap_steady" => rebootstrap::rebootstrap_steady(&context),
         "read" => local::read(&context),
         "writes_sustained" => local::writes_sustained(&context),
         "open" => local::open(&context),

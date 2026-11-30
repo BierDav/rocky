@@ -887,6 +887,9 @@ pub(super) fn shared(error: &Error) -> Error {
             max: *max,
         },
         Error::Rejected(message) => Error::Rejected(message.clone()),
+        Error::Application(cause) if cause.is::<crate::network::MissingOperation>() => {
+            Error::Application(Box::new(crate::network::MissingOperation))
+        }
         Error::Incompatible(message) => Error::Incompatible(message.clone()),
         Error::Durability(message) => Error::Durability(message.clone()),
         Error::Corrupt(message) => Error::Corrupt(message.clone()),
@@ -903,5 +906,12 @@ mod sharing {
     fn a_corrupt_error_shared_again_keeps_one_consistency_prefix() {
         let original = Error::Corrupt("torn page".into());
         assert_eq!(shared(&shared(&original)).to_string(), original.to_string());
+    }
+    #[test]
+    fn a_shared_missing_operation_stays_typed() {
+        let original = Error::Application(Box::new(crate::network::MissingOperation));
+        assert!(
+            matches!(shared(&original), Error::Application(cause) if cause.is::<crate::network::MissingOperation>())
+        );
     }
 }

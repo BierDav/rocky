@@ -1201,7 +1201,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         ),
                     )));
                 }
-                None => return Err(denied("no checkpoint to transfer")),
+                None => {
+                    return Err(Error::Application(Box::new(
+                        crate::network::CheckpointSuperseded("no checkpoint to transfer"),
+                    )));
+                }
             },
         };
         let table = "secure_checkpoints";

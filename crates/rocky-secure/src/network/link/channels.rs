@@ -204,7 +204,7 @@ impl Channels {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return Err(denied("link ended"));
+            return Err(ended(LinkEnded::Link));
         }
         if started {
             if state.reconciling.contains_key(&direction) || generation < state.remote_reconcile {
@@ -236,7 +236,7 @@ impl Channels {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return Err(denied("link ended"));
+            return Err(ended(LinkEnded::Link));
         }
         if matches!(packet, Packet::Open { .. } | Packet::Publication { .. }) {
             let publication = match packet {
@@ -405,7 +405,7 @@ pub struct Reconcile {
 impl Reconcile {
     pub async fn close(mut self) -> Result<(), Error> {
         if self.handle.is_closed() {
-            return Err(denied("link ended"));
+            return Err(ended(LinkEnded::Link));
         }
         timeout(
             TIMEOUT,
@@ -419,7 +419,7 @@ impl Reconcile {
         )
         .await
         .map_err(|_| timed_out("link reconcile close timeout"))?
-        .map_err(|_| denied("link ended"))?;
+        .map_err(|_| ended(LinkEnded::Link))?;
         let mut events = self.handle.events.subscribe();
         timeout(TIMEOUT, async {
             loop {
@@ -435,9 +435,9 @@ impl Reconcile {
                     return Ok(());
                 }
                 if self.handle.is_closed() {
-                    return Err(denied("link ended before reconcile finish"));
+                    return Err(ended(LinkEnded::BeforeReconcileFinish));
                 }
-                events.changed().await.map_err(|_| denied("link ended"))?;
+                events.changed().await.map_err(|_| ended(LinkEnded::Link))?;
             }
         })
         .await
@@ -641,7 +641,7 @@ impl Handle {
         let generation = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.closed {
-                return Err(denied("link ended"));
+                return Err(ended(LinkEnded::Link));
             }
             if state.reconciling.contains_key(&self.direction) {
                 return Err(denied("link reconcile already active"));
@@ -670,7 +670,7 @@ impl Handle {
         )
         .await
         .map_err(|_| timed_out("link reconcile start timeout"))?
-        .map_err(|_| denied("link ended"))?;
+        .map_err(|_| ended(LinkEnded::Link))?;
         Ok(lease)
     }
 
@@ -686,7 +686,7 @@ impl Handle {
                 if drained {
                     return Ok(());
                 }
-                events.changed().await.map_err(|_| denied("link ended"))?;
+                events.changed().await.map_err(|_| ended(LinkEnded::Link))?;
             }
         })
         .await
@@ -723,7 +723,7 @@ impl Handle {
                 let reserved = {
                     let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if state.closed {
-                        return Err(denied("link ended"));
+                        return Err(ended(LinkEnded::Link));
                     }
                     if publication.is_some()
                         && state.slots.iter().any(|(key, slot)| {
@@ -762,7 +762,7 @@ impl Handle {
                 if let Some(reserved) = reserved {
                     return Ok::<_, Error>(reserved);
                 }
-                events.changed().await.map_err(|_| denied("link ended"))?;
+                events.changed().await.map_err(|_| ended(LinkEnded::Link))?;
             }
         })
         .await
@@ -828,7 +828,7 @@ impl Handle {
         packet: Packet,
     ) -> Result<(), Error> {
         if self.is_closed() {
-            return Err(denied("link ended"));
+            return Err(ended(LinkEnded::Link));
         }
         timeout(
             TIMEOUT,
@@ -841,7 +841,7 @@ impl Handle {
         )
         .await
         .map_err(|_| timed_out("link channel write timeout"))?
-        .map_err(|_| denied("link ended"))
+        .map_err(|_| ended(LinkEnded::Link))
     }
 }
 #[derive(Clone)]
@@ -1031,7 +1031,7 @@ impl Io {
     pub async fn close(&mut self) -> Result<(), Error> {
         if !self.closed {
             if self.handle.is_closed() {
-                return Err(denied("link ended"));
+                return Err(ended(LinkEnded::Link));
             }
             self.retire();
             #[cfg(test)]
@@ -1052,7 +1052,7 @@ impl Io {
                 if !pending {
                     return Ok(());
                 }
-                events.changed().await.map_err(|_| denied("link ended"))?;
+                events.changed().await.map_err(|_| ended(LinkEnded::Link))?;
             }
         })
         .await

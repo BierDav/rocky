@@ -423,8 +423,5 @@ pub(in crate::replica) enum PulledInstall {
     Deferred,
 }
 fn refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Rejected(_) | Error::Protocol(_) | Error::Incompatible(_)
-    )
+    crate::replica::identity::receipts::semantic_refusal(error)
 }

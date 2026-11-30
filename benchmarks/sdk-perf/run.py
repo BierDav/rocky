@@ -28,7 +28,7 @@ is within noise when it is no larger than the bigger p50 spread
 ((max - min) / median of the per-run values), when the per-run ranges overlap,
 or when the pairs disagree in sign. Verdicts from fewer than 5 pairs are marked
 exploratory. At 6 repeats an A/A comparison of one revision with itself is in
-results/baseline-v0.1.0-beta.10.md. `recheck_to_event` gets no verdict when the
+results/harness-ea289a098f50.md. `recheck_to_event` gets no verdict when the
 sides missed or left unconfirmed different numbers of notifications. `observe`
 events are coalesced per table, so any later event counts as delivering a row
 the 20 ms recheck found first; a dropped event shows as a longer delay there.

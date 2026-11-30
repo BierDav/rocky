@@ -226,14 +226,21 @@ pub(crate) async fn bootstrap(
                 .into_iter()
                 .next()
                 .flatten();
+            let authoritative = match offer {
+                Some(_) => true,
+                None => {
+                    let held = planning.changed_scopes(replica, &[*scope]).await?;
+                    !held.refused.contains(scope) && !held.importing.contains(scope)
+                }
+            };
             first = Some(planning);
-            Ok(Some(offer))
+            Ok(Some((offer, authoritative)))
         }
         .await;
         match offer {
             Err(error) => transfer.request_failed(*scope, &error),
             Ok(None) => {}
-            Ok(Some(offer)) => {
+            Ok(Some((offer, authoritative))) => {
                 if deferred(
                     replica,
                     upstream,
@@ -258,7 +265,8 @@ pub(crate) async fn bootstrap(
                     totals.retain(|old| old.scope != *scope);
                     totals.push(plan.clone());
                     planned.push(plan);
-                } else if replica.rebootstrap_progress(*scope).await?.is_none()
+                } else if authoritative
+                    && replica.rebootstrap_progress(*scope).await?.is_none()
                     && !replica.holds_revoked_frames(*scope).await?
                 {
                     pending.retain(|known| known != scope);

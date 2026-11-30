@@ -760,12 +760,21 @@ impl Settings {
         saved.validate_saved_contacts()?;
         Ok(serde_json::to_vec(&saved)?)
     }
-    pub fn exists(path: &Path) -> Result<bool, Failure> {
-        Ok(rocky_secure::read_authority_entry(path, AUTHORITY_IDENTITY_KEY)?.is_some())
+    pub(crate) fn exists_in(file: &rocky_secure::ReplicaFile) -> Result<bool, Failure> {
+        Ok(file.authority_entry(AUTHORITY_IDENTITY_KEY)?.is_some())
     }
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self, Failure> {
-        let Some((bytes, _)) = rocky_secure::read_authority_entry(path, AUTHORITY_IDENTITY_KEY)?
-        else {
+        Self::loaded(rocky_secure::read_authority_entry(
+            path,
+            AUTHORITY_IDENTITY_KEY,
+        )?)
+    }
+    pub(crate) fn load_from(file: &rocky_secure::ReplicaFile) -> Result<Self, Failure> {
+        Self::loaded(file.authority_entry(AUTHORITY_IDENTITY_KEY)?)
+    }
+    fn loaded(entry: Option<(Vec<u8>, u64)>) -> Result<Self, Failure> {
+        let Some((bytes, _)) = entry else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no identity in replica",

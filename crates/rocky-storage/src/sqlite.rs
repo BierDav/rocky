@@ -412,6 +412,8 @@ impl Connection {
     }
     pub fn open_read_only(path: &Path) -> Result<Self> {
         use rusqlite::OpenFlags;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::read_only_opens::record(path);
         let connection = Self::configure(crate::files::connect(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

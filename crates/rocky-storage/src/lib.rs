@@ -6,6 +6,8 @@ pub mod files;
 pub mod observe;
 pub mod parsed;
 pub mod partition_sql;
+#[cfg(any(test, feature = "test-support"))]
+pub mod read_only_opens;
 pub mod renamed;
 pub mod scoped_connection;
 pub mod sql;

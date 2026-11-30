@@ -217,6 +217,7 @@ pub fn paced_reads(
 struct Writer {
     stop: Arc<AtomicBool>,
     commits: Arc<AtomicUsize>,
+    busy: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<Result<(), Failure>>,
     started: Instant,
 }
@@ -231,10 +232,12 @@ impl Writer {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let commits = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(AtomicUsize::new(0));
         let task = context.runtime.spawn({
-            let (stop, commits, database, ids) = (
+            let (stop, commits, busy, database, ids) = (
                 stop.clone(),
                 commits.clone(),
+                busy.clone(),
                 database.clone(),
                 ids.to_vec(),
             );
@@ -250,8 +253,11 @@ impl Writer {
                         ticks.tick().await;
                     }
                     let id = &ids[rng.index(ids.len())];
-                    workload::update(&database, id, workload::fresh_amount()).await?;
-                    commits.fetch_add(1, Ordering::Relaxed);
+                    match workload::update(&database, id, workload::fresh_amount()).await {
+                        Ok(()) => commits.fetch_add(1, Ordering::Relaxed),
+                        Err(error) if is_busy(&error) => busy.fetch_add(1, Ordering::Relaxed),
+                        Err(error) => return Err(error),
+                    };
                 }
                 Ok(())
             }
@@ -259,15 +265,19 @@ impl Writer {
         Self {
             stop,
             commits,
+            busy,
             task,
             started: Instant::now(),
         }
     }
-    fn stop(self, context: &Context) -> Result<f64, Failure> {
+    fn stop(self, context: &Context) -> Result<(f64, usize), Failure> {
         self.stop.store(true, Ordering::Relaxed);
         let elapsed = self.started.elapsed();
         context.block_on(self.task)??;
-        Ok(rate(self.commits.load(Ordering::Relaxed), elapsed))
+        Ok((
+            rate(self.commits.load(Ordering::Relaxed), elapsed),
+            self.busy.load(Ordering::Relaxed),
+        ))
     }
 }
 
@@ -314,11 +324,12 @@ pub fn read(context: &Context) -> Result<(), Failure> {
             &closed,
             json!({ "rows": context.fixture.rows, "ops_per_s": ops }),
         );
-
-        for (variant, interval) in [
-            ("writer", None),
-            ("writer_paced", Some(PACED_WRITER_INTERVAL)),
-        ] {
+    }
+    for (variant, interval) in [
+        ("writer_paced", Some(PACED_WRITER_INTERVAL)),
+        ("writer", None),
+    ] {
+        for kind in [ReadKind::Point, ReadKind::List] {
             let writer = Writer::start(context, &database, &ids, context.seed + 7, interval);
             let contended = paced_reads(
                 context,
@@ -329,9 +340,10 @@ pub fn read(context: &Context) -> Result<(), Failure> {
                 warmup,
                 |n, _| n >= samples,
             )?;
-            let commits = writer.stop(context)?;
+            let (commits, busy) = writer.stop(context)?;
             let mut extra = base.clone();
             extra["writer_commits_per_s"] = json!(commits);
+            extra["writer_busy"] = json!(busy);
             if let Some(interval) = interval {
                 extra["writer_interval_us"] = json!(interval.as_micros());
             }

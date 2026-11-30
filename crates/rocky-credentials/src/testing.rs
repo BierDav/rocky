@@ -209,3 +209,84 @@ pub fn key_provider_contract(provider: &dyn crate::KeyProvider) {
 pub fn chain_verifications_on_this_thread() -> u64 {
     crate::signed::CHAIN_VERIFICATIONS.with(std::cell::Cell::get)
 }
+
+pub const SERVICE_SCOPE: rocky_core::Scope = rocky_core::Scope {
+    mesh: rocky_core::MeshId([1; 16]),
+    app: rocky_core::AppId([2; 16]),
+    domain: rocky_core::DomainId([3; 16]),
+};
+pub fn service_grant(table: u8) -> rocky_core::ResourceGrant {
+    rocky_core::ResourceGrant {
+        scope: rocky_core::ResourceScope {
+            domain: SERVICE_SCOPE,
+            encryption: [4; 32],
+            table: [table; 32],
+        },
+        rows: rocky_core::RowSelection::All,
+        rights: [rocky_core::Right::Read, rocky_core::Right::Insert].into(),
+        fields: rocky_core::FieldSelection::All,
+    }
+}
+pub struct Service {
+    pub publisher: PrivateKey,
+    pub database: crate::DatabaseContext,
+    pub admin: Authority<'static>,
+    pub key: PrivateKey,
+    pub seal: crate::Exchange,
+    pub seal_key: [u8; 32],
+    pub chain: CredentialChain,
+}
+pub fn service(time: u64, lifetime: std::time::Duration) -> Service {
+    let publisher = PrivateKey::new();
+    let admin_key = PrivateKey::new();
+    let database = crate::DatabaseContext {
+        publisher: publisher.public_key(),
+        scope: SERVICE_SCOPE,
+    };
+    let trusted = Authority::owner_in(&publisher, database)
+        .expect("an owner")
+        .issue_trusted(admin_key.public_key(), SERVICE_SCOPE, time)
+        .expect("an admin");
+    let admin = authority(&admin_key, &CredentialChain(vec![trusted]));
+    let key = PrivateKey::new();
+    let (seal, seal_key) = crate::Exchange::new();
+    let link = admin
+        .issue_service(
+            key.public_key(),
+            seal_key,
+            crate::Granted::explicit(vec![service_grant(5), service_grant(6)]),
+            crate::Validity {
+                issued_at: time,
+                lifetime,
+                clock_skew: std::time::Duration::from_secs(300),
+            },
+        )
+        .expect("a service");
+    let chain = admin.chain_of(link);
+    Service {
+        publisher,
+        database,
+        admin,
+        key,
+        seal,
+        seal_key,
+        chain,
+    }
+}
+impl Service {
+    pub fn pod(
+        &self,
+        time: u64,
+        lease: std::time::Duration,
+    ) -> (PrivateKey, PrivateKey, CredentialChain) {
+        let (pod, node) = (PrivateKey::new(), PrivateKey::new());
+        let chain = self
+            .chain
+            .clone()
+            .lease(&self.key, pod.public_key(), time, lease)
+            .expect("a lease")
+            .certify(&pod, &node)
+            .expect("a pod node");
+        (pod, node, chain)
+    }
+}

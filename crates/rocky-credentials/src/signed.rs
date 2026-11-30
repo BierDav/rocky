@@ -48,10 +48,10 @@ fn check_node(capability: &Capability, identity: PublicKey) -> Result<(), Error>
     if capability.kind != PrincipalKind::Node
         || capability.delegations != 0
         || !capability.grants.is_empty()
-        || capability.expires != crate::NEVER
         || !extended.partitions.is_empty()
         || extended.node != Some(crate::PeerId::of(capability.subject))
         || extended.issues
+        || extended.leases
         || extended.whole.is_some()
         || extended.role.is_some()
         || extended.trusted.is_some()
@@ -157,6 +157,7 @@ impl Attestation {
     ) -> bool {
         self.certificate.as_ref().is_some_and(|certificate| {
             certificate.capability.not_before > time
+                || certificate.capability.expires <= time
                 || revocations.ends_node_of(identity, certificate.claimed_node(), protected)
         })
     }
@@ -840,7 +841,7 @@ impl CredentialChain {
             .ok_or_else(|| denied("the chain certifies no node for a person"))?;
         if leaf.kind != PrincipalKind::Node
             || leaf.subject != node
-            || holder.kind != PrincipalKind::User
+            || !matches!(holder.kind, PrincipalKind::User | PrincipalKind::Deployment)
         {
             return Err(denied("the chain certifies no node for a person"));
         }
@@ -912,6 +913,7 @@ impl CredentialChain {
                 || stale
                 || capability.not_before >= capability.expires
                 || lifetime > MAX_CHAIN_LIFETIME + LIFETIME_SKEW
+                || (capability.kind == PrincipalKind::Deployment && lifetime > MAX_CHAIN_LIFETIME)
                 || capability.delegations as usize >= MAX_CREDENTIAL_DEPTH
                 || (held == 0
                     && !node
@@ -929,13 +931,23 @@ impl CredentialChain {
             }
             Self::shape(capability, &extended, signed.issuer)?;
             if let Some((parent, parent_extended)) = &parent {
-                let authority = parent_extended.issues;
+                let leased = parent_extended.leases
+                    && capability.kind == PrincipalKind::Deployment
+                    && !extended.leases
+                    && Self::same_access((parent, parent_extended), (capability, &extended));
+                let authority = parent_extended.issues || leased;
+                let node_expires = match parent.kind {
+                    PrincipalKind::Deployment => parent.expires,
+                    _ => crate::NEVER,
+                };
                 if parent.kind == PrincipalKind::Node
                     || parent.delegations == 0
                     || capability.delegations >= parent.delegations
                     || (!node
                         && (capability.not_before < parent.not_before
                             || capability.expires > parent.expires))
+                    || (node && (parent_extended.leases || capability.expires != node_expires))
+                    || (leased && lifetime > crate::MAX_LEASE + LIFETIME_SKEW)
                     || (parent.kind == PrincipalKind::Deployment
                         && capability.kind == PrincipalKind::User)
                     || extended.trusted.is_some()
@@ -1002,11 +1014,24 @@ impl CredentialChain {
                 "whole access and roles apply only to collection authority",
             ));
         }
+        if extended.leases != extended.seal_key.is_some()
+            || extended
+                .seal_key
+                .is_some_and(|key| !Self::own_seal_key(capability.subject, key))
+        {
+            return Err(denied(
+                "a leasing service, and only it, names its own sealing key",
+            ));
+        }
         let valid = match capability.kind {
             PrincipalKind::Node => check_node(capability, issuer).is_ok(),
-            PrincipalKind::User => extended.node.is_none(),
+            PrincipalKind::User => extended.node.is_none() && !extended.leases,
             PrincipalKind::Deployment => {
-                extended.node.is_none() && !extended.issues && extended.trusted.is_none()
+                extended.node.is_none()
+                    && !extended.issues
+                    && extended.trusted.is_none()
+                    && (!extended.leases
+                        || capability.delegations == crate::issue::SERVICE_DELEGATIONS)
             }
         };
         if valid {
@@ -1014,6 +1039,24 @@ impl CredentialChain {
         } else {
             Err(denied("invalid credential extension for its principal"))
         }
+    }
+    fn own_seal_key(subject: PublicKey, key: [u8; 32]) -> bool {
+        use curve25519_dalek::{edwards::CompressedEdwardsY, montgomery::MontgomeryPoint};
+        let converted = CompressedEdwardsY(*subject.as_bytes())
+            .decompress()
+            .map(|point| point.to_montgomery().to_bytes());
+        let cofactor_cleared = MontgomeryPoint(key).mul_clamped([1; 32]).to_bytes();
+        let small_order = cofactor_cleared == [0; 32];
+        !small_order && converted != Some(key)
+    }
+    fn same_access(
+        (parent, held): (&Capability, &Extended),
+        (child, leased): (&Capability, &Extended),
+    ) -> bool {
+        parent.grants == child.grants
+            && held.partitions == leased.partitions
+            && held.whole == leased.whole
+            && held.role == leased.role
     }
     pub fn verify_author(
         &self,
@@ -1158,6 +1201,8 @@ impl Credentials {
     }
 }
 
+#[cfg(test)]
+mod services;
 #[cfg(test)]
 mod tests {
     use super::*;

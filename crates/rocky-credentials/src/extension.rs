@@ -1,7 +1,7 @@
 use crate::{Error, decode_bounded, denied, encode};
 use serde::{Deserialize, Serialize};
 
-const EXTENSION_VERSION: u32 = 20;
+const EXTENSION_VERSION: u32 = 21;
 const MAX_EXTENSION: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,9 @@ struct Body {
     database: Option<DatabaseContext>,
     possession: Option<crate::NodePossession>,
     line_signer: bool,
+    leases: bool,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    seal_key: Option<[u8; 32]>,
 }
 #[derive(Deserialize)]
 struct Versioned {
@@ -46,6 +49,8 @@ pub struct Extended {
     pub database: Option<DatabaseContext>,
     pub possession: Option<crate::NodePossession>,
     pub line_signer: bool,
+    pub leases: bool,
+    pub seal_key: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -81,6 +86,8 @@ impl Extension {
             database: extended.database,
             possession: extended.possession,
             line_signer: extended.line_signer,
+            leases: extended.leases,
+            seal_key: extended.seal_key,
         };
         let extension = Self(encode(&body)?);
         extension.read()?;
@@ -127,6 +134,8 @@ impl Extension {
             database: body.database,
             possession: body.possession,
             line_signer: body.line_signer,
+            leases: body.leases,
+            seal_key: body.seal_key,
         })
     }
 }
@@ -140,7 +149,7 @@ mod tests {
         let current = Extension::new(Extended::default()).unwrap();
         assert_eq!(current.read().unwrap(), Extended::default());
         let body: Body = decode_bounded(&current.0, MAX_EXTENSION).unwrap();
-        assert_eq!(EXTENSION_VERSION, 20);
+        assert_eq!(EXTENSION_VERSION, 21);
         assert_eq!(body.version, EXTENSION_VERSION);
         for version in (0..EXTENSION_VERSION).chain([EXTENSION_VERSION + 1, u32::MAX]) {
             let other = Extension(
@@ -159,6 +168,8 @@ mod tests {
                     database: None,
                     possession: None,
                     line_signer: false,
+                    leases: false,
+                    seal_key: None,
                 })
                 .unwrap(),
             );

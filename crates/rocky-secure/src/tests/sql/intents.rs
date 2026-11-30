@@ -428,6 +428,119 @@ async fn an_earlier_arrival_rewinds_and_redo_reevaluates_later_outcomes() {
     );
 }
 
+const PAST_AUTHOR_EXPIRY_SECONDS: u64 = 7200;
+
+async fn rewinds_past_an_expired_author(
+    t: &Typed,
+    dir: &Scratch,
+    alice: EncryptedReplica<TypedRows>,
+) {
+    let both = [t.items, t.salaries];
+    let open = |name: &'static str| async move {
+        t.open(&dir.path().join(name), &PrivateKey::new(), t.full(), &both)
+            .await
+    };
+    let (bob, carol, erin, frank) = (
+        open("b.db").await,
+        open("c.db").await,
+        open("e.db").await,
+        open("f.db").await,
+    );
+    let [earlier] = insert(
+        &sql(&bob, &both).await,
+        "INSERT INTO salaries VALUES('bob',20)",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap()
+    .frames
+    .try_into()
+    .unwrap();
+    let alices = create(&alice, &both, 10).await;
+    assert!(replay_stamp(&earlier) < replay_stamp(&alices));
+    for frame in [earlier.clone(), alices.clone()] {
+        assert_eq!(erin.receive(frame).await.unwrap(), ReceiveStatus::Applied);
+    }
+    assert_eq!(
+        carol.receive(alices.clone()).await.unwrap(),
+        ReceiveStatus::Applied,
+        "Carol applies Alice's frame while Alice's chain is current"
+    );
+
+    CLOCK_SKEW.with(|skew| skew.set(PAST_AUTHOR_EXPIRY_SECONDS));
+    let received = carol.receive(earlier.clone()).await;
+    let after_expiry = frank.receive(alices.clone()).await;
+    let (carol_rows, erin_rows) = (amounts(&carol, &both).await, amounts(&erin, &both).await);
+    let (carol_outcomes, erin_outcomes) = (outcomes(&carol).await, outcomes(&erin).await);
+    let frank_rows = amounts(&frank, &both).await;
+    CLOCK_SKEW.with(|skew| skew.set(0));
+
+    assert_eq!(received.unwrap(), ReceiveStatus::Applied);
+    assert_eq!(
+        carol_outcomes,
+        vec![None, None],
+        "Bob's earlier frame rewinds Carol, and Alice's frame stays admitted in the redo"
+    );
+    assert_eq!(
+        carol_rows,
+        vec![
+            vec![text("ann"), SqlValue::Integer(10)],
+            vec![text("bob"), SqlValue::Integer(20)],
+        ]
+    );
+    assert_eq!(
+        (carol_rows, carol_outcomes),
+        (erin_rows, erin_outcomes),
+        "Carol converges with Erin, who applied both frames before Alice's chain ended"
+    );
+    assert!(
+        !matches!(after_expiry, Ok(ReceiveStatus::Applied)),
+        "a replica that first sees Alice's frame after her chain ended refuses it: \
+         {after_expiry:?}"
+    );
+    assert!(frank_rows.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewind_after_its_authors_credential_expired_keeps_an_applied_frame() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let node = PrivateKey::new();
+    let alice = t
+        .open(&dir.path().join("a.db"), &node, t.full(), &both)
+        .await;
+    alice
+        .renew_credentials(t.credentials_until(&node, t.full(), now().unwrap() + 3600))
+        .await
+        .unwrap();
+    rewinds_past_an_expired_author(&t, &dir, alice).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewind_after_a_pods_lease_ended_keeps_its_applied_frame() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let node = PrivateKey::new();
+    let chain = t.pod_credentials(&node, std::time::Duration::from_secs(3600));
+    assert_eq!(
+        chain.certificate().unwrap().capability.expires,
+        chain.0[chain.0.len() - 2].capability.expires,
+        "the pod node's certificate ends with its lease"
+    );
+    let config = SecureConfig {
+        credentials: chain,
+        ..t.config(&node, t.full(), &both)
+    };
+    let alice = t
+        .open_configured(&dir.path().join("a.db"), config.into())
+        .await;
+    rewinds_past_an_expired_author(&t, &dir, alice).await;
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_seal_ends_rewinds_and_makes_drops_final() {
     let t = Typed::new();

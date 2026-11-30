@@ -7,6 +7,7 @@ use rocky_core::{AppId, Commitment, PrincipalKind, ResourceGrant};
 use std::collections::BTreeSet;
 
 pub const NEVER: u64 = u64::MAX;
+pub(crate) const SERVICE_DELEGATIONS: u8 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Granted {
@@ -103,6 +104,25 @@ impl<'a> Authority<'a> {
     ) -> Result<SignedCapability, Error> {
         let (grants, extended) = granted.extended(self.origin()?);
         self.sign_link(subject, grants, extended, 1, validity)
+    }
+    pub fn issue_service(
+        &self,
+        subject: PublicKey,
+        seal_key: [u8; 32],
+        granted: Granted,
+        validity: crate::Validity,
+    ) -> Result<SignedCapability, Error> {
+        let (grants, mut extended) = granted.extended(self.origin()?);
+        extended.leases = true;
+        extended.seal_key = Some(seal_key);
+        self.sign_principal(
+            PrincipalKind::Deployment,
+            subject,
+            grants,
+            extended,
+            SERVICE_DELEGATIONS,
+            validity,
+        )
     }
     pub fn issue_trusted(
         &self,
@@ -223,6 +243,24 @@ impl<'a> Authority<'a> {
         &self,
         subject: PublicKey,
         grants: Vec<ResourceGrant>,
+        extended: Extended,
+        delegations: u8,
+        validity: crate::Validity,
+    ) -> Result<SignedCapability, Error> {
+        self.sign_principal(
+            PrincipalKind::User,
+            subject,
+            grants,
+            extended,
+            delegations,
+            validity,
+        )
+    }
+    fn sign_principal(
+        &self,
+        kind: PrincipalKind,
+        subject: PublicKey,
+        grants: Vec<ResourceGrant>,
         mut extended: Extended,
         delegations: u8,
         validity: crate::Validity,
@@ -268,6 +306,9 @@ impl<'a> Authority<'a> {
             return Err(denied("a credential lives at most 366 days"));
         }
         let (mut not_before, mut expires) = (time.saturating_sub(skew), time.saturating_add(ttl));
+        if kind == PrincipalKind::Deployment {
+            expires = expires.min(not_before.saturating_add(MAX_CHAIN_LIFETIME));
+        }
         if let Some(parent) = self.chain.0.last() {
             let parent = &parent.capability;
             let held = parent.extended()?;
@@ -287,7 +328,7 @@ impl<'a> Authority<'a> {
         let signed = SignedCapability::sign(
             Capability {
                 subject,
-                kind: PrincipalKind::User,
+                kind,
                 grants,
                 not_before,
                 expires,
@@ -305,7 +346,12 @@ impl<'a> Authority<'a> {
         validity: crate::Validity,
     ) -> Result<SignedCapability, Error> {
         let extended = prior.extended()?;
-        if prior.kind != PrincipalKind::User
+        let kind_renews = match prior.kind {
+            PrincipalKind::User => !extended.leases,
+            PrincipalKind::Deployment => extended.leases,
+            PrincipalKind::Node => false,
+        };
+        if !kind_renews
             || revocations.revokes(&prior.subject)
             || extended
                 .origin
@@ -319,7 +365,8 @@ impl<'a> Authority<'a> {
         if extended.trusted.is_some() {
             return Err(denied("a trusted grant never expires and is never renewed"));
         }
-        self.sign_link(
+        self.sign_principal(
+            prior.kind,
             prior.subject,
             prior.grants.clone(),
             Extended {
@@ -329,6 +376,8 @@ impl<'a> Authority<'a> {
                 issues: extended.issues,
                 trusted: None,
                 origin: extended.origin,
+                leases: extended.leases,
+                seal_key: extended.seal_key,
                 ..Extended::default()
             },
             prior.delegations,
@@ -366,7 +415,7 @@ pub(crate) fn node_certificate(
     holder: &dyn IdentityProvider,
     node: &PrivateKey,
     database: crate::DatabaseContext,
-    not_before: u64,
+    (not_before, expires): (u64, u64),
     (sequence, previous): (u64, Option<rocky_core::Commitment>),
     line_signer: bool,
 ) -> Result<SignedCapability, Error> {
@@ -377,7 +426,7 @@ pub(crate) fn node_certificate(
         delegations: 0,
         grants: Vec::new(),
         not_before,
-        expires: NEVER,
+        expires,
         extension: Extension::new(Extended {
             node: Some(PeerId::of(node.public_key())),
             sequence: Some(sequence),
@@ -432,16 +481,66 @@ impl CredentialChain {
                 .ok_or_else(|| denied("missing authority"))?
                 .issuer,
         )?;
-        let not_before = self.holder(holder)?.not_before;
+        let held = self.holder(holder)?;
+        let lease = match held.kind {
+            PrincipalKind::Deployment => (held.not_before, held.expires),
+            _ => (held.not_before, NEVER),
+        };
         let leaf = node_certificate(
             holder,
             node,
             database,
-            not_before,
+            lease,
             (sequence, previous),
             line_signer,
         )?;
         self.0.push(leaf);
+        Ok(self)
+    }
+    pub fn lease(
+        mut self,
+        service: &dyn IdentityProvider,
+        pod: PublicKey,
+        time: u64,
+        lease: std::time::Duration,
+    ) -> Result<Self, Error> {
+        let held = self.holder(service)?;
+        let extended = held.extended()?;
+        let lease = lease.as_secs();
+        if held.kind != PrincipalKind::Deployment
+            || !extended.leases
+            || lease == 0
+            || lease > crate::MAX_LEASE
+        {
+            return Err(denied("only a service leases a pod, for up to 30 days"));
+        }
+        let not_before = time
+            .saturating_sub(crate::LIFETIME_SKEW)
+            .max(held.not_before);
+        let expires = time.saturating_add(lease).min(held.expires);
+        if not_before >= expires || time < held.not_before {
+            return Err(denied("the service credential is not current"));
+        }
+        let leased = SignedCapability::sign(
+            Capability {
+                subject: pod,
+                kind: PrincipalKind::Deployment,
+                grants: held.grants.clone(),
+                not_before,
+                expires,
+                delegations: SERVICE_DELEGATIONS - 1,
+                extension: Extension::new(Extended {
+                    partitions: extended.partitions,
+                    whole: extended.whole,
+                    role: extended.role,
+                    origin: extended.origin,
+                    database: extended.database,
+                    ..Extended::default()
+                })?,
+            },
+            service,
+        )?;
+        self.0.push(leased);
         Ok(self)
     }
     pub fn unlink(

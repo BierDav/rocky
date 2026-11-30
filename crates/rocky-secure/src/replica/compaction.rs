@@ -2247,6 +2247,21 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn removing_seal(&self, domain: Scope) -> Option<usize> {
+        let inner = self.inner.lock(Class::Background).await;
+        inner.last_removing_seal(domain).unwrap()
+    }
+    pub(crate) async fn set_catalog_entry_keeping_caches(
+        &self,
+        manifest: Commitment,
+        definition: Option<rocky_core::ApplicationManifest>,
+    ) -> Option<rocky_core::ApplicationManifest> {
+        let mut inner = self.inner.lock(Class::Background).await;
+        match definition {
+            Some(definition) => inner.catalog.insert(manifest, definition),
+            None => inner.catalog.remove(&manifest),
+        }
+    }
     pub(crate) async fn walk_path_seals(&self, domain: Scope) -> Vec<SignedSeal> {
         let inner = self.inner.lock(Class::Background).await;
         tip_path_seals(inner.graph_for(domain).unwrap(), inner.workspace.tip).unwrap()

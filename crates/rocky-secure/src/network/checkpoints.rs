@@ -168,7 +168,7 @@ impl NativeSession {
             .checkpoint_offer(scope)
             .await?
             .ok_or_else(|| denied("the peer offers no checkpoint"))?;
-        self.import_within(replica, signed, quota).await
+        self.import_within(replica, signed, quota, true).await
     }
     pub async fn rebootstrap_at_seals<A: RowApplication>(
         &mut self,
@@ -246,7 +246,7 @@ impl NativeSession {
             && need.listed.contains(&signed.id()?)
         {
             return Ok(self
-                .import_within(replica, signed, CHECKPOINT_PAGE)
+                .import_within(replica, signed, CHECKPOINT_PAGE, false)
                 .await?
                 .is_some());
         }
@@ -276,7 +276,10 @@ impl NativeSession {
         {
             return Ok(true);
         }
-        match self.import_within(replica, signed, CHECKPOINT_PAGE).await {
+        match self
+            .import_within(replica, signed, CHECKPOINT_PAGE, true)
+            .await
+        {
             Ok(imported) => Ok(imported.is_some()),
             Err(error) if super::refuses_candidate(&error) => Ok(true),
             Err(error) => {
@@ -307,7 +310,7 @@ impl NativeSession {
             return Ok(true);
         }
         Ok(self
-            .import_within(replica, signed, CHECKPOINT_PAGE)
+            .import_within(replica, signed, CHECKPOINT_PAGE, false)
             .await?
             .is_some())
     }
@@ -377,13 +380,14 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         signed: Box<SignedCheckpoint>,
         quota: usize,
+        surface: bool,
     ) -> Result<Option<RebootstrapReport>, Error> {
         let scope = signed.statement.scope;
         let checkpoint = signed.id()?;
         let progress = match replica.rebootstrap_progress(scope).await? {
             Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
             _ => {
-                replica.begin_rebootstrap(*signed).await?;
+                replica.begin_import(*signed, surface).await?;
                 staged_progress(replica, scope).await?
             }
         };
@@ -567,7 +571,10 @@ impl NativeSession {
         let already_installed = replica.checkpoint_installed(&signed).await?;
         let rebootstrap = match already_installed {
             true => None,
-            false => self.import_within(replica, signed, CHECKPOINT_PAGE).await?,
+            false => {
+                self.import_within(replica, signed, CHECKPOINT_PAGE, advice.is_none())
+                    .await?
+            }
         };
         let catch_up = if already_installed || rebootstrap.is_some() {
             self.catch_up(replica, scope, quota).await?

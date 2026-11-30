@@ -286,15 +286,21 @@ pub(crate) async fn bootstrap(
                     None => session(replica, upstream).await?,
                 };
                 let (catch_up, checkpoint) = if imported {
-                    (
-                        session.sync_scope(replica, scope, QUOTA).await?.catch_up,
-                        None,
-                    )
+                    match session.sync_scope(replica, scope, QUOTA).await {
+                        Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+                            session.close().await?;
+                            return Ok::<_, Failure>(());
+                        }
+                        report => (report?.catch_up, None),
+                    }
                 } else {
-                    let report = session
-                        .bootstrap_scope(replica, scope, QUOTA)
-                        .await?
-                        .ok_or("the peer withdrew its checkpoint")?;
+                    let report = match session.bootstrap_scope(replica, scope, QUOTA).await {
+                        Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+                            session.close().await?;
+                            return Ok::<_, Failure>(());
+                        }
+                        report => report?.ok_or("the peer withdrew its checkpoint")?,
+                    };
                     imported = report.rebootstrap.is_some();
                     (
                         report.catch_up,
@@ -634,8 +640,9 @@ async fn rows_scope(
                         }
                         Err(error) if rocky_secure::network::refuses_candidate(&error) => {
                             progress(false);
-                            transfer.add(*scope, moved);
-                            continue;
+                            pulled = session.catch_up(replica, *scope, QUOTA).await?;
+                            moved.pulled += pulled.frames;
+                            moved.bytes += pulled.bytes;
                         }
                         result => {
                             if result.as_ref().err().is_none_or(counts_against_checkpoint) {
@@ -668,22 +675,20 @@ async fn rows_scope(
             }
             if pulled.behind && !pulled.exhausted {
                 progress(true);
-                let report = match session.bootstrap_scope(replica, *scope, QUOTA).await {
-                    Err(error) if rocky_secure::network::refuses_candidate(&error) => {
-                        progress(false);
-                        transfer.add(*scope, moved);
-                        continue;
+                match session.bootstrap_scope(replica, *scope, QUOTA).await {
+                    Err(error) if rocky_secure::network::refuses_candidate(&error) => {}
+                    report => {
+                        let report = report?
+                            .ok_or("the peer offers no checkpoint to restore its retained base")?;
+                        pulled = report.catch_up;
+                        moved.pulled += pulled.frames;
+                        moved.bytes += pulled.bytes;
+                        moved.checkpoint = report
+                            .rebootstrap
+                            .as_ref()
+                            .map(|imported| (imported.checkpoint, imported.superseded));
                     }
-                    report => report?,
                 }
-                .ok_or("the peer offers no checkpoint to restore its retained base")?;
-                pulled = report.catch_up;
-                moved.pulled += pulled.frames;
-                moved.bytes += pulled.bytes;
-                moved.checkpoint = report
-                    .rebootstrap
-                    .as_ref()
-                    .map(|imported| (imported.checkpoint, imported.superseded));
                 if !pulled.exhausted {
                     progress(false);
                 }

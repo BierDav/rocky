@@ -386,6 +386,17 @@ impl<A: RowApplication> Inner<A> {
         if self.staging(id).await?.is_some() {
             return Ok(PulledInstall::Deferred);
         }
+        let holds = self.holds_anything(scope, id).await?;
+        match self.install_gate(&signed, holds, false).await? {
+            crate::replica::compaction::InstallGate::Allowed => {}
+            crate::replica::compaction::InstallGate::HeldBack => {
+                return Ok(PulledInstall::Deferred);
+            }
+            crate::replica::compaction::InstallGate::NoLongerRepairs => {
+                self.drop_pulled(id).await?;
+                return Ok(PulledInstall::Refused);
+            }
+        }
         for (staged, kept) in kept(self.replayed_scope(scope)) {
             self.conn
                 .execute(
@@ -408,6 +419,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         self.drop_pulled(id).await?;
         self.verified_at.remove(&id);
+        self.installed_unlisted(scope, signed.id()?);
         Ok(PulledInstall::Installed)
     }
 }

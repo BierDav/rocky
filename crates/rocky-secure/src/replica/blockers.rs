@@ -224,6 +224,7 @@ impl<A: RowApplication> Inner<A> {
                 ),
             );
         }
+        let lists = self.lists_checkpoints();
         for candidate in self.unlisted_candidates(domain).await? {
             readiness.add(
                 candidate.scope,
@@ -231,10 +232,13 @@ impl<A: RowApplication> Inner<A> {
                     scope_label(&candidate.scope),
                     BlockerKind::UnlistedCheckpoint {
                         seal: candidate.seal.as_ref().map(hex),
-                        checkpoint: hex(&candidate.checkpoint),
+                        checkpoint: candidate.checkpoint.into(),
                         signer: candidate.signer.to_hex(),
                     },
-                    ClearsBy::Application,
+                    match lists {
+                        true => ClearsBy::Application,
+                        false => ClearsBy::AnyPeer,
+                    },
                 ),
             );
         }

@@ -20,8 +20,8 @@ mod rebootstrap;
 mod unlisted;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
 pub use unlisted::UnlistedCandidate;
-pub(in crate::replica) use unlisted::UnlistedGate;
 pub(crate) use unlisted::UnlistedRepair;
+pub(in crate::replica) use unlisted::{InstallGate, UnlistedGate};
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 

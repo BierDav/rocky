@@ -2,6 +2,8 @@ use super::super::generations::{identity_insert, session};
 use super::*;
 use crate::network::{self, NativeSession};
 
+const QUOTA: usize = MAX_SECURE_FRAME / 2;
+
 async fn serve(mut session: NativeSession, source: &Replica) {
     while session.serve_once(source).await.is_ok() {}
 }
@@ -120,11 +122,11 @@ async fn offered(
         .unwrap()
 }
 
-fn hex(bytes: &Commitment) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn checkpoint_id(bytes: &Commitment) -> rocky_core::CheckpointId {
+    (*bytes).into()
 }
 
-async fn awaiting(replica: &Replica) -> Vec<(String, rocky_core::ClearsBy)> {
+async fn awaiting(replica: &Replica) -> Vec<(rocky_core::CheckpointId, rocky_core::ClearsBy)> {
     let mut held: Vec<_> = replica
         .blockers()
         .await
@@ -268,7 +270,7 @@ async fn an_admin_worker_waits_for_approval_of_an_unlisted_checkpoint_and_the_wo
     );
     assert_eq!(
         awaiting(&joined.joiner).await,
-        vec![(hex(&candidate), rocky_core::ClearsBy::Application)]
+        vec![(checkpoint_id(&candidate), rocky_core::ClearsBy::Application)]
     );
     assert!(!joined.joiner.approve_checkpoint([9; 32]).await.unwrap());
     assert!(joined.rebootstrap().await.unwrap());
@@ -292,9 +294,7 @@ async fn an_admin_worker_waits_for_approval_of_an_unlisted_checkpoint_and_the_wo
     }
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_repair_whose_seal_leaves_the_path_while_staged_does_not_install() {
-    let joined = joiner_without_tags(true).await;
+async fn stage_repair(joined: &Joiner) -> Commitment {
     let (lineage, joiner) = (&joined.lineage, &joined.joiner);
     let tags = lineage.scope("tags");
     let key = &joined.keys[2];
@@ -323,10 +323,14 @@ async fn a_repair_whose_seal_leaves_the_path_while_staged_does_not_install() {
         after = page.next;
         joiner.stage_checkpoint_page(page).await.unwrap();
         if after.is_none() {
-            break;
+            return checkpoint;
         }
     }
-    let (_, statements) = rival(lineage, &joined.sealed);
+}
+
+async fn refuses_once_off_path(lineage: &Lineage, joiner: &Replica, sealed: &SignedSeal) {
+    let tags = lineage.scope("tags");
+    let (_, statements) = rival(lineage, sealed);
     joiner.receive_tip_statements(&statements).await.unwrap();
     let refused = joiner.finish_rebootstrap(tags).await;
     assert!(
@@ -337,11 +341,104 @@ async fn a_repair_whose_seal_leaves_the_path_while_staged_does_not_install() {
     assert_eq!(base(joiner, tags).await, None);
 }
 
+async fn read_blockers(replica: &Replica, table: &str) -> Vec<crate::BlockerKind> {
+    match session(replica)
+        .await
+        .run(&format!("SELECT key FROM {table}"), vec![])
+        .await
+    {
+        Err(Error::Blocked(blockers)) => blockers.into_iter().map(|blocker| blocker.kind).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn two_checkpoints_at_one_seal_restore_from_the_first_peer_or_the_approved_one() {
+async fn a_newly_held_candidate_shows_in_the_next_read_of_its_scope() {
+    let joined = joiner_without_tags(false).await;
+    let tags = joined.lineage.scope("tags");
+    let signed = offered(&joined.pruned, &joined.lineage, &joined.keys[2], tags).await;
+    joined.joiner.set_lists_checkpoints(true).await;
+    let unlisted = |kinds: &[crate::BlockerKind]| {
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, crate::BlockerKind::UnlistedCheckpoint { .. }))
+    };
+    assert!(!unlisted(&read_blockers(&joined.joiner, "tags").await));
+    assert_eq!(
+        joined.joiner.unlisted_repair(&signed).await.unwrap(),
+        crate::replica::UnlistedRepair::AwaitsApproval
+    );
+    assert!(unlisted(&read_blockers(&joined.joiner, "tags").await));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn held_candidates_past_the_limit_evict_the_earliest_arrival() {
+    let joined = joiner_without_tags(false).await;
+    let tags = joined.lineage.scope("tags");
+    let signed = offered(&joined.pruned, &joined.lineage, &joined.keys[2], tags).await;
+    let mut variants: Vec<_> = (0..5)
+        .map(|sequence| {
+            let mut variant = signed.clone();
+            variant.statement.sequence = 1000 + sequence;
+            variant
+        })
+        .collect();
+    variants.sort_by_key(|variant| variant.id().unwrap());
+    for variant in &variants {
+        joined.joiner.hold_unlisted_for_test(variant).await;
+    }
+    let newest: Vec<_> = variants[1..]
+        .iter()
+        .map(|variant| variant.id().unwrap())
+        .collect();
+    assert_eq!(joined.joiner.held_unlisted_for_test(tags).await, newest);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_repair_whose_seal_leaves_the_path_while_staged_does_not_install() {
+    let joined = joiner_without_tags(true).await;
+    stage_repair(&joined).await;
+    refuses_once_off_path(&joined.lineage, &joined.joiner, &joined.sealed).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_staged_repair_resumed_after_a_restart_does_not_install_once_its_seal_left_the_path() {
+    let joined = joiner_without_tags(true).await;
+    let checkpoint = stage_repair(&joined).await;
+    let Joiner {
+        lineage,
+        _dir,
+        keys,
+        sealed,
+        joiner,
+        ..
+    } = joined;
+    drop(joiner);
+    let joiner = lineage
+        .reopen(&_dir.path().join("joiner.db"), &keys[2], 3, 3)
+        .await
+        .unwrap();
+    let staged = joiner
+        .rebootstrap_progress(lineage.scope("tags"))
+        .await
+        .unwrap();
+    assert_eq!(staged.map(|(staged, _, _)| staged), Some(checkpoint));
+    refuses_once_off_path(&lineage, &joiner, &sealed).await;
+}
+
+struct TwoSigners {
+    lineage: Lineage,
+    dir: Scratch,
+    keys: [PrivateKey; 7],
+    first: Replica,
+    peers: Vec<Replica>,
+    ids: Vec<Commitment>,
+}
+
+async fn two_signers_at_one_seal() -> TwoSigners {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
-    let keys: [PrivateKey; 6] = std::array::from_fn(|_| PrivateKey::new());
+    let keys: [PrivateKey; 7] = std::array::from_fn(|_| PrivateKey::new());
     let first = open(&lineage, &dir, "first", &keys[0]).await;
     let second = open(&lineage, &dir, "second", &keys[1]).await;
     follow_main(&lineage, &first).await;
@@ -376,31 +473,65 @@ async fn two_checkpoints_at_one_seal_restore_from_the_first_peer_or_the_approved
         ids[0], ids[1],
         "each signer's checkpoint at the seal differs"
     );
-    let mut joiners = Vec::new();
-    for index in [4, 5] {
-        let joiner = open(&lineage, &dir, &format!("joiner{index}"), &keys[index]).await;
-        crate::tests::exchange_graphs(&peers[0], &joiner, lineage.domain).await;
+    TwoSigners {
+        lineage,
+        dir,
+        keys,
+        first,
+        peers,
+        ids,
+    }
+}
+
+impl TwoSigners {
+    async fn joiner(&self, index: usize) -> Replica {
+        let lineage = &self.lineage;
+        let joiner = open(
+            lineage,
+            &self.dir,
+            &format!("joiner{index}"),
+            &self.keys[index],
+        )
+        .await;
+        crate::tests::exchange_graphs(&self.peers[0], &joiner, lineage.domain).await;
         import_checkpoint(
-            &lineage,
-            &peers[0],
+            lineage,
+            &self.peers[0],
             &joiner,
-            &keys[index],
+            &self.keys[index],
             lineage.scope("items"),
         )
         .await;
-        assert!(need(&joiner, &lineage, tags).await.is_some());
-        joiners.push(joiner);
+        assert!(
+            need(&joiner, lineage, lineage.scope("tags"))
+                .await
+                .is_some()
+        );
+        joiner
     }
+    async fn rebootstrap(&self, joiner: (&Replica, usize), peer: usize) -> bool {
+        rebootstrap(
+            &self.lineage,
+            (joiner.0, &self.keys[joiner.1]),
+            (&self.peers[peer], &self.keys[peer + 2]),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn two_checkpoints_at_one_seal_restore_from_the_first_peer_or_the_approved_one() {
+    let two = two_signers_at_one_seal().await;
+    let (lineage, ids) = (&two.lineage, &two.ids);
+    let tags = lineage.scope("tags");
+    let joiners = [two.joiner(4).await, two.joiner(5).await];
 
     let automatic = &joiners[0];
-    for (peer, key) in [(&peers[0], &keys[2]), (&peers[1], &keys[3])] {
-        assert!(
-            rebootstrap(&lineage, (automatic, &keys[4]), (peer, key))
-                .await
-                .unwrap()
-        );
+    for peer in [0, 1] {
+        assert!(two.rebootstrap((automatic, 4), peer).await);
     }
-    assert_eq!(need(automatic, &lineage, tags).await, None);
+    assert_eq!(need(automatic, lineage, tags).await, None);
     assert_eq!(
         base(automatic, tags).await,
         Some(ids[0]),
@@ -409,36 +540,48 @@ async fn two_checkpoints_at_one_seal_restore_from_the_first_peer_or_the_approved
 
     let listing = &joiners[1];
     listing.set_lists_checkpoints(true).await;
-    for (peer, key) in [(&peers[0], &keys[2]), (&peers[1], &keys[3])] {
-        assert!(
-            rebootstrap(&lineage, (listing, &keys[5]), (peer, key))
-                .await
-                .unwrap()
-        );
+    for peer in [0, 1] {
+        assert!(two.rebootstrap((listing, 5), peer).await);
     }
     let mut expected = vec![
-        (hex(&ids[0]), rocky_core::ClearsBy::Application),
-        (hex(&ids[1]), rocky_core::ClearsBy::Application),
+        (checkpoint_id(&ids[0]), rocky_core::ClearsBy::Application),
+        (checkpoint_id(&ids[1]), rocky_core::ClearsBy::Application),
     ];
     expected.sort();
     assert_eq!(awaiting(listing).await, expected, "both candidates surface");
     assert!(listing.approve_checkpoint(ids[1]).await.unwrap());
+    assert!(two.rebootstrap((listing, 5), 0).await);
     assert!(
-        rebootstrap(&lineage, (listing, &keys[5]), (&peers[0], &keys[2]))
-            .await
-            .unwrap()
-    );
-    assert!(
-        need(listing, &lineage, tags).await.is_some(),
+        need(listing, lineage, tags).await.is_some(),
         "the approval names the second peer's checkpoint only"
     );
-    assert!(
-        rebootstrap(&lineage, (listing, &keys[5]), (&peers[1], &keys[3]))
-            .await
-            .unwrap()
-    );
-    assert_eq!(need(listing, &lineage, tags).await, None);
+    assert!(two.rebootstrap((listing, 5), 1).await);
+    assert_eq!(need(listing, lineage, tags).await, None);
     assert_eq!(base(listing, tags).await, Some(ids[1]));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_worker_that_does_not_list_waits_on_any_peer_while_another_checkpoint_is_listed() {
+    let two = two_signers_at_one_seal().await;
+    let (lineage, ids) = (&two.lineage, &two.ids);
+    let tags = lineage.scope("tags");
+    let records = list_checkpoints(lineage, &two.first).await;
+    let joiner = two.joiner(6).await;
+    joiner.receive_tip_statements(&records).await.unwrap();
+    assert_eq!(
+        need(&joiner, lineage, tags).await.unwrap().listed,
+        vec![ids[0]]
+    );
+    assert!(two.rebootstrap((&joiner, 6), 1).await);
+    assert_eq!(
+        awaiting(&joiner).await,
+        vec![(checkpoint_id(&ids[1]), rocky_core::ClearsBy::AnyPeer)],
+        "a worker cannot approve, so a peer holding the listed checkpoint clears it"
+    );
+    assert!(two.rebootstrap((&joiner, 6), 0).await);
+    assert_eq!(need(&joiner, lineage, tags).await, None);
+    assert_eq!(base(&joiner, tags).await, Some(ids[0]));
+    assert!(awaiting(&joiner).await.is_empty());
 }
 
 fn requiring(peer: &PrivateKey) -> crate::RetentionPolicy {
@@ -629,4 +772,212 @@ async fn a_peer_checkpoint_older_than_the_off_path_base_is_not_imported() {
         "the older checkpoint is not imported"
     );
     assert!(need(&a, &lineage, scope).await.is_some());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_listing_replica_holds_back_an_unlisted_checkpoint_pulled_for_its_seal() {
+    let Rivals {
+        lineage,
+        _dir,
+        keys,
+        a,
+        b,
+    } = off_path_base(true).await;
+    let scope = lineage.scope("items");
+    let held = base(&a, scope).await;
+    let winner = b
+        .checkpoint_status(scope)
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    a.set_lists_checkpoints(true).await;
+    a.want_seal(lineage.domain, winner.statement.seal.unwrap())
+        .await
+        .unwrap();
+    let (mut client, server) = network::link::testing::sessions(
+        (&a, keys[0].clone(), lineage.credentials(3, &keys[0])),
+        (&b, keys[1].clone(), lineage.credentials(3, &keys[1])),
+    )
+    .await
+    .unwrap();
+    let (pulled, ()) = tokio::join!(
+        async {
+            let pulled = client.pull_wanted_seals(&a).await.unwrap();
+            client.close().await.unwrap();
+            pulled
+        },
+        serve(server, &b)
+    );
+    assert!(pulled);
+    assert_eq!(
+        base(&a, scope).await,
+        held,
+        "the pulled checkpoint is held back"
+    );
+    assert!(need(&a, &lineage, scope).await.is_some());
+    assert_eq!(
+        awaiting(&a).await,
+        vec![(
+            checkpoint_id(&winner.id().unwrap()),
+            rocky_core::ClearsBy::Application
+        )]
+    );
+}
+
+struct Behind {
+    lineage: Lineage,
+    _dir: Scratch,
+    keys: [PrivateKey; 3],
+    signer: Replica,
+    history: Replica,
+    listing: Replica,
+    checkpoint: Commitment,
+}
+
+async fn listing_behind_a_pruned_prefix() -> Behind {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let signer = open(&lineage, &dir, "signer", &keys[0]).await;
+    let history = open(&lineage, &dir, "history", &keys[1]).await;
+    let listing = open(&lineage, &dir, "listing", &keys[2]).await;
+    follow_main(&lineage, &signer).await;
+    insert(&signer, "one", "one").await;
+    sync(&lineage, &signer, &listing, &keys[2]).await;
+    listing
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    super::churn(&signer, super::RIVAL_CHURN, "c").await;
+    insert(&signer, "two", "two").await;
+    sync(&lineage, &signer, &history, &keys[1]).await;
+    seal(&lineage, &signer).await;
+    let scope = lineage.scope("items");
+    let mut policy = requiring(&keys[1]);
+    policy
+        .behind
+        .insert(rocky_credentials::PeerId::of(keys[2].public_key()));
+    signer.set_retention_policy(scope, policy).await.unwrap();
+    signer
+        .admit_peer(
+            keys[1].public_key(),
+            &lineage.credentials(3, &keys[1]),
+            signer.followed_tip().await,
+        )
+        .await
+        .unwrap();
+    signer
+        .acknowledge_frontier(
+            keys[1].public_key(),
+            &lineage.credentials(3, &keys[1]),
+            &signer.frontier(scope).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(signer.compact(lineage.domain, 0).await.unwrap().pruned > 0);
+    listing.set_lists_checkpoints(true).await;
+    let (mut client, server) = network::link::testing::sessions(
+        (&listing, keys[2].clone(), lineage.credentials(3, &keys[2])),
+        (&signer, keys[0].clone(), lineage.credentials(3, &keys[0])),
+    )
+    .await
+    .unwrap();
+    let (refused, ()) = tokio::join!(
+        async {
+            client.sync_tip_graph(&listing).await.unwrap();
+            assert!(
+                client
+                    .catch_up(&listing, scope, QUOTA)
+                    .await
+                    .unwrap()
+                    .behind
+            );
+            let refused = client.rebootstrap(&listing, scope, QUOTA).await;
+            client.close().await.unwrap();
+            refused
+        },
+        serve(server, &signer)
+    );
+    assert!(
+        matches!(&refused, Err(error) if network::refuses_candidate(error)),
+        "{refused:?}"
+    );
+    let checkpoint = base(&signer, scope).await.unwrap();
+    assert_eq!(
+        awaiting(&listing).await,
+        vec![(
+            checkpoint_id(&checkpoint),
+            rocky_core::ClearsBy::Application
+        )]
+    );
+    Behind {
+        lineage,
+        _dir: dir,
+        keys,
+        signer,
+        history,
+        listing,
+        checkpoint,
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_held_back_import_behind_a_pruned_prefix_stops_blocking_once_the_checkpoint_is_listed() {
+    let behind = listing_behind_a_pruned_prefix().await;
+    let records = list_checkpoints(&behind.lineage, &behind.signer).await;
+    behind
+        .listing
+        .receive_tip_statements(&records)
+        .await
+        .unwrap();
+    assert!(awaiting(&behind.listing).await.is_empty());
+    assert!(
+        !behind
+            .listing
+            .approve_checkpoint(behind.checkpoint)
+            .await
+            .unwrap()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_held_back_import_behind_a_pruned_prefix_stops_blocking_once_frames_catch_up() {
+    let behind = listing_behind_a_pruned_prefix().await;
+    let (lineage, keys) = (&behind.lineage, &behind.keys);
+    let scope = lineage.scope("items");
+    crate::tests::exchange_graphs(&behind.signer, &behind.history, lineage.domain).await;
+    behind
+        .history
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    let (mut client, server) = network::link::testing::sessions(
+        (
+            &behind.listing,
+            keys[2].clone(),
+            lineage.credentials(3, &keys[2]),
+        ),
+        (
+            &behind.history,
+            keys[1].clone(),
+            lineage.credentials(3, &keys[1]),
+        ),
+    )
+    .await
+    .unwrap();
+    let ((), ()) = tokio::join!(
+        async {
+            client.sync_tip_graph(&behind.listing).await.unwrap();
+            let caught_up = client
+                .catch_up(&behind.listing, scope, QUOTA)
+                .await
+                .unwrap();
+            assert!(!caught_up.behind);
+            client.close().await.unwrap();
+        },
+        serve(server, &behind.history)
+    );
+    assert_eq!(titles(&behind.listing).await.len(), 2);
+    assert!(awaiting(&behind.listing).await.is_empty());
 }

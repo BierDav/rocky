@@ -1638,6 +1638,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 
     pub async fn begin_rebootstrap(&self, signed: SignedCheckpoint) -> Result<(), Error> {
+        self.begin_import(signed, false).await
+    }
+    pub(crate) async fn begin_import(
+        &self,
+        signed: SignedCheckpoint,
+        surface: bool,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.verify_import_statement(&signed).await?;
         let statement = &signed.statement;
@@ -1651,10 +1658,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Some(id) => inner.holds_anything(scope, id).await?,
             None => false,
         };
-        if holds && inner.holds_back(&signed)? {
-            return Err(Error::Application(Box::new(
-                crate::network::CheckpointHeldBack,
-            )));
+        if let Some(refused) = inner.install_gate(&signed, holds, surface).await?.refusal() {
+            return Err(refused);
         }
         let bytes = signed.to_bytes()?;
         if statement.no_frames() {
@@ -2257,18 +2262,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let direct = staging.direct;
         signed.verify_authority(&inner, time)?;
         let checkpoint = signed.id()?;
-        if inner.unlisted.repairing(scope, checkpoint) && !inner.repairs_seal_need(&signed).await? {
+        if let Some(refused) = inner.install_gate(&signed, !direct, false).await?.refusal() {
             transaction!(inner, |inner| match direct {
                 true => inner.abort_direct(scope, id).await,
                 false => inner.clear_staging(id).await,
             })?;
             inner.load_direct().await?;
-            inner.unlisted.abandon(scope);
             inner.publish_revision().await?;
             drop(flush_guard(inner, &self.inner).await?);
-            return Err(Error::Application(Box::new(
-                crate::network::CheckpointNoLongerRepairs,
-            )));
+            return Err(refused);
         }
         let statement = signed.statement.clone();
         if statement.no_frames()
@@ -2322,7 +2324,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         });
         inner.load_direct().await?;
         let report = report?;
-        inner.unlisted.installed(scope, checkpoint);
+        inner.installed_unlisted(scope, checkpoint);
         inner.verified_at.remove(&id);
         inner.publish_revision().await?;
         drop(inner);

@@ -2471,6 +2471,7 @@ impl<A: RowApplication> Inner<A> {
             .merge(&stored, self.config.publisher, self.definition.app, now()?)
             .map_err(credential)?;
         self.opening_revocations = (merged != stored).then_some(merged);
+        self.forget_revoked_peers(&stored).await?;
         self.invalidate_context();
         self.config.revocations = stored;
         *self

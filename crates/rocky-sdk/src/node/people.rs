@@ -453,7 +453,10 @@ impl Node {
         &self,
     ) -> Result<(crate::enrollment::Settings, Registry), crate::Failure> {
         let settings = (*self.settings_snapshot().await).clone();
-        if !settings.issuer() {
+        if let Some(statement) = self.revocation_notice.revoked(&settings).await? {
+            return Err(Box::new(crate::enrollment::Revoked(statement)));
+        }
+        if settings.admin_links().is_none() {
             return Err(Box::new(crate::Error::refused(
                 crate::Right::Administer,
                 crate::DenyReason::AdminRequired,

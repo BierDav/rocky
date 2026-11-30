@@ -1733,6 +1733,51 @@ async fn an_import_asks_for_the_next_page_while_it_stores_the_current_one() {
     );
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pages_received_before_a_link_ends_are_staged_so_the_import_resumes_after_them() {
+    const ROWS: u16 = 160;
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let (a, a_credentials) = open(&f, &dir.path().join("a.db"), &a_key).await;
+    let name = "n".repeat(200);
+    for index in 0..ROWS {
+        a.author_buffered(handle(index), insert(&f, index, &name), vec![])
+            .await
+            .unwrap();
+    }
+    compacted(&f, &a).await;
+    let (b, b_credentials) = open(&f, &dir.path().join("b.db"), &b_key).await;
+    share_graph(&f, &a, (&b, &b_key, &b_credentials)).await;
+    let (mut session, serving) = network::link::testing::sessions(
+        (&b, b_key.clone(), b_credentials),
+        (&a, a_key.clone(), a_credentials),
+    )
+    .await
+    .unwrap();
+    let (imported, ()) = tokio::join!(
+        async {
+            let imported = session.bootstrap_scope(&b, f.public, 4096).await;
+            drop_like_a_failed_sync(session);
+            imported
+        },
+        serving.serve_pulls(&a, 1)
+    );
+    assert!(imported.is_err(), "{imported:?}");
+    let (_, cursor, complete) = b.rebootstrap_progress(f.public).await.unwrap().unwrap();
+    assert!(!complete, "the first pull must leave pages to fetch");
+    assert!(
+        cursor.is_some(),
+        "the pages of the one answered pull are staged although the link ended before a full batch"
+    );
+    let shown = all_rows(&f, &b).await;
+    assert!(
+        !shown.is_empty() && shown.len() < usize::from(ROWS),
+        "{}",
+        shown.len()
+    );
+}
+
 fn drop_like_a_failed_sync(session: NativeSession) {
     drop(session);
 }

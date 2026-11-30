@@ -226,7 +226,13 @@ pub(crate) async fn bootstrap(
                 .into_iter()
                 .next()
                 .flatten();
-            let authoritative = offer.is_some() || planning.peer_holds(replica, *scope).await?;
+            let authoritative = match offer {
+                Some(_) => true,
+                None => {
+                    let held = planning.changed_scopes(replica, &[*scope]).await?;
+                    !held.refused.contains(scope) && !held.importing.contains(scope)
+                }
+            };
             first = Some(planning);
             Ok(Some((offer, authoritative)))
         }

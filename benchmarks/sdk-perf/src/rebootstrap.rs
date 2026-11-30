@@ -3,7 +3,10 @@ use crate::{
     measure::{Pacer, Samples},
     workload::{self, SplitMix},
 };
-use rocky_sdk::{BlockerKind, Configuration, Database, DatabaseStatus, PersonId, RowIdentity, SyncMode};
+use rocky_sdk::{
+    Affinity, BlockerKind, Column, Configuration, Database, DatabaseStatus, PersonId, RowIdentity,
+    Schema, SyncMode, Table,
+};
 use serde_json::json;
 use std::{
     sync::Arc,
@@ -14,7 +17,49 @@ const COMMIT_INTERVAL: Duration = Duration::from_millis(20);
 const OWNER_ROWS: u64 = 1_000;
 const WRITERS: usize = 32;
 const ROWS_PER_WRITER: u64 = 4;
-const SETTLE: Duration = Duration::from_secs(120);
+const SETTLE: Duration = Duration::from_secs(300);
+const SPREAD_COMMITS: u64 = 4_000;
+
+fn schema() -> Result<Schema, rocky_sdk::Error> {
+    Schema::builder("sdkperf", 1)
+        .table(workload::entries())
+        .table(Table::replayed("notes").column(Column::new("n", Affinity::Integer).required()))
+        .build()
+}
+
+async fn spread_history(owner: &Database, seed: u64, first: u64) -> Result<u64, Failure> {
+    let mut last = first;
+    for commit in 0..SPREAD_COMMITS {
+        last += 1;
+        if commit.is_multiple_of(2) {
+            workload::insert_one(owner, seed, last).await?;
+        } else {
+            let n = workload::integer(last);
+            owner
+                .write(async |tx| tx.execute("INSERT INTO notes(n) VALUES(?)", vec![n]).await)
+                .await?;
+        }
+    }
+    Ok(last)
+}
+
+async fn wait_for_note(database: &Database, n: u64) -> Result<(), Failure> {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let rows = database
+            .query("SELECT 1 FROM notes WHERE n = ?", vec![workload::integer(n)])
+            .await?
+            .collect()
+            .await?;
+        if !rows.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("note {n} did not arrive in {SETTLE:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 fn rebootstrap_waits(status: &DatabaseStatus) -> bool {
     status
@@ -41,7 +86,7 @@ struct Promoted {
 }
 
 async fn promoted(context: &Context) -> Result<Promoted, Failure> {
-    let schema = workload::schema()?;
+    let schema = schema()?;
     let created = Configuration::new(context.directory("owner"), &schema)?
         .network(workload::loopback())
         .sync(SyncMode::Live)
@@ -53,10 +98,11 @@ async fn promoted(context: &Context) -> Result<Promoted, Failure> {
     let writers = context.scaled(WRITERS);
     let mut last = OWNER_ROWS;
     for writer in 0..writers {
-        let device = workload::join(
+        let device = workload::join_with(
             &owner,
             &context.directory(&format!("writer{writer}")),
             SyncMode::Live,
+            &schema,
         )
         .await?;
         for _ in 0..ROWS_PER_WRITER {
@@ -67,8 +113,17 @@ async fn promoted(context: &Context) -> Result<Promoted, Failure> {
         device.close().await?;
     }
     owner.seal().await?;
-    let promoted = workload::join(&owner, &context.directory("promoted"), SyncMode::Live).await?;
+    let promoted = workload::join_with(
+        &owner,
+        &context.directory("promoted"),
+        SyncMode::Live,
+        &schema,
+    )
+    .await?;
     wait_for_row(&promoted, last).await?;
+    let spread = spread_history(&owner, context.seed, last).await?;
+    wait_for_note(&promoted, spread - u64::from(!SPREAD_COMMITS.is_multiple_of(2))).await?;
+    wait_for_row(&promoted, spread - u64::from(SPREAD_COMMITS.is_multiple_of(2))).await?;
     let person = promoted.me().await?.person;
     owner.make_admin(PersonId::new(person.key()), root).await?;
     promoted.renew().await?;
@@ -96,6 +151,7 @@ pub fn commit_rebootstrap(context: &Context) -> Result<(), Failure> {
     let samples = context.scaled(500);
     let mut latency = Samples::default();
     let mut pacer = Pacer::new(COMMIT_INTERVAL);
+    eprintln!("commit_rebootstrap: measuring");
     for index in 0..warmup + samples {
         let id = &ids[rng.index(ids.len())];
         let amount = workload::fresh_amount();
@@ -116,6 +172,7 @@ pub fn commit_rebootstrap(context: &Context) -> Result<(), Failure> {
         json!({
             "rows": ids.len(),
             "writers": writers,
+            "spread_commits": SPREAD_COMMITS,
             "interval_us": COMMIT_INTERVAL.as_micros(),
         }),
     );

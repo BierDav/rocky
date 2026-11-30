@@ -796,7 +796,6 @@ impl Connection {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let (reply, replied) = oneshot::channel();
         let _ = self
             .shared
             .input
@@ -804,11 +803,10 @@ impl Connection {
                 connection: self.id,
                 #[cfg(feature = "qualification")]
                 queued: web_time::Instant::now(),
-                reply,
+                reply: oneshot::channel().0,
             })
             .await;
         self.closed.store(true, Ordering::SeqCst);
-        let _ = replied.await;
     }
 }
 impl Drop for Connection {
@@ -2174,38 +2172,38 @@ mod tests {
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_close_that_queued_its_disconnect_disconnects_once() -> Result<(), Failure> {
         use futures_util::FutureExt;
-        for served in [true, false] {
-            let (input, mut requests) = mpsc::channel(1);
-            let (cleanup, mut cleanups) = mpsc::unbounded_channel();
-            let claim = if served {
-                "served-close"
-            } else {
-                "queued-close"
-            };
-            let connection = queued_connection(input, cleanup, claim)?;
-            let mut closing = Box::pin(connection.close());
-            assert!((&mut closing).now_or_never().is_none());
-            let Command::Disconnect {
-                connection: 7,
-                reply,
-                ..
-            } = requests.try_recv()?
-            else {
-                return Err("the close queued no disconnect".into());
-            };
-            if served {
-                assert!(reply.send(()).is_ok());
-                assert!(closing.now_or_never().is_some());
-            } else {
-                drop(closing);
-            }
-            drop(connection);
-            assert!(
-                cleanups.try_recv().is_err(),
-                "a queued disconnect is not sent again on drop (served: {served})"
-            );
-            assert!(requests.try_recv().is_err());
-        }
+        let (input, mut requests) = mpsc::channel(1);
+        input.try_send(Command::Disconnect {
+            connection: 99,
+            #[cfg(feature = "qualification")]
+            queued: web_time::Instant::now(),
+            reply: oneshot::channel().0,
+        })?;
+        let (cleanup, mut cleanups) = mpsc::unbounded_channel();
+        let connection = queued_connection(input, cleanup, "queued-close")?;
+        let mut closing = Box::pin(connection.close());
+        assert!(
+            (&mut closing).now_or_never().is_none(),
+            "the close waits for room on the full request queue"
+        );
+        assert!(matches!(
+            requests.try_recv()?,
+            Command::Disconnect { connection: 99, .. }
+        ));
+        assert!(
+            closing.now_or_never().is_some(),
+            "the close completes once its disconnect is queued"
+        );
+        assert!(matches!(
+            requests.try_recv()?,
+            Command::Disconnect { connection: 7, .. }
+        ));
+        drop(connection);
+        assert!(
+            cleanups.try_recv().is_err(),
+            "a queued disconnect is not sent again on drop"
+        );
+        assert!(requests.try_recv().is_err());
         Ok(())
     }
 
@@ -2242,6 +2240,33 @@ mod tests {
             cleanups.try_recv()?,
             Command::Disconnect { connection: 7, .. }
         ));
+        Ok(())
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_finished_transaction_queues_its_disconnect_without_waiting_for_the_database_thread()
+    -> Result<(), Failure> {
+        use futures_util::FutureExt;
+        let (input, mut requests) = mpsc::channel(4);
+        let (cleanup, mut cleanups) = mpsc::unbounded_channel();
+        let connection = queued_connection(input, cleanup, "queued-disconnect")?;
+        assert!(
+            connection.close().now_or_never().is_some(),
+            "closing must not wait for the database thread to serve the disconnect"
+        );
+        assert!(
+            matches!(
+                requests.try_recv()?,
+                Command::Disconnect { connection: 7, .. }
+            ),
+            "the disconnect goes behind the connection's calls on the ordered request queue"
+        );
+        drop(connection);
+        assert!(
+            cleanups.try_recv().is_err(),
+            "a closed connection disconnects once"
+        );
+        assert!(requests.try_recv().is_err());
         Ok(())
     }
 

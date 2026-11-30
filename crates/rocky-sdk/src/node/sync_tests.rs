@@ -939,6 +939,69 @@ async fn an_issuer_whose_registry_waits_on_a_key_still_admits_the_link_that_brin
         .await
 }
 
+#[tokio::test]
+async fn a_checkpoint_page_whose_source_changes_while_served_leaves_the_import_owed()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            a.follow_main().await?;
+            for handle in 1..=64 {
+                add(&a, handle).await?;
+            }
+            a.seal_followed(a.domain().scope).await?;
+            a.compact_tips(0).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Full)),
+            )
+            .await?;
+            let issuer = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let contact = b
+                .settings
+                .lock()
+                .await
+                .targets()
+                .into_iter()
+                .find(|(peer, _)| *peer == issuer)
+                .ok_or("contact")?
+                .1;
+            let transport = change_driven::transport(&b).await?;
+            let scope = a.app_scopes()[0];
+            let mut changed = a
+                .replica
+                .change_checkpoint_source_during_next_export()
+                .await;
+            let interrupted = b.reconcile(&*transport, issuer, &contact, true).await?;
+            assert!(
+                changed.try_recv().is_ok(),
+                "the issuer never served a page whose source changed"
+            );
+            assert!(
+                !interrupted.transfer.denied.contains(&scope),
+                "a changed page source refused the scope: {:?}",
+                interrupted.transfer
+            );
+            assert_eq!(
+                interrupted.work,
+                PeerWork::Owed,
+                "nothing retries an import whose page source changed: {:?}",
+                interrupted.transfer
+            );
+            b.reconcile(&*transport, issuer, &contact, true).await?;
+            let rows = read_rows(&b, "SELECT count(*) FROM items").await?;
+            assert_eq!(rows, vec![vec![SqlValue::Integer(64)]]);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 fn completed_peers(report: &Value) -> usize {
     serde_json::from_value::<crate::SyncReport>(report.clone())
         .expect("a native sync report")

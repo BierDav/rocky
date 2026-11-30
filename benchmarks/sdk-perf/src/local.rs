@@ -395,6 +395,7 @@ fn is_busy(error: &Failure) -> bool {
 pub fn open(context: &Context) -> Result<(), Failure> {
     let (database, ids) = open_local(context)?;
     context.block_on(database.close())?;
+    first_open(context, &ids)?;
     let directory = context.directory("local");
     let configuration = Configuration::new(&directory, &workload::schema()?)?
         .identity(context.fixture.owner()?)
@@ -436,14 +437,40 @@ pub fn open(context: &Context) -> Result<(), Failure> {
     Ok(())
 }
 
+fn first_open(context: &Context, ids: &[RowIdentity]) -> Result<(), Failure> {
+    let mut rng = SplitMix::new(context.seed);
+    let mut open = Samples::default();
+    let mut readable = Samples::default();
+    for sample in 0..context.scaled(5).max(1) {
+        let directory = context.fixture.copy_to(&context.directory(&format!("first-{sample}")))?;
+        workload::read_tree(&directory)?;
+        let configuration = Configuration::new(&directory, &workload::schema()?)?
+            .identity(context.fixture.owner()?)
+            .sync(SyncMode::Live);
+        let started = Instant::now();
+        let database = context.block_on(configuration.open())?;
+        let opened = Instant::now();
+        context.block_on(workload::read_point(&database, &ids[rng.index(ids.len())]))?;
+        readable.push(started.elapsed());
+        open.push(opened - started);
+        context.block_on(database.close())?;
+        std::fs::remove_dir_all(directory)?;
+    }
+    let extra = json!({ "rows": context.fixture.rows, "page_cache": "warm" });
+    let report = &context.report;
+    report.emit("open_first", "default", "open", &open, extra.clone());
+    report.emit("open_first", "default", "readable", &readable, extra);
+    Ok(())
+}
+
 fn drop_page_cache() -> Result<(), Failure> {
+    let command = if cfg!(target_os = "macos") {
+        "sync && purge"
+    } else {
+        "sync && echo 3 > /proc/sys/vm/drop_caches"
+    };
     let status = std::process::Command::new("sudo")
-        .args([
-            "-n",
-            "sh",
-            "-c",
-            "sync && echo 3 > /proc/sys/vm/drop_caches",
-        ])
+        .args(["-n", "sh", "-c", command])
         .status()?;
     if status.success() {
         Ok(())

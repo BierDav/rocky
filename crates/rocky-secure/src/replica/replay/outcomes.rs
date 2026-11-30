@@ -473,6 +473,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+#[cfg(test)]
+impl<A: RowApplication> Inner<A> {
+    pub(crate) async fn replayed_prefix_for_test(
+        &self,
+        scope: i64,
+        order: (i64, Stamp),
+    ) -> Result<Vec<BaseMark>, Error> {
+        self.prefix_unbounded(
+            scope,
+            &ReplayPosition {
+                order,
+                after_seal: None,
+            },
+        )
+        .await
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn outcome_divergences(&self) -> Result<Vec<OutcomeDivergence>, Error> {
         let inner = self.inner.lock(Class::Background).await;

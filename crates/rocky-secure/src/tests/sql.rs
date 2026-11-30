@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
 mod catch_up;
+mod commit_path;
 mod intents;
 mod live_publication;
 mod maintenance;

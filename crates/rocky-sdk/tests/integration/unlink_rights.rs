@@ -111,5 +111,13 @@ async fn a_revoked_admin_cannot_unlink_a_members_device() -> Result<(), Failure>
         .await
         .expect_err("a removed admin unlinks nothing");
     assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
+    let member = members.member.identity().await;
+    let refused = members
+        .admin
+        .database
+        .remove(PersonId::new(member.parse()?))
+        .await
+        .expect_err("a removed admin removes no one");
+    assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
     Ok(())
 }

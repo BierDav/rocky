@@ -78,6 +78,7 @@ struct Redo {
     transaction: Commitment,
     members: Vec<(Hash, u16)>,
     order: Order,
+    admitted_before_rewind: BTreeSet<Hash>,
 }
 
 pub(super) type Replaying<'a> = (
@@ -599,7 +600,7 @@ impl<A: RowApplication> Inner<A> {
             let later = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash,txn,member,undo FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
+                        "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
                         bindings(order_bindings(scope, &from)?),
                     )
                     .await?,
@@ -613,10 +614,12 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(txn),
                     SqlValue::Integer(member),
                     undo,
+                    dropped,
                 ] = row.as_slice()
                 else {
                     return Err(corrupt());
                 };
+                let admitted = !matches!(dropped, SqlValue::Text(reason) if reason == "admission");
                 let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
                 let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
                 let undo = match undo {
@@ -625,7 +628,10 @@ impl<A: RowApplication> Inner<A> {
                     _ => return Err(corrupt()),
                 };
                 if rewound
-                    .insert((order, scope), (hash, transaction, *member as u16, undo))
+                    .insert(
+                        (order, scope),
+                        (hash, transaction, *member as u16, undo, admitted),
+                    )
                     .is_some()
                 {
                     continue;
@@ -656,7 +662,7 @@ impl<A: RowApplication> Inner<A> {
             undo: Vec<Undo>,
         }
         let mut by_txn: BTreeMap<Commitment, RewindGroup> = BTreeMap::new();
-        for ((order, _), (hash, transaction, _, undo)) in &rewound {
+        for ((order, _), (hash, transaction, _, undo, _)) in &rewound {
             by_txn
                 .entry(*transaction)
                 .and_modify(|group| {
@@ -699,14 +705,22 @@ impl<A: RowApplication> Inner<A> {
             self.reset_replay_ledger(id, &based).await?;
         }
         let mut redo: Vec<Redo> = Vec::new();
-        for ((order, _), (hash, transaction, member, _)) in rewound {
-            match redo.iter_mut().find(|redo| redo.transaction == transaction) {
-                Some(redo) => redo.members.push((hash, member)),
-                None => redo.push(Redo {
-                    transaction,
-                    members: vec![(hash, member)],
-                    order,
-                }),
+        for ((order, _), (hash, transaction, member, _, admitted)) in rewound {
+            let index = match redo.iter().position(|redo| redo.transaction == transaction) {
+                Some(index) => index,
+                None => {
+                    redo.push(Redo {
+                        transaction,
+                        members: Vec::new(),
+                        order,
+                        admitted_before_rewind: BTreeSet::new(),
+                    });
+                    redo.len() - 1
+                }
+            };
+            redo[index].members.push((hash, member));
+            if admitted {
+                redo[index].admitted_before_rewind.insert(hash);
             }
         }
         Ok(redo)
@@ -1772,7 +1786,10 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = self.verify_frame(&frame, time).ok();
+                let grants = match own.admitted_before_rewind.contains(&hash) {
+                    true => self.admitted_frame_authority(&frame, time).ok(),
+                    false => self.verify_frame(&frame, time).ok(),
+                };
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
@@ -1915,6 +1932,9 @@ impl<A: RowApplication> Inner<A> {
                 let grants = match recorded.and_then(|recorded| recorded.get(&hash)) {
                     Some(true) => self.historical_frame_authority(&frame).ok(),
                     Some(false) => None,
+                    None if redo.admitted_before_rewind.contains(&hash) => {
+                        self.admitted_frame_authority(&frame, time).ok()
+                    }
                     None => self.verify_frame(&frame, time).ok(),
                 };
                 opened.push((frame, payload, grants, member));

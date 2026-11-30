@@ -150,8 +150,11 @@ median 0.73 s (0.24–1.62 s per run).
   measured converge rows (768–1073 of 3000 per run) and 36–64 % of measured
   paced rows (71–128 of 200) were first found by a query the 20 ms timeout
   triggered. An event can arrive while such a query runs, so this is an
-  upper bound on missed events. It still suggests `observe` lags or skips
-  synced changes, which an app relying on it alone would see late.
+  upper bound on missed events. **Verdict, from the final watcher: a
+  harness artefact.** In all 68 sync records of
+  [harness-ea289a098f50.md](harness-ea289a098f50.md), every row the recheck
+  found had its `observe` signal arrive while the recheck query ran, and no
+  row went unnotified.
 - **Mostly CPU, not timers, but serialised.** Over the converge window, the
   two database threads used 0.53 and 0.47 cores, 0.996 cores together. Each
   was about 80 % busy while the other was about 10 %, and they swap. Only 2
@@ -171,7 +174,9 @@ median 0.73 s (0.24–1.62 s per run).
 - **Stall.** In the off-CPU run, 124 of 1000 changes had not arrived after
   120 s. From about 40 s until the timeout, neither database thread was
   scheduled once, so nothing retried. The first baseline attempt failed the
-  same way. That is 2 failures in about 8 full sync runs.
+  same way. That is 2 failures in about 8 full sync runs. Those two came from
+  the old watcher, which died on `Blocked`; the final watcher saw 1 real stall
+  in 35 runs, root-caused in [harness-ea289a098f50.md](harness-ea289a098f50.md).
 - A 10k-row `sync_now` import takes 1.55 s (6.4k rows/s), with paced reads
   running beside it.
 
@@ -207,8 +212,8 @@ host load, so use the percentages, not the times.
 ## Gaps
 
 - No browser or wasm numbers (see the README).
-- The slow first run is not explained, and the runner has no discarded
-  warm-up pass to absorb it.
+- The slow first run is not explained. The runner now discards one warm-up
+  pass per side, but this baseline predates it.
 - `sync_latency` paced at 20/s is too noisy to gate on with 3 runs.
 - Hotspots come from one profile each, of runs 1.5–4× slower under the
   profiler. Treat the percentages as rankings, not exact shares.

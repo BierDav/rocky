@@ -57,6 +57,7 @@ MATRIX = (
     ('commit_small', 'small'),
     ('commit_small', 'large'),
     ('commit_to_event', 'small'),
+    ('commit_rebootstrap', 'small'),
     ('read', 'small'),
     ('read', 'large'),
     ('read_import', 'small'),
@@ -108,11 +109,26 @@ def describe(checkout):
     return rev[:12] + ('-dirty' if dirty else '')
 
 
-def build(harness, locked):
+# Scenarios that drive Rocky through its test-support probes (seal, renew). They build rocky-sdk
+# with that feature, so they run apart from the rest of the matrix.
+PROBED = ('commit_rebootstrap',)
+
+
+def features(arguments):
+    selected = {scenario for scenario, _ in selection(arguments)}
+    probed = selected & set(PROBED)
+    if probed and selected - probed:
+        raise SystemExit(f'run {", ".join(sorted(probed))} on its own: it builds rocky-sdk with '
+                         'test-support')
+    return ['--features', 'probes'] if probed else []
+
+
+def build(harness, locked, arguments):
     attempts = [['--locked']] if locked else [['--locked'], []]
     for flags in attempts:
         finished = subprocess.run(['cargo', 'build', '--release', '--message-format=json-render-diagnostics',
-                                   *flags], cwd=harness, stdout=subprocess.PIPE, text=True)
+                                   *features(arguments), *flags], cwd=harness,
+                                  stdout=subprocess.PIPE, text=True)
         if finished.returncode == 0:
             break
         if flags:
@@ -234,7 +250,7 @@ def measure(sides, arguments):
 
 
 def this_checkout(arguments):
-    return arguments.rev or describe(REPOSITORY), build(HERE, locked=not arguments.unlocked)
+    return arguments.rev or describe(REPOSITORY), build(HERE, locked=not arguments.unlocked, arguments=arguments)
 
 
 def run(arguments):
@@ -244,7 +260,7 @@ def run(arguments):
 
 def rev(arguments):
     rev, harness = checkout(arguments.rev, arguments.worktrees)
-    measure([Side(rev, build(harness, locked=False), arguments.work, arguments.out, arguments)],
+    measure([Side(rev, build(harness, locked=False, arguments=arguments), arguments.work, arguments.out, arguments)],
             arguments)
 
 
@@ -252,10 +268,10 @@ def compare(arguments):
     if arguments.repeats < 4 or arguments.repeats % 2:
         raise SystemExit('compare needs an even --repeats of 4 or more for its ABBA order')
     base_rev, base_harness = checkout(arguments.base, arguments.worktrees)
-    base_build = build(base_harness, locked=False)
+    base_build = build(base_harness, locked=False, arguments=arguments)
     if arguments.head:
         head_rev, head_harness = checkout(arguments.head, arguments.worktrees)
-        head_build = build(head_harness, locked=False)
+        head_build = build(head_harness, locked=False, arguments=arguments)
     else:
         head_rev, head_build = this_checkout(arguments)
     out = Path(arguments.out_dir)

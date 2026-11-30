@@ -16,6 +16,11 @@ pub const SIGNATURE_OVERHEAD: usize = 1024;
 pub const MAX_REVOCATION_SET_BYTES: usize = 4 * 1024 * 1024;
 pub const REVOCATION_SET_FULL: &str = "revocation set full: 1,024 live statements";
 
+pub fn revocation_expiry_day(time: u64) -> u64 {
+    time.saturating_add(MAX_CHAIN_LIFETIME + LIFETIME_SKEW)
+        .div_ceil(DAY)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationMode {
@@ -57,9 +62,7 @@ impl Revocation {
         ))
     }
     pub fn expiry_day(&self) -> u64 {
-        self.time
-            .saturating_add(MAX_CHAIN_LIFETIME + LIFETIME_SKEW)
-            .div_ceil(DAY)
+        revocation_expiry_day(self.time)
     }
     pub fn live(&self, time: u64) -> bool {
         time / DAY < self.expiry_day()

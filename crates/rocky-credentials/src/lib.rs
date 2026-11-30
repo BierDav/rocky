@@ -71,6 +71,7 @@ pub use revocation::{
     Cut, DAY, Head, Heads, LIFETIME_SKEW, MAX_CHAIN_LIFETIME, MAX_CUT_HEADS, MAX_CUT_LANES,
     MAX_LIVE_REVOCATIONS, MAX_REVOCATION_BYTES, MAX_REVOCATION_SET_BYTES, REVOCATION_SET_FULL,
     Revocation, RevocationMode, RevocationSet, SIGNATURE_OVERHEAD, SignedRevocation,
+    revocation_expiry_day,
 };
 pub use rocky_core::MAX_GRANTS;
 pub use root::RootKey;

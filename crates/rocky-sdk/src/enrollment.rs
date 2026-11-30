@@ -2230,6 +2230,17 @@ impl Settings {
         let transport = transport.ok_or(ServiceError::NetworkRequired("renew"))?;
         self.renew_remotely(vault, transport, first).await
     }
+    fn credential_issuer_nodes(&self) -> Vec<PublicKey> {
+        let Some(identity) = self.identity_links().0.last().map(|link| link.issuer) else {
+            return Vec::new();
+        };
+        self.revocations
+            .certificates()
+            .filter(|certificate| certificate.issuer == identity)
+            .map(|certificate| certificate.capability.subject)
+            .filter(|node| !self.revocations.ends_node_of(identity, *node, false))
+            .collect()
+    }
     async fn renew_remotely(
         &self,
         vault: &Vault,
@@ -2238,7 +2249,11 @@ impl Settings {
     ) -> Result<Renewed, Failure> {
         let mut failure: Failure = ServiceError::no_route("an issuer", transport).into();
         let mut issuers = self.issuers.clone();
-        issuers.extend(first.filter(|first| !self.issuers.contains(first)));
+        for node in self.credential_issuer_nodes() {
+            if !issuers.contains(&node) {
+                issuers.push(node);
+            }
+        }
         issuers.sort_by_key(|issuer| Some(*issuer) != first);
         for issuer in &issuers {
             let addresses = self
@@ -2416,7 +2431,6 @@ impl Settings {
         draft.release_unreadable_keys()?;
         draft.adopt_groups(vault, &renewed.groups)?;
         draft.forget_revoked();
-        draft.regard_as_issuers(&renewed.contacted.into_iter().collect());
         draft.learn_issuers(vault, &renewed.issuers);
         if let Some(access) = &renewed.access {
             draft.access = access.clone();

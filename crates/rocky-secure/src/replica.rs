@@ -106,7 +106,6 @@ mod workspace;
 #[cfg(test)]
 thread_local! {
     static HELD_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 pub(crate) fn held_at_once(records: usize) {
@@ -115,14 +114,6 @@ pub(crate) fn held_at_once(records: usize) {
 #[cfg(test)]
 pub(crate) fn take_held_at_once() -> usize {
     HELD_AT_ONCE.with(|held| held.replace(0))
-}
-#[cfg(test)]
-pub(crate) fn hashed(statements: usize) {
-    HASHED.with(|hashed| hashed.set(hashed.get() + statements));
-}
-#[cfg(test)]
-pub(crate) fn take_hashed() -> usize {
-    HASHED.with(|hashed| hashed.replace(0))
 }
 use super::store::{SCHEMA, TransactionStore};
 use super::wire::{Chain, Extensions, Membership, ROW_FORMAT, RowPayload, author, decrypt};

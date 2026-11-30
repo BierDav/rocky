@@ -442,3 +442,102 @@ async fn a_frontier_decodes_each_author_once_however_many_ranges_it_spans() {
     assert_eq!(frontier.logs.len(), 1);
     assert_eq!(inner.frontier_author_decodes() - before, 1);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn cached_position_ranges_follow_every_change_to_the_table() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let path = dir.path().join("ranges.db");
+    let replica = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .unwrap();
+    for id in 1..=3u8 {
+        replica
+            .author(
+                [id; 32],
+                vec![change(f.public, id, None, Some(f.app().name("row")))],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let domain = f.public.domain;
+    let agrees = async |step: &str| {
+        let cached = inner.position_ranges_for_test(domain).await.unwrap();
+        let scanned = inner
+            .scanned_position_ranges_for_test(domain)
+            .await
+            .unwrap();
+        assert_eq!(cached, scanned, "{step}");
+        cached.len()
+    };
+    let run = async |sql: &str| {
+        inner.conn.execute(sql, ()).await.unwrap();
+    };
+    let ranges = agrees("first read").await;
+    assert!(ranges > 0, "the authored rows hold positions");
+    let [hits, scans, kept] = inner.position_range_cache_for_test();
+    agrees("unchanged").await;
+    assert_eq!(
+        inner.position_range_cache_for_test(),
+        [hits + 1, scans, kept],
+        "an unchanged table is answered from the cache"
+    );
+
+    run("INSERT INTO secure_position_ranges SELECT scope,author,kind,pending,end+10,end+11 FROM secure_position_ranges LIMIT 1").await;
+    assert_eq!(agrees("insert").await, ranges + 1);
+    run("DELETE FROM secure_position_ranges WHERE start=(SELECT MAX(start) FROM secure_position_ranges)").await;
+    assert_eq!(agrees("delete").await, ranges);
+    run("INSERT INTO secure_position_sources SELECT hash||x'00',kind,scope,author,sequence+20,signer,tip,log_sequence+20,pending,applied FROM secure_position_sources LIMIT 1").await;
+    assert_eq!(
+        agrees("trigger").await,
+        ranges + 1,
+        "the trigger adds a range"
+    );
+    run("DELETE FROM secure_position_sources WHERE length(hash)=33").await;
+    let ranges = agrees("trigger delete").await;
+
+    for (begin, undo) in [
+        ("BEGIN", "ROLLBACK"),
+        (
+            "SAVEPOINT cache_test",
+            "ROLLBACK TO cache_test; RELEASE cache_test",
+        ),
+    ] {
+        run(begin).await;
+        run("INSERT INTO secure_position_ranges SELECT scope,author,kind,pending,end+10,end+11 FROM secure_position_ranges LIMIT 1").await;
+        assert_eq!(agrees(begin).await, ranges + 1, "{begin}");
+        for statement in undo.split("; ") {
+            run(statement).await;
+        }
+        assert_eq!(agrees(undo).await, ranges, "{undo}");
+    }
+
+    let other = crate::sqlite::Connection::open(&path).unwrap();
+    other.execute("INSERT INTO secure_position_ranges SELECT scope,author,kind,pending,end+10,end+11 FROM secure_position_ranges LIMIT 1", ()).await.unwrap();
+    assert_eq!(agrees("another connection").await, ranges + 1);
+    other.execute("DELETE FROM secure_position_ranges WHERE start=(SELECT MAX(start) FROM secure_position_ranges)", ()).await.unwrap();
+    assert_eq!(agrees("another connection's delete").await, ranges);
+    drop(other);
+
+    let [create] = <[String; 1]>::try_from(
+        rows(
+            &inner.conn,
+            "SELECT sql FROM sqlite_schema WHERE name='secure_position_ranges'",
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Text(sql)] => sql.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    run("DROP TABLE secure_position_ranges").await;
+    run(&create).await;
+    assert_eq!(agrees("a table swapped in by DDL").await, 0);
+}

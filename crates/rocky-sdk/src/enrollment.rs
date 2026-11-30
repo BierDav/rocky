@@ -2109,15 +2109,17 @@ impl Settings {
         &self,
         vault: &Vault,
         transport: &dyn Transport,
-        first: Option<PublicKey>,
+        (first, deferred): (Option<PublicKey>, &BTreeSet<PublicKey>),
     ) -> Result<Renewed, Failure> {
         let node = PrivateKey::from_bytes(&vault.get("node")?);
         let mut failure: Failure = ServiceError::no_route("an issuer", transport).into();
-        let sources = self.epoch_sources();
-        for issuer in sources
-            .iter()
-            .filter(|issuer| first.is_none_or(|first| **issuer == first))
-        {
+        let mut sources: Vec<_> = self
+            .epoch_sources()
+            .into_iter()
+            .filter(|issuer| first.is_none_or(|first| *issuer == first))
+            .collect();
+        sources.sort_by_key(|issuer| deferred.contains(issuer));
+        for issuer in &sources {
             let addresses = self
                 .peers
                 .get(issuer)
@@ -2202,13 +2204,16 @@ impl Settings {
         vault: &Vault,
         transport: Option<&dyn Transport>,
         learn: bool,
-        first: Option<PublicKey>,
+        (first, deferred): (Option<PublicKey>, &BTreeSet<PublicKey>),
     ) -> Result<Renewed, Failure> {
         if self.issuer() {
             if (learn || self.admin_links().is_none())
                 && let Some(transport) = transport
             {
-                match self.renew_remotely(vault, transport, first).await {
+                match self
+                    .renew_remotely(vault, transport, (first, deferred))
+                    .await
+                {
                     Ok(renewed) => return Ok(renewed),
                     Err(error) if error.is::<Revoked>() => return Err(error),
                     Err(_) => {}
@@ -2228,24 +2233,33 @@ impl Settings {
             });
         }
         let transport = transport.ok_or(ServiceError::NetworkRequired("renew"))?;
-        self.renew_remotely(vault, transport, first).await
+        self.renew_remotely(vault, transport, (first, deferred))
+            .await
     }
     fn credential_issuer_nodes(&self) -> Vec<PublicKey> {
-        let Some(identity) = self.identity_links().0.last().map(|link| link.issuer) else {
+        let Some(identity) = self
+            .identity_links()
+            .0
+            .last()
+            .map(|link| link.issuer)
+            .filter(|identity| !self.revocations.revokes(identity))
+        else {
             return Vec::new();
         };
         self.revocations
             .certificates()
             .filter(|certificate| certificate.issuer == identity)
             .map(|certificate| certificate.capability.subject)
-            .filter(|node| !self.revocations.ends_node_of(identity, *node, false))
+            .filter(|node| {
+                !self.revoked(node) && !self.revocations.ends_node_of(identity, *node, false)
+            })
             .collect()
     }
     async fn renew_remotely(
         &self,
         vault: &Vault,
         transport: &dyn Transport,
-        first: Option<PublicKey>,
+        (first, deferred): (Option<PublicKey>, &BTreeSet<PublicKey>),
     ) -> Result<Renewed, Failure> {
         let mut failure: Failure = ServiceError::no_route("an issuer", transport).into();
         let mut issuers = self.issuers.clone();
@@ -2254,7 +2268,7 @@ impl Settings {
                 issuers.push(node);
             }
         }
-        issuers.sort_by_key(|issuer| Some(*issuer) != first);
+        issuers.sort_by_key(|issuer| (Some(*issuer) != first, deferred.contains(issuer)));
         for issuer in &issuers {
             let addresses = self
                 .peers
@@ -2431,6 +2445,12 @@ impl Settings {
         draft.release_unreadable_keys()?;
         draft.adopt_groups(vault, &renewed.groups)?;
         draft.forget_revoked();
+        if let Some(issuer) = renewed
+            .contacted
+            .filter(|issuer| draft.credential_issuer_nodes().contains(issuer))
+        {
+            draft.regard_as_issuers(&[issuer].into());
+        }
         draft.learn_issuers(vault, &renewed.issuers);
         if let Some(access) = &renewed.access {
             draft.access = access.clone();

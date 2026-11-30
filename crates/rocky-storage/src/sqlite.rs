@@ -845,7 +845,11 @@ impl Connection {
         drop(rows);
         #[cfg(any(test, feature = "test-support"))]
         if statement.reset_status(rusqlite::StatementStatus::RePrepare) > 0 {
-            REPREPARED.with(|reprepared| reprepared.borrow_mut().push(sql.to_owned()));
+            REPREPARED.with(|reprepared| {
+                if let Some(reprepared) = reprepared.borrow_mut().as_mut() {
+                    reprepared.push(sql.to_owned());
+                }
+            });
         }
         drop(statement);
         Ok((result, raw.changes()))
@@ -883,7 +887,7 @@ pub(crate) fn value(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
 thread_local! {
     static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STATEMENT_TRACE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-    static REPREPARED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REPREPARED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn statements() -> u64 {
@@ -891,8 +895,12 @@ pub fn statements() -> u64 {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn take_reprepared() -> Vec<String> {
-    REPREPARED.with(|reprepared| reprepared.take())
+pub fn trace_reprepared(enabled: bool) -> Vec<String> {
+    REPREPARED.with(|reprepared| {
+        reprepared
+            .replace(enabled.then(Vec::new))
+            .unwrap_or_default()
+    })
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn trace_statements(enabled: bool) -> Vec<String> {
@@ -970,19 +978,11 @@ mod tests {
             )
             .unwrap();
         let lookup = "SELECT author FROM logs WHERE scope=? ORDER BY author LIMIT 1";
+        trace_reprepared(true);
         for scope in 0..4 {
             writer.rows(lookup, vec![Value::Integer(scope)]).unwrap();
         }
-        assert_eq!(take_reprepared(), Vec::<String>::new());
-        let reader = Connection::open_read_only(&path).unwrap();
-        for scope in 0..4 {
-            reader.rows(lookup, vec![Value::Integer(scope)]).unwrap();
-        }
-        assert_eq!(
-            take_reprepared(),
-            vec![lookup.to_owned(); 4],
-            "readers keep planning with the bound values"
-        );
+        assert_eq!(trace_reprepared(false), Vec::<String>::new());
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

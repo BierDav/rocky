@@ -1014,6 +1014,15 @@ impl CredentialChain {
                 "whole access and roles apply only to collection authority",
             ));
         }
+        if extended.leases != extended.seal_key.is_some()
+            || extended
+                .seal_key
+                .is_some_and(|key| !Self::own_seal_key(capability.subject, key))
+        {
+            return Err(denied(
+                "a leasing service, and only it, names its own sealing key",
+            ));
+        }
         let valid = match capability.kind {
             PrincipalKind::Node => check_node(capability, issuer).is_ok(),
             PrincipalKind::User => extended.node.is_none() && !extended.leases,
@@ -1030,6 +1039,15 @@ impl CredentialChain {
         } else {
             Err(denied("invalid credential extension for its principal"))
         }
+    }
+    fn own_seal_key(subject: PublicKey, key: [u8; 32]) -> bool {
+        use curve25519_dalek::{edwards::CompressedEdwardsY, montgomery::MontgomeryPoint};
+        let converted = CompressedEdwardsY(*subject.as_bytes())
+            .decompress()
+            .map(|point| point.to_montgomery().to_bytes());
+        let cofactor_cleared = MontgomeryPoint(key).mul_clamped([1; 32]).to_bytes();
+        let small_order = cofactor_cleared == [0; 32];
+        !small_order && converted != Some(key)
     }
     fn same_access(
         (parent, held): (&Capability, &Extended),

@@ -232,6 +232,8 @@ pub struct Service {
     pub database: crate::DatabaseContext,
     pub admin: Authority<'static>,
     pub key: PrivateKey,
+    pub seal: crate::Exchange,
+    pub seal_key: [u8; 32],
     pub chain: CredentialChain,
 }
 pub fn service(time: u64, lifetime: std::time::Duration) -> Service {
@@ -247,9 +249,11 @@ pub fn service(time: u64, lifetime: std::time::Duration) -> Service {
         .expect("an admin");
     let admin = authority(&admin_key, &CredentialChain(vec![trusted]));
     let key = PrivateKey::new();
+    let (seal, seal_key) = crate::Exchange::new();
     let link = admin
         .issue_service(
             key.public_key(),
+            seal_key,
             crate::Granted::explicit(vec![service_grant(5), service_grant(6)]),
             crate::Validity {
                 issued_at: time,
@@ -264,6 +268,8 @@ pub fn service(time: u64, lifetime: std::time::Duration) -> Service {
         database,
         admin,
         key,
+        seal,
+        seal_key,
         chain,
     }
 }

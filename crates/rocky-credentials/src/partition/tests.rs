@@ -396,6 +396,7 @@ fn paired_grants_and_partition_nodes_never_expand_authority() {
         possession: certified.possession,
         line_signer: false,
         leases: false,
+        seal_key: None,
     })
     .unwrap();
     assert!(

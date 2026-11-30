@@ -35,6 +35,7 @@ async fn promote(owner: &Node, key: &Arc<crate::RootKey>, member: &Node) -> Resu
         .await?;
     member.renew_now().await?;
     assert!(member.lists_checkpoints().await);
+    assert!(member.replica.lists_checkpoints().await);
     Ok(())
 }
 
@@ -287,6 +288,44 @@ async fn a_held_back_import_lets_an_admin_s_bootstrap_finish_without_counting_a_
                 0
             );
             behind.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn an_admin_s_replica_lists_checkpoints_from_the_moment_it_opens() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            let full = || Some((&a, crate::Access::Full));
+            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+            let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+            promote(&a, &key, &admin).await?;
+            for (index, (node, lists)) in [(&a, true), (&admin, true), (&worker, false)]
+                .into_iter()
+                .enumerate()
+            {
+                let config = node
+                    .settings
+                    .lock()
+                    .await
+                    .open_config(&node.vault, &node.domain())?;
+                let reopened = EncryptedReplica::open(
+                    root.path().join(format!("reopened-{index}.sqlite")),
+                    node.domain().app.clone(),
+                    config,
+                )
+                .await?;
+                assert_eq!(reopened.lists_checkpoints().await, lists);
+                drop(reopened);
+            }
+            for node in [&a, &admin, &worker] {
+                node.detach().await;
+            }
             Ok(())
         })
         .await

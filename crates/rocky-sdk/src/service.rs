@@ -252,10 +252,13 @@ impl Database {
     pub async fn sync_now(&self) -> Result<SyncReport, crate::Error> {
         self.send(Request::Sync).await
     }
-    /// Approves the checkpoint an `UnlistedCheckpoint` blocker names, so the next sync restores
-    /// that collection from it on this device only, without listing it.
-    pub async fn approve_checkpoint(&self, checkpoint: &str) -> Result<(), crate::Error> {
-        self.send(|reply| Request::ApproveCheckpoint(checkpoint.into(), reply))
+    /// Allows a later sync to try the exact checkpoint an `UnlistedCheckpoint` blocker names; it is
+    /// still verified and rechecked before install, and the approval lasts until it is installed or the database closes.
+    pub async fn approve_checkpoint(
+        &self,
+        checkpoint: crate::CheckpointId,
+    ) -> Result<(), crate::Error> {
+        self.send(|reply| Request::ApproveCheckpoint(checkpoint, reply))
             .await
     }
     /// Changes the sync mode.

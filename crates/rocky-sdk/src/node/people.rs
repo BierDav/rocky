@@ -373,6 +373,7 @@ impl Node {
 
     pub(super) async fn me(&self) -> Result<Me, crate::Failure> {
         let settings = self.settings_snapshot().await;
+        let refusal = self.admin_refusal(&settings).await?;
         let tables = self.table_rights(&settings)?;
         let node = rocky_secure::PrivateKey::from_bytes(&self.vault.get("node")?).public_key();
         let domain = self.domain();
@@ -386,8 +387,8 @@ impl Node {
             person: PersonId::new(settings.identity),
             device: DeviceId::new(node),
             access: settings.access.clone(),
-            admin: settings.issuer(),
-            owner: settings.issuer() && settings.owns(),
+            admin: refusal.is_none(),
+            owner: refusal.is_none() && settings.owns(),
             tables,
             partitions,
             expires: seconds(settings.expires()),
@@ -449,19 +450,31 @@ impl Node {
         Ok(withheld)
     }
 
+    pub(super) async fn admin_refusal(
+        &self,
+        settings: &Settings,
+    ) -> Result<Option<crate::Failure>, crate::Failure> {
+        if let Some(statement) = self.revocation_notice.revoked(settings).await? {
+            return Ok(Some(Box::new(crate::enrollment::Revoked(statement))));
+        }
+        if settings.admin_links().is_none() {
+            return Ok(Some(Box::new(crate::Error::refused(
+                crate::Right::Administer,
+                crate::DenyReason::AdminRequired,
+            ))));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn require_admin(&self, settings: &Settings) -> Result<(), crate::Failure> {
+        self.admin_refusal(settings).await?.map_or(Ok(()), Err)
+    }
+
     async fn administered(
         &self,
     ) -> Result<(crate::enrollment::Settings, Registry), crate::Failure> {
         let settings = (*self.settings_snapshot().await).clone();
-        if let Some(statement) = self.revocation_notice.revoked(&settings).await? {
-            return Err(Box::new(crate::enrollment::Revoked(statement)));
-        }
-        if settings.admin_links().is_none() {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
-        }
+        self.require_admin(&settings).await?;
         let registry = self.registry(&settings).await?;
         Ok((settings, registry))
     }
@@ -973,12 +986,7 @@ impl Node {
         &self,
         partition: &Partition,
     ) -> Result<Partition, crate::Failure> {
-        if !self.settings.lock().await.issuer() {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
-        }
+        self.require_admin(&*self.settings_snapshot().await).await?;
         self.create_partition(&partition.target())
             .await?
             .partition()

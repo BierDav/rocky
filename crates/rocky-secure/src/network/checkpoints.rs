@@ -383,8 +383,10 @@ impl NativeSession {
         let pulled = self
             .pull_pages(replica, (scope, checkpoint), progress, quota, &mut received)
             .await;
-        replica.stage_checkpoint_pages(received).await?;
-        pulled
+        let staged = replica.stage_checkpoint_pages(received).await;
+        let pulled = pulled?;
+        staged?;
+        Ok(pulled)
     }
     async fn pull_pages<A: RowApplication>(
         &mut self,
@@ -476,7 +478,7 @@ impl NativeSession {
         mut self,
         replica: &EncryptedReplica<A>,
         pulls: usize,
-    ) {
+    ) -> usize {
         let mut served = 0;
         while served < pulls
             && let Ok(message) = self.answered().await
@@ -489,6 +491,7 @@ impl NativeSession {
                 break;
             }
         }
+        self.sent_counts.checkpoint_pages
     }
     pub async fn bootstrap_scope<A: RowApplication>(
         &mut self,

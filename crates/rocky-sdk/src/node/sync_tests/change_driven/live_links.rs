@@ -937,6 +937,61 @@ async fn simultaneous_short_requests_use_the_admitted_link_before_remote_reconci
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_sync_whose_link_loses_a_crossed_dial_continues_on_the_winning_link()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Read)),
+            )
+            .await?;
+            targets(&a, std::slice::from_ref(&b)).await?;
+            targets(&b, std::slice::from_ref(&a)).await?;
+            let ka = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let kb = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let (lower, higher, lower_key, higher_key, higher_address) = if ka < kb {
+                (&a, &b, ka, kb, "memory:b")
+            } else {
+                (&b, &a, kb, ka, "memory:a")
+            };
+            let low_service = lower.current().ok_or("service")?;
+            let high_service = higher.current().ok_or("service")?;
+            let high_contact = higher.settings.lock().await.peers[&lower_key].clone();
+            let losing = higher
+                .request_link(&*high_service.transport, lower_key, &high_contact, false)
+                .await?;
+            let crossing = low_service
+                .transport
+                .connect(higher_address, Protocol::Link, None)
+                .await?;
+            let low_settings = lower.settings.lock().await.clone();
+            lower
+                .admit_link(low_service.clone(), crossing, Some(higher_key), low_settings, None)
+                .await?;
+            until(|| losing.is_closed() && high_service.live.dialed(lower_key) == Some(false))
+                .await;
+            let retried = higher
+                .request_link(&*high_service.transport, lower_key, &high_contact, false)
+                .await
+                .map_err(|error| {
+                    format!("the retry waited for the winning link to close instead of using it: {error}")
+                })?;
+            assert!(!retried.is_closed());
+            assert_eq!(high_service.live.dialed(lower_key), Some(false));
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 struct EofLinks(Arc<dyn Transport>);
 impl Transport for EofLinks {
     fn request<'a>(

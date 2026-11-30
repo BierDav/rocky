@@ -106,6 +106,15 @@ mod workspace;
 #[cfg(test)]
 thread_local! {
     static HELD_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPACTED_TO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn compacted_to() {
+    COMPACTED_TO.with(|compacted| compacted.set(compacted.get() + 1));
+}
+#[cfg(test)]
+pub(crate) fn take_compacted_to() -> usize {
+    COMPACTED_TO.with(|compacted| compacted.replace(0))
 }
 #[cfg(test)]
 pub(crate) fn held_at_once(records: usize) {
@@ -488,6 +497,7 @@ pub(super) struct Inner<A> {
     context_epoch: AtomicU64,
     direct: BTreeSet<ResourceScope>,
     rederive_marked: std::sync::atomic::AtomicBool,
+    recompacted: Option<compaction::Recompaction>,
     local_selectors: std::sync::Mutex<Option<LocalSelectors>>,
     pub(super) notifications: watch::Sender<u64>,
     pub(super) frames: watch::Sender<()>,
@@ -1198,6 +1208,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             context_epoch: AtomicU64::new(0),
             direct: BTreeSet::new(),
             rederive_marked: std::sync::atomic::AtomicBool::new(true),
+            recompacted: None,
             notifications,
             frames: watch::channel(()).0,
             imported: watch::channel(0).0,

@@ -69,7 +69,38 @@ pub struct CompactionStatus {
     pub rebootstrap: Option<Commitment>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct Recompaction {
+    domain: Scope,
+    seal: Commitment,
+    changes: u64,
+    authority: u64,
+    tip: TipId,
+    epoch: u64,
+    keys: usize,
+    custody: BTreeSet<ResourceScope>,
+}
+
 impl<A: RowApplication> Inner<A> {
+    fn recompaction(&self, domain: Scope, seal: Commitment) -> Result<Recompaction, Error> {
+        Ok(Recompaction {
+            domain,
+            seal,
+            changes: self.conn.connection().total_changes()?,
+            authority: self.authority,
+            tip: self.workspace.tip,
+            epoch: self.context_epoch.load(Ordering::Relaxed),
+            keys: self.config.keys.len(),
+            custody: self.custody_scopes(now()?)?,
+        })
+    }
+    /// What another task may change while compact_to has the replica unlocked.
+    fn unlocked_changes(&self) -> Result<(u64, u64), Error> {
+        Ok((
+            self.conn.connection().total_changes()?,
+            self.context_epoch.load(Ordering::Relaxed),
+        ))
+    }
     pub(super) fn path_seals(&self, domain: Scope) -> Result<Arc<[SignedSeal]>, Error> {
         Ok(self.followed_path(domain)?.seals)
     }
@@ -1972,9 +2003,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
         domain: Scope,
         (target, seal): &(Finalized, SignedSeal),
-    ) -> Result<Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, Error> {
+    ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, bool), Error> {
         let authority = inner.authority;
         let at = inner.path_index(domain, target.seal)?;
+        let mut undisturbed = true;
         for (scope, id) in inner.readiness_scopes(domain).await? {
             if id.is_none()
                 && inner
@@ -2005,6 +2037,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.crash_at(|point| point == CrashPoint::BasePrepared)?;
                 #[cfg(test)]
                 let pause = inner.base_prepare_pause.take();
+                let before = inner.unlocked_changes()?;
                 drop(inner);
                 #[cfg(test)]
                 if let Some((entered, resume)) = pause {
@@ -2013,6 +2046,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
                 rocky_platform::task::yield_now().await;
                 inner = self.inner.lock(Class::Background).await;
+                undisturbed &= inner.unlocked_changes()? == before;
                 if inner.authority != authority
                     || inner.path_index(domain, target.seal)? != at
                     || !inner
@@ -2039,9 +2073,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 };
                 loop {
                     let more = inner.base_history_step(id, &mut work).await?;
+                    let before = inner.unlocked_changes()?;
                     drop(inner);
                     rocky_platform::task::yield_now().await;
                     inner = self.inner.lock(Class::Background).await;
+                    undisturbed &= inner.unlocked_changes()? == before;
                     if inner.authority != authority
                         || inner.path_index(domain, target.seal)? != at
                         || !inner
@@ -2082,14 +2118,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.crash_at(|point| point == CrashPoint::BasePublished)?;
         inner.prune_placements(domain).await?;
         while inner.base_cleanup_step().await? {
+            let before = inner.unlocked_changes()?;
             drop(inner);
             rocky_platform::task::yield_now().await;
             inner = self.inner.lock(Class::Background).await;
+            undisturbed &= inner.unlocked_changes()? == before;
             if inner.authority != authority {
                 return Err(Error::Conflict);
             }
         }
-        Ok(inner)
+        Ok((inner, undisturbed))
     }
     async fn compact_inner(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -2099,12 +2137,27 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
             && inner.retry_rederive(domain).await?.1.is_some();
-        let target = match inner.compaction_target(domain, keep).await? {
-            Some(target) => Some(target),
-            None => inner.compacted_target(domain).await?,
+        let (target, recompacting) = match inner.compaction_target(domain, keep).await? {
+            Some(target) => (Some(target), false),
+            None => (inner.compacted_target(domain).await?, true),
         };
-        if let Some(target) = target.filter(|_| !rederiving) {
-            inner = self.compact_to(inner, domain, &target).await?;
+        let unchanged = match &target {
+            Some((known, _)) if recompacting => {
+                inner.recompacted.as_ref() == Some(&inner.recompaction(domain, known.seal)?)
+            }
+            _ => false,
+        };
+        if let Some(target) = target.filter(|_| !rederiving && !unchanged) {
+            inner.recompacted = None;
+            let undisturbed;
+            (inner, undisturbed) = self.compact_to(inner, domain, &target).await?;
+            #[cfg(test)]
+            crate::replica::compacted_to();
+            // Remember the state compact_to saw, before flushing unlocks the replica again.
+            // A write made while it was unlocked may have missed the base, so compact again.
+            if undisturbed {
+                inner.recompacted = Some(inner.recompaction(domain, target.0.seal)?);
+            }
         }
         let mut report = CompactReport {
             waiting,
@@ -2258,6 +2311,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn path_position(&self, domain: Scope, seal: Commitment) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;
         inner.path_index(domain, seal).unwrap()
+    }
+    pub(crate) async fn bump_authority_for_test(&self) {
+        self.inner.lock(Class::Background).await.bump_authority();
     }
     pub(crate) async fn removing_seal(&self, domain: Scope) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;

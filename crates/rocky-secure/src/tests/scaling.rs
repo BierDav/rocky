@@ -453,6 +453,27 @@ async fn read_and_replay_queries_use_indexes() {
         plan.contains("secure_replayed_unsealed"),
         "only unsealed members are counted, never every replayed one: {plan}"
     );
+    let plan = format!(
+        "{:?}",
+        rows(
+            &inner.conn,
+            &format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::replica::replay::outcomes::REPLAYED_PREFIX
+                    .replace("?1", "1")
+                    .replace("?2", "1")
+                    .replace("?3", "1")
+                    .replace("?4", "x'00'")
+                    .replace("?5", "1")
+            ),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        plan.contains("COVERING INDEX secure_replayed_author") && !plan.contains("TEMP B-TREE"),
+        "a replayed prefix reads the author index, never the members' undo images: {plan}"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

@@ -339,30 +339,90 @@ impl SignedCheckpoint {
                 .map_err(credential),
         }
     }
-    fn listed_before_departure<A: RowApplication>(&self, inner: &Inner<A>) -> Result<bool, Error> {
-        if !matches!(
-            inner.standing(&self.credentials)?,
-            super::Standing::Departed { .. }
-        ) {
-            return Ok(false);
-        }
-        let (Some(seal), Some(graph)) = (
-            self.statement.seal,
-            inner.graphs.get(&self.statement.scope.domain),
-        ) else {
-            return Ok(false);
+    fn pinning_records<'g>(
+        &self,
+        graph: &'g rocky_credentials::TipGraph,
+    ) -> Result<Vec<&'g rocky_credentials::SignedCheckpointRecord>, Error> {
+        let Some(seal) = self.statement.seal else {
+            return Ok(Vec::new());
         };
+        if graph.revoked.contains(&seal) {
+            return Ok(Vec::new());
+        }
         let id = self.id()?;
-        Ok(!graph.revoked.contains(&seal)
-            && graph
-                .checkpoints_at(seal)
-                .map_err(credential)?
-                .iter()
-                .any(|record| {
-                    record.statement.checkpoint == id
-                        && record.statement.signer == self.node
-                        && record.statement.table == self.statement.scope
-                }))
+        Ok(graph
+            .checkpoints_at(seal)
+            .map_err(credential)?
+            .into_iter()
+            .filter(|record| {
+                record.statement.checkpoint == id
+                    && record.statement.signer == self.node
+                    && record.statement.table == self.statement.scope
+            })
+            .collect())
+    }
+    fn within_validity(&self, time: u64) -> u64 {
+        let expires = self
+            .credentials
+            .0
+            .iter()
+            .map(|link| link.capability.expires)
+            .min()
+            .unwrap_or(u64::MAX);
+        time.min(expires.saturating_sub(1))
+    }
+    fn pinned_authority<A: RowApplication>(
+        &self,
+        inner: &Inner<A>,
+        revocations: &RevocationSet,
+        time: u64,
+    ) -> Result<Option<(RevocationSet, u64)>, Error> {
+        let Some(graph) = inner.graphs.get(&self.statement.scope.domain) else {
+            return Ok(None);
+        };
+        let pinning = self.pinning_records(graph)?;
+        if pinning.is_empty() {
+            return Ok(None);
+        }
+        match inner.standing(&self.credentials)? {
+            super::Standing::Unrevoked => {
+                Ok(Some((revocations.clone(), self.within_validity(time))))
+            }
+            super::Standing::Departed { at } => {
+                let publisher = inner.config.publisher;
+                let evidenced = pinning.iter().any(|record| {
+                    record.link.is_some_and(|link| {
+                        link.lane == self.node
+                            && revocations
+                                .cut(&record.endorsement().claimed_signer(publisher), &link.lane)
+                                .is_some()
+                    })
+                });
+                if !evidenced {
+                    return Ok(None);
+                }
+                let ending = revocations
+                    .ending(&self.credentials)
+                    .map_err(credential)?
+                    .into_iter()
+                    .map(|revocation| revocation.id())
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(credential)?;
+                let mut before = RevocationSet::try_from(
+                    revocations
+                        .statements()
+                        .filter(|revocation| revocation.id().is_ok_and(|id| !ending.contains(&id)))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(credential)?;
+                for certificate in revocations.certificates() {
+                    before.link(certificate.clone()).map_err(credential)?;
+                }
+                Ok(Some((before, self.within_validity(time.min(at)))))
+            }
+            super::Standing::Distrusted => Ok(None),
+        }
     }
     pub fn signer(&self) -> PublicKey {
         self.node
@@ -454,12 +514,11 @@ impl SignedCheckpoint {
             inner.manifest_of_tip(self.statement.tip)?,
             &inner.config.revocations,
         )?;
-        let listed_before_departure = RevocationSet::default();
-        let revocations = match self.listed_before_departure(inner)? {
-            true => &listed_before_departure,
-            false => revocations,
+        let pinned = self.pinned_authority(inner, revocations, time)?;
+        let grants = match &pinned {
+            Some((revocations, time)) => self.checkpoint_grants(inner, revocations, *time)?,
+            None => self.checkpoint_grants(inner, revocations, time)?,
         };
-        let grants = self.checkpoint_grants(inner, revocations, time)?;
         if !grants.iter().any(|grant| {
             grant.scope == self.statement.scope
                 && grant.rows == RowSelection::All

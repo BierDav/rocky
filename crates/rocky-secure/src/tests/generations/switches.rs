@@ -777,6 +777,52 @@ async fn a_schema_removes_a_field_and_a_table_on_every_replica_that_follows_it()
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_remembered_removing_seal_follows_the_tip_and_the_schema_catalog() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let alice = lineage
+        .open(&dir.path().join("alice.db"), &key, 3, None)
+        .await
+        .unwrap();
+    super::super::compaction::follow_main(&lineage, &alice).await;
+    identity_insert(
+        &session(&alice).await,
+        "INSERT INTO items VALUES('0001','title','note',NULL)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.removing_seal(lineage.domain).await, None);
+    let removed = lineage.publish(&alice, 4).await.unwrap();
+    assert!(
+        lineage
+            .follow(&alice, lineage.config(4, &key), 4, &removed)
+            .await
+            .unwrap()
+    );
+    let removing = alice.removing_seal(lineage.domain).await;
+    assert!(
+        removing.is_some(),
+        "following the schema that drops a field names the seal before it"
+    );
+    let before = lineage.definition(3).hash();
+    let definition = alice
+        .set_catalog_entry_keeping_caches(before, None)
+        .await
+        .expect("the path keeps the schema before the removal");
+    assert_eq!(
+        alice.removing_seal(lineage.domain).await,
+        None,
+        "without the schema before it no seal is known to drop a field"
+    );
+    alice
+        .set_catalog_entry_keeping_caches(before, Some(definition))
+        .await;
+    assert_eq!(alice.removing_seal(lineage.domain).await, removing);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_readded_field_never_receives_a_value_written_before_its_removal() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

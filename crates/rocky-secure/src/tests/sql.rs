@@ -2999,6 +2999,78 @@ async fn a_direct_replayed_import_blocks_the_full_audit_until_its_switch() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_direct_replayed_import_blocks_the_full_audit_of_another_replayed_scope() {
+    let f = Typed::new();
+    let directory = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let both = [f.items, f.salaries];
+    let a = f
+        .open(
+            &directory.path().join("other-a.db"),
+            &a_key,
+            f.full(),
+            &both,
+        )
+        .await;
+    let writer = sql(&a, &both).await;
+    insert(
+        &writer,
+        "INSERT INTO items(key,title,done) VALUES('a','row',0)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    insert(&writer, "INSERT INTO salaries VALUES('a',1000)", vec![])
+        .await
+        .unwrap();
+    drop(writer);
+    let statements = seal_and_compact(&a, &f.publisher, f.domain).await;
+    let b = f
+        .open(
+            &directory.path().join("other-b.db"),
+            &b_key,
+            f.full(),
+            &both,
+        )
+        .await;
+    b.publish_tip_statements(&statements).await.unwrap();
+    b.follow_bookmark(f.domain, "main").await.unwrap();
+    let credentials = b
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .config
+        .credentials
+        .clone();
+    a.admit_peer(b_key.public_key(), &credentials, b.followed_tip().await)
+        .await
+        .unwrap();
+    for scope in both {
+        let checkpoint = a.checkpoint(scope).await.unwrap();
+        let id = checkpoint.id().unwrap();
+        b.begin_rebootstrap(checkpoint).await.unwrap();
+        let page = a
+            .checkpoint_page(b_key.public_key(), &credentials, scope, id, None, 64 * 1024)
+            .await
+            .unwrap();
+        b.stage_checkpoint_page(page).await.unwrap();
+        if scope == f.salaries {
+            let audited_while_items_switched_and_salaries_staged = b.audit(f.items).await;
+            assert!(
+                matches!(
+                    audited_while_items_switched_and_salaries_staged,
+                    Err(Error::Blocked(_))
+                ),
+                "{audited_while_items_switched_and_salaries_staged:?}"
+            );
+        }
+        b.finish_rebootstrap(scope).await.unwrap();
+    }
+    assert_eq!(b.audit(f.items).await.unwrap().rows, 1);
+    assert_eq!(b.audit(f.salaries).await.unwrap().rows, 1);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_narrowing_projection_ends_the_old_authority_before_its_readers_see_the_dropped_tables() {
     let t = Typed::new();
     let dir = Scratch::new().await;

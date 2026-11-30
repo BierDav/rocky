@@ -831,6 +831,7 @@ type Signer = Option<Arc<dyn crate::IdentityProvider>>;
 
 async fn identity(
     path: &Path,
+    file: &rocky_secure::ReplicaFile,
     setup: &Setup,
     network: Option<Network>,
 ) -> Result<(Settings, Option<Link>, Signer), Failure> {
@@ -840,7 +841,7 @@ async fn identity(
         install,
         ..
     } = setup;
-    let exists = Settings::exists(path)?;
+    let exists = Settings::exists_in(file)?;
     if exists && !matches!(install, Install::Installed) {
         return Err(Box::new(crate::Error::database_exists()));
     }
@@ -934,7 +935,7 @@ async fn identity(
             }
         }
         Install::Installed => {
-            let mut settings = Settings::load(path)?;
+            let mut settings = Settings::load_from(file)?;
             if settings.logged_out {
                 return Err("this device logged out; join the domain again".into());
             }
@@ -1116,19 +1117,19 @@ pub(crate) async fn insert_rows(
     }
     Ok(())
 }
-async fn confirm_removals(setup: &Setup, directory: &Path, path: &Path) -> Result<(), Failure> {
+async fn confirm_removals(
+    setup: &Setup,
+    file: &rocky_secure::ReplicaFile,
+    path: &Path,
+) -> Result<(), Failure> {
     let Some(schema) = &setup.schema else {
         return Ok(());
     };
-    let settings = Settings::load(path)?;
-    let has_tip_schema = rocky_secure::installed_tip_schema(
-        &directory.join("rocky.sqlite"),
-        settings.domain()?.scope,
-        settings.publisher,
-        None,
-    )
-    .await?
-    .is_some();
+    let settings = Settings::load_from(file)?;
+    let has_tip_schema = file
+        .installed_tip_schema(settings.domain()?.scope, settings.publisher, None)
+        .await?
+        .is_some();
     if has_tip_schema {
         crate::rollout::confirm(&settings, path, schema, setup.confirmation.as_deref()).await?;
     }
@@ -1138,19 +1139,19 @@ async fn confirm_removals(setup: &Setup, directory: &Path, path: &Path) -> Resul
 async fn adopt_committed_pending_schema(
     settings: &mut Settings,
     vault: &crate::secrets::Vault,
-    directory: &Path,
+    file: &rocky_secure::ReplicaFile,
     path: &Path,
 ) -> Result<(), Failure> {
     let Some(pending) = settings.pending.clone() else {
         return Ok(());
     };
-    let Some(installed) = rocky_secure::installed_tip_schema(
-        &directory.join("rocky.sqlite"),
-        settings.domain()?.scope,
-        settings.publisher,
-        Some(pending.tip),
-    )
-    .await?
+    let Some(installed) = file
+        .installed_tip_schema(
+            settings.domain()?.scope,
+            settings.publisher,
+            Some(pending.tip),
+        )
+        .await?
     else {
         return Ok(());
     };
@@ -1226,40 +1227,43 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     predecessor.departed(&directory).await?;
     let replica_path = directory.join(crate::enrollment::REPLICA_FILE);
     let wal_index = rocky_storage::database::WalIndex::hold(&replica_path)?;
-    if matches!(setup.install, Install::Installed) && Settings::exists(&replica_path)? {
-        Settings::load(&replica_path)?;
+    let missing_database = || -> Failure {
+        Box::new(
+            if rocky_platform::fs::exists(crate::enrollment::Intent::path(&replica_path)) {
+                crate::Error::join_unfinished()
+            } else {
+                crate::Error::no_database()
+            },
+        )
+    };
+    let opens_installed = matches!(setup.install, Install::Installed);
+    let unlocked = rocky_secure::ReplicaFile::check(&replica_path).await?;
+    if opens_installed && !Settings::exists_in(&unlocked)? {
+        return Err(missing_database());
     }
-    rocky_secure::check_replica_format(&replica_path).await?;
-    if matches!(setup.install, Install::Installed) {
-        if !Settings::exists(&replica_path)? {
-            return Err(Box::new(
-                if rocky_platform::fs::exists(crate::enrollment::Intent::path(&replica_path)) {
-                    crate::Error::join_unfinished()
-                } else {
-                    crate::Error::no_database()
-                },
-            ));
-        }
-        Settings::load(&replica_path)?;
-    }
+    drop(unlocked);
     rocky_platform::fs::create_dir_all(&directory)?;
     let lock = rocky_platform::fs::Owner::acquire(&directory.join(SDK_LOCK))
         .await
         .map_err(|_| "data directory is already in use")?;
-    rocky_secure::check_replica_format(&replica_path).await?;
+    let file = rocky_secure::ReplicaFile::check(&replica_path).await?;
+    if opens_installed && !Settings::exists_in(&file)? {
+        return Err(missing_database());
+    }
     let bootstrap_intent = BootstrapIntentFile::in_directory(&directory);
     let path = replica_path;
-    if setup.install.bootstraps_from_checkpoint() && !Settings::exists(&path)? {
+    if setup.install.bootstraps_from_checkpoint() && !Settings::exists_in(&file)? {
         bootstrap_intent.request_checkpoint_import().await?;
     }
     if matches!(setup.install, Install::Installed) {
-        confirm_removals(&setup, &directory, &path).await?;
+        confirm_removals(&setup, &file, &path).await?;
     }
-    let installing = !Settings::exists(&path)?;
+    let installing = !Settings::exists_in(&file)?;
     let fresh = setup.install.unwinds_on_failure() && installing;
-    let (mut settings, link, signer) = match identity(&path, &setup, network).await {
+    let (mut settings, link, signer) = match identity(&path, &file, &setup, network).await {
         Ok(installed) => installed,
         Err(error) if installing && setup.install.unwinds_after(&error) => {
+            drop(file);
             drop(wal_index);
             return Err(unwind(&directory, None, error));
         }
@@ -1287,7 +1291,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             let renewed = settings
                 .request_renewal(&vault, transport, false, None)
                 .await?;
-            if Settings::exists(&path)? {
+            if Settings::exists_in(&file)? {
                 let revokes_new_authors = settings.revokes_new_authors(&renewed.revocations)?;
                 if revokes_new_authors {
                     bootstrap_intent.request_checkpoint_import().await?;
@@ -1298,29 +1302,24 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 settings.credentials = renewed.chain;
             }
         }
-        adopt_committed_pending_schema(&mut settings, &vault, &directory, &path).await?;
+        adopt_committed_pending_schema(&mut settings, &vault, &file, &path).await?;
         let domain = settings.domain()?;
         let config = settings.open_config(&vault, &domain)?;
-        let incarnation = incarnation::Incarnation::read(&path, &vault)?;
+        let incarnation = incarnation::Incarnation::read(&file, &vault)?;
         let config = if incarnation.vouched() {
             config
         } else {
             config.possibly_restored()
         };
-        let replica = if let Some(bootstrap) = &settings.bootstrap {
-            bootstrap.verify(&settings)?;
-            EncryptedReplica::open_following(
-                directory.join("rocky.sqlite"),
-                domain.app.clone(),
-                config,
-                bootstrap.graph.clone(),
-                bootstrap.followed.clone(),
-            )
-            .await?
-        } else {
-            EncryptedReplica::open(directory.join("rocky.sqlite"), domain.app.clone(), config)
-                .await?
+        let following = match &settings.bootstrap {
+            Some(bootstrap) => {
+                bootstrap.verify(&settings)?;
+                Some((bootstrap.graph.clone(), bootstrap.followed.clone()))
+            }
+            None => None,
         };
+        let replica =
+            EncryptedReplica::open_checked(file, domain.app.clone(), config, following).await?;
         incarnation.renew(&replica, &vault).await?;
         if attach(&replica, &mut settings, &vault, &domain).await? {
             replica
@@ -1921,6 +1920,32 @@ mod tests {
             format!("a reopen racing the dropped database's teardown failed: {error}").into()
         })?;
         Ok(database.close().await?)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopening_reads_the_replica_through_one_checked_reader_per_lock_phase()
+    -> Result<(), Failure> {
+        const READ_ONLY_CONNECTIONS_PER_REOPEN: usize = 2;
+        let root = rocky_platform::fs::Scratch::new().await;
+        let directory = root.path().join("database");
+        Configuration::new(&directory, held_schema())?
+            .create()
+            .await?
+            .database
+            .close()
+            .await?;
+        let replica = directory.join(crate::enrollment::REPLICA_FILE);
+        let before = rocky_storage::read_only_opens::of(&replica);
+        let reopened = Configuration::new(&directory, held_schema())?
+            .open()
+            .await?;
+        assert_eq!(
+            rocky_storage::read_only_opens::of(&replica) - before,
+            READ_ONLY_CONNECTIONS_PER_REOPEN,
+            "before and after the lock, one checked reader serves settings, incarnation and schema reads, and after the lock the replica's owner checks the file format through it"
+        );
+        Ok(reopened.close().await?)
     }
 
     #[cfg(not(target_family = "wasm"))]

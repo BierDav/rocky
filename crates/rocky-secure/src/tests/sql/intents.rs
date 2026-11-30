@@ -520,6 +520,28 @@ async fn a_rewind_after_its_authors_credential_expired_keeps_an_applied_frame() 
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewind_after_a_pods_lease_ended_keeps_its_applied_frame() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let node = PrivateKey::new();
+    let chain = t.pod_credentials(&node, std::time::Duration::from_secs(3600));
+    assert_eq!(
+        chain.certificate().unwrap().capability.expires,
+        chain.0[chain.0.len() - 2].capability.expires,
+        "the pod node's certificate ends with its lease"
+    );
+    let config = SecureConfig {
+        credentials: chain,
+        ..t.config(&node, t.full(), &both)
+    };
+    let alice = t
+        .open_configured(&dir.path().join("a.db"), config.into())
+        .await;
+    rewinds_past_an_expired_author(&t, &dir, alice).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_seal_ends_rewinds_and_makes_drops_final() {
     let t = Typed::new();
     let dir = Scratch::new().await;

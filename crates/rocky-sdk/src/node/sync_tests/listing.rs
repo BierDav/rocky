@@ -1,0 +1,293 @@
+use super::*;
+
+async fn owned(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    schema: &Schema,
+) -> Result<(Arc<Node>, Arc<crate::RootKey>), Failure> {
+    std::fs::create_dir_all(root)?;
+    let store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
+    let key = Arc::new(crate::RootKey::generate());
+    let settings = Settings::create(
+        schema,
+        &store,
+        crate::enrollment::DEFAULT_TTL,
+        Arc::new(key.identity()),
+        &*key,
+    )?;
+    settings.save(&root.join("rocky.sqlite")).await?;
+    let vault = settings.vault(&store);
+    let transport = hub
+        .connector("owner")
+        .start(true, Settings::route_secret(&vault)?)
+        .await?;
+    Ok((node(root, settings, vault, transport).await?, key))
+}
+
+async fn promote(owner: &Node, key: &Arc<crate::RootKey>, member: &Node) -> Result<(), Failure> {
+    let person = member.me().await?.person;
+    let signer: Arc<dyn crate::IdentityProvider> = key.clone();
+    owner
+        .make_admin(
+            person,
+            &Root::lent(Some(crate::identities::Loan::untracked(signer))),
+        )
+        .await?;
+    member.renew_now().await?;
+    assert!(member.lists_checkpoints().await);
+    Ok(())
+}
+
+async fn contact_of(node: &Node, peer: &Node) -> Result<(PublicKey, Contact), Failure> {
+    let key = PrivateKey::from_bytes(&peer.vault.get("node")?).public_key();
+    let contact = node
+        .settings
+        .lock()
+        .await
+        .targets()
+        .into_iter()
+        .find(|(known, _)| *known == key)
+        .ok_or("contact")?
+        .1;
+    Ok((key, contact))
+}
+
+async fn exchange(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
+    let transport = node.current().ok_or("service")?.transport.clone();
+    node.reconcile(&*transport, peer.0, peer.1, false).await?;
+    Ok(())
+}
+
+async fn joined(node: &Node, owner: &Node) -> Result<(), Failure> {
+    node.replica
+        .receive_tip_statements(&owner.replica.tip_statements(None, 32).await?)
+        .await?;
+    node.replica
+        .follow_bookmark(owner.domain().scope, "main")
+        .await?;
+    Ok(())
+}
+
+async fn count(node: &Node, table: &str) -> Result<Vec<Vec<SqlValue>>, Failure> {
+    read_rows(node, &format!("SELECT count(*) FROM {table}")).await
+}
+
+fn unlisted(blockers: &[rocky_core::Blocker]) -> Vec<(crate::CheckpointId, rocky_core::ClearsBy)> {
+    blockers
+        .iter()
+        .filter_map(|blocker| match &blocker.kind {
+            rocky_core::BlockerKind::UnlistedCheckpoint { checkpoint, .. } => {
+                Some((*checkpoint, blocker.clears_by.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_admin_offline_while_a_worker_compacted_catches_up_by_frames_and_stays_readable()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            a.follow_main().await?;
+            add(&a, 1).await?;
+            let full = || Some((&a, crate::Access::Full));
+            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+            let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+            promote(&a, &key, &admin).await?;
+            for node in [&admin, &worker] {
+                joined(node, &a).await?;
+                let (peer, contact) = contact_of(node, &a).await?;
+                exchange(node, (peer, &contact)).await?;
+            }
+            assert_eq!(
+                count(&admin, "items").await?,
+                vec![vec![SqlValue::Integer(1)]]
+            );
+            for handle in 2..=80 {
+                add(&a, handle).await?;
+            }
+            a.seal_followed(a.domain().scope).await?;
+            let (peer, contact) = contact_of(&worker, &a).await?;
+            exchange(&worker, (peer, &contact)).await?;
+            worker.compact_tips(0).await?;
+            let scope = a.app_scopes()[0];
+            let checkpoint = worker
+                .replica
+                .checkpoint_status(scope)
+                .await?
+                .checkpoint
+                .ok_or("the worker compacted")?;
+            assert!(
+                a.replica
+                    .tip_graph(a.domain().scope)
+                    .await?
+                    .checkpoints_at(checkpoint.statement.seal.ok_or("seal")?)?
+                    .is_empty(),
+                "no one lists the worker's checkpoint"
+            );
+            joined(&admin, &a).await?;
+            let (peer, contact) = contact_of(&a, &worker).await?;
+            exchange(&admin, (peer, &contact)).await?;
+            assert_eq!(
+                count(&admin, "items").await?,
+                vec![vec![SqlValue::Integer(80)]]
+            );
+            assert_eq!(unlisted(&admin.blockers().await?), vec![]);
+            assert!(
+                admin
+                    .replica
+                    .checkpoint_status(scope)
+                    .await?
+                    .checkpoint
+                    .is_none(),
+                "the admin restores nothing unlisted"
+            );
+            for node in [&a, &admin, &worker] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+
+struct Behind {
+    _root: tempfile::TempDir,
+    a: Arc<Node>,
+    admin: Arc<Node>,
+    worker: Arc<Node>,
+    scope: ResourceScope,
+    to_worker: (PublicKey, Contact),
+}
+
+impl Behind {
+    async fn new() -> Result<Self, Failure> {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let schema = Schema::parse(SCHEMA)?;
+        let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+        let scope = a.app_scopes()[0];
+        a.follow_main().await?;
+        add(&a, 1).await?;
+        let full = || Some((&a, crate::Access::Full));
+        let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+        let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+        promote(&a, &key, &admin).await?;
+        for node in [&admin, &worker] {
+            joined(node, &a).await?;
+            let (owner, contact) = contact_of(node, &a).await?;
+            exchange(node, (owner, &contact)).await?;
+        }
+        for handle in 2..=5 {
+            add(&a, handle).await?;
+        }
+        a.seal_followed(a.domain().scope).await?;
+        let (owner, contact) = contact_of(&worker, &a).await?;
+        exchange(&worker, (owner, &contact)).await?;
+        worker.compact_tips(0).await?;
+        let to_worker = contact_of(&a, &worker).await?;
+        exchange(&a, (to_worker.0, &to_worker.1)).await?;
+        worker
+            .replica
+            .set_retention_policy(
+                scope,
+                rocky_secure::RetentionPolicy {
+                    required: [rocky_credentials::PeerId::of(owner)].into(),
+                    behind: Default::default(),
+                    copies: 1,
+                    window: 0,
+                },
+            )
+            .await?;
+        let pruned = worker.replica.prune(scope).await?;
+        assert!(pruned.pruned > 0, "{:?}", pruned.blocked);
+        joined(&admin, &a).await?;
+        Ok(Self {
+            _root: root,
+            a,
+            admin,
+            worker,
+            scope,
+            to_worker,
+        })
+    }
+    async fn sync_admin(&self) -> Result<(), Failure> {
+        exchange(&self.admin, (self.to_worker.0, &self.to_worker.1)).await
+    }
+    async fn waiting(&self) -> Result<crate::CheckpointId, Failure> {
+        let waiting = unlisted(&self.admin.blockers().await?);
+        let [(checkpoint, clears_by)] = waiting.as_slice() else {
+            return Err(format!("{waiting:?}").into());
+        };
+        assert_eq!(*clears_by, rocky_core::ClearsBy::Application);
+        assert!(count(&self.admin, "items").await.is_err());
+        Ok(*checkpoint)
+    }
+    async fn detach(&self) {
+        for node in [&self.a, &self.admin, &self.worker] {
+            node.detach().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admin_behind_a_pruned_worker_approves_the_checkpoint_its_blocker_names_and_recovers()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let behind = Behind::new().await?;
+            behind.sync_admin().await?;
+            let checkpoint = behind.waiting().await?;
+            let admin = &behind.admin;
+            assert!(
+                admin
+                    .approve_checkpoint("00".repeat(32).parse()?)
+                    .await
+                    .is_err()
+            );
+            admin
+                .approve_checkpoint(checkpoint.to_string().to_uppercase().parse()?)
+                .await?;
+            behind.sync_admin().await?;
+            assert_eq!(unlisted(&admin.blockers().await?), vec![]);
+            assert_eq!(
+                count(admin, "items").await?,
+                vec![vec![SqlValue::Integer(5)]]
+            );
+            behind.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_held_back_import_lets_an_admin_s_bootstrap_finish_without_counting_a_failure()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let behind = Behind::new().await?;
+            behind
+                .admin
+                .bootstrap_intent
+                .join(behind.to_worker.0)
+                .await?;
+            behind.sync_admin().await?;
+            let checkpoint = behind.waiting().await?;
+            assert!(!behind.admin.bootstrap_intent.exists().await);
+            assert_eq!(
+                behind
+                    .admin
+                    .replica
+                    .import_failures(behind.scope, checkpoint.into())
+                    .await?,
+                0
+            );
+            behind.detach().await;
+            Ok(())
+        })
+        .await
+}

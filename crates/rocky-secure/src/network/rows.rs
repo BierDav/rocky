@@ -223,6 +223,7 @@ impl NativeSession {
             after = page.next;
             if after.is_none() {
                 replica.restored(scope).await?;
+                replica.release_unlisted(scope).await;
                 self.resolve_revoked_heads(replica, scope).await?;
                 return Ok(report);
             }

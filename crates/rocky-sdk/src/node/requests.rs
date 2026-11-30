@@ -142,27 +142,16 @@ impl Node {
                 let _ = reply.send(Settings::node_key(&self.vault).map(|node| node.sign(&signing)));
             }
             Request::ApproveCheckpoint(checkpoint, reply) => {
-                let _ = reply.send(self.approve_checkpoint(&checkpoint).await);
+                let _ = reply.send(self.approve_checkpoint(checkpoint).await);
             }
         }
     }
 
-    pub(super) async fn approve_checkpoint(&self, checkpoint: &str) -> Result<(), Failure> {
-        let named = self
-            .replica
-            .unlisted_checkpoint_candidates(self.domain().scope)
-            .await?
-            .into_iter()
-            .find(|candidate| {
-                candidate
-                    .checkpoint
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-                    == checkpoint
-            })
-            .ok_or_else(|| refused("no blocker names this checkpoint"))?;
-        if !self.replica.approve_checkpoint(named.checkpoint).await? {
+    pub(super) async fn approve_checkpoint(
+        &self,
+        checkpoint: crate::CheckpointId,
+    ) -> Result<(), Failure> {
+        if !self.replica.approve_checkpoint(checkpoint.into()).await? {
             return Err(refused("no blocker names this checkpoint"));
         }
         self.observations.touch();

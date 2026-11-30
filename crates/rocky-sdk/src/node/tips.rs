@@ -226,6 +226,16 @@ impl Node {
         Ok(())
     }
 
+    pub(super) async fn lists_checkpoints(&self) -> bool {
+        let scope = self.domain().scope;
+        let settings = self.settings.lock().await;
+        settings.issuer()
+            || settings.identity_links().0.first().is_some_and(|link| {
+                link.capability
+                    .extended()
+                    .is_ok_and(|extended| extended.trusted == Some(scope))
+            })
+    }
     pub(super) async fn tip_signer(&self, scope: Scope) -> Result<Signer, Failure> {
         let settings = self.settings.lock().await.clone();
         if let Some(statement) = self.revocation_notice.revoked(&settings).await? {

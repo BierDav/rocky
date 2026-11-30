@@ -365,7 +365,7 @@ async fn approving_a_checkpoint_that_no_blocker_names_is_refused() -> Result<(),
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
             let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
-            let refused = a.approve_checkpoint(&"00".repeat(32)).await;
+            let refused = a.approve_checkpoint("00".repeat(32).parse()?).await;
             assert!(
                 refused
                     .as_ref()

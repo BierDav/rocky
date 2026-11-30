@@ -541,14 +541,17 @@ impl<A: RowApplication> Inner<A> {
         if !self.graphs.contains_key(&scope.domain) {
             return Ok(true);
         }
+        self.sealed_on_path(statement)
+    }
+    fn sealed_on_path(&self, statement: &CheckpointStatement) -> Result<bool, Error> {
         let Some(sealed) = statement.seal else {
             return Ok(false);
         };
-        let graph = self.graph_for(scope.domain)?;
+        let graph = self.graph_for(statement.scope.domain)?;
         Ok(graph
             .seal_by_id(sealed)
             .is_ok_and(|seal| seal.statement.tip == statement.tip)
-            && self.path_index(scope.domain, sealed)?.is_some())
+            && self.path_index(statement.scope.domain, sealed)?.is_some())
     }
     pub(crate) async fn importing(&self, scope: ResourceScope) -> Result<bool, Error> {
         let Some(id) = self.find_scope_id(scope).await? else {
@@ -1158,6 +1161,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Some(installed) => installed.id()? == signed.id()?,
             None => false,
         })
+    }
+    pub(crate) async fn sealed_on_followed_path(
+        &self,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        if !inner.graphs.contains_key(&signed.statement.scope.domain) {
+            return Ok(false);
+        }
+        inner.sealed_on_path(&signed.statement)
     }
     pub(crate) async fn owns_checkpoint_signer(&self, signed: &SignedCheckpoint) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;

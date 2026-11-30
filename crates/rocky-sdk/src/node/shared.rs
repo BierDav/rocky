@@ -77,12 +77,20 @@ impl SettingsGuard<'_> {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = self.held.clone();
     }
+    async fn relist(&self, replica: &EncryptedReplica<TypedRows>) {
+        if let Ok(domain) = self.held.domain() {
+            replica
+                .set_lists_checkpoints(self.held.lists_checkpoints(domain.scope))
+                .await;
+        }
+    }
     pub async fn save(&mut self, replica: &EncryptedReplica<TypedRows>) -> Result<(), Failure> {
         let bytes = self.held.to_bytes()?;
         replica
             .put_authority_state(AUTHORITY_IDENTITY_KEY, &bytes, now()?)
             .await?;
         self.publish();
+        self.relist(replica).await;
         Ok(())
     }
     pub async fn commit(
@@ -96,6 +104,7 @@ impl SettingsGuard<'_> {
             .await?;
         *self.held = draft;
         self.publish();
+        self.relist(replica).await;
         Ok(())
     }
     pub async fn commit_with_revocations(
@@ -114,6 +123,7 @@ impl SettingsGuard<'_> {
             .await?;
         *self.held = draft;
         self.publish();
+        self.relist(replica).await;
         Ok(added)
     }
     pub async fn commit_with_entries(
@@ -132,6 +142,7 @@ impl SettingsGuard<'_> {
             .await?;
         *self.held = draft;
         self.publish();
+        self.relist(replica).await;
         Ok(added)
     }
     pub async fn commit_and_forget(
@@ -149,6 +160,7 @@ impl SettingsGuard<'_> {
             .await?;
         *self.held = draft;
         self.publish();
+        self.relist(replica).await;
         Ok(())
     }
     pub async fn adopt(

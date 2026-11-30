@@ -1086,6 +1086,96 @@ async fn a_cut_join_resumes_its_pages_and_keeps_edits_from_both_sides() -> Resul
     Ok(())
 }
 
+async fn bootstrap_markers(device: &Device) -> Result<Vec<String>, Failure> {
+    Ok(device
+        .database
+        .status()
+        .await?
+        .blockers()
+        .into_iter()
+        .filter(|blocker| blocker.kind == rocky_core::BlockerKind::BootstrapMarker)
+        .map(|blocker| blocker.scope)
+        .collect())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_marker_survives_peers_that_cannot_read_the_scope() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let a_path = root.path().join("a");
+    let a = Device::create(&a_path, Some(Network::Owned(hub.connector("a")))).await?;
+    a.add(1, "base").await;
+    let p = Device::join(
+        &root.path().join("p"),
+        &a.invite().await,
+        Network::Owned(hub.connector("p")),
+    )
+    .await?;
+    p.sync().await.expect("p finishes its join at a");
+    let me = p.database.me().await?;
+    assert!(!me.admin, "p cannot read the registry");
+    let invited = me.person;
+    assert!(
+        a.database
+            .people()
+            .await?
+            .iter()
+            .any(|person| person.id == invited)
+    );
+    let b = Device::new(
+        common::link(
+            common::configuration(
+                &root.path().join("b"),
+                common::parsed_schema(),
+                None,
+                None,
+                Some(Network::Owned(hub.connector("b"))),
+            ),
+            common::external_identity(&a_path),
+            &a.contact().await,
+            &a.database,
+        )
+        .await?,
+    )?;
+    assert!(b.database.me().await?.admin);
+    a.close().await;
+
+    b.add_peer(&p.contact().await).await.expect("b knows p");
+    let _ = b.sync().await;
+    assert_eq!(b.titles().await, ["base"], "b imports what p reads");
+    let owed = bootstrap_markers(&b).await?;
+    let roster = b.database.people().await;
+    let Err(error) = &roster else {
+        panic!(
+            "a registry only a non-admin peer answered for reads as {:?} instead of unavailable",
+            roster.map(|people| people.len())
+        );
+    };
+    let rocky_sdk::ErrorKind::Blocked { blockers, .. } = error.kind() else {
+        panic!("people waits on the registry, found {error}");
+    };
+    assert!(
+        blockers.iter().all(|blocker| owed.contains(&blocker.scope)),
+        "the registry keeps its bootstrap marker: {owed:?} {blockers:?}"
+    );
+
+    let a = Device::open(&a_path, Some(Network::Owned(hub.connector("a")))).await?;
+    b.sync().await.expect("b meets a");
+    assert_eq!(bootstrap_markers(&b).await?, Vec::<String>::new());
+    assert!(
+        b.database
+            .people()
+            .await?
+            .iter()
+            .any(|person| person.id == invited),
+        "b lists the person a invited once it imports a's registry"
+    );
+    for device in [b, p, a] {
+        device.close().await;
+    }
+    Ok(())
+}
+
 fn noted_shopping() -> rocky_sdk::Schema {
     common::build(
         common::shopping(1).table(common::items()).table(

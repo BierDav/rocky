@@ -28,7 +28,7 @@ fn node_revocation(
     lineage: &Lineage,
     node: &PrivateKey,
     mode: RevocationMode,
-    cut: Option<&SignedCheckpointRecord>,
+    cut: Vec<Cut>,
 ) -> RevocationSet {
     let statement = Revocation {
         app: lineage.domain.app,
@@ -38,10 +38,7 @@ fn node_revocation(
         nodes: [PeerId::of(node.public_key())].into(),
         identities: Default::default(),
         capabilities: Default::default(),
-        cut: cut
-            .map(|record| listing_cut(&identity(node), record))
-            .into_iter()
-            .collect(),
+        cut,
     };
     let signed = SignedRevocation::sign_in(
         statement,
@@ -67,7 +64,6 @@ async fn list(
     lineage: &Lineage,
     signer: &Replica,
     key: &PrivateKey,
-    credentials: &CredentialChain,
     listing: Listing,
 ) -> Option<SignedCheckpointRecord> {
     let [statement] = <[_; 1]>::try_from(
@@ -86,10 +82,11 @@ async fn list(
             SignedCheckpointRecord::sign(statement, lineage.publisher()).unwrap()
         }
         Listing::ByItsAdminNode => {
+            let credentials = lineage.admin_credentials(key, None);
             let links = credentials.capabilities();
             SignedCheckpointRecord::endorse_linked(
                 statement,
-                Signer::node(key, credentials).unwrap(),
+                Signer::node(key, &credentials).unwrap(),
                 &links,
                 Some(ChainLink::first(key.public_key())),
             )
@@ -142,7 +139,7 @@ async fn hold_checkpoint(
     insert(&signer, "one", "one").await;
     seal(&lineage, &signer).await;
     signer.compact(lineage.domain, 0).await.unwrap();
-    let record = list(&lineage, &signer, &keys[0], &credentials, listing).await;
+    let record = list(&lineage, &signer, &keys[0], listing).await;
     let holder = open(&lineage, &dir, "holder", &keys[1]).await;
     crate::tests::exchange_graphs(&signer, &holder, lineage.domain).await;
     let signed =
@@ -163,9 +160,33 @@ impl Departed {
             &self.lineage,
             &self.keys[0],
             mode,
-            self.record.as_ref().filter(|_| cut),
+            self.record
+                .iter()
+                .filter(|_| cut)
+                .map(|record| listing_cut(&identity(&self.keys[0]), record))
+                .collect(),
         );
         self.holder.learn_revocations(&revoked).await.unwrap();
+    }
+    async fn unlink_inside_the_listing_cut(&self) {
+        let node = &self.keys[0];
+        let issuer = identity(node);
+        let unlink = Revocation {
+            app: self.lineage.domain.app,
+            issuer: issuer.public_key(),
+            time: now().unwrap(),
+            mode: RevocationMode::Lost,
+            nodes: [PeerId::of(node.public_key())].into(),
+            identities: Default::default(),
+            capabilities: Default::default(),
+            cut: vec![listing_cut(&issuer, self.record.as_ref().unwrap())],
+        };
+        let credentials = self.lineage.admin_credentials(node, None);
+        let signed = SignedRevocation::sign(unlink, &issuer, &credentials).unwrap();
+        self.holder
+            .learn_revocations(&RevocationSet::try_from(vec![signed]).unwrap())
+            .await
+            .unwrap();
     }
     async fn fresh(&self) -> Replica {
         let joiner = open(&self.lineage, &self.dir, "joiner", &self.keys[2]).await;
@@ -281,26 +302,14 @@ async fn a_listed_checkpoint_of_an_unrevoked_signer_outlives_the_signer_s_expire
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_cut_from_an_identity_that_has_itself_been_revoked_cannot_pin_its_checkpoint() {
     let departed = held_from_a_departing_signer(Listing::ByItsAdminNode, None).await;
-    let node = &departed.keys[0];
-    let issuer = identity(node);
-    let credentials = departed.lineage.admin_credentials(node, None);
-    let database = credentials
+    let issuer = identity(&departed.keys[0]);
+    let database = departed
+        .lineage
+        .admin_credentials(&departed.keys[0], None)
         .database_context(departed.lineage.publisher().public_key())
         .unwrap();
-    let unlink = Revocation {
-        app: database.scope.app,
-        issuer: issuer.public_key(),
-        time: now().unwrap(),
-        mode: RevocationMode::Lost,
-        nodes: [PeerId::of(node.public_key())].into(),
-        identities: Default::default(),
-        capabilities: Default::default(),
-        cut: vec![listing_cut(&issuer, departed.record.as_ref().unwrap())],
-    };
-    let signed_unlink = SignedRevocation::sign(unlink, &issuer, &credentials).unwrap();
-    let unlink = RevocationSet::try_from(vec![signed_unlink]).unwrap();
     let joiner = departed.fresh().await;
-    departed.holder.learn_revocations(&unlink).await.unwrap();
+    departed.unlink_inside_the_listing_cut().await;
     assert_eq!(departed.offered(&joiner).await, Some(departed.signed));
 
     let revoke_issuer = SignedRevocation::sign_in(
@@ -350,7 +359,7 @@ async fn pruning_an_admin_revocation_does_not_restore_an_expired_signers_checkpo
             .certify(&admin, &admin_node)
             .unwrap()
     };
-    let departed = hold_checkpoint(Listing::ByTheOwner, |lineage, node| {
+    let departed = hold_checkpoint(Listing::ByItsAdminNode, |lineage, node| {
         let identity = identity(node);
         let issuer_chain = admin_chain(lineage);
         let authority = Authority::issuer(&admin_node, &issuer_chain).unwrap();
@@ -414,8 +423,44 @@ async fn pruning_an_admin_revocation_does_not_restore_an_expired_signers_checkpo
         .holder
         .verify_checkpoint_at_for_test(&checkpoint, now().unwrap())
         .await;
+    departed.unlink_inside_the_listing_cut().await;
+    let unlinked = departed
+        .holder
+        .verify_checkpoint_at_for_test(&checkpoint, now().unwrap())
+        .await;
     crate::CLOCK_SKEW.with(|skew| skew.set(previous));
     pruned.unwrap();
     assert!(departed.holder.revocations().await.get(&id).is_none());
     assert!(checked.is_err(), "pruning must not restore the checkpoint");
+    assert!(
+        unlinked.is_err(),
+        "a self-unlink after pruning must not restore the checkpoint"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_root_cut_that_overrides_an_unlink_cut_unpins_a_listing_beyond_it() {
+    let departed = held_from_a_departing_signer(Listing::ByItsAdminNode, None).await;
+    let joiner = departed.fresh().await;
+    departed.unlink_inside_the_listing_cut().await;
+    assert_eq!(departed.offered(&joiner).await, Some(departed.signed));
+
+    let node = &departed.keys[0];
+    let nothing_kept = Cut {
+        identity: identity(node).public_key(),
+        lane: node.public_key(),
+        statements: Vec::new(),
+    };
+    let revoked = node_revocation(
+        &departed.lineage,
+        node,
+        RevocationMode::Lost,
+        vec![nothing_kept],
+    );
+    departed.holder.learn_revocations(&revoked).await.unwrap();
+    assert_eq!(
+        departed.offered(&joiner).await,
+        None,
+        "the root cut fixes the lane before the listing"
+    );
 }

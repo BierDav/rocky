@@ -261,7 +261,7 @@ async fn tip_statement_batches_rescan_only_what_they_change() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn walking_the_followed_path_hashes_each_seal_a_bounded_number_of_times() {
+async fn walking_the_followed_path_lists_its_seals_in_order() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let replica = open(&f, &dir.path().join("path.db"), &PrivateKey::new()).await;
@@ -273,9 +273,7 @@ async fn walking_the_followed_path_hashes_each_seal_a_bounded_number_of_times() 
         };
         seals.push(seal);
     }
-    crate::replica::take_hashed();
     assert_eq!(replica.walk_path_seals(f.public.domain).await, seals);
-    assert!(crate::replica::take_hashed() <= 2 * seals.len());
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

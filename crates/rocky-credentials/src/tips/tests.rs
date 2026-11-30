@@ -388,6 +388,54 @@ fn seal_lookups_use_the_index() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn walking_a_long_seal_line_hashes_each_statement_once() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let owner = PrivateKey::new();
+    let mut tips = vec![graph.genesis()];
+    for sequence in 0..64 {
+        let seal = SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip: *tips.last().unwrap(),
+                frontier: vec![crate::AuthorMark {
+                    author: rocky_core::WriterId::from_bytes([1; 32]),
+                    sequence,
+                }],
+                action: SealAction::Continue {
+                    schema: graph.genesis_schema,
+                },
+            },
+            &owner,
+        )
+        .unwrap();
+        tips.push(seal.successor().unwrap().unwrap());
+        graph.seals.push(seal);
+    }
+    let head = *tips.last().unwrap();
+    let before = ids_computed();
+    for tip in &tips {
+        assert_eq!(graph.schema(*tip).unwrap(), graph.genesis_schema);
+        assert_eq!(graph.schema_any(*tip).unwrap(), graph.genesis_schema);
+        assert!(graph.succeeds_any(tips[0], *tip).unwrap() || *tip == tips[0]);
+        assert_eq!(graph.line_root(*tip).unwrap(), tips[0]);
+        assert_eq!(graph.late_anchor(*tip).unwrap(), *tip);
+    }
+    assert_eq!(graph.canonical_tip(head).unwrap(), head);
+    let walked = ids_computed() - before;
+    assert!(
+        walked <= 2 * tips.len(),
+        "walking every tip of a {}-seal line to genesis hashes its statements once each; {walked} IDs computed",
+        tips.len() - 1
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
     let scope = Scope {
         mesh: MeshId([1; 16]),
@@ -451,4 +499,67 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
         lost,
         "a revoked losing seal does not carry its line"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let owner = PrivateKey::new();
+    let line = |graph: &TipGraph, author: u8| {
+        let mut tip = graph.genesis();
+        let mut seals = Vec::new();
+        for sequence in 0..3 {
+            let seal = SignedSeal::sign(
+                SealStatement {
+                    format: SEAL_FORMAT,
+                    scope,
+                    tip,
+                    frontier: vec![crate::AuthorMark {
+                        author: rocky_core::WriterId::from_bytes([author; 32]),
+                        sequence,
+                    }],
+                    action: SealAction::Continue {
+                        schema: graph.genesis_schema,
+                    },
+                },
+                &owner,
+            )
+            .unwrap();
+            tip = seal.successor().unwrap().unwrap();
+            seals.push(seal);
+        }
+        (seals, tip)
+    };
+    let (first, first_head) = line(&graph, 1);
+    let (second, second_head) = line(&graph, 2);
+    graph.seals = first.clone();
+    assert_eq!(graph.line_root(first_head).unwrap(), graph.genesis());
+    assert_eq!(graph.seal(graph.genesis()).unwrap(), Some(&first[0]));
+    assert_eq!(graph.continuing(first_head).unwrap(), Some(&first[2]));
+
+    graph.seals = second.clone();
+    assert_eq!(
+        graph.seal(graph.genesis()).unwrap(),
+        Some(&second[0]),
+        "the replaced list's seals are found at their tips"
+    );
+    assert_eq!(graph.continuing(second_head).unwrap(), Some(&second[2]));
+    assert_eq!(graph.continuing(first_head).unwrap(), None);
+    assert!(graph.schema_any(first_head).is_err());
+    assert_eq!(graph.schema_any(second_head).unwrap(), graph.genesis_schema);
+
+    graph.seals.pop();
+    graph.seals.push(first[2].clone());
+    assert_eq!(
+        graph.continuing(second_head).unwrap(),
+        None,
+        "a list whose last seal was swapped for another is indexed again"
+    );
+    assert_eq!(graph.continuing(first_head).unwrap(), Some(&first[2]));
+    assert!(graph.seal_by_id(second[2].id().unwrap()).is_err());
 }

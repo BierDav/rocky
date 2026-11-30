@@ -143,11 +143,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<(), Error> {
-        let exposes_only_verified_prefix =
-            self.direct.contains(&scope) && self.replayed_scope(scope);
-        if exposes_only_verified_prefix {
+        let rebuilds_every_replayed_scope = self.replayed_scope(scope);
+        let exposing_only_verified_prefix = std::iter::once(scope)
+            .chain(self.direct.iter().copied())
+            .find(|staged| self.direct.contains(staged) && self.replayed_scope(*staged))
+            .filter(|_| rebuilds_every_replayed_scope);
+        if let Some(staged) = exposing_only_verified_prefix {
             let id = self
-                .find_scope_id(scope)
+                .find_scope_id(staged)
                 .await?
                 .ok_or_else(|| Error::Corrupt("direct import scope".into()))?;
             let staging = self
@@ -155,7 +158,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?
                 .ok_or_else(|| Error::Corrupt("direct import staging".into()))?;
             return Err(Error::Blocked(vec![rocky_core::Blocker {
-                scope: rocky_core::scope_label(&scope),
+                scope: rocky_core::scope_label(&staged),
                 kind: rocky_core::BlockerKind::StagedImport {
                     sealed: staging.signed.statement.seal.is_some(),
                     pages_complete: staging.complete,

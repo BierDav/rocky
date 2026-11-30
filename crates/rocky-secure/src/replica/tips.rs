@@ -465,40 +465,30 @@ impl<A: RowApplication> Inner<A> {
                     end: PathEnd::Visible,
                 });
             }
-            let mut parent = None;
-            for seal in &graph.seals {
-                if seal.successor().map_err(credential)? == Some(cursor) {
-                    if canonical
-                        && graph
-                            .seal(seal.statement.tip)
-                            .map_err(credential)?
-                            .is_none_or(|winner| winner != seal)
-                    {
-                        return Ok(FramePath {
-                            bounds,
-                            end: PathEnd::Hidden,
-                        });
-                    }
-
-                    parent = Some(seal.statement.tip);
-                    break;
+            if let Some(seal) = graph.continuing(cursor).map_err(credential)? {
+                if canonical
+                    && graph
+                        .seal(seal.statement.tip)
+                        .map_err(credential)?
+                        .is_none_or(|winner| winner != seal)
+                {
+                    return Ok(FramePath {
+                        bounds,
+                        end: PathEnd::Hidden,
+                    });
                 }
-            }
-            if let Some(tip) = parent {
-                cursor = tip;
+                cursor = seal.statement.tip;
                 continue;
             }
-            for opening in &graph.openings {
-                if opening.tip().map_err(credential)? == cursor {
-                    let seal = graph
-                        .seal_by_id(opening.statement.seal)
-                        .map_err(credential)?;
-                    if !Self::migrates(graph, seal, opening)? {
-                        bounds.push(seal.statement.frontier.clone());
-                    }
-                    parent = Some(seal.statement.tip);
-                    break;
+            let mut parent = None;
+            if let Some(opening) = graph.opening(cursor).map_err(credential)? {
+                let seal = graph
+                    .seal_by_id(opening.statement.seal)
+                    .map_err(credential)?;
+                if !Self::migrates(graph, seal, opening)? {
+                    bounds.push(seal.statement.frontier.clone());
                 }
+                parent = Some(seal.statement.tip);
             }
             match parent {
                 Some(tip) => cursor = tip,
@@ -1276,18 +1266,14 @@ impl<A: RowApplication> Inner<A> {
         graph: &TipGraph,
         tip: TipId,
     ) -> Result<Option<(TipId, Vec<rocky_credentials::AuthorMark>)>, Error> {
-        for seal in &graph.seals {
-            if seal.successor().map_err(credential)? == Some(tip) {
-                return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
-            }
+        if let Some(seal) = graph.continuing(tip).map_err(credential)? {
+            return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
         }
-        for opening in &graph.openings {
-            if opening.tip().map_err(credential)? == tip {
-                let seal = graph
-                    .seal_by_id(opening.statement.seal)
-                    .map_err(credential)?;
-                return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
-            }
+        if let Some(opening) = graph.opening(tip).map_err(credential)? {
+            let seal = graph
+                .seal_by_id(opening.statement.seal)
+                .map_err(credential)?;
+            return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
         }
         Ok(None)
     }

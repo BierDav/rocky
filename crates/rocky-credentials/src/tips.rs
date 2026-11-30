@@ -508,15 +508,24 @@ fn beyond(walks: &[Walk], link: &ChainLink, id: Commitment) -> bool {
 
 #[derive(Default)]
 struct ChainIndex(Mutex<Places>);
-const INDEXED_LISTS: usize = 4;
+#[derive(Clone, Default)]
+struct IndexedPrefix {
+    seals: (usize, Option<SignedSeal>),
+    openings: (usize, Option<SignedTipOpening>),
+    moves: (usize, Option<SignedBookmarkMove>),
+    checkpoints: (usize, Option<SignedCheckpointRecord>),
+}
 #[derive(Clone, Default)]
 struct Places {
-    indexed_prefix: [(usize, Option<Commitment>); INDEXED_LISTS],
+    prefix: IndexedPrefix,
     links: BTreeMap<Commitment, (PublicKey, ChainLink)>,
     lanes: BTreeMap<(PublicKey, PublicKey), BTreeSet<Commitment>>,
     refs: BTreeMap<Commitment, Vec<Commitment>>,
     referrers: BTreeMap<Commitment, BTreeSet<Commitment>>,
     seals: BTreeMap<Commitment, usize>,
+    sealing: BTreeMap<TipId, Vec<(usize, Commitment)>>,
+    continuations: BTreeMap<TipId, usize>,
+    openings: BTreeMap<TipId, usize>,
 }
 impl Places {
     fn refer(&mut self, id: Commitment, refs: Vec<Commitment>) {
@@ -583,6 +592,14 @@ macro_rules! indexed_statement {
 impl Indexed for SignedSeal {
     fn index(&self, id: Commitment, position: usize, places: &mut Places) -> Result<(), Error> {
         places.seals.entry(id).or_insert(position);
+        places
+            .sealing
+            .entry(self.statement.tip)
+            .or_default()
+            .push((position, id));
+        if let SealAction::Continue { .. } = self.statement.action {
+            places.continuations.entry(TipId(id)).or_insert(position);
+        }
         places.chain(
             id,
             vec![self.statement.tip.0],
@@ -592,8 +609,14 @@ impl Indexed for SignedSeal {
         Ok(())
     }
 }
+impl Indexed for SignedTipOpening {
+    fn index(&self, id: Commitment, position: usize, places: &mut Places) -> Result<(), Error> {
+        places.openings.entry(TipId(id)).or_insert(position);
+        places.chain(id, vec![self.statement.seal], self.link, self.endorsement());
+        Ok(())
+    }
+}
 indexed_statement!(
-    SignedTipOpening => |s| vec![s.statement.seal],
     SignedBookmarkMove => |s| [s.statement.from, s.statement.to]
         .into_iter()
         .flatten()
@@ -707,25 +730,25 @@ impl TipGraph {
     fn indexed(&self) -> Result<MutexGuard<'_, Places>, Error> {
         let mut index = self.index.places();
         macro_rules! lists {
-            ($($n:tt $list:ident),*) => {
-                let stale = false $(|| match index.indexed_prefix[$n] {
+            ($($list:ident),*) => {
+                let stale = false $(|| match &index.prefix.$list {
                     (0, _) => false,
-                    (count, last) => self.$list.get(count - 1).map(|signed| signed.id()).transpose()? != last,
+                    (count, last) => self.$list.get(count - 1) != last.as_ref(),
                 })*;
                 if stale {
                     *index = Places::default();
                 }
                 $(
-                    let from = index.indexed_prefix[$n].0;
+                    let from = index.prefix.$list.0;
                     for (position, signed) in self.$list.iter().enumerate().skip(from) {
                         let id = signed.id()?;
                         signed.index(id, position, &mut index)?;
-                        index.indexed_prefix[$n] = (from.max(index.indexed_prefix[$n].0) + 1, Some(id));
+                        index.prefix.$list = (position + 1, Some(signed.clone()));
                     }
                 )*
             };
         }
-        lists!(0 seals, 1 openings, 2 moves, 3 checkpoints);
+        lists!(seals, openings, moves, checkpoints);
         Ok(index)
     }
     #[expect(
@@ -1063,13 +1086,14 @@ impl TipGraph {
     }
     pub fn seal(&self, tip: TipId) -> Result<Option<&SignedSeal>, Error> {
         type Key = (Reverse<TipAuthority>, Commitment);
+        let sealing = self.indexed()?.sealing.get(&tip).cloned();
         let mut winner: Option<(Key, &SignedSeal)> = None;
-        for seal in self
-            .seals
-            .iter()
-            .filter(|seal| seal.statement.tip == tip && seal.statement.scope == self.scope)
-        {
-            let id = seal.id()?;
+        for (id, seal) in sealing.into_iter().flatten().filter_map(|(position, id)| {
+            self.seals
+                .get(position)
+                .filter(|seal| seal.statement.scope == self.scope)
+                .map(|seal| (id, seal))
+        }) {
             if self.revoked.contains(&id) {
                 continue;
             }
@@ -1096,22 +1120,26 @@ impl TipGraph {
     pub fn schema_any(&self, tip: TipId) -> Result<Commitment, Error> {
         self.schema_inner(tip, false)
     }
-    fn seals_by_continuation(&self) -> BTreeMap<TipId, &SignedSeal> {
-        let mut continuations = BTreeMap::new();
-        for seal in &self.seals {
-            if seal.statement.scope == self.scope
-                && let Ok(Some(successor)) = seal.successor()
-            {
-                continuations.entry(successor).or_insert(seal);
-            }
-        }
-        continuations
+    pub fn continuing(&self, successor: TipId) -> Result<Option<&SignedSeal>, Error> {
+        let position = self.indexed()?.continuations.get(&successor).copied();
+        Ok(position.and_then(|position| self.seals.get(position)))
+    }
+    pub fn opening(&self, tip: TipId) -> Result<Option<&SignedTipOpening>, Error> {
+        let position = self.indexed()?.openings.get(&tip).copied();
+        Ok(position.and_then(|position| self.openings.get(position)))
+    }
+    fn continued(&self, successor: TipId) -> Result<Option<&SignedSeal>, Error> {
+        Ok(self
+            .continuing(successor)?
+            .filter(|seal| seal.statement.scope == self.scope))
+    }
+    fn opened(&self, tip: TipId) -> Result<Option<&SignedTipOpening>, Error> {
+        Ok(self
+            .opening(tip)?
+            .filter(|opening| opening.statement.scope == self.scope))
     }
     fn schema_inner(&self, tip: TipId, active: bool) -> Result<Commitment, Error> {
-        if tip == self.genesis() {
-            return Ok(self.genesis_schema);
-        }
-        let continuations = self.seals_by_continuation();
+        let genesis = self.genesis();
         let mut cursor = tip;
         let mut requested = None;
         let mut visited = std::collections::BTreeSet::new();
@@ -1119,12 +1147,11 @@ impl TipGraph {
             if !visited.insert(cursor) {
                 return Err(denied("cyclic tip graph"));
             }
-            if cursor == self.genesis() {
+            if cursor == genesis {
                 return Ok(requested.unwrap_or(self.genesis_schema));
             }
-            if let Some(&seal) = continuations.get(&cursor) {
-                let canonical = self.seal(seal.statement.tip)? == Some(seal);
-                if active && !canonical {
+            if let Some(seal) = self.continued(cursor)? {
+                if active && self.seal(seal.statement.tip)? != Some(seal) {
                     return Err(denied("tip belongs to a losing seal"));
                 }
                 if let SealAction::Continue { schema } = seal.statement.action {
@@ -1133,29 +1160,23 @@ impl TipGraph {
                 cursor = seal.statement.tip;
                 continue;
             }
-            let mut parent = None;
-            for opening in &self.openings {
-                if opening.statement.scope == self.scope && opening.tip()? == cursor {
-                    let seal = self.seal_by_id(opening.statement.seal)?;
-                    if active {
-                        if self.revoked.contains(&opening.id()?) {
-                            return Err(denied("tip opening is revoked"));
-                        }
-                        if self.seal(seal.statement.tip)? != Some(seal) {
-                            return Err(denied("tip opens on a losing seal"));
-                        }
-                        if self.authority(opening.endorsement()) == TipAuthority::Issuer
-                            && !self.migration_opening(opening)?
-                        {
-                            return Err(denied("an issuer only opens migration successors"));
-                        }
-                    }
-                    requested.get_or_insert(opening.statement.schema);
-                    parent = Some(seal.statement.tip);
-                    break;
+            let opening = self.opened(cursor)?.ok_or_else(|| denied("unknown tip"))?;
+            let seal = self.seal_by_id(opening.statement.seal)?;
+            if active {
+                if self.revoked.contains(&cursor.0) {
+                    return Err(denied("tip opening is revoked"));
+                }
+                if self.seal(seal.statement.tip)? != Some(seal) {
+                    return Err(denied("tip opens on a losing seal"));
+                }
+                if self.authority(opening.endorsement()) == TipAuthority::Issuer
+                    && !self.migration_opening(opening)?
+                {
+                    return Err(denied("an issuer only opens migration successors"));
                 }
             }
-            cursor = parent.ok_or_else(|| denied("unknown tip"))?;
+            requested.get_or_insert(opening.statement.schema);
+            cursor = seal.statement.tip;
         }
     }
     pub fn late_anchor(&self, tip: TipId) -> Result<TipId, Error> {
@@ -1165,14 +1186,13 @@ impl TipGraph {
         let Ok(schema) = self.schema_any(tip) else {
             return Ok(tip);
         };
-        let continuations = self.seals_by_continuation();
         let mut cursor = tip;
         let mut visited = BTreeSet::new();
         while visited.insert(cursor) {
-            let Some(seal) = continuations.get(&cursor) else {
+            let Some(seal) = self.continued(cursor)? else {
                 return Ok(tip);
             };
-            if self.revoked.contains(&seal.id()?) {
+            if self.revoked.contains(&cursor.0) {
                 return Ok(tip);
             }
             cursor = seal.statement.tip;
@@ -1207,13 +1227,7 @@ impl TipGraph {
         let mut cursor = to;
         let mut visited = std::collections::BTreeSet::new();
         while visited.insert(cursor) {
-            let mut parent = None;
-            for seal in &self.seals {
-                if seal.statement.scope == self.scope && seal.successor()? == Some(cursor) {
-                    parent = Some(seal.statement.tip);
-                    break;
-                }
-            }
+            let parent = self.continued(cursor)?.map(|seal| seal.statement.tip);
             let Some(tip) = parent else { return Ok(false) };
             if tip == from {
                 return Ok(true);
@@ -1242,23 +1256,14 @@ impl TipGraph {
         let mut cursor = to;
         let mut visited = BTreeSet::new();
         while visited.insert(cursor) {
-            let mut parent = None;
-            for seal in &self.seals {
-                if seal.statement.scope == self.scope && seal.successor()? == Some(cursor) {
-                    parent = Some(seal.statement.tip);
-                    break;
+            let mut parent = self.continued(cursor)?.map(|seal| seal.statement.tip);
+            if parent.is_none()
+                && let Some(opening) = self.opened(cursor)?
+            {
+                if !self.migration_opening(opening)? {
+                    return Ok(false);
                 }
-            }
-            if parent.is_none() {
-                for opening in &self.openings {
-                    if opening.statement.scope == self.scope && opening.tip()? == cursor {
-                        if !self.migration_opening(opening)? {
-                            return Ok(false);
-                        }
-                        parent = Some(self.seal_by_id(opening.statement.seal)?.statement.tip);
-                        break;
-                    }
-                }
+                parent = Some(self.seal_by_id(opening.statement.seal)?.statement.tip);
             }
             let Some(tip) = parent else { return Ok(false) };
             if tip == from {
@@ -1281,13 +1286,7 @@ impl TipGraph {
             if !visited.insert(cursor) {
                 return Err(denied("cyclic tip graph"));
             }
-            let mut parent = None;
-            for seal in &self.seals {
-                if seal.statement.scope == self.scope && seal.successor()? == Some(cursor) {
-                    parent = Some(seal.statement.tip);
-                    break;
-                }
-            }
+            let parent = self.continued(cursor)?.map(|seal| seal.statement.tip);
             cursor = parent.ok_or_else(|| denied("tip opens on a losing seal"))?;
             path.push(());
         }
@@ -1305,13 +1304,7 @@ impl TipGraph {
         let mut cursor = tip;
         let mut visited = std::collections::BTreeSet::new();
         while visited.insert(cursor) {
-            let mut parent = None;
-            for seal in &self.seals {
-                if seal.statement.scope == self.scope && seal.successor()? == Some(cursor) {
-                    parent = Some(seal.statement.tip);
-                    break;
-                }
-            }
+            let parent = self.continued(cursor)?.map(|seal| seal.statement.tip);
             match parent {
                 Some(tip) => cursor = tip,
                 None => return Ok(cursor),
@@ -1327,16 +1320,11 @@ impl TipGraph {
         while visited.insert(cursor) {
             roots.push(cursor);
             let mut parent = None;
-            for opening in &self.openings {
-                if opening.statement.scope == self.scope
-                    && opening.tip()? == cursor
-                    && self.migration_opening(opening)?
-                {
-                    parent = Some(
-                        self.line_root(self.seal_by_id(opening.statement.seal)?.statement.tip)?,
-                    );
-                    break;
-                }
+            if let Some(opening) = self.opened(cursor)?
+                && self.migration_opening(opening)?
+            {
+                parent =
+                    Some(self.line_root(self.seal_by_id(opening.statement.seal)?.statement.tip)?);
             }
             match parent {
                 Some(next) => cursor = next,

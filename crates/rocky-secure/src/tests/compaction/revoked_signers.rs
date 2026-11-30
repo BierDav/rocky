@@ -1,8 +1,28 @@
 use super::*;
 use rocky_credentials::{
-    ChainLink, CredentialChain, Cut, DatabaseContext, Head, PeerId, Revocation, RevocationMode,
-    RevocationSet, SignedCheckpointRecord, SignedRevocation,
+    Authority, ChainLink, CredentialChain, Cut, DAY, DatabaseContext, Head, LIFETIME_SKEW,
+    MAX_CHAIN_LIFETIME, PeerId, Revocation, RevocationMode, RevocationSet, SignedCheckpointRecord,
+    SignedRevocation, Signer, Validity,
 };
+
+fn identity(node: &PrivateKey) -> PrivateKey {
+    PrivateKey::from_bytes(&rocky_core::commitment(
+        "lineage.user",
+        node.public_key().as_bytes(),
+    ))
+}
+
+fn listing_cut(identity: &PrivateKey, record: &SignedCheckpointRecord) -> Cut {
+    let link = record.link.unwrap();
+    Cut {
+        identity: identity.public_key(),
+        lane: link.lane,
+        statements: vec![Head {
+            sequence: link.sequence,
+            id: record.id().unwrap(),
+        }],
+    }
+}
 
 fn node_revocation(
     lineage: &Lineage,
@@ -10,10 +30,6 @@ fn node_revocation(
     mode: RevocationMode,
     cut: Option<&SignedCheckpointRecord>,
 ) -> RevocationSet {
-    let user = PrivateKey::from_bytes(&rocky_core::commitment(
-        "lineage.user",
-        node.public_key().as_bytes(),
-    ));
     let statement = Revocation {
         app: lineage.domain.app,
         issuer: lineage.publisher().public_key(),
@@ -23,18 +39,9 @@ fn node_revocation(
         identities: Default::default(),
         capabilities: Default::default(),
         cut: cut
-            .map(|record| {
-                let link = record.link.unwrap();
-                vec![Cut {
-                    identity: user.public_key(),
-                    lane: link.lane,
-                    statements: vec![Head {
-                        sequence: link.sequence,
-                        id: record.id().unwrap(),
-                    }],
-                }]
-            })
-            .unwrap_or_default(),
+            .map(|record| listing_cut(&identity(node), record))
+            .into_iter()
+            .collect(),
     };
     let signed = SignedRevocation::sign_in(
         statement,
@@ -60,6 +67,7 @@ async fn list(
     lineage: &Lineage,
     signer: &Replica,
     key: &PrivateKey,
+    credentials: &CredentialChain,
     listing: Listing,
 ) -> Option<SignedCheckpointRecord> {
     let [statement] = <[_; 1]>::try_from(
@@ -78,11 +86,10 @@ async fn list(
             SignedCheckpointRecord::sign(statement, lineage.publisher()).unwrap()
         }
         Listing::ByItsAdminNode => {
-            let credentials = lineage.admin_credentials(key, None);
-            let links = CredentialChain(vec![credentials.0[0].clone()]);
+            let links = credentials.capabilities();
             SignedCheckpointRecord::endorse_linked(
                 statement,
-                rocky_credentials::Signer::node(key, &credentials).unwrap(),
+                Signer::node(key, credentials).unwrap(),
                 &links,
                 Some(ChainLink::first(key.public_key())),
             )
@@ -106,18 +113,36 @@ struct Departed {
 }
 
 async fn held_from_a_departing_signer(listing: Listing, expires: Option<u64>) -> Departed {
+    hold_checkpoint(listing, |lineage, node| {
+        lineage.admin_credentials(node, expires)
+    })
+    .await
+}
+
+async fn hold_checkpoint(
+    listing: Listing,
+    credentials: impl FnOnce(&Lineage, &PrivateKey) -> CredentialChain,
+) -> Departed {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let credentials = credentials(&lineage, &keys[0]);
+    let mut config = lineage.config(3, &keys[0]);
+    config.credentials = credentials.clone();
     let signer = lineage
-        .open_admin(&dir.path().join("signer.db"), &keys[0], expires)
+        .open_with(
+            &dir.path().join("signer.db"),
+            config,
+            3,
+            Some(lineage.projection(3)),
+        )
         .await
         .unwrap();
     follow_main(&lineage, &signer).await;
     insert(&signer, "one", "one").await;
     seal(&lineage, &signer).await;
     signer.compact(lineage.domain, 0).await.unwrap();
-    let record = list(&lineage, &signer, &keys[0], listing).await;
+    let record = list(&lineage, &signer, &keys[0], &credentials, listing).await;
     let holder = open(&lineage, &dir, "holder", &keys[1]).await;
     crate::tests::exchange_graphs(&signer, &holder, lineage.domain).await;
     let signed =
@@ -251,4 +276,146 @@ async fn a_listed_checkpoint_of_an_unrevoked_signer_outlives_the_signer_s_expire
         offered, None,
         "an unlisted checkpoint is checked at the current time"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_cut_from_an_identity_that_has_itself_been_revoked_cannot_pin_its_checkpoint() {
+    let departed = held_from_a_departing_signer(Listing::ByItsAdminNode, None).await;
+    let node = &departed.keys[0];
+    let issuer = identity(node);
+    let credentials = departed.lineage.admin_credentials(node, None);
+    let database = credentials
+        .database_context(departed.lineage.publisher().public_key())
+        .unwrap();
+    let unlink = Revocation {
+        app: database.scope.app,
+        issuer: issuer.public_key(),
+        time: now().unwrap(),
+        mode: RevocationMode::Lost,
+        nodes: [PeerId::of(node.public_key())].into(),
+        identities: Default::default(),
+        capabilities: Default::default(),
+        cut: vec![listing_cut(&issuer, departed.record.as_ref().unwrap())],
+    };
+    let signed_unlink = SignedRevocation::sign(unlink, &issuer, &credentials).unwrap();
+    let unlink = RevocationSet::try_from(vec![signed_unlink]).unwrap();
+    let joiner = departed.fresh().await;
+    departed.holder.learn_revocations(&unlink).await.unwrap();
+    assert_eq!(departed.offered(&joiner).await, Some(departed.signed));
+
+    let revoke_issuer = SignedRevocation::sign_in(
+        Revocation {
+            app: database.scope.app,
+            issuer: database.publisher,
+            time: now().unwrap(),
+            mode: RevocationMode::Lost,
+            nodes: Default::default(),
+            identities: [issuer.public_key()].into(),
+            capabilities: Default::default(),
+            cut: Vec::new(),
+        },
+        departed.lineage.publisher(),
+        &CredentialChain::default(),
+        database,
+    )
+    .unwrap();
+    departed
+        .holder
+        .learn_revocations(&RevocationSet::try_from(vec![revoke_issuer]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(departed.offered(&joiner).await, None);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pruning_an_admin_revocation_does_not_restore_an_expired_signers_checkpoint() {
+    let admin = PrivateKey::new();
+    let admin_node = PrivateKey::new();
+    let time = now().unwrap();
+    let validity = Validity {
+        issued_at: time,
+        lifetime: std::time::Duration::from_secs(3600),
+        clock_skew: std::time::Duration::ZERO,
+    };
+    let admin_chain = |lineage: &Lineage| {
+        let database = DatabaseContext {
+            publisher: lineage.publisher().public_key(),
+            scope: lineage.domain,
+        };
+        let grant = Authority::owner_in(lineage.publisher(), database)
+            .unwrap()
+            .issue_trusted(admin.public_key(), lineage.domain, time)
+            .unwrap();
+        CredentialChain(vec![grant])
+            .certify(&admin, &admin_node)
+            .unwrap()
+    };
+    let departed = hold_checkpoint(Listing::ByTheOwner, |lineage, node| {
+        let identity = identity(node);
+        let issuer_chain = admin_chain(lineage);
+        let authority = Authority::issuer(&admin_node, &issuer_chain).unwrap();
+        let grant = authority
+            .issue(
+                identity.public_key(),
+                lineage.credentials(3, node).0[0].capability.grants.clone(),
+                validity,
+            )
+            .unwrap();
+        authority.chain_of(grant).certify(&identity, node).unwrap()
+    })
+    .await;
+    let checkpoint = departed
+        .holder
+        .checkpoint(departed.lineage.scope("items"))
+        .await
+        .unwrap();
+    let expired = time + PAST_EXPIRY;
+    departed
+        .holder
+        .verify_checkpoint_at_for_test(&checkpoint, expired)
+        .await
+        .unwrap();
+
+    let chain = admin_chain(&departed.lineage);
+    let signed = SignedRevocation::sign(
+        Revocation {
+            app: departed.lineage.domain.app,
+            issuer: admin.public_key(),
+            time,
+            mode: RevocationMode::Lost,
+            nodes: Default::default(),
+            identities: [identity(&departed.keys[0]).public_key()].into(),
+            capabilities: Default::default(),
+            cut: Vec::new(),
+        },
+        Signer::node(&admin_node, &chain).unwrap(),
+        &chain.capabilities(),
+    )
+    .unwrap();
+    let id = signed.id().unwrap();
+    let revoked = RevocationSet::try_from(vec![signed]).unwrap();
+    departed.holder.learn_revocations(&revoked).await.unwrap();
+    assert!(departed.holder.revocations().await.get(&id).is_some());
+    assert!(
+        departed
+            .holder
+            .verify_checkpoint_at_for_test(&checkpoint, expired)
+            .await
+            .is_err()
+    );
+
+    let previous =
+        crate::CLOCK_SKEW.with(|skew| skew.replace(MAX_CHAIN_LIFETIME + LIFETIME_SKEW + DAY));
+    let pruned = departed
+        .holder
+        .learn_revocations(&RevocationSet::new())
+        .await;
+    let checked = departed
+        .holder
+        .verify_checkpoint_at_for_test(&checkpoint, now().unwrap())
+        .await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(previous));
+    pruned.unwrap();
+    assert!(departed.holder.revocations().await.get(&id).is_none());
+    assert!(checked.is_err(), "pruning must not restore the checkpoint");
 }

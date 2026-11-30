@@ -545,17 +545,6 @@ impl Lineage {
             expires,
         )
     }
-    pub(super) async fn open_admin(
-        &self,
-        path: &std::path::Path,
-        node: &PrivateKey,
-        expires: Option<u64>,
-    ) -> Result<EncryptedReplica<TypedRows>, Error> {
-        let mut config = self.config(3, node);
-        config.credentials = self.admin_credentials(node, expires);
-        self.open_with(path, config, 3, Some(self.projection(3)))
-            .await
-    }
     fn certified_for(
         &self,
         generation: u32,
@@ -696,7 +685,7 @@ impl Lineage {
             .retain(|key| tables.iter().any(|table| self.scope(table) == key.scope));
         self.open_with(path, config, 3, None).await
     }
-    async fn open_with(
+    pub(super) async fn open_with(
         &self,
         path: &std::path::Path,
         config: SecureConfig,

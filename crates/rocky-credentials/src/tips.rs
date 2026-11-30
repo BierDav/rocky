@@ -811,6 +811,28 @@ impl TipGraph {
         self.equivocations = equivocations;
         Ok(changed)
     }
+    pub fn kept_by_cut(&self, cut: &crate::Cut, id: Commitment) -> Result<bool, Error> {
+        let index = self.indexed()?;
+        for head in &cut.statements {
+            let mut cursor = head.id;
+            for _ in 0..index.links.len() {
+                let Some((identity, link)) = index.links.get(&cursor) else {
+                    break;
+                };
+                if *identity != cut.identity || link.lane != cut.lane {
+                    break;
+                }
+                if cursor == id {
+                    return Ok(true);
+                }
+                let Some(previous) = link.previous else {
+                    break;
+                };
+                cursor = previous;
+            }
+        }
+        Ok(false)
+    }
     pub fn beyond_cut(
         &self,
         revocations: &RevocationSet,

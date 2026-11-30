@@ -1273,10 +1273,12 @@ async fn no_full_index_repeats_the_leading_columns_of_another() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn bench_size(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[ignore = "times a replayed prefix over a large open era, sized by ROCKY_PREFIX_MEMBERS (5000), ROCKY_PREFIX_UNDO bytes (5400) and ROCKY_PREFIX_CALLS (200): cargo test -p rocky-secure --lib tests::scaling::replayed_prefix_cost -- --ignored --nocapture"]
 #[tokio::test]
 async fn replayed_prefix_cost() {

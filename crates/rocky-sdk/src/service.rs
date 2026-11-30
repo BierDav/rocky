@@ -252,6 +252,12 @@ impl Database {
     pub async fn sync_now(&self) -> Result<SyncReport, crate::Error> {
         self.send(Request::Sync).await
     }
+    /// Approves the checkpoint an `UnlistedCheckpoint` blocker names, so the next sync restores
+    /// that collection from it on this device only, without listing it.
+    pub async fn approve_checkpoint(&self, checkpoint: &str) -> Result<(), crate::Error> {
+        self.send(|reply| Request::ApproveCheckpoint(checkpoint.into(), reply))
+            .await
+    }
     /// Changes the sync mode.
     pub async fn set_sync(&self, mode: SyncMode) -> Result<(), crate::Error> {
         self.send(|reply| Request::SetSync(mode, reply)).await

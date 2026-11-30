@@ -543,7 +543,10 @@ impl<A: RowApplication> Inner<A> {
         }
         self.sealed_on_path(statement)
     }
-    fn sealed_on_path(&self, statement: &CheckpointStatement) -> Result<bool, Error> {
+    pub(in crate::replica) fn sealed_on_path(
+        &self,
+        statement: &CheckpointStatement,
+    ) -> Result<bool, Error> {
         let Some(sealed) = statement.seal else {
             return Ok(false);
         };
@@ -1162,16 +1165,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             None => false,
         })
     }
-    pub(crate) async fn sealed_on_followed_path(
-        &self,
-        signed: &SignedCheckpoint,
-    ) -> Result<bool, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        if !inner.graphs.contains_key(&signed.statement.scope.domain) {
-            return Ok(false);
-        }
-        inner.sealed_on_path(&signed.statement)
-    }
     pub(crate) async fn owns_checkpoint_signer(&self, signed: &SignedCheckpoint) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.checkpoint_key(signed).is_some()
@@ -1653,6 +1646,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied(
                 "checkpoint definition/generation/key epoch mismatch",
             ));
+        }
+        let holds = match inner.find_scope_id(scope).await? {
+            Some(id) => inner.holds_anything(scope, id).await?,
+            None => false,
+        };
+        if holds && inner.holds_back(&signed)? {
+            return Err(Error::Application(Box::new(
+                crate::network::CheckpointHeldBack,
+            )));
         }
         let bytes = signed.to_bytes()?;
         if statement.no_frames() {
@@ -2254,6 +2256,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let signed = staging.signed;
         let direct = staging.direct;
         signed.verify_authority(&inner, time)?;
+        let checkpoint = signed.id()?;
+        if inner.unlisted.repairing(scope, checkpoint) && !inner.repairs_seal_need(&signed).await? {
+            transaction!(inner, |inner| match direct {
+                true => inner.abort_direct(scope, id).await,
+                false => inner.clear_staging(id).await,
+            })?;
+            inner.load_direct().await?;
+            inner.unlisted.abandon(scope);
+            inner.publish_revision().await?;
+            drop(flush_guard(inner, &self.inner).await?);
+            return Err(Error::Application(Box::new(
+                crate::network::CheckpointNoLongerRepairs,
+            )));
+        }
         let statement = signed.statement.clone();
         if statement.no_frames()
             && let Err(error) = inner.check_no_frames(&signed).await
@@ -2306,6 +2322,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         });
         inner.load_direct().await?;
         let report = report?;
+        inner.unlisted.installed(scope, checkpoint);
         inner.verified_at.remove(&id);
         inner.publish_revision().await?;
         drop(inner);
@@ -2728,7 +2745,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    async fn check_frontier(&self, id: i64, signed: &SignedCheckpoint) -> Result<(), Error> {
+    pub(in crate::replica) async fn check_frontier(
+        &self,
+        id: i64,
+        signed: &SignedCheckpoint,
+    ) -> Result<(), Error> {
         if self.base_off_path(signed.statement.scope, id).await? {
             return Ok(());
         }

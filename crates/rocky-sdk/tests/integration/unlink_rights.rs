@@ -182,3 +182,186 @@ async fn a_revoked_admin_cannot_unlink_a_members_device() -> Result<(), Failure>
     );
     Ok(())
 }
+
+async fn titles(device: &Device) -> Result<Vec<String>, Failure> {
+    let rows = device
+        .database
+        .query("SELECT title FROM items ORDER BY title", Vec::new())
+        .await?
+        .collect()
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get("title"))
+        .collect::<Result<_, _>>()?)
+}
+
+struct Moved {
+    _root: tempfile::TempDir,
+    hub: Arc<Hub>,
+    old: Device,
+    new: Device,
+    worker: Device,
+    other: Device,
+    third: Device,
+}
+
+async fn moved() -> Result<Moved, Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = wards();
+    let old_path = root.path().join("old");
+    let old = Device::create_with(
+        &old_path,
+        &schema,
+        Some(Network::Owned(hub.connector("old"))),
+    )
+    .await?;
+    let mut joined = Vec::new();
+    for name in ["worker", "other", "third"] {
+        let device = Device::join_with(
+            &root.path().join(name),
+            &schema,
+            &old.invite().await,
+            Network::Owned(hub.connector(name)),
+        )
+        .await?;
+        introduce(&old, &device).await;
+        joined.push(device);
+    }
+    let [worker, other, third]: [Device; 3] = joined.try_into().map_err(|_| "three workers")?;
+    old.add(1, "before the move").await;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    assert_eq!(titles(&worker).await?, ["before the move"]);
+    let new = Device::new(
+        crate::common::link(
+            crate::common::configuration(
+                &root.path().join("new"),
+                &schema,
+                None,
+                None,
+                Some(Network::Owned(hub.connector("new"))),
+            ),
+            crate::common::external_identity(&old_path),
+            &old.contact().await,
+            &old.database,
+        )
+        .await?,
+    )?;
+    for device in [&worker, &other, &third] {
+        new.add_peer(&device.contact().await)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    new.add(2, "after the link").await;
+    new.sync().await.map_err(|error| error.to_string())?;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    assert_eq!(
+        titles(&worker).await?,
+        ["after the link", "before the move"]
+    );
+    Ok(Moved {
+        _root: root,
+        hub,
+        old,
+        new,
+        worker,
+        other,
+        third,
+    })
+}
+
+async fn syncs_a_later_write(moved: &Moved, handle: u8, title: &str) -> Result<(), Failure> {
+    moved.new.add(handle, title).await;
+    moved
+        .worker
+        .sync()
+        .await
+        .map_err(|error| error.to_string())?;
+    moved.new.sync().await.map_err(|error| error.to_string())?;
+    moved
+        .worker
+        .sync()
+        .await
+        .map_err(|error| error.to_string())?;
+    assert!(
+        titles(&moved.worker)
+            .await?
+            .iter()
+            .any(|held| held == title)
+    );
+    Ok(())
+}
+
+async fn unlink_dead(moved: &Moved, member: &Device) -> Result<(), Failure> {
+    let node = device_of(member).await?;
+    member.close().await;
+    moved.new.database.unlink(node).await?;
+    Ok(())
+}
+
+fn rpc_dials(moved: &Moved, to: &str) -> usize {
+    moved
+        .hub
+        .protocol_dials("worker", to, rocky_sdk::transport::Protocol::Rpc)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_syncing()
+-> Result<(), Failure> {
+    let moved = moved().await?;
+    let old = device_of(&moved.old).await?;
+    moved.old.close().await;
+    moved.new.database.unlink(old).await?;
+    syncs_a_later_write(&moved, 3, "after the old device").await?;
+    moved.worker.database.renew().await?;
+    unlink_dead(&moved, &moved.other).await?;
+    syncs_a_later_write(&moved, 4, "after the other member").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_moved_devices_unlinks_dead_members_and_another_member_keeps_syncing()
+-> Result<(), Failure> {
+    let moved = moved().await?;
+    moved.old.close().await;
+    unlink_dead(&moved, &moved.other).await?;
+    syncs_a_later_write(&moved, 4, "after the other member").await?;
+    let new = moved.new.node().await;
+    assert_eq!(
+        moved.worker.peer(&new).await["is_issuer"],
+        true,
+        "the owner device that renewed the member serves its key epochs"
+    );
+    let dials = moved.hub.dials_to("old");
+    moved.worker.database.renew().await?;
+    assert_eq!(
+        moved.hub.dials_to("old"),
+        dials,
+        "renewal asks the live owner device before the dead one"
+    );
+    unlink_dead(&moved, &moved.third).await?;
+    syncs_a_later_write(&moved, 5, "after the third member").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_never_renews_at_an_unlinked_owner_device_that_still_answers()
+-> Result<(), Failure> {
+    let moved = moved().await?;
+    let old = device_of(&moved.old).await?;
+    moved.new.database.unlink(old).await?;
+    syncs_a_later_write(&moved, 3, "after the old device").await?;
+    assert_eq!(
+        moved.worker.peer(&old.to_string()).await,
+        serde_json::Value::Null
+    );
+    let dials = rpc_dials(&moved, "old");
+    moved.worker.database.renew().await?;
+    syncs_a_later_write(&moved, 4, "after the renewal").await?;
+    assert_eq!(
+        rpc_dials(&moved, "old"),
+        dials,
+        "a member never asks an unlinked owner device that still answers"
+    );
+    assert!(moved.old.sync().await.is_err());
+    Ok(())
+}

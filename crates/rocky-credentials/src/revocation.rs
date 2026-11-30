@@ -257,6 +257,15 @@ impl SignedRevocation {
     pub fn root(&self) -> bool {
         self.chain.0.is_empty()
     }
+    pub fn trusted_cut<'a>(&'a self, current: &RevocationSet) -> Result<&'a [Cut], Error> {
+        if self.statement.cut.is_empty() || self.root() {
+            return Ok(&self.statement.cut);
+        }
+        if self.identity_unlink() && !current.ends_chain(&self.chain.without_certificate())? {
+            return Ok(&self.statement.cut);
+        }
+        Ok(&[])
+    }
     pub fn live(&self, time: u64) -> bool {
         self.root() || self.identity_unlink() || self.statement.live(time)
     }
@@ -722,13 +731,19 @@ impl RevocationSet {
         Ok(added)
     }
     pub fn pruned(&self, time: u64) -> Self {
+        self.retain_statements(|_, signed| signed.live(time))
+    }
+    pub fn without(&self, ids: &BTreeSet<Commitment>) -> Self {
+        self.retain_statements(|id, _| !ids.contains(id))
+    }
+    fn retain_statements(&self, retain: impl Fn(&Commitment, &SignedRevocation) -> bool) -> Self {
         let mut set = Self {
             database: self.database.clone(),
             certificates: self.certificates.clone(),
             ..Self::default()
         };
-        for signed in self.statements.values() {
-            if signed.live(time) {
+        for (id, signed) in &self.statements {
+            if retain(id, signed) {
                 set.reinsert(signed.clone());
             }
         }

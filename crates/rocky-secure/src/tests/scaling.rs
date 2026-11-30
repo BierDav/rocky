@@ -1136,3 +1136,84 @@ async fn no_full_index_repeats_the_leading_columns_of_another() {
         }
     }
 }
+
+fn bench_size(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
+
+#[ignore = "times a replayed prefix over a large open era, sized by ROCKY_PREFIX_MEMBERS (5000), ROCKY_PREFIX_UNDO bytes (5400) and ROCKY_PREFIX_CALLS (200): cargo test -p rocky-secure --lib tests::scaling::replayed_prefix_cost -- --ignored --nocapture"]
+#[tokio::test]
+async fn replayed_prefix_cost() {
+    const AUTHORS: u64 = 8;
+    let members = bench_size("ROCKY_PREFIX_MEMBERS", 5_000);
+    let undo = bench_size("ROCKY_PREFIX_UNDO", 5_400);
+    let calls = bench_size("ROCKY_PREFIX_CALLS", 200);
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("a.db");
+    let replica = EncryptedReplica::open(
+        &path,
+        f.app(),
+        f.config(&PrivateKey::new(), f.full(), &[f.public]),
+    )
+    .await
+    .unwrap();
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let started = std::time::Instant::now();
+    inner
+        .conn
+        .execute(
+            &format!(
+                "INSERT INTO secure_replayed WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<{last}) SELECT 1,0,1000+i/{AUTHORS},CAST(printf('%032d',i%{AUTHORS}) AS BLOB),i/{AUTHORS},randomblob(32),randomblob(32),0,1,NULL,0,randomblob({undo}),NULL,NULL FROM n",
+                last = members - 1
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+    let filled = started.elapsed();
+    let author =
+        |index: u64| rocky_core::WriterId::from_slice(format!("{index:032}").as_bytes()).unwrap();
+    let end = (
+        0,
+        crate::replica::Stamp {
+            clock: 1000 + members / AUTHORS + 1,
+            author: author(0),
+            sequence: 0,
+        },
+    );
+    assert_eq!(
+        inner.replayed_prefix_for_test(1, end).await.unwrap().len() as u64,
+        AUTHORS.min(members)
+    );
+    let mut samples = Vec::new();
+    for call in 0..calls {
+        let order = (
+            0,
+            crate::replica::Stamp {
+                clock: 1000 + members / AUTHORS - call % 16,
+                author: author(call % AUTHORS),
+                sequence: members,
+            },
+        );
+        let started = std::time::Instant::now();
+        let prefix = inner.replayed_prefix_for_test(1, order).await.unwrap();
+        samples.push(started.elapsed());
+        assert!(!prefix.is_empty());
+    }
+    samples.sort();
+    let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
+    println!(
+        "replayed_prefix_cost members={members} undo={undo} calls={calls} fill={filled:?} prefix_p50={:?} prefix_p95={:?} prefix_max={:?} prefix_mean={:?} file_and_wal_mb={:.1}",
+        percentile(50),
+        percentile(95),
+        samples.last().unwrap(),
+        samples.iter().sum::<std::time::Duration>() / samples.len() as u32,
+        ["a.db", "a.db-wal"]
+            .iter()
+            .filter_map(|name| std::fs::metadata(dir.path().join(name)).ok())
+            .map(|file| file.len())
+            .sum::<u64>() as f64
+            / 1e6,
+    );
+}

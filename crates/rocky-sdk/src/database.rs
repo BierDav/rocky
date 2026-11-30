@@ -791,17 +791,22 @@ impl Connection {
         }
     }
     pub(crate) async fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            let _ = self
-                .shared
-                .request(|reply| Command::Disconnect {
-                    connection: self.id,
-                    #[cfg(feature = "qualification")]
-                    queued: web_time::Instant::now(),
-                    reply,
-                })
-                .await;
+        if self.closed.load(Ordering::SeqCst) {
+            return;
         }
+        let (reply, replied) = oneshot::channel();
+        let _ = self
+            .shared
+            .input
+            .send(Command::Disconnect {
+                connection: self.id,
+                #[cfg(feature = "qualification")]
+                queued: web_time::Instant::now(),
+                reply,
+            })
+            .await;
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = replied.await;
     }
 }
 impl Drop for Connection {
@@ -2048,6 +2053,100 @@ mod tests {
         );
         connection.close().await;
         database.close().await?;
+        Ok(())
+    }
+
+    fn queued_connection(
+        input: mpsc::Sender<Command>,
+        cleanup: mpsc::UnboundedSender<Command>,
+        claim: &str,
+    ) -> Result<Connection, Failure> {
+        let shared = Arc::new(Shared {
+            input,
+            cleanup,
+            budget: Semaphore::new(1),
+            closed: AtomicBool::new(false),
+            worker: Mutex::new(None),
+            reads: Arc::default(),
+            _handles: residence::claim(Path::new(claim))?.handles,
+        });
+        Ok(Connection {
+            shared,
+            id: 7,
+            statements: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            reads_directly: false,
+        })
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_close_dropped_on_a_full_request_queue_leaves_the_disconnect_to_drop() -> Result<(), Failure>
+    {
+        use futures_util::FutureExt;
+        let (input, mut requests) = mpsc::channel(1);
+        input.try_send(Command::Disconnect {
+            connection: 99,
+            #[cfg(feature = "qualification")]
+            queued: web_time::Instant::now(),
+            reply: oneshot::channel().0,
+        })?;
+        let (cleanup, mut cleanups) = mpsc::unbounded_channel();
+        let connection = queued_connection(input, cleanup, "cancelled-close")?;
+        assert!(
+            connection.close().now_or_never().is_none(),
+            "the close waits for room on the full request queue, and is dropped there"
+        );
+        drop(connection);
+        assert!(
+            matches!(
+                cleanups.try_recv()?,
+                Command::Disconnect { connection: 7, .. }
+            ),
+            "a close that never queued its disconnect leaves it to drop"
+        );
+        assert!(matches!(
+            requests.try_recv()?,
+            Command::Disconnect { connection: 99, .. }
+        ));
+        assert!(requests.try_recv().is_err());
+        Ok(())
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_close_that_queued_its_disconnect_disconnects_once() -> Result<(), Failure> {
+        use futures_util::FutureExt;
+        for served in [true, false] {
+            let (input, mut requests) = mpsc::channel(1);
+            let (cleanup, mut cleanups) = mpsc::unbounded_channel();
+            let claim = if served {
+                "served-close"
+            } else {
+                "queued-close"
+            };
+            let connection = queued_connection(input, cleanup, claim)?;
+            let mut closing = Box::pin(connection.close());
+            assert!((&mut closing).now_or_never().is_none());
+            let Command::Disconnect {
+                connection: 7,
+                reply,
+                ..
+            } = requests.try_recv()?
+            else {
+                return Err("the close queued no disconnect".into());
+            };
+            if served {
+                assert!(reply.send(()).is_ok());
+                assert!(closing.now_or_never().is_some());
+            } else {
+                drop(closing);
+            }
+            drop(connection);
+            assert!(
+                cleanups.try_recv().is_err(),
+                "a queued disconnect is not sent again on drop (served: {served})"
+            );
+            assert!(requests.try_recv().is_err());
+        }
         Ok(())
     }
 

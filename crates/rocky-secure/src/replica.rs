@@ -2144,6 +2144,16 @@ impl<A: RowApplication> Inner<A> {
         }
         self.verify_header_authority(&operation.header, frame.chain()?.credentials(), time)
     }
+    pub(super) fn admitted_frame_authority(
+        &self,
+        frame: &EncryptedFrame,
+        time: u64,
+    ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
+        self.verify_frame(frame, time).or_else(|_| {
+            let authored_at = frame.operation_ref()?.header.timestamp / 1_000_000;
+            self.verify_frame(frame, authored_at)
+        })
+    }
     pub(super) fn historical_frame_authority(
         &self,
         frame: &EncryptedFrame,

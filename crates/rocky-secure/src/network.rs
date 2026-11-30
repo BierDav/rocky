@@ -59,6 +59,7 @@ impl std::fmt::Display for Revoked {
 }
 impl std::error::Error for Revoked {}
 const AUTHENTICATION_FAILED: &str = "link authentication failed";
+pub(crate) const MISSING_OPERATION: &str = "missing stored operation";
 
 #[derive(Serialize, Deserialize)]
 struct Hello {
@@ -159,6 +160,11 @@ impl RequestRefusal {
             Error::Quota { .. } | Error::TooLarge { .. } | Error::Backpressure => Self::OverBudget,
             Error::Conflict | Error::Incompatible(_) => Self::WrongTip,
             Error::Protocol(_) | Error::Corrupt(_) => Self::Malformed,
+            Error::Rejected(reason)
+                if reason.starts_with("link ended") || reason == MISSING_OPERATION =>
+            {
+                Self::Unavailable
+            }
             Error::Rejected(reason) if reason.contains("quota") || reason.contains("budget") => {
                 Self::OverBudget
             }
@@ -876,6 +882,25 @@ mod tests {
             RequestRefusal::of(&error),
             RequestRefusal::Unavailable,
             "a page whose source changed mid-export is retried, not refused"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_request_whose_link_ended_or_operation_is_missing_is_unavailable_not_not_permitted() {
+        for reason in [
+            "link ended",
+            "link ended before reconcile finish",
+            MISSING_OPERATION,
+        ] {
+            assert_eq!(
+                RequestRefusal::of(&denied(reason)),
+                RequestRefusal::Unavailable,
+                "{reason} is retried, not refused"
+            );
+        }
+        assert_eq!(
+            RequestRefusal::of(&denied(AUTHENTICATION_FAILED)),
+            RequestRefusal::NotPermitted
         );
     }
 

@@ -2344,7 +2344,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(row) = result.next().await? else {
             return match self.stub(id).await? {
                 Some(_) => Ok(ReceiveStatus::Applied),
-                None => Err(denied("missing stored operation")),
+                None => Err(denied(crate::network::MISSING_OPERATION)),
             };
         };
         match row.get::<String>(0)?.as_str() {

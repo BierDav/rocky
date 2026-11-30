@@ -795,7 +795,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(super) fn current_images(
+    pub(in crate::replica) fn current_images(
         &self,
         scope: ResourceScope,
         source: TipId,
@@ -891,18 +891,26 @@ impl<A: RowApplication> Inner<A> {
         rows: &[(Commitment, Vec<u8>)],
         marks: &[crate::replica::checkpoint::CoveredMark],
     ) -> Result<(), Error> {
+        self.check_image_identities(scope, &self.current_images(scope, source, rows)?, marks)
+    }
+    pub(in crate::replica) fn check_image_identities(
+        &self,
+        scope: ResourceScope,
+        images: &[(Commitment, Vec<SqlValue>)],
+        marks: &[crate::replica::checkpoint::CoveredMark],
+    ) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("replayed scope".into());
         let typed = self.workspace.typed.as_ref().ok_or_else(corrupt)?;
         let projected = typed.by_scope(scope).ok_or_else(corrupt)?;
-        for (row, image) in self.current_images(scope, source, rows)? {
+        for (row, image) in images {
             let change = RowChange {
                 scope,
-                row,
+                row: *row,
                 before: None,
                 after: Some(
                     typed
                         .rows
-                        .fields(&projected.table, &image)
+                        .fields(&projected.table, image)
                         .map_err(|_| corrupt())?,
                 ),
             };
@@ -921,14 +929,13 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(in crate::replica) async fn restore_valid_images(
+    pub(in crate::replica) async fn restore_current_images(
         &self,
         scope: ResourceScope,
-        source: TipId,
-        rows: &[(Commitment, Vec<u8>)],
+        images: &[(Commitment, Vec<SqlValue>)],
     ) -> Result<bool, Error> {
         self.deferring_foreign_keys(async || {
-            self.insert_images(scope, source, rows).await?;
+            self.insert_current_images(scope, images).await?;
             Ok(!self.withhold_all_orphans().await?.is_empty())
         })
         .await
@@ -939,6 +946,14 @@ impl<A: RowApplication> Inner<A> {
         source: TipId,
         rows: &[(Commitment, Vec<u8>)],
     ) -> Result<(), Error> {
+        self.insert_current_images(scope, &self.current_images(scope, source, rows)?)
+            .await
+    }
+    async fn insert_current_images(
+        &self,
+        scope: ResourceScope,
+        images: &[(Commitment, Vec<SqlValue>)],
+    ) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("replayed scope".into());
         let typed = self.workspace.typed.as_ref().ok_or_else(corrupt)?;
         let projected = typed.by_scope(scope).ok_or_else(corrupt)?;
@@ -948,11 +963,10 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .find(|table| table.name.eq_ignore_ascii_case(&projected.table.sql_name))
             .ok_or_else(corrupt)?;
-        let images = self.current_images(scope, source, rows)?;
         self.touch(&table.name);
         for (_, image) in images {
             self.conn
-                .execute(&table.insert_image(), bindings(table.stored(&image)))
+                .execute(&table.insert_image(), bindings(table.stored(image)))
                 .await?;
         }
         Ok(())

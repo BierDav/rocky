@@ -2,6 +2,7 @@ use super::*;
 use rocky_core::Scope;
 use rows::{CatchUp, ScopeSync};
 
+const PAGES_PER_STAGING_TRANSACTION: usize = 16;
 pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - 8192;
 
 #[derive(Serialize, Deserialize)]
@@ -372,12 +373,27 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
         checkpoint: Commitment,
-        (mut after, mut complete): (Option<Commitment>, bool),
+        progress: (Option<Commitment>, bool),
         quota: usize,
     ) -> Result<bool, Error> {
         if !(4096..=CHECKPOINT_PAGE).contains(&quota) {
             return Err(denied("native page quota"));
         }
+        let mut received = Vec::new();
+        let pulled = self
+            .pull_pages(replica, (scope, checkpoint), progress, quota, &mut received)
+            .await;
+        replica.stage_checkpoint_pages(received).await?;
+        pulled
+    }
+    async fn pull_pages<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        (scope, checkpoint): (ResourceScope, Commitment),
+        (mut after, mut complete): (Option<Commitment>, bool),
+        quota: usize,
+        received: &mut Vec<CheckpointPage>,
+    ) -> Result<bool, Error> {
         let mut left = 0;
         while !complete {
             if left == 0 {
@@ -423,7 +439,12 @@ impl NativeSession {
                 .await?;
                 left = next_window;
             }
-            replica.stage_checkpoint_page(*page).await?;
+            received.push(*page);
+            if complete || received.len() >= PAGES_PER_STAGING_TRANSACTION {
+                replica
+                    .stage_checkpoint_pages(std::mem::take(received))
+                    .await?;
+            }
         }
         Ok(true)
     }
@@ -449,6 +470,25 @@ impl NativeSession {
             }
         }
         pages
+    }
+    #[cfg(test)]
+    pub(crate) async fn serve_pulls<A: RowApplication>(
+        mut self,
+        replica: &EncryptedReplica<A>,
+        pulls: usize,
+    ) {
+        let mut served = 0;
+        while served < pulls
+            && let Ok(message) = self.answered().await
+        {
+            served += usize::from(matches!(
+                message,
+                Message::Checkpoints(CheckpointMessage::CheckpointPull { .. })
+            ));
+            if self.answer(replica, message).await.is_err() {
+                break;
+            }
+        }
     }
     pub async fn bootstrap_scope<A: RowApplication>(
         &mut self,

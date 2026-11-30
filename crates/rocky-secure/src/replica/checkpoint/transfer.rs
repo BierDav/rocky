@@ -352,6 +352,74 @@ pub(in crate::replica) struct Staging {
     pub(super) direct: bool,
 }
 
+fn expect_page(staging: &Staging, page: &CheckpointPage) -> Result<(), Error> {
+    if staging.signed.id()? != page.checkpoint
+        || staging.complete
+        || staging.cursor != page.after
+        || page.rows.scope != page.scope
+        || page.rows.kind != PackageKind::Checkpoint
+        || Some(page.rows.generation) != staging.signed.statement.key_epoch()
+    {
+        return Err(denied("unexpected checkpoint page"));
+    }
+    Ok(())
+}
+
+struct ReplayedPage {
+    after: Option<Commitment>,
+    next: Option<Commitment>,
+    signature: Signature,
+    rows: Vec<(Commitment, Vec<u8>)>,
+}
+
+fn open_replayed_page(
+    page: &CheckpointPage,
+    key: &[u8; 32],
+    staging: &Staging,
+) -> Result<ReplayedPage, Error> {
+    let plain: PagePlain = decode(&page.rows.open(key)?)?;
+    let rows = plain
+        .rows
+        .iter()
+        .map(|row| Ok((row_of(&row.row)?, row.fields.clone())))
+        .collect::<Result<Vec<_>, Error>>()?;
+    if plain.checkpoint != page.checkpoint
+        || plain.after != page.after
+        || plain.next != page.next
+        || rows.len() > PAGE_ROWS
+        || plain.next.is_some() && plain.next != rows.last().map(|(row, _)| *row)
+        || !(plain.legend.is_empty()
+            && plain.origins.is_empty()
+            && plain.creations.is_empty()
+            && plain.authors.is_empty()
+            && plain.bindings.is_empty()
+            && plain.headers.is_empty())
+        || plain.rows.iter().any(|row| row.clock != 0)
+    {
+        return Err(denied("checkpoint page binding mismatch"));
+    }
+    if !staging
+        .signed
+        .signer()
+        .verify(&page_signing_bytes(&plain)?, &plain.signature)
+    {
+        return Err(denied("checkpoint page signature mismatch"));
+    }
+    let mut last = staging.cursor;
+    for (row, _) in &rows {
+        if last.is_some_and(|last| *row <= last) {
+            return Err(denied("checkpoint rows out of order"));
+        }
+        last = Some(*row);
+    }
+    Ok(ReplayedPage {
+        after: page.after,
+        next: plain.next,
+        signature: plain.signature,
+        rows,
+    })
+}
+
 impl<A: RowApplication> Inner<A> {
     async fn store_page_metadata(&self, items: &[PageMetadata<'_>]) -> Result<(), Error> {
         for item in items {
@@ -523,15 +591,7 @@ impl<A: RowApplication> Inner<A> {
             .staging(id)
             .await?
             .ok_or_else(|| denied("no rebootstrap in progress"))?;
-        if staging.signed.id()? != page.checkpoint
-            || staging.complete
-            || staging.cursor != page.after
-            || page.rows.scope != scope
-            || page.rows.kind != PackageKind::Checkpoint
-            || Some(page.rows.generation) != staging.signed.statement.key_epoch()
-        {
-            return Err(denied("unexpected checkpoint page"));
-        }
+        expect_page(&staging, page)?;
         Ok((key, staging))
     }
     async fn store_page(
@@ -1665,26 +1725,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .map(|staging| staging.signed.signer()))
     }
     pub async fn stage_checkpoint_page(&self, page: CheckpointPage) -> Result<(), Error> {
+        self.stage_checkpoint_pages(vec![page]).await
+    }
+    pub async fn stage_checkpoint_pages(&self, pages: Vec<CheckpointPage>) -> Result<(), Error> {
+        let Some(scope) = pages.first().map(|page| page.scope) else {
+            return Ok(());
+        };
         let span = tracing::debug_span!(
-            "checkpoint_page",
-            scope = rocky_core::scope_label(&page.scope),
+            "checkpoint_pages",
+            scope = rocky_core::scope_label(&scope),
+            pages = pages.len(),
             outcome = tracing::field::Empty
         );
         let result =
-            tracing::Instrument::instrument(self.stage_checkpoint_page_inner(page), span.clone())
+            tracing::Instrument::instrument(self.stage_checkpoint_pages_inner(pages), span.clone())
                 .await;
         crate::network::trace::outcome(&span, &result);
         result
     }
-    async fn stage_checkpoint_page_inner(&self, page: CheckpointPage) -> Result<(), Error> {
+    async fn stage_checkpoint_pages_inner(&self, pages: Vec<CheckpointPage>) -> Result<(), Error> {
+        let Some(scope) = pages.first().map(|page| page.scope) else {
+            return Ok(());
+        };
         if self
             .inner
             .lock(Class::Background)
             .await
-            .replayed_scope(page.scope)
+            .replayed_scope(scope)
         {
-            return self.stage_replayed_page(page).await;
+            return self.stage_replayed_pages(pages).await;
         }
+        for page in pages {
+            self.stage_checkpoint_page_inner(page).await?;
+        }
+        Ok(())
+    }
+    async fn stage_checkpoint_page_inner(&self, page: CheckpointPage) -> Result<(), Error> {
         let store = store_rows()?;
         #[cfg(feature = "qualification")]
         let metadata_step = crate::qualification_bound(
@@ -2020,107 +2096,99 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(())
     }
-    async fn stage_replayed_page(&self, page: CheckpointPage) -> Result<(), Error> {
+    async fn stage_replayed_pages(&self, pages: Vec<CheckpointPage>) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
-        let (key, staging) = inner.expected_page(&page).await?;
-        let plain: PagePlain = decode(&page.rows.open(&key)?)?;
-        let rows = plain
-            .rows
-            .iter()
-            .map(|row| Ok((row_of(&row.row)?, row.fields.clone())))
-            .collect::<Result<Vec<_>, Error>>()?;
-        if plain.checkpoint != page.checkpoint
-            || plain.after != page.after
-            || plain.next != page.next
-            || rows.len() > PAGE_ROWS
-            || plain.next.is_some() && plain.next != rows.last().map(|(row, _)| *row)
-            || !(plain.legend.is_empty()
-                && plain.origins.is_empty()
-                && plain.creations.is_empty()
-                && plain.authors.is_empty()
-                && plain.bindings.is_empty()
-                && plain.headers.is_empty())
-            || plain.rows.iter().any(|row| row.clock != 0)
-        {
-            return Err(denied("checkpoint page binding mismatch"));
-        }
-        if !staging
-            .signed
-            .signer()
-            .verify(&page_signing_bytes(&plain)?, &plain.signature)
-        {
-            return Err(denied("checkpoint page signature mismatch"));
-        }
-        let mut last = staging.cursor;
-        for (row, _) in &rows {
-            if last.is_some_and(|last| *row <= last) {
-                return Err(denied("checkpoint rows out of order"));
+        let Some(first) = pages.first() else {
+            return Ok(());
+        };
+        let scope = first.scope;
+        let (key, mut staging) = inner.expected_page(first).await?;
+        let mut opened = Vec::with_capacity(pages.len());
+        let mut images = Vec::new();
+        for page in &pages {
+            if page.scope != scope {
+                return Err(denied("unexpected checkpoint page"));
             }
-            last = Some(*row);
+            expect_page(&staging, page)?;
+            let page = open_replayed_page(page, &key, &staging)?;
+            let page_images =
+                inner.current_images(scope, staging.signed.statement.tip, &page.rows)?;
+            inner.check_image_identities(
+                scope,
+                &page_images,
+                &staging.signed.statement.identities,
+            )?;
+            staging.cursor = page.rows.last().map(|(row, _)| *row).or(staging.cursor);
+            staging.complete = page.next.is_none();
+            images.extend(page_images);
+            opened.push(page);
         }
-        inner.check_base_identities(
-            page.scope,
-            staging.signed.statement.tip,
-            &rows,
-            &staging.signed.statement.identities,
-        )?;
+        let mut sets = staging.sets.clone();
+        for (row, image) in opened.iter().flat_map(|page| &page.rows) {
+            replay::add_row(&mut sets, row, image);
+        }
         let id = inner
-            .find_scope_id(page.scope)
+            .find_scope_id(scope)
             .await?
             .ok_or_else(|| denied("no rebootstrap in progress"))?;
         transaction!(inner, |inner| {
             if staging.direct {
-                inner
-                    .restore_valid_images(page.scope, staging.signed.statement.tip, &rows)
-                    .await?;
+                inner.restore_current_images(scope, &images).await?;
             }
-            let mut sets = staging.sets.clone();
-            let fields = replay::fields_of(rows.iter().map(|(_, image)| image.as_slice()))?;
+            let fields = replay::fields_of(
+                opened
+                    .iter()
+                    .flat_map(|page| page.rows.iter().map(|(_, image)| image.as_slice())),
+            )?;
             let ordinals = inner.field_ordinals(fields).await?;
-            for (row, image) in &rows {
-                replay::add_row(&mut sets, row, image);
-                inner
-                    .conn
-                    .execute(
-                        "INSERT INTO secure_replayed_staged VALUES(?,?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(row.to_vec()),
-                            SqlValue::Blob(ordinals.pack(image)?),
-                        ]),
-                    )
-                    .await?;
-            }
             let row = |row: Option<Commitment>| {
                 row.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec()))
             };
-            inner
-                .conn
-                .execute(
-                    "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(page.after.map(|row| row.to_vec()).unwrap_or_default()),
-                        row(plain.next),
-                        SqlValue::Blob(plain.signature.to_bytes().to_vec()),
-                    ]),
-                )
-                .await?;
+            for page in &opened {
+                for (row, image) in &page.rows {
+                    inner
+                        .conn
+                        .execute(
+                            "INSERT INTO secure_replayed_staged VALUES(?,?,?)",
+                            bindings(vec![
+                                SqlValue::Integer(id),
+                                SqlValue::Blob(row.to_vec()),
+                                SqlValue::Blob(ordinals.pack(image)?),
+                            ]),
+                        )
+                        .await?;
+                }
+                inner
+                    .conn
+                    .execute(
+                        "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Blob(page.after.map(|row| row.to_vec()).unwrap_or_default()),
+                            row(page.next),
+                            SqlValue::Blob(page.signature.to_bytes().to_vec()),
+                        ]),
+                    )
+                    .await?;
+                inner.fault(Stage::Import)?;
+            }
             inner
                 .conn
                 .execute(
                     "UPDATE secure_rebootstrap SET cursor=?,complete=?,sets=? WHERE scope=?",
                     bindings(vec![
-                        row(last),
-                        SqlValue::Integer(i64::from(plain.next.is_none())),
+                        row(staging.cursor),
+                        SqlValue::Integer(i64::from(staging.complete)),
                         SqlValue::Blob(sets.to_bytes()),
                         SqlValue::Integer(id),
                     ]),
                 )
                 .await?;
-            inner.fault(Stage::Import)
+            Ok(())
         })?;
-        inner.imported.send_modify(|pages| *pages += 1);
+        inner
+            .imported
+            .send_modify(|imported| *imported += opened.len() as u64);
         Ok(())
     }
     pub async fn imported_rows(

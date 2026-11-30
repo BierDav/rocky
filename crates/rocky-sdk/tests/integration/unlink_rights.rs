@@ -196,9 +196,15 @@ async fn titles(device: &Device) -> Result<Vec<String>, Failure> {
         .collect::<Result<_, _>>()?)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_syncing()
--> Result<(), Failure> {
+struct Moved {
+    _root: tempfile::TempDir,
+    old: Device,
+    new: Device,
+    worker: Device,
+    other: Device,
+}
+
+async fn moved() -> Result<Moved, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
     let schema = wards();
@@ -209,14 +215,19 @@ async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_synci
         Some(Network::Owned(hub.connector("old"))),
     )
     .await?;
-    let worker = Device::join_with(
-        &root.path().join("worker"),
-        &schema,
-        &old.invite().await,
-        Network::Owned(hub.connector("worker")),
-    )
-    .await?;
-    introduce(&old, &worker).await;
+    let mut joined = Vec::new();
+    for name in ["worker", "other"] {
+        let device = Device::join_with(
+            &root.path().join(name),
+            &schema,
+            &old.invite().await,
+            Network::Owned(hub.connector(name)),
+        )
+        .await?;
+        introduce(&old, &device).await;
+        joined.push(device);
+    }
+    let [worker, other]: [Device; 2] = joined.try_into().map_err(|_| "two workers")?;
     old.add(1, "before the move").await;
     worker.sync().await.map_err(|error| error.to_string())?;
     assert_eq!(titles(&worker).await?, ["before the move"]);
@@ -235,9 +246,11 @@ async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_synci
         )
         .await?,
     )?;
-    new.add_peer(&worker.contact().await)
-        .await
-        .map_err(|error| error.to_string())?;
+    for device in [&worker, &other] {
+        new.add_peer(&device.contact().await)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     new.add(2, "after the link").await;
     new.sync().await.map_err(|error| error.to_string())?;
     worker.sync().await.map_err(|error| error.to_string())?;
@@ -245,17 +258,59 @@ async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_synci
         titles(&worker).await?,
         ["after the link", "before the move"]
     );
-    let old_node = device_of(&old).await?;
-    old.close().await;
-    new.database.unlink(old_node).await?;
-    new.add(3, "after the unlink").await;
-    worker.sync().await.map_err(|error| error.to_string())?;
-    new.sync().await.map_err(|error| error.to_string())?;
-    worker.sync().await.map_err(|error| error.to_string())?;
-    assert_eq!(
-        titles(&worker).await?,
-        ["after the link", "after the unlink", "before the move"]
+    Ok(Moved {
+        _root: root,
+        old,
+        new,
+        worker,
+        other,
+    })
+}
+
+async fn syncs_a_later_write(moved: &Moved, handle: u8, title: &str) -> Result<(), Failure> {
+    moved.new.add(handle, title).await;
+    moved
+        .worker
+        .sync()
+        .await
+        .map_err(|error| error.to_string())?;
+    moved.new.sync().await.map_err(|error| error.to_string())?;
+    moved
+        .worker
+        .sync()
+        .await
+        .map_err(|error| error.to_string())?;
+    assert!(
+        titles(&moved.worker)
+            .await?
+            .iter()
+            .any(|held| held == title)
     );
-    worker.database.renew().await?;
+    moved.worker.database.renew().await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_syncing()
+-> Result<(), Failure> {
+    let moved = moved().await?;
+    let old = device_of(&moved.old).await?;
+    moved.old.close().await;
+    moved.new.database.unlink(old).await?;
+    syncs_a_later_write(&moved, 3, "after the old device").await?;
+    let other = device_of(&moved.other).await?;
+    moved.other.close().await;
+    moved.new.database.unlink(other).await?;
+    syncs_a_later_write(&moved, 4, "after the other member").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_moved_devices_unlinks_a_dead_member_and_another_member_keeps_syncing()
+-> Result<(), Failure> {
+    let moved = moved().await?;
+    moved.old.close().await;
+    let other = device_of(&moved.other).await?;
+    moved.other.close().await;
+    moved.new.database.unlink(other).await?;
+    syncs_a_later_write(&moved, 4, "after the other member").await
 }

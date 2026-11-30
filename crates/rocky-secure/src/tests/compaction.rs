@@ -1015,6 +1015,7 @@ mod own;
 mod partial_reads;
 mod readiness;
 mod receipts;
+mod revoked_signers;
 mod scope_local;
 mod staged_batches;
 mod staged_switches;

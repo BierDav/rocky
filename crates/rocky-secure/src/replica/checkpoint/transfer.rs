@@ -2127,10 +2127,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             images.extend(page_images);
             opened.push(page);
         }
+        let rows: Vec<_> = opened
+            .iter()
+            .flat_map(|page| page.rows.iter().cloned())
+            .collect();
         let mut sets = staging.sets.clone();
-        for (row, image) in opened.iter().flat_map(|page| &page.rows) {
-            replay::add_row(&mut sets, row, image);
-        }
+        replay::add_rows(&mut sets, rows).await?;
         let id = inner
             .find_scope_id(scope)
             .await?

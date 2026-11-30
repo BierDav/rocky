@@ -933,6 +933,9 @@ impl Node {
         }
         *self.granted.lock().map_err(|_| "scope catalog poisoned")? =
             settings.granted(&self.domain());
+        self.replica
+            .set_lists_checkpoints(settings.lists_checkpoints(self.domain().scope))
+            .await;
         self.observations.touch();
         Ok(result)
     }

@@ -1654,10 +1654,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "checkpoint definition/generation/key epoch mismatch",
             ));
         }
-        let holds = match inner.find_scope_id(scope).await? {
-            Some(id) => inner.holds_anything(scope, id).await?,
-            None => false,
-        };
+        let holds = inner.holds_scope(scope).await?;
         if let Some(refused) = inner.install_gate(&signed, holds, surface).await?.refusal() {
             return Err(refused);
         }
@@ -2262,7 +2259,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let direct = staging.direct;
         signed.verify_authority(&inner, time)?;
         let checkpoint = signed.id()?;
-        if let Some(refused) = inner.install_gate(&signed, !direct, false).await?.refusal() {
+        let holds = !direct || inner.applied_any(id).await?;
+        if let Some(refused) = inner.install_gate(&signed, holds, false).await?.refusal() {
             transaction!(inner, |inner| match direct {
                 true => inner.abort_direct(scope, id).await,
                 false => inner.clear_staging(id).await,

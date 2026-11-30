@@ -201,6 +201,7 @@ pub struct OpenConfig {
     lease_clock: sql::LeaseClock,
     page_cache: PageCache,
     newest_copy: bool,
+    lists_checkpoints: bool,
 }
 impl From<SecureConfig> for OpenConfig {
     fn from(security: SecureConfig) -> Self {
@@ -210,6 +211,7 @@ impl From<SecureConfig> for OpenConfig {
             lease_clock: sql::LeaseClock::Wall,
             page_cache: PageCache::default(),
             newest_copy: true,
+            lists_checkpoints: false,
         }
     }
 }
@@ -243,6 +245,12 @@ impl SecureConfig {
 impl OpenConfig {
     pub fn with_page_cache(self, page_cache: PageCache) -> Self {
         Self { page_cache, ..self }
+    }
+    pub fn listing_checkpoints(self, lists_checkpoints: bool) -> Self {
+        Self {
+            lists_checkpoints,
+            ..self
+        }
     }
     pub fn possibly_restored(self) -> Self {
         Self {
@@ -1048,6 +1056,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let lease_clock = config.lease_clock;
         let page_cache = config.page_cache;
         let newest_copy = config.newest_copy;
+        let unlisted = compaction::UnlistedGate::listing(config.lists_checkpoints);
         let mut config = config.security;
         let genesis = config
             .manifest
@@ -1144,7 +1153,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             whole_tables,
             config,
             credential_signer: None,
-            unlisted: Default::default(),
+            unlisted,
             partitions: BTreeMap::new(),
             partition_names: BTreeMap::new(),
             history,

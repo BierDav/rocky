@@ -221,6 +221,16 @@ impl Lineage {
         config.manifest = self.manifest(root);
         EncryptedReplica::open(path, self.app(version), config).await
     }
+    pub(super) async fn reopen_listing(
+        &self,
+        path: &std::path::Path,
+        node: &PrivateKey,
+    ) -> Result<EncryptedReplica<TypedRows>, Error> {
+        let mut config = self.config(3, node);
+        config.manifest = self.manifest(3);
+        let config = crate::OpenConfig::from(config).listing_checkpoints(true);
+        EncryptedReplica::open(path, self.app(3), config).await
+    }
     pub(super) fn publisher(&self) -> &PrivateKey {
         &self.publisher
     }

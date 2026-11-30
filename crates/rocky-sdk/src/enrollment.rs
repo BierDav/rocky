@@ -1067,7 +1067,17 @@ impl Settings {
     ) -> Result<rocky_secure::OpenConfig, Failure> {
         Ok(self
             .config(vault, domain)?
-            .with_table_scopes(domain.scopes().map(|(_, scope)| scope).collect()))
+            .with_table_scopes(domain.scopes().map(|(_, scope)| scope).collect())
+            .listing_checkpoints(self.lists_checkpoints(domain.scope)))
+    }
+    pub(crate) fn lists_checkpoints(&self, scope: rocky_core::Scope) -> bool {
+        self.issuer()
+            || self.admin_links().is_some_and(|links| {
+                links.0[0]
+                    .capability
+                    .extended()
+                    .is_ok_and(|extended| extended.trusted == Some(scope))
+            })
     }
     pub fn roles(&self) -> Vec<String> {
         let mut roles: Vec<String> = [

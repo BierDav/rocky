@@ -4,6 +4,7 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
+pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
 pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
     OUTCOME_MEMBERS_TABLE,
@@ -82,7 +83,7 @@ impl<A: RowApplication> Inner<A> {
         let rows = collect_rows(
             self.conn
                 .query(
-                    "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author",
+                    REPLAYED_PREFIX,
                     bindings(order_bindings(scope, &position.order)?),
                 )
                 .await?,

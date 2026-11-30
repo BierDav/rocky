@@ -26,6 +26,7 @@ const REPLAYED_UNSEALED_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_unsealed ON secure_replayed(txn) WHERE sealed=0";
 const REPLAYED_CLOCK_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_clock ON secure_replayed(clock)";
+const REPLAYED_AUTHOR_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_replayed_author ON secure_replayed(scope,era,author,sequence,clock)";
 const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
 const REPLAYED_REDERIVE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS secure_replayed_rederive(scope INTEGER PRIMARY KEY)";
@@ -36,6 +37,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS secure_replayed_txn ON secure_replayed(txn)",
     REPLAYED_UNSEALED_INDEX,
     REPLAYED_CLOCK_INDEX,
+    REPLAYED_AUTHOR_INDEX,
     KEPT_OUTCOMES_TABLE,
     "CREATE INDEX IF NOT EXISTS secure_kept_outcomes_txn ON secure_kept_outcomes(txn)",
     REPLAYED_REDERIVE_TABLE,
@@ -158,7 +160,7 @@ fn order_of(row: &[SqlValue]) -> Result<Order, Error> {
     }
 }
 
-fn order_bindings(scope: i64, (era, stamp): &Order) -> Result<Vec<SqlValue>, Error> {
+pub(crate) fn order_bindings(scope: i64, (era, stamp): &Order) -> Result<Vec<SqlValue>, Error> {
     Ok(vec![
         SqlValue::Integer(scope),
         SqlValue::Integer(*era),

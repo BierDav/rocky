@@ -47,7 +47,10 @@ async fn wait_for_note(database: &Database, n: u64) -> Result<(), Failure> {
     let deadline = Instant::now() + SETTLE;
     loop {
         let rows = database
-            .query("SELECT 1 FROM notes WHERE n = ?", vec![workload::integer(n)])
+            .query(
+                "SELECT 1 FROM notes WHERE n = ?",
+                vec![workload::integer(n)],
+            )
             .await?
             .collect()
             .await?;
@@ -150,32 +153,38 @@ pub fn commit_rebootstrap(context: &Context) -> Result<(), Failure> {
     let warmup = context.scaled(50);
     let samples = context.scaled(500);
     let mut latency = Samples::default();
+    let mut service = Samples::default();
     let mut pacer = Pacer::new(COMMIT_INTERVAL);
     eprintln!("commit_rebootstrap: measuring");
     for index in 0..warmup + samples {
         let id = &ids[rng.index(ids.len())];
         let amount = workload::fresh_amount();
         let scheduled = pacer.wait();
+        let started = Instant::now();
         context.block_on(workload::update(&database, id, amount))?;
         if index >= warmup {
             latency.push(scheduled.elapsed());
+            service.push(started.elapsed());
         }
     }
     if !rebootstrap_waits(&context.block_on(database.status())?) {
         return Err("the SealRebootstrap blocker cleared while committing".into());
     }
-    context.report.emit(
+    let extra = json!({
+        "rows": ids.len(),
+        "writers": writers,
+        "spread_commits": SPREAD_COMMITS,
+        "interval_us": COMMIT_INTERVAL.as_micros(),
+    });
+    let report = &context.report;
+    report.emit(
         "commit_rebootstrap",
         "update",
         "latency",
         &latency,
-        json!({
-            "rows": ids.len(),
-            "writers": writers,
-            "spread_commits": SPREAD_COMMITS,
-            "interval_us": COMMIT_INTERVAL.as_micros(),
-        }),
+        extra.clone(),
     );
+    report.emit("commit_rebootstrap", "update", "service", &service, extra);
     context.block_on(database.close())?;
     Ok(())
 }

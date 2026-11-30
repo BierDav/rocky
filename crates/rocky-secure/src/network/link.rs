@@ -148,6 +148,27 @@ impl std::fmt::Display for Busy {
     }
 }
 impl std::error::Error for Busy {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEnded {
+    Link,
+    BeforeReconcileFinish,
+    Writer,
+    LaneWriter,
+}
+impl std::fmt::Display for LinkEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Link => "link ended",
+            Self::BeforeReconcileFinish => "link ended before reconcile finish",
+            Self::Writer => "link writer ended",
+            Self::LaneWriter => "link lane writer ended",
+        })
+    }
+}
+impl std::error::Error for LinkEnded {}
+pub(crate) fn ended(how: LinkEnded) -> Error {
+    Error::Application(Box::new(how))
+}
 pub(super) fn timed_out(message: &'static str) -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
 }
@@ -381,7 +402,7 @@ impl Link {
                             incoming
                                 .send(session)
                                 .await
-                                .map_err(|_| denied("link ended"))?;
+                                .map_err(|_| ended(LinkEnded::Link))?;
                         }
                     }
                     Message::Reconcile {
@@ -941,7 +962,10 @@ pub(crate) mod testing {
         rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));
         rocky_platform::task::spawn(accepted.drive(served));
         let session = handle.open().await?;
-        let answering = incoming.recv().await.ok_or_else(|| denied("link ended"))?;
+        let answering = incoming
+            .recv()
+            .await
+            .ok_or_else(|| ended(LinkEnded::Link))?;
         Ok((session, answering))
     }
     pub(crate) async fn harvested_hello(stream: &mut impl SessionStream) -> Result<Vec<u8>, Error> {

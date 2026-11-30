@@ -220,11 +220,11 @@ impl Writer {
         }
         let writer = writers
             .get_mut(lane(&frame))
-            .ok_or_else(|| denied("link writer ended"))?;
+            .ok_or_else(|| ended(LinkEnded::Writer))?;
         timeout(TIMEOUT, writer.sender.send(frame))
             .await
             .map_err(|_| timed_out("link lane write timeout"))?
-            .map_err(|_| denied("link lane writer ended"))?;
+            .map_err(|_| ended(LinkEnded::LaneWriter))?;
         writer.sent = writer
             .sent
             .checked_add(1)

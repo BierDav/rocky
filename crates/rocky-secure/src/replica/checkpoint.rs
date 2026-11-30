@@ -37,6 +37,8 @@ pub(super) struct ReplayRequest {
 pub use audit::AuditReport;
 use p2panda_core::Signature;
 pub use prune::{PruneBlock, PruneReport};
+use rocky_credentials::{LIFETIME_SKEW, MAX_CHAIN_LIFETIME};
+use std::borrow::Cow;
 pub use transfer::{CheckpointPage, PrunedPage, RebootstrapReport};
 #[cfg(test)]
 pub(crate) use transfer::{forge_page, forge_page_clocks, forge_page_legend};
@@ -362,21 +364,25 @@ impl SignedCheckpoint {
             .collect())
     }
     fn within_validity(&self, time: u64) -> u64 {
-        let expires = self
+        time.min(self.credentials.expires().saturating_sub(1))
+    }
+    fn expiry_can_be_lifted(&self, time: u64) -> bool {
+        let not_before = self
             .credentials
             .0
             .iter()
-            .map(|link| link.capability.expires)
-            .min()
-            .unwrap_or(u64::MAX);
-        time.min(expires.saturating_sub(1))
+            .map(|link| link.capability.not_before)
+            .max()
+            .unwrap_or(0);
+        time >= self.credentials.expires()
+            && time < not_before.saturating_add(MAX_CHAIN_LIFETIME + LIFETIME_SKEW)
     }
-    fn pinned_authority<A: RowApplication>(
+    fn pinned_authority<'r, A: RowApplication>(
         &self,
         inner: &Inner<A>,
-        revocations: &RevocationSet,
+        revocations: &'r RevocationSet,
         time: u64,
-    ) -> Result<Option<(RevocationSet, u64)>, Error> {
+    ) -> Result<Option<(Cow<'r, RevocationSet>, u64)>, Error> {
         let Some(graph) = inner.graphs.get(&self.statement.scope.domain) else {
             return Ok(None);
         };
@@ -385,43 +391,41 @@ impl SignedCheckpoint {
             return Ok(None);
         }
         match inner.standing(&self.credentials)? {
-            super::Standing::Unrevoked => {
-                Ok(Some((revocations.clone(), self.within_validity(time))))
-            }
+            super::Standing::Unrevoked if self.expiry_can_be_lifted(time) => Ok(Some((
+                Cow::Borrowed(revocations),
+                self.within_validity(time),
+            ))),
             super::Standing::Departed { at } => {
-                let publisher = inner.config.publisher;
-                let evidenced = pinning.iter().any(|record| {
-                    record.link.is_some_and(|link| {
-                        link.lane == self.node
-                            && revocations
-                                .cut(&record.endorsement().claimed_signer(publisher), &link.lane)
-                                .is_some()
-                    })
-                });
-                if !evidenced {
-                    return Ok(None);
+                let ending = revocations.ending(&self.credentials).map_err(credential)?;
+                for revocation in &ending {
+                    for cut in revocation.trusted_cut(revocations).map_err(credential)? {
+                        if cut.lane != self.node {
+                            continue;
+                        }
+                        for record in &pinning {
+                            if record.link.is_some_and(|link| link.lane == cut.lane)
+                                && record.endorsement().claimed_signer(inner.config.publisher)
+                                    == cut.identity
+                                && graph
+                                    .kept_by_cut(cut, record.id().map_err(credential)?)
+                                    .map_err(credential)?
+                            {
+                                let ids = ending
+                                    .iter()
+                                    .map(|revocation| revocation.id())
+                                    .collect::<Result<BTreeSet<_>, _>>()
+                                    .map_err(credential)?;
+                                return Ok(Some((
+                                    Cow::Owned(revocations.without(&ids)),
+                                    self.within_validity(time.min(at)),
+                                )));
+                            }
+                        }
+                    }
                 }
-                let ending = revocations
-                    .ending(&self.credentials)
-                    .map_err(credential)?
-                    .into_iter()
-                    .map(|revocation| revocation.id())
-                    .collect::<Result<BTreeSet<_>, _>>()
-                    .map_err(credential)?;
-                let mut before = RevocationSet::try_from(
-                    revocations
-                        .statements()
-                        .filter(|revocation| revocation.id().is_ok_and(|id| !ending.contains(&id)))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(credential)?;
-                for certificate in revocations.certificates() {
-                    before.link(certificate.clone()).map_err(credential)?;
-                }
-                Ok(Some((before, self.within_validity(time.min(at)))))
+                Ok(None)
             }
-            super::Standing::Distrusted => Ok(None),
+            _ => Ok(None),
         }
     }
     pub fn signer(&self) -> PublicKey {
@@ -514,10 +518,15 @@ impl SignedCheckpoint {
             inner.manifest_of_tip(self.statement.tip)?,
             &inner.config.revocations,
         )?;
-        let pinned = self.pinned_authority(inner, revocations, time)?;
-        let grants = match &pinned {
-            Some((revocations, time)) => self.checkpoint_grants(inner, revocations, *time)?,
-            None => self.checkpoint_grants(inner, revocations, time)?,
+        let grants = match self.checkpoint_grants(inner, revocations, time) {
+            Ok(grants) => grants,
+            Err(error) => {
+                let Some((revocations, time)) = self.pinned_authority(inner, revocations, time)?
+                else {
+                    return Err(error);
+                };
+                self.checkpoint_grants(inner, &revocations, time)?
+            }
         };
         if !grants.iter().any(|grant| {
             grant.scope == self.statement.scope

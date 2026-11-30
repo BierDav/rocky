@@ -330,3 +330,29 @@ async fn an_admin_s_replica_lists_checkpoints_from_the_moment_it_opens() -> Resu
         })
         .await
 }
+
+#[tokio::test]
+async fn an_admin_link_alone_lists_checkpoints_and_a_member_link_does_not() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            let full = || Some((&a, crate::Access::Full));
+            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+            let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+            promote(&a, &key, &admin).await?;
+            let scope = a.domain().scope;
+            let mut linked_only = admin.settings.lock().await.clone();
+            linked_only.authority = None;
+            let worker_settings = worker.settings.lock().await.clone();
+            assert!(linked_only.lists_checkpoints(scope));
+            assert!(!worker_settings.lists_checkpoints(scope));
+            for node in [&a, &admin, &worker] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

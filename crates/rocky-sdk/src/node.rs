@@ -2121,8 +2121,11 @@ impl Node {
             return Err(ServiceError::no_route("the peer", transport).into());
         }
         for _ in 0..4 {
-            service.live.wait_for_dial_slot(peer, automatic).await?;
-            if let Some(open) = service.live.handle(peer) {
+            if let Some(open) = service
+                .live
+                .usable_link_or_dial_slot(peer, automatic)
+                .await?
+            {
                 return Ok(open);
             }
             if automatic && service.live.registered(peer) {

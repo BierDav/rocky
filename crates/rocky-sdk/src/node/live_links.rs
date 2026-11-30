@@ -305,25 +305,22 @@ impl Registry {
         }
     }
 
-    pub async fn wait_for_dial_slot(
+    pub async fn usable_link_or_dial_slot(
         &self,
         peer: PublicKey,
         automatic: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<link::channels::Handle>, Failure> {
         let mut events = self.events.subscribe();
         rocky_platform::time::timeout(Duration::from_secs(10), async {
             loop {
                 events.borrow_and_update();
-                let occupied = self
-                    .entries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&peer)
-                    .is_some_and(|entry| {
-                        (!entry.persistent && !entry.dialed) || (automatic && !entry.usable())
-                    });
-                if !occupied {
-                    return Ok(());
+                {
+                    let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    match entries.get(&peer) {
+                        Some(entry) if entry.usable() => return Ok(Some(entry.handle.clone())),
+                        Some(entry) if automatic || (!entry.persistent && !entry.dialed) => {}
+                        _ => return Ok(None),
+                    }
                 }
                 events.changed().await.map_err(|_| "link registry ended")?;
             }

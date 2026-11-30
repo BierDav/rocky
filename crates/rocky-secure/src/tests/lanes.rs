@@ -503,3 +503,120 @@ async fn a_reused_key_that_writes_before_its_first_exchange_is_retired_and_still
     );
     assert_eq!(own_log(&p, &worker.key).await, before_wipe);
 }
+
+fn lost(fixture: &Fixture, node: &PrivateKey) -> RevocationSet {
+    let statement = rocky_credentials::Revocation {
+        app: fixture.app().definition().app,
+        issuer: fixture.publisher.public_key(),
+        time: now().unwrap(),
+        mode: rocky_credentials::RevocationMode::Lost,
+        nodes: [rocky_credentials::PeerId::of(node.public_key())].into(),
+        identities: Default::default(),
+        capabilities: Default::default(),
+        cut: Vec::new(),
+    };
+    let signed = rocky_credentials::SignedRevocation::sign_in(
+        statement,
+        &fixture.publisher,
+        &CredentialChain::default(),
+        rocky_credentials::DatabaseContext {
+            publisher: fixture.publisher.public_key(),
+            scope: fixture.public.domain,
+        },
+    )
+    .unwrap();
+    RevocationSet::try_from(vec![signed]).unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_revoked_node_no_longer_counts_as_holding_a_copy() {
+    let fixture = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = fixture.public;
+    let peer = Device::new(&fixture, PrivateKey::new(), dir.path().join("peer.db"));
+    let worker = Device::new(&fixture, PrivateKey::new(), dir.path().join("worker.db"));
+    let p = peer.open(&fixture).await;
+    let w = worker.open(&fixture).await;
+    let peers_frame = write(&p, &fixture, 9, "Peer").await.unwrap();
+    pull((&p, &peer), (&w, &worker), scope).await.unwrap();
+    write(&w, &fixture, 1, "Worker").await.unwrap();
+    pull((&w, &worker), (&p, &peer), scope).await.unwrap();
+    p.acknowledge(
+        worker.key.public_key(),
+        &worker.credentials,
+        peers_frame.id().unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    let worker_id = rocky_credentials::PeerId::of(worker.key.public_key());
+    assert!(covering(&p, scope, &peer.key, 0).await.contains(&worker_id));
+    assert_eq!(acknowledgments(&p, &worker.key).await, 1);
+    w.close().await;
+
+    p.learn_revocations(&lost(&fixture, &worker.key))
+        .await
+        .unwrap();
+    assert!(!covering(&p, scope, &peer.key, 0).await.contains(&worker_id));
+    assert_eq!(acknowledgments(&p, &worker.key).await, 0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn revoking_a_regressed_node_clears_its_store_regression_alert() {
+    let fixture = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = fixture.public;
+    let peer = Device::new(&fixture, PrivateKey::new(), dir.path().join("peer.db"));
+    let worker = Device::new(&fixture, PrivateKey::new(), dir.path().join("worker.db"));
+    let p = peer.open(&fixture).await;
+    let w = worker.open(&fixture).await;
+    write(&w, &fixture, 1, "Worker").await.unwrap();
+    pull((&w, &worker), (&p, &peer), scope).await.unwrap();
+    w.close().await;
+    wipe(&worker.path);
+    let rejoined = worker.at(dir.path().join("worker-again.db"));
+    let w = rejoined
+        .rejoin(&fixture, p.tip_graph(scope.domain).await.unwrap())
+        .await;
+    let empty = w.frontier(scope).await.unwrap();
+    p.acknowledge_frontier(worker.key.public_key(), &worker.credentials, &empty)
+        .await
+        .unwrap();
+    assert_eq!(p.lane_alerts().await.unwrap().regressions.len(), 1);
+    w.close().await;
+
+    p.learn_revocations(&lost(&fixture, &worker.key))
+        .await
+        .unwrap();
+    assert_eq!(p.lane_alerts().await.unwrap().regressions, []);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reopening_forgets_rows_a_revoked_node_left_behind() {
+    let fixture = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = fixture.public;
+    let peer = Device::new(&fixture, PrivateKey::new(), dir.path().join("peer.db"));
+    let worker = PrivateKey::new();
+    let p = peer.open(&fixture).await;
+    p.learn_revocations(&lost(&fixture, &worker)).await.unwrap();
+    {
+        let inner = p.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_peer_regressions VALUES(?,?,3,0)",
+                [
+                    worker.public_key().as_bytes().to_vec(),
+                    crate::encode(&scope).unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(p.lane_alerts().await.unwrap().regressions.len(), 1);
+    p.close().await;
+
+    let p = peer.open(&fixture).await;
+    assert_eq!(p.lane_alerts().await.unwrap().regressions, []);
+}

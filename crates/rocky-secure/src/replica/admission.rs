@@ -67,6 +67,63 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(found.next().await?.is_none())
     }
+    pub(super) async fn forget_revoked_peers(
+        &self,
+        revocations: &RevocationSet,
+    ) -> Result<(), Error> {
+        let mut candidates: BTreeSet<PeerId> = revocations
+            .statements()
+            .flat_map(|signed| signed.statement.nodes.iter().copied())
+            .chain(
+                revocations
+                    .certificates()
+                    .map(|certificate| PeerId::of(certificate.capability.subject)),
+            )
+            .collect();
+        for record in rows(
+            &self.conn,
+            "SELECT DISTINCT peer FROM secure_peer_frontiers",
+        )
+        .await?
+        {
+            let [SqlValue::Blob(peer)] = record.as_slice() else {
+                return Err(Error::Corrupt("peer key".into()));
+            };
+            candidates.insert(super::roles::peer_id(peer)?);
+        }
+        for peer in candidates
+            .iter()
+            .filter(|peer| revocations.revokes_reference(peer))
+        {
+            for table in ["secure_peer_frontiers", "secure_ack"] {
+                self.conn
+                    .execute(
+                        format!("DELETE FROM {table} WHERE peer=?"),
+                        [peer.as_bytes().to_vec()],
+                    )
+                    .await?;
+            }
+        }
+        for record in rows(
+            &self.conn,
+            "SELECT DISTINCT peer FROM secure_peer_regressions",
+        )
+        .await?
+        {
+            let [SqlValue::Blob(peer)] = record.as_slice() else {
+                return Err(Error::Corrupt("peer regression".into()));
+            };
+            if revocations.revokes(&checkpoint::key_of(peer)?) {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_peer_regressions WHERE peer=?",
+                        [peer.clone()],
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
     pub(super) async fn bound_peers(&self) -> Result<(), Error> {
         let mut unkept = Vec::new();
         for record in rows(

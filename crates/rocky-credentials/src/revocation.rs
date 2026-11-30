@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 pub const DAY: u64 = 24 * 60 * 60;
 pub const MAX_CHAIN_LIFETIME: u64 = 366 * DAY;
 pub const LIFETIME_SKEW: u64 = DAY;
+pub const MAX_LEASE: u64 = 30 * DAY;
 pub const MAX_LIVE_REVOCATIONS: usize = 1024;
 pub const MAX_REVOCATION_BYTES: usize = 8 * 1024;
 pub const SIGNATURE_OVERHEAD: usize = 1024;

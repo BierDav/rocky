@@ -2074,7 +2074,8 @@ async fn checkpoint_export_validates_its_source_between_pages() {
     };
     let (exported, ()) = tokio::join!(export, change);
     assert!(
-        matches!(exported, Err(Error::Rejected(message)) if message.contains("checkpoint source changed"))
+        matches!(&exported, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>()),
+        "{exported:?}"
     );
     a.audit(f.public).await.unwrap();
 }

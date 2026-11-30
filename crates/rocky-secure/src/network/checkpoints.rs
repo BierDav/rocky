@@ -429,6 +429,7 @@ impl NativeSession {
             if last {
                 left = 0;
             }
+            received.push(*page);
             let next_window = self.checkpoint_window(quota);
             if last && !complete && next_window > 0 {
                 self.send(CheckpointMessage::CheckpointPull {
@@ -441,7 +442,6 @@ impl NativeSession {
                 .await?;
                 left = next_window;
             }
-            received.push(*page);
             if complete || received.len() >= PAGES_PER_STAGING_TRANSACTION {
                 replica
                     .stage_checkpoint_pages(std::mem::take(received))

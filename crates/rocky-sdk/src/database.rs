@@ -1296,7 +1296,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 return Err(ServiceError::CredentialsExpired.into());
             }
             let renewed = settings
-                .request_renewal(&vault, transport, false, None)
+                .request_renewal(&vault, transport, false, (None, &Default::default()))
                 .await?;
             if Settings::exists_in(&file)? {
                 let revokes_new_authors = settings.revokes_new_authors(&renewed.revocations)?;

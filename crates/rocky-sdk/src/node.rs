@@ -1234,18 +1234,26 @@ impl Node {
             Box::pin(self.resolve_saved_contacts(transport)).await;
         }
         let current = self.settings.lock().await.clone();
+        let deferred: std::collections::BTreeSet<PublicKey> = self
+            .retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, state)| !state.retry.ready())
+            .map(|(peer, _)| *peer)
+            .collect();
         let request = async {
             if epochs_only {
                 current
                     .request_epochs(
                         &self.vault,
                         transport.ok_or(ServiceError::NetworkRequired("epoch delivery"))?,
-                        first,
+                        (first, &deferred),
                     )
                     .await
             } else {
                 current
-                    .request_renewal(&self.vault, transport, learn, first)
+                    .request_renewal(&self.vault, transport, learn, (first, &deferred))
                     .await
             }
         };

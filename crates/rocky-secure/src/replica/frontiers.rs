@@ -104,8 +104,8 @@ impl<A: RowApplication> Inner<A> {
         } else {
             Vec::new()
         };
-        assert_eq!(cached, expected);
-        Ok(cached)
+        assert_eq!(*cached, *expected);
+        Ok(cached.to_vec())
     }
     pub(crate) async fn reload_frontier_graphs(&mut self) -> Result<(), Error> {
         self.load_tip_graphs().await

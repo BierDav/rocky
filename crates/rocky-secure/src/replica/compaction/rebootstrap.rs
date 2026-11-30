@@ -169,11 +169,7 @@ impl<A: RowApplication> Inner<A> {
         if !self.graphs.contains_key(&domain) {
             return Ok(None);
         }
-        let path = self
-            .path_seals(domain)?
-            .iter()
-            .map(|seal| seal.id().map_err(credential))
-            .collect::<Result<Vec<_>, _>>()?;
+        let path = self.path_ids(domain)?;
         let unverified = self
             .unverified_scopes(domain)
             .await?
@@ -451,7 +447,7 @@ impl<A: RowApplication> Inner<A> {
 
 pub(in crate::replica) struct RebootstrapPlan {
     domain: Scope,
-    path: Vec<Commitment>,
+    path: Arc<[Commitment]>,
     removing: Option<usize>,
     unverified: BTreeSet<ResourceScope>,
     scopes: Vec<(ResourceScope, Option<i64>)>,
@@ -499,11 +495,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let Some(removing) = inner.last_removing_seal(domain)? else {
             return Ok(false);
         };
-        let path = inner
-            .path_seals(domain)?
-            .iter()
-            .map(|seal| seal.id().map_err(credential))
-            .collect::<Result<Vec<_>, _>>()?;
+        let path = inner.path_ids(domain)?;
         for (_, id) in inner.domain_scopes(domain).await? {
             if inner.base_precedes(Some(id), &path, removing).await? {
                 return Ok(true);

@@ -6,6 +6,10 @@ use std::time::Duration;
 const NOW: u64 = 2_000_000_000;
 const LEASE: Duration = Duration::from_secs(7 * DAY);
 
+fn seal_key() -> [u8; 32] {
+    crate::Exchange::new().1
+}
+
 fn verifies(service: &Service, chain: &CredentialChain, node: &PrivateKey, time: u64) -> bool {
     chain
         .verify_author(
@@ -55,6 +59,7 @@ fn pod_link(
             Extended {
                 database: Some(service.database),
                 leases,
+                seal_key: leases.then(seal_key),
                 ..Extended::default()
             },
         ),
@@ -175,6 +180,7 @@ fn leases_belong_only_to_a_service_deployment() {
         2,
         Extended {
             leases: true,
+            seal_key: Some(seal_key()),
             ..Extended::default()
         }
     ));
@@ -184,6 +190,7 @@ fn leases_belong_only_to_a_service_deployment() {
             2,
             Extended {
                 leases: true,
+                seal_key: Some(seal_key()),
                 issues: true,
                 ..Extended::default()
             },
@@ -193,6 +200,7 @@ fn leases_belong_only_to_a_service_deployment() {
             2,
             Extended {
                 leases: true,
+                seal_key: Some(seal_key()),
                 ..Extended::default()
             },
         ),
@@ -201,6 +209,7 @@ fn leases_belong_only_to_a_service_deployment() {
             3,
             Extended {
                 leases: true,
+                seal_key: Some(seal_key()),
                 ..Extended::default()
             },
         ),
@@ -209,6 +218,7 @@ fn leases_belong_only_to_a_service_deployment() {
             1,
             Extended {
                 leases: true,
+                seal_key: Some(seal_key()),
                 ..Extended::default()
             },
         ),
@@ -225,6 +235,7 @@ fn leases_belong_only_to_a_service_deployment() {
         .unwrap();
     let mut extended = trusted.capability.extended().unwrap();
     extended.leases = true;
+    extended.seal_key = Some(seal_key());
     let trusted = SignedCapability::sign(
         Capability {
             extension: Extension::new(extended).unwrap(),
@@ -245,6 +256,7 @@ fn leases_belong_only_to_a_service_deployment() {
     let mut leaf = chain.certificate().unwrap().capability.clone();
     let mut extended = leaf.extended().unwrap();
     extended.leases = true;
+    extended.seal_key = Some(seal_key());
     extended.node = Some(crate::PeerId::of(node.public_key()));
     extended.possession =
         Some(crate::NodePossession::sign(&node, pod.capability.subject, service.database).unwrap());
@@ -454,6 +466,7 @@ fn a_service_lives_at_most_the_chain_lifetime_and_renews_with_its_access() {
             Extended {
                 database: Some(service.database),
                 leases: true,
+                seal_key: Some(seal_key()),
                 ..Extended::default()
             },
         ),
@@ -468,4 +481,100 @@ fn a_service_lives_at_most_the_chain_lifetime_and_renews_with_its_access() {
             .is_err(),
         "a service outliving the chain lifetime is refused"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_leasing_service_and_only_it_names_its_own_sealing_key() {
+    let service = service(NOW, Duration::from_secs(90 * DAY));
+    let held = service.chain.0.last().unwrap();
+    let extended = held.capability.extended().unwrap();
+    assert_eq!(
+        extended.seal_key,
+        Some(service.seal_key),
+        "issue_service signs the sealing key into S"
+    );
+    let decoded = Extension::new(extended.clone()).unwrap().read().unwrap();
+    assert_eq!(decoded, extended, "the sealing key survives encoding");
+    assert_eq!(
+        crate::decode_bounded::<CredentialChain>(
+            &crate::encode(&service.chain).unwrap(),
+            crate::MAX_CREDENTIAL_BYTES
+        )
+        .unwrap()
+        .0
+        .last()
+        .unwrap()
+        .capability
+        .extended()
+        .unwrap()
+        .seal_key,
+        extended.seal_key
+    );
+    let shaped = |kind, delegations, extended: Extended| {
+        let capability = raw(
+            service.key.public_key(),
+            kind,
+            vec![service_grant(5)],
+            (NOW, NOW + DAY),
+            delegations,
+            Extended {
+                database: Some(service.database),
+                ..extended
+            },
+        );
+        let extended = capability.extended().unwrap();
+        CredentialChain::shape(&capability, &extended, service.publisher.public_key()).is_ok()
+    };
+    assert!(shaped(PrincipalKind::Deployment, 2, extended.clone()));
+    assert!(
+        !shaped(
+            PrincipalKind::Deployment,
+            2,
+            Extended {
+                seal_key: None,
+                ..extended.clone()
+            }
+        ),
+        "a leasing service names a sealing key"
+    );
+    for kind in [PrincipalKind::Deployment, PrincipalKind::User] {
+        assert!(
+            !shaped(
+                kind,
+                1,
+                Extended {
+                    seal_key: Some(seal_key()),
+                    ..Extended::default()
+                }
+            ),
+            "only a leasing service names a sealing key: {kind:?}"
+        );
+    }
+    let (_, _, chain) = service.pod(NOW, LEASE);
+    assert_eq!(
+        chain.0[2].capability.extended().unwrap().seal_key,
+        None,
+        "a pod's link carries no sealing key"
+    );
+    let converted =
+        curve25519_dalek::edwards::CompressedEdwardsY(*service.key.public_key().as_bytes())
+            .decompress()
+            .unwrap()
+            .to_montgomery()
+            .to_bytes();
+    let mut order_four = [0; 32];
+    order_four[0] = 1;
+    for refused in [converted, [0; 32], order_four] {
+        assert!(
+            !shaped(
+                PrincipalKind::Deployment,
+                2,
+                Extended {
+                    seal_key: Some(refused),
+                    ..extended.clone()
+                }
+            ),
+            "a sealing key is its own key, never the converted signing key or a small-order point"
+        );
+    }
 }

@@ -108,11 +108,13 @@ impl<'a> Authority<'a> {
     pub fn issue_service(
         &self,
         subject: PublicKey,
+        seal_key: [u8; 32],
         granted: Granted,
         validity: crate::Validity,
     ) -> Result<SignedCapability, Error> {
         let (grants, mut extended) = granted.extended(self.origin()?);
         extended.leases = true;
+        extended.seal_key = Some(seal_key);
         self.sign_principal(
             PrincipalKind::Deployment,
             subject,
@@ -375,6 +377,7 @@ impl<'a> Authority<'a> {
                 trusted: None,
                 origin: extended.origin,
                 leases: extended.leases,
+                seal_key: extended.seal_key,
                 ..Extended::default()
             },
             prior.delegations,

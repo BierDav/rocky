@@ -411,11 +411,16 @@ impl Node {
             return Ok(blockers);
         };
         let since = file.recorded_at_epoch_seconds().await;
+        let registry = self.domain().registry();
         for scope in self.bootstrap_pending(&intent).await.unwrap_or_default() {
             blockers.push(Blocker {
                 scope: scope_label(&scope),
                 kind: BlockerKind::BootstrapMarker,
-                clears_by: ClearsBy::AnyPeer,
+                clears_by: if scope == registry {
+                    ClearsBy::Admin
+                } else {
+                    ClearsBy::AnyPeer
+                },
                 since,
             });
         }

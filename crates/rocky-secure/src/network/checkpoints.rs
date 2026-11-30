@@ -351,16 +351,6 @@ impl NativeSession {
         }
         Ok(offered)
     }
-    pub async fn peer_holds<A: RowApplication>(
-        &self,
-        replica: &EncryptedReplica<A>,
-        scope: ResourceScope,
-    ) -> Result<bool, Error> {
-        Ok(!replica
-            .peer_holds(self.peer, &self.credentials, &[scope])
-            .await?
-            .is_empty())
-    }
     async fn checkpoint_offer(
         &mut self,
         scope: ResourceScope,

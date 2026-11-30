@@ -38,17 +38,20 @@ pub async fn installed_tip_schema(
     publisher: PublicKey,
     from: Option<TipId>,
 ) -> Result<Option<InstalledTipSchema>, Error> {
-    check_replica_format(path).await?;
-    if !rocky_platform::fs::exists(path) {
-        return Ok(None);
-    }
-    let conn = ScopedConnection::new(
-        crate::sqlite::Connection::open_read_only(path)?,
-        None,
-        SCHEMA,
-    );
+    ReplicaFile::check(path)
+        .await?
+        .installed_tip_schema(scope, publisher, from)
+        .await
+}
+
+pub(super) async fn installed_tip_schema_of(
+    conn: &ScopedConnection,
+    scope: Scope,
+    publisher: PublicKey,
+    from: Option<TipId>,
+) -> Result<Option<InstalledTipSchema>, Error> {
     let has_table = !rows(
-        &conn,
+        conn,
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='secure_followed_tip'",
     )
     .await?
@@ -56,11 +59,7 @@ pub async fn installed_tip_schema(
     if !has_table {
         return Ok(None);
     }
-    let records = rows(
-        &conn,
-        "SELECT scope,tip FROM secure_followed_tip WHERE id=1",
-    )
-    .await?;
+    let records = rows(conn, "SELECT scope,tip FROM secure_followed_tip WHERE id=1").await?;
     let Some([SqlValue::Blob(domain), SqlValue::Blob(tip)]) = records.first().map(Vec::as_slice)
     else {
         return Ok(None);
@@ -83,7 +82,7 @@ pub async fn installed_tip_schema(
     let root = checkpoint::row_of(root)?;
     let mut graph = rocky_credentials::TipGraph::new(scope, root);
     let mut statements = Vec::new();
-    for row in rows(&conn, "SELECT statement FROM secure_tip_statements").await? {
+    for row in rows(conn, "SELECT statement FROM secure_tip_statements").await? {
         let [SqlValue::Blob(bytes)] = row.as_slice() else {
             return Err(Error::Corrupt("installed tip statement".into()));
         };

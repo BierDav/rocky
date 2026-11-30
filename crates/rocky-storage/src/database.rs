@@ -16,6 +16,12 @@ impl DatabaseOwner {
         Ok(connection)
     }
     pub async fn open(path: &Path) -> Result<(Self, sqlite::Connection), Error> {
+        Self::open_read_through(path, None).await
+    }
+    pub async fn open_read_through(
+        path: &Path,
+        reader: Option<&sqlite::Connection>,
+    ) -> Result<(Self, sqlite::Connection), Error> {
         let path_string = path
             .to_str()
             .ok_or_else(|| Error::Incompatible("data path must be UTF-8".into()))?;
@@ -24,7 +30,10 @@ impl DatabaseOwner {
         }
         fs::prepare(path).await.map_err(Error::Io)?;
         let wal_index = WalIndex::hold(path)?;
-        check_file_format(path).await?;
+        match reader {
+            Some(reader) if has_data(path) => check_format_of(reader).await?,
+            _ => check_file_format(path).await?,
+        }
         let owner = Self {
             path: path.to_path_buf(),
             _owner: fs::Owner::acquire(path).await.map_err(|error| {
@@ -33,10 +42,9 @@ impl DatabaseOwner {
                 ))
             })?,
         };
-        check_file_format(path).await?;
         let connection = owner.connect()?;
         if has_data(path) {
-            connection.rows("SELECT name FROM sqlite_schema LIMIT 0", ())?;
+            check_format_of(&connection).await?;
         } else {
             connection.execute(INCREMENTAL_AUTO_VACUUM, ()).await?;
             connection
@@ -78,7 +86,10 @@ pub async fn check_file_format(path: &Path) -> Result<(), Error> {
     if !has_data(path) {
         return Ok(());
     }
-    let conn = sqlite::Connection::open_read_only(path)?;
+    check_format_of(&sqlite::Connection::open_read_only(path)?).await
+}
+
+pub async fn check_format_of(conn: &sqlite::Connection) -> Result<(), Error> {
     let mut version = conn.query("PRAGMA application_id", ()).await?;
     if version
         .next()

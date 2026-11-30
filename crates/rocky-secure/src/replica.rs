@@ -30,8 +30,10 @@ pub use compaction::{CompactReport, CompactionStatus, FrameReplay, SealRebootstr
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
 pub use crash::CrashPoint;
+mod file;
 mod frontiers;
 pub(crate) mod generation;
+pub use file::ReplicaFile;
 mod schemas;
 mod staging;
 pub use staging::SchemaStage;
@@ -802,15 +804,25 @@ fn protocol_schema() -> impl Iterator<Item = String> {
 }
 
 pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
-    let _recovered_once = rocky_storage::database::WalIndex::hold(path)?;
-    rocky_storage::database::check_file_format(path).await?;
-    if !rocky_platform::fs::len(path).is_ok_and(|len| len > 0) {
-        return Ok(());
-    }
-    let raw = crate::sqlite::Connection::open_read_only(path)?;
-    let conn = ScopedConnection::new(raw, None, SCHEMA);
+    ReplicaFile::check(path).await.map(drop)
+}
+
+static SECURE_TABLES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    let schema: Vec<_> = SCHEMA
+        .iter()
+        .map(|sql| (*sql).to_owned())
+        .chain(protocol_schema())
+        .collect();
+    rocky_storage::scoped_connection::tables(&schema)
+        .into_iter()
+        .map(|(table, _)| table)
+        .collect()
+});
+
+async fn check_replica_format_of(conn: &ScopedConnection) -> Result<(), Error> {
+    rocky_storage::database::check_format_of(conn.connection()).await?;
     let tables = rows(
-        &conn,
+        conn,
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
     )
     .await?;
@@ -826,7 +838,7 @@ pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
             "unsupported encrypted replica format".into(),
         ));
     }
-    let records = rows(&conn, "SELECT identity FROM secure_metadata WHERE id=1").await?;
+    let records = rows(conn, "SELECT identity FROM secure_metadata WHERE id=1").await?;
     let Some([SqlValue::Blob(bytes)]) = records.first().map(Vec::as_slice) else {
         return Err(Error::Incompatible(
             "unsupported encrypted replica format".into(),
@@ -839,7 +851,7 @@ pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
         ));
     }
     if tables.contains(&vec![SqlValue::Text("secure_typed".into())]) {
-        for record in rows(&conn, "SELECT descriptor FROM secure_typed").await? {
+        for record in rows(conn, "SELECT descriptor FROM secure_typed").await? {
             if let [SqlValue::Blob(bytes)] = record.as_slice() {
                 rocky_core::LogicalSchema::check_stored_row_identity(bytes)
                     .map_err(|error| Error::Incompatible(error.to_string()))?;
@@ -856,7 +868,7 @@ pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
             statement: Format,
         }
         for record in rows(
-            &conn,
+            conn,
             "SELECT signed FROM secure_checkpoints WHERE signed IS NOT NULL",
         )
         .await?
@@ -870,21 +882,16 @@ pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
             }
         }
     }
-    let schema: Vec<_> = SCHEMA
-        .iter()
-        .map(|sql| (*sql).to_owned())
-        .chain(protocol_schema())
-        .collect();
-    for (table, _) in rocky_storage::scoped_connection::tables(&schema) {
+    for table in SECURE_TABLES.iter() {
         if !tables.contains(&vec![SqlValue::Text(table.clone())]) {
             return Err(Error::Corrupt(format!(
                 "missing secure storage table {table}"
             )));
         }
     }
-    positions::check_schema(&conn).await?;
-    compaction::check_incremental_schema(&conn).await?;
-    if rows(&conn, "SELECT 1 FROM secure_admission_context WHERE id=1")
+    positions::check_schema(conn).await?;
+    compaction::check_incremental_schema(conn).await?;
+    if rows(conn, "SELECT 1 FROM secure_admission_context WHERE id=1")
         .await?
         .is_empty()
     {
@@ -994,7 +1001,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         app: A,
         config: impl Into<OpenConfig>,
     ) -> Result<Self, Error> {
-        Self::open_configured(path, app, config.into(), None).await
+        Self::open_configured(
+            ReplicaFile::unchecked(path.as_ref()),
+            app,
+            config.into(),
+            None,
+        )
+        .await
     }
     pub async fn open_following(
         path: impl AsRef<Path>,
@@ -1003,14 +1016,29 @@ impl<A: RowApplication> EncryptedReplica<A> {
         graph: rocky_credentials::TipGraph,
         bookmark: Option<String>,
     ) -> Result<Self, Error> {
-        Self::open_configured(path, app, config.into(), Some((graph, bookmark))).await
+        Self::open_configured(
+            ReplicaFile::unchecked(path.as_ref()),
+            app,
+            config.into(),
+            Some((graph, bookmark)),
+        )
+        .await
+    }
+    pub async fn open_checked(
+        file: ReplicaFile,
+        app: A,
+        config: impl Into<OpenConfig>,
+        following: Option<(rocky_credentials::TipGraph, Option<String>)>,
+    ) -> Result<Self, Error> {
+        Self::open_configured(file, app, config.into(), following).await
     }
     async fn open_configured(
-        path: impl AsRef<Path>,
+        file: ReplicaFile,
         app: A,
         config: OpenConfig,
         bootstrap: Option<(rocky_credentials::TipGraph, Option<String>)>,
     ) -> Result<Self, Error> {
+        let path = file.path().to_path_buf();
         let manifest = app.manifest();
         let whole_tables = config.whole_tables(&manifest)?;
         let lease_clock = config.lease_clock;
@@ -1036,10 +1064,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
         check_config(&config, &manifest, &whole_tables)?;
         let (current, history) = keys::split(std::mem::take(&mut config.keys));
         config.keys = current;
-        let wal_index = rocky_storage::database::WalIndex::hold(path.as_ref())?;
-        check_replica_format(path.as_ref()).await?;
-        let (owner, raw) = DatabaseOwner::open(path.as_ref()).await?;
+        let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
+        let opened = DatabaseOwner::open_read_through(path.as_path(), file.connection()?).await;
+        file.hand_over();
+        let (owner, raw) = opened?;
         let conn = Arc::new(ScopedConnection::new(raw, None, SCHEMA));
+        if rocky_platform::fs::len(path.as_path()).is_ok_and(|len| len > 0) {
+            check_replica_format_of(&conn).await?;
+        }
         configure(&conn, page_cache).await?;
         rows(&conn, "PRAGMA main.wal_checkpoint(TRUNCATE)").await?;
         drop(wal_index);
@@ -1047,7 +1079,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             rocky_credentials::genesis_tip(manifest.hash()),
             config.node.public_key(),
         )?;
-        let mut wal = path.as_ref().as_os_str().to_owned();
+        let mut wal = path.as_path().as_os_str().to_owned();
         wal.push("-wal");
         let (notifications, _) = watch::channel(0);
         let wal = PathBuf::from(wal);
@@ -1059,7 +1091,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             wal: wal.clone(),
             durable: AtomicU64::new(OPENED_DURABLE),
             #[cfg(test)]
-            path: path.as_ref().to_path_buf(),
+            path: path.as_path().to_path_buf(),
             #[cfg(test)]
             flushes: Default::default(),
             #[cfg(test)]

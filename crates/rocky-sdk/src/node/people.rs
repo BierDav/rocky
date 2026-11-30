@@ -475,7 +475,7 @@ impl Node {
     ) -> Result<(crate::enrollment::Settings, Registry), crate::Failure> {
         let settings = (*self.settings_snapshot().await).clone();
         self.require_admin(&settings).await?;
-        let registry = self.registry(&settings).await?;
+        let registry = self.imported_registry(&settings).await?;
         Ok((settings, registry))
     }
 

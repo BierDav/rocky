@@ -103,7 +103,7 @@ async fn peer_signals(bootstrap: bool) -> Result<(), Failure> {
             targets(&a, &peers).await?;
             add(&a, 1).await?;
             if bootstrap {
-                a.bootstrap_intent.request_checkpoint_import().await?;
+                a.bootstrap_intent.add_scopes(&a.app_scopes()).await?;
             }
             hub.stall_peer("d", true);
             let before = tokio::time::Instant::now();

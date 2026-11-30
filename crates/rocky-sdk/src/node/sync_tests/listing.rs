@@ -274,7 +274,7 @@ async fn a_held_back_import_lets_an_admin_s_bootstrap_finish_without_counting_a_
             behind
                 .admin
                 .bootstrap_intent
-                .join(behind.to_worker.0)
+                .add_scopes(&behind.admin.app_scopes())
                 .await?;
             behind.sync_admin().await?;
             let checkpoint = behind.waiting().await?;

@@ -15,24 +15,51 @@ impl Node {
         }
         #[cfg(test)]
         if self.registry_awaits_key.load(Ordering::SeqCst) {
-            return Err(Box::new(Error::Sql(
-                rocky_storage::sql::SqlError::Unavailable {
-                    table: crate::domain::REGISTRY.into(),
-                    reason: rocky_storage::sql::Unavailable::Incomplete {
-                        blockers: vec![rocky_core::Blocker {
-                            scope: rocky_core::scope_label(&self.domain().registry()),
-                            kind: rocky_core::BlockerKind::PendingFrames {
-                                reason: rocky_core::WaitReason::OpeningKey,
-                                count: 1,
-                            },
-                            clears_by: rocky_core::ClearsBy::AnyPeer,
-                            since: None,
-                        }],
-                    },
+            return Err(self.registry_waits_on(
+                rocky_core::BlockerKind::PendingFrames {
+                    reason: rocky_core::WaitReason::OpeningKey,
+                    count: 1,
                 },
-            )));
+                rocky_core::ClearsBy::AnyPeer,
+                None,
+            ));
         }
         Box::pin(registry::read(&self.replica, self.domain().registry())).await
+    }
+    pub(crate) async fn imported_registry(&self, settings: &Settings) -> Result<Registry, Failure> {
+        let file = &self.bootstrap_intent;
+        if let Some(intent) = file.load().await?
+            && self
+                .bootstrap_pending(&intent)
+                .await
+                .unwrap_or_default()
+                .contains(&self.domain().registry())
+        {
+            return Err(self.registry_waits_on(
+                rocky_core::BlockerKind::BootstrapMarker,
+                rocky_core::ClearsBy::Admin,
+                file.recorded_at_epoch_seconds().await,
+            ));
+        }
+        self.registry(settings).await
+    }
+    fn registry_waits_on(
+        &self,
+        kind: rocky_core::BlockerKind,
+        clears_by: rocky_core::ClearsBy,
+        since: Option<u64>,
+    ) -> Failure {
+        Box::new(Error::Sql(rocky_storage::sql::SqlError::Unavailable {
+            table: crate::domain::REGISTRY.into(),
+            reason: rocky_storage::sql::Unavailable::Incomplete {
+                blockers: vec![rocky_core::Blocker {
+                    scope: rocky_core::scope_label(&self.domain().registry()),
+                    kind,
+                    clears_by,
+                    since,
+                }],
+            },
+        }))
     }
     pub(crate) async fn readable_registry(
         &self,

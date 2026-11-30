@@ -493,6 +493,8 @@ pub(super) struct Inner<A> {
     maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
     pub(super) known_peers: admission::KnownPeers,
+    #[cfg(any(test, feature = "test-support"))]
+    checkpoint_export_change: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(test)]
     checkpoint_export_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -1167,6 +1169,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             maintenance_backoff: None,
             verified_at: BTreeMap::new(),
             known_peers: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            checkpoint_export_change: None,
             #[cfg(test)]
             checkpoint_export_pause: None,
             #[cfg(test)]

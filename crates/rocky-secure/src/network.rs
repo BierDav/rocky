@@ -109,6 +109,15 @@ impl std::fmt::Display for CheckpointPageUnavailable {
 impl std::error::Error for CheckpointPageUnavailable {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointSourceChanged;
+impl std::fmt::Display for CheckpointSourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("checkpoint source changed; restart the page")
+    }
+}
+impl std::error::Error for CheckpointSourceChanged {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointSuperseded(pub &'static str);
 impl std::fmt::Display for CheckpointSuperseded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -858,6 +867,16 @@ mod tests {
             "a missing checkpoint page must not surface as a permission refusal"
         );
         assert_ne!(RequestRefusal::of(&error), RequestRefusal::NotPermitted);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_checkpoint_source_change_is_unavailable_not_not_permitted() {
+        let error = Error::Application(Box::new(CheckpointSourceChanged));
+        assert_eq!(
+            RequestRefusal::of(&error),
+            RequestRefusal::Unavailable,
+            "a page whose source changed mid-export is retried, not refused"
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]

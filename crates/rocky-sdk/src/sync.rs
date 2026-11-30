@@ -50,6 +50,9 @@ fn counts_against_import(error: &Failure) -> bool {
         .is_none_or(counts_against_checkpoint)
 }
 fn counts_against_checkpoint(error: &rocky_secure::Error) -> bool {
+    if rocky_secure::network::refuses_candidate(error) {
+        return false;
+    }
     match error {
         rocky_secure::Error::Io(_) | rocky_secure::Error::Closed => false,
         rocky_secure::Error::Rejected(reason) => !reason.starts_with("link "),
@@ -629,6 +632,11 @@ async fn rows_scope(
                                 .rebootstrap
                                 .map(|imported| (imported.checkpoint, imported.superseded));
                         }
+                        Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+                            progress(false);
+                            transfer.add(*scope, moved);
+                            continue;
+                        }
                         result => {
                             if result.as_ref().err().is_none_or(counts_against_checkpoint) {
                                 replica.import_failed(*scope, advice.checkpoint).await?;
@@ -660,10 +668,15 @@ async fn rows_scope(
             }
             if pulled.behind && !pulled.exhausted {
                 progress(true);
-                let report = session
-                    .bootstrap_scope(replica, *scope, QUOTA)
-                    .await?
-                    .ok_or("the peer offers no checkpoint to restore its retained base")?;
+                let report = match session.bootstrap_scope(replica, *scope, QUOTA).await {
+                    Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+                        progress(false);
+                        transfer.add(*scope, moved);
+                        continue;
+                    }
+                    report => report?,
+                }
+                .ok_or("the peer offers no checkpoint to restore its retained base")?;
                 pulled = report.catch_up;
                 moved.pulled += pulled.frames;
                 moved.bytes += pulled.bytes;

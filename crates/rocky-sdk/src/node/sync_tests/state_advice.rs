@@ -357,3 +357,23 @@ async fn many_changed_scopes_reconcile_with_a_channel_left_for_publication() -> 
         })
         .await
 }
+
+#[tokio::test]
+async fn approving_a_checkpoint_that_no_blocker_names_is_refused() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let refused = a.approve_checkpoint(&"00".repeat(32)).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("no blocker names")),
+                "{refused:?}"
+            );
+            a.detach().await;
+            Ok(())
+        })
+        .await
+}

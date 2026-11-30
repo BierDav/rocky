@@ -262,7 +262,7 @@ impl Worker {
             },
         )))
     }
-    async fn join(self) -> Result<(), Failure> {
+    async fn join(&mut self) -> Result<(), Failure> {
         match self {
             #[cfg(not(target_family = "wasm"))]
             Self::Thread(ended) => {
@@ -321,7 +321,7 @@ impl Database {
         #[cfg(target_family = "wasm")]
         rocky_platform::fs::prepare(&serving.setup.directory.join("rocky.sqlite")).await?;
         let (hello, greeting) = Hello::new();
-        let worker = place(serving, claim, hello)?;
+        let mut worker = place(serving, claim, hello)?;
         match greeting
             .await
             .unwrap_or_else(|_| Err("database failed to start".into()))
@@ -560,11 +560,13 @@ impl Database {
     }
     /// Closes the database for every clone, finishing pending writes.
     pub async fn close(&self) -> Result<(), crate::Error> {
-        let mut worker = self.shared.worker.lock().await;
-        if let Some(worker) = worker.take() {
+        let mut held = self.shared.worker.lock().await;
+        if let Some(worker) = held.as_mut() {
             self.shared.closed.store(true, Ordering::SeqCst);
             let result = self.shared.request(Command::Close).await;
-            worker.join().await.map_err(crate::Error::failed)?;
+            let joined = worker.join().await;
+            *held = None;
+            joined.map_err(crate::Error::failed)?;
             if let Ok(result) = result {
                 result.map_err(|message| crate::Error::failed(message.into()))?;
             }
@@ -1858,6 +1860,63 @@ mod tests {
             Schema::parse(r#"{"application":"held","version":1,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"title","type":"text","not_null":true}],"primary_key":["id"]}]}"#).unwrap()
         });
         &PARSED
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn retry_a_close_cancelled_with(close_queued: bool) -> Result<(), Failure> {
+        let directory = rocky_platform::fs::Scratch::new().await;
+        let configuration = Configuration::new(directory.path(), held_schema())?;
+        let database = configuration.create().await?.database;
+        let release = database.hold_database_thread().await?;
+        if !close_queued {
+            while database
+                .shared
+                .input
+                .try_send(Command::Flush(oneshot::channel().0))
+                .is_ok()
+            {}
+        }
+        {
+            let mut cancelled = std::pin::pin!(database.close());
+            assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+            let input = &database.shared.input;
+            assert_eq!(
+                input.capacity(),
+                if close_queued {
+                    input.max_capacity() - 1
+                } else {
+                    0
+                },
+                "the cancelled close queued its command only when the queue had room"
+            );
+        }
+        let mut retried = std::pin::pin!(database.close());
+        assert!(
+            futures_util::poll!(retried.as_mut()).is_pending(),
+            "a retried close returned while the database thread still held the file"
+        );
+        release
+            .send(())
+            .map_err(|_| -> Failure { "the database thread dropped its hold".into() })?;
+        retried.await?;
+        let reopened = configuration.open().await.map_err(|error| -> Failure {
+            format!("closed, yet the file is still held: {error}").into()
+        })?;
+        Ok(reopened.close().await?)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn a_close_retried_after_one_cancelled_before_queueing_waits_for_the_thread()
+    -> Result<(), Failure> {
+        retry_a_close_cancelled_with(false).await
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn a_close_retried_after_one_cancelled_once_queued_waits_for_the_thread()
+    -> Result<(), Failure> {
+        retry_a_close_cancelled_with(true).await
     }
 
     #[cfg(not(target_family = "wasm"))]

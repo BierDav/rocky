@@ -453,6 +453,142 @@ async fn read_and_replay_queries_use_indexes() {
         plan.contains("secure_replayed_unsealed"),
         "only unsealed members are counted, never every replayed one: {plan}"
     );
+    let position = (
+        1,
+        crate::replica::Stamp {
+            clock: 1,
+            author: rocky_core::WriterId::from_slice(&[0; 32]).unwrap(),
+            sequence: 1,
+        },
+    );
+    let plan = format!(
+        "{:?}",
+        crate::storage::collect_rows(
+            inner
+                .conn
+                .query(
+                    format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        crate::replica::replay::outcomes::REPLAYED_PREFIX
+                    ),
+                    crate::storage::bindings(
+                        crate::replica::replay::order_bindings(1, &position).unwrap()
+                    ),
+                )
+                .await
+                .unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        plan.contains("COVERING INDEX secure_replayed_author") && !plan.contains("TEMP B-TREE"),
+        "a replayed prefix reads the author index, never the members' undo images: {plan}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_analyzed_replay_table_reads_a_prefix_from_the_author_index() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let replica = EncryptedReplica::open(
+        dir.path().join("schema.db"),
+        f.app(),
+        f.config(&PrivateKey::new(), f.full(), &[f.public]),
+    )
+    .await
+    .unwrap();
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let schema: Vec<String> = rows(
+        &inner.conn,
+        "SELECT sql FROM sqlite_schema WHERE tbl_name='secure_replayed' AND sql IS NOT NULL ORDER BY type='index'",
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Text(sql)] => sql.clone(),
+        other => panic!("schema row {other:?}"),
+    })
+    .collect();
+    const AUTHORS: i64 = 8;
+    const OPEN_ERA: i64 = 4;
+    let era_members = |era: i64| if era == OPEN_ERA { 2_000 } else { 500 };
+    for qpsg in [false, true] {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            qpsg,
+        )
+        .unwrap();
+        for sql in &schema {
+            db.execute_batch(sql).unwrap();
+        }
+        let mut insert = db
+            .prepare("INSERT INTO secure_replayed VALUES(?,?,?,?,?,randomblob(32),randomblob(32),0,1,NULL,?,?,NULL,NULL)")
+            .unwrap();
+        let mut clock = 1_000;
+        let mut sequences = [0i64; AUTHORS as usize];
+        for scope in 1..=3i64 {
+            for era in 0..=OPEN_ERA {
+                for member in 0..era_members(era) {
+                    let author = if member % 2 == 0 { 0 } else { member % AUTHORS };
+                    clock += 1;
+                    sequences[author as usize] += 1;
+                    insert
+                        .execute(rusqlite::params![
+                            scope,
+                            era,
+                            clock,
+                            vec![author as u8; 32],
+                            sequences[author as usize],
+                            era < OPEN_ERA,
+                            (era == OPEN_ERA).then(|| vec![7u8; 2_048]),
+                        ])
+                        .unwrap();
+                }
+            }
+        }
+        drop(insert);
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let (first, last): (i64, i64) = db
+                .query_row(
+                    "SELECT MIN(clock),MAX(clock) FROM secure_replayed WHERE scope=2 AND era=?",
+                    [OPEN_ERA],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            for (era, clock) in [
+                (OPEN_ERA, first),
+                (OPEN_ERA, (first + last) / 2),
+                (OPEN_ERA, last + 1),
+                (0, first),
+            ] {
+                let mut statement = db
+                    .prepare(&format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        crate::replica::replay::outcomes::REPLAYED_PREFIX
+                    ))
+                    .unwrap();
+                let plan: Vec<String> = statement
+                    .query_map(rusqlite::params![2, era, clock, vec![3u8; 32], 1], |row| {
+                        row.get(3)
+                    })
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let plan = plan.join("; ");
+                assert!(
+                    plan.contains("COVERING INDEX secure_replayed_author")
+                        && !plan.contains("TEMP B-TREE"),
+                    "qpsg {qpsg}, analyzed {analyzed}, era {era}, clock {clock}: {plan}"
+                );
+            }
+        }
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

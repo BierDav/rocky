@@ -2261,35 +2261,17 @@ pub(super) fn tip_path_seals(
     if let Some(own) = graph.seal(tip).map_err(credential)? {
         seals.push(own.clone());
     }
-    let mut by_id = HashMap::new();
-    let mut continued = HashMap::new();
-    for seal in graph
-        .seals
-        .iter()
-        .filter(|seal| seal.statement.scope == graph.scope)
-    {
-        by_id.entry(seal.id().map_err(credential)?).or_insert(seal);
-    }
-    for seal in &graph.seals {
-        if let Some(next) = seal.successor().map_err(credential)? {
-            continued.entry(next).or_insert(seal);
-        }
-    }
-    let mut opened = HashMap::new();
-    for opening in &graph.openings {
-        opened
-            .entry(opening.tip().map_err(credential)?)
-            .or_insert(opening.statement.seal);
-    }
-    #[cfg(test)]
-    crate::replica::hashed(2 * graph.seals.len() + graph.openings.len());
     let mut cursor = tip;
     let mut visited = BTreeSet::new();
     while visited.insert(cursor) {
-        let parent = match (continued.get(&cursor), opened.get(&cursor)) {
-            (Some(seal), _) => *seal,
-            (None, Some(seal)) => *by_id.get(seal).ok_or_else(|| denied("unknown seal"))?,
-            (None, None) => break,
+        let parent = match graph.continuing(cursor).map_err(credential)? {
+            Some(seal) => seal,
+            None => match graph.opening(cursor).map_err(credential)? {
+                Some(opening) => graph
+                    .seal_by_id(opening.statement.seal)
+                    .map_err(|_| denied("unknown seal"))?,
+                None => break,
+            },
         };
         cursor = parent.statement.tip;
         seals.push(parent.clone());

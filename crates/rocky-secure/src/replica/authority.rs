@@ -66,48 +66,37 @@ pub(super) async fn apply_entries(
 }
 
 pub fn read_authority_entry(path: &Path, key: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    if !rocky_platform::fs::len(path).is_ok_and(|len| len > 0) {
+    ReplicaFile::unchecked(path).authority_entry(key)
+}
+
+pub(super) fn read_entry_now(
+    conn: &crate::sqlite::Connection,
+    key: &str,
+) -> Result<Option<(Vec<u8>, u64)>, Error> {
+    let found = conn.rows(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='secure_authority_state'",
+        (),
+    )?;
+    if found.is_empty() {
         return Ok(None);
     }
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let wal = std::path::PathBuf::from(wal);
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let shm = std::path::PathBuf::from(shm);
-    let had_sidecars = rocky_platform::fs::exists(&wal) || rocky_platform::fs::exists(&shm);
-    let result = (|| {
-        let conn = crate::sqlite::Connection::open_read_only(path)?;
-        let found = conn.rows(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='secure_authority_state'",
-            (),
-        )?;
-        if found.is_empty() {
-            return Ok(None);
-        }
-        let found = conn.rows(
-            "SELECT value,updated_at FROM secure_authority_state WHERE key=?",
-            [key],
-        )?;
-        let Some(row) = found.into_iter().next() else {
-            return Ok(None);
-        };
-        let [
-            crate::sqlite::Value::Blob(value),
-            crate::sqlite::Value::Integer(updated_at),
-        ] = row.as_slice()
-        else {
-            return Err(Error::Corrupt("authority state".into()));
-        };
-        let updated_at = u64::try_from(*updated_at)
-            .map_err(|_| Error::Corrupt("authority state timestamp".into()))?;
-        Ok(Some((value.clone(), updated_at)))
-    })();
-    if !had_sidecars && rocky_platform::fs::len(&wal).is_ok_and(|len| len == 0) {
-        let _ = rocky_platform::fs::remove_file(&wal);
-        let _ = rocky_platform::fs::remove_file(&shm);
-    }
-    result
+    let found = conn.rows(
+        "SELECT value,updated_at FROM secure_authority_state WHERE key=?",
+        [key],
+    )?;
+    let Some(row) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let [
+        crate::sqlite::Value::Blob(value),
+        crate::sqlite::Value::Integer(updated_at),
+    ] = row.as_slice()
+    else {
+        return Err(Error::Corrupt("authority state".into()));
+    };
+    let updated_at = u64::try_from(*updated_at)
+        .map_err(|_| Error::Corrupt("authority state timestamp".into()))?;
+    Ok(Some((value.clone(), updated_at)))
 }
 
 pub async fn write_authority_entry(

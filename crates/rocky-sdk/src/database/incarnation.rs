@@ -1,7 +1,6 @@
 use crate::{Failure, enrollment::now, secrets::Vault};
 use rocky_core::TypedRows;
 use rocky_secure::EncryptedReplica;
-use std::path::Path;
 
 pub(crate) const ROLE: &str = "incarnation";
 const AUTHORITY_KEY: &str = "incarnation";
@@ -26,8 +25,12 @@ fn encoded(count: u64) -> [u8; 32] {
 }
 
 impl Incarnation {
-    pub(super) fn read(replica: &Path, vault: &Vault) -> Result<Self, Failure> {
-        let stored = rocky_secure::read_authority_entry(replica, AUTHORITY_KEY)?
+    pub(super) fn read(
+        replica: &rocky_secure::ReplicaFile,
+        vault: &Vault,
+    ) -> Result<Self, Failure> {
+        let stored = replica
+            .authority_entry(AUTHORITY_KEY)?
             .map(|(bytes, _)| count(&bytes))
             .transpose()?;
         let held = vault

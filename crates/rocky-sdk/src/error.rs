@@ -86,7 +86,8 @@ pub enum ErrorKind {
     StoreSuperseded,
     /// A store-only configuration was asked for something it cannot do.
     StoreOnly(crate::StoreOnlyRefusal),
-    /// The data needs a newer version of Rocky.
+    /// The data was written in a format this version of Rocky does not read, newer or older; move
+    /// the file aside and join again.
     UnsupportedGeneration,
     /// The database holds as many people and devices as it can.
     RegistryFull,

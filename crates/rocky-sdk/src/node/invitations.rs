@@ -22,6 +22,7 @@ impl Node {
         let registry = self.registry(&*self.settings_snapshot().await).await?;
         let issued = {
             let settings = self.settings.lock().await;
+            self.require_admin(&settings).await?;
             let mut book = Book::read(&self.replica).await?;
             let time = now()?;
             let issued = settings
@@ -44,12 +45,7 @@ impl Node {
 
     pub(super) async fn cancel_invitation(&self, id: crate::InvitationId) -> Result<(), Failure> {
         let settings = self.settings.lock().await;
-        if !settings.issuer() {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
-        }
+        self.require_admin(&settings).await?;
         let mut book = Book::read(&self.replica).await?;
         let time = now()?;
         book.cancel(id, time)?;
@@ -62,12 +58,7 @@ impl Node {
 
     pub(super) async fn invitations(&self) -> Result<Vec<crate::PendingInvitation>, Failure> {
         let settings = self.settings.lock().await;
-        if !settings.issuer() {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
-        }
+        self.require_admin(&settings).await?;
         let book = Book::read(&self.replica).await?;
         drop(settings);
         Ok(book.listed(now()?))

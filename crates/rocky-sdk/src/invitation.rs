@@ -713,12 +713,6 @@ impl Settings {
         registry: &Registry,
         time: u64,
     ) -> Result<Issued, Failure> {
-        if !self.issuer() {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
-        }
         let validity = invite.validity()?;
         if invite
             .label

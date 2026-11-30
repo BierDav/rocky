@@ -2,7 +2,7 @@ use super::*;
 
 impl Node {
     pub(super) async fn unlink(&self, target: rocky_credentials::PeerId) -> Result<(), Failure> {
-        let (own, admin, removed) = {
+        let (own, refusal) = {
             let settings = self.settings.lock().await;
             let mut known = self.replica.revocations().await;
             known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
@@ -13,8 +13,7 @@ impl Node {
                 certificate.issuer == settings.identity
                     && rocky_credentials::PeerId::of(certificate.capability.subject) == target
             });
-            let removed = self.revocation_notice.revoked(&settings).await?;
-            (own, settings.admin_links().is_some(), removed)
+            (own, self.admin_refusal(&settings).await?)
         };
         if own {
             return self.unlink_own(target).await.map(drop);
@@ -26,14 +25,8 @@ impl Node {
             .find(|(_, linked)| rocky_credentials::PeerId::of(linked.node) == target)
             .map(|(owner, linked)| (owner, linked.node))
             .ok_or(crate::LinkError::UnknownDevice)?;
-        if let Some(statement) = removed {
-            return Err(Box::new(crate::enrollment::Revoked(statement)));
-        }
-        if !admin {
-            return Err(Box::new(crate::Error::refused(
-                crate::Right::Administer,
-                crate::DenyReason::AdminRequired,
-            )));
+        if let Some(refused) = refusal {
+            return Err(refused);
         }
         self.revoke_with(
             crate::enrollment::Revoke::Node { owner, node },

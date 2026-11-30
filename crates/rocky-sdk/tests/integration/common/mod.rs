@@ -128,12 +128,13 @@ pub fn configuration(
 }
 fn open(
     directory: &Path,
+    schema: &rocky_sdk::Schema,
     identity: Option<Arc<dyn rocky_sdk::IdentityProvider>>,
     network: Option<Network>,
 ) -> Configuration {
     configuration(
         directory,
-        parsed_schema(),
+        schema,
         None,
         identity.or_else(|| prepared_identity(directory)),
         network,
@@ -149,8 +150,20 @@ impl Device {
         })
     }
     pub async fn create(directory: &Path, network: Option<Network>) -> Result<Self, Failure> {
+        Self::create_with(directory, parsed_schema(), network).await
+    }
+    pub async fn create_with(
+        directory: &Path,
+        schema: &rocky_sdk::Schema,
+        network: Option<Network>,
+    ) -> Result<Self, Failure> {
         let created = create_as(
-            open(directory, Some(external_identity(directory)), network),
+            open(
+                directory,
+                schema,
+                Some(external_identity(directory)),
+                network,
+            ),
             external_key(directory),
         )
         .await?;
@@ -161,17 +174,35 @@ impl Device {
         invitation: &rocky_sdk::InvitationCode,
         network: Network,
     ) -> Result<Self, Failure> {
-        let joined = open(directory, Some(external_identity(directory)), Some(network))
-            .fixture_person()
-            .join(invitation)
-            .await?;
+        Self::join_with(directory, parsed_schema(), invitation, network).await
+    }
+    pub async fn join_with(
+        directory: &Path,
+        schema: &rocky_sdk::Schema,
+        invitation: &rocky_sdk::InvitationCode,
+        network: Network,
+    ) -> Result<Self, Failure> {
+        let joined = open(
+            directory,
+            schema,
+            Some(external_identity(directory)),
+            Some(network),
+        )
+        .fixture_person()
+        .join(invitation)
+        .await?;
         Self::new(joined)
     }
     pub async fn open(directory: &Path, network: Option<Network>) -> Result<Self, Failure> {
         Self::new(
-            open(directory, Some(external_identity(directory)), network)
-                .open()
-                .await?,
+            open(
+                directory,
+                parsed_schema(),
+                Some(external_identity(directory)),
+                network,
+            )
+            .open()
+            .await?,
         )
     }
     pub fn root(&self) -> Arc<dyn rocky_sdk::IdentityProvider> {

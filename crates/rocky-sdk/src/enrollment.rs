@@ -1071,13 +1071,20 @@ impl Settings {
             .listing_checkpoints(self.lists_checkpoints(domain.scope)))
     }
     pub(crate) fn lists_checkpoints(&self, scope: rocky_core::Scope) -> bool {
-        self.issuer()
-            || self.admin_links().is_some_and(|links| {
-                links.0[0]
-                    .capability
-                    .extended()
-                    .is_ok_and(|extended| extended.trusted == Some(scope))
-            })
+        if self.issuer() {
+            return true;
+        }
+        let links = self.identity_links();
+        let [link] = links.0.as_slice() else {
+            return false;
+        };
+        link.capability.subject == self.identity
+            && link.capability.kind == rocky_core::PrincipalKind::User
+            && link
+                .capability
+                .extended()
+                .is_ok_and(|extended| extended.trusted == Some(scope))
+            && !self.revocations.revokes_trusted(&self.identity)
     }
     pub fn roles(&self) -> Vec<String> {
         let mut roles: Vec<String> = [

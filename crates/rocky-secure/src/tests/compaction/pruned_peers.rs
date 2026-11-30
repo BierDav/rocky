@@ -564,7 +564,7 @@ async fn two_checkpoints_at_one_seal_restore_from_the_first_peer() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_worker_that_does_not_list_waits_on_any_peer_while_another_checkpoint_is_listed() {
+async fn a_worker_restores_an_unlisted_checkpoint_even_while_another_is_listed() {
     let two = two_signers_at_one_seal().await;
     let (lineage, ids) = (&two.lineage, &two.ids);
     let tags = lineage.scope("tags");
@@ -576,15 +576,12 @@ async fn a_worker_that_does_not_list_waits_on_any_peer_while_another_checkpoint_
         vec![ids[0]]
     );
     assert!(two.rebootstrap((&joiner, 6), 1).await);
-    assert_eq!(
-        awaiting(&joiner).await,
-        vec![(checkpoint_id(&ids[1]), rocky_core::ClearsBy::AnyPeer)],
-        "a worker cannot approve, so a peer holding the listed checkpoint clears it"
-    );
-    assert!(two.rebootstrap((&joiner, 6), 0).await);
     assert_eq!(need(&joiner, lineage, tags).await, None);
-    assert_eq!(base(&joiner, tags).await, Some(ids[0]));
-    assert!(awaiting(&joiner).await.is_empty());
+    assert_eq!(base(&joiner, tags).await, Some(ids[1]));
+    assert!(
+        awaiting(&joiner).await.is_empty(),
+        "a worker takes the repair the rows path would take too"
+    );
 }
 
 fn requiring(peer: &PrivateKey) -> crate::RetentionPolicy {
@@ -1031,4 +1028,58 @@ async fn a_held_back_import_behind_a_pruned_prefix_stops_blocking_once_frames_ca
         matches!(&refused, Err(error) if network::refuses_candidate(error)),
         "an approval ends with the hold it named: {refused:?}"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_approval_outlives_a_catch_up_that_left_the_gap_open() {
+    let behind = listing_behind_a_pruned_prefix().await;
+    let (lineage, keys) = (&behind.lineage, &behind.keys);
+    let scope = lineage.scope("items");
+    assert!(
+        behind
+            .listing
+            .approve_checkpoint(behind.checkpoint)
+            .await
+            .unwrap()
+    );
+    let key = PrivateKey::new();
+    let stranger = open(lineage, &behind._dir, "stranger", &key).await;
+    crate::tests::exchange_graphs(&behind.signer, &stranger, lineage.domain).await;
+    stranger
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    sync(lineage, &behind.listing, &stranger, &key).await;
+    let (mut client, server) = network::link::testing::sessions(
+        (
+            &behind.listing,
+            keys[2].clone(),
+            lineage.credentials(3, &keys[2]),
+        ),
+        (&stranger, key.clone(), lineage.credentials(3, &key)),
+    )
+    .await
+    .unwrap();
+    let ((), ()) = tokio::join!(
+        async {
+            client.sync_tip_graph(&behind.listing).await.unwrap();
+            let caught_up = client
+                .catch_up(&behind.listing, scope, QUOTA)
+                .await
+                .unwrap();
+            assert!(!caught_up.behind);
+            client.close().await.unwrap();
+        },
+        serve(server, &stranger)
+    );
+    assert_eq!(
+        awaiting(&behind.listing).await,
+        vec![(
+            checkpoint_id(&behind.checkpoint),
+            rocky_core::ClearsBy::Application
+        )],
+        "the gap is still open"
+    );
+    let again = offered(&behind.signer, lineage, &keys[2], scope).await;
+    behind.listing.begin_rebootstrap(again).await.unwrap();
 }

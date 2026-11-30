@@ -32,6 +32,15 @@ pub(in crate::replica) struct UnlistedGate {
     arrivals: u64,
 }
 
+impl UnlistedGate {
+    pub(in crate::replica) fn listing(lists: bool) -> Self {
+        Self {
+            lists,
+            ..Self::default()
+        }
+    }
+}
+
 pub(in crate::replica) enum InstallGate {
     Allowed,
     HeldBack,
@@ -97,7 +106,13 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(in crate::replica) fn release_unlisted(&mut self, scope: ResourceScope) {
         if let Some(held) = self.unlisted.held.get_mut(&scope) {
-            held.retain(|_, held| held.repair);
+            let approved = &mut self.unlisted.approved;
+            held.retain(|id, held| {
+                if !held.repair {
+                    approved.remove(id);
+                }
+                held.repair
+            });
             if held.is_empty() {
                 self.unlisted.held.remove(&scope);
             }
@@ -109,7 +124,15 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         checkpoint: Commitment,
     ) {
-        self.unlisted.held.remove(&scope);
+        for id in self
+            .unlisted
+            .held
+            .remove(&scope)
+            .into_iter()
+            .flat_map(|held| held.into_keys())
+        {
+            self.unlisted.approved.remove(&id);
+        }
         self.unlisted.approved.remove(&checkpoint);
         self.readiness.invalidate();
     }
@@ -126,20 +149,41 @@ impl<A: RowApplication> Inner<A> {
             .seal_need(signed.statement.scope)
             .await?
             .filter(|need| need.replay == FrameReplay::Peers);
-        if need.is_some() && !self.repair_clears(signed, false).await? {
+        if need.is_some()
+            && !self.listed_checkpoint(signed)?
+            && !self.repair_clears(signed, false).await?
+        {
             return Ok(InstallGate::NoLongerRepairs);
         }
-        if !holds
-            || !self.unlisted.lists
-            || self.listed_checkpoint(signed)?
-            || self.unlisted.approved.contains(&signed.id()?)
-        {
+        if !self.waits_for_approval(signed, holds).await? {
             return Ok(InstallGate::Allowed);
         }
         if need.is_some() || surface {
             self.hold_unlisted(signed, need.is_some())?;
         }
         Ok(InstallGate::HeldBack)
+    }
+    async fn waits_for_approval(
+        &self,
+        signed: &SignedCheckpoint,
+        holds: bool,
+    ) -> Result<bool, Error> {
+        Ok(holds
+            && self.unlisted.lists
+            && !self.listed_checkpoint(signed)?
+            && !self.approved(signed).await?)
+    }
+    async fn approved(&self, signed: &SignedCheckpoint) -> Result<bool, Error> {
+        Ok(self.unlisted.approved.contains(&signed.id()?) && self.usable(signed, true).await?)
+    }
+    pub(in crate::replica) async fn holds_scope(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        match self.find_scope_id(scope).await? {
+            Some(id) => self.holds_anything(scope, id).await,
+            None => Ok(false),
+        }
     }
     pub(in crate::replica) async fn repairs_seal_need(
         &self,
@@ -241,9 +285,9 @@ impl<A: RowApplication> Inner<A> {
         if !self.repair_clears(signed, true).await? {
             return Ok(UnlistedRepair::Refused);
         }
-        if !self.unlisted.approved.contains(&signed.id()?)
-            && (self.unlisted.lists || !need.listed.is_empty())
-        {
+        let holds = self.holds_scope(scope).await?;
+        let prefers_listed = !need.listed.is_empty() && !self.approved(signed).await?;
+        if prefers_listed || self.waits_for_approval(signed, holds).await? {
             self.hold_unlisted(signed, true)?;
             return Ok(UnlistedRepair::AwaitsApproval);
         }

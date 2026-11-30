@@ -1016,6 +1016,7 @@ mod partial_reads;
 mod readiness;
 mod receipts;
 mod scope_local;
+mod staged_batches;
 mod staged_switches;
 mod wanted;
 

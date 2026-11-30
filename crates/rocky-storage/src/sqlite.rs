@@ -408,7 +408,12 @@ pub struct Connection(
 const WHOLE_TRANSACTIONS_RETRY_BUSY_FILES: std::time::Duration = std::time::Duration::ZERO;
 impl Connection {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::configure(crate::files::connect(path, rusqlite::OpenFlags::default())?)
+        let raw = crate::files::connect(path, rusqlite::OpenFlags::default())?;
+        raw.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            true,
+        )?;
+        Self::configure(raw)
     }
     pub fn open_read_only(path: &Path) -> Result<Self> {
         use rusqlite::OpenFlags;
@@ -838,6 +843,10 @@ impl Connection {
             result.push_back(Row(values));
         }
         drop(rows);
+        #[cfg(any(test, feature = "test-support"))]
+        if statement.reset_status(rusqlite::StatementStatus::RePrepare) > 0 {
+            REPREPARED.with(|reprepared| reprepared.borrow_mut().push(sql.to_owned()));
+        }
         drop(statement);
         Ok((result, raw.changes()))
     }
@@ -874,12 +883,17 @@ pub(crate) fn value(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
 thread_local! {
     static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STATEMENT_TRACE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static REPREPARED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn statements() -> u64 {
     STATEMENTS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_reprepared() -> Vec<String> {
+    REPREPARED.with(|reprepared| reprepared.take())
+}
 #[cfg(any(test, feature = "test-support"))]
 pub fn trace_statements(enabled: bool) -> Vec<String> {
     STATEMENT_TRACE.with(|trace| trace.replace(enabled.then(Vec::new)).unwrap_or_default())
@@ -938,6 +952,37 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(options.join(" "), SHARED);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn a_writer_plans_bound_values_without_compiling_its_statement_again() {
+        let directory = rocky_platform::fs::Scratch::new().await;
+        let path = directory.path().join("analyzed.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .raw()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE logs(scope INTEGER,author BLOB,PRIMARY KEY(scope,author)) WITHOUT ROWID;
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<64)
+                INSERT INTO logs SELECT i%4,randomblob(32) FROM n;
+                ANALYZE",
+            )
+            .unwrap();
+        let lookup = "SELECT author FROM logs WHERE scope=? ORDER BY author LIMIT 1";
+        for scope in 0..4 {
+            writer.rows(lookup, vec![Value::Integer(scope)]).unwrap();
+        }
+        assert_eq!(take_reprepared(), Vec::<String>::new());
+        let reader = Connection::open_read_only(&path).unwrap();
+        for scope in 0..4 {
+            reader.rows(lookup, vec![Value::Integer(scope)]).unwrap();
+        }
+        assert_eq!(
+            take_reprepared(),
+            vec![lookup.to_owned(); 4],
+            "readers keep planning with the bound values"
+        );
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

@@ -171,6 +171,29 @@ pub(in crate::replica) fn add_row(sets: &mut Sets, row: &Commitment, image: &[u8
         .add(ROW_LABEL, &[row.as_slice(), image].concat());
 }
 
+const ROWS_PER_DIGEST_TASK: usize = 512;
+
+pub(in crate::replica) async fn add_rows(
+    sets: &mut Sets,
+    rows: Vec<(Commitment, Vec<u8>)>,
+) -> Result<(), Error> {
+    let mut rows = rows.into_iter();
+    let mut tasks = Vec::new();
+    loop {
+        let chunk: Vec<_> = rows.by_ref().take(ROWS_PER_DIGEST_TASK).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        tasks.push(rocky_platform::task::spawn_blocking(move || {
+            base_sets(&chunk)
+        }));
+    }
+    for task in tasks {
+        sets.merge_rows(&task.await.map_err(|_| Error::Closed)?);
+    }
+    Ok(())
+}
+
 pub(in crate::replica) fn base_sets(rows: &[(Commitment, Vec<u8>)]) -> Sets {
     let mut sets = Sets::new();
     for (row, image) in rows {
@@ -977,6 +1000,74 @@ impl<A: RowApplication> Inner<A> {
 mod tests {
     use super::*;
 
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn rows_digested_in_parallel_tasks_match_one_sequential_digest() {
+        let rows: Vec<_> = (0..ROWS_PER_DIGEST_TASK * 2 + 7)
+            .map(|index| {
+                let index = index as u64;
+                (
+                    rocky_core::commitment("parallel.row", &index.to_le_bytes()),
+                    index.to_be_bytes().to_vec(),
+                )
+            })
+            .collect();
+        let mut staged = base_sets(&rows[..3]);
+        add_rows(&mut staged, rows[3..].to_vec()).await.unwrap();
+        assert!(
+            staged == base_sets(&rows),
+            "every task's rows count once in the merged digest"
+        );
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn random_staged_pages_digest_byte_identically_in_parallel_and_in_sequence() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(0x5eed_d16e57);
+        let boundary_page_sizes = [
+            0,
+            1,
+            ROWS_PER_DIGEST_TASK - 1,
+            ROWS_PER_DIGEST_TASK,
+            ROWS_PER_DIGEST_TASK + 1,
+        ];
+        for case in 0..64u64 {
+            let page_sizes: Vec<usize> = if case < boundary_page_sizes.len() as u64 {
+                vec![boundary_page_sizes[case as usize]]
+            } else {
+                (0..rng.gen_range(1..=16))
+                    .map(|_| rng.gen_range(0..=3 * ROWS_PER_DIGEST_TASK / 2))
+                    .collect()
+            };
+            let pages: Vec<Vec<(Commitment, Vec<u8>)>> = page_sizes
+                .iter()
+                .map(|&size| {
+                    (0..size)
+                        .map(|_| {
+                            let mut row = [0u8; 32];
+                            rng.fill(&mut row);
+                            let mut image = vec![0u8; rng.gen_range(0..=256)];
+                            rng.fill(image.as_mut_slice());
+                            (row, image)
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut staged =
+                base_sets(&pages.iter().flatten().take(5).cloned().collect::<Vec<_>>());
+            staged.tombstones = rng.gen_range(0..5);
+            staged.create(Hash::new(case.to_le_bytes()), case);
+            let mut sequential = staged.clone();
+            for (row, image) in pages.iter().flatten() {
+                add_row(&mut sequential, row, image);
+            }
+            let rows = pages.iter().flatten().cloned().collect();
+            add_rows(&mut staged, rows).await.unwrap();
+            assert_eq!(
+                staged.to_bytes(),
+                sequential.to_bytes(),
+                "case {case}: pages of {page_sizes:?} rows digest differently in parallel"
+            );
+        }
+    }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_stored_image_unpacks_to_the_full_image() {
         let mut ordinals = FieldOrdinals::default();

@@ -240,6 +240,18 @@ impl<A: RowApplication> Inner<A> {
             replay,
         }))
     }
+    pub(in crate::replica) async fn seal_need(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Option<SealRebootstrap>, Error> {
+        let Some(plan) = self.rebootstrap_plan(scope.domain).await? else {
+            return Ok(None);
+        };
+        let Some((_, id)) = plan.scopes.iter().find(|(held, _)| *held == scope) else {
+            return Ok(None);
+        };
+        self.seal_rebootstrap_of(&plan, scope, *id).await
+    }
     async fn linked_cut(
         &self,
         scope: ResourceScope,
@@ -469,14 +481,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn replay_at_seals(&self, scope: ResourceScope, reset: bool) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut need = None;
-        if let Some(plan) = inner.rebootstrap_plan(scope.domain).await?
-            && let Some((_, id)) = plan.scopes.iter().find(|(held, _)| *held == scope)
-        {
-            need = inner.seal_rebootstrap_of(&plan, scope, *id).await?;
-        }
-        let need =
-            need.ok_or_else(|| denied("the scope's base sits at a seal of the followed path"))?;
+        let need = inner
+            .seal_need(scope)
+            .await?
+            .ok_or_else(|| denied("the scope's base sits at a seal of the followed path"))?;
         match need.replay {
             FrameReplay::Never => {
                 return Err(denied("only a listed checkpoint restores this scope"));

@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header FROM (SELECT author,min(sequence) AS sequence FROM secure_operations WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence";
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn snapshot(&self, scope: ResourceScope) -> Result<SecureSnapshot, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -238,10 +240,7 @@ impl<A: RowApplication> Inner<A> {
     async fn due_pending_heads(&self, scope: ResourceScope) -> Result<Vec<Hash>, Error> {
         let heads = collect_rows(
             self.conn
-                .query(
-                    "SELECT o.hash,o.header FROM (SELECT author,min(sequence) AS sequence FROM secure_operations WHERE scope=?1 AND status='pending' GROUP BY author) h JOIN secure_operations o ON o.scope=?1 AND o.author=h.author AND o.sequence=h.sequence",
-                    [encode(&scope)?],
-                )
+                .query(EARLIEST_PENDING_PER_AUTHOR, [encode(&scope)?])
                 .await?,
         )
         .await?;

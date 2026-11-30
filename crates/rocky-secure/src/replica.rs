@@ -55,6 +55,8 @@ mod holdings;
 mod identity;
 mod incoming;
 mod intents;
+#[cfg(test)]
+pub(crate) use intents::LATEST_APPLIED_PER_AUTHOR;
 mod keys;
 mod lanes;
 pub use lanes::{LaneAlerts, PeerRegression, StoreSuperseded};
@@ -75,6 +77,8 @@ pub(crate) mod publication;
 mod quarantine;
 mod queries;
 mod reads;
+#[cfg(test)]
+pub(crate) use reads::EARLIEST_PENDING_PER_AUTHOR;
 mod rebuild;
 mod recovery;
 mod removal;

@@ -1355,3 +1355,130 @@ async fn replayed_prefix_cost() {
             / 1e6,
     );
 }
+
+async fn operations_schema() -> Vec<String> {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let replica = EncryptedReplica::open(
+        dir.path().join("schema.db"),
+        f.app(),
+        f.config(&PrivateKey::new(), f.full(), &[f.public]),
+    )
+    .await
+    .unwrap();
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    rows(
+        &inner.conn,
+        "SELECT sql FROM sqlite_schema WHERE tbl_name='secure_operations' AND type IN ('table','index') AND sql IS NOT NULL ORDER BY type='index'",
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Text(sql)] => sql.clone(),
+        other => panic!("schema row {other:?}"),
+    })
+    .collect()
+}
+
+const STATUSES: [&str; 4] = ["applied", "pending", "held", "abandoned"];
+
+fn operations_with_history(schema: &[String], per_author: i64) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in schema {
+        db.execute_batch(sql).unwrap();
+    }
+    let mut insert = db
+        .prepare("INSERT INTO secure_operations VALUES(?,?,?,?,?,x'',?,x'')")
+        .unwrap();
+    for scope in [1u8, 2] {
+        for author in 1u8..=5 {
+            for sequence in 0..per_author {
+                let tail = per_author - 1 - sequence;
+                let mixed = STATUSES[usize::try_from(
+                    (sequence * 7 + i64::from(author) * 3 + i64::from(scope)) % 11,
+                )
+                .unwrap()
+                    % STATUSES.len()];
+                let status = match author {
+                    5 if sequence % 2 == 0 => "held",
+                    5 => "abandoned",
+                    4 if tail < 3 => "pending",
+                    _ if tail < 3 => mixed,
+                    _ if mixed == "pending" => "applied",
+                    _ => mixed,
+                };
+                let hash = [scope, author, (sequence >> 8) as u8, sequence as u8];
+                insert
+                    .execute(rusqlite::params![
+                        hash.to_vec(),
+                        vec![author],
+                        vec![scope],
+                        sequence,
+                        hash.to_vec(),
+                        status
+                    ])
+                    .unwrap();
+            }
+        }
+    }
+    drop(insert);
+    db
+}
+
+fn heads(db: &rusqlite::Connection, sql: &str, scope: u8) -> (BTreeSet<Vec<u8>>, i32) {
+    let mut statement = db.prepare(sql).unwrap();
+    statement.reset_status(rusqlite::StatementStatus::VmStep);
+    let heads = statement
+        .query_map([vec![scope]], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (
+        heads,
+        statement.get_status(rusqlite::StatementStatus::VmStep),
+    )
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn per_author_head_queries_match_a_full_scan_and_cost_the_same_at_any_history() {
+    const SCANNED_APPLIED: &str = "SELECT o.hash,o.header FROM secure_operations o WHERE o.scope=? AND o.status='applied' AND o.sequence=(SELECT MAX(sequence) FROM secure_operations WHERE scope=o.scope AND author=o.author AND status='applied')";
+    const SCANNED_PENDING: &str = "SELECT o.hash,o.header FROM secure_operations o WHERE o.scope=?1 AND o.status='pending' AND o.sequence=(SELECT MIN(sequence) FROM secure_operations WHERE scope=o.scope AND author=o.author AND status='pending')";
+    let schema = operations_schema().await;
+    let queries = [
+        (crate::replica::LATEST_APPLIED_PER_AUTHOR, SCANNED_APPLIED),
+        (crate::replica::EARLIEST_PENDING_PER_AUTHOR, SCANNED_PENDING),
+    ];
+    let mut steps = Vec::new();
+    for per_author in [4, 40, 400] {
+        let db = operations_with_history(&schema, per_author);
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            for (query, scanned) in queries {
+                for scope in [1, 2, 3] {
+                    let (found, cost) = heads(&db, query, scope);
+                    assert_eq!(
+                        found,
+                        heads(&db, scanned, scope).0,
+                        "{query} at {per_author} operations per author, analyzed {analyzed}"
+                    );
+                    if per_author > 4 && scope == 1 {
+                        steps.push((query, analyzed, per_author, cost));
+                    }
+                }
+            }
+        }
+    }
+    for (query, analyzed, per_author, cost) in &steps {
+        let (.., shorter) = steps
+            .iter()
+            .find(|(other, again, length, _)| other == query && again == analyzed && *length == 40)
+            .unwrap();
+        assert!(
+            *cost <= shorter + 64,
+            "{query} costs {cost} VM steps at {per_author} operations per author against {shorter} at 40 (analyzed {analyzed}): it reads the history, not one head per author"
+        );
+    }
+}

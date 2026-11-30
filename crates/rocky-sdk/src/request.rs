@@ -84,7 +84,7 @@ pub(crate) enum Request {
     NextPartition(String, Reply<crate::CreatedPartition>),
     DeviceCredential(Reply<crate::extension::DeviceCredential>),
     SignExtension(Vec<u8>, Reply<rocky_credentials::Signature>),
-    ApproveCheckpoint(String, Reply<()>),
+    ApproveCheckpoint(crate::CheckpointId, Reply<()>),
 }
 impl Request {
     pub(crate) fn allowed_after_logout(&self) -> bool {

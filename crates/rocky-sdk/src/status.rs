@@ -1,5 +1,7 @@
 use crate::Timestamp;
-pub use rocky_core::{BlockerKind, ClearsBy, FrameReplay, WaitReason};
+pub use rocky_core::{
+    BlockerKind, CheckpointId, ClearsBy, FrameReplay, InvalidCheckpointId, WaitReason,
+};
 
 /// Data that cannot be read yet, and what clears it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

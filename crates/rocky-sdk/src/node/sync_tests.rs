@@ -1,5 +1,6 @@
 use rocky_credentials::testing::MemoryKeys;
 mod bootstrap_intent;
+mod listing;
 mod state_advice;
 mod status;
 use super::*;

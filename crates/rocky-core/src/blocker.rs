@@ -1,4 +1,4 @@
-use crate::{ResourceScope, Scope, commitment};
+use crate::{Commitment, ResourceScope, Scope, commitment};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -10,8 +10,62 @@ pub struct Blocker {
     pub since: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CheckpointId(Commitment);
+impl From<Commitment> for CheckpointId {
+    fn from(id: Commitment) -> Self {
+        Self(id)
+    }
+}
+impl From<CheckpointId> for Commitment {
+    fn from(id: CheckpointId) -> Self {
+        id.0
+    }
+}
+impl fmt::Display for CheckpointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCheckpointId;
+impl fmt::Display for InvalidCheckpointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a checkpoint id is 64 hexadecimal digits")
+    }
+}
+impl std::error::Error for InvalidCheckpointId {}
+impl std::str::FromStr for CheckpointId {
+    type Err = InvalidCheckpointId;
+    fn from_str(text: &str) -> Result<Self, InvalidCheckpointId> {
+        let digits = text.as_bytes();
+        if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(InvalidCheckpointId);
+        }
+        let mut id = [0; 32];
+        for (byte, pair) in id.iter_mut().zip(digits.chunks(2)) {
+            let pair = std::str::from_utf8(pair).map_err(|_| InvalidCheckpointId)?;
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| InvalidCheckpointId)?;
+        }
+        Ok(Self(id))
+    }
+}
+impl Serialize for CheckpointId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<'de> Deserialize<'de> for CheckpointId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BlockerKind {
     BootstrapMarker,
     SyncRequest {
@@ -30,7 +84,7 @@ pub enum BlockerKind {
     },
     UnlistedCheckpoint {
         seal: Option<String>,
-        checkpoint: String,
+        checkpoint: CheckpointId,
         signer: String,
     },
     RestorationGuard,
@@ -159,8 +213,7 @@ impl fmt::Display for Blocker {
             BlockerKind::UnlistedCheckpoint {
                 checkpoint, signer, ..
             } => format!(
-                "waits for approval to restore from checkpoint {} of {}, which no admin listed",
-                checkpoint.get(..12).unwrap_or(checkpoint),
+                "waits for approval to restore from checkpoint {checkpoint} of {}, which no admin listed",
                 signer.get(..12).unwrap_or(signer)
             ),
             BlockerKind::RestorationGuard => "restoration guard".into(),
@@ -221,4 +274,32 @@ pub fn describe_blockers(blockers: &[Blocker]) -> String {
         blockers.len(),
         list.join("; ")
     )
+}
+
+#[cfg(test)]
+mod checkpoint_id_tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_checkpoint_id_round_trips_as_lowercase_hex_and_parses_any_case() {
+        let id = CheckpointId::from([0xab; 32]);
+        assert_eq!(id.to_string(), "ab".repeat(32));
+        assert_eq!("AB".repeat(32).parse::<CheckpointId>(), Ok(id));
+        assert_eq!(
+            serde_json::from_str::<CheckpointId>(&serde_json::to_string(&id).unwrap()).unwrap(),
+            id
+        );
+        for bad in [
+            "ab".repeat(31),
+            "+b".repeat(32),
+            "zz".repeat(32),
+            "ab".repeat(33),
+        ] {
+            assert_eq!(
+                bad.parse::<CheckpointId>(),
+                Err(InvalidCheckpointId),
+                "{bad}"
+            );
+        }
+    }
 }

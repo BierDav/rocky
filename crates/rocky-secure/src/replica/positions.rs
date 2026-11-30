@@ -211,6 +211,17 @@ impl Runs {
         }
         self.0.insert(start, end);
     }
+    fn union(mut intervals: Vec<(u64, u64)>) -> Self {
+        intervals.sort_unstable();
+        let mut merged = Vec::<(u64, u64)>::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match merged.last_mut() {
+                Some((_, last)) if last.saturating_add(1) >= start => *last = (*last).max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Self(merged.into_iter().collect())
+    }
     pub(super) fn through(&self, mut next: u64) -> u64 {
         for (&start, &end) in &self.0 {
             if start > next {
@@ -324,6 +335,7 @@ impl<A: RowApplication> Inner<A> {
         #[cfg(test)]
         cache.stats.scans.fetch_add(1, Ordering::Relaxed);
         let mut domains = BTreeMap::<Scope, Vec<PositionRange>>::new();
+        let mut decoded = BTreeMap::<Vec<u8>, ResourceScope>::new();
         for row in rows(
             &self.conn,
             "SELECT scope,author,kind,pending,start,end FROM secure_position_ranges",
@@ -341,7 +353,14 @@ impl<A: RowApplication> Inner<A> {
             else {
                 return Err(Error::Corrupt("position range".into()));
             };
-            let scope: ResourceScope = decode(scope)?;
+            let scope = match decoded.get(scope.as_slice()) {
+                Some(scope) => *scope,
+                None => {
+                    let fresh: ResourceScope = decode(scope)?;
+                    decoded.insert(scope.clone(), fresh);
+                    fresh
+                }
+            };
             let (start, end) = interval(*start, *end)?;
             domains
                 .entry(scope.domain)
@@ -384,7 +403,7 @@ impl<A: RowApplication> Inner<A> {
         let custody = self.custody_scopes(now()?)?;
         let scopes = self.readiness_scopes(domain).await?;
         let based = self.base_frontiers(domain, &scopes, &custody).await?;
-        let mut accounted = BTreeMap::<WriterId, Runs>::new();
+        let mut accounted = BTreeMap::<WriterId, Vec<(u64, u64)>>::new();
         for range in self.position_ranges(domain).await?.iter() {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
@@ -394,9 +413,12 @@ impl<A: RowApplication> Inner<A> {
                     _ => continue,
                 }
             }
-            accounted.entry(author).or_default().insert(start, end);
+            accounted.entry(author).or_default().push((start, end));
         }
-        Ok(accounted)
+        Ok(accounted
+            .into_iter()
+            .map(|(author, intervals)| (author, Runs::union(intervals)))
+            .collect())
     }
     pub(super) async fn held_positions(
         &self,
@@ -406,7 +428,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Positions, Error> {
         let ready: BTreeSet<_> = scopes.iter().map(|(scope, _)| *scope).collect();
         let based = self.base_frontiers(domain, scopes, held_scopes).await?;
-        let mut held = BTreeMap::<WriterId, Runs>::new();
+        let mut held = BTreeMap::<WriterId, Vec<(u64, u64)>>::new();
         let mut last = BTreeMap::<(ResourceScope, WriterId), u64>::new();
         for range in self.position_ranges(domain).await?.iter() {
             let (scope, author, start, mut end) =
@@ -420,13 +442,17 @@ impl<A: RowApplication> Inner<A> {
                     _ => continue,
                 }
             }
-            held.entry(author).or_default().insert(start, end);
+            held.entry(author).or_default().push((start, end));
             if range.kind != 2 && ready.contains(&scope) {
                 last.entry((scope, author))
                     .and_modify(|n| *n = (*n).max(end))
                     .or_insert(end);
             }
         }
+        let held: BTreeMap<WriterId, Runs> = held
+            .into_iter()
+            .map(|(author, intervals)| (author, Runs::union(intervals)))
+            .collect();
         let result = (held, last);
         #[cfg(test)]
         {
@@ -904,5 +930,39 @@ mod conflict_tests {
             [(0, 1)],
             "OR IGNORE overrides the trigger's INSERT OR REPLACE and leaves the ranges unmerged"
         );
+    }
+}
+
+#[cfg(test)]
+mod runs_tests {
+    use super::Runs;
+
+    #[test]
+    fn a_union_of_intervals_holds_what_inserting_them_one_by_one_holds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..500 {
+            let intervals: Vec<(u64, u64)> = (0..next(40))
+                .map(|_| {
+                    let start = next(120);
+                    (start, start + next(6))
+                })
+                .chain((round % 3 == 0).then_some((u64::MAX - 1, u64::MAX)))
+                .collect();
+            let mut inserted = Runs::default();
+            for (start, end) in &intervals {
+                inserted.insert(*start, *end);
+            }
+            assert_eq!(
+                Runs::union(intervals.clone()),
+                inserted,
+                "round {round}: {intervals:?}"
+            );
+        }
     }
 }

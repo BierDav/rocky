@@ -129,6 +129,17 @@ pub(super) struct GraphCache {
     pub(super) paths: HashMap<(Scope, TipId), Vec<SignedSeal>>,
     pub(super) table_introductions:
         HashMap<(Scope, TipId), Arc<super::compaction::TableIntroductions>>,
+    pub(super) removing: HashMap<RemovingContext, Option<usize>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct RemovingContext {
+    pub(super) domain: Scope,
+    pub(super) tip: TipId,
+    pub(super) followed: bool,
+    pub(super) manifest: Commitment,
+    pub(super) catalog: usize,
+    pub(super) graph: [usize; 2],
 }
 
 struct WritableContext {

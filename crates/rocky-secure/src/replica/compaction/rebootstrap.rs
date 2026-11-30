@@ -98,6 +98,38 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
     ) -> Result<Option<usize>, Error> {
         let graph = self.graph_for(domain)?;
+        let context = super::super::tips::RemovingContext {
+            domain,
+            tip: self.workspace.tip,
+            followed: self.workspace.followed.as_ref().map(|(scope, _)| *scope) == Some(domain),
+            manifest: self.manifest,
+            catalog: self.catalog.len(),
+            graph: [graph.seals.len(), graph.openings.len()],
+        };
+        let cache = || {
+            self.graph_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let cached = cache().removing.get(&context).copied();
+        if let Some(removing) = cached {
+            #[cfg(test)]
+            assert_eq!(
+                removing,
+                self.find_last_removing_seal(domain, graph)?,
+                "the remembered field-removing seal matches the followed path"
+            );
+            return Ok(removing);
+        }
+        let removing = self.find_last_removing_seal(domain, graph)?;
+        cache().removing.insert(context, removing);
+        Ok(removing)
+    }
+    fn find_last_removing_seal(
+        &self,
+        domain: Scope,
+        graph: &rocky_credentials::TipGraph,
+    ) -> Result<Option<usize>, Error> {
         let path = self.path_seals(domain)?;
         let mut removing = None;
         for (index, seal) in path.iter().enumerate() {

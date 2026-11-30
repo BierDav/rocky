@@ -228,6 +228,149 @@ impl Runs {
     }
 }
 
+pub(super) struct PositionRange {
+    scope: ResourceScope,
+    author: WriterId,
+    kind: i64,
+    pending: bool,
+    start: u64,
+    end: u64,
+}
+type DomainRanges = BTreeMap<Scope, Arc<[PositionRange]>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RangeMark {
+    writes: u64,
+    data_version: i64,
+    schema_version: i64,
+}
+
+pub(super) struct PositionRangeCache {
+    writes: Arc<crate::sqlite::Writes>,
+    table: String,
+    cached: std::sync::Mutex<Option<(RangeMark, Arc<DomainRanges>)>>,
+    #[cfg(test)]
+    pub(super) stats: RangeCacheStats,
+}
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RangeCacheStats {
+    pub(super) hits: AtomicU64,
+    pub(super) scans: AtomicU64,
+    pub(super) kept: AtomicU64,
+}
+impl PositionRangeCache {
+    pub(super) fn new(conn: &ScopedConnection) -> Result<Self, Error> {
+        let table = conn
+            .names()
+            .physical("secure_position_ranges")
+            .unwrap_or("secure_position_ranges")
+            .to_owned();
+        Ok(Self {
+            writes: conn.connection().watch_writes([(table.clone(), true)])?,
+            table,
+            cached: Default::default(),
+            #[cfg(test)]
+            stats: Default::default(),
+        })
+    }
+    fn cached(&self) -> std::sync::MutexGuard<'_, Option<(RangeMark, Arc<DomainRanges>)>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    async fn mark(&self, conn: &ScopedConnection) -> Result<RangeMark, Error> {
+        let writes = self.writes.table_count(&self.table);
+        let row = rows(
+            conn,
+            "SELECT d.data_version,s.schema_version FROM pragma_data_version d,pragma_schema_version s",
+        )
+        .await?;
+        let [
+            SqlValue::Integer(data_version),
+            SqlValue::Integer(schema_version),
+        ] = row.first().map(Vec::as_slice).unwrap_or_default()
+        else {
+            return Err(Error::Corrupt("database versions".into()));
+        };
+        Ok(RangeMark {
+            writes,
+            data_version: *data_version,
+            schema_version: *schema_version,
+        })
+    }
+}
+
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn position_ranges(
+        &self,
+        domain: Scope,
+    ) -> Result<Arc<[PositionRange]>, Error> {
+        let cache = &self.position_ranges;
+        let before = cache.mark(&self.conn).await?;
+        let of = |domains: &DomainRanges| {
+            domains
+                .get(&domain)
+                .cloned()
+                .unwrap_or_else(|| Arc::new([]))
+        };
+        if let Some((mark, domains)) = cache.cached().as_ref()
+            && *mark == before
+        {
+            #[cfg(test)]
+            cache.stats.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(of(domains));
+        }
+        #[cfg(test)]
+        cache.stats.scans.fetch_add(1, Ordering::Relaxed);
+        let mut domains = BTreeMap::<Scope, Vec<PositionRange>>::new();
+        for row in rows(
+            &self.conn,
+            "SELECT scope,author,kind,pending,start,end FROM secure_position_ranges",
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(scope),
+                SqlValue::Blob(author),
+                SqlValue::Integer(kind),
+                SqlValue::Integer(pending),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] = row.as_slice()
+            else {
+                return Err(Error::Corrupt("position range".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            let (start, end) = interval(*start, *end)?;
+            domains
+                .entry(scope.domain)
+                .or_default()
+                .push(PositionRange {
+                    scope,
+                    author: stored_writer(author)?,
+                    kind: *kind,
+                    pending: *pending != 0,
+                    start,
+                    end,
+                });
+        }
+        let domains: Arc<DomainRanges> = Arc::new(
+            domains
+                .into_iter()
+                .map(|(domain, ranges)| (domain, ranges.into()))
+                .collect(),
+        );
+        let ranges = of(&domains);
+        if self.conn.is_autocommit()? && cache.mark(&self.conn).await? == before {
+            #[cfg(test)]
+            cache.stats.kept.fetch_add(1, Ordering::Relaxed);
+            *cache.cached() = Some((before, domains));
+        }
+        Ok(ranges)
+    }
+}
+
 type Positions = (
     BTreeMap<WriterId, Runs>,
     BTreeMap<(ResourceScope, WriterId), u64>,
@@ -242,29 +385,10 @@ impl<A: RowApplication> Inner<A> {
         let scopes = self.readiness_scopes(domain).await?;
         let based = self.base_frontiers(domain, &scopes, &custody).await?;
         let mut accounted = BTreeMap::<WriterId, Runs>::new();
-        for row in rows(
-            &self.conn,
-            "SELECT scope,author,kind,start,end FROM secure_position_ranges",
-        )
-        .await?
-        {
-            let [
-                SqlValue::Blob(scope),
-                SqlValue::Blob(author),
-                SqlValue::Integer(kind),
-                SqlValue::Integer(start),
-                SqlValue::Integer(end),
-            ] = row.as_slice()
-            else {
-                return Err(Error::Corrupt("position range".into()));
-            };
-            let scope: ResourceScope = decode(scope)?;
-            if scope.domain != domain {
-                continue;
-            }
-            let author = stored_writer(author)?;
-            let (start, mut end) = interval(*start, *end)?;
-            if *kind == 2 && custody.contains(&scope) {
+        for range in self.position_ranges(domain).await?.iter() {
+            let (scope, author, start, mut end) =
+                (range.scope, range.author, range.start, range.end);
+            if range.kind == 2 && custody.contains(&scope) {
                 match based.get(&(scope, author)) {
                     Some(covered) if *covered >= start => end = end.min(*covered),
                     _ => continue,
@@ -284,39 +408,20 @@ impl<A: RowApplication> Inner<A> {
         let based = self.base_frontiers(domain, scopes, held_scopes).await?;
         let mut held = BTreeMap::<WriterId, Runs>::new();
         let mut last = BTreeMap::<(ResourceScope, WriterId), u64>::new();
-        for row in rows(
-            &self.conn,
-            "SELECT scope,author,kind,pending,start,end FROM secure_position_ranges",
-        )
-        .await?
-        {
-            let [
-                SqlValue::Blob(scope),
-                SqlValue::Blob(author),
-                SqlValue::Integer(kind),
-                SqlValue::Integer(pending),
-                SqlValue::Integer(start),
-                SqlValue::Integer(end),
-            ] = row.as_slice()
-            else {
-                return Err(Error::Corrupt("position range".into()));
-            };
-            let scope: ResourceScope = decode(scope)?;
-            if scope.domain != domain
-                || (*pending != 0 && ready.contains(&scope) && self.has_scope_key(scope))
-            {
+        for range in self.position_ranges(domain).await?.iter() {
+            let (scope, author, start, mut end) =
+                (range.scope, range.author, range.start, range.end);
+            if range.pending && ready.contains(&scope) && self.has_scope_key(scope) {
                 continue;
             }
-            let author = stored_writer(author)?;
-            let (start, mut end) = interval(*start, *end)?;
-            if *kind == 2 && held_scopes.contains(&scope) && ready.contains(&scope) {
+            if range.kind == 2 && held_scopes.contains(&scope) && ready.contains(&scope) {
                 match based.get(&(scope, author)) {
                     Some(covered) if *covered >= start => end = end.min(*covered),
                     _ => continue,
                 }
             }
             held.entry(author).or_default().insert(start, end);
-            if *kind != 2 && ready.contains(&scope) {
+            if range.kind != 2 && ready.contains(&scope) {
                 last.entry((scope, author))
                     .and_modify(|n| *n = (*n).max(end))
                     .or_insert(end);
@@ -603,7 +708,61 @@ impl Drop for OracleTimer<'_> {
 }
 
 #[cfg(test)]
+pub(crate) type RangeRow = (ResourceScope, WriterId, i64, bool, u64, u64);
+#[cfg(test)]
 impl<A: RowApplication> Inner<A> {
+    pub(crate) async fn position_ranges_for_test(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<RangeRow>, Error> {
+        Ok(self
+            .position_ranges(domain)
+            .await?
+            .iter()
+            .map(|r| (r.scope, r.author, r.kind, r.pending, r.start, r.end))
+            .collect())
+    }
+    pub(crate) async fn scanned_position_ranges_for_test(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<RangeRow>, Error> {
+        let mut ranges = Vec::new();
+        for row in rows(
+            &self.conn,
+            "SELECT scope,author,kind,pending,start,end FROM secure_position_ranges",
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(scope),
+                SqlValue::Blob(author),
+                SqlValue::Integer(kind),
+                SqlValue::Integer(pending),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] = row.as_slice()
+            else {
+                return Err(Error::Corrupt("position range".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if scope.domain == domain {
+                let (start, end) = interval(*start, *end)?;
+                ranges.push((
+                    scope,
+                    stored_writer(author)?,
+                    *kind,
+                    *pending != 0,
+                    start,
+                    end,
+                ));
+            }
+        }
+        Ok(ranges)
+    }
+    pub(crate) fn position_range_cache_for_test(&self) -> [u64; 3] {
+        let stats = &self.position_ranges.stats;
+        [&stats.hits, &stats.scans, &stats.kept].map(|count| count.load(Ordering::Relaxed))
+    }
     pub(crate) async fn audit_positions_for_test(&self) -> Result<(), Error> {
         self.audit_positions().await
     }

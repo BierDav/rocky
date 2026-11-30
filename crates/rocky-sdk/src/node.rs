@@ -47,7 +47,7 @@ use rocky_core::{ResourceScope, TypedRows, commitment};
 use rocky_credentials::{IdentityEnrollment, IdentityReply};
 use rocky_secure::{
     CredentialChain, EncryptedReplica, Error, KeyMaterial, PrivateKey, PublicKey, RevocationSet,
-    SecureSql, SqlOptions, secure_node_id,
+    SecureSql, SqlOptions, network::link::LinkEnded, secure_node_id,
 };
 use serde::{Deserialize, Serialize};
 pub(crate) use shared::{SettingsCell, SettingsGuard, Shared};
@@ -2061,9 +2061,12 @@ impl Node {
                         | std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::ConnectionReset
                 ),
-                Some(rocky_secure::Error::Rejected(reason)) => reason.starts_with("link ended"),
                 Some(rocky_secure::Error::Application(cause)) => {
                     cause.is::<rocky_secure::network::link::AuthorityChanged>()
+                        || matches!(
+                            cause.downcast_ref::<LinkEnded>(),
+                            Some(LinkEnded::Link | LinkEnded::BeforeReconcileFinish)
+                        )
                 }
                 _ => false,
             });
@@ -2354,7 +2357,8 @@ fn renewal_cannot_repair(error: &Failure) -> bool {
     match error.downcast_ref::<Error>() {
         Some(Error::Io(_)) => true,
         Some(Error::Application(cause))
-            if cause.is::<rocky_secure::network::CheckpointSuperseded>() =>
+            if cause.is::<rocky_secure::network::CheckpointSuperseded>()
+                || cause.is::<LinkEnded>() =>
         {
             true
         }
@@ -2433,6 +2437,11 @@ fn storage_error(error: &Error, detail: String) -> crate::Error {
     let kind = match error {
         Error::Application(cause) if cause.is::<rocky_secure::StoreSuperseded>() => {
             Kind::StoreSuperseded
+        }
+        Error::Application(cause)
+            if cause.is::<LinkEnded>() || cause.is::<rocky_secure::network::MissingOperation>() =>
+        {
+            Kind::Rejected
         }
         Error::Application(cause) => return typed_cause(cause.as_ref(), detail),
         Error::Rejected(_) | Error::Protocol(_) => Kind::Rejected,

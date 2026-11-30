@@ -59,7 +59,6 @@ impl std::fmt::Display for Revoked {
 }
 impl std::error::Error for Revoked {}
 const AUTHENTICATION_FAILED: &str = "link authentication failed";
-pub(crate) const MISSING_OPERATION: &str = "missing stored operation";
 
 #[derive(Serialize, Deserialize)]
 struct Hello {
@@ -108,6 +107,15 @@ impl std::fmt::Display for CheckpointPageUnavailable {
     }
 }
 impl std::error::Error for CheckpointPageUnavailable {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingOperation;
+impl std::fmt::Display for MissingOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("missing stored operation")
+    }
+}
+impl std::error::Error for MissingOperation {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointSourceChanged;
@@ -160,11 +168,6 @@ impl RequestRefusal {
             Error::Quota { .. } | Error::TooLarge { .. } | Error::Backpressure => Self::OverBudget,
             Error::Conflict | Error::Incompatible(_) => Self::WrongTip,
             Error::Protocol(_) | Error::Corrupt(_) => Self::Malformed,
-            Error::Rejected(reason)
-                if reason.starts_with("link ended") || reason == MISSING_OPERATION =>
-            {
-                Self::Unavailable
-            }
             Error::Rejected(reason) if reason.contains("quota") || reason.contains("budget") => {
                 Self::OverBudget
             }
@@ -886,22 +889,57 @@ mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-    fn a_request_whose_link_ended_or_operation_is_missing_is_unavailable_not_not_permitted() {
+    fn every_transient_serving_error_is_typed_and_refused_as_unavailable() {
+        use link::LinkEnded;
+        let link_ends = [
+            LinkEnded::Link,
+            LinkEnded::BeforeReconcileFinish,
+            LinkEnded::Writer,
+            LinkEnded::LaneWriter,
+        ];
+        let transient = link_ends.into_iter().map(link::ended).chain([
+            Error::Application(Box::new(MissingOperation)),
+            Error::Application(Box::new(CheckpointPageUnavailable)),
+            Error::Application(Box::new(CheckpointSourceChanged)),
+            Error::Application(Box::new(CheckpointSuperseded("no checkpoint to transfer"))),
+            link::timed_out("request lifetime timeout"),
+        ]);
+        for error in transient {
+            assert_eq!(
+                RequestRefusal::of(&error),
+                RequestRefusal::Unavailable,
+                "{error} is retried, not refused"
+            );
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_link_end_keeps_its_text_but_not_its_classification_by_text() {
+        let ended = link::ended(link::LinkEnded::Link);
+        assert_eq!(
+            ended.to_string(),
+            "application rejected request: link ended"
+        );
+        assert_eq!(
+            RequestRefusal::of(&denied("link ended")),
+            RequestRefusal::NotPermitted,
+            "only the type marks a link end as transient"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn permission_and_authentication_refusals_stay_not_permitted() {
         for reason in [
-            "link ended",
-            "link ended before reconcile finish",
-            MISSING_OPERATION,
+            AUTHENTICATION_FAILED,
+            PEER_REVOKED,
+            "acknowledgment right denied",
         ] {
             assert_eq!(
                 RequestRefusal::of(&denied(reason)),
-                RequestRefusal::Unavailable,
-                "{reason} is retried, not refused"
+                RequestRefusal::NotPermitted,
+                "{reason} stays a permission refusal"
             );
         }
-        assert_eq!(
-            RequestRefusal::of(&denied(AUTHENTICATION_FAILED)),
-            RequestRefusal::NotPermitted
-        );
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -530,10 +530,11 @@ fn corrupt(reason: &str) -> Error {
     Error::Corrupt(format!("admission evidence {reason}"))
 }
 pub(in crate::replica) fn semantic_refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Rejected(_) | Error::Protocol(_) | Error::Incompatible(_)
-    )
+    match error {
+        Error::Rejected(_) | Error::Protocol(_) | Error::Incompatible(_) => true,
+        Error::Application(cause) => cause.is::<crate::network::MissingOperation>(),
+        _ => false,
+    }
 }
 fn signature_of(bytes: &[u8]) -> Result<Signature, Error> {
     let bytes: [u8; 64] = bytes.try_into().map_err(|_| corrupt("signature"))?;

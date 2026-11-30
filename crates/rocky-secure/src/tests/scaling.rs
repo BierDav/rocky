@@ -1385,6 +1385,11 @@ const STATUSES: [&str; 4] = ["applied", "pending", "held", "abandoned"];
 
 fn operations_with_history(schema: &[String], per_author: i64) -> rusqlite::Connection {
     let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )
+    .unwrap();
     for sql in schema {
         db.execute_batch(sql).unwrap();
     }

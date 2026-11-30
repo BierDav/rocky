@@ -10,7 +10,7 @@ Cargo reports from a copy of its own, seeds a 10k and a 200k row fixture with
 seed 1 and syncs them to disk, runs every selected scenario once unrecorded as
 a warm-up, then repeats the selection --repeats times, each scenario in its own
 process on a copy of its fixture. `open_cold` drops the page cache with
-`sudo -n`; --no-drop-caches skips that.
+`sudo -n` (`purge` on macOS); --no-drop-caches skips that.
 
 `rev` checks REV out in a worktree under ~/.cache/rocky-sdk-perf/worktrees/,
 copies this harness into it and builds it there against REV's crates, so base
@@ -61,6 +61,7 @@ MATRIX = (
     ('read', 'large'),
     ('read_import', 'small'),
     ('writes_sustained', 'small'),
+    ('open', 'small'),
     ('open', 'large'),
     ('sync', 'small'),
     ('bootstrap', 'large'),
@@ -75,27 +76,55 @@ def output(*command, cwd=None):
         return ''
 
 
+def linux_cpu():
+    lines = output('lscpu').splitlines()
+    field = lambda name, default: next((line.split(':', 1)[1].strip() for line in lines
+                                        if line.startswith(name)), default)
+    return field('Model name', platform.processor()), field('Hypervisor vendor', 'none')
+
+
+def memory_bytes():
+    meminfo = Path('/proc/meminfo')
+    if meminfo.exists():
+        return next((int(line.split()[1]) * 1024 for line in meminfo.read_text().splitlines()
+                     if line.startswith('MemTotal')), 0)
+    return int(output('sysctl', '-n', 'hw.memsize') or 0)
+
+
+def operating_system():
+    release = Path('/etc/os-release')
+    if release.exists():
+        fields = dict(line.split('=', 1) for line in release.read_text().splitlines() if '=' in line)
+        return fields.get('PRETTY_NAME', '').strip('"')
+    return f"{output('sw_vers', '-productName')} {output('sw_vers', '-productVersion')}".strip()
+
+
+def filesystem_type(work):
+    if sys.platform == 'darwin':
+        mount = output('df', str(work)).splitlines()[-1:]
+        device = mount[0].split()[0] if mount else ''
+        return next((line.split('(', 1)[1].split(',', 1)[0] for line in output('mount').splitlines()
+                     if device and line.startswith(device + ' ')), '')
+    lines = output('df', '--output=fstype', str(work)).splitlines()[-1:]
+    return lines[0] if lines else ''
+
+
 def environment(rev, work):
-    cpu = next((line.split(':', 1)[1].strip() for line in output('lscpu').splitlines()
-                if line.startswith('Model name')), platform.processor())
-    virtualization = next((line.split(':', 1)[1].strip() for line in output('lscpu').splitlines()
-                           if line.startswith('Hypervisor vendor')), 'none')
-    memory = next((int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
-                   if line.startswith('MemTotal')), 0)
-    release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
-                   if '=' in line)
-    filesystem = output('df', '--output=fstype', str(work)).splitlines()[-1:]
+    if sys.platform == 'darwin':
+        cpu, virtualization = output('sysctl', '-n', 'machdep.cpu.brand_string'), 'none'
+    else:
+        cpu, virtualization = linux_cpu()
     return {
         'kind': 'environment',
         'rev': rev,
         'cpu': cpu,
         'cores': os.cpu_count(),
-        'memory_gib': round(memory / 1024 / 1024, 1),
-        'os': release.get('PRETTY_NAME', '').strip('"'),
+        'memory_gib': round(memory_bytes() / 1024 ** 3, 1),
+        'os': operating_system(),
         'kernel': platform.release(),
         'virtualization': virtualization,
         'rustc': output('rustc', '-V', cwd=HERE),
-        'filesystem': filesystem[0] if filesystem else '',
+        'filesystem': filesystem_type(work),
         'load_before': os.getloadavg()[0],
         'date': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
     }

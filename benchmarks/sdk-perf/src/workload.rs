@@ -304,6 +304,18 @@ pub async fn join(
         .await
 }
 
+pub fn read_tree(directory: &Path) -> Result<(), Failure> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            read_tree(&entry.path())?;
+        } else {
+            std::io::copy(&mut std::fs::File::open(entry.path())?, &mut std::io::sink())?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_tree(source: &Path, target: &Path) -> Result<(), Failure> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {

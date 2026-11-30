@@ -40,7 +40,8 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | `read_point`, `read_list_50` | a read by id, or 50 rows of one account through an index, paced every 20 ms: `idle`; `idle_closed` back to back for ops/s; `writer` beside a task committing updates back to back; `import` on a joined device while `sync_now` pulls 10k rows |
 | `sync_import` | `sync_now` plus replay of 10k rows on the joined device, until they are readable, with the `import` reads running |
 | `writes_sustained` | one committed update with 1 or 4 writers back to back; ops/s is commits that finish in the 10 s window |
-| `reopen`, `open_cold` | `open` of the 200k replica, `readable` adds the first point read, `close`; cold drops the page cache first |
+| `reopen`, `open_cold` | `open` of the 10k or 200k replica, `readable` adds the first point read, `close`; cold drops the page cache first |
+| `open_first` | the first `open` of a fresh copy of the fixture, read once into the page cache, so the open audits all history no earlier open marked as checked |
 | `sync_converge` | two Live devices over TCP, 3 measured rounds of 1000 inserts committed back to back on A; `total` until B's observer first reads all, `per_change` commit start to that read |
 | `sync_latency` | inserts on A paced at 20/s; commit schedule to B's first read of the row |
 | `bootstrap` | `join` to the 200k replica with the invitation already issued, `readable` until B counts all rows |

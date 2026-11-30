@@ -1733,15 +1733,23 @@ async fn an_import_asks_for_the_next_page_while_it_stores_the_current_one() {
     );
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn pages_received_before_a_link_ends_are_staged_so_the_import_resumes_after_them() {
-    const ROWS: u16 = 160;
+struct OneAnsweredPull {
+    imported: Result<(), Error>,
+    served_pages: usize,
+    staged_pages: i64,
+    staged: Option<(Option<Commitment>, bool)>,
+    shown: usize,
+}
+
+const ONE_PULL_ROWS: u16 = 160;
+
+async fn import_over_one_answered_pull(stage_fault: bool) -> OneAnsweredPull {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
     let (a, a_credentials) = open(&f, &dir.path().join("a.db"), &a_key).await;
     let name = "n".repeat(200);
-    for index in 0..ROWS {
+    for index in 0..ONE_PULL_ROWS {
         a.author_buffered(handle(index), insert(&f, index, &name), vec![])
             .await
             .unwrap();
@@ -1755,7 +1763,10 @@ async fn pages_received_before_a_link_ends_are_staged_so_the_import_resumes_afte
     )
     .await
     .unwrap();
-    let (imported, ()) = tokio::join!(
+    if stage_fault {
+        b.inject_stage_fault(Stage::Import, 0).await;
+    }
+    let (imported, served_pages) = tokio::join!(
         async {
             let imported = session.bootstrap_scope(&b, f.public, 4096).await;
             drop_like_a_failed_sync(session);
@@ -1763,19 +1774,52 @@ async fn pages_received_before_a_link_ends_are_staged_so_the_import_resumes_afte
         },
         serving.serve_pulls(&a, 1)
     );
-    assert!(imported.is_err(), "{imported:?}");
-    let (_, cursor, complete) = b.rebootstrap_progress(f.public).await.unwrap().unwrap();
+    OneAnsweredPull {
+        imported: imported.map(drop),
+        served_pages,
+        staged_pages: count(&b, "SELECT count(*) FROM secure_rebootstrap_pages").await,
+        staged: b
+            .rebootstrap_progress(f.public)
+            .await
+            .unwrap()
+            .map(|(_, cursor, complete)| (cursor, complete)),
+        shown: all_rows(&f, &b).await.len(),
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pages_received_before_a_link_ends_are_staged_so_the_import_resumes_after_them() {
+    let pull = import_over_one_answered_pull(false).await;
+    assert!(pull.imported.is_err(), "{:?}", pull.imported);
+    let (cursor, complete) = pull.staged.unwrap();
     assert!(!complete, "the first pull must leave pages to fetch");
-    assert!(
-        cursor.is_some(),
-        "the pages of the one answered pull are staged although the link ended before a full batch"
+    assert!(cursor.is_some());
+    assert_eq!(
+        pull.staged_pages,
+        i64::try_from(pull.served_pages).unwrap(),
+        "every page of the one answered pull is staged although the link ended before a full batch"
     );
-    let shown = all_rows(&f, &b).await;
     assert!(
-        !shown.is_empty() && shown.len() < usize::from(ROWS),
+        pull.shown > 0 && pull.shown < usize::from(ONE_PULL_ROWS),
         "{}",
-        shown.len()
+        pull.shown
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_failed_pull_reports_its_own_error_when_staging_its_received_pages_also_fails() {
+    let pull = import_over_one_answered_pull(true).await;
+    assert!(
+        matches!(
+            pull.imported,
+            Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "the retry decision needs the pull's error, not the staging fault: {:?}",
+        pull.imported
+    );
+    assert_eq!(pull.staged, Some((None, false)));
+    assert_eq!(pull.staged_pages, 0);
+    assert_eq!(pull.shown, 0);
 }
 
 fn drop_like_a_failed_sync(session: NativeSession) {

@@ -43,7 +43,11 @@ impl SplitMix {
 }
 
 pub fn schema() -> Result<Schema, rocky_sdk::Error> {
-    let entries = Table::replayed("entries")
+    Schema::builder("sdkperf", 1).table(entries()).build()
+}
+
+pub fn entries() -> Table {
+    Table::replayed("entries")
         .column(Column::new("account", Affinity::Integer).required())
         .column(Column::new("booked", Affinity::Integer).required())
         .column(Column::new("amount", Affinity::Integer).required())
@@ -52,8 +56,7 @@ pub fn schema() -> Result<Schema, rocky_sdk::Error> {
         .column(Column::new("flag", Affinity::Integer).required())
         .column(Column::new("n", Affinity::Integer).required())
         .index(Index::new("entries_by_account", ["account"]).descending("booked"))
-        .index(Index::new("entries_by_n", ["n"]));
-    Schema::builder("sdkperf", 1).table(entries).build()
+        .index(Index::new("entries_by_n", ["n"]))
 }
 
 pub fn row(seed: u64, n: u64) -> [SqlValue; 7] {
@@ -275,11 +278,19 @@ impl Joining {
         directory: &Path,
         mode: SyncMode,
     ) -> Result<Self, Failure> {
+        Self::prepare_with(issuer, directory, mode, &schema()?).await
+    }
+    pub async fn prepare_with(
+        issuer: &Database,
+        directory: &Path,
+        mode: SyncMode,
+        schema: &Schema,
+    ) -> Result<Self, Failure> {
         let invitation = issuer.invite(Invite::new(Access::Full)).await?;
         if directory.exists() {
             std::fs::remove_dir_all(directory)?;
         }
-        let configuration = Configuration::new(directory, &schema()?)?
+        let configuration = Configuration::new(directory, schema)?
             .network(loopback())
             .identity(Arc::new(IdentityKey::generate()))
             .sync(mode);
@@ -298,7 +309,16 @@ pub async fn join(
     directory: &Path,
     mode: SyncMode,
 ) -> Result<Database, Failure> {
-    Joining::prepare(issuer, directory, mode)
+    join_with(issuer, directory, mode, &schema()?).await
+}
+
+pub async fn join_with(
+    issuer: &Database,
+    directory: &Path,
+    mode: SyncMode,
+    schema: &Schema,
+) -> Result<Database, Failure> {
+    Joining::prepare_with(issuer, directory, mode, schema)
         .await?
         .join()
         .await

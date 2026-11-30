@@ -2238,6 +2238,7 @@ impl Settings {
     ) -> Result<Renewed, Failure> {
         let mut failure: Failure = ServiceError::no_route("an issuer", transport).into();
         let mut issuers = self.issuers.clone();
+        issuers.extend(first.filter(|first| !self.issuers.contains(first)));
         issuers.sort_by_key(|issuer| Some(*issuer) != first);
         for issuer in &issuers {
             let addresses = self
@@ -2415,6 +2416,7 @@ impl Settings {
         draft.release_unreadable_keys()?;
         draft.adopt_groups(vault, &renewed.groups)?;
         draft.forget_revoked();
+        draft.regard_as_issuers(&renewed.contacted.into_iter().collect());
         draft.learn_issuers(vault, &renewed.issuers);
         if let Some(access) = &renewed.access {
             draft.access = access.clone();

@@ -182,3 +182,80 @@ async fn a_revoked_admin_cannot_unlink_a_members_device() -> Result<(), Failure>
     );
     Ok(())
 }
+
+async fn titles(device: &Device) -> Result<Vec<String>, Failure> {
+    let rows = device
+        .database
+        .query("SELECT title FROM items ORDER BY title", Vec::new())
+        .await?
+        .collect()
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get("title"))
+        .collect::<Result<_, _>>()?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_moved_devices_unlinks_the_old_one_and_a_member_keeps_syncing()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = wards();
+    let old_path = root.path().join("old");
+    let old = Device::create_with(
+        &old_path,
+        &schema,
+        Some(Network::Owned(hub.connector("old"))),
+    )
+    .await?;
+    let worker = Device::join_with(
+        &root.path().join("worker"),
+        &schema,
+        &old.invite().await,
+        Network::Owned(hub.connector("worker")),
+    )
+    .await?;
+    introduce(&old, &worker).await;
+    old.add(1, "before the move").await;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    assert_eq!(titles(&worker).await?, ["before the move"]);
+    let new = Device::new(
+        crate::common::link(
+            crate::common::configuration(
+                &root.path().join("new"),
+                &schema,
+                None,
+                None,
+                Some(Network::Owned(hub.connector("new"))),
+            ),
+            crate::common::external_identity(&old_path),
+            &old.contact().await,
+            &old.database,
+        )
+        .await?,
+    )?;
+    new.add_peer(&worker.contact().await)
+        .await
+        .map_err(|error| error.to_string())?;
+    new.add(2, "after the link").await;
+    new.sync().await.map_err(|error| error.to_string())?;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    assert_eq!(
+        titles(&worker).await?,
+        ["after the link", "before the move"]
+    );
+    let old_node = device_of(&old).await?;
+    old.close().await;
+    new.database.unlink(old_node).await?;
+    new.add(3, "after the unlink").await;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    new.sync().await.map_err(|error| error.to_string())?;
+    worker.sync().await.map_err(|error| error.to_string())?;
+    assert_eq!(
+        titles(&worker).await?,
+        ["after the link", "after the unlink", "before the move"]
+    );
+    worker.database.renew().await?;
+    Ok(())
+}

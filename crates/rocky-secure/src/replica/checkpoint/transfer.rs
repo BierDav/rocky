@@ -762,7 +762,9 @@ impl<A: RowApplication> Inner<A> {
             || self.context_epoch.load(Ordering::Relaxed) != source.epoch
             || source.writes.table_count(&source.table) != source.version
         {
-            return Err(denied("checkpoint source changed; restart the page"));
+            return Err(Error::Application(Box::new(
+                crate::network::CheckpointSourceChanged,
+            )));
         }
         Ok(())
     }
@@ -1379,6 +1381,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     clock,
                 });
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(changed) = inner.checkpoint_export_change.take() {
+                inner
+                    .conn
+                    .execute("UPDATE secure_checkpoints SET signed=signed", ())
+                    .await?;
+                inner.note_commit().await;
+                let _ = changed.send(());
+                inner.check_export_source(&source)?;
+            }
             #[cfg(test)]
             if let Some((reached, resume)) = inner.checkpoint_export_pause.take() {
                 drop(inner);
@@ -1501,6 +1513,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock(Class::Background)
             .await
             .checkpoint_export_pause = Some((reached, resume));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn change_checkpoint_source_during_next_export(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (changed, observed) = tokio::sync::oneshot::channel();
+        self.inner
+            .lock(Class::Background)
+            .await
+            .checkpoint_export_change = Some(changed);
+        observed
     }
     #[cfg(test)]
     pub(crate) async fn pause_checkpoint_store_for_test(

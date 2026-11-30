@@ -37,7 +37,7 @@ pub(super) struct ReplayRequest {
 pub use audit::AuditReport;
 use p2panda_core::Signature;
 pub use prune::{PruneBlock, PruneReport};
-use rocky_credentials::{LIFETIME_SKEW, MAX_CHAIN_LIFETIME};
+use rocky_credentials::DAY;
 use std::borrow::Cow;
 pub use transfer::{CheckpointPage, PrunedPage, RebootstrapReport};
 #[cfg(test)]
@@ -366,7 +366,10 @@ impl SignedCheckpoint {
     fn within_validity(&self, time: u64) -> u64 {
         time.min(self.credentials.expires().saturating_sub(1))
     }
-    fn expiry_can_be_lifted(&self, time: u64) -> bool {
+    fn expired(&self, time: u64) -> bool {
+        time >= self.credentials.expires()
+    }
+    fn chain_revocations_may_be_pruned(&self, time: u64) -> bool {
         let not_before = self
             .credentials
             .0
@@ -374,8 +377,7 @@ impl SignedCheckpoint {
             .map(|link| link.capability.not_before)
             .max()
             .unwrap_or(0);
-        time >= self.credentials.expires()
-            && time < not_before.saturating_add(MAX_CHAIN_LIFETIME + LIFETIME_SKEW)
+        time / DAY >= rocky_credentials::revocation_expiry_day(not_before)
     }
     fn pinned_authority<'r, A: RowApplication>(
         &self,
@@ -390,8 +392,11 @@ impl SignedCheckpoint {
         if pinning.is_empty() {
             return Ok(None);
         }
+        if self.expired(time) && self.chain_revocations_may_be_pruned(time) {
+            return Ok(None);
+        }
         match inner.standing(&self.credentials)? {
-            super::Standing::Unrevoked if self.expiry_can_be_lifted(time) => Ok(Some((
+            super::Standing::Unrevoked if self.expired(time) => Ok(Some((
                 Cow::Borrowed(revocations),
                 self.within_validity(time),
             ))),

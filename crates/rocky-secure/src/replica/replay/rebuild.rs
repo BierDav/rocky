@@ -1157,6 +1157,7 @@ impl<A: RowApplication> Inner<A> {
                     transaction,
                     members: vec![member],
                     order,
+                    admitted_before_rewind: BTreeSet::new(),
                 }),
             }
         }

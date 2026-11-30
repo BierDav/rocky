@@ -339,6 +339,31 @@ impl SignedCheckpoint {
                 .map_err(credential),
         }
     }
+    fn listed_before_departure<A: RowApplication>(&self, inner: &Inner<A>) -> Result<bool, Error> {
+        if !matches!(
+            inner.standing(&self.credentials)?,
+            super::Standing::Departed { .. }
+        ) {
+            return Ok(false);
+        }
+        let (Some(seal), Some(graph)) = (
+            self.statement.seal,
+            inner.graphs.get(&self.statement.scope.domain),
+        ) else {
+            return Ok(false);
+        };
+        let id = self.id()?;
+        Ok(!graph.revoked.contains(&seal)
+            && graph
+                .checkpoints_at(seal)
+                .map_err(credential)?
+                .iter()
+                .any(|record| {
+                    record.statement.checkpoint == id
+                        && record.statement.signer == self.node
+                        && record.statement.table == self.statement.scope
+                }))
+    }
     pub fn signer(&self) -> PublicKey {
         self.node
     }
@@ -425,14 +450,16 @@ impl SignedCheckpoint {
         {
             return Err(denied("checkpoint partition differs from its keyed scope"));
         }
-        let grants = self.checkpoint_grants(
-            inner,
-            inner.revocations_for(
-                inner.manifest_of_tip(self.statement.tip)?,
-                &inner.config.revocations,
-            )?,
-            time,
+        let revocations = inner.revocations_for(
+            inner.manifest_of_tip(self.statement.tip)?,
+            &inner.config.revocations,
         )?;
+        let listed_before_departure = RevocationSet::default();
+        let revocations = match self.listed_before_departure(inner)? {
+            true => &listed_before_departure,
+            false => revocations,
+        };
+        let grants = self.checkpoint_grants(inner, revocations, time)?;
         if !grants.iter().any(|grant| {
             grant.scope == self.statement.scope
                 && grant.rows == RowSelection::All

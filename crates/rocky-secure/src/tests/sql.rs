@@ -218,6 +218,33 @@ impl Typed {
             .unwrap(),
         ])
     }
+    fn pod_credentials(&self, node: &PrivateKey, lease: std::time::Duration) -> CredentialChain {
+        let database = rocky_credentials::DatabaseContext {
+            publisher: self.publisher.public_key(),
+            scope: self.items.domain,
+        };
+        let admin = PrivateKey::new();
+        let trusted = rocky_credentials::Authority::owner_in(&self.publisher, database)
+            .unwrap()
+            .issue_trusted(admin.public_key(), self.items.domain, now().unwrap())
+            .unwrap();
+        let admin = rocky_credentials::testing::authority(&admin, &CredentialChain(vec![trusted]));
+        let (service, pod) = (PrivateKey::new(), PrivateKey::new());
+        let link = admin
+            .issue_service(
+                service.public_key(),
+                rocky_credentials::Exchange::new().1,
+                rocky_credentials::Granted::explicit(self.full()),
+                crate::tests::validity(),
+            )
+            .unwrap();
+        admin
+            .chain_of(link)
+            .lease(&service, pod.public_key(), now().unwrap(), lease)
+            .unwrap()
+            .certify(&pod, node)
+            .unwrap()
+    }
     fn key(&self, scope: ResourceScope) -> KeyMaterial {
         KeyMaterial::new(
             scope,

@@ -25,7 +25,10 @@ mod chains;
 pub(crate) mod checkpoint;
 mod compaction;
 mod crypto;
-pub use compaction::{CompactReport, CompactionStatus, FrameReplay, SealRebootstrap};
+pub(crate) use compaction::UnlistedRepair;
+pub use compaction::{
+    CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
+};
 #[cfg(any(test, feature = "qualification"))]
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
@@ -434,6 +437,7 @@ pub(super) struct Inner<A> {
     pub(crate) finalization_time: std::time::Duration,
     node_author: Option<identity::NodeAuthor>,
     pub(crate) credential_signer: Option<PrivateKey>,
+    unlisted: compaction::UnlistedGate,
     partitions: BTreeMap<ResourceScope, rocky_core::PartitionTuple>,
     pub(crate) partition_names: BTreeMap<ResourceScope, rocky_core::PartitionName>,
     pub(super) history: Vec<KeyMaterial>,
@@ -1140,6 +1144,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             whole_tables,
             config,
             credential_signer: None,
+            unlisted: Default::default(),
             partitions: BTreeMap::new(),
             partition_names: BTreeMap::new(),
             history,

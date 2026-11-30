@@ -17,7 +17,11 @@ mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
 mod readiness;
 mod rebootstrap;
+mod unlisted;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
+pub use unlisted::UnlistedCandidate;
+pub(in crate::replica) use unlisted::UnlistedGate;
+pub(crate) use unlisted::UnlistedRepair;
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 

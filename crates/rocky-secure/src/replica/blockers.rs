@@ -224,6 +224,20 @@ impl<A: RowApplication> Inner<A> {
                 ),
             );
         }
+        for candidate in self.unlisted_candidates(domain).await? {
+            readiness.add(
+                candidate.scope,
+                blocker(
+                    scope_label(&candidate.scope),
+                    BlockerKind::UnlistedCheckpoint {
+                        seal: candidate.seal.as_ref().map(hex),
+                        checkpoint: hex(&candidate.checkpoint),
+                        signer: candidate.signer.to_hex(),
+                    },
+                    ClearsBy::Application,
+                ),
+            );
+        }
         let mut rederiving = BTreeSet::new();
         for record in rows(
             &self.conn,
@@ -683,6 +697,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+fn hex(bytes: &Commitment) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 fn blocker_domains<A: RowApplication>(inner: &Inner<A>) -> BTreeSet<Scope> {
     let mut domains: BTreeSet<Scope> = inner.graphs.keys().copied().collect();
     if let Some(typed) = &inner.workspace.typed {

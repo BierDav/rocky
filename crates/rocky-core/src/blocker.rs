@@ -28,6 +28,11 @@ pub enum BlockerKind {
         replay: FrameReplay,
         listed: u64,
     },
+    UnlistedCheckpoint {
+        seal: Option<String>,
+        checkpoint: String,
+        signer: String,
+    },
     RestorationGuard,
     LineNode,
     PendingFrames {
@@ -151,6 +156,13 @@ impl fmt::Display for Blocker {
             BlockerKind::SealRebootstrap { replay, listed } => {
                 format!("seal rebootstrap (replay={replay:?}, listed={listed})")
             }
+            BlockerKind::UnlistedCheckpoint {
+                checkpoint, signer, ..
+            } => format!(
+                "waits for approval to restore from checkpoint {} of {}, which no admin listed",
+                checkpoint.get(..12).unwrap_or(checkpoint),
+                signer.get(..12).unwrap_or(signer)
+            ),
             BlockerKind::RestorationGuard => "restoration guard".into(),
             BlockerKind::LineNode => "no node of this identity on the followed line".into(),
             BlockerKind::PendingFrames { reason, count } => {

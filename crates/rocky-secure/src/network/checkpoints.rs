@@ -256,13 +256,13 @@ impl NativeSession {
                 replica.replay_at_seals(scope, true).await?
             }
             FrameReplay::Peers if shared => {
-                return self.import_sealed_on_path(replica, scope).await;
+                return self.import_unlisted(replica, scope).await;
             }
             FrameReplay::Peers | FrameReplay::Never => {}
         }
         Ok(true)
     }
-    async fn import_sealed_on_path<A: RowApplication>(
+    async fn import_unlisted<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
@@ -270,13 +270,22 @@ impl NativeSession {
         let Some(signed) = self.checkpoint_offer(scope).await? else {
             return Ok(true);
         };
-        if !replica.sealed_on_followed_path(&signed).await? {
+        let checkpoint = signed.id()?;
+        if replica.import_failures(scope, checkpoint).await? >= crate::IMPORT_ATTEMPTS
+            || replica.unlisted_repair(&signed).await? != crate::replica::UnlistedRepair::Allowed
+        {
             return Ok(true);
         }
-        Ok(self
-            .import_within(replica, signed, CHECKPOINT_PAGE)
-            .await?
-            .is_some())
+        match self.import_within(replica, signed, CHECKPOINT_PAGE).await {
+            Ok(imported) => Ok(imported.is_some()),
+            Err(error) if super::refuses_candidate(&error) => Ok(true),
+            Err(error) => {
+                if counts_against_checkpoint(&error) {
+                    replica.import_failed(scope, checkpoint).await?;
+                }
+                Err(error)
+            }
+        }
     }
     pub async fn replace_with_listed<A: RowApplication>(
         &mut self,
@@ -697,6 +706,14 @@ async fn staged_progress<A: RowApplication>(
         .rebootstrap_progress(scope)
         .await?
         .map_or((None, false), |(_, cursor, complete)| (cursor, complete)))
+}
+
+fn counts_against_checkpoint(error: &Error) -> bool {
+    match error {
+        Error::Io(_) | Error::Closed => false,
+        Error::Rejected(reason) => !reason.starts_with("link "),
+        _ => true,
+    }
 }
 
 #[cfg(test)]

@@ -436,6 +436,9 @@ impl SignedCheckpoint {
     pub fn signer(&self) -> PublicKey {
         self.node
     }
+    pub(crate) fn credentials(&self) -> &CredentialChain {
+        &self.credentials
+    }
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let bytes = encode(self)?;
         if bytes.len() > MAX_SECURE_FRAME {

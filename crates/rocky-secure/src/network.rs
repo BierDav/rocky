@@ -118,6 +118,29 @@ impl std::fmt::Display for MissingOperation {
 impl std::error::Error for MissingOperation {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointHeldBack;
+impl std::fmt::Display for CheckpointHeldBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the checkpoint no admin listed waits for the application's approval")
+    }
+}
+impl std::error::Error for CheckpointHeldBack {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointNoLongerRepairs;
+impl std::fmt::Display for CheckpointNoLongerRepairs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the staged checkpoint no longer repairs the scope at the followed path")
+    }
+}
+impl std::error::Error for CheckpointNoLongerRepairs {}
+
+pub fn refuses_candidate(error: &Error) -> bool {
+    matches!(error, Error::Application(cause)
+        if cause.is::<CheckpointHeldBack>() || cause.is::<CheckpointNoLongerRepairs>())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointSourceChanged;
 impl std::fmt::Display for CheckpointSourceChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

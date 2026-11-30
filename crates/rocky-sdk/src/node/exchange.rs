@@ -50,6 +50,9 @@ impl Node {
             .current()
             .ok_or(ServiceError::NetworkRequired("sync"))?;
         let revocations = self.replica.revocation_digest().await?;
+        self.replica
+            .set_lists_checkpoints(self.tip_signer(self.domain().scope).await.is_ok())
+            .await;
         let link = self
             .request_link(transport, peer, contact, automatic)
             .await?;

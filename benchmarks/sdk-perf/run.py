@@ -81,11 +81,19 @@ def environment(rev, work):
                 if line.startswith('Model name')), platform.processor())
     virtualization = next((line.split(':', 1)[1].strip() for line in output('lscpu').splitlines()
                            if line.startswith('Hypervisor vendor')), 'none')
-    memory = next((int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
-                   if line.startswith('MemTotal')), 0)
-    release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
-                   if '=' in line)
-    filesystem = output('df', '--output=fstype', str(work)).splitlines()[-1:]
+    if sys.platform == 'darwin':
+        cpu = output('sysctl', '-n', 'machdep.cpu.brand_string') or cpu
+        memory = int(output('sysctl', '-n', 'hw.memsize') or 0) // 1024
+        release = {'PRETTY_NAME': f"macOS {output('sw_vers', '-productVersion')}"}
+        device = (output('df', str(Path(work).parent)).splitlines()[-1:] or [''])[0].split(' ')[0]
+        filesystem = [line.split('(', 1)[1].split(',')[0] for line in output('mount').splitlines()
+                      if device and line.startswith(device + ' ')][:1]
+    else:
+        memory = next((int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
+                       if line.startswith('MemTotal')), 0)
+        release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
+                       if '=' in line)
+        filesystem = output('df', '--output=fstype', str(work)).splitlines()[-1:]
     return {
         'kind': 'environment',
         'rev': rev,

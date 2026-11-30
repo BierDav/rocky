@@ -3,6 +3,8 @@ use rocky_core::TableClass;
 use rocky_core::replay::{BaseMark, IntentStatement};
 use rocky_storage::partition_sql::{IntentRefusal, SplitError, split_intent_within, written_table};
 
+pub(crate) const LATEST_APPLIED_PER_AUTHOR: &str = "WITH RECURSIVE authors(author) AS (SELECT MIN(author) FROM secure_operations WHERE scope=?1 UNION ALL SELECT (SELECT MIN(author) FROM secure_operations WHERE scope=?1 AND author>authors.author) FROM authors WHERE author IS NOT NULL) SELECT o.hash,o.header FROM authors a CROSS JOIN secure_operations o ON o.author=a.author AND o.scope=?1 AND o.sequence=(SELECT MAX(sequence) FROM secure_operations WHERE author=a.author AND scope=?1 AND status='applied')";
+
 #[derive(Clone, Debug)]
 pub(crate) struct Recorded {
     pub scope: ResourceScope,
@@ -478,10 +480,7 @@ impl<A: RowApplication> Inner<A> {
         let mut heads = Vec::new();
         for row in collect_rows(
             self.conn
-                .query(
-                    "SELECT o.hash,o.header FROM secure_operations o WHERE o.scope=? AND o.status='applied' AND o.sequence=(SELECT MAX(sequence) FROM secure_operations WHERE scope=o.scope AND author=o.author AND status='applied')",
-                    [encode(&scope)?],
-                )
+                .query(LATEST_APPLIED_PER_AUTHOR, [encode(&scope)?])
                 .await?,
         )
         .await?

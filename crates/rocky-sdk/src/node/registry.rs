@@ -20,6 +20,7 @@ impl Node {
                     reason: rocky_core::WaitReason::OpeningKey,
                     count: 1,
                 },
+                rocky_core::ClearsBy::AnyPeer,
                 None,
             ));
         }
@@ -36,19 +37,25 @@ impl Node {
         {
             return Err(self.registry_waits_on(
                 rocky_core::BlockerKind::BootstrapMarker,
+                rocky_core::ClearsBy::Admin,
                 file.recorded_at_epoch_seconds().await,
             ));
         }
         self.registry(settings).await
     }
-    fn registry_waits_on(&self, kind: rocky_core::BlockerKind, since: Option<u64>) -> Failure {
+    fn registry_waits_on(
+        &self,
+        kind: rocky_core::BlockerKind,
+        clears_by: rocky_core::ClearsBy,
+        since: Option<u64>,
+    ) -> Failure {
         Box::new(Error::Sql(rocky_storage::sql::SqlError::Unavailable {
             table: crate::domain::REGISTRY.into(),
             reason: rocky_storage::sql::Unavailable::Incomplete {
                 blockers: vec![rocky_core::Blocker {
                     scope: rocky_core::scope_label(&self.domain().registry()),
                     kind,
-                    clears_by: rocky_core::ClearsBy::AnyPeer,
+                    clears_by,
                     since,
                 }],
             },

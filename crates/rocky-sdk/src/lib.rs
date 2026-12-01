@@ -121,8 +121,8 @@ pub use sql::{
 pub(crate) use status::*;
 pub use status::{
     Alert, AlertKind, Blocker, BlockerKind, CheckpointId, ClearsBy, DatabaseStatus, DeclaredSchema,
-    EngineStatus, FrameReplay, InvalidCheckpointId, MigrationStatus, PeerStatus, SealSkip,
-    SyncReport, WaitReason,
+    EngineStatus, FrameReplay, HistoryBlock, HistoryBlockReason, HistoryStatus,
+    InvalidCheckpointId, MigrationStatus, PeerStatus, SealSkip, SyncReport, WaitReason,
 };
 pub use store_only::StoreOnlyRefusal;
 #[cfg(any(test, feature = "test-support"))]

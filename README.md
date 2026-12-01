@@ -574,6 +574,16 @@ in the replica's history, adds to sync traffic and replay work on peers, and
 contributes to cross-scope ordering when one transaction mutates multiple
 scopes.
 
+An admin device seals every 128 replayed transactions. Every device, admin or
+member, compacts at each seal it finalizes in its next sync pass: it keeps a
+base at the seal and drops the frames the base covers once a peer holds them.
+A device prunes a table only while it can serve that base to a peer that fell
+behind, so such a peer always catches up from a base. A device refuses writes
+and incoming frames with a retryable error once its retained frames pass a
+hard limit. `DatabaseStatus::history()` reports the retained bytes, that limit,
+the newest finalized and compacted seals, and what keeps history from being
+released.
+
 Design schemas and write loops accordingly:
 
 - **Avoid high-frequency ephemeral telemetry in `Table::replayed`:** periodic

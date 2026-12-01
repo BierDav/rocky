@@ -1993,14 +1993,28 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
     }
     pub async fn compact(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
+        self.compact_pruning(domain, keep, Pruning::Covered).await
+    }
+    pub async fn compact_routinely(&self, domain: Scope) -> Result<CompactReport, Error> {
+        self.compact_pruning(domain, 0, Pruning::ServedBases).await
+    }
+    async fn compact_pruning(
+        &self,
+        domain: Scope,
+        keep: usize,
+        pruning: Pruning,
+    ) -> Result<CompactReport, Error> {
         let span = tracing::debug_span!(
             "compact",
             domain = rocky_core::domain_label(&domain),
             pruned = tracing::field::Empty,
             outcome = tracing::field::Empty
         );
-        let result =
-            tracing::Instrument::instrument(self.compact_inner(domain, keep), span.clone()).await;
+        let result = tracing::Instrument::instrument(
+            self.compact_inner(domain, keep, pruning),
+            span.clone(),
+        )
+        .await;
         if let Ok(report) = &result {
             span.record("pruned", report.pruned);
         }
@@ -2138,7 +2152,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((inner, undisturbed))
     }
-    async fn compact_inner(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
+    async fn compact_inner(
+        &self,
+        domain: Scope,
+        keep: usize,
+        pruning: Pruning,
+    ) -> Result<CompactReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let (_, waiting) = inner.finalize_ready(domain).await?;
@@ -2173,7 +2192,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ..CompactReport::default()
         };
         inner = flush_guard(inner, &self.inner).await?;
-        for (scope, _) in inner.domain_scopes(domain).await? {
+        for (scope, id) in inner.domain_scopes(domain).await? {
+            if pruning == Pruning::ServedBases && !inner.serves_base(scope, id).await? {
+                report.blocked.push((scope, PruneBlock::Unserved));
+                continue;
+            }
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
                 let step = inner.prune_step(scope).await?;
@@ -2253,7 +2276,23 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pruning {
+    Covered,
+    ServedBases,
+}
+
 impl<A: RowApplication> Inner<A> {
+    async fn serves_base(&mut self, scope: ResourceScope, id: i64) -> Result<bool, Error> {
+        if self.checkpoint_record(id, true).await?.is_none() {
+            return Ok(true);
+        }
+        match self.served_checkpoint(scope).await {
+            Ok(served) => Ok(served.is_some()),
+            Err(Error::Rejected(_) | Error::Protocol(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
     async fn snapshot_replaced_while_preparing(
         &self,
         id: i64,

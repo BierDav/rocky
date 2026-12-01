@@ -251,11 +251,11 @@ fn Installation(name: String, closing: bool) -> Element {
     rsx! {
         section { class: "card",
             match current {
-                Phase::Opening => rsx! { h2 { "{name}" } p { class: "muted", "Opening…" } },
+                Phase::Opening => rsx! { h2 { {name} } p { class: "muted", "Opening…" } },
                 Phase::Start => rsx! { Start { name: name.clone(), phase } },
                 Phase::Failed(message) => rsx! {
-                    h2 { "{name}" }
-                    p { role: "alert", "{message}" }
+                    h2 { {name} }
+                    p { role: "alert", {message} }
                     Reset { onreset: reset, closing }
                 },
                 Phase::Open(todos) => rsx! {
@@ -331,7 +331,7 @@ fn Start(name: String, phase: Signal<Phase>) -> Element {
             }
         }
         if busy() { p { class: "muted", "Working…" } }
-        if let Some(message) = error() { p { role: "alert", "{message}" } }
+        if let Some(message) = error() { p { role: "alert", {message} } }
     }
 }
 
@@ -519,7 +519,7 @@ fn Device(name: String, todos: Shared, closing: bool) -> Element {
     let clearing = input.clone();
     rsx! {
         div { class: "device-head",
-            h2 { "{label}" }
+            h2 { {label} }
             if let Some(role) = view.role { span { class: "badge {role}", "{role}" } }
         }
         status::Sync { todos: Shared(todos.clone()), members: view.members.clone() }
@@ -584,13 +584,13 @@ fn Device(name: String, todos: Shared, closing: bool) -> Element {
                     submit(busy, error, own, async move { Ok(todos.add(list, &title).await?.token) });
                     let _ = document::eval(&format!("document.getElementById('{clearing}').value = '';"));
                 },
-                input { id: "{input}", name: "title", r#type: "text", aria_label: "New todo title", placeholder: "What needs doing?", disabled }
+                input { id: input, name: "title", r#type: "text", aria_label: "New todo title", placeholder: "What needs doing?", disabled }
                 button { r#type: "submit", disabled, "Add" }
             }
         }
-        if let Some(message) = error() { p { role: "alert", "{message}" } }
-        if let Some(message) = unreadable { p { role: "alert", "{message}" } }
-        for notice in notices() { p { class: "notice", role: "status", "{notice}" } }
+        if let Some(message) = error() { p { role: "alert", {message} } }
+        if let Some(message) = unreadable { p { role: "alert", {message} } }
+        for notice in notices() { p { class: "notice", role: "status", {notice} } }
         if !notices().is_empty() { button { class: "secondary", onclick: move |_| notices.set(Vec::new()), "Dismiss notices" } }
         ul { class: "todos",
             for (position, row) in rows.iter().enumerate() {
@@ -620,7 +620,7 @@ fn Invite(todos: Shared) -> Element {
             }
             p { class: "muted small", "Only this admin device administers the lists. Full devices receive every list. Partial devices receive only lists this device grants them. Treat each code as a secret and mint a fresh code for each device; paste it into that device's Join box." }
             if let Some(uri) = code() { textarea { class: "code", readonly: true, rows: 3, value: uri } }
-            if let Some(message) = error() { p { role: "alert", "{message}" } }
+            if let Some(message) = error() { p { role: "alert", {message} } }
         }
     }
 }
@@ -679,7 +679,7 @@ fn Members(
             if admin {
                 p { class: "muted small", "Removing revokes the device: it can no longer sync, and lists are no longer shared with it. Its local copy stays on that device." }
             }
-            if let Some(message) = error() { p { role: "alert", "{message}" } }
+            if let Some(message) = error() { p { role: "alert", {message} } }
         }
     }
 }

@@ -167,7 +167,7 @@ impl Node {
         let progress = self.reconcile_targets(&pass, targets).await?;
         let catalog_changed = self.acquire_schemas(transport).await?;
         let schema_changed = self.follow_schema().await?;
-        self.finalize_seals().await;
+        self.settle_history().await;
         self.close_migrations().await?;
         self.base_removal().await?;
         Ok(self.settle_attempts(
@@ -224,6 +224,7 @@ impl Node {
         self.finalize_seals().await;
         let members = self.publish_for_members().await;
         self.seal_skipped(routine.or(members));
+        self.settle_history().await;
         self.close_migrations().await?;
         self.settle_rights_change().await;
         self.settle_grant_deliveries().await;

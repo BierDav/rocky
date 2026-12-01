@@ -12,6 +12,7 @@ pub enum PruneBlock {
     SoleCopy {
         operation: Hash,
     },
+    Unserved,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneReport {

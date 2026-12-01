@@ -32,6 +32,8 @@ mod generations;
 #[cfg(not(target_family = "wasm"))]
 mod group_secrets;
 #[cfg(not(target_family = "wasm"))]
+mod history;
+#[cfg(not(target_family = "wasm"))]
 mod identities;
 #[cfg(not(target_family = "wasm"))]
 mod invitations;

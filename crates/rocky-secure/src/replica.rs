@@ -140,8 +140,8 @@ pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
     CoveredMark, CustodySummary, LogPosition, MAX_CHECKPOINT_LOGS, MAX_SEALED_OUTCOMES, PruneBlock,
-    PruneReport, PrunedPage, RebootstrapReport, RetentionLimits, RetentionPolicy, SealedOutcome,
-    SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
+    PruneReport, PrunedPage, RebootstrapReport, RetentionLimits, RetentionPolicy, RetentionUsage,
+    SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
 pub use held::{CurrentValue, HeldChange, HeldField, HeldIntent, HeldKind, HeldRow, SignedVoid};
@@ -2448,14 +2448,17 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(self.frame(hash).await?.ok_or(hash)))
     }
+    pub(super) async fn budgeted_bytes(&self) -> Result<u64, Error> {
+        let (_, bytes) = self.retained().await?;
+        bytes
+            .checked_sub(self.migration_bytes().await?)
+            .ok_or_else(|| Error::Corrupt("migration accounting exceeds history".into()))
+    }
     async fn check_budget(&self, incoming: usize) -> Result<(), Error> {
         if self.publishing {
             return Ok(());
         }
-        let (_, bytes) = self.retained().await?;
-        let bytes = bytes
-            .checked_sub(self.migration_bytes().await?)
-            .ok_or_else(|| Error::Corrupt("migration accounting exceeds history".into()))?;
+        let bytes = self.budgeted_bytes().await?;
         if bytes
             .checked_add(incoming as u64)
             .is_none_or(|total| total > self.limits.hard_bytes as u64)

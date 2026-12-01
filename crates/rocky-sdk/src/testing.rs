@@ -13,6 +13,7 @@ pub(crate) enum Probe {
     Compact(usize, Reply<TipCompaction>),
     Compaction(Reply<TipCompaction>),
     DiscoveryTopic(Reply<[u8; 32]>),
+    HoldRoutineCompaction(bool, Reply<()>),
 }
 impl Probe {
     pub(crate) fn fail(self, error: Failure) {
@@ -27,6 +28,9 @@ impl Probe {
                 let _ = reply.send(Err(error));
             }
             Self::DiscoveryTopic(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::HoldRoutineCompaction(_, reply) => {
                 let _ = reply.send(Err(error));
             }
         }
@@ -67,6 +71,10 @@ impl Database {
     }
     pub async fn compaction(&self) -> Result<TipCompaction, crate::Error> {
         self.send(|reply| crate::request::Request::Tips(Probe::Compaction(reply)))
+            .await
+    }
+    pub async fn hold_routine_compaction(&self, held: bool) -> Result<(), crate::Error> {
+        self.send(|reply| crate::request::Request::Tips(Probe::HoldRoutineCompaction(held, reply)))
             .await
     }
     pub async fn discovery_topic(&self) -> Result<[u8; 32], crate::Error> {

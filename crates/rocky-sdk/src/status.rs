@@ -825,8 +825,58 @@ pub struct DatabaseStatus {
     pub(crate) network: NetworkStatus,
     pub(crate) alerts: Vec<Alert>,
     pub(crate) mesh: Option<Vec<MeshDevice>>,
+    pub(crate) history: HistoryStatus,
+}
+/// How much history this device retains and how far compaction released it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryStatus {
+    /// Bytes of encrypted frames this device retains against `hard_limit_bytes`.
+    pub retained_bytes: u64,
+    /// Past this many retained bytes the device refuses writes and incoming frames with a retryable error.
+    pub hard_limit_bytes: u64,
+    /// The newest seal this device finalized, or `None` before the first.
+    pub finalized_seal: Option<CheckpointId>,
+    /// The newest seal this device compacted at, or `None` before the first; it trails
+    /// `finalized_seal` until the next sync pass compacts.
+    pub compacted_seal: Option<CheckpointId>,
+    /// What finalizing the next seal waits for, or `None` when nothing waits.
+    pub finalization_waiting: Option<String>,
+    /// What kept the last routine compaction from releasing history it covers; empty when nothing did.
+    pub blocked: Vec<HistoryBlock>,
+    /// Why the last routine compaction failed, or `None` when it succeeded; a later sync pass retries.
+    pub failure: Option<String>,
+}
+/// A table whose covered history this device keeps, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryBlock {
+    /// The table, or its hex id when this device does not know its name.
+    pub table: String,
+    /// Whether it is one partition of the table.
+    pub partition: bool,
+    /// Why its history is kept.
+    pub reason: HistoryBlockReason,
+}
+/// Why compaction keeps history a seal covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryBlockReason {
+    /// The table has no checkpoint yet; the next compacted seal gives it one.
+    NoCheckpoint,
+    /// The checkpoint is not on disk yet; clears after the next flush.
+    Durability,
+    /// A peer the retention policy requires has not acknowledged the frames.
+    Unacknowledged,
+    /// No peer holds a copy of the frames yet; clears when a peer syncs them.
+    SoleCopy,
+    /// This device cannot serve its checkpoint to a peer that falls behind, so it keeps the
+    /// frames such a peer would need; clears with whole-table write access.
+    Unserved,
 }
 impl DatabaseStatus {
+    /// How much history this device retains and how far compaction released it.
+    pub fn history(&self) -> &HistoryStatus {
+        &self.history
+    }
     /// When it was taken.
     pub fn observed_at(&self) -> Option<Timestamp> {
         self.observed_at_epoch_millis

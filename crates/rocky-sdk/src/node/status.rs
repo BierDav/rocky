@@ -312,6 +312,7 @@ impl Node {
                 alerts
             },
             mesh: self.mesh_status().await?,
+            history: self.history_status().await?,
         };
         let mut token_status = status.clone();
         token_status.observed_at_epoch_millis = None;

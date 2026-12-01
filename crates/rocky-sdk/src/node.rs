@@ -8,6 +8,7 @@ use exchange::{Exchanged, PeerWork};
 mod health;
 #[cfg(any(test, feature = "test-support"))]
 mod held;
+mod history;
 mod invitations;
 mod linking;
 mod live_links;
@@ -296,6 +297,7 @@ pub(crate) struct Node {
     admin_stale_after: u64,
     tip_chain: Arc<tokio::sync::Mutex<()>>,
     seal_skipped: std::sync::Mutex<Option<crate::Alert>>,
+    routine_compaction: std::sync::Mutex<history::RoutineCompaction>,
     mesh_revision: watch::Sender<u64>,
     report_failing: AtomicBool,
     #[cfg(test)]
@@ -372,6 +374,7 @@ impl Node {
             admin_watch: Default::default(),
             admin_stale_after: crate::status::ADMIN_STALE_AFTER.as_secs(),
             seal_skipped: Default::default(),
+            routine_compaction: Default::default(),
             tip_chain: Default::default(),
             report_failing: AtomicBool::new(false),
             #[cfg(test)]

@@ -34,6 +34,10 @@ impl Node {
             Probe::Compaction(reply) => {
                 let _ = reply.send(self.compaction(scope, 0, Vec::new()).await);
             }
+            Probe::HoldRoutineCompaction(held, reply) => {
+                self.hold_routine_compaction(held);
+                let _ = reply.send(Ok(()));
+            }
             Probe::DiscoveryTopic(reply) => {
                 let _ = reply.send(now().and_then(|time| {
                     Ok(self

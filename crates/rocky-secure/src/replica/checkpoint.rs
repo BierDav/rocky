@@ -573,6 +573,11 @@ impl Default for RetentionLimits {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionUsage {
+    pub bytes: u64,
+    pub hard_bytes: u64,
+}
 #[derive(Clone, Debug)]
 pub struct CheckpointStatus {
     pub checkpoint: Option<SignedCheckpoint>,
@@ -1878,6 +1883,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock(crate::replica::Class::Background)
             .await
             .limits
+    }
+    pub async fn retention_usage(&self) -> Result<RetentionUsage, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        Ok(RetentionUsage {
+            bytes: inner.budgeted_bytes().await?,
+            hard_bytes: inner.limits.hard_bytes as u64,
+        })
     }
     pub async fn set_retention_limits(&self, limits: RetentionLimits) -> Result<(), Error> {
         if limits.hard_bytes == 0 {

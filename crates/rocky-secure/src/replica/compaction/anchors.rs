@@ -102,7 +102,14 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         seal: &SignedSeal,
     ) -> Result<bool, Error> {
-        let mut starts = self.seal_starts(Some(id), None).await?;
+        let at = self.path_index(scope.domain, seal.id().map_err(credential)?)?;
+        let introductions = self.table_introductions(scope.domain)?;
+        if introductions.before_table(scope.table, at) {
+            return Ok(false);
+        }
+        let mut starts = self
+            .seal_starts(Some(id), None, introductions.frontier(scope.table, at))
+            .await?;
         if !self.has_pruned_prefix(scope).await? {
             for mark in self
                 .verified_scope_frontier(scope, id)
@@ -176,16 +183,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         id: Option<i64>,
         previous: Option<&SignedSeal>,
+        introduction: &[AuthorMark],
     ) -> Result<BTreeMap<WriterId, u64>, Error> {
-        let mut starts = BTreeMap::new();
-        for mark in previous
+        let mut starts = BTreeMap::<WriterId, u64>::new();
+        let previous = previous
             .into_iter()
-            .flat_map(|seal| &seal.statement.frontier)
-        {
-            starts.insert(mark.author, mark.sequence.saturating_add(1));
-        }
+            .flat_map(|seal| seal.statement.frontier.iter().copied());
+        let mut covered = Vec::new();
         if let Some(id) = id {
-            let mut covered = self.seal_anchor(id).await?;
+            covered = self.seal_anchor(id).await?;
             if let Some(signed) = self
                 .checkpoint_record(id, true)
                 .await?
@@ -204,12 +210,12 @@ impl<A: RowApplication> Inner<A> {
                         .cloned(),
                 );
             }
-            for mark in covered {
-                starts
-                    .entry(mark.author)
-                    .and_modify(|start| *start = (*start).max(mark.sequence.saturating_add(1)))
-                    .or_insert(mark.sequence.saturating_add(1));
-            }
+        }
+        for mark in previous.chain(introduction.iter().copied()).chain(covered) {
+            starts
+                .entry(mark.author)
+                .and_modify(|start| *start = (*start).max(mark.sequence.saturating_add(1)))
+                .or_insert(mark.sequence.saturating_add(1));
         }
         Ok(starts)
     }

@@ -16,6 +16,7 @@ mod oracle;
 mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
 mod readiness;
+pub(super) use readiness::TableIntroductions;
 mod rebootstrap;
 mod unlisted;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
@@ -440,8 +441,12 @@ impl<A: RowApplication> Inner<A> {
         known_unverified: Option<&BTreeSet<ResourceScope>>,
     ) -> Result<Option<String>, Error> {
         let at = self.path_index(domain, seal.id().map_err(credential)?)?;
+        let introductions = self.table_introductions(domain)?;
         let mut open = Vec::new();
         for (scope, id) in scopes {
+            if introductions.before_table(scope.table, at) {
+                continue;
+            }
             if let Some(id) = id {
                 let state = self.base_seal(*id).await?;
                 if let Some(base) = state
@@ -475,7 +480,9 @@ impl<A: RowApplication> Inner<A> {
             };
             if let Some((author, _)) = blocking_gaps(
                 seal,
-                &self.seal_starts(*id, previous).await?,
+                &self
+                    .seal_starts(*id, previous, introductions.frontier(scope.table, at))
+                    .await?,
                 &[(*scope, *id)],
                 &held,
                 &last,

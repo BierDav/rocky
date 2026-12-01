@@ -713,6 +713,119 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
     assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
 }
 
+fn rescanned(graph: &TipGraph, tip: TipId) -> Option<&SignedSeal> {
+    graph
+        .seals()
+        .iter()
+        .filter(|seal| {
+            seal.statement.tip == tip
+                && seal.statement.scope == graph.scope
+                && !graph.revoked.contains(&seal.id().unwrap())
+        })
+        .min_by_key(|seal| {
+            (
+                std::cmp::Reverse(graph.authority(seal.endorsement())),
+                seal.id().unwrap(),
+            )
+        })
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_ranked_seal_lookup_matches_a_full_rescan_after_every_push_and_revocation() {
+    let owner = PrivateKey::new();
+    let (issuer, other, trusted) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let mut graph = graph();
+    let tip = graph.genesis();
+    let trusted_seal = endorsed(
+        &graph,
+        &owner,
+        tip,
+        20,
+        &trusted,
+        &trusted_chain(&graph, &owner, &trusted),
+    );
+    let owner_seal = seal(&graph, tip, 30, &owner);
+    let mut pushed = Vec::new();
+    for sequence in 0..6 {
+        let signer = if sequence % 2 == 0 { &issuer } else { &other };
+        pushed.push(endorsed(
+            &graph,
+            &owner,
+            tip,
+            sequence,
+            signer,
+            &issuer_chain(&owner, signer),
+        ));
+    }
+    pushed.insert(3, trusted_seal.clone());
+    pushed.push(pushed[0].clone());
+    pushed.push(owner_seal.clone());
+    for seal in pushed {
+        graph.push_seal(seal);
+        assert_eq!(graph.seal(tip).unwrap(), rescanned(&graph, tip));
+    }
+    assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
+    let other_tip = trusted_seal.successor().unwrap().unwrap();
+    assert_eq!(graph.seal(other_tip).unwrap(), None);
+    for revoked in [&owner_seal, &trusted_seal] {
+        graph.revoked.insert(revoked.id().unwrap());
+        assert_eq!(
+            graph.seal(tip).unwrap(),
+            rescanned(&graph, tip),
+            "a revocation applies to an already ranked tip"
+        );
+        assert_ne!(graph.seal(tip).unwrap(), Some(revoked));
+    }
+    assert_eq!(
+        graph.authority(graph.seal(tip).unwrap().unwrap().endorsement()),
+        rocky_credentials::TipAuthority::Issuer
+    );
+    graph.revoked.clear();
+    graph.seals_mut().reverse();
+    assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
+    assert_eq!(graph.seal(tip).unwrap(), rescanned(&graph, tip));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_graph_ranks_its_seals_again_when_its_scope_changes() {
+    let owner = PrivateKey::new();
+    let (issuer, trusted) = (PrivateKey::new(), PrivateKey::new());
+    let mut graph = graph();
+    let tip = graph.genesis();
+    let trusted_seal = endorsed(
+        &graph,
+        &owner,
+        tip,
+        0,
+        &trusted,
+        &trusted_chain(&graph, &owner, &trusted),
+    );
+    let issuer_seal = (1..)
+        .map(|sequence| {
+            endorsed(
+                &graph,
+                &owner,
+                tip,
+                sequence,
+                &issuer,
+                &issuer_chain(&owner, &issuer),
+            )
+        })
+        .find(|seal| seal.id().unwrap() < trusted_seal.id().unwrap())
+        .unwrap();
+    graph.push_seal(trusted_seal.clone());
+    graph.push_seal(issuer_seal);
+    let scope = graph.scope;
+    graph.scope.domain = DomainId([9; 16]);
+    assert_eq!(graph.seal(tip).unwrap(), None);
+    graph.scope = scope;
+    assert_eq!(
+        graph.seal(tip).unwrap(),
+        Some(&trusted_seal),
+        "a seal trusted only in the graph's current scope outranks a lower issuer digest"
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed() {
     let owner = PrivateKey::new();

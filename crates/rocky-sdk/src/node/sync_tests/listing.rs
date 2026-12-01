@@ -356,3 +356,99 @@ async fn an_admin_link_alone_lists_checkpoints_and_a_member_link_does_not() -> R
         })
         .await
 }
+
+async fn add_numbered(node: &Node, handle: i64) -> Result<(), Failure> {
+    let sql = node.sql_session(SqlOptions::default()).await?;
+    sql.run("BEGIN", Vec::new()).await?;
+    sql.run(
+        "INSERT INTO items(key,title) VALUES(?,'Milk')",
+        vec![SqlValue::Text(handle.to_string())],
+    )
+    .await?;
+    sql.commit(commitment("rocky.sdk.mutation.v1", &handle.to_le_bytes()))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bounded()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            a.follow_main().await?;
+            let full = || Some((&a, crate::Access::Full));
+            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+            let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+            promote(&a, &key, &admin).await?;
+            for node in [&admin, &worker] {
+                joined(node, &a).await?;
+                let (peer, contact) = contact_of(node, &a).await?;
+                exchange(node, (peer, &contact)).await?;
+            }
+            let domain = a.domain().scope;
+            let scope = a.app_scopes()[0];
+            let policy = rocky_secure::RetentionPolicy {
+                required: Default::default(),
+                behind: Default::default(),
+                copies: 1,
+                window: 0,
+            };
+            admin
+                .replica
+                .set_retention_policy(scope, policy.clone())
+                .await?;
+            worker.replica.set_retention_policy(scope, policy).await?;
+            let batch = rocky_secure::ROUTINE_SEAL_TRANSACTIONS as i64;
+            let rounds = 3_i64;
+            let mut peak_before_compaction = 0_u64;
+            for round in 0..rounds {
+                for offset in 1..=batch {
+                    let handle = round * batch + offset;
+                    let result = add_numbered(&admin, handle).await;
+                    assert!(
+                        result.is_ok(),
+                        "write {handle} must not fail with Busy or another error: {result:?}"
+                    );
+                }
+                peak_before_compaction =
+                    peak_before_compaction.max(admin.replica.retained_bytes().await?);
+                let (peer, contact) = contact_of(&admin, &a).await?;
+                exchange(&admin, (peer, &contact)).await?;
+                assert!(admin.seal_routinely().await.is_none());
+                admin.finalize_seals().await;
+                assert!(admin.publish_for_members().await.is_none());
+                let (peer, contact) = contact_of(&admin, &a).await?;
+                exchange(&admin, (peer, &contact)).await?;
+                let (peer, contact) = contact_of(&worker, &a).await?;
+                exchange(&worker, (peer, &contact)).await?;
+                worker.finalize_seals().await;
+                worker.compact_tips(0).await?;
+            }
+            let admin_status = admin.replica.compaction_status(domain).await?;
+            assert!(admin_status.compacted.is_some());
+            assert!(admin_status.uncompacted.is_empty());
+            let admin_retained = admin.replica.retained_bytes().await?;
+            assert!(
+                admin_retained < peak_before_compaction,
+                "admin retained bytes ({admin_retained}) should shrink below pre-compaction peak ({peak_before_compaction})"
+            );
+            assert_eq!(
+                count(&worker, "items").await?,
+                vec![vec![SqlValue::Integer(rounds * batch)]]
+            );
+            let worker_retained = worker.replica.retained_bytes().await?;
+            assert!(
+                worker_retained < peak_before_compaction,
+                "member retained bytes ({worker_retained}) should stay bounded below pre-compaction peak ({peak_before_compaction})"
+            );
+            for node in [&a, &admin, &worker] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

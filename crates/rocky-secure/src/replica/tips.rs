@@ -443,6 +443,29 @@ impl<A: RowApplication> Inner<A> {
             cursor == source || cursor == anchor
         })
     }
+    pub(super) fn target_frame_paths(
+        graph: &TipGraph,
+        target: TipId,
+    ) -> Result<TargetFramePaths<'_>, Error> {
+        let mut bounds = Vec::new();
+        if let Some(seal) = graph.seal(target).map_err(credential)? {
+            bounds.push(seal.statement.frontier.clone());
+        }
+        let mut positions = BTreeMap::new();
+        let walk = Self::walk_back(graph, target, bounds, true, |cursor, bounds| {
+            positions.insert(cursor, bounds.len());
+            false
+        })?;
+        Ok(TargetFramePaths {
+            graph,
+            target,
+            bounds: walk.bounds,
+            end: walk.end,
+            positions,
+            anchors: BTreeMap::new(),
+            cyclic: BTreeMap::new(),
+        })
+    }
     pub(super) fn ledger_view(
         graph: &TipGraph,
         tip: TipId,
@@ -2210,7 +2233,7 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum PathEnd {
     Visible,
     Hidden,
@@ -2221,26 +2244,94 @@ pub(super) struct FramePath {
     bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
     end: PathEnd,
 }
+pub(super) struct TargetFramePaths<'a> {
+    graph: &'a TipGraph,
+    target: TipId,
+    bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
+    end: PathEnd,
+    positions: BTreeMap<TipId, usize>,
+    anchors: BTreeMap<TipId, Option<usize>>,
+    cyclic: BTreeMap<TipId, FramePath>,
+}
+pub(super) struct TargetFramePath<'a> {
+    bounds: &'a [Vec<rocky_credentials::AuthorMark>],
+    end: PathEnd,
+}
 #[derive(PartialEq)]
 pub(super) struct LedgerView {
     tips: Vec<(TipId, usize)>,
     walk: FramePath,
     seals: Vec<rocky_credentials::SignedSeal>,
 }
+fn admits_bounds(
+    bounds: &[Vec<rocky_credentials::AuthorMark>],
+    end: PathEnd,
+    author: WriterId,
+    sequence: u64,
+) -> Result<bool, Error> {
+    if !bounds.iter().all(|frontier| {
+        frontier
+            .iter()
+            .any(|mark| mark.author == author && sequence <= mark.sequence)
+    }) {
+        return Ok(false);
+    }
+    match end {
+        PathEnd::Visible => Ok(true),
+        PathEnd::Hidden => Ok(false),
+        PathEnd::Cyclic => Err(denied("cyclic tip graph")),
+    }
+}
 impl FramePath {
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
-        if !self.bounds.iter().all(|frontier| {
-            frontier
-                .iter()
-                .any(|mark| mark.author == author && sequence <= mark.sequence)
-        }) {
-            return Ok(false);
+        admits_bounds(&self.bounds, self.end, author, sequence)
+    }
+}
+impl TargetFramePaths<'_> {
+    pub(super) fn path<A: RowApplication>(
+        &mut self,
+        source: TipId,
+    ) -> Result<TargetFramePath<'_>, Error> {
+        if self.end == PathEnd::Cyclic {
+            let path = match self.cyclic.entry(source) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Inner::<A>::frame_path(self.graph, source, self.target)?)
+                }
+            };
+            return Ok(TargetFramePath {
+                bounds: &path.bounds,
+                end: path.end,
+            });
         }
-        match self.end {
-            PathEnd::Visible => Ok(true),
-            PathEnd::Hidden => Ok(false),
-            PathEnd::Cyclic => Err(denied("cyclic tip graph")),
+        if let Some(&len) = self.positions.get(&source) {
+            return Ok(TargetFramePath {
+                bounds: &self.bounds[..len],
+                end: PathEnd::Visible,
+            });
         }
+        let position = match self.anchors.entry(source) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let anchor = self.graph.late_anchor(source).map_err(credential)?;
+                *entry.insert(self.positions.get(&anchor).copied())
+            }
+        };
+        Ok(match position {
+            Some(len) => TargetFramePath {
+                bounds: &self.bounds[..len],
+                end: PathEnd::Visible,
+            },
+            None => TargetFramePath {
+                bounds: &self.bounds,
+                end: PathEnd::Hidden,
+            },
+        })
+    }
+}
+impl TargetFramePath<'_> {
+    pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
+        admits_bounds(self.bounds, self.end, author, sequence)
     }
 }
 

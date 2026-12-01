@@ -225,12 +225,7 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
         )
         .await
         .unwrap();
-    assert!(
-        lineage
-            .advance(&alice, lineage.config(2, &alice_key), 2)
-            .await
-            .unwrap()
-    );
+    lineage.publish(&alice, 1).await.unwrap();
     alice
         .set_retention_policy(
             items,
@@ -246,7 +241,7 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
     let report = alice.compact(lineage.domain, 0).await.unwrap();
     assert!(
         report.pruned > 0,
-        "the schema change is a seal the writer compacts at and prunes"
+        "the writer compacts and prunes before the new schema is published"
     );
     let base = alice.checkpoint(items).await.unwrap();
     assert_eq!(base.statement.seal, report.compacted);
@@ -259,6 +254,20 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
             .unwrap(),
         lineage.definition(1).hash(),
         "the base sits at the seal of the first schema's tip"
+    );
+    assert!(
+        lineage
+            .advance(&alice, lineage.config(2, &alice_key), 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        alice
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the new table needs no state at the compacted seal"
     );
     identity_insert(
         &session(&alice).await,
@@ -285,22 +294,17 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
         base.id().unwrap(),
         "a joiner following `main` to the second schema imports the first schema's base"
     );
-    let needs = carol.seal_rebootstraps(lineage.domain).await.unwrap();
-    assert_eq!(
-        needs.iter().map(|need| need.scope).collect::<Vec<_>>(),
-        vec![lineage.scope("tags")],
-        "the empty `tags` scope has no state the joiner verified"
-    );
-    super::super::compaction::list_checkpoints(&lineage, &alice).await;
-    crate::tests::exchange_graphs(&alice, &carol, lineage.domain).await;
-    let tags = import(&lineage, &alice, &carol, &carol_key, lineage.scope("tags")).await;
-    super::super::compaction::assert_empty_checkpoint(&tags, report.compacted.unwrap());
     assert!(
         carol
             .seal_rebootstraps(lineage.domain)
             .await
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "the joiner does not need a checkpoint for a table introduced after the compacted seal"
+    );
+    assert_eq!(
+        select(&carol, "SELECT count(*) FROM tags").await,
+        vec![vec![SqlValue::Integer(0)]]
     );
     carol.audit(items).await.unwrap();
     sync(&lineage, &alice, &carol, &carol_key).await;
@@ -329,6 +333,47 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
             .await
             .is_err(),
         "the base keeps the old numeric identity's sequence mark"
+    );
+    identity_insert(
+        &session(&alice).await,
+        "INSERT INTO tags VALUES('first','after the schema change')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let tags = lineage.scope("tags");
+    let frame = crate::tests::stored_frames(&alice, "SELECT header,body FROM secure_operations")
+        .await
+        .into_iter()
+        .find(|frame| frame.operation_ref().unwrap().header.extensions.scope == tags)
+        .unwrap();
+    let statements = lineage.publish(&alice, 2).await.unwrap();
+    let next = alice.followed_tip().await;
+    carol.receive_tip_statements(&statements).await.unwrap();
+    assert_eq!(carol.followed_tip().await, next);
+    carol.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        carol
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .waiting
+            .is_some(),
+        "a seal after the introduction still needs that table's frames"
+    );
+    carol.receive(frame).await.unwrap();
+    carol.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        carol
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(next.0)
+    );
+    assert_eq!(
+        select(&carol, "SELECT label FROM tags").await,
+        vec![vec![text("after the schema change")]]
     );
 }
 

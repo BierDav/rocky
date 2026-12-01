@@ -148,10 +148,10 @@ impl<A: RowApplication> Inner<A> {
             .collect();
         let graph_sizes = self.graphs.get(&domain).map(|graph| {
             [
-                graph.seals.len(),
-                graph.openings.len(),
-                graph.moves.len(),
-                graph.checkpoints.len(),
+                graph.seals().len(),
+                graph.openings().len(),
+                graph.moves().len(),
+                graph.checkpoints().len(),
                 graph.revoked.len(),
             ]
         });

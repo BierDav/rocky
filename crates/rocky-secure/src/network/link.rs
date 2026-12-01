@@ -441,16 +441,16 @@ pub async fn scope_token<A: RowApplication>(
             .collect();
         let mut metadata = Vec::new();
         if let Some(graph) = inner.graphs.get(&scope.domain) {
-            for seal in &graph.seals {
+            for seal in graph.seals() {
                 metadata.push(seal.id().map_err(credential)?);
             }
-            for opening in &graph.openings {
+            for opening in graph.openings() {
                 metadata.push(opening.id().map_err(credential)?);
             }
-            for movement in &graph.moves {
+            for movement in graph.moves() {
                 metadata.push(movement.id().map_err(credential)?);
             }
-            for checkpoint in &graph.checkpoints {
+            for checkpoint in graph.checkpoints() {
                 metadata.push(checkpoint.id().map_err(credential)?);
             }
         }

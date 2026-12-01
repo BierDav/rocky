@@ -639,7 +639,7 @@ async fn identical_genesis_ids_still_query_each_domain_and_empty_refresh_is_lazy
     );
     let mut bad = close;
     bad.statement.format = 0;
-    malformed.seals.push(bad);
+    malformed.push_seal(bad);
     empty
         .inner
         .lock(crate::replica::Class::Background)

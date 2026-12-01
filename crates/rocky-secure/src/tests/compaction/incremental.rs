@@ -120,3 +120,70 @@ async fn a_write_while_compaction_is_unlocked_compacts_the_seal_again() {
     assert_eq!(crate::replica::take_compacted_to(), 0);
     replica.audit(lineage.scope("items")).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_committed_sql_write_keeps_the_replica_context_and_a_rolled_back_one_drops_it() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "kept", &PrivateKey::new()).await;
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "one", "one").await;
+    let before = replica.context_epoch().await;
+    insert(&replica, "two", "two").await;
+    assert_eq!(
+        replica.context_epoch().await,
+        before,
+        "a committed SQL write keeps the caches it wrote through"
+    );
+    let rolled_back = session(&replica).await;
+    rolled_back.run("BEGIN", vec![]).await.unwrap();
+    rolled_back
+        .run(
+            "UPDATE items SET title=? WHERE key=?",
+            vec![text("dropped"), text("one")],
+        )
+        .await
+        .unwrap();
+    rolled_back.run("ROLLBACK", vec![]).await.unwrap();
+    assert_ne!(
+        replica.context_epoch().await,
+        before,
+        "a rolled-back SQL write drops what it may have cached"
+    );
+    insert(&replica, "three", "three").await;
+    assert_eq!(
+        titles(&replica).await,
+        vec![
+            vec![text("one"), text("one")],
+            vec![text("three"), text("three")],
+            vec![text("two"), text("two")],
+        ]
+    );
+    replica.audit(lineage.scope("items")).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_base_compacted_after_committed_sql_writes_replaces_the_remembered_one() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "rebased", &PrivateKey::new()).await;
+    follow_main(&lineage, &replica).await;
+    let items = lineage.scope("items");
+    insert(&replica, "one", "one").await;
+    let first = seal(&lineage, &replica).await.id().unwrap();
+    replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(replica.scope_base_seal(items).await, Some(first));
+    assert!(replica.blockers().await.unwrap().is_empty());
+    insert(&replica, "two", "two").await;
+    assert_eq!(replica.scope_base_seal(items).await, Some(first));
+    let second = seal(&lineage, &replica).await.id().unwrap();
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(second));
+    assert_eq!(
+        replica.scope_base_seal(items).await,
+        Some(second),
+        "the base read after a committed write and a compaction is the new one"
+    );
+    assert!(replica.blockers().await.unwrap().is_empty());
+    replica.audit(items).await.unwrap();
+}

@@ -38,6 +38,7 @@ pub struct SecureCommit {
 struct Held<A: RowApplication> {
     inner: Guard<OwnedMutexGuard<Inner<A>>>,
     keeps_pending_pass: bool,
+    committed: bool,
     expiry: Expiry,
     writing: Arc<AtomicBool>,
 }
@@ -45,7 +46,9 @@ impl<A: RowApplication> Drop for Held<A> {
     fn drop(&mut self) {
         self.writing.store(false, Ordering::Release);
         let inner = &mut *self.inner;
-        inner.invalidate_context();
+        if !self.committed {
+            inner.invalidate_context();
+        }
         if self.keeps_pending_pass {
             inner.keep_pending_pass();
         }
@@ -835,6 +838,7 @@ impl<A: RowApplication> SecureSql<A> {
         let held = Held {
             inner,
             keeps_pending_pass: false,
+            committed: false,
             expiry,
             writing: self.session.replica.sql_writing.clone(),
         };
@@ -1156,6 +1160,7 @@ impl<A: RowApplication> SecureSql<A> {
         let flushed = self.options.acknowledge == CommitClass::Flushed;
         inner.deferred_maintenance.extend(scopes);
         inner.publish_revision().await?;
+        held.committed = true;
         if flushed {
             let (flusher, committed_at) = (inner.flusher.clone(), inner.locked_commit());
             drop(held);

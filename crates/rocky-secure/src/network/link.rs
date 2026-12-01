@@ -431,44 +431,70 @@ pub async fn scope_token<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scope: ResourceScope,
 ) -> Result<Commitment, Error> {
-    let (bytes, flusher, commit) = {
+    let mut tokens = scope_tokens(replica, &[scope]).await?;
+    tokens
+        .pop()
+        .map(|(_, token)| token)
+        .ok_or_else(|| Error::Corrupt("missing scope token".into()))
+}
+
+pub(crate) async fn scope_tokens<A: RowApplication>(
+    replica: &EncryptedReplica<A>,
+    scopes: &[ResourceScope],
+) -> Result<Vec<(ResourceScope, Commitment)>, Error> {
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (encoded, flusher, commit) = {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
-        let frontier = inner.frontier(scope).await?;
-        let logs: Vec<_> = frontier
-            .logs
-            .into_iter()
-            .map(|log| (log.author, log.held))
-            .collect();
-        let mut metadata = Vec::new();
-        if let Some(graph) = inner.graphs.get(&scope.domain) {
-            for seal in graph.seals() {
-                metadata.push(seal.id().map_err(credential)?);
-            }
-            for opening in graph.openings() {
-                metadata.push(opening.id().map_err(credential)?);
-            }
-            for movement in graph.moves() {
-                metadata.push(movement.id().map_err(credential)?);
-            }
-            for checkpoint in graph.checkpoints() {
-                metadata.push(checkpoint.id().map_err(credential)?);
-            }
+        let revocations = inner
+            .config
+            .revocations
+            .exchange_digest(now()?)
+            .map_err(credential)?;
+        let mut metadata_by_domain =
+            std::collections::HashMap::<rocky_core::Scope, Vec<Commitment>>::new();
+        let mut encoded = Vec::with_capacity(scopes.len());
+        for &scope in scopes {
+            let frontier = inner.frontier(scope).await?;
+            let logs: Vec<_> = frontier
+                .logs
+                .into_iter()
+                .map(|log| (log.author, log.held))
+                .collect();
+            let metadata = match metadata_by_domain.entry(scope.domain) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut metadata = Vec::new();
+                    if let Some(graph) = inner.graphs.get(&scope.domain) {
+                        for seal in graph.seals() {
+                            metadata.push(seal.id().map_err(credential)?);
+                        }
+                        for opening in graph.openings() {
+                            metadata.push(opening.id().map_err(credential)?);
+                        }
+                        for movement in graph.moves() {
+                            metadata.push(movement.id().map_err(credential)?);
+                        }
+                        for checkpoint in graph.checkpoints() {
+                            metadata.push(checkpoint.id().map_err(credential)?);
+                        }
+                    }
+                    metadata.sort_unstable();
+                    metadata.dedup();
+                    entry.insert(metadata)
+                }
+            };
+            let bytes = encode(&(logs, metadata.as_slice(), revocations))?;
+            encoded.push((scope, bytes));
         }
-        metadata.sort_unstable();
-        metadata.dedup();
-        let bytes = encode(&(
-            logs,
-            metadata,
-            inner
-                .config
-                .revocations
-                .exchange_digest(now()?)
-                .map_err(credential)?,
-        ))?;
-        (bytes, inner.flusher.clone(), inner.locked_commit())
+        (encoded, inner.flusher.clone(), inner.locked_commit())
     };
     flusher.run(commit).await?;
-    Ok(rocky_core::commitment("rocky.link-scope.v2", &bytes))
+    Ok(encoded
+        .into_iter()
+        .map(|(scope, bytes)| (scope, rocky_core::commitment("rocky.link-scope.v2", &bytes)))
+        .collect())
 }
 impl NativeSession {
     async fn offer_link_states<A: RowApplication>(
@@ -478,11 +504,9 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let scopes: Vec<_> = self.proved.iter().copied().collect();
         for batch in scopes.chunks(SIGNAL_SCOPES) {
-            let mut states = Vec::new();
-            for scope in batch {
-                let token = scope_token(replica, *scope).await?;
-                local_states.insert(*scope, token);
-                states.push((*scope, token));
+            let states = scope_tokens(replica, batch).await?;
+            for &(scope, token) in &states {
+                local_states.insert(scope, token);
             }
             self.send(super::Message::LinkState(states)).await?;
             self.acknowledged("link state acknowledgement").await?;

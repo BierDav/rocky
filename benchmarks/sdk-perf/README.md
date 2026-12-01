@@ -37,7 +37,8 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | --- | --- |
 | `commit_small` | `write` of one row, paced every 20 ms: `update` sets a new amount by id, `insert` adds a row, `update_flush` adds `flush`, back to back after a 20 ms pause |
 | `commit_to_event` | start of a `write` to: `commit` its return, `event` the `observe` change with `Local` cause, `event_reread` a read of the row once both have happened |
-| `read_point`, `read_list_50` | a read by id, or 50 rows of one account through an index, paced every 20 ms: `idle`; `idle_closed` back to back for ops/s; `writer` beside a task committing updates back to back; `import` on a joined device while `sync_now` pulls 10k rows |
+| `commit_rebootstrap` | one update while seal rebootstrap is pending, after commits to alternating tables fragment the held ranges |
+| `read_point`, `read_list_50` | a read by id, or 50 rows of one account through an index, paced every 20 ms: `idle`; `idle_closed` back to back for ops/s; `writer_fresh` beside a task committing updates back to back; `writer_paced_fresh` with that writer paced at 40 commits/s; `import` on a joined device while `sync_now` pulls 10k rows |
 | `sync_import` | `sync_now` plus replay of 10k rows on the joined device, until they are readable, with the `import` reads running |
 | `writes_sustained` | one committed update with 1 or 4 writers back to back; ops/s is commits that finish in the 10 s window |
 | `reopen`, `open_cold` | `open` of the 200k replica, `readable` adds the first point read, `close`; cold drops the page cache first |
@@ -45,8 +46,18 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | `sync_latency` | inserts on A paced at 20/s; commit schedule to B's first read of the row |
 | `bootstrap` | `join` to the 200k replica with the invitation already issued, `readable` until B counts all rows |
 
-`service` metrics measure from the actual start of a read, not its scheduled
-instant. B finds synced rows with a query of the rows still missing after each
+Run `commit_rebootstrap` on its own with `--scenarios commit_rebootstrap`.
+It enables the SDK's test probes, so the default matrix excludes it.
+
+Each read phase with a writer opens a fresh fixture before timing begins.
+The `_fresh` suffix distinguishes these results from earlier read
+benchmarks that reused the writer's retained history across phases. If a
+write is refused as busy during the phase, including warmup, the variant
+gains a `_refused` suffix. `writer_busy` counts refusals and
+`writer_commits_per_s` reports successful writes per second.
+
+`service` metrics measure from the actual start of a read or write.
+B finds synced rows with a query of the rows still missing after each
 `observe` event and after 20 ms without one; a separate task timestamps each
 event as it becomes ready. Of the measured rows only that recheck found
 (`found_by_timeout`), `recheck_to_event` is how long after the query returned
@@ -56,7 +67,8 @@ with no event within 5 s. `retried_queries` counts the process's watcher
 queries refused as `Blocked` or `Busy`. A stalled round's error names the
 range the watcher has not seen, the watcher's state and a direct count on B
 before and after one `sync_now`; stderr holds both statuses.
-Variants of one scenario run in order in one process and inherit its state.
+Variants of one scenario run in order in one process. The read phases with
+a writer reset the replica; the other variants inherit its state.
 
 ## Gaps
 

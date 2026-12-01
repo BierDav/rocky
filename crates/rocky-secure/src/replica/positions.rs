@@ -953,6 +953,8 @@ mod runs_tests {
                     (start, start + next(6))
                 })
                 .chain((round % 3 == 0).then_some((u64::MAX - 1, u64::MAX)))
+                .chain((round % 3 == 0).then_some((u64::MAX - 2, u64::MAX - 2)))
+                .chain((round % 3 == 0).then_some((u64::MAX, u64::MAX)))
                 .collect();
             let mut inserted = Runs::default();
             for (start, end) in &intervals {

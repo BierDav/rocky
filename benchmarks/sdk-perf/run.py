@@ -53,6 +53,7 @@ REPOSITORY = HERE.parent.parent
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'rocky-sdk-perf'
 SMALL, LARGE = 10_000, 200_000
 QUICK_SMALL, QUICK_LARGE = 1_000, 5_000
+REBOOTSTRAP, QUICK_REBOOTSTRAP = 40_000, 2_000
 MATRIX = (
     ('commit_small', 'small'),
     ('commit_small', 'large'),
@@ -118,7 +119,7 @@ def describe(checkout):
 
 # Scenarios that drive Rocky through its test-support probes (seal, renew). They build rocky-sdk
 # with that feature, so they run apart from the rest of the matrix.
-PROBED = (('commit_rebootstrap', 'small'),)
+PROBED = (('commit_rebootstrap', 'small'), ('open_rebootstrap', 'rebootstrap'))
 
 
 def features(arguments):
@@ -185,8 +186,12 @@ class Side:
         if self.out.exists() and not arguments.append:
             raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
         small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
+        rebootstrap = QUICK_REBOOTSTRAP if arguments.quick else REBOOTSTRAP
         self.fixtures = {'small': (self.work / 'fixture-small', small),
-                         'large': (self.work / 'fixture-large', large)}
+                         'large': (self.work / 'fixture-large', large),
+                         'rebootstrap': (CACHE / 'fixtures' /
+                                         f'rebootstrap-{rebootstrap}-seed{arguments.seed}',
+                                         rebootstrap)}
 
     def seed(self, selected, arguments):
         shutil.rmtree(self.work, ignore_errors=True)
@@ -199,9 +204,22 @@ class Side:
                                       'invocation': uuid.uuid4().hex}) + '\n')
         for size in sorted({size for _, size in selected}):
             directory, rows = self.fixtures[size]
+            if size == 'rebootstrap':
+                self.seed_shared(directory, rows, arguments)
+                continue
             subprocess.run([self.binary, 'seed', '--dir', directory, '--rows', str(rows),
                             '--seed', str(arguments.seed)], check=True)
         os.sync()
+
+    def seed_shared(self, directory, rows, arguments):
+        if (directory / 'fixture.json').exists():
+            return
+        staging = directory.with_name(directory.name + '.seeding')
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([self.binary, 'seed', '--dir', staging, '--rows', str(rows),
+                        '--seed', str(arguments.seed), '--shape', 'rebootstrap'], check=True)
+        staging.rename(directory)
 
     def execute(self, scenario, size, repeat, arguments):
         flags = ['--quick'] if arguments.quick else []

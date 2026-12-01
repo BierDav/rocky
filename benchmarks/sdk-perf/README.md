@@ -45,6 +45,7 @@ operation it delays (no coordinated omission). Every loop discards warmup.
 | `sync_converge` | two Live devices over TCP, 3 measured rounds of 1000 inserts committed back to back on A; `total` until B's observer first reads all, `per_change` commit start to that read |
 | `sync_latency` | inserts on A paced at 20/s; commit schedule to B's first read of the row |
 | `bootstrap` | `join` to the 200k replica with the invitation already issued, `readable` until B counts all rows |
+| `open_rebootstrap` | `open` of a copy of a 40k-row replica with a `Peers` `SealRebootstrap`: 32 earlier authors, a seal, then 8000 single-row commits alternating two tables; `readable` adds a point read, `status` the first `status()`, `settled` until process CPU stays under 15% for 10 s; `cpu` and `rchar` (KiB) cover open to settled; `first` opens the fresh copy, `again` reopens it. The fixture is seeded once per row count and seed under `~/.cache/rocky-sdk-perf/fixtures` and shared by both sides |
 
 Run `commit_rebootstrap` on its own with `--scenarios commit_rebootstrap`.
 It enables the SDK's test probes, so the default matrix excludes it.

@@ -103,6 +103,16 @@ impl Pair {
             .await
             .unwrap();
     }
+    async fn half_full(&self) {
+        let retained = self.retained_bytes().await;
+        self.follower
+            .set_retention_limits(crate::RetentionLimits {
+                hard_bytes: (retained * 2) as usize,
+                ..crate::RetentionLimits::default()
+            })
+            .await
+            .unwrap();
+    }
     async fn retained_bytes(&self) -> u64 {
         self.follower
             .checkpoint_status(self.items())
@@ -121,7 +131,8 @@ fn sole_copies(report: &crate::CompactReport) -> usize {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_follower_compacts_at_a_seal_it_finalized_and_prunes_once_a_peer_holds_the_history() {
+async fn a_follower_near_its_cap_compacts_at_a_finalized_seal_and_prunes_once_a_peer_holds_the_history()
+ {
     let pair = Pair::new().await;
     insert(&pair.publisher, "x", "kept").await;
     churn(&pair.publisher, RIVAL_CHURN, "c").await;
@@ -130,7 +141,15 @@ async fn a_follower_compacts_at_a_seal_it_finalized_and_prunes_once_a_peer_holds
     let domain = pair.lineage.domain;
 
     pair.follower.finalize_path(domain).await.unwrap();
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
+    assert_eq!(
+        report.compacted, None,
+        "far below its cap a follower keeps its history and serves no checkpoint of its own"
+    );
+    assert_eq!(report.pruned, 0);
+
+    pair.half_full().await;
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert_eq!(report.compacted, Some(sealed.id().unwrap()));
     assert_eq!(
         report.pruned, 0,
@@ -140,7 +159,7 @@ async fn a_follower_compacts_at_a_seal_it_finalized_and_prunes_once_a_peer_holds
 
     let before = pair.retained_bytes().await;
     pair.publisher_holds_what_it_sent().await;
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert!(
         report.pruned > 0,
         "a blocked prune retries without a new seal: {report:?}"
@@ -148,7 +167,7 @@ async fn a_follower_compacts_at_a_seal_it_finalized_and_prunes_once_a_peer_holds
     assert!(report.blocked.is_empty(), "{report:?}");
     assert!(pair.retained_bytes().await < before);
 
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert_eq!(report.pruned, 0);
     assert_eq!(report.compacted, Some(sealed.id().unwrap()));
     assert_eq!(titles(&pair.follower).await, titles(&pair.publisher).await);
@@ -182,7 +201,7 @@ async fn a_follower_at_its_retention_cap_syncs_again_after_pruning_behind_a_fina
     pair.publisher_holds_what_it_sent().await;
     let report = pair
         .follower
-        .compact_finalized(pair.lineage.domain)
+        .relieve_retention(pair.lineage.domain)
         .await
         .unwrap();
     assert!(report.pruned > 0, "{report:?}");
@@ -209,7 +228,8 @@ async fn a_follower_whose_compacted_seal_loses_waits_for_its_rebootstrap_and_the
     pair.pull().await;
     pair.follower.finalize_path(domain).await.unwrap();
     pair.publisher_holds_what_it_sent().await;
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    pair.half_full().await;
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert_eq!(report.compacted, Some(sealed.id().unwrap()));
     assert!(report.pruned > 0, "{report:?}");
 
@@ -226,7 +246,7 @@ async fn a_follower_whose_compacted_seal_loses_waits_for_its_rebootstrap_and_the
     assert_eq!(status.rebootstrap, Some(sealed.id().unwrap()));
 
     let retained = pair.retained_bytes().await;
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert!(
         report.waiting.is_some(),
         "a lost compaction is left to the rebootstrap: {report:?}"
@@ -255,7 +275,8 @@ async fn a_follower_whose_compacted_seal_loses_waits_for_its_rebootstrap_and_the
     assert_eq!(titles(&pair.follower).await, titles(&pair.publisher).await);
 
     pair.follower.finalize_path(domain).await.unwrap();
-    let report = pair.follower.compact_finalized(domain).await.unwrap();
+    pair.half_full().await;
+    let report = pair.follower.relieve_retention(domain).await.unwrap();
     assert_eq!(report.waiting, None, "{report:?}");
     assert_eq!(report.compacted, Some(winner.id().unwrap()));
     assert_eq!(titles(&pair.follower).await, titles(&pair.publisher).await);

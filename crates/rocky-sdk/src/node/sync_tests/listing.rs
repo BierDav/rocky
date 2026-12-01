@@ -358,7 +358,7 @@ async fn an_admin_link_alone_lists_checkpoints_and_a_member_link_does_not() -> R
 }
 
 #[tokio::test]
-async fn a_worker_prunes_behind_seals_it_finalizes_while_the_admin_compacts_when_it_seals()
+async fn a_worker_near_its_cap_prunes_behind_finalized_seals_while_the_admin_compacts_when_it_seals()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -397,6 +397,19 @@ async fn a_worker_prunes_behind_seals_it_finalizes_while_the_admin_compacts_when
                 .checkpoint_status(scope)
                 .await?
                 .retained_bytes;
+            worker.finalize_seals().await;
+            assert_eq!(
+                worker.replica.compaction_status(domain).await?.compacted,
+                None,
+                "far below its cap the worker keeps its history"
+            );
+            worker
+                .replica
+                .set_retention_limits(rocky_secure::RetentionLimits {
+                    hard_bytes: (retained * 2) as usize,
+                    ..Default::default()
+                })
+                .await?;
 
             worker.finalize_seals().await;
             let status = worker.replica.compaction_status(domain).await?;

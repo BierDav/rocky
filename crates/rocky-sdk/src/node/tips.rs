@@ -453,7 +453,7 @@ impl Node {
         if self.signs_for_members().await {
             return;
         }
-        if let Err(error) = self.replica.compact_finalized(self.domain().scope).await {
+        if let Err(error) = self.replica.relieve_retention(self.domain().scope).await {
             self.activity
                 .record_changed(crate::activity::ActivityKind::RetentionFailed {
                     error: error.to_string(),

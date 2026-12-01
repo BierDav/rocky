@@ -2101,7 +2101,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.compact_and_prune(inner, domain, keep, Recompact::NewestCompacted, waiting)
             .await
     }
-    pub async fn compact_finalized(&self, domain: Scope) -> Result<CompactReport, Error> {
+    pub async fn relieve_retention(&self, domain: Scope) -> Result<CompactReport, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         if inner.compaction_lost(domain).await?.is_some() {
@@ -2109,6 +2109,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 waiting: Some("a compacted seal lost and the replica rebootstraps".into()),
                 ..inner.finalized_report(domain).await?
             });
+        }
+        if !inner.limits.under_pressure(inner.budgeted_bytes().await?) {
+            return inner.finalized_report(domain).await;
         }
         self.compact_and_prune(inner, domain, 0, Recompact::Never, None)
             .await

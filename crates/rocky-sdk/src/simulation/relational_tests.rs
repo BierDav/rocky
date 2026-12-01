@@ -1216,4 +1216,34 @@ mod regressions {
         )
         .await
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn reapplying_later_member_of_multi_scope_transaction_rewinds_earlier_member()
+    -> Result<(), Failure> {
+        let scenario = Scenario {
+            invites: Invites::Partial,
+            ..soak_at(196209, Wall::Moving)
+        };
+        holds_at(
+            196209,
+            scenario,
+            vec![
+                Partition("l3".into()),
+                Sync(0),
+                Change(
+                    1,
+                    Change::Pair {
+                        list: "l3".into(),
+                        code: 2,
+                        name: 0,
+                        points: 3,
+                    },
+                ),
+                Seal(0),
+                Compact(0),
+                Restart(1),
+            ],
+        )
+        .await
+    }
 }

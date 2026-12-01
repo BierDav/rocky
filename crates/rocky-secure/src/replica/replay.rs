@@ -1752,6 +1752,23 @@ impl<A: RowApplication> Inner<A> {
             };
             starts.push((self.scope_id(scope).await?, (era, stamp(header))));
         }
+        if transaction.1 > 1 {
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT scope,era,clock,author,sequence FROM secure_replayed WHERE txn=? AND sealed=0",
+                        [transaction.0.to_vec()],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [SqlValue::Integer(scope), rest @ ..] = row.as_slice() else {
+                    return Err(Error::Corrupt("replayed member".into()));
+                };
+                starts.push((*scope, order_of(rest)?));
+            }
+        }
         let mut position = starts
             .iter()
             .map(|(_, order)| order.clone())

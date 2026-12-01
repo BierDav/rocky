@@ -565,6 +565,11 @@ pub struct RetentionLimits {
     pub hard_bytes: usize,
     pub handles: usize,
 }
+impl RetentionLimits {
+    pub fn under_pressure(&self, retained_bytes: u64) -> bool {
+        retained_bytes.saturating_mul(2) >= self.hard_bytes as u64
+    }
+}
 impl Default for RetentionLimits {
     fn default() -> Self {
         Self {
@@ -1861,7 +1866,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 )
                 .await?;
             Ok(())
-        })
+        })?;
+        inner.prune_settled.clear();
+        Ok(())
     }
     pub async fn retention_policy(
         &self,

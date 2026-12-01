@@ -50,6 +50,7 @@ mod people;
 mod reactor;
 mod registry;
 mod request;
+mod retention;
 mod rollout;
 mod scheduling;
 mod schema;
@@ -100,6 +101,7 @@ pub use people::{
 };
 #[cfg(feature = "qualification")]
 pub use reactor::{ReactorMeasurements, ReactorSnapshot, SqlCallTiming};
+pub use retention::RetentionLimits;
 
 pub use rocky_core::replay::{DropReason, TransactionOutcome};
 pub use rocky_core::{Affinity, DeleteAction};

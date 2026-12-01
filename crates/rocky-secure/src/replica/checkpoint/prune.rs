@@ -13,6 +13,14 @@ pub enum PruneBlock {
         operation: Hash,
     },
 }
+impl PruneBlock {
+    pub fn clears_by_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::Durability | Self::Unacknowledged { .. } | Self::SoleCopy { .. }
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneReport {
     pub pruned: u64,

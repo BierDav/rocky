@@ -507,6 +507,7 @@ pub(super) struct Inner<A> {
     changes: u64,
     pub(super) wal_limits: (u64, u64),
     pub(super) limits: RetentionLimits,
+    pub(super) prune_settled: BTreeSet<rocky_core::Scope>,
     maintenance_error: Option<String>,
     maintenance: maintenance::Pass,
     maintenance_backoff: Option<(u64, u32)>,
@@ -1217,6 +1218,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             wal_limits: (group::WAL_CHECKPOINT_BYTES, group::WAL_LIMIT_BYTES),
             file,
             limits: RetentionLimits::default(),
+            prune_settled: BTreeSet::new(),
             maintenance_error: None,
             maintenance: Default::default(),
             maintenance_backoff: None,
@@ -2446,14 +2448,17 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(self.frame(hash).await?.ok_or(hash)))
     }
+    pub(super) async fn budgeted_bytes(&self) -> Result<u64, Error> {
+        let (_, bytes) = self.retained().await?;
+        bytes
+            .checked_sub(self.migration_bytes().await?)
+            .ok_or_else(|| Error::Corrupt("migration accounting exceeds history".into()))
+    }
     async fn check_budget(&self, incoming: usize) -> Result<(), Error> {
         if self.publishing {
             return Ok(());
         }
-        let (_, bytes) = self.retained().await?;
-        let bytes = bytes
-            .checked_sub(self.migration_bytes().await?)
-            .ok_or_else(|| Error::Corrupt("migration accounting exceeds history".into()))?;
+        let bytes = self.budgeted_bytes().await?;
         if bytes
             .checked_add(incoming as u64)
             .is_none_or(|total| total > self.limits.hard_bytes as u64)

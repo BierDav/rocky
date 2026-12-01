@@ -446,5 +446,18 @@ impl Node {
                     });
             }
         }
+        self.retain_behind_finalized_seals().await;
+    }
+
+    async fn retain_behind_finalized_seals(&self) {
+        if self.signs_for_members().await {
+            return;
+        }
+        if let Err(error) = self.replica.relieve_retention(self.domain().scope).await {
+            self.activity
+                .record_changed(crate::activity::ActivityKind::RetentionFailed {
+                    error: error.to_string(),
+                });
+        }
     }
 }

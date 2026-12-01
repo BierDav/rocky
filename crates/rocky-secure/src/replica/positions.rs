@@ -304,7 +304,14 @@ pub(super) struct PositionRangeCache {
     cached: std::sync::Mutex<Option<RangeSnapshot>>,
     #[cfg(test)]
     pub(super) stats: RangeCacheStats,
+    #[cfg(test)]
+    reread_pause: std::sync::Mutex<Option<ReadPause>>,
 }
+#[cfg(test)]
+type ReadPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct RangeCacheStats {
@@ -329,6 +336,8 @@ impl PositionRangeCache {
             cached: Default::default(),
             #[cfg(test)]
             stats: Default::default(),
+            #[cfg(test)]
+            reread_pause: Default::default(),
         })
     }
     fn cached(&self) -> std::sync::MutexGuard<'_, Option<RangeSnapshot>> {
@@ -398,10 +407,12 @@ impl<A: RowApplication> Inner<A> {
                     true => cache.changed.take(),
                     false => cache.changed.peek(),
                 };
-                if let Some(changed) = changed {
-                    return self
+                if let Some(changed) = changed
+                    && let Some(ranges) = self
                         .reread_position_ranges(snapshot, changed, (before, committed), domain)
-                        .await;
+                        .await?
+                {
+                    return Ok(ranges);
                 }
             }
             _ => {}
@@ -470,8 +481,19 @@ impl<A: RowApplication> Inner<A> {
         changed: std::collections::BTreeSet<crate::sqlite::BlobKey>,
         (before, committed): (RangeMark, bool),
         domain: Scope,
-    ) -> Result<Arc<[PositionRange]>, Error> {
+    ) -> Result<Option<Arc<[PositionRange]>>, Error> {
         let cache = &self.position_ranges;
+        #[cfg(test)]
+        let pause = cache
+            .reread_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        #[cfg(test)]
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
         let mut groups = snapshot.groups.clone();
         for key in changed {
             let ranges = self.position_range_group(&key).await?;
@@ -486,10 +508,10 @@ impl<A: RowApplication> Inner<A> {
         let ranges = fresh.of(domain);
         match committed {
             true if cache.mark(&self.conn).await? == before => *cache.cached() = Some(fresh),
-            true => {}
+            true => return Ok(None),
             false => *cache.cached() = Some(snapshot),
         }
-        Ok(ranges)
+        Ok(Some(ranges))
     }
     async fn position_range_group(
         &self,
@@ -920,6 +942,21 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(ranges)
+    }
+    pub(crate) fn pause_position_reread_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        *self
+            .position_ranges
+            .reread_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, resumed));
+        (reached, resume)
     }
     pub(crate) fn position_range_cache_for_test(&self) -> [u64; 4] {
         let stats = &self.position_ranges.stats;

@@ -38,7 +38,6 @@ pub(crate) enum Request {
         bool,
         Reply<crate::RetentionStatus>,
     ),
-    #[cfg(any(test, feature = "test-support"))]
     RetentionLimits(
         Option<crate::RetentionLimits>,
         Reply<crate::RetentionLimits>,
@@ -109,7 +108,6 @@ impl Request {
             Self::Retention(_, _, _, reply) => {
                 let _ = reply.send(Err(error));
             }
-            #[cfg(any(test, feature = "test-support"))]
             Self::RetentionLimits(_, reply) => {
                 let _ = reply.send(Err(error));
             }

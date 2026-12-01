@@ -23,7 +23,6 @@ impl Node {
             Request::Retention(a, b, c, reply) => {
                 let _ = reply.send(self.retention(&a, b, c).await);
             }
-            #[cfg(any(test, feature = "test-support"))]
             Request::RetentionLimits(a, reply) => {
                 let _ = reply.send(
                     async {

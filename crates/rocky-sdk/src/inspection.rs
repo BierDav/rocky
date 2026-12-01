@@ -46,19 +46,6 @@ impl Database {
         self.send(|reply| Request::Retention(collection.into(), None, true, reply))
             .await
     }
-    /// The database-wide retention limits.
-    pub async fn retention_limits(&self) -> Result<crate::RetentionLimits, crate::Error> {
-        self.send(|reply| Request::RetentionLimits(None, reply))
-            .await
-    }
-    /// Changes the database-wide retention limits.
-    pub async fn set_retention_limits(
-        &self,
-        limits: crate::RetentionLimits,
-    ) -> Result<crate::RetentionLimits, crate::Error> {
-        self.send(|reply| Request::RetentionLimits(Some(limits), reply))
-            .await
-    }
     /// The activity log after `after`, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn activity(

@@ -602,3 +602,62 @@ async fn a_write_rereads_only_the_position_ranges_it_changed() {
     run("DELETE FROM secure_position_ranges WHERE length(author)=32 AND author NOT IN (SELECT author FROM secure_position_sources)").await;
     assert_eq!(agrees("the added authors removed").await, ranges);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_commit_by_another_connection_during_a_reread_scans_the_table_again() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let path = dir.path().join("mixed.db");
+    let replica = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .unwrap();
+    replica
+        .author(
+            [1; 32],
+            vec![change(f.public, 1, None, Some(f.app().name("row")))],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let domain = f.public.domain;
+    let run = async |sql: &str| {
+        inner.conn.execute(sql, ()).await.unwrap();
+    };
+    run("INSERT INTO secure_position_ranges SELECT scope,randomblob(32),kind,pending,start,end FROM secure_position_ranges LIMIT 1").await;
+    let first = inner.position_ranges_for_test(domain).await.unwrap();
+    assert_eq!(
+        first,
+        inner
+            .scanned_position_ranges_for_test(domain)
+            .await
+            .unwrap()
+    );
+    run("UPDATE secure_position_ranges SET end=end+1 WHERE author=(SELECT MIN(author) FROM secure_position_ranges)").await;
+    let other = crate::sqlite::Connection::open(&path).unwrap();
+    let [_, scans, _, _] = inner.position_range_cache_for_test();
+    let (reached, resume) = inner.pause_position_reread_for_test();
+    let interleave = async {
+        reached.await.unwrap();
+        other
+            .execute("UPDATE secure_position_ranges SET end=end+1", ())
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (read, ()) = tokio::join!(inner.position_ranges_for_test(domain), interleave);
+    assert_eq!(
+        read.unwrap(),
+        inner
+            .scanned_position_ranges_for_test(domain)
+            .await
+            .unwrap(),
+        "ranges reread across another connection's commit are not mixed with cached ones"
+    );
+    assert_eq!(
+        inner.position_range_cache_for_test()[1],
+        scans + 1,
+        "a version changed during the reread scans the table again"
+    );
+}

@@ -413,7 +413,7 @@ impl Node {
             return Ok(());
         }
         self.seal_followed(scope).await?;
-        self.replica.compact(scope, 0).await?;
+        self.compact_for_members(scope).await?;
         self.list_checkpoints(scope).await
     }
 

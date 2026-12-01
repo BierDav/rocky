@@ -19,7 +19,7 @@ impl Node {
         self.follow_main_when_held().await?;
         self.blockers().await
     }
-    async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
+    pub(super) async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
         match self.replica.compact(scope, 0).await {
             Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),
             Err(error) => Err(error.into()),
@@ -74,7 +74,9 @@ impl Node {
             let byte_threshold = (self.replica.retention_limits().await.hard_bytes / 4) as u64;
             let routine_due = self.replica.unsealed_replayed_transactions().await?
                 >= rocky_secure::ROUTINE_SEAL_TRANSACTIONS
-                || (byte_threshold > 0 && self.replica.retained_bytes().await? >= byte_threshold);
+                || (byte_threshold > 0
+                    && self.replica.retained_bytes().await? >= byte_threshold
+                    && self.replica.tip_observation(scope).await?.operations_since_seal > 0);
             let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
                 return Ok(due.then_some(crate::SealSkip::NoFollowedBookmark));

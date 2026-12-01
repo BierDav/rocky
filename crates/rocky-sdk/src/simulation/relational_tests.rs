@@ -1172,4 +1172,48 @@ mod regressions {
         )
         .await
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_clean_keeps_wait_reasons_for_still_pending_frames() -> Result<(), Failure> {
+        let scenario = Scenario {
+            invites: Invites::Partial,
+            ..soak_at(195063, Wall::Moving)
+        };
+        holds_at(
+            195063,
+            scenario,
+            vec![
+                Seal(0),
+                SyncPair(0, 2),
+                InviteTo(0, 2, "l0".into()),
+                Crash(2, None),
+                Change(
+                    0,
+                    Change::Raise {
+                        list: "l1".into(),
+                        card: 5,
+                        by: 1,
+                    },
+                ),
+                Change(
+                    2,
+                    Change::Pair {
+                        list: "l0".into(),
+                        code: 0,
+                        name: 2,
+                        points: 3,
+                    },
+                ),
+                Change(
+                    1,
+                    Change::Raise {
+                        list: "l1".into(),
+                        card: 2,
+                        by: 3,
+                    },
+                ),
+            ],
+        )
+        .await
+    }
 }

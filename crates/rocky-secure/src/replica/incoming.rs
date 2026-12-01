@@ -375,7 +375,9 @@ impl<A: RowApplication> Inner<A> {
                 };
                 if let Some(hash) = next {
                     pass.clean = Some(hash);
-                    if !pass.examined.contains(&hash) {
+                    if !pass.examined.contains(&hash)
+                        && self.stored_status(hash).await?.as_deref() != Some("pending")
+                    {
                         self.unwait(hash);
                         self.hold_ahead(hash, None);
                     }

@@ -236,6 +236,57 @@ pub struct Writes {
     counts: Mutex<std::collections::HashMap<String, TableCount>>,
     rows: std::sync::RwLock<RowCounters>,
     row_failures: std::sync::atomic::AtomicU64,
+    keys: std::sync::RwLock<std::collections::HashMap<String, Vec<std::sync::Weak<ChangedKeys>>>>,
+}
+pub type BlobKey = (Vec<u8>, Vec<u8>);
+pub struct ChangedKeys {
+    columns: [i32; 2],
+    limit: usize,
+    keys: Mutex<Option<std::collections::BTreeSet<BlobKey>>>,
+}
+impl ChangedKeys {
+    pub fn take(&self) -> Option<std::collections::BTreeSet<BlobKey>> {
+        self.lock().replace(Default::default())
+    }
+    pub fn peek(&self) -> Option<std::collections::BTreeSet<BlobKey>> {
+        self.lock().clone()
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<std::collections::BTreeSet<BlobKey>>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn record(&self, row: &rocky_sqlite::PreUpdate) {
+        use rocky_sqlite::Change;
+        use rusqlite::types::ValueRef;
+        let key = |first: rusqlite::Result<ValueRef<'_>>,
+                   second: rusqlite::Result<ValueRef<'_>>| {
+            match (first, second) {
+                (Ok(ValueRef::Blob(first)), Ok(ValueRef::Blob(second))) => {
+                    Some((first.to_vec(), second.to_vec()))
+                }
+                _ => None,
+            }
+        };
+        let [first, second] = self.columns;
+        let before = || key(row.before(first), row.before(second));
+        let after = || key(row.after(first), row.after(second));
+        let changed = match row.change() {
+            Change::Insert => vec![after()],
+            Change::Delete => vec![before()],
+            Change::Update => vec![before(), after()],
+        };
+        let mut keys = self.lock();
+        for key in changed {
+            match (key, keys.as_mut()) {
+                (Some(key), Some(known)) if known.len() < self.limit || known.contains(&key) => {
+                    known.insert(key);
+                }
+                (_, Some(_)) => *keys = None,
+                (_, None) => {}
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct TableCount {
@@ -320,6 +371,16 @@ impl Writes {
     fn observe(&self, table: &str, row: &rocky_sqlite::PreUpdate) {
         use rocky_sqlite::Change;
         let update = row.change() == Change::Update;
+        if let Some(watches) = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(table)
+        {
+            for watch in watches.iter().filter_map(std::sync::Weak::upgrade) {
+                watch.record(row);
+            }
+        }
         let rows = self
             .rows
             .read()
@@ -468,6 +529,30 @@ impl Connection {
             }
         }
         Ok(writes)
+    }
+    pub fn watch_changed_keys(
+        &self,
+        table: String,
+        columns: [i32; 2],
+        limit: usize,
+    ) -> Result<std::sync::Arc<ChangedKeys>> {
+        if columns.iter().any(|column| *column < 0) {
+            return Err(Error::Type("negative watched column".into()));
+        }
+        let watch = std::sync::Arc::new(ChangedKeys {
+            columns,
+            limit,
+            keys: Mutex::new(Some(Default::default())),
+        });
+        let writes = self.hooks()?.writes;
+        let mut keys = writes
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let watches = keys.entry(table).or_default();
+        watches.retain(|watch| watch.strong_count() > 0);
+        watches.push(std::sync::Arc::downgrade(&watch));
+        Ok(watch)
     }
     pub fn watch_integer_rows(
         &self,

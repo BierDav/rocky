@@ -204,12 +204,22 @@ impl BookmarkMoveStatement {
 
 macro_rules! signed_statement {
     ($signed:ident, $statement:ident, $format:ident, $label:literal, $id:literal) => {
-        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Clone, Debug, Serialize, Deserialize)]
         pub struct $signed {
             pub statement: $statement,
             pub link: Option<$crate::tips::ChainLink>,
             endorsement: Endorsement,
+            #[serde(skip)]
+            cached_id: std::sync::OnceLock<Commitment>,
         }
+        impl PartialEq for $signed {
+            fn eq(&self, other: &Self) -> bool {
+                self.statement == other.statement
+                    && self.link == other.link
+                    && self.endorsement == other.endorsement
+            }
+        }
+        impl Eq for $signed {}
         impl $signed {
             pub fn sign(
                 statement: $statement,
@@ -242,6 +252,7 @@ macro_rules! signed_statement {
                     endorsement: Endorsement::sign(signer, chain, $label, &(&statement, &link))?,
                     statement,
                     link,
+                    cached_id: std::sync::OnceLock::new(),
                 };
                 signed.to_bytes()?;
                 Ok(signed)
@@ -311,9 +322,14 @@ macro_rules! signed_statement {
                 &self.endorsement
             }
             pub fn id(&self) -> Result<Commitment, Error> {
+                if let Some(id) = self.cached_id.get() {
+                    return Ok(*id);
+                }
                 #[cfg(test)]
                 $crate::tips::tests::count_id();
-                Ok(rocky_core::commitment($id, &self.to_bytes()?))
+                let id = rocky_core::commitment($id, &self.to_bytes()?);
+                let _ = self.cached_id.set(id);
+                Ok(id)
             }
             pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
                 let bytes = encode(self)?;

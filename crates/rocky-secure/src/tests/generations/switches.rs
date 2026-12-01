@@ -334,6 +334,36 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
             .is_err(),
         "the base keeps the old numeric identity's sequence mark"
     );
+    let tags = lineage.scope("tags");
+    let statements = lineage.publish(&alice, 2).await.unwrap();
+    let past = alice.followed_tip().await;
+    carol.receive_tip_statements(&statements).await.unwrap();
+    alice.finalize_path(lineage.domain).await.unwrap();
+    carol.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        carol
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(past.0)
+    );
+    carol
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute(
+            "DELETE FROM secure_seal_bounds WHERE scope IN (SELECT id FROM secure_scope_state WHERE scope=?)",
+            [encode(&tags).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        carol.unverified_scopes(lineage.domain).await.unwrap(),
+        vec![tags],
+        "like a replica that finalized past the introducing seal before the upgrade, the joiner has not verified the new table"
+    );
     identity_insert(
         &session(&alice).await,
         "INSERT INTO tags VALUES('first','after the schema change')",
@@ -341,7 +371,6 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
     )
     .await
     .unwrap();
-    let tags = lineage.scope("tags");
     let frame = crate::tests::stored_frames(&alice, "SELECT header,body FROM secure_operations")
         .await
         .into_iter()
@@ -371,6 +400,17 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
             .finalized,
         Some(next.0)
     );
+    alice.finalize_path(lineage.domain).await.unwrap();
+    for replica in [&alice, &carol] {
+        assert!(
+            replica
+                .seal_rebootstraps(lineage.domain)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a replica already past the introducing seal needs no state for the new table"
+        );
+    }
     assert_eq!(
         select(&carol, "SELECT label FROM tags").await,
         vec![vec![text("after the schema change")]]

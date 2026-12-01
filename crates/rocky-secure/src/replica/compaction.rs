@@ -2312,6 +2312,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn bump_authority_for_test(&self) {
         self.inner.lock(Class::Background).await.bump_authority();
     }
+    pub(crate) async fn context_epoch(&self) -> u64 {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .context_epoch
+            .load(Ordering::Relaxed)
+    }
+    pub(crate) async fn scope_base_seal(&self, scope: ResourceScope) -> Option<Commitment> {
+        let inner = self.inner.lock(Class::Background).await;
+        let id = inner.find_scope_id(scope).await.unwrap()?;
+        inner.base_seal(id).await.unwrap()
+    }
     pub(crate) async fn removing_seal(&self, domain: Scope) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;
         inner.last_removing_seal(domain).unwrap()

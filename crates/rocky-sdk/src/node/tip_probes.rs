@@ -124,14 +124,14 @@ impl Node {
     async fn inspect_tips(&self, scope: Scope) -> Result<TipInspection, Failure> {
         let graph = self.replica.tip_graph(scope).await?;
         let mut held = std::collections::BTreeMap::new();
-        for seal in &graph.seals {
+        for seal in graph.seals() {
             let id = seal.id()?;
             if let Some(how) = self.replica.held_seal(scope, id).await? {
                 held.insert(id, how);
             }
         }
         let seals = graph
-            .seals
+            .seals()
             .iter()
             .map(|seal| {
                 let statement = &seal.statement;
@@ -176,7 +176,7 @@ impl Node {
             })
             .collect::<Result<_, Failure>>()?;
         let openings = graph
-            .openings
+            .openings()
             .iter()
             .map(|opening| {
                 Ok(TipOpening {
@@ -187,7 +187,7 @@ impl Node {
             })
             .collect::<Result<_, Failure>>()?;
         let names = graph
-            .moves
+            .moves()
             .iter()
             .map(|movement| movement.statement.name.clone())
             .collect::<std::collections::BTreeSet<_>>();
@@ -197,7 +197,7 @@ impl Node {
                 Ok(Bookmark {
                     tip: graph.bookmark(&name)?.map(|tip| hex(&tip.0)),
                     moves: graph
-                        .moves
+                        .moves()
                         .iter()
                         .filter(|movement| movement.statement.name == name)
                         .map(|movement| {

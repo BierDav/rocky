@@ -47,7 +47,7 @@ impl<A: RowApplication> Inner<A> {
                         let stage: SchemaStage = decode(encoded)?;
                         let graph = self.graph_for(s.scope)?;
                         let opening = graph
-                            .openings
+                            .openings()
                             .iter()
                             .find(|o| o.id().ok() == Some(s.opening))
                             .ok_or_else(|| denied("migration opening missing"))?;

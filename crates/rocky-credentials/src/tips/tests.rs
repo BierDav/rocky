@@ -42,7 +42,7 @@ fn chain(
         )
         .unwrap();
         link = link.next(signed.id().unwrap());
-        graph.moves.push(signed.clone());
+        graph.push_move(signed.clone());
         moves.push(signed);
     }
     moves
@@ -149,7 +149,7 @@ fn a_trusted_identity_keeps_both_lanes_through_unlink_and_root_cuts() {
             ),
         )
         .unwrap();
-        graph.moves.push(signed.clone());
+        graph.push_move(signed.clone());
         signed.id().unwrap()
     };
     let kept: BTreeSet<_> = (0..6).map(|n| append(&mut graph, n % 2, n)).collect();
@@ -370,11 +370,12 @@ fn seal_lookups_use_the_index() {
                 schema: graph.genesis_schema,
             },
         };
-        graph
-            .seals
-            .push(SignedSeal::sign(statement, &owner).unwrap());
+        graph.push_seal(SignedSeal::sign(statement, &owner).unwrap());
     }
-    let (first, last) = (graph.seals[0].id().unwrap(), graph.seals[39].id().unwrap());
+    let (first, last) = (
+        graph.seals()[0].id().unwrap(),
+        graph.seals()[39].id().unwrap(),
+    );
     assert_eq!(graph.seal_by_id(last).unwrap().id().unwrap(), last);
     let before = ids_computed();
     assert_eq!(graph.seal_by_id(last).unwrap().id().unwrap(), last);
@@ -415,7 +416,7 @@ fn walking_a_long_seal_line_hashes_each_statement_once() {
         )
         .unwrap();
         tips.push(seal.successor().unwrap().unwrap());
-        graph.seals.push(seal);
+        graph.push_seal(seal);
     }
     let head = *tips.last().unwrap();
     let before = ids_computed();
@@ -462,12 +463,12 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
     };
     let genesis = graph.genesis();
     let schema = graph.genesis_schema;
-    graph.seals.push(continue_at(genesis, 0, schema));
-    graph.seals.push(continue_at(genesis, 1, schema));
+    graph.push_seal(continue_at(genesis, 0, schema));
+    graph.push_seal(continue_at(genesis, 1, schema));
     let winning = graph.seal(genesis).unwrap().unwrap().clone();
     let won = winning.successor().unwrap().unwrap();
     let losing = graph
-        .seals
+        .seals()
         .iter()
         .find(|seal| seal.id().unwrap() != winning.id().unwrap())
         .unwrap()
@@ -478,7 +479,7 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
     assert_eq!(graph.late_anchor(lost).unwrap(), genesis);
     let beyond = continue_at(lost, 2, schema);
     let further = beyond.successor().unwrap().unwrap();
-    graph.seals.push(beyond);
+    graph.push_seal(beyond);
     assert_eq!(
         graph.late_anchor(further).unwrap(),
         genesis,
@@ -486,7 +487,7 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
     );
     let changed = continue_at(lost, 3, [5; 32]);
     let other_schema = changed.successor().unwrap().unwrap();
-    graph.seals.push(changed);
+    graph.push_seal(changed);
     assert_eq!(
         graph.late_anchor(other_schema).unwrap(),
         other_schema,
@@ -537,12 +538,12 @@ fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
     };
     let (first, first_head) = line(&graph, 1);
     let (second, second_head) = line(&graph, 2);
-    graph.seals = first.clone();
+    *graph.seals_mut() = first.clone();
     assert_eq!(graph.line_root(first_head).unwrap(), graph.genesis());
     assert_eq!(graph.seal(graph.genesis()).unwrap(), Some(&first[0]));
     assert_eq!(graph.continuing(first_head).unwrap(), Some(&first[2]));
 
-    graph.seals = second.clone();
+    *graph.seals_mut() = second.clone();
     assert_eq!(
         graph.seal(graph.genesis()).unwrap(),
         Some(&second[0]),
@@ -553,8 +554,8 @@ fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
     assert!(graph.schema_any(first_head).is_err());
     assert_eq!(graph.schema_any(second_head).unwrap(), graph.genesis_schema);
 
-    graph.seals.pop();
-    graph.seals.push(first[2].clone());
+    graph.seals_mut().pop();
+    graph.push_seal(first[2].clone());
     assert_eq!(
         graph.continuing(second_head).unwrap(),
         None,
@@ -562,4 +563,51 @@ fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
     );
     assert_eq!(graph.continuing(first_head).unwrap(), Some(&first[2]));
     assert!(graph.seal_by_id(second[2].id().unwrap()).is_err());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn replacing_an_earlier_seal_under_an_unchanged_tail_reindexes_it() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let owner = PrivateKey::new();
+    let continue_at = |tip: TipId, author: u8, schema: Commitment| {
+        SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip,
+                frontier: vec![crate::AuthorMark {
+                    author: rocky_core::WriterId::from_bytes([author; 32]),
+                    sequence: 0,
+                }],
+                action: SealAction::Continue { schema },
+            },
+            &owner,
+        )
+        .unwrap()
+    };
+    let genesis = graph.genesis();
+    let removed = continue_at(genesis, 1, [5; 32]);
+    let removed_tip = removed.successor().unwrap().unwrap();
+    let tail = continue_at(removed_tip, 2, [5; 32]);
+    graph.push_seal(removed);
+    graph.push_seal(tail);
+    assert_eq!(graph.schema(removed_tip).unwrap(), [5; 32]);
+
+    let replacement = continue_at(genesis, 3, [6; 32]);
+    let replacement_tip = replacement.successor().unwrap().unwrap();
+    graph.seals_mut()[0] = replacement;
+    assert!(
+        graph.schema(removed_tip).is_err(),
+        "a tip whose seal was replaced is no longer known"
+    );
+    assert_eq!(
+        graph.schema(replacement_tip).unwrap(),
+        [6; 32],
+        "the replacement seal's tip is found under its own schema"
+    );
 }

@@ -414,7 +414,7 @@ impl<A: RowApplication> Inner<A> {
         let sealed = self
             .graphs
             .values()
-            .flat_map(|graph| &graph.seals)
+            .flat_map(|graph| graph.seals())
             .flat_map(|seal| &seal.statement.frontier)
             .filter(|mark| mark.author == writer)
             .map(|mark| mark.sequence)

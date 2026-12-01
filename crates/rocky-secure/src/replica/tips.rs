@@ -127,6 +127,8 @@ pub(super) struct GraphCache {
     writable: Option<WritableContext>,
     manifests: HashMap<TipId, Commitment>,
     pub(super) paths: HashMap<(Scope, TipId), Vec<SignedSeal>>,
+    pub(super) table_introductions:
+        HashMap<(Scope, TipId), Arc<super::compaction::TableIntroductions>>,
 }
 
 struct WritableContext {

@@ -1,6 +1,97 @@
 use super::*;
+use rocky_credentials::{AuthorMark, SealAction};
+
+#[derive(Default)]
+pub(in crate::replica) struct TableIntroductions {
+    tables: BTreeMap<Commitment, (usize, Arc<[AuthorMark]>)>,
+}
+
+impl TableIntroductions {
+    pub(in crate::replica) fn before_table(&self, table: Commitment, at: Option<usize>) -> bool {
+        self.tables
+            .get(&table)
+            .is_some_and(|(after, _)| at.is_some_and(|at| at <= *after))
+    }
+
+    pub(in crate::replica) fn frontier(
+        &self,
+        table: Commitment,
+        at: Option<usize>,
+    ) -> &[AuthorMark] {
+        match self.tables.get(&table) {
+            Some((after, frontier)) if at.is_some_and(|at| at > *after) => frontier,
+            _ => &[],
+        }
+    }
+}
 
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) fn table_introductions(
+        &self,
+        domain: Scope,
+    ) -> Result<Arc<TableIntroductions>, Error> {
+        let key = (domain, self.workspace.tip);
+        if let Some(introductions) = self
+            .graph_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .table_introductions
+            .get(&key)
+            .cloned()
+        {
+            return Ok(introductions);
+        }
+        let path = self.path_seals(domain)?;
+        let mut introductions = TableIntroductions::default();
+        if let Some(graph) = self.graphs.get(&domain)
+            && path
+                .first()
+                .is_some_and(|seal| seal.statement.tip == graph.genesis())
+            && let Some(genesis) = self.definition_at(&graph.genesis_schema)
+        {
+            let mut manifest = graph.genesis_schema;
+            let mut seen: BTreeSet<_> = genesis.entities.iter().map(|entity| entity.id).collect();
+            for (at, seal) in path.iter().enumerate() {
+                let tip = path
+                    .get(at + 1)
+                    .map_or(self.workspace.tip, |next| next.statement.tip);
+                if tip == seal.statement.tip {
+                    continue;
+                }
+                let next = match seal.statement.action {
+                    SealAction::Continue { schema }
+                        if tip == TipId(seal.id().map_err(credential)?) =>
+                    {
+                        schema
+                    }
+                    _ => graph.schema_any(tip).map_err(credential)?,
+                };
+                if manifest == next {
+                    continue;
+                }
+                let Some(definition) = self.definition_at(&next) else {
+                    break;
+                };
+                let frontier: Arc<[_]> = seal.statement.frontier.clone().into();
+                for entity in &definition.entities {
+                    if seen.insert(entity.id) {
+                        introductions
+                            .tables
+                            .insert(entity.id, (at, Arc::clone(&frontier)));
+                    }
+                }
+                manifest = next;
+            }
+        }
+        let introductions = Arc::new(introductions);
+        self.graph_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .table_introductions
+            .insert(key, Arc::clone(&introductions));
+        Ok(introductions)
+    }
+
     pub(in crate::replica) fn has_scope_key(&self, scope: ResourceScope) -> bool {
         self.config.keys.iter().any(|key| key.scope == scope)
     }
@@ -85,6 +176,11 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
         let scopes = self.readiness_scopes(domain).await?;
         let last = self.finalized(domain).await?.last().cloned();
+        let last_at = match &last {
+            Some(last) => self.path_index(domain, last.seal)?,
+            None => None,
+        };
+        let introductions = self.table_introductions(domain)?;
         let mut states = Vec::new();
         for (scope, id) in &scopes {
             let state = match id {
@@ -96,6 +192,9 @@ impl<A: RowApplication> Inner<A> {
         let has_base = states.iter().any(|(_, _, state)| state.is_some());
         let mut unverified = Vec::new();
         for (scope, id, state) in states {
+            if introductions.before_table(scope.table, last_at) {
+                continue;
+            }
             if let Some(seal) = self.path_seals(domain)?.last()
                 && self.deferred_at(scope, seal).await?
             {
@@ -117,10 +216,7 @@ impl<A: RowApplication> Inner<A> {
                         None => false,
                     };
                     let based = match state {
-                        Some(seal) => match (
-                            self.path_index(domain, seal)?,
-                            self.path_index(domain, last.seal)?,
-                        ) {
+                        Some(seal) => match (self.path_index(domain, seal)?, last_at) {
                             (Some(at), Some(last)) => at >= last,
                             (Some(_), None) => true,
                             _ => false,

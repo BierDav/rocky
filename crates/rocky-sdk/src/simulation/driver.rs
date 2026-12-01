@@ -4,7 +4,10 @@ use super::{
     schedule::{Action, Change, Fixture, LISTS, Scenario, Wall, node_name, plan},
 };
 use crate::{Database, Failure, TransactionToken, transport::memory::Hub};
-use rocky_core::{Blocker, BlockerKind, WaitReason, replay::TransactionOutcome};
+use rocky_core::{
+    Blocker, BlockerKind, WaitReason,
+    replay::{DropReason, TransactionOutcome},
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1212,13 +1215,30 @@ impl Simulation {
             }
         }
         let mut included = Vec::new();
+        let mut dropped_with_their_author = 0;
         for authored in &self.authored {
-            let known = live
-                .iter()
-                .any(|node| outcomes[&(*node, authored.token)].is_some());
+            let may_vanish = self.may_vanish.contains(&authored.token);
+            let revoked = self.members[authored.node].revoked;
+            let observed_sealed = self
+                .positions
+                .get(&authored.token)
+                .is_some_and(|(_, sealed)| *sealed);
+            let known = live.iter().any(|node| {
+                outcome_survived(
+                    &outcomes[&(*node, authored.token)],
+                    may_vanish,
+                    revoked,
+                    observed_sealed,
+                )
+            });
             match known {
                 true => included.push(authored),
-                false if self.may_vanish.contains(&authored.token) => {}
+                false if may_vanish => {
+                    dropped_with_their_author += usize::from(
+                        live.iter()
+                            .any(|node| outcomes[&(*node, authored.token)].is_some()),
+                    );
+                }
                 false => {
                     return Err(format!(
                         "step {}'s committed transaction has no outcome anywhere",
@@ -1243,6 +1263,12 @@ impl Simulation {
         let included: Vec<Authored> = included.into_iter().cloned().collect();
         *self.coverage.entry("applied".into()).or_default() += applied;
         *self.coverage.entry("dropped".into()).or_default() += dropped;
+        if dropped_with_their_author > 0 {
+            *self
+                .coverage
+                .entry("dropped with their author".into())
+                .or_default() += dropped_with_their_author;
+        }
         for node in live {
             let name = node_name(*node);
             let database = self.database(*node).map_err(text)?;
@@ -1347,4 +1373,43 @@ fn variant(value: &impl std::fmt::Debug) -> String {
 
 fn short_hash(value: &str) -> String {
     value.chars().take(8).collect()
+}
+
+fn outcome_survived(
+    outcome: &Option<TransactionOutcome>,
+    may_vanish: bool,
+    revoked: bool,
+    observed_sealed: bool,
+) -> bool {
+    let vanishes_with_revoked_author = may_vanish && revoked && !observed_sealed;
+    match outcome {
+        None => false,
+        Some(TransactionOutcome::Dropped {
+            reason: DropReason::Admission,
+            sealed: false,
+        }) => !vanishes_with_revoked_author,
+        Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+
+    #[test]
+    fn sealed_admission_drops_still_count_as_survived() {
+        let unsealed_drop = Some(TransactionOutcome::Dropped {
+            reason: DropReason::Admission,
+            sealed: false,
+        });
+        let sealed_drop = Some(TransactionOutcome::Dropped {
+            reason: DropReason::Admission,
+            sealed: true,
+        });
+        assert!(!outcome_survived(&unsealed_drop, true, true, false));
+        assert!(outcome_survived(&sealed_drop, true, true, false));
+        assert!(outcome_survived(&unsealed_drop, true, true, true));
+        assert!(outcome_survived(&unsealed_drop, true, false, false));
+        assert!(outcome_survived(&unsealed_drop, false, true, false));
+    }
 }

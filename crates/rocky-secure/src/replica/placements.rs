@@ -36,10 +36,12 @@ struct PlacementPlan {
     held: BTreeMap<WriterId, super::positions::Runs>,
     last: BTreeMap<(ResourceScope, WriterId), u64>,
     checks: Vec<(
+        usize,
         rocky_credentials::SignedSeal,
         Option<rocky_credentials::SignedSeal>,
     )>,
     unverified: BTreeSet<ResourceScope>,
+    introductions: Arc<compaction::TableIntroductions>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -55,6 +57,7 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             checks.push((
+                index,
                 seal.clone(),
                 index.checked_sub(1).map(|previous| path[previous].clone()),
             ));
@@ -68,13 +71,16 @@ impl<A: RowApplication> Inner<A> {
         if !unverified.is_empty()
             && let Some(seal) = path.last()
         {
-            checks.push((seal.clone(), None));
+            checks.push((path.len() - 1, seal.clone(), None));
         }
         let graph = self.graph_for(domain)?;
         if let Some((parent, _)) = Self::tip_parent(graph, self.workspace.tip)?
-            && let Some(seal) = path.iter().find(|seal| seal.statement.tip == parent)
+            && let Some((at, seal)) = path
+                .iter()
+                .enumerate()
+                .find(|(_, seal)| seal.statement.tip == parent)
         {
-            checks.push((seal.clone(), None));
+            checks.push((at, seal.clone(), None));
         }
         Ok(PlacementPlan {
             authority: self.authority,
@@ -84,6 +90,7 @@ impl<A: RowApplication> Inner<A> {
             last,
             checks,
             unverified,
+            introductions: self.table_introductions(domain)?,
         })
     }
     async fn placement_page(
@@ -574,10 +581,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.placement_plan(domain).await?
         };
         let mut requests: Vec<PlacementRequest> = Vec::new();
-        for (seal, previous) in &plan.checks {
+        for (at, seal, previous) in &plan.checks {
             let id = seal.id().map_err(credential)?;
             let mut gaps = BTreeSet::new();
             for (scope, scope_id) in &plan.scopes {
+                if plan.introductions.before_table(scope.table, Some(*at)) {
+                    continue;
+                }
                 rocky_platform::task::yield_now().await;
                 let inner = self.inner.lock(crate::replica::Class::Background).await;
                 let plan_outdated =
@@ -588,7 +598,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let previous = previous
                     .as_ref()
                     .filter(|_| !plan.unverified.contains(scope));
-                let starts = inner.seal_starts(*scope_id, previous).await?;
+                let starts = inner
+                    .seal_starts(
+                        *scope_id,
+                        previous,
+                        plan.introductions.frontier(scope.table, Some(*at)),
+                    )
+                    .await?;
                 gaps.extend(compaction::blocking_gaps(
                     seal,
                     &starts,

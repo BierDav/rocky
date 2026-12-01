@@ -658,17 +658,14 @@ impl<A: RowApplication> Inner<A> {
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
         let mut positions = BTreeMap::<[u8; 32], (Runs, Runs)>::new();
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = BTreeMap::new();
+        let mut paths = Self::target_frame_paths(graph, self.workspace.tip)?;
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(author),SqlValue::Blob(tip),SqlValue::Integer(applied),SqlValue::Blob(domain_author),SqlValue::Integer(delta),SqlValue::Integer(start),SqlValue::Integer(end)] = row.as_slice() else { return Err(Error::Corrupt("log range".into())); };
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;
             let tip = TipId(tip.as_slice().try_into().map_err(|_| Error::Corrupt("log range tip".into()))?);
             let domain_author = stored_writer(domain_author)?;
             let (start, mut end) = interval(*start,*end)?;
-            let path = match paths.entry(tip) {
-                std::collections::btree_map::Entry::Occupied(p) => p.into_mut(),
-                std::collections::btree_map::Entry::Vacant(p) => p.insert(Self::frame_path(graph,tip,self.workspace.tip)?),
-            };
+            let path = paths.path::<A>(tip)?;
             let domain_sequence = |n:u64| -> Result<u64,Error> { u64::try_from(i128::from(n)+i128::from(*delta)).map_err(|_| Error::Corrupt("log range coordinates".into())) };
             if !path.admits(domain_author,domain_sequence(start)?)? { continue; }
             if !path.admits(domain_author,domain_sequence(end)?)? {

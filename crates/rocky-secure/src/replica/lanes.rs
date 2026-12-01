@@ -219,14 +219,38 @@ impl<A: RowApplication> Inner<A> {
             .unwrap_or(0))
     }
     async fn local_next(&self, scope: ResourceScope, author: PublicKey) -> Result<u64, Error> {
-        let Some(id) = self.find_scope_id(scope).await? else {
-            return Ok(0);
+        let tip = match self.find_scope_id(scope).await? {
+            Some(id) => self
+                .author_tip(scope, id, author)
+                .await?
+                .map(|log| log.sequence),
+            None => None,
         };
-        match self.author_tip(scope, id, author).await? {
-            Some(log) => count(log.sequence)?
+        match tip.max(self.retained_own_sequence(scope, author).await?) {
+            Some(sequence) => count(sequence)?
                 .checked_add(1)
                 .ok_or_else(|| Error::Corrupt("own log position".into())),
             None => Ok(0),
+        }
+    }
+    async fn retained_own_sequence(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<Option<i64>, Error> {
+        let records = collect_rows(
+            self.conn
+                .query(
+                    "SELECT MAX(sequence) FROM secure_operations WHERE scope=? AND author=?",
+                    [encode(&scope)?, author.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?;
+        match records.first().map(Vec::as_slice) {
+            None | Some([SqlValue::Null]) => Ok(None),
+            Some([SqlValue::Integer(sequence)]) => Ok(Some(*sequence)),
+            Some(_) => Err(Error::Corrupt("retained own position".into())),
         }
     }
     async fn lane(&self, scope: ResourceScope, author: PublicKey) -> Result<Lane, Error> {

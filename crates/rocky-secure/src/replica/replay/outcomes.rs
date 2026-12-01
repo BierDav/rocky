@@ -106,22 +106,29 @@ impl<A: RowApplication> Inner<A> {
         position: &ReplayPosition,
     ) -> Result<bool, Error> {
         let mut domains = BTreeSet::new();
-        let mut scopes = BTreeSet::new();
+        let mut scopes = BTreeMap::new();
         for (frame, _) in held {
             let scope = frame.operation_ref()?.header.extensions.scope;
-            let id = self.scope_id(scope).await?;
             domains.insert(scope.domain);
-            scopes.insert(id);
-            scopes.extend(self.linked_scopes(id).await?);
-        }
-        if position.after_seal.is_none() {
-            for &id in &scopes {
-                if self.base_seal(id).await?.is_some() {
-                    return Ok(true);
+            scopes.insert(self.scope_id(scope).await?, scope);
+            for linked in self.linked_resource_scopes(scope)? {
+                if let Some(id) = self.find_scope_id(linked).await? {
+                    scopes.insert(id, linked);
                 }
             }
+        }
+        for (&id, &scope) in &scopes {
+            if self
+                .base_outside_seal(scope.domain, id, position.after_seal)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        if position.after_seal.is_none() {
             return Ok(false);
         }
+        let scopes: BTreeSet<i64> = scopes.into_keys().collect();
         for domain in domains {
             if self
                 .unverified_scopes(domain)

@@ -2,7 +2,7 @@ use super::*;
 
 type ReplayChecked<'a> = std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<Result<Vec<i64>, BrokenReference>, Error>>
+        dyn std::future::Future<Output = Result<Result<Replayed, BrokenReference>, Error>>
             + Send
             + 'a,
     >,
@@ -50,6 +50,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 #[must_use]
 pub(in crate::replica) struct LinkedReplay(Vec<Redo>);
+
+struct Replayed {
+    withheld: Vec<i64>,
+    unaligned: BTreeSet<i64>,
+}
 
 impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn rewind_linked_replay(
@@ -730,7 +735,10 @@ impl<A: RowApplication> Inner<A> {
                 Ok(())
             };
             match rebuilt {
-                Ok(Ok(withheld)) if withheld.is_empty() => {
+                Ok(Ok(Replayed {
+                    withheld,
+                    unaligned,
+                })) if withheld.is_empty() && unaligned.is_empty() => {
                     self.conn.execute("RELEASE rederive", ()).await?;
                     self.conn
                         .execute("DELETE FROM secure_replayed_stuck", ())
@@ -738,9 +746,15 @@ impl<A: RowApplication> Inner<A> {
                     self.prune_shadowed_outcomes(None).await?;
                     Ok(Rederived::Done)
                 }
-                Ok(Ok(_)) => {
+                Ok(Ok(Replayed { withheld, .. })) if !withheld.is_empty() => {
                     undo().await?;
                     Ok(Rederived::Waiting("a referenced parent is not ready"))
+                }
+                Ok(Ok(_)) => {
+                    undo().await?;
+                    Ok(Rederived::Waiting(
+                        "linked scopes have no common seal to replay from",
+                    ))
                 }
                 Ok(Err(BrokenReference(violation))) => {
                     undo().await?;
@@ -971,8 +985,11 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<Result<(), BrokenReference>, Error> {
         match Box::pin(self.replay_checked(time, true)).await? {
-            Ok(withheld) => {
-                for id in withheld {
+            Ok(Replayed {
+                withheld,
+                unaligned,
+            }) => {
+                for id in withheld.into_iter().chain(unaligned) {
                     self.mark_rederive(Some(id)).await?;
                 }
                 Ok(Ok(()))
@@ -995,18 +1012,21 @@ impl<A: RowApplication> Inner<A> {
             self.deferring_foreign_keys_or_rollback(async || {
                 self.conn.execute("SAVEPOINT replay_checked", ()).await?;
                 let result = async {
-                    Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
+                    let unaligned = Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
                     if let Some(broken) = self.broken_reference(None).await? {
                         return Ok(Err(broken));
                     }
                     let withheld = self.withhold_all_orphans().await?;
-                    Ok(Ok(withheld))
+                    Ok(Ok(Replayed {
+                        withheld,
+                        unaligned,
+                    }))
                 }
                 .await;
                 match result {
-                    Ok(Ok(withheld)) => {
+                    Ok(Ok(replayed)) => {
                         self.conn.execute("RELEASE replay_checked", ()).await?;
-                        Ok(Ok(withheld))
+                        Ok(Ok(replayed))
                     }
                     Ok(Err(broken)) => {
                         self.conn.execute("ROLLBACK TO replay_checked", ()).await?;
@@ -1026,10 +1046,14 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
-    async fn replay_unchecked(&self, time: u64, publish_outcomes: bool) -> Result<(), Error> {
+    async fn replay_unchecked(
+        &self,
+        time: u64,
+        publish_outcomes: bool,
+    ) -> Result<BTreeSet<i64>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let Some(typed) = self.workspace.typed.as_ref() else {
-            return Ok(());
+            return Ok(BTreeSet::new());
         };
         let domain = typed.domain;
         let mut scopes = Vec::new();
@@ -1044,98 +1068,34 @@ impl<A: RowApplication> Inner<A> {
         }
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
+        let mut planned = BTreeMap::new();
+        let mut unaligned = BTreeSet::new();
+        for component in self.linked_components(&scopes).await? {
+            match self.aligned_starts(&component, &path, open).await? {
+                Some(starts) => planned.extend(starts),
+                None => unaligned.extend(component.iter().map(|(id, _)| *id)),
+            }
+        }
+        scopes.retain(|(id, _)| !unaligned.contains(id));
         let mut members = Vec::new();
         let mut bounds = BTreeMap::new();
         let mut restored = Vec::new();
         let mut covered_members = BTreeMap::new();
         let mut based = BTreeMap::new();
-        let mut initial_ends = BTreeMap::new();
-        for (id, _) in &scopes {
-            let start = self.replay_start(*id, &path).await?;
-            let end = if let Some((seal_id, _)) = &start.seal {
-                path.iter()
-                    .position(|known| known.id().ok() == Some(*seal_id))
-                    .map_or(0, |index| index + 1)
-            } else if start.base {
-                self.path_base(*id, &path)
-                    .await?
-                    .map_or(0, |((index, _), _)| index + 1)
-            } else {
-                0
-            };
-            initial_ends.insert(*id, (end, start));
-        }
         for (id, scope) in &scopes {
-            let (own_end, mut start) = initial_ends
-                .remove(id)
-                .ok_or_else(corrupt)?;
-            let mut target_end = own_end;
-            for linked in self.linked_scopes(*id).await? {
-                if let Some((linked_end, _)) = initial_ends.get(&linked) {
-                    target_end = target_end.min(*linked_end);
-                }
-            }
-            let base_end = self
-                .path_base(*id, &path)
-                .await?
-                .map_or(0, |((index, _), _)| index + 1);
-            let target_end = target_end.max(base_end);
-            if target_end < own_end {
-                start = self.start_before(*id, &path, target_end).await?;
-            }
-            initial_ends.insert(*id, (own_end, Start::default()));
-            let mut covered: Vec<(i64, i64)> = Vec::new();
-            for record in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT depth,position FROM secure_seal_bounds WHERE scope=? ORDER BY depth",
-                        [*id],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Integer(depth), SqlValue::Integer(position)] = record.as_slice()
-                else {
-                    return Err(corrupt());
-                };
-                covered.push((*depth, *position));
-            }
-            let recorded: BTreeSet<Hash> = collect_rows(
-                self.conn
-                    .query("SELECT hash FROM secure_replayed WHERE scope=?", [*id])
-                    .await?,
-            )
-            .await?
-            .iter()
-            .map(|record| match record.as_slice() {
-                [SqlValue::Blob(hash)] => super::super::checkpoint::hash_of(hash),
-                _ => Err(corrupt()),
-            })
-            .collect::<Result<_, _>>()?;
-            let scanned = loop {
-                let serves = match &start.rows {
-                    Some((tip, rows)) => self.images_serve(*scope, *tip, rows)?,
-                    None => true,
-                };
-                match serves {
-                    true => match self
-                        .scan_members(*id, &start, &covered, &recorded, open)
-                        .await?
-                    {
-                        Some(scanned) => break scanned,
-                        None => start = self.older_start(*id, &path, &start).await?,
-                    },
-                    false => start = self.older_start(*id, &path, &start).await?,
-                }
-            };
+            let Planned {
+                mut start,
+                scanned,
+                inputs,
+                ..
+            } = planned.remove(id).ok_or_else(corrupt)?;
             members.extend(scanned.members);
             covered_members.insert(*id, (start.floor, scanned.kept));
             based.insert(*id, std::mem::take(&mut start.based));
             if let Some((tip, rows)) = start.rows {
                 restored.push((*scope, tip, rows));
             }
-            if let Some((_, bound)) = covered.last() {
+            if let Some((_, bound)) = inputs.covered.last() {
                 bounds.insert(*id, *bound);
             }
         }
@@ -1216,12 +1176,219 @@ impl<A: RowApplication> Inner<A> {
         for (id, bound) in bounds {
             self.seal_replayed(id, bound).await?;
         }
-        Ok(())
+        Ok(unaligned)
     }
 
-    async fn replay_start(&self, id: i64, path: &[SignedSeal]) -> Result<Start, Error> {
-        self.start_before(id, path, path.len()).await
+    async fn linked_components(
+        &self,
+        scopes: &[(i64, ResourceScope)],
+    ) -> Result<Vec<Vec<(i64, ResourceScope)>>, Error> {
+        let replayed: BTreeMap<i64, ResourceScope> = scopes.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        let mut components = Vec::new();
+        for (id, scope) in scopes {
+            if !seen.insert(*id) {
+                continue;
+            }
+            let mut component = Vec::new();
+            let mut work = vec![(*id, *scope)];
+            while let Some((id, scope)) = work.pop() {
+                component.push((id, scope));
+                for linked in self.linked_scopes_of(scope).await? {
+                    if let Some(scope) = replayed.get(&linked)
+                        && seen.insert(linked)
+                    {
+                        work.push((linked, *scope));
+                    }
+                }
+            }
+            components.push(component);
+        }
+        Ok(components)
     }
+
+    async fn aligned_starts(
+        &self,
+        component: &[(i64, ResourceScope)],
+        path: &[SignedSeal],
+        open: i64,
+    ) -> Result<Option<Vec<(i64, Planned)>>, Error> {
+        let corrupt = || Error::Corrupt("replayed history".into());
+        let mut plans = BTreeMap::new();
+        for (id, scope) in component {
+            let mut covered = Vec::new();
+            for record in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT depth,position FROM secure_seal_bounds WHERE scope=? ORDER BY depth",
+                        [*id],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [SqlValue::Integer(depth), SqlValue::Integer(position)] = record.as_slice()
+                else {
+                    return Err(corrupt());
+                };
+                covered.push((*depth, *position));
+            }
+            let recorded: BTreeSet<Hash> = collect_rows(
+                self.conn
+                    .query("SELECT hash FROM secure_replayed WHERE scope=?", [*id])
+                    .await?,
+            )
+            .await?
+            .iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(hash)] => super::super::checkpoint::hash_of(hash),
+                _ => Err(corrupt()),
+            })
+            .collect::<Result<_, _>>()?;
+            let inputs = ScanInputs {
+                scope: *scope,
+                covered,
+                recorded,
+            };
+            let (start, scanned) = self
+                .usable_start(*id, &inputs, path, path.len(), open)
+                .await?;
+            plans.insert(
+                *id,
+                Planned {
+                    newest: start.end,
+                    start,
+                    scanned,
+                    inputs,
+                },
+            );
+        }
+        let mut pinned = BTreeSet::new();
+        while plans.values().any(|plan| !plan.scanned.members.is_empty()) {
+            let movable: Vec<&Planned> = plans
+                .iter()
+                .filter(|(id, _)| !pinned.contains(*id))
+                .map(|(_, plan)| plan)
+                .collect();
+            let cut = self.common_cut(&movable, path).await?;
+            let ahead: Vec<i64> = plans
+                .iter()
+                .filter(|(id, plan)| plan.start.end > cut && !pinned.contains(*id))
+                .map(|(id, _)| *id)
+                .collect();
+            if ahead.is_empty() {
+                break;
+            }
+            for id in ahead {
+                let plan = plans.get_mut(&id).ok_or_else(corrupt)?;
+                if let Some(((base, _), _)) = self.path_base(id, path).await?
+                    && cut <= base
+                    && plan.newest > base
+                {
+                    pinned.insert(id);
+                    continue;
+                }
+                let (start, scanned) = self.usable_start(id, &plan.inputs, path, cut, open).await?;
+                plan.start = start;
+                plan.scanned = scanned;
+            }
+        }
+        for id in &pinned {
+            let base = plans.get(id).ok_or_else(corrupt)?.start.end;
+            let seal = base
+                .checked_sub(1)
+                .and_then(|index| path.get(index))
+                .ok_or_else(corrupt)?;
+            for behind in plans.values().filter(|plan| plan.start.end < base) {
+                if self.covers_any(&behind.scanned.members, seal).await? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(plans.into_iter().collect()))
+    }
+
+    async fn common_cut(&self, plans: &[&Planned], path: &[SignedSeal]) -> Result<usize, Error> {
+        let mut cut = match plans
+            .iter()
+            .filter(|plan| !plan.start.empty())
+            .map(|plan| plan.start.end)
+            .min()
+        {
+            Some(cut) => cut,
+            None => plans
+                .iter()
+                .map(|plan| plan.start.end)
+                .max()
+                .unwrap_or_default(),
+        };
+        loop {
+            let Some(seal) = cut.checked_sub(1).and_then(|index| path.get(index)) else {
+                return Ok(cut);
+            };
+            let mut lowered = cut;
+            for plan in plans.iter().filter(|plan| plan.start.end < cut) {
+                if self.covers_any(&plan.scanned.members, seal).await? {
+                    lowered = lowered.min(plan.start.end);
+                }
+            }
+            if lowered == cut {
+                return Ok(cut);
+            }
+            cut = lowered;
+        }
+    }
+
+    async fn covers_any(&self, members: &[Member], seal: &SignedSeal) -> Result<bool, Error> {
+        let corrupt = || Error::Corrupt("replayed history".into());
+        for (_, _, _, (hash, _)) in members {
+            let frame = self
+                .frame(*hash)
+                .await?
+                .ok_or_else(|| Error::Corrupt("replayed history is pruned".into()))?;
+            let operation = frame.operation()?;
+            let extension = &operation.header.extensions;
+            let author = extension
+                .author(&operation.header.public_key)
+                .ok_or_else(corrupt)?;
+            if Self::covers_exact(
+                self.graph_for(extension.scope.domain)?,
+                extension.tip,
+                author,
+                extension.author_sequence,
+                seal,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn usable_start(
+        &self,
+        id: i64,
+        inputs: &ScanInputs,
+        path: &[SignedSeal],
+        end: usize,
+        open: i64,
+    ) -> Result<(Start, ScannedMembers), Error> {
+        let mut start = self.start_before(id, path, end).await?;
+        loop {
+            let serves = match &start.rows {
+                Some((tip, rows)) => self.images_serve(inputs.scope, *tip, rows)?,
+                None => true,
+            };
+            if serves
+                && let Some(scanned) = self
+                    .scan_members(id, &start, &inputs.covered, &inputs.recorded, open)
+                    .await?
+            {
+                return Ok((start, scanned));
+            }
+            start = self.older_start(id, path, &start).await?;
+        }
+    }
+
     async fn older_start(
         &self,
         id: i64,
@@ -1231,12 +1398,9 @@ impl<A: RowApplication> Inner<A> {
         if start.base {
             return Ok(Start::default());
         }
-        match start.seal.as_ref().and_then(|seal| {
-            path.iter()
-                .position(|known| known.id().ok() == Some(seal.0))
-        }) {
-            Some(index) => self.start_before(id, path, index).await,
-            None => Err(Error::Corrupt(
+        match (&start.seal, start.end.checked_sub(1)) {
+            (Some(_), Some(end)) => self.start_before(id, path, end).await,
+            _ => Err(Error::Corrupt(
                 "a replayed scope's covered members are missing".into(),
             )),
         }
@@ -1273,6 +1437,7 @@ impl<A: RowApplication> Inner<A> {
             let seal_id = seal.id().map_err(credential)?;
             if let Some(rows) = self.seal_rows(id, seal_id).await? {
                 return Ok(Start {
+                    end: index + 1,
                     floor,
                     seal: Some((seal_id, seal.clone())),
                     rows: Some((seal.statement.tip, rows)),
@@ -1282,7 +1447,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(match base {
-            Some((_, signed)) => Start {
+            Some(((index, _), signed)) => Start {
+                end: index + 1,
                 floor,
                 seal: None,
                 rows: Some((
@@ -1410,8 +1576,28 @@ struct ScannedMembers {
 
 type Images = Vec<(Commitment, Vec<u8>)>;
 
+struct ScanInputs {
+    scope: ResourceScope,
+    covered: Vec<(i64, i64)>,
+    recorded: BTreeSet<Hash>,
+}
+
+struct Planned {
+    newest: usize,
+    start: Start,
+    scanned: ScannedMembers,
+    inputs: ScanInputs,
+}
+
+impl Start {
+    fn empty(&self) -> bool {
+        self.rows.as_ref().is_none_or(|(_, rows)| rows.is_empty())
+    }
+}
+
 #[derive(Default)]
 struct Start {
+    end: usize,
     floor: i64,
     seal: Option<(Commitment, SignedSeal)>,
     rows: Option<(TipId, Images)>,

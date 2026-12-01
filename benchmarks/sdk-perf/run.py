@@ -57,7 +57,6 @@ MATRIX = (
     ('commit_small', 'small'),
     ('commit_small', 'large'),
     ('commit_to_event', 'small'),
-    ('commit_rebootstrap', 'small'),
     ('read', 'small'),
     ('read', 'large'),
     ('read_import', 'small'),
@@ -119,12 +118,12 @@ def describe(checkout):
 
 # Scenarios that drive Rocky through its test-support probes (seal, renew). They build rocky-sdk
 # with that feature, so they run apart from the rest of the matrix.
-PROBED = ('commit_rebootstrap',)
+PROBED = (('commit_rebootstrap', 'small'),)
 
 
 def features(arguments):
     selected = {scenario for scenario, _ in selection(arguments)}
-    probed = selected & set(PROBED)
+    probed = selected & {scenario for scenario, _ in PROBED}
     if probed and selected - probed:
         raise SystemExit(f'run {", ".join(sorted(probed))} on its own: it builds rocky-sdk with '
                          'test-support')
@@ -236,8 +235,10 @@ class Side:
 
 
 def selection(arguments):
-    return [entry for entry in MATRIX
-            if not arguments.scenarios or entry[0] in arguments.scenarios.split(',')]
+    if not arguments.scenarios:
+        return MATRIX
+    requested = set(arguments.scenarios.split(','))
+    return [entry for entry in (*MATRIX, *PROBED) if entry[0] in requested]
 
 
 def measure(sides, arguments):

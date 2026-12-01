@@ -325,11 +325,17 @@ pub fn read(context: &Context) -> Result<(), Failure> {
             json!({ "rows": context.fixture.rows, "ops_per_s": ops }),
         );
     }
-    for (variant, interval) in [
-        ("writer_paced", Some(PACED_WRITER_INTERVAL)),
-        ("writer", None),
+    context.block_on(database.close())?;
+    for (active, refused, interval) in [
+        (
+            "writer_paced_fresh",
+            "writer_paced_fresh_refused",
+            Some(PACED_WRITER_INTERVAL),
+        ),
+        ("writer_fresh", "writer_fresh_refused", None),
     ] {
         for kind in [ReadKind::Point, ReadKind::List] {
+            let (database, ids) = open_local(context)?;
             let writer = Writer::start(context, &database, &ids, context.seed + 7, interval);
             let contended = paced_reads(
                 context,
@@ -341,6 +347,8 @@ pub fn read(context: &Context) -> Result<(), Failure> {
                 |n, _| n >= samples,
             )?;
             let (commits, busy) = writer.stop(context)?;
+            context.block_on(database.close())?;
+            let variant = if busy == 0 { active } else { refused };
             let mut extra = base.clone();
             extra["writer_commits_per_s"] = json!(commits);
             extra["writer_busy"] = json!(busy);
@@ -360,7 +368,6 @@ pub fn read(context: &Context) -> Result<(), Failure> {
                 .emit(scenario, variant, "service", &contended.service, extra);
         }
     }
-    context.block_on(database.close())?;
     Ok(())
 }
 

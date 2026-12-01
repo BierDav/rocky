@@ -187,3 +187,91 @@ async fn a_base_compacted_after_committed_sql_writes_replaces_the_remembered_one
     assert!(replica.blockers().await.unwrap().is_empty());
     replica.audit(items).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_expired_delegated_revocation_compacts_the_seal_again() {
+    use rocky_credentials::testing::UntrustedIssuer as _;
+    use rocky_credentials::{DAY, LIFETIME_SKEW, MAX_CHAIN_LIFETIME};
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "expiring", &PrivateKey::new()).await;
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "one", "one").await;
+    seal(&lineage, &replica).await;
+    let time = now().unwrap() + DAY - MAX_CHAIN_LIFETIME - LIFETIME_SKEW;
+    let issuer = PrivateKey::new();
+    let chain = CredentialChain(vec![
+        rocky_credentials::Authority::owner_in(
+            lineage.publisher(),
+            rocky_credentials::DatabaseContext {
+                publisher: lineage.publisher().public_key(),
+                scope: lineage.domain,
+            },
+        )
+        .unwrap()
+        .issue_untrusted_issuer(
+            issuer.public_key(),
+            rocky_credentials::Validity {
+                issued_at: time,
+                lifetime: std::time::Duration::from_secs(MAX_CHAIN_LIFETIME),
+                clock_skew: std::time::Duration::from_secs(LIFETIME_SKEW),
+            },
+        )
+        .unwrap(),
+    ]);
+    let revocation = rocky_credentials::SignedRevocation::sign(
+        rocky_credentials::Revocation {
+            app: lineage.domain.app,
+            issuer: issuer.public_key(),
+            time,
+            nodes: BTreeSet::new(),
+            identities: [PrivateKey::new().public_key()].into(),
+            capabilities: BTreeSet::new(),
+            cut: Default::default(),
+            mode: rocky_credentials::RevocationMode::Lost,
+        },
+        rocky_credentials::testing::lane_for(&issuer, &chain),
+        &chain,
+    )
+    .unwrap();
+    let expiry = revocation.expiry_day() * DAY;
+    replica
+        .learn_revocations(&RevocationSet::try_from(vec![revocation]).unwrap())
+        .await
+        .unwrap();
+    let items = lineage.scope("items");
+    replica.compact(lineage.domain, 0).await.unwrap();
+    replica.compact(lineage.domain, 0).await.unwrap();
+    crate::replica::take_compacted_to();
+    let live = replica.revocation_digest().await.unwrap();
+    assert_eq!(
+        replica
+            .checkpoint(items)
+            .await
+            .unwrap()
+            .statement
+            .revocations,
+        live
+    );
+
+    crate::CLOCK_SKEW.with(|skew| skew.set(expiry - now().unwrap()));
+    let expired = replica.revocation_digest().await.unwrap();
+    replica.compact(lineage.domain, 0).await.unwrap();
+    let compacted = crate::replica::take_compacted_to();
+    let signed = replica
+        .checkpoint(items)
+        .await
+        .unwrap()
+        .statement
+        .revocations;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    assert_ne!(expired, live, "the delegated revocation has expired");
+    assert_eq!(
+        compacted, 1,
+        "an expired revocation changes the base, so the seal is compacted again"
+    );
+    assert_eq!(
+        signed, expired,
+        "the base names the revocations in effect after the expiry"
+    );
+}

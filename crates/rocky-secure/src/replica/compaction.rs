@@ -79,6 +79,14 @@ pub(super) struct Recompaction {
     epoch: u64,
     keys: usize,
     custody: BTreeSet<ResourceScope>,
+    revocations: Commitment,
+}
+
+#[derive(PartialEq, Eq)]
+struct UnlockedWork {
+    changes: u64,
+    epoch: u64,
+    revocations: Commitment,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -92,13 +100,15 @@ impl<A: RowApplication> Inner<A> {
             epoch: self.context_epoch.load(Ordering::Relaxed),
             keys: self.config.keys.len(),
             custody: self.custody_scopes(now()?)?,
+            revocations: self.revocation_digest()?,
         })
     }
-    fn changes_while_unlocked(&self) -> Result<(u64, u64), Error> {
-        Ok((
-            self.conn.connection().total_changes()?,
-            self.context_epoch.load(Ordering::Relaxed),
-        ))
+    fn changes_while_unlocked(&self) -> Result<UnlockedWork, Error> {
+        Ok(UnlockedWork {
+            changes: self.conn.connection().total_changes()?,
+            epoch: self.context_epoch.load(Ordering::Relaxed),
+            revocations: self.revocation_digest()?,
+        })
     }
     pub(super) fn path_seals(&self, domain: Scope) -> Result<Arc<[SignedSeal]>, Error> {
         Ok(self.followed_path(domain)?.seals)
@@ -2148,12 +2158,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
         };
         if let Some(target) = target.filter(|_| !rederiving && !unchanged) {
             inner.recompacted = None;
+            let revocations = inner.revocation_digest()?;
             let undisturbed;
             (inner, undisturbed) = self.compact_to(inner, domain, &target).await?;
             #[cfg(test)]
             crate::replica::compacted_to();
-            if undisturbed {
-                inner.recompacted = Some(inner.recompaction(domain, target.0.seal)?);
+            let compacted = inner.recompaction(domain, target.0.seal)?;
+            if undisturbed && compacted.revocations == revocations {
+                inner.recompacted = Some(compacted);
             }
         }
         let mut report = CompactReport {

@@ -378,6 +378,143 @@ async fn a_base_at_a_seal_of_the_previous_schema_rebootstraps_typed_rows_and_tom
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_table_introduced_after_schemas_are_dropped_starts_coverage_at_its_introduction() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (alice_key, bob_key, carol_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let alice = lineage
+        .open(&dir.path().join("alice.db"), &alice_key, 1, None)
+        .await
+        .unwrap();
+    let bob = lineage
+        .open(&dir.path().join("bob.db"), &bob_key, 1, None)
+        .await
+        .unwrap();
+    let items = lineage.scope("items");
+    super::super::compaction::follow_main(&lineage, &alice).await;
+    crate::tests::exchange_graphs(&alice, &bob, lineage.domain).await;
+    insert(&alice, 0..40).await;
+    sync(&lineage, &alice, &bob, &bob_key).await;
+    alice
+        .acknowledge_frontier(
+            bob_key.public_key(),
+            &lineage.credentials(3, &bob_key),
+            &bob.frontier(items).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    for version in [4, 5] {
+        assert!(
+            lineage
+                .advance(&alice, lineage.config(version, &alice_key), version)
+                .await
+                .unwrap()
+        );
+    }
+    lineage.publish(&alice, 5).await.unwrap();
+    alice
+        .set_retention_policy(
+            items,
+            RetentionPolicy {
+                required: [rocky_credentials::PeerId::of(bob_key.public_key())].into(),
+                behind: [rocky_credentials::PeerId::of(carol_key.public_key())].into(),
+                copies: 1,
+                window: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let report = alice.compact(lineage.domain, 0).await.unwrap();
+    assert!(report.pruned > 0);
+    let base = alice.checkpoint(items).await.unwrap();
+    assert_eq!(base.statement.seal, report.compacted);
+    assert_eq!(
+        alice
+            .tip_graph(lineage.domain)
+            .await
+            .unwrap()
+            .schema(base.statement.tip)
+            .unwrap(),
+        lineage.definition(5).hash(),
+        "every scope's base sits past the second schema"
+    );
+    assert!(
+        !alice
+            .drop_unrequired_schemas()
+            .await
+            .unwrap()
+            .contains(&lineage.definition(4).hash()),
+        "a schema on the followed path stays after compaction"
+    );
+    assert!(
+        lineage
+            .advance(&alice, lineage.config(3, &alice_key), 3)
+            .await
+            .unwrap()
+    );
+    alice.drop_unrequired_schemas().await.unwrap();
+    assert!(
+        alice
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the new table needs no state at the compacted seal"
+    );
+
+    let carol = lineage
+        .open(&dir.path().join("carol.db"), &carol_key, 1, None)
+        .await
+        .unwrap();
+    let statements = crate::tests::all_tip_statements(&alice).await;
+    assert!(
+        lineage
+            .follow(&carol, lineage.config(3, &carol_key), 3, &statements)
+            .await
+            .unwrap()
+    );
+    let offered = import(&lineage, &alice, &carol, &carol_key, items).await;
+    assert_eq!(offered.id().unwrap(), base.id().unwrap());
+    assert!(
+        carol
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a joiner importing a base from before the introduction needs no state for the new table"
+    );
+    carol
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute(
+            "DELETE FROM secure_tip_schemas WHERE manifest=?",
+            [lineage.definition(4).hash().to_vec()],
+        )
+        .await
+        .unwrap();
+    drop(carol);
+    let carol = lineage
+        .reopen(&dir.path().join("carol.db"), &carol_key, 1, 3)
+        .await
+        .unwrap();
+    assert!(
+        carol
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a replica that dropped a schema before its base still finds the table's introduction"
+    );
+    carol.audit(items).await.unwrap();
+    assert_eq!(
+        select(&carol, "SELECT count(*) FROM items").await,
+        vec![vec![SqlValue::Integer(40)]]
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_open_replica_follows_an_additive_schema_in_place() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

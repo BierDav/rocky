@@ -1476,6 +1476,18 @@ impl<A: RowApplication> Inner<A> {
                 .map_err(credential)?
                 .hash(),
         );
+        if let Some(requirements) = inner.requirement_start()? {
+            let graph = &requirements.graph;
+            let workspace = inner.path_seals(requirements.domain)?;
+            for tip in requirements
+                .path
+                .iter()
+                .copied()
+                .chain(workspace.iter().map(|seal| seal.statement.tip))
+            {
+                kept.insert(graph.schema_any(tip).map_err(credential)?);
+            }
+        }
         for row in rows(&inner.conn, "SELECT o.header FROM secure_operations o WHERE EXISTS(SELECT 1 FROM secure_publication_frames p WHERE p.hash=o.hash) OR EXISTS(SELECT 1 FROM secure_migration_frames m WHERE m.hash=o.hash)").await? {
             let [SqlValue::Blob(bytes)] = row.as_slice() else { return Err(Error::Corrupt("publication schema reference".into())) };
             let header: p2panda_core::Header<Extensions> = decode(bytes)?;

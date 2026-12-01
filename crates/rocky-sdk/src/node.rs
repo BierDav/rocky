@@ -1747,7 +1747,7 @@ impl Node {
         let waiting = |node: &PublicKey| {
             backoff && retries.get(node).is_some_and(|state| !state.retry.ready())
         };
-        targets.sort_by_key(|(node, _)| {
+        targets.sort_by_cached_key(|(node, _)| {
             let meta = settings.contact_meta.get(node);
             (
                 waiting(node),

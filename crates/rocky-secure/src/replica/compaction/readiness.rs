@@ -237,3 +237,19 @@ impl<A: RowApplication> Inner<A> {
         Ok(unverified)
     }
 }
+
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn unverified_scopes(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<ResourceScope>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        Ok(inner
+            .unverified_scopes(domain)
+            .await?
+            .into_iter()
+            .map(|(scope, _)| scope)
+            .collect())
+    }
+}

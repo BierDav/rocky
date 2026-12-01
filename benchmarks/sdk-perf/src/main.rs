@@ -3,6 +3,8 @@ mod measure;
 mod network;
 #[cfg(feature = "probes")]
 mod rebootstrap;
+#[cfg(feature = "probes")]
+mod reopen;
 mod workload;
 
 use measure::Report;
@@ -16,14 +18,15 @@ use workload::Fixture;
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage:
-  rocky-sdk-perf seed --dir DIR --rows N [--seed S]
+  rocky-sdk-perf seed --dir DIR --rows N [--seed S] [--shape rebootstrap]
   rocky-sdk-perf run --scenario NAME --fixture DIR --work DIR [--seed S] [--run R] [--rev REV] [--quick] [--drop-caches]
   rocky-sdk-perf scenarios";
 
-const SCENARIOS: [&str; 9] = [
+const SCENARIOS: [&str; 10] = [
     "commit_small",
     "commit_to_event",
     "commit_rebootstrap",
+    "open_rebootstrap",
     "read",
     "read_import",
     "writes_sustained",
@@ -108,7 +111,12 @@ fn seed(arguments: &Arguments) -> Result<(), Failure> {
     let rows = arguments.number("rows", 10_000)?;
     let seed = arguments.number("seed", 1)?;
     let started = std::time::Instant::now();
-    runtime()?.block_on(Fixture::create(directory, rows, seed))?;
+    match arguments.flags.get("shape").map(String::as_str) {
+        None => drop(runtime()?.block_on(Fixture::create(directory, rows, seed))?),
+        #[cfg(feature = "probes")]
+        Some("rebootstrap") => runtime()?.block_on(reopen::seed(directory, rows, seed))?,
+        Some(other) => return Err(format!("unknown fixture shape {other}").into()),
+    }
     eprintln!(
         "seeded {rows} rows into {} in {:.1} s",
         directory.display(),
@@ -146,6 +154,8 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
         "commit_to_event" => local::commit_to_event(&context),
         #[cfg(feature = "probes")]
         "commit_rebootstrap" => rebootstrap::commit_rebootstrap(&context),
+        #[cfg(feature = "probes")]
+        "open_rebootstrap" => reopen::open_rebootstrap(&context),
         "read" => local::read(&context),
         "writes_sustained" => local::writes_sustained(&context),
         "open" => local::open(&context),

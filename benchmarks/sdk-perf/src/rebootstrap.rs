@@ -20,7 +20,7 @@ const ROWS_PER_WRITER: u64 = 4;
 const SETTLE: Duration = Duration::from_secs(300);
 const SPREAD_COMMITS: u64 = 4_000;
 
-fn schema() -> Result<Schema, rocky_sdk::Error> {
+pub fn schema() -> Result<Schema, rocky_sdk::Error> {
     Schema::builder("sdkperf", 1)
         .table(workload::entries())
         .table(Table::replayed("notes").column(Column::new("n", Affinity::Integer).required()))
@@ -43,7 +43,7 @@ async fn spread_history(owner: &Database, seed: u64, first: u64) -> Result<u64, 
     Ok(last)
 }
 
-async fn wait_for_note(database: &Database, n: u64) -> Result<(), Failure> {
+pub async fn wait_for_note(database: &Database, n: u64) -> Result<(), Failure> {
     let deadline = Instant::now() + SETTLE;
     loop {
         let rows = database
@@ -64,14 +64,14 @@ async fn wait_for_note(database: &Database, n: u64) -> Result<(), Failure> {
     }
 }
 
-fn rebootstrap_waits(status: &DatabaseStatus) -> bool {
+pub fn rebootstrap_waits(status: &DatabaseStatus) -> bool {
     status
         .blockers()
         .iter()
         .any(|blocker| matches!(blocker.kind, BlockerKind::SealRebootstrap { .. }))
 }
 
-async fn wait_for_row(database: &Database, n: u64) -> Result<(), Failure> {
+pub async fn wait_for_row(database: &Database, n: u64) -> Result<(), Failure> {
     let deadline = Instant::now() + SETTLE;
     while !workload::has_row(database, n).await.unwrap_or(false) {
         if Instant::now() > deadline {
@@ -125,8 +125,16 @@ async fn promoted(context: &Context) -> Result<Promoted, Failure> {
     .await?;
     wait_for_row(&promoted, last).await?;
     let spread = spread_history(&owner, context.seed, last).await?;
-    wait_for_note(&promoted, spread - u64::from(!SPREAD_COMMITS.is_multiple_of(2))).await?;
-    wait_for_row(&promoted, spread - u64::from(SPREAD_COMMITS.is_multiple_of(2))).await?;
+    wait_for_note(
+        &promoted,
+        spread - u64::from(!SPREAD_COMMITS.is_multiple_of(2)),
+    )
+    .await?;
+    wait_for_row(
+        &promoted,
+        spread - u64::from(SPREAD_COMMITS.is_multiple_of(2)),
+    )
+    .await?;
     let person = promoted.me().await?.person;
     owner.make_admin(PersonId::new(person.key()), root).await?;
     promoted.renew().await?;

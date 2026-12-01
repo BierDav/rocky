@@ -105,9 +105,6 @@ impl<A: RowApplication> Inner<A> {
         held: &[(&EncryptedFrame, u16)],
         position: &ReplayPosition,
     ) -> Result<bool, Error> {
-        if position.after_seal.is_none() {
-            return Ok(false);
-        }
         let mut domains = BTreeSet::new();
         let mut scopes = BTreeSet::new();
         for (frame, _) in held {
@@ -116,6 +113,14 @@ impl<A: RowApplication> Inner<A> {
             domains.insert(scope.domain);
             scopes.insert(id);
             scopes.extend(self.linked_scopes(id).await?);
+        }
+        if position.after_seal.is_none() {
+            for &id in &scopes {
+                if self.base_seal(id).await?.is_some() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         for domain in domains {
             if self

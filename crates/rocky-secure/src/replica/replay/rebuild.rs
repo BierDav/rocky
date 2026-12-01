@@ -929,6 +929,23 @@ impl<A: RowApplication> Inner<A> {
         };
         if self.broken_reference(Some(&table)).await?.is_some() {
             self.mark_rederive(Some(id)).await?;
+            return Ok(());
+        }
+        for linked in self.linked_scopes(id).await? {
+            if !collect_rows(
+                self.conn
+                    .query(
+                        "SELECT 1 FROM secure_replayed WHERE scope=? AND sealed=1 LIMIT 1",
+                        [linked],
+                    )
+                    .await?,
+            )
+            .await?
+            .is_empty()
+            {
+                self.mark_rederive(Some(id)).await?;
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -1032,8 +1049,41 @@ impl<A: RowApplication> Inner<A> {
         let mut restored = Vec::new();
         let mut covered_members = BTreeMap::new();
         let mut based = BTreeMap::new();
+        let mut initial_ends = BTreeMap::new();
+        for (id, _) in &scopes {
+            let start = self.replay_start(*id, &path).await?;
+            let end = if let Some((seal_id, _)) = &start.seal {
+                path.iter()
+                    .position(|known| known.id().ok() == Some(*seal_id))
+                    .map_or(0, |index| index + 1)
+            } else if start.base {
+                self.path_base(*id, &path)
+                    .await?
+                    .map_or(0, |((index, _), _)| index + 1)
+            } else {
+                0
+            };
+            initial_ends.insert(*id, (end, start));
+        }
         for (id, scope) in &scopes {
-            let mut start = self.replay_start(*id, &path).await?;
+            let (own_end, mut start) = initial_ends
+                .remove(id)
+                .ok_or_else(corrupt)?;
+            let mut target_end = own_end;
+            for linked in self.linked_scopes(*id).await? {
+                if let Some((linked_end, _)) = initial_ends.get(&linked) {
+                    target_end = target_end.min(*linked_end);
+                }
+            }
+            let base_end = self
+                .path_base(*id, &path)
+                .await?
+                .map_or(0, |((index, _), _)| index + 1);
+            let target_end = target_end.max(base_end);
+            if target_end < own_end {
+                start = self.start_before(*id, &path, target_end).await?;
+            }
+            initial_ends.insert(*id, (own_end, Start::default()));
             let mut covered: Vec<(i64, i64)> = Vec::new();
             for record in collect_rows(
                 self.conn

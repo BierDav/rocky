@@ -1879,6 +1879,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .limits
     }
+    pub async fn retained_bytes(&self) -> Result<u64, Error> {
+        Ok(self
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .retained()
+            .await?
+            .1)
+    }
     pub async fn set_retention_limits(&self, limits: RetentionLimits) -> Result<(), Error> {
         if limits.hard_bytes == 0 {
             return Err(denied("invalid retention limits"));

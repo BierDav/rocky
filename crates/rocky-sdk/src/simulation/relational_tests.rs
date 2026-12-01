@@ -1152,4 +1152,24 @@ mod regressions {
         );
         Ok(())
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn importing_over_own_unsealed_writes_keeps_their_lane_held() -> Result<(), Failure> {
+        let pair = |node, points| {
+            Change(
+                node,
+                Change::Pair {
+                    list: "l1".into(),
+                    code: 3,
+                    name: 4,
+                    points,
+                },
+            )
+        };
+        holds(
+            194034,
+            vec![pair(1, 4), pair(0, 1), Seal(0), Compact(0), SyncPair(1, 0)],
+        )
+        .await
+    }
 }

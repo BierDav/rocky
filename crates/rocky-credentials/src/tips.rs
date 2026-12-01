@@ -515,17 +515,19 @@ struct IndexedPrefix {
     moves: usize,
     checkpoints: usize,
 }
+type SealRank = (Reverse<TipAuthority>, Commitment, usize);
 #[derive(Clone, Default)]
 struct Places {
+    ranked_in: Option<Scope>,
     prefix: IndexedPrefix,
     links: BTreeMap<Commitment, (PublicKey, ChainLink)>,
     lanes: BTreeMap<(PublicKey, PublicKey), BTreeSet<Commitment>>,
     refs: BTreeMap<Commitment, Vec<Commitment>>,
     referrers: BTreeMap<Commitment, BTreeSet<Commitment>>,
     seals: BTreeMap<Commitment, usize>,
-    sealing: BTreeMap<TipId, Vec<(usize, Commitment)>>,
+    sealing: BTreeMap<TipId, Vec<SealRank>>,
     continuations: BTreeMap<TipId, usize>,
-    openings: BTreeMap<TipId, usize>,
+    openings: BTreeMap<TipId, (usize, TipAuthority)>,
 }
 impl Places {
     fn refer(&mut self, id: Commitment, refs: Vec<Commitment>) {
@@ -579,12 +581,24 @@ impl ChainIndex {
     }
 }
 trait Indexed {
-    fn index(&self, id: Commitment, position: usize, places: &mut Places) -> Result<(), Error>;
+    fn index(
+        &self,
+        id: Commitment,
+        position: usize,
+        scope: Scope,
+        places: &mut Places,
+    ) -> Result<(), Error>;
 }
 macro_rules! indexed_statement {
     ($($signed:ty => |$s:ident| $refs:expr),* $(,)?) => {$(
         impl Indexed for $signed {
-            fn index(&self, id: Commitment, _: usize, places: &mut Places) -> Result<(), Error> {
+            fn index(
+                &self,
+                id: Commitment,
+                _: usize,
+                _: Scope,
+                places: &mut Places,
+            ) -> Result<(), Error> {
                 let $s = self;
                 places.chain(id, $refs, self.link, self.endorsement());
                 Ok(())
@@ -593,13 +607,21 @@ macro_rules! indexed_statement {
     )*};
 }
 impl Indexed for SignedSeal {
-    fn index(&self, id: Commitment, position: usize, places: &mut Places) -> Result<(), Error> {
+    fn index(
+        &self,
+        id: Commitment,
+        position: usize,
+        scope: Scope,
+        places: &mut Places,
+    ) -> Result<(), Error> {
         places.seals.entry(id).or_insert(position);
-        places
-            .sealing
-            .entry(self.statement.tip)
-            .or_default()
-            .push((position, id));
+        let rank = (
+            Reverse(TipAuthority::of(self.endorsement(), scope)),
+            id,
+            position,
+        );
+        let ranked = places.sealing.entry(self.statement.tip).or_default();
+        ranked.insert(ranked.partition_point(|known| *known < rank), rank);
         if let SealAction::Continue { .. } = self.statement.action {
             places.continuations.entry(TipId(id)).or_insert(position);
         }
@@ -613,8 +635,17 @@ impl Indexed for SignedSeal {
     }
 }
 impl Indexed for SignedTipOpening {
-    fn index(&self, id: Commitment, position: usize, places: &mut Places) -> Result<(), Error> {
-        places.openings.entry(TipId(id)).or_insert(position);
+    fn index(
+        &self,
+        id: Commitment,
+        position: usize,
+        scope: Scope,
+        places: &mut Places,
+    ) -> Result<(), Error> {
+        places
+            .openings
+            .entry(TipId(id))
+            .or_insert_with(|| (position, TipAuthority::of(self.endorsement(), scope)));
         places.chain(id, vec![self.statement.seal], self.link, self.endorsement());
         Ok(())
     }
@@ -772,13 +803,19 @@ impl TipGraph {
     }
     fn indexed(&self) -> Result<MutexGuard<'_, Places>, Error> {
         let mut index = self.index.places();
+        if index.ranked_in != Some(self.scope) {
+            *index = Places {
+                ranked_in: Some(self.scope),
+                ..Places::default()
+            };
+        }
         macro_rules! lists {
             ($($list:ident),*) => {
                 $(
                     let from = index.prefix.$list;
                     for (position, signed) in self.$list.iter().enumerate().skip(from) {
                         let id = signed.id()?;
-                        signed.index(id, position, &mut index)?;
+                        signed.index(id, position, self.scope, &mut index)?;
                         index.prefix.$list = position + 1;
                     }
                 )*
@@ -1121,24 +1158,13 @@ impl TipGraph {
         Ok(())
     }
     pub fn seal(&self, tip: TipId) -> Result<Option<&SignedSeal>, Error> {
-        type Key = (Reverse<TipAuthority>, Commitment);
-        let sealing = self.indexed()?.sealing.get(&tip).cloned();
-        let mut winner: Option<(Key, &SignedSeal)> = None;
-        for (id, seal) in sealing.into_iter().flatten().filter_map(|(position, id)| {
+        let index = self.indexed()?;
+        let ranked = index.sealing.get(&tip).map_or(&[][..], Vec::as_slice);
+        Ok(ranked.iter().find_map(|(_, id, position)| {
             self.seals
-                .get(position)
-                .filter(|seal| seal.statement.scope == self.scope)
-                .map(|seal| (id, seal))
-        }) {
-            if self.revoked.contains(&id) {
-                continue;
-            }
-            let key = self.precedence(seal.endorsement(), id);
-            if winner.as_ref().is_none_or(|(current, _)| key < *current) {
-                winner = Some((key, seal));
-            }
-        }
-        Ok(winner.map(|(_, seal)| seal))
+                .get(*position)
+                .filter(|seal| seal.statement.scope == self.scope && !self.revoked.contains(id))
+        }))
     }
     pub fn authority(&self, endorsement: &Endorsement) -> TipAuthority {
         TipAuthority::of(endorsement, self.scope)
@@ -1161,8 +1187,8 @@ impl TipGraph {
         Ok(position.and_then(|position| self.seals.get(position)))
     }
     pub fn opening(&self, tip: TipId) -> Result<Option<&SignedTipOpening>, Error> {
-        let position = self.indexed()?.openings.get(&tip).copied();
-        Ok(position.and_then(|position| self.openings.get(position)))
+        let place = self.indexed()?.openings.get(&tip).copied();
+        Ok(place.and_then(|(position, _)| self.openings.get(position)))
     }
     fn continued(&self, successor: TipId) -> Result<Option<&SignedSeal>, Error> {
         Ok(self
@@ -1170,9 +1196,19 @@ impl TipGraph {
             .filter(|seal| seal.statement.scope == self.scope))
     }
     fn opened(&self, tip: TipId) -> Result<Option<&SignedTipOpening>, Error> {
-        Ok(self
-            .opening(tip)?
-            .filter(|opening| opening.statement.scope == self.scope))
+        Ok(self.opened_with_authority(tip)?.map(|(opening, _)| opening))
+    }
+    fn opened_with_authority(
+        &self,
+        tip: TipId,
+    ) -> Result<Option<(&SignedTipOpening, TipAuthority)>, Error> {
+        let place = self.indexed()?.openings.get(&tip).copied();
+        Ok(place.and_then(|(position, authority)| {
+            self.openings
+                .get(position)
+                .filter(|opening| opening.statement.scope == self.scope)
+                .map(|opening| (opening, authority))
+        }))
     }
     fn schema_inner(&self, tip: TipId, active: bool) -> Result<Commitment, Error> {
         let genesis = self.genesis();
@@ -1196,7 +1232,9 @@ impl TipGraph {
                 cursor = seal.statement.tip;
                 continue;
             }
-            let opening = self.opened(cursor)?.ok_or_else(|| denied("unknown tip"))?;
+            let (opening, authority) = self
+                .opened_with_authority(cursor)?
+                .ok_or_else(|| denied("unknown tip"))?;
             let seal = self.seal_by_id(opening.statement.seal)?;
             if active {
                 if self.revoked.contains(&cursor.0) {
@@ -1205,9 +1243,7 @@ impl TipGraph {
                 if self.seal(seal.statement.tip)? != Some(seal) {
                     return Err(denied("tip opens on a losing seal"));
                 }
-                if self.authority(opening.endorsement()) == TipAuthority::Issuer
-                    && !self.migration_opening(opening)?
-                {
+                if authority == TipAuthority::Issuer && !self.migration_opening(opening)? {
                     return Err(denied("an issuer only opens migration successors"));
                 }
             }

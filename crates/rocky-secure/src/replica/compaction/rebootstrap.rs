@@ -104,7 +104,7 @@ impl<A: RowApplication> Inner<A> {
             followed: self.workspace.followed.as_ref().map(|(scope, _)| *scope) == Some(domain),
             manifest: self.manifest,
             catalog: self.catalog.len(),
-            graph: [graph.seals.len(), graph.openings.len()],
+            graph: [graph.seals().len(), graph.openings().len()],
         };
         let cache = || {
             self.graph_cache
@@ -563,7 +563,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if !inner.owns_key(signed.signer())
                 || graph.seal_by_id(seal).is_err()
                 || graph
-                    .checkpoints
+                    .checkpoints()
                     .iter()
                     .any(|record| record.statement.checkpoint == checkpoint)
             {

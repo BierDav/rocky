@@ -556,7 +556,7 @@ async fn graph_admission_rolls_back_its_database_and_memory_and_survives_reopen(
             .tip_graph(f.public.domain)
             .await
             .unwrap()
-            .seals
+            .seals()
             .is_empty()
     );
     assert_eq!(
@@ -583,7 +583,7 @@ async fn graph_admission_rolls_back_its_database_and_memory_and_survives_reopen(
     drop(replica);
     let reopened = open(&f, &path, &key).await;
     assert_eq!(
-        reopened.tip_graph(f.public.domain).await.unwrap().seals,
+        reopened.tip_graph(f.public.domain).await.unwrap().seals(),
         vec![signed]
     );
 }
@@ -1593,7 +1593,7 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
     for replica in [&a, &b] {
         let graph = replica.tip_graph(f.public.domain).await.unwrap();
         assert_eq!(graph.bookmark("kept").unwrap(), Some(genesis));
-        assert!(!graph.moves.contains(&late));
+        assert!(!graph.moves().contains(&late));
         assert!(graph.past_cut.is_empty());
         assert_eq!(
             replica.past_cut_records(f.public.domain).await.unwrap(),
@@ -1608,7 +1608,7 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
         !b.tip_graph(f.public.domain)
             .await
             .unwrap()
-            .moves
+            .moves()
             .contains(&late),
         "a deleted statement stays out after reopening"
     );

@@ -1060,4 +1060,96 @@ mod regressions {
         )
         .await
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revoked_members_writes_past_its_lost_positions_vanish_with_it() -> Result<(), Failure>
+    {
+        let report = simulate(
+            193203,
+            soak_size(193203),
+            vec![
+                Change(
+                    0,
+                    Change::Pair {
+                        list: "l0".into(),
+                        code: 1,
+                        name: 3,
+                        points: 2,
+                    },
+                ),
+                InviteTo(0, 2, "l1".into()),
+                Sync(0),
+                Invite(0, 3),
+                Sever(1, 0),
+                Change(
+                    2,
+                    Change::Board {
+                        list: "l1".into(),
+                        code: 0,
+                        cap: 3,
+                    },
+                ),
+                Change(
+                    0,
+                    Change::Card {
+                        list: "l0".into(),
+                        board: 7,
+                        pinned: None,
+                        name: 1,
+                        points: 2,
+                    },
+                ),
+                Sync(2),
+                Change(
+                    1,
+                    Change::DropBoard {
+                        list: "l1".into(),
+                        board: 2,
+                    },
+                ),
+                Crash(1, Some(rocky_secure::CrashPoint::Import)),
+                Crash(3, Some(rocky_secure::CrashPoint::Apply)),
+                Revoke(1),
+            ],
+        )
+        .await?;
+        assert!(failure(&report).is_none(), "{}", report.dump());
+        assert_eq!(
+            report.coverage.get("dropped with their author"),
+            Some(&1),
+            "b's drop of the board c wrote is never sealed and leaves with b: {}",
+            report.dump()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revoked_members_sealed_write_still_counts_as_survived() -> Result<(), Failure> {
+        let report = simulate(
+            193203,
+            INTEGRATION,
+            vec![
+                Change(
+                    1,
+                    Change::Board {
+                        list: "l0".into(),
+                        code: 1,
+                        cap: 5,
+                    },
+                ),
+                Sync(1),
+                Seal(0),
+                Revoke(1),
+            ],
+        )
+        .await?;
+        assert!(failure(&report).is_none(), "{}", report.dump());
+        assert_eq!(
+            report.coverage.get("dropped with their author"),
+            None,
+            "b's write was sealed before revocation and must survive: {}",
+            report.dump()
+        );
+        Ok(())
+    }
 }

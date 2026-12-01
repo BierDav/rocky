@@ -1,5 +1,5 @@
 use super::*;
-use rocky_core::{Blocker, ClearsBy};
+use rocky_core::{Blocker, ClearsBy, Scope};
 use rocky_secure::EarlierEpochWrites;
 
 const TICK: Duration = Duration::from_secs(30);
@@ -19,6 +19,12 @@ impl Node {
         self.follow_main_when_held().await?;
         self.blockers().await
     }
+    async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
+        match self.replica.compact(scope, 0).await {
+            Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
     pub(super) async fn publish_for_members(&self) -> Option<crate::SealSkip> {
         if !self.signs_for_members().await {
             return None;
@@ -32,11 +38,18 @@ impl Node {
                     return self.seal_for_members().await;
                 }
                 EarlierEpochWrites::Unbased => {
-                    self.replica.compact(scope, 0).await?;
+                    self.compact_for_members(scope).await?;
                 }
                 EarlierEpochWrites::Covered => {
-                    if self.replica.unserved_bases(scope).await? {
-                        self.replica.compact(scope, 0).await?;
+                    if self.replica.unserved_bases(scope).await?
+                        || !self
+                            .replica
+                            .compaction_status(scope)
+                            .await?
+                            .uncompacted
+                            .is_empty()
+                    {
+                        self.compact_for_members(scope).await?;
                     }
                 }
             }
@@ -58,18 +71,18 @@ impl Node {
         self.settings.lock().await.admin_links()?;
         let scope = self.domain().scope;
         let sealed = async {
-            let due = self.replica.unsealed_replayed_transactions().await?
+            let byte_threshold = (self.replica.retention_limits().await.hard_bytes / 4) as u64;
+            let routine_due = self.replica.unsealed_replayed_transactions().await?
                 >= rocky_secure::ROUTINE_SEAL_TRANSACTIONS
-                || self.replica.earlier_epoch_due().await;
+                || (byte_threshold > 0 && self.replica.retained_bytes().await? >= byte_threshold);
+            let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
                 return Ok(due.then_some(crate::SealSkip::NoFollowedBookmark));
             }
             if let Err(error) = self.tip_signer(scope).await {
                 return Ok(due.then(|| crate::SealSkip::NoTipAuthority(error.to_string())));
             }
-            if self.replica.unsealed_replayed_transactions().await?
-                >= rocky_secure::ROUTINE_SEAL_TRANSACTIONS
-            {
+            if routine_due {
                 self.seal_followed(scope).await?;
             }
             let awaiting = self.replica.awaiting_outcomes().await?;

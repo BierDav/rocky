@@ -833,7 +833,7 @@ impl<A: RowApplication> Inner<A> {
         }
         complete
     }
-    async fn reclaim_free_pages(&self) {
+    pub(super) async fn reclaim_free_pages(&self) {
         let free = rows(&self.conn, "PRAGMA freelist_count").await;
         if let Ok(free) = free
             && let Some([SqlValue::Integer(free)]) = free.first().map(Vec::as_slice)

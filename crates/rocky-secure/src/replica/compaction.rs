@@ -59,6 +59,12 @@ pub struct CompactReport {
     pub blocked: Vec<(ResourceScope, PruneBlock)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recompact {
+    NewestCompacted,
+    Never,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactionStatus {
     pub finalized: Option<Commitment>,
@@ -123,6 +129,18 @@ impl<A: RowApplication> Inner<A> {
                 _ => Err(Error::Corrupt("finalized seal".into())),
             })
             .collect()
+    }
+    async fn finalized_report(&self, domain: Scope) -> Result<CompactReport, Error> {
+        let finalized = self.finalized(domain).await?;
+        Ok(CompactReport {
+            finalized: finalized.last().map(|known| known.seal),
+            compacted: finalized
+                .iter()
+                .rev()
+                .find(|known| known.compacted)
+                .map(|known| known.seal),
+            ..CompactReport::default()
+        })
     }
     pub(super) async fn finalized_depth(
         &self,
@@ -2080,23 +2098,55 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let (_, waiting) = inner.finalize_ready(domain).await?;
+        self.compact_and_prune(inner, domain, keep, Recompact::NewestCompacted, waiting)
+            .await
+    }
+    pub async fn compact_finalized(&self, domain: Scope) -> Result<CompactReport, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.graph_for(domain)?;
+        if inner.compaction_lost(domain).await?.is_some() {
+            return Ok(CompactReport {
+                waiting: Some("a compacted seal lost and the replica rebootstraps".into()),
+                ..inner.finalized_report(domain).await?
+            });
+        }
+        self.compact_and_prune(inner, domain, 0, Recompact::Never, None)
+            .await
+    }
+    async fn compact_and_prune<'a>(
+        &'a self,
+        mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
+        domain: Scope,
+        keep: usize,
+        recompact: Recompact,
+        waiting: Option<String>,
+    ) -> Result<CompactReport, Error> {
         let rederiving = inner
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
             && inner.retry_rederive(domain).await?.1.is_some();
-        let target = match inner.compaction_target(domain, keep).await? {
-            Some(target) => Some(target),
-            None => inner.compacted_target(domain).await?,
+        let target = match (inner.compaction_target(domain, keep).await?, recompact) {
+            (Some(target), _) => Some(target),
+            (None, Recompact::NewestCompacted) => inner.compacted_target(domain).await?,
+            (None, Recompact::Never) => None,
         };
         if let Some(target) = target.filter(|_| !rederiving) {
+            inner.prune_settled.remove(&domain);
             inner = self.compact_to(inner, domain, &target).await?;
         }
         let mut report = CompactReport {
             waiting,
             ..CompactReport::default()
         };
+        let prune_owed =
+            recompact == Recompact::NewestCompacted || !inner.prune_settled.contains(&domain);
         inner = flush_guard(inner, &self.inner).await?;
-        for (scope, _) in inner.domain_scopes(domain).await? {
+        let scopes = if prune_owed {
+            inner.domain_scopes(domain).await?
+        } else {
+            Vec::new()
+        };
+        for (scope, _) in scopes {
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
                 let step = inner.prune_step(scope).await?;
@@ -2112,13 +2162,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             }
         }
-        let finalized = inner.finalized(domain).await?;
-        report.finalized = finalized.last().map(|known| known.seal);
-        report.compacted = finalized
-            .iter()
-            .rev()
-            .find(|known| known.compacted)
-            .map(|known| known.seal);
+        if prune_owed {
+            if report
+                .blocked
+                .iter()
+                .any(|(_, block)| block.clears_by_retry())
+            {
+                inner.prune_settled.remove(&domain);
+            } else {
+                inner.prune_settled.insert(domain);
+            }
+        }
+        let settled = inner.finalized_report(domain).await?;
+        report.finalized = settled.finalized;
+        report.compacted = settled.compacted;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await?;
         Ok(report)

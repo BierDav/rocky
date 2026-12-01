@@ -1007,6 +1007,7 @@ mod bounded;
 mod cascades;
 mod deferred;
 mod eligibility;
+mod followers;
 mod identities;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;

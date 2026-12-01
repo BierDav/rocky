@@ -356,3 +356,77 @@ async fn an_admin_link_alone_lists_checkpoints_and_a_member_link_does_not() -> R
         })
         .await
 }
+
+#[tokio::test]
+async fn a_worker_prunes_behind_seals_it_finalizes_while_the_admin_compacts_when_it_seals()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, _key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            let scope = a.app_scopes()[0];
+            let domain = a.domain().scope;
+            a.follow_main().await?;
+            add(&a, 1).await?;
+            let full = Some((&a, crate::Access::Full));
+            let worker = enrolled(&root.path().join("worker"), &hub, "worker", full).await?;
+            joined(&worker, &a).await?;
+            let (owner, contact) = contact_of(&worker, &a).await?;
+            exchange(&worker, (owner, &contact)).await?;
+            for handle in 2..=40 {
+                add(&a, handle).await?;
+            }
+            a.seal_followed(domain).await?;
+            exchange(&worker, (owner, &contact)).await?;
+            assert!(!worker.signs_for_members().await);
+            worker
+                .replica
+                .set_retention_policy(
+                    scope,
+                    rocky_secure::RetentionPolicy {
+                        copies: 1,
+                        window: 0,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let retained = worker
+                .replica
+                .checkpoint_status(scope)
+                .await?
+                .retained_bytes;
+
+            worker.finalize_seals().await;
+            let status = worker.replica.compaction_status(domain).await?;
+            assert!(status.finalized.is_some());
+            assert_eq!(status.compacted, status.finalized);
+            assert!(
+                worker
+                    .replica
+                    .checkpoint_status(scope)
+                    .await?
+                    .retained_bytes
+                    < retained,
+                "the worker pruned the history its owner holds"
+            );
+            assert_eq!(
+                count(&worker, "items").await?,
+                vec![vec![SqlValue::Integer(40)]]
+            );
+
+            assert!(a.signs_for_members().await);
+            a.finalize_seals().await;
+            assert_eq!(
+                a.replica.compaction_status(domain).await?.compacted,
+                None,
+                "an admin compacts when it seals for members, not when it finalizes"
+            );
+            for node in [&a, &worker] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

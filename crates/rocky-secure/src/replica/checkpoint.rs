@@ -1861,7 +1861,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 )
                 .await?;
             Ok(())
-        })
+        })?;
+        inner.prune_settled.clear();
+        Ok(())
     }
     pub async fn retention_policy(
         &self,

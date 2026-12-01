@@ -129,7 +129,7 @@ impl Node {
             self.observations.touch();
         }
     }
-    async fn signs_for_members(&self) -> bool {
+    pub(super) async fn signs_for_members(&self) -> bool {
         self.replica.followed_bookmark().await.is_some()
             && self.tip_signer(self.domain().scope).await.is_ok()
     }

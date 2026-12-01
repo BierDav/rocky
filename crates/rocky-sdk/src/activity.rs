@@ -175,6 +175,9 @@ pub enum ActivityKind {
     FinalizationFailed {
         error: String,
     },
+    RetentionFailed {
+        error: String,
+    },
     TipSchemaUnavailable {
         manifest: rocky_core::Commitment,
         peer: PublicKey,

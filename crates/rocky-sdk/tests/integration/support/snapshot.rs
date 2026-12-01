@@ -451,6 +451,7 @@ impl Snapshot for sdk::ActivityPage {
                 sdk::ActivityKind::LinkClosed { peer, reason, error } => json!({"kind":"link_closed","peer":peer,"reason":reason,"error":error}),
                 sdk::ActivityKind::LinkOpened { peer, reason } => json!({"kind":"link_opened","peer":peer,"reason":reason}),
                 sdk::ActivityKind::FinalizationFailed { error } => json!({"kind":"finalization_failed","error":error}),
+                sdk::ActivityKind::RetentionFailed { error } => json!({"kind":"retention_failed","error":error}),
                 sdk::ActivityKind::TipSchemaUnavailable { manifest, peer, error } => json!({"kind":"tip_schema_unavailable","manifest":data_encoding::HEXLOWER.encode(&manifest),"peer":peer,"error":error}),
             };
             detail["sequence"]=json!(event.sequence.to_string());

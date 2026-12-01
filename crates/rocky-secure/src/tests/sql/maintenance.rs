@@ -307,3 +307,41 @@ async fn a_link_scope_token_waits_for_its_flush_without_blocking_the_executor() 
     resume.send(()).unwrap();
     token.await.unwrap();
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn scope_tokens_batch_matches_individual_scope_token() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes: Vec<ResourceScope> = (0..crate::network::link::SIGNAL_SCOPES)
+        .map(|i| ResourceScope {
+            table: rocky_core::commitment("batch.scope", &(i as u64).to_le_bytes()),
+            ..t.items
+        })
+        .collect();
+    let replica = t
+        .open(
+            &dir.path().join("batch_tokens.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    let mut single = Vec::with_capacity(scopes.len());
+    for &scope in &scopes {
+        let token = crate::network::link::scope_token(&replica, scope)
+            .await
+            .unwrap();
+        single.push((scope, token));
+    }
+    let batched = crate::network::link::scope_tokens(&replica, &scopes)
+        .await
+        .unwrap();
+    assert_eq!(batched, single);
+    assert!(
+        crate::network::link::scope_tokens(&replica, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

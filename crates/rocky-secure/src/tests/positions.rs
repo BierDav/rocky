@@ -478,11 +478,11 @@ async fn cached_position_ranges_follow_every_change_to_the_table() {
     };
     let ranges = agrees("first read").await;
     assert!(ranges > 0, "the authored rows hold positions");
-    let [hits, scans, kept] = inner.position_range_cache_for_test();
+    let [hits, scans, kept, reread] = inner.position_range_cache_for_test();
     agrees("unchanged").await;
     assert_eq!(
         inner.position_range_cache_for_test(),
-        [hits + 1, scans, kept],
+        [hits + 1, scans, kept, reread],
         "an unchanged table is answered from the cache"
     );
 
@@ -540,4 +540,65 @@ async fn cached_position_ranges_follow_every_change_to_the_table() {
     run("DROP TABLE secure_position_ranges").await;
     run(&create).await;
     assert_eq!(agrees("a table swapped in by DDL").await, 0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_write_rereads_only_the_position_ranges_it_changed() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let replica = EncryptedReplica::open(
+        &dir.path().join("reread.db"),
+        f.app(),
+        f.config(&node, f.full(), &[f.public]),
+    )
+    .await
+    .unwrap();
+    for id in 1..=3u8 {
+        replica
+            .author(
+                [id; 32],
+                vec![change(f.public, id, None, Some(f.app().name("row")))],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let domain = f.public.domain;
+    let agrees = async |step: &str| {
+        let cached = inner.position_ranges_for_test(domain).await.unwrap();
+        let scanned = inner
+            .scanned_position_ranges_for_test(domain)
+            .await
+            .unwrap();
+        assert_eq!(cached, scanned, "{step}");
+        cached.len()
+    };
+    let run = async |sql: &str| {
+        inner.conn.execute(sql, ()).await.unwrap();
+    };
+    let ranges = agrees("first read").await;
+    let [_, scans, _, reread] = inner.position_range_cache_for_test();
+    run("INSERT INTO secure_position_ranges SELECT scope,author,kind,pending,end+10,end+11 FROM secure_position_ranges LIMIT 1").await;
+    run("UPDATE secure_position_ranges SET end=end+1 WHERE start=(SELECT MAX(start) FROM secure_position_ranges)").await;
+    assert_eq!(agrees("one author's ranges changed").await, ranges + 1);
+    let [_, after_scans, _, after_reread] = inner.position_range_cache_for_test();
+    assert_eq!(
+        (after_scans, after_reread),
+        (scans, reread + 1),
+        "a write to one author's ranges rereads that author's ranges, not the table"
+    );
+    run("DELETE FROM secure_position_ranges WHERE start=(SELECT MAX(start) FROM secure_position_ranges)").await;
+    assert_eq!(agrees("the added range removed").await, ranges);
+    run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO secure_position_ranges SELECT r.scope,randomblob(32),r.kind,r.pending,r.start,r.end FROM n,(SELECT * FROM secure_position_ranges LIMIT 1) r").await;
+    let [_, scans, _, _] = inner.position_range_cache_for_test();
+    assert_eq!(agrees("many authors' ranges changed").await, ranges + 300);
+    assert_eq!(
+        inner.position_range_cache_for_test()[1],
+        scans + 1,
+        "more changed authors than the cache rereads one by one scan the table again"
+    );
+    run("DELETE FROM secure_position_ranges WHERE length(author)=32 AND author NOT IN (SELECT author FROM secure_position_sources)").await;
+    assert_eq!(agrees("the added authors removed").await, ranges);
 }

@@ -239,6 +239,7 @@ impl Runs {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PositionRange {
     scope: ResourceScope,
     author: WriterId,
@@ -248,6 +249,8 @@ pub(super) struct PositionRange {
     end: u64,
 }
 type DomainRanges = BTreeMap<Scope, Arc<[PositionRange]>>;
+type RangeGroups = BTreeMap<crate::sqlite::BlobKey, Arc<[PositionRange]>>;
+const REREAD_GROUPS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RangeMark {
@@ -255,11 +258,50 @@ struct RangeMark {
     data_version: i64,
     schema_version: i64,
 }
+impl RangeMark {
+    fn same_database(&self, other: &Self) -> bool {
+        self.data_version == other.data_version && self.schema_version == other.schema_version
+    }
+}
+
+struct RangeSnapshot {
+    mark: RangeMark,
+    groups: RangeGroups,
+    domains: DomainRanges,
+}
+impl RangeSnapshot {
+    fn new(mark: RangeMark, groups: RangeGroups) -> Self {
+        let mut domains = BTreeMap::<Scope, Vec<PositionRange>>::new();
+        for ranges in groups.values() {
+            if let Some(first) = ranges.first() {
+                domains
+                    .entry(first.scope.domain)
+                    .or_default()
+                    .extend(ranges.iter().cloned());
+            }
+        }
+        Self {
+            mark,
+            groups,
+            domains: domains
+                .into_iter()
+                .map(|(domain, ranges)| (domain, ranges.into()))
+                .collect(),
+        }
+    }
+    fn of(&self, domain: Scope) -> Arc<[PositionRange]> {
+        self.domains
+            .get(&domain)
+            .cloned()
+            .unwrap_or_else(|| Arc::new([]))
+    }
+}
 
 pub(super) struct PositionRangeCache {
     writes: Arc<crate::sqlite::Writes>,
+    changed: Arc<crate::sqlite::ChangedKeys>,
     table: String,
-    cached: std::sync::Mutex<Option<(RangeMark, Arc<DomainRanges>)>>,
+    cached: std::sync::Mutex<Option<RangeSnapshot>>,
     #[cfg(test)]
     pub(super) stats: RangeCacheStats,
 }
@@ -269,6 +311,7 @@ pub(super) struct RangeCacheStats {
     pub(super) hits: AtomicU64,
     pub(super) scans: AtomicU64,
     pub(super) kept: AtomicU64,
+    pub(super) reread: AtomicU64,
 }
 impl PositionRangeCache {
     pub(super) fn new(conn: &ScopedConnection) -> Result<Self, Error> {
@@ -279,13 +322,16 @@ impl PositionRangeCache {
             .to_owned();
         Ok(Self {
             writes: conn.connection().watch_writes([(table.clone(), true)])?,
+            changed: conn
+                .connection()
+                .watch_changed_keys(table.clone(), [0, 1], REREAD_GROUPS)?,
             table,
             cached: Default::default(),
             #[cfg(test)]
             stats: Default::default(),
         })
     }
-    fn cached(&self) -> std::sync::MutexGuard<'_, Option<(RangeMark, Arc<DomainRanges>)>> {
+    fn cached(&self) -> std::sync::MutexGuard<'_, Option<RangeSnapshot>> {
         self.cached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -312,6 +358,24 @@ impl PositionRangeCache {
     }
 }
 
+fn position_range(
+    scope: ResourceScope,
+    author: &[u8],
+    kind: i64,
+    pending: i64,
+    (start, end): (i64, i64),
+) -> Result<PositionRange, Error> {
+    let (start, end) = interval(start, end)?;
+    Ok(PositionRange {
+        scope,
+        author: stored_writer(author)?,
+        kind,
+        pending: pending != 0,
+        start,
+        end,
+    })
+}
+
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn position_ranges(
         &self,
@@ -319,22 +383,35 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Arc<[PositionRange]>, Error> {
         let cache = &self.position_ranges;
         let before = cache.mark(&self.conn).await?;
-        let of = |domains: &DomainRanges| {
-            domains
-                .get(&domain)
-                .cloned()
-                .unwrap_or_else(|| Arc::new([]))
-        };
-        if let Some((mark, domains)) = cache.cached().as_ref()
-            && *mark == before
-        {
-            #[cfg(test)]
-            cache.stats.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(of(domains));
+        let committed = self.conn.is_autocommit()?;
+        let cached = cache.cached().take();
+        match cached {
+            Some(snapshot) if snapshot.mark == before => {
+                #[cfg(test)]
+                cache.stats.hits.fetch_add(1, Ordering::Relaxed);
+                let ranges = snapshot.of(domain);
+                *cache.cached() = Some(snapshot);
+                return Ok(ranges);
+            }
+            Some(snapshot) if snapshot.mark.same_database(&before) => {
+                let changed = match committed {
+                    true => cache.changed.take(),
+                    false => cache.changed.peek(),
+                };
+                if let Some(changed) = changed {
+                    return self
+                        .reread_position_ranges(snapshot, changed, (before, committed), domain)
+                        .await;
+                }
+            }
+            _ => {}
+        }
+        if committed {
+            cache.changed.take();
         }
         #[cfg(test)]
         cache.stats.scans.fetch_add(1, Ordering::Relaxed);
-        let mut domains = BTreeMap::<Scope, Vec<PositionRange>>::new();
+        let mut groups = BTreeMap::<crate::sqlite::BlobKey, Vec<PositionRange>>::new();
         let mut decoded = BTreeMap::<Vec<u8>, ResourceScope>::new();
         for row in rows(
             &self.conn,
@@ -353,40 +430,99 @@ impl<A: RowApplication> Inner<A> {
             else {
                 return Err(Error::Corrupt("position range".into()));
             };
-            let scope = match decoded.get(scope.as_slice()) {
-                Some(scope) => *scope,
+            let resource = match decoded.get(scope.as_slice()) {
+                Some(resource) => *resource,
                 None => {
                     let fresh: ResourceScope = decode(scope)?;
                     decoded.insert(scope.clone(), fresh);
                     fresh
                 }
             };
-            let (start, end) = interval(*start, *end)?;
-            domains
-                .entry(scope.domain)
+            groups
+                .entry((scope.clone(), author.clone()))
                 .or_default()
-                .push(PositionRange {
-                    scope,
-                    author: stored_writer(author)?,
-                    kind: *kind,
-                    pending: *pending != 0,
-                    start,
-                    end,
-                });
+                .push(position_range(
+                    resource,
+                    author,
+                    *kind,
+                    *pending,
+                    (*start, *end),
+                )?);
         }
-        let domains: Arc<DomainRanges> = Arc::new(
-            domains
+        let fresh = RangeSnapshot::new(
+            before,
+            groups
                 .into_iter()
-                .map(|(domain, ranges)| (domain, ranges.into()))
+                .map(|(key, ranges)| (key, ranges.into()))
                 .collect(),
         );
-        let ranges = of(&domains);
-        if self.conn.is_autocommit()? && cache.mark(&self.conn).await? == before {
+        let ranges = fresh.of(domain);
+        if committed && cache.mark(&self.conn).await? == before {
             #[cfg(test)]
             cache.stats.kept.fetch_add(1, Ordering::Relaxed);
-            *cache.cached() = Some((before, domains));
+            *cache.cached() = Some(fresh);
         }
         Ok(ranges)
+    }
+    async fn reread_position_ranges(
+        &self,
+        snapshot: RangeSnapshot,
+        changed: std::collections::BTreeSet<crate::sqlite::BlobKey>,
+        (before, committed): (RangeMark, bool),
+        domain: Scope,
+    ) -> Result<Arc<[PositionRange]>, Error> {
+        let cache = &self.position_ranges;
+        let mut groups = snapshot.groups.clone();
+        for key in changed {
+            let ranges = self.position_range_group(&key).await?;
+            match ranges.is_empty() {
+                true => groups.remove(&key),
+                false => groups.insert(key, ranges),
+            };
+            #[cfg(test)]
+            cache.stats.reread.fetch_add(1, Ordering::Relaxed);
+        }
+        let fresh = RangeSnapshot::new(before, groups);
+        let ranges = fresh.of(domain);
+        match committed {
+            true if cache.mark(&self.conn).await? == before => *cache.cached() = Some(fresh),
+            true => {}
+            false => *cache.cached() = Some(snapshot),
+        }
+        Ok(ranges)
+    }
+    async fn position_range_group(
+        &self,
+        (scope, author): &crate::sqlite::BlobKey,
+    ) -> Result<Arc<[PositionRange]>, Error> {
+        let records = collect_rows(
+            self.conn
+                .query(
+                    "SELECT kind,pending,start,end FROM secure_position_ranges WHERE scope=? AND author=? ORDER BY kind,pending,start",
+                    bindings(vec![
+                        SqlValue::Blob(scope.clone()),
+                        SqlValue::Blob(author.clone()),
+                    ]),
+                )
+                .await?,
+        )
+        .await?;
+        if records.is_empty() {
+            return Ok(Arc::new([]));
+        }
+        let resource: ResourceScope = decode(scope)?;
+        records
+            .iter()
+            .map(|record| match record.as_slice() {
+                [
+                    SqlValue::Integer(kind),
+                    SqlValue::Integer(pending),
+                    SqlValue::Integer(start),
+                    SqlValue::Integer(end),
+                ] => position_range(resource, author, *kind, *pending, (*start, *end)),
+                _ => Err(Error::Corrupt("position range".into())),
+            })
+            .collect()
     }
 }
 
@@ -785,9 +921,10 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(ranges)
     }
-    pub(crate) fn position_range_cache_for_test(&self) -> [u64; 3] {
+    pub(crate) fn position_range_cache_for_test(&self) -> [u64; 4] {
         let stats = &self.position_ranges.stats;
-        [&stats.hits, &stats.scans, &stats.kept].map(|count| count.load(Ordering::Relaxed))
+        [&stats.hits, &stats.scans, &stats.kept, &stats.reread]
+            .map(|count| count.load(Ordering::Relaxed))
     }
     pub(crate) async fn audit_positions_for_test(&self) -> Result<(), Error> {
         self.audit_positions().await

@@ -73,7 +73,7 @@ impl SignedMigrationPublication {
             return Err(denied("migration descriptor domain"));
         }
         let opening = graph
-            .openings
+            .openings()
             .iter()
             .find(|opening| opening.id().ok() == Some(s.opening))
             .ok_or_else(|| denied("migration opening missing"))?;
@@ -115,7 +115,7 @@ impl SignedMigrationPublication {
         self.verify(publisher, graph, Some((revocations, time)))?;
         graph.schema(self.statement.tip)?;
         let opening = graph
-            .openings
+            .openings()
             .iter()
             .find(|opening| opening.id().ok() == Some(self.statement.opening))
             .ok_or_else(|| denied("migration opening missing"))?;

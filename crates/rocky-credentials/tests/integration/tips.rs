@@ -80,7 +80,7 @@ fn genesis_and_statement_ids_roundtrip_and_refuse_other_formats() {
         signed.successor().unwrap(),
         Some(TipId(signed.id().unwrap()))
     );
-    graph.seals.push(signed.clone());
+    graph.push_seal(signed.clone());
     let opened = opening(&graph, &signed, &owner);
     SignedTipOpening::from_bytes(&opened.to_bytes().unwrap())
         .unwrap()
@@ -155,7 +155,7 @@ fn two_issuers_seal_concurrently_and_lower_digest_wins_in_every_order() {
             .unwrap();
         seals.push(signed);
     }
-    graph.seals = seals.clone();
+    *graph.seals_mut() = seals.clone();
     let winner = seals.iter().min_by_key(|seal| seal.id().unwrap()).unwrap();
     assert_eq!(graph.seal(graph.genesis()).unwrap(), Some(winner));
     assert_eq!(
@@ -164,7 +164,7 @@ fn two_issuers_seal_concurrently_and_lower_digest_wins_in_every_order() {
     );
     let losing = seals.iter().max_by_key(|seal| seal.id().unwrap()).unwrap();
     assert!(graph.schema(losing.successor().unwrap().unwrap()).is_err());
-    graph.seals.reverse();
+    graph.seals_mut().reverse();
     assert_eq!(graph.seal(graph.genesis()).unwrap(), Some(winner));
     assert_eq!(
         graph
@@ -177,7 +177,7 @@ fn two_issuers_seal_concurrently_and_lower_digest_wins_in_every_order() {
     retained
         .verify_historic(owner.public_key(), &graph)
         .unwrap();
-    graph.seals.push(retained.clone());
+    graph.push_seal(retained.clone());
     assert_eq!(
         graph
             .schema_any(retained.successor().unwrap().unwrap())
@@ -198,10 +198,10 @@ fn two_issuers_seal_concurrently_and_lower_digest_wins_in_every_order() {
         &owner,
     );
     moved.verify_historic(owner.public_key(), &graph).unwrap();
-    graph.moves = vec![created, moved];
+    *graph.moves_mut() = vec![created, moved];
     assert_eq!(graph.bookmark("main").unwrap(), winner.successor().unwrap());
-    graph.seals.reverse();
-    graph.moves.reverse();
+    graph.seals_mut().reverse();
+    graph.moves_mut().reverse();
     assert_eq!(graph.bookmark("main").unwrap(), winner.successor().unwrap());
 }
 
@@ -211,10 +211,10 @@ fn concurrent_bookmark_moves_and_backward_move_resolve_without_arrival_order() {
     let mut graph = graph();
     let first = seal(&graph, graph.genesis(), 1, &owner);
     let second_tip = first.successor().unwrap().unwrap();
-    graph.seals.push(first);
+    graph.push_seal(first);
     let second = seal(&graph, second_tip, 2, &owner);
     let third_tip = second.successor().unwrap().unwrap();
-    graph.seals.push(second);
+    graph.push_seal(second);
     let created = movement(&graph, "main", None, Some(graph.genesis()), &owner);
     let a = movement(
         &graph,
@@ -235,11 +235,11 @@ fn concurrent_bookmark_moves_and_backward_move_resolve_without_arrival_order() {
     } else {
         third_tip
     };
-    graph.moves = vec![created, a, b];
+    *graph.moves_mut() = vec![created, a, b];
     assert_eq!(graph.bookmark("main").unwrap(), Some(expected));
-    graph.moves.reverse();
+    graph.moves_mut().reverse();
     assert_eq!(graph.bookmark("main").unwrap(), Some(expected));
-    graph.moves.push(movement(
+    graph.push_move(movement(
         &graph,
         "main",
         Some(expected),
@@ -274,7 +274,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
     ]);
     let first = seal(&graph, graph.genesis(), 1, &owner);
     let next = first.successor().unwrap().unwrap();
-    graph.seals.push(first.clone());
+    graph.push_seal(first.clone());
     let opened = SignedTipOpening::endorse_linked(
         opening(&graph, &first, &owner).statement,
         rocky_credentials::testing::lane_for(&trusted, &trusted_chain),
@@ -286,7 +286,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
         .verify_current(owner.public_key(), &graph, &RevocationSet::new(), 200)
         .unwrap();
     let branch = opened.tip().unwrap();
-    graph.openings.push(opened.clone());
+    graph.push_opening(opened.clone());
     assert_eq!(graph.line_root(branch).unwrap(), branch);
     assert!(!graph.continues(next, branch).unwrap());
     assert!(
@@ -652,7 +652,7 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
         rocky_credentials::TipAuthority::Owner
     );
 
-    graph.seals = issuers.clone();
+    *graph.seals_mut() = issuers.clone();
     let lowest = issuers
         .iter()
         .min_by_key(|seal| seal.id().unwrap())
@@ -663,19 +663,19 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
         Some(&lowest),
         "among issuers the lower digest wins"
     );
-    graph.seals.push(trusted_seal.clone());
+    graph.push_seal(trusted_seal.clone());
     assert_eq!(
         graph.seal(tip).unwrap(),
         Some(&trusted_seal),
         "a trusted seal beats every issuer's, whatever the digests"
     );
-    graph.seals.insert(0, owner_seal.clone());
+    graph.seals_mut().insert(0, owner_seal.clone());
     assert_eq!(
         graph.seal(tip).unwrap(),
         Some(&owner_seal),
         "the owner's seal beats all"
     );
-    graph.seals.reverse();
+    graph.seals_mut().reverse();
     assert_eq!(
         graph.seal(tip).unwrap(),
         Some(&owner_seal),
@@ -687,7 +687,7 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
             .is_err()
     );
 
-    graph.seals = issuers.clone();
+    *graph.seals_mut() = issuers.clone();
     let winner_signer = if issuers.iter().position(|seal| *seal == lowest).unwrap() % 2 == 0 {
         &issuer
     } else {
@@ -707,7 +707,7 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
     assert_ne!(next, &lowest);
     assert_eq!(graph.seal(tip).unwrap(), Some(next));
     assert_eq!(graph.revoked.len(), 4);
-    graph.seals.push(owner_seal.clone());
+    graph.push_seal(owner_seal.clone());
     assert!(!graph.exclude_revoked(&revocations).unwrap());
     assert!(!graph.revoked.contains(&owner_seal.id().unwrap()));
     assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
@@ -721,8 +721,8 @@ fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed
     let mut graph = graph();
     let first = seal(&graph, graph.genesis(), 1, &owner);
     let main_tip = first.successor().unwrap().unwrap();
-    graph.seals.push(first);
-    graph.moves = vec![
+    graph.push_seal(first);
+    *graph.moves_mut() = vec![
         movement(&graph, "main", None, Some(graph.genesis()), &owner),
         movement(
             &graph,
@@ -737,7 +737,7 @@ fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed
     let mut close = seal(&graph, main_tip, 3, &owner);
     close.statement.action = SealAction::Close;
     let close = SignedSeal::sign(close.statement, &owner).unwrap();
-    graph.seals.push(forward_seal.clone());
+    graph.push_seal(forward_seal.clone());
     let forward = SignedBookmarkMove::endorse_linked(
         movement(&graph, "main", Some(main_tip), Some(forward_tip), &owner).statement,
         rocky_credentials::testing::lane_for(&issuer, &chain),
@@ -745,7 +745,7 @@ fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed
         link(&graph, &issuer, &chain),
     )
     .unwrap();
-    graph.seals.push(close.clone());
+    graph.push_seal(close.clone());
     let back = movement(
         &graph,
         "main",
@@ -754,11 +754,11 @@ fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed
         &owner,
     );
     for order in [false, true] {
-        graph.moves.truncate(2);
+        graph.moves_mut().truncate(2);
         if order {
-            graph.moves.extend([forward.clone(), back.clone()]);
+            graph.moves_mut().extend([forward.clone(), back.clone()]);
         } else {
-            graph.moves.extend([back.clone(), forward.clone()]);
+            graph.moves_mut().extend([back.clone(), forward.clone()]);
         }
         assert_eq!(
             graph.seal(main_tip).unwrap(),
@@ -793,12 +793,13 @@ fn checkpoint_records_name_a_held_seal_and_revocation_unlists_them() {
     let issuer = PrivateKey::new();
     let mut graph = graph();
     let sealed = seal(&graph, graph.genesis(), 3, &owner);
+    let scope = graph.scope;
     let statement = |seal: &SignedSeal, rows: u64| CheckpointRecordStatement {
         format: CHECKPOINT_RECORD_FORMAT,
-        scope: graph.scope,
+        scope,
         seal: seal.id().unwrap(),
         table: rocky_core::ResourceScope {
-            domain: graph.scope,
+            domain: scope,
             encryption: [6; 32],
             table: [7; 32],
         },
@@ -820,7 +821,7 @@ fn checkpoint_records_name_a_held_seal_and_revocation_unlists_them() {
         current(&record, &graph).is_err(),
         "a record of a seal the graph does not hold is refused"
     );
-    graph.seals.push(sealed.clone());
+    graph.push_seal(sealed.clone());
     current(&record, &graph).unwrap();
     let mut other = statement(&sealed, 4);
     other.table.domain.domain = DomainId([9; 16]);
@@ -829,7 +830,7 @@ fn checkpoint_records_name_a_held_seal_and_revocation_unlists_them() {
     assert_eq!(decoded, record);
 
     let owners = SignedCheckpointRecord::sign(statement(&sealed, 5), &owner).unwrap();
-    graph.checkpoints = vec![record.clone(), owners.clone()];
+    *graph.checkpoints_mut() = vec![record.clone(), owners.clone()];
     assert_eq!(
         graph.checkpoints_at(sealed.id().unwrap()).unwrap(),
         vec![&record, &owners],
@@ -1022,7 +1023,7 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
     let mut graph = graph();
     let first = rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&trusted));
     let base = linked_move(&graph, "base", &trusted, &chain, first);
-    graph.moves.push(base.clone());
+    graph.push_move(base.clone());
     let fork = first.next(base.id().unwrap());
     let kept = linked_move(&graph, "kept", &trusted, &chain, fork);
     let other = linked_move(&graph, "other", &trusted, &chain, fork);
@@ -1031,7 +1032,7 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
             .verify_historic(owner.public_key(), &graph)
             .unwrap();
     }
-    graph.moves.extend([kept.clone(), other.clone()]);
+    graph.moves_mut().extend([kept.clone(), other.clone()]);
     let after = linked_move(
         &graph,
         "after",
@@ -1040,7 +1041,7 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
         fork.next(other.id().unwrap()),
     );
     after.verify_historic(owner.public_key(), &graph).unwrap();
-    graph.moves.push(after.clone());
+    graph.push_move(after.clone());
     graph.exclude_revoked(&RevocationSet::new()).unwrap();
     assert!(
         graph.revoked.is_empty(),
@@ -1096,7 +1097,7 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
     let mut graph = graph();
     let first = rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&trusted));
     let base = linked_move(&graph, "base", &trusted, &chain, first);
-    graph.moves.push(base.clone());
+    graph.push_move(base.clone());
     let late = linked_move(
         &graph,
         "late",
@@ -1119,7 +1120,7 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
     assert!(place(&late));
     late.verify_current(owner.public_key(), &graph, &revocations, 300)
         .unwrap();
-    graph.moves.push(late.clone());
+    graph.push_move(late.clone());
     graph.exclude_revoked(&revocations).unwrap();
     assert_eq!(
         graph.prunable(&revocations, &Default::default()).unwrap(),
@@ -1134,7 +1135,7 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
         Some(next),
     )
     .unwrap();
-    graph.seals.push(sealed.clone());
+    graph.push_seal(sealed.clone());
     let after = linked_move(
         &graph,
         "after",
@@ -1142,16 +1143,16 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
         &chain,
         next.next(sealed.id().unwrap()),
     );
-    graph.moves.push(after.clone());
-    graph.openings.push(opening(&graph, &sealed, &owner));
+    graph.push_move(after.clone());
+    graph.push_opening(opening(&graph, &sealed, &owner));
     assert_eq!(
         graph.prunable(&revocations, &Default::default()).unwrap(),
         ids(&[&after]),
         "a late seal the owner opened a tip on stays held, and so does its predecessor"
     );
     graph.remove_statements(&ids(&[&after])).unwrap();
-    assert_eq!(graph.moves, [base, late]);
-    assert_eq!(graph.seals, [sealed]);
+    assert_eq!(graph.moves(), [base, late]);
+    assert_eq!(graph.seals(), [sealed]);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -1164,7 +1165,7 @@ fn a_cut_binds_its_chain_to_the_identity_it_names() {
     let lane =
         rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&cut_identity));
     let head = linked_move(&graph, "head", &cut_identity, &cut_chain, lane);
-    graph.moves.push(head.clone());
+    graph.push_move(head.clone());
     let keep_first_chain_end_impostor = rocky_credentials::Revocation {
         app: graph.scope.app,
         issuer: owner.public_key(),
@@ -1222,7 +1223,7 @@ fn a_cut_binds_its_chain_to_the_identity_it_names() {
             .is_err(),
         "on its own lane, the impostor's revocation refuses it"
     );
-    graph.moves.push(forged.clone());
+    graph.push_move(forged.clone());
     graph.exclude_revoked(&revocations).unwrap();
     assert!(
         graph.revoked.contains(&forged.id().unwrap()),
@@ -1286,7 +1287,7 @@ fn a_chained_statement_needs_its_predecessor_and_the_trusted_link() {
         missing.to_string().contains("predecessor"),
         "a later link whose predecessor the graph does not hold is refused: {missing}"
     );
-    graph.moves.push(base.clone());
+    graph.push_move(base.clone());
     ahead.verify_historic(owner.public_key(), &graph).unwrap();
     let wrong = linked_move(
         &graph,
@@ -1342,19 +1343,19 @@ fn a_stage_branches_off_the_live_chain_and_a_cut_keeps_the_branches_it_names() {
     let mut graph = graph();
     let first = rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&trusted));
     let base = linked_move(&graph, "base", &trusted, &chain, first);
-    graph.moves.push(base.clone());
+    graph.push_move(base.clone());
     let after = first.next(base.id().unwrap());
     let (stage_seal, staged) = stage(&graph, &trusted, &chain, after);
     let live = linked_move(&graph, "live", &trusted, &chain, after);
     stage_seal
         .verify_historic(owner.public_key(), &graph)
         .unwrap();
-    graph.seals.push(stage_seal.clone());
+    graph.push_seal(stage_seal.clone());
     for statement in [&staged, &live] {
         statement
             .verify_historic(owner.public_key(), &graph)
             .unwrap();
-        graph.moves.push(statement.clone());
+        graph.push_move(statement.clone());
     }
     graph.exclude_revoked(&RevocationSet::new()).unwrap();
     assert!(
@@ -1465,7 +1466,7 @@ fn a_stage_branch_opens_only_with_the_schema_seal_its_tag_names() {
     let mut graph = graph();
     let first = rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&trusted));
     let base = linked_move(&graph, "base", &trusted, &chain, first);
-    graph.moves.push(base.clone());
+    graph.push_move(base.clone());
     let after = first.next(base.id().unwrap());
     let (stage_seal, staged) = stage(&graph, &trusted, &chain, after);
     let forged = rocky_credentials::ChainLink {
@@ -1502,12 +1503,12 @@ fn a_stage_branch_opens_only_with_the_schema_seal_its_tag_names() {
     stage_seal
         .verify_historic(owner.public_key(), &graph)
         .unwrap();
-    graph.seals.push(stage_seal.clone());
+    graph.push_seal(stage_seal.clone());
     staged.verify_historic(owner.public_key(), &graph).unwrap();
-    graph.moves.push(staged.clone());
+    graph.push_move(staged.clone());
     let twin = linked_move(&graph, "twin", &trusted, &chain, staged.link.unwrap());
     twin.verify_historic(owner.public_key(), &graph).unwrap();
-    graph.moves.push(twin);
+    graph.push_move(twin);
     graph.exclude_revoked(&RevocationSet::new()).unwrap();
     assert_eq!(
         graph.equivocations.len(),
@@ -1528,7 +1529,7 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
     let mut stages = Vec::new();
     for n in 0..70u64 {
         let live = linked_move(&graph, &format!("live{n}"), &trusted, &chain, link);
-        graph.moves.push(live.clone());
+        graph.push_move(live.clone());
         link = link.next(live.id().unwrap());
         if n < 69 {
             let mut statement = seal(&graph, graph.genesis(), n, &owner).statement;
@@ -1541,7 +1542,7 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
                 Some(branch),
             )
             .unwrap();
-            graph.seals.push(sealed.clone());
+            graph.push_seal(sealed.clone());
             stages.push(rocky_credentials::Head {
                 sequence: branch.sequence,
                 id: sealed.id().unwrap(),
@@ -1571,7 +1572,7 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
     let mut forked = self::graph();
     let first = rocky_credentials::ChainLink::first(rocky_credentials::testing::lane_of(&trusted));
     let base = linked_move(&forked, "base", &trusted, &chain, first);
-    forked.moves.push(base.clone());
+    forked.push_move(base.clone());
     for n in 0..65 {
         let fork = linked_move(
             &forked,
@@ -1580,7 +1581,7 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
             &chain,
             first.next(base.id().unwrap()),
         );
-        forked.moves.push(fork);
+        forked.push_move(fork);
     }
     assert!(
         forked.proposed_cut(&trusted.public_key(), &lanes).is_err(),

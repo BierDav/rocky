@@ -215,7 +215,7 @@ impl Node {
             }
             pending = true;
             let mut covered = false;
-            for seal in &graph.seals {
+            for seal in graph.seals() {
                 if seal.successor()? != Some(followed) {
                     continue;
                 }

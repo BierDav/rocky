@@ -131,7 +131,7 @@ impl<A: RowApplication> Inner<A> {
                 }
             } else if !self.is_outcome_record(frame) {
                 let graph = self.graph_for(op.header.extensions.scope.domain)?;
-                if let Some(opening) = graph.openings.iter().find(|o| o.tip().ok() == Some(tip)) {
+                if let Some(opening) = graph.openings().iter().find(|o| o.tip().ok() == Some(tip)) {
                     let parent = graph
                         .seal_by_id(opening.statement.seal)
                         .map_err(credential)?;
@@ -439,7 +439,7 @@ impl<A: RowApplication> Inner<A> {
                 .map(|(scope, _)| *scope)
                 .ok_or_else(|| denied("follow required"))?;
             let graph = inner.graph_for(scope)?;
-            let Some(opening) = graph.openings.iter().find(|o| o.tip().ok() == Some(tip)) else {
+            let Some(opening) = graph.openings().iter().find(|o| o.tip().ok() == Some(tip)) else {
                 continue;
             };
             let close = graph

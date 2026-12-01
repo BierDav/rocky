@@ -196,7 +196,7 @@ async fn graph_handshake_verifies_dependencies_across_digest_sorted_pages() {
     drop(b);
     let b = super::revocations::open(&f, &dir, "b.db", &bob).await;
     assert_eq!(
-        b.tip_graph(f.public.domain).await.unwrap().openings.len(),
+        b.tip_graph(f.public.domain).await.unwrap().openings().len(),
         32
     );
 }

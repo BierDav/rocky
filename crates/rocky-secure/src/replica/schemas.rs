@@ -1130,13 +1130,13 @@ impl<A: RowApplication> Inner<A> {
         if let Some(graph) = self.graphs.get_mut(&stage.scope) {
             let graph = Arc::make_mut(graph);
             graph
-                .seals
+                .seals_mut()
                 .retain(|seal| seal.id().is_ok_and(|id| !ids.contains(&id)));
             graph
-                .openings
+                .openings_mut()
                 .retain(|opening| opening.id().is_ok_and(|id| !ids.contains(&id)));
             graph
-                .moves
+                .moves_mut()
                 .retain(|movement| movement.id().is_ok_and(|id| !ids.contains(&id)));
         }
         self.workspace.tip = stage.source;

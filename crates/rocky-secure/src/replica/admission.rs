@@ -52,7 +52,7 @@ impl<A: RowApplication> Inner<A> {
         self.known_peers.tip(&PeerId::of(peer)).or_else(|| {
             self.graphs
                 .values()
-                .all(|graph| graph.seals.is_empty() && graph.openings.is_empty())
+                .all(|graph| graph.seals().is_empty() && graph.openings().is_empty())
                 .then_some(self.workspace.tip)
         })
     }

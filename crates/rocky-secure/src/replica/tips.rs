@@ -10,15 +10,15 @@ pub(crate) const MAX_TIP_STATEMENT_BYTES: usize = SECURE_MESSAGE_BYTES - 1024;
 
 pub(super) fn graph_statements(graph: &TipGraph) -> Vec<TipStatement> {
     graph
-        .seals
+        .seals()
         .iter()
         .cloned()
         .map(TipStatement::Seal)
-        .chain(graph.openings.iter().cloned().map(TipStatement::Opening))
-        .chain(graph.moves.iter().cloned().map(TipStatement::Bookmark))
+        .chain(graph.openings().iter().cloned().map(TipStatement::Opening))
+        .chain(graph.moves().iter().cloned().map(TipStatement::Bookmark))
         .chain(
             graph
-                .checkpoints
+                .checkpoints()
                 .iter()
                 .cloned()
                 .map(|record| TipStatement::Checkpoint(Box::new(record))),
@@ -82,10 +82,10 @@ impl TipStatement {
     }
     pub fn append(&self, graph: &mut TipGraph) {
         match self {
-            Self::Seal(s) => graph.seals.push(s.clone()),
-            Self::Opening(s) => graph.openings.push(s.clone()),
-            Self::Bookmark(s) => graph.moves.push(s.clone()),
-            Self::Checkpoint(s) => graph.checkpoints.push((**s).clone()),
+            Self::Seal(s) => graph.push_seal(s.clone()),
+            Self::Opening(s) => graph.push_opening(s.clone()),
+            Self::Bookmark(s) => graph.push_move(s.clone()),
+            Self::Checkpoint(s) => graph.push_checkpoint((**s).clone()),
         }
     }
     pub(in crate::replica) fn verify(
@@ -337,7 +337,7 @@ impl<A: RowApplication> Inner<A> {
             .get(index + 1)
             .map_or(self.workspace.tip, |next| next.statement.tip);
         let graph = self.graph_for(scope)?;
-        for opening in &graph.openings {
+        for opening in graph.openings() {
             if opening.tip().map_err(credential)? == next {
                 return Ok(Self::migrates(graph, seal, opening)?.then_some(next));
             }
@@ -369,7 +369,7 @@ impl<A: RowApplication> Inner<A> {
         };
         let mut bounds = Vec::new();
         let names = graph
-            .moves
+            .moves()
             .iter()
             .map(|movement| &movement.statement.name)
             .collect::<BTreeSet<_>>();

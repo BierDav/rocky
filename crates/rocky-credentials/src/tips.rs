@@ -510,10 +510,10 @@ fn beyond(walks: &[Walk], link: &ChainLink, id: Commitment) -> bool {
 struct ChainIndex(Mutex<Places>);
 #[derive(Clone, Default)]
 struct IndexedPrefix {
-    seals: (usize, Option<SignedSeal>),
-    openings: (usize, Option<SignedTipOpening>),
-    moves: (usize, Option<SignedBookmarkMove>),
-    checkpoints: (usize, Option<SignedCheckpointRecord>),
+    seals: usize,
+    openings: usize,
+    moves: usize,
+    checkpoints: usize,
 }
 #[derive(Clone, Default)]
 struct Places {
@@ -573,6 +573,9 @@ impl std::fmt::Debug for ChainIndex {
 impl ChainIndex {
     fn places(&self) -> MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn reset(&mut self) {
+        *self.0.get_mut().unwrap_or_else(PoisonError::into_inner) = Places::default();
     }
 }
 trait Indexed {
@@ -653,10 +656,10 @@ pub struct TipGraph {
     pub scope: Scope,
     #[serde(with = "rocky_core::byte_arrays::one")]
     pub genesis_schema: Commitment,
-    pub seals: Vec<SignedSeal>,
-    pub openings: Vec<SignedTipOpening>,
-    pub moves: Vec<SignedBookmarkMove>,
-    pub checkpoints: Vec<SignedCheckpointRecord>,
+    seals: Vec<SignedSeal>,
+    openings: Vec<SignedTipOpening>,
+    moves: Vec<SignedBookmarkMove>,
+    checkpoints: Vec<SignedCheckpointRecord>,
     #[serde(skip)]
     pub revoked: BTreeSet<Commitment>,
     #[serde(skip)]
@@ -691,6 +694,46 @@ impl TipGraph {
             equivocations: BTreeSet::new(),
             index: ChainIndex::default(),
         }
+    }
+    pub fn seals(&self) -> &[SignedSeal] {
+        &self.seals
+    }
+    pub fn openings(&self) -> &[SignedTipOpening] {
+        &self.openings
+    }
+    pub fn moves(&self) -> &[SignedBookmarkMove] {
+        &self.moves
+    }
+    pub fn checkpoints(&self) -> &[SignedCheckpointRecord] {
+        &self.checkpoints
+    }
+    pub fn push_seal(&mut self, seal: SignedSeal) {
+        self.seals.push(seal);
+    }
+    pub fn push_opening(&mut self, opening: SignedTipOpening) {
+        self.openings.push(opening);
+    }
+    pub fn push_move(&mut self, movement: SignedBookmarkMove) {
+        self.moves.push(movement);
+    }
+    pub fn push_checkpoint(&mut self, checkpoint: SignedCheckpointRecord) {
+        self.checkpoints.push(checkpoint);
+    }
+    pub fn seals_mut(&mut self) -> &mut Vec<SignedSeal> {
+        self.index.reset();
+        &mut self.seals
+    }
+    pub fn openings_mut(&mut self) -> &mut Vec<SignedTipOpening> {
+        self.index.reset();
+        &mut self.openings
+    }
+    pub fn moves_mut(&mut self) -> &mut Vec<SignedBookmarkMove> {
+        self.index.reset();
+        &mut self.moves
+    }
+    pub fn checkpoints_mut(&mut self) -> &mut Vec<SignedCheckpointRecord> {
+        self.index.reset();
+        &mut self.checkpoints
     }
     pub(crate) fn check_predecessor(
         &self,
@@ -731,19 +774,12 @@ impl TipGraph {
         let mut index = self.index.places();
         macro_rules! lists {
             ($($list:ident),*) => {
-                let stale = false $(|| match &index.prefix.$list {
-                    (0, _) => false,
-                    (count, last) => self.$list.get(count - 1) != last.as_ref(),
-                })*;
-                if stale {
-                    *index = Places::default();
-                }
                 $(
-                    let from = index.prefix.$list.0;
+                    let from = index.prefix.$list;
                     for (position, signed) in self.$list.iter().enumerate().skip(from) {
                         let id = signed.id()?;
                         signed.index(id, position, &mut index)?;
-                        index.prefix.$list = (position + 1, Some(signed.clone()));
+                        index.prefix.$list = position + 1;
                     }
                 )*
             };

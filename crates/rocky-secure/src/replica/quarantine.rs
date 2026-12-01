@@ -51,10 +51,10 @@ impl<A: RowApplication> Inner<A> {
         for (domain, graph) in &self.graphs {
             bytes.extend(encode(domain).unwrap_or_default());
             for count in [
-                graph.seals.len(),
-                graph.openings.len(),
-                graph.moves.len(),
-                graph.checkpoints.len(),
+                graph.seals().len(),
+                graph.openings().len(),
+                graph.moves().len(),
+                graph.checkpoints().len(),
                 graph.revoked.len(),
             ] {
                 bytes.extend_from_slice(&(count as u64).to_le_bytes());

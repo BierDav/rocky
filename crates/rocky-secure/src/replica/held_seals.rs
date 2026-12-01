@@ -84,12 +84,12 @@ pub(super) fn bookmark_seal(
     if let Some(seal) = graph.seal(tip).map_err(credential)? {
         return Ok(Some(seal.id().map_err(credential)?));
     }
-    for seal in &graph.seals {
+    for seal in graph.seals() {
         if seal.successor().map_err(credential)? == Some(tip) {
             return Ok(Some(seal.id().map_err(credential)?));
         }
     }
-    for opening in &graph.openings {
+    for opening in graph.openings() {
         if opening.tip().map_err(credential)? == tip {
             return Ok(Some(opening.statement.seal));
         }

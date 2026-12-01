@@ -119,16 +119,16 @@ impl Bootstrap {
         {
             return Err("enrollment graph differs from the domain root".into());
         }
-        for seal in &self.graph.seals {
+        for seal in self.graph.seals() {
             seal.verify_historic(settings.publisher, &self.graph)?;
         }
-        for opening in &self.graph.openings {
+        for opening in self.graph.openings() {
             opening.verify_historic(settings.publisher, &self.graph)?;
         }
-        for movement in &self.graph.moves {
+        for movement in self.graph.moves() {
             movement.verify_historic(settings.publisher, &self.graph)?;
         }
-        for checkpoint in &self.graph.checkpoints {
+        for checkpoint in self.graph.checkpoints() {
             checkpoint.verify_historic(settings.publisher, &self.graph)?;
         }
         let mut graph = self.graph.clone();

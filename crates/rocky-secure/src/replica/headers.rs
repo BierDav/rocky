@@ -46,10 +46,10 @@ pub(super) struct HeaderScan {
 fn graph_shape(graph: Option<&TipGraph>) -> [usize; 5] {
     graph.map_or([usize::MAX; 5], |graph| {
         [
-            graph.seals.len(),
-            graph.openings.len(),
-            graph.moves.len(),
-            graph.checkpoints.len(),
+            graph.seals().len(),
+            graph.openings().len(),
+            graph.moves().len(),
+            graph.checkpoints().len(),
             graph.revoked.len(),
         ]
     })

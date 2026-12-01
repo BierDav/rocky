@@ -18,7 +18,7 @@ use workload::Fixture;
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage:
-  rocky-sdk-perf seed --dir DIR --rows N [--seed S] [--shape rebootstrap]
+  rocky-sdk-perf seed --dir DIR --rows N [--seed S] [--shape rebootstrap|pending]
   rocky-sdk-perf run --scenario NAME --fixture DIR --work DIR [--seed S] [--run R] [--rev REV] [--quick] [--drop-caches]
   rocky-sdk-perf scenarios";
 
@@ -114,7 +114,12 @@ fn seed(arguments: &Arguments) -> Result<(), Failure> {
     match arguments.flags.get("shape").map(String::as_str) {
         None => drop(runtime()?.block_on(Fixture::create(directory, rows, seed))?),
         #[cfg(feature = "probes")]
-        Some("rebootstrap") => runtime()?.block_on(reopen::seed(directory, rows, seed))?,
+        Some(name) => {
+            let shape = reopen::Shape::named(name)
+                .ok_or_else(|| format!("unknown fixture shape {name}"))?;
+            runtime()?.block_on(reopen::seed(directory, rows, seed, shape))?
+        }
+        #[cfg(not(feature = "probes"))]
         Some(other) => return Err(format!("unknown fixture shape {other}").into()),
     }
     eprintln!(

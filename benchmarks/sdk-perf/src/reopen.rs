@@ -24,11 +24,24 @@ const IDLE_WINDOW: Duration = Duration::from_secs(10);
 const IDLE_CPU: Duration = Duration::from_millis(1_500);
 const POLL: Duration = Duration::from_millis(50);
 const SETTLE_LIMIT: Duration = Duration::from_secs(600);
+const SEAL_ROUNDS: u64 = 32;
+const AUTHOR_WEIGHTS: [u64; 5] = [718, 154, 144, 39, 4];
+const PENDING_SPREAD_COMMITS: u64 = 320;
+const AUTHORED_COMMITS: u64 = 320;
+const PENDING_COMMITS: u64 = 1_059;
+const QUIET_FOR: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Default)]
 struct Written {
     row: Option<u64>,
     note: Option<u64>,
+}
+
+async fn all_arrived(database: &Database, written: &[Written]) -> Result<(), Failure> {
+    for each in written {
+        arrived(database, *each).await?;
+    }
+    Ok(())
 }
 
 async fn arrived(database: &Database, written: Written) -> Result<(), Failure> {
@@ -91,7 +104,85 @@ fn busy(error: &Failure) -> bool {
         .is_some_and(|error| matches!(error.kind(), rocky_sdk::ErrorKind::Busy))
 }
 
-pub async fn seed(root: &Path, rows: u64, seed: u64) -> Result<(), Failure> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Rebootstrap,
+    Pending,
+}
+
+impl Shape {
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "rebootstrap" => Some(Self::Rebootstrap),
+            "pending" => Some(Self::Pending),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rebootstrap => "rebootstrap",
+            Self::Pending => "pending",
+        }
+    }
+    fn seals(self) -> u64 {
+        match self {
+            Self::Rebootstrap => 0,
+            Self::Pending => SEAL_ROUNDS,
+        }
+    }
+    fn spread_commits(self) -> u64 {
+        match self {
+            Self::Rebootstrap => SPREAD_COMMITS,
+            Self::Pending => PENDING_SPREAD_COMMITS,
+        }
+    }
+}
+
+struct Authors {
+    devices: Vec<Database>,
+    next: u64,
+}
+
+impl Authors {
+    async fn join(
+        owner: &Database,
+        work: &Path,
+        schema: &rocky_sdk::Schema,
+        next: u64,
+    ) -> Result<Self, Failure> {
+        let mut devices = Vec::new();
+        for author in 0..AUTHOR_WEIGHTS.len() {
+            devices.push(
+                workload::join_with(
+                    owner,
+                    &work.join(format!("author{author}")),
+                    SyncMode::Live,
+                    schema,
+                )
+                .await?,
+            );
+        }
+        Ok(Self { devices, next })
+    }
+    async fn write(&mut self, seed: u64, commits: u64) -> Result<Vec<Written>, Failure> {
+        let total: u64 = AUTHOR_WEIGHTS.iter().sum();
+        let mut written = Vec::new();
+        for (device, weight) in self.devices.iter().zip(AUTHOR_WEIGHTS) {
+            let share = (commits * weight).div_ceil(total);
+            written.push(spread(device, seed, self.next, share).await?);
+            self.next += share;
+        }
+        Ok(written)
+    }
+    async fn close(self) -> Result<(), Failure> {
+        for device in self.devices {
+            device.close().await?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn seed(root: &Path, rows: u64, seed: u64, shape: Shape) -> Result<(), Failure> {
     if root.exists() {
         return Err(format!("{} exists", root.display()).into());
     }
@@ -142,14 +233,42 @@ pub async fn seed(root: &Path, rows: u64, seed: u64) -> Result<(), Failure> {
         .await?;
     wait_for_row(&promoted, last).await?;
     eprintln!("seed-rebootstrap: promoted device joined");
-    let written = spread(&owner, seed, last, SPREAD_COMMITS).await?;
-    arrived(&promoted, written).await?;
+    let mut authors = match shape {
+        Shape::Rebootstrap => None,
+        Shape::Pending => {
+            Some(Authors::join(&owner, &work, &schema, last + shape.spread_commits() + 1).await?)
+        }
+    };
+    let rounds = shape.seals().max(1);
+    let mut next = last;
+    for round in 0..rounds {
+        let commits = shape.spread_commits() / rounds;
+        let mut written = vec![spread(&owner, seed, next, commits).await?];
+        next += commits;
+        if let Some(authors) = authors.as_mut() {
+            written.extend(authors.write(seed, AUTHORED_COMMITS / rounds).await?);
+            all_arrived(&owner, &written).await?;
+        }
+        all_arrived(&promoted, &written).await?;
+        if round < shape.seals() {
+            owner.seal().await?;
+            eprintln!("seed-rebootstrap: seal {} of {}", round + 1, shape.seals());
+        }
+    }
     eprintln!("seed-rebootstrap: spread history arrived");
     let person = promoted.me().await?.person;
     owner
         .make_admin(PersonId::new(person.key()), root_key)
         .await?;
     promoted.renew().await?;
+    if let Some(mut authors) = authors {
+        promoted.set_sync(SyncMode::Off).await?;
+        let written = authors.write(seed, PENDING_COMMITS).await?;
+        all_arrived(&owner, &written).await?;
+        promoted.set_sync(SyncMode::Live).await?;
+        quiet(&promoted).await?;
+        authors.close().await?;
+    }
     promoted.set_sync(SyncMode::Off).await?;
     owner.close().await?;
     let status = promoted.status().await?;
@@ -162,8 +281,46 @@ pub async fn seed(root: &Path, rows: u64, seed: u64) -> Result<(), Failure> {
     std::fs::remove_dir_all(&work)?;
     std::fs::write(
         root.join("fixture.json"),
-        json!({ "rows": rows, "seed": seed, "shape": "rebootstrap", "spread_commits": SPREAD_COMMITS, "writers": WRITERS }).to_string(),
+        json!({
+            "rows": rows,
+            "seed": seed,
+            "shape": shape.name(),
+            "spread_commits": shape.spread_commits(),
+            "writers": WRITERS,
+            "seals": shape.seals(),
+            "authors": authors_written(shape),
+        })
+        .to_string(),
     )?;
+    Ok(())
+}
+
+fn authors_written(shape: Shape) -> serde_json::Value {
+    match shape {
+        Shape::Rebootstrap => json!(null),
+        Shape::Pending => json!({
+            "weights": AUTHOR_WEIGHTS,
+            "authored_commits": AUTHORED_COMMITS,
+            "pending_commits": PENDING_COMMITS,
+        }),
+    }
+}
+
+async fn quiet(database: &Database) -> Result<(), Failure> {
+    let started = Instant::now();
+    let mut last = None;
+    let mut since = Instant::now();
+    while since.elapsed() < QUIET_FOR {
+        let observed = format!("{:?}", database.tip_status().await?.devices);
+        if last.as_ref() != Some(&observed) {
+            last = Some(observed);
+            since = Instant::now();
+        }
+        if started.elapsed() > SETTLE_LIMIT {
+            return Err(format!("the promoted device kept changing for {SETTLE_LIMIT:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     Ok(())
 }
 

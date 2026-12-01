@@ -94,8 +94,7 @@ impl<A: RowApplication> Inner<A> {
             custody: self.custody_scopes(now()?)?,
         })
     }
-    /// What another task may change while compact_to has the replica unlocked.
-    fn unlocked_changes(&self) -> Result<(u64, u64), Error> {
+    fn changes_while_unlocked(&self) -> Result<(u64, u64), Error> {
         Ok((
             self.conn.connection().total_changes()?,
             self.context_epoch.load(Ordering::Relaxed),
@@ -2037,7 +2036,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.crash_at(|point| point == CrashPoint::BasePrepared)?;
                 #[cfg(test)]
                 let pause = inner.base_prepare_pause.take();
-                let before = inner.unlocked_changes()?;
+                let before = inner.changes_while_unlocked()?;
                 drop(inner);
                 #[cfg(test)]
                 if let Some((entered, resume)) = pause {
@@ -2046,7 +2045,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
                 rocky_platform::task::yield_now().await;
                 inner = self.inner.lock(Class::Background).await;
-                undisturbed &= inner.unlocked_changes()? == before;
+                undisturbed &= inner.changes_while_unlocked()? == before;
                 if inner.authority != authority
                     || inner.path_index(domain, target.seal)? != at
                     || !inner
@@ -2073,11 +2072,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 };
                 loop {
                     let more = inner.base_history_step(id, &mut work).await?;
-                    let before = inner.unlocked_changes()?;
+                    let before = inner.changes_while_unlocked()?;
                     drop(inner);
                     rocky_platform::task::yield_now().await;
                     inner = self.inner.lock(Class::Background).await;
-                    undisturbed &= inner.unlocked_changes()? == before;
+                    undisturbed &= inner.changes_while_unlocked()? == before;
                     if inner.authority != authority
                         || inner.path_index(domain, target.seal)? != at
                         || !inner
@@ -2118,11 +2117,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.crash_at(|point| point == CrashPoint::BasePublished)?;
         inner.prune_placements(domain).await?;
         while inner.base_cleanup_step().await? {
-            let before = inner.unlocked_changes()?;
+            let before = inner.changes_while_unlocked()?;
             drop(inner);
             rocky_platform::task::yield_now().await;
             inner = self.inner.lock(Class::Background).await;
-            undisturbed &= inner.unlocked_changes()? == before;
+            undisturbed &= inner.changes_while_unlocked()? == before;
             if inner.authority != authority {
                 return Err(Error::Conflict);
             }
@@ -2153,8 +2152,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             (inner, undisturbed) = self.compact_to(inner, domain, &target).await?;
             #[cfg(test)]
             crate::replica::compacted_to();
-            // Remember the state compact_to saw, before flushing unlocks the replica again.
-            // A write made while it was unlocked may have missed the base, so compact again.
             if undisturbed {
                 inner.recompacted = Some(inner.recompaction(domain, target.0.seal)?);
             }

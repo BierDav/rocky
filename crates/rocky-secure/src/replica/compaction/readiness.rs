@@ -51,6 +51,7 @@ impl<A: RowApplication> Inner<A> {
         {
             let mut manifest = graph.genesis_schema;
             let mut seen: BTreeSet<_> = genesis.entities.iter().map(|entity| entity.id).collect();
+            let mut unknown_from = None;
             for (at, seal) in path.iter().enumerate() {
                 let tip = path
                     .get(at + 1)
@@ -69,10 +70,13 @@ impl<A: RowApplication> Inner<A> {
                 if manifest == next {
                     continue;
                 }
+                manifest = next;
                 let Some(definition) = self.definition_at(&next) else {
-                    break;
+                    unknown_from.get_or_insert(at);
+                    continue;
                 };
-                let frontier: Arc<[_]> = seal.statement.frontier.clone().into();
+                let at = unknown_from.take().unwrap_or(at);
+                let frontier: Arc<[_]> = path[at].statement.frontier.clone().into();
                 for entity in &definition.entities {
                     if seen.insert(entity.id) {
                         introductions
@@ -80,7 +84,6 @@ impl<A: RowApplication> Inner<A> {
                             .insert(entity.id, (at, Arc::clone(&frontier)));
                     }
                 }
-                manifest = next;
             }
         }
         let introductions = Arc::new(introductions);

@@ -1314,6 +1314,34 @@ async fn read_blocked_by_rederiving(replica: &Replica, table: &str) {
     );
 }
 
+async fn prefix_replayed_here(replica: &Replica, scope: ResourceScope) -> bool {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    !inner.has_pruned_prefix(scope).await.unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn only_a_base_compacted_here_counts_as_a_locally_replayed_prefix() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "p", "parent").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let items = lineage.scope("items");
+    assert!(prefix_replayed_here(&a, items).await);
+    insert(&a, "q", "after the seal").await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], items).await;
+    sync_scope(&lineage, &a, &b, &keys[1], items).await;
+    assert!(
+        !prefix_replayed_here(&b, items).await,
+        "frames replayed after an imported base never fill the prefix the base folded in"
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_child_imported_before_its_parent_withholds_orphans_blocks_reads_and_recovers() {
     let lineage = linked();

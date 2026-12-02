@@ -195,37 +195,9 @@ impl<A: RowApplication> Inner<A> {
             Some(seal) => self
                 .path_index(domain, seal)?
                 .is_some_and(|seal| at <= seal),
-            None => self.replayed_through_base(id).await?,
+            None => !self.prefix_pruned(id).await?,
         };
         Ok(!(finalized && covered))
-    }
-    async fn replayed_through_base(&self, id: i64) -> Result<bool, Error> {
-        let Some(signed) = self
-            .checkpoint_record(id, true)
-            .await?
-            .and_then(|record| record.signed)
-        else {
-            return Ok(false);
-        };
-        for position in &signed.statement.frontier {
-            if collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_replayed WHERE scope=? AND hash=?",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(position.hash.as_bytes().to_vec()),
-                        ]),
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
     pub(in crate::replica) async fn unverified_scopes(
         &self,

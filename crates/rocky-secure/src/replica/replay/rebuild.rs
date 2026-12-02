@@ -10,6 +10,7 @@ type ReplayChecked<'a> = std::pin::Pin<
 use rocky_credentials::SignedSeal;
 
 pub(in crate::replica) const KEPT_OUTCOMES: i64 = 4096;
+const NO_COMMON_SEAL: &str = "linked scopes have no common seal to replay from";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Rederived {
@@ -752,9 +753,7 @@ impl<A: RowApplication> Inner<A> {
                 }
                 Ok(Ok(_)) => {
                     undo().await?;
-                    Ok(Rederived::Waiting(
-                        "linked scopes have no common seal to replay from",
-                    ))
+                    Ok(Rederived::Waiting(NO_COMMON_SEAL))
                 }
                 Ok(Err(BrokenReference(violation))) => {
                     undo().await?;
@@ -945,23 +944,47 @@ impl<A: RowApplication> Inner<A> {
             self.mark_rederive(Some(id)).await?;
             return Ok(());
         }
-        for linked in self.linked_scopes(id).await? {
-            if !collect_rows(
+        let based_at = self.base_path_index(scope.domain, id).await?;
+        for linked in self.linked_resource_scopes(scope)? {
+            let Some(linked_id) = self.find_scope_id(linked).await? else {
+                continue;
+            };
+            let replays_sealed_members = !collect_rows(
                 self.conn
                     .query(
                         "SELECT 1 FROM secure_replayed WHERE scope=? AND sealed=1 LIMIT 1",
-                        [linked],
+                        [linked_id],
                     )
                     .await?,
             )
             .await?
-            .is_empty()
-            {
+            .is_empty();
+            let linked_based_at = self.base_path_index(linked.domain, linked_id).await?;
+            let stale_cascade = match (based_at, linked_based_at) {
+                (Some(own), Some(other)) if own < other => {
+                    self.cascades_by_reusable_key(scope, linked)
+                }
+                (Some(own), Some(other)) if other < own => {
+                    self.cascades_by_reusable_key(linked, scope)
+                }
+                _ => false,
+            };
+            if replays_sealed_members || stale_cascade {
                 self.mark_rederive(Some(id)).await?;
                 return Ok(());
             }
         }
         Ok(())
+    }
+    async fn base_path_index(
+        &self,
+        domain: rocky_core::Scope,
+        id: i64,
+    ) -> Result<Option<usize>, Error> {
+        match self.base_seal(id).await? {
+            Some(seal) => self.path_index(domain, seal),
+            None => Ok(None),
+        }
     }
     pub(in crate::replica) async fn prune_shadowed_outcomes(
         &self,
@@ -984,15 +1007,22 @@ impl<A: RowApplication> Inner<A> {
         &self,
         time: u64,
     ) -> Result<Result<(), BrokenReference>, Error> {
+        Ok(self.replay_deferring_unaligned(time).await?.map(drop))
+    }
+
+    pub(in crate::replica) async fn replay_deferring_unaligned(
+        &self,
+        time: u64,
+    ) -> Result<Result<BTreeSet<i64>, BrokenReference>, Error> {
         match Box::pin(self.replay_checked(time, true)).await? {
             Ok(Replayed {
                 withheld,
                 unaligned,
             }) => {
-                for id in withheld.into_iter().chain(unaligned) {
-                    self.mark_rederive(Some(id)).await?;
+                for id in withheld.iter().chain(&unaligned) {
+                    self.mark_rederive(Some(*id)).await?;
                 }
-                Ok(Ok(()))
+                Ok(Ok(unaligned))
             }
             Err(broken) => Ok(Err(broken)),
         }
@@ -1002,9 +1032,32 @@ impl<A: RowApplication> Inner<A> {
         &self,
         time: u64,
     ) -> Result<Result<(), BrokenReference>, Error> {
-        Ok(Box::pin(self.replay_checked(time, false))
-            .await?
-            .map(|_| ()))
+        match Box::pin(self.replay_checked(time, false)).await? {
+            Ok(Replayed { unaligned, .. }) if !unaligned.is_empty() => {
+                Err(Error::Blocked(self.unaligned_blockers(&unaligned).await?))
+            }
+            Ok(_) => Ok(Ok(())),
+            Err(broken) => Ok(Err(broken)),
+        }
+    }
+
+    pub(in crate::replica) async fn unaligned_blockers(
+        &self,
+        unaligned: &BTreeSet<i64>,
+    ) -> Result<Vec<rocky_core::Blocker>, Error> {
+        let mut blockers = Vec::with_capacity(unaligned.len());
+        for id in unaligned {
+            let scope = self.scope_of_id(*id).await?;
+            blockers.push(rocky_core::Blocker {
+                scope: rocky_core::scope_label(&scope),
+                kind: rocky_core::BlockerKind::Rederiving {
+                    reason: Some(NO_COMMON_SEAL.into()),
+                },
+                clears_by: rocky_core::ClearsBy::AnyPeer,
+                since: None,
+            });
+        }
+        Ok(blockers)
     }
 
     fn replay_checked(&self, time: u64, publish_outcomes: bool) -> ReplayChecked<'_> {

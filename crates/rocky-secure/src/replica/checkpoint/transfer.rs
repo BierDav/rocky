@@ -977,9 +977,12 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(crate) async fn has_pruned_prefix(&self, scope: ResourceScope) -> Result<bool, Error> {
         match self.find_scope_id(scope).await? {
-            Some(id) => Ok(!self.logs(id, None, true, 1).await?.is_empty()),
+            Some(id) => self.prefix_pruned(id).await,
             None => Ok(false),
         }
+    }
+    pub(in crate::replica) async fn prefix_pruned(&self, id: i64) -> Result<bool, Error> {
+        Ok(!self.logs(id, None, true, 1).await?.is_empty())
     }
     pub(in crate::replica) async fn offered_checkpoint(
         &mut self,

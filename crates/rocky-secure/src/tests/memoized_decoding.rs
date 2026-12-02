@@ -220,3 +220,47 @@ async fn admission_evidence_changed_after_its_signatures_verified_is_refused() {
     }
     writer.insert(writer.fixture.public).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_commit_verifies_no_admission_signature_this_node_just_signed() {
+    use rocky_credentials::testing::signature_verifications_on_this_thread;
+    let (mut writer, _) = Writer::open(Fixture::full).await;
+    for _ in 0..2 {
+        writer.insert(writer.fixture.public).await.unwrap();
+    }
+    let context = writer.admission_columns().await;
+    let before = signature_verifications_on_this_thread();
+    for _ in 0..3 {
+        writer.insert(writer.fixture.public).await.unwrap();
+    }
+    assert_eq!(
+        signature_verifications_on_this_thread(),
+        before,
+        "a commit trusts the admission head it signed itself"
+    );
+    let after = writer.admission_columns().await;
+    assert_eq!(
+        after[..2],
+        context[..2],
+        "a commit keeps the signed context as stored"
+    );
+    assert_ne!(after[2..], context[2..], "a commit signs a new head");
+    for column in 2..4 {
+        let mut tampered = after.clone();
+        let SqlValue::Blob(bytes) = &mut tampered[column] else {
+            panic!("an admission column is a blob");
+        };
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        writer.store_admission_columns(&tampered).await;
+        assert!(
+            matches!(
+                writer.insert(writer.fixture.public).await,
+                Err(Error::Corrupt(_))
+            ),
+            "a stored head unlike the one this node signed is refused, column {column}"
+        );
+    }
+    writer.store_admission_columns(&after).await;
+    writer.insert(writer.fixture.public).await.unwrap();
+}

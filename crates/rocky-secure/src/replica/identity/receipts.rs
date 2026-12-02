@@ -551,6 +551,14 @@ fn link(previous: Commitment, bytes: &[u8]) -> Commitment {
 fn sign<T: Serialize>(key: &PrivateKey, purpose: &str, value: &T) -> Result<Signature, Error> {
     Ok(key.sign(&signing_bytes(purpose, value)?))
 }
+fn sign_remembered<T: Serialize>(
+    key: &PrivateKey,
+    purpose: &str,
+    value: &T,
+) -> Result<Vec<u8>, Error> {
+    let signature = rocky_credentials::sign_remembered(key, &signing_bytes(purpose, value)?);
+    Ok(signature.to_bytes().to_vec())
+}
 fn verify<T: Serialize>(
     key: PublicKey,
     purpose: &str,
@@ -590,7 +598,20 @@ impl<A: RowApplication> Inner<A> {
             chain: genesis(lineage),
             revision: self.stored_revision().await?,
         };
-        self.write_context(&context, &head, true).await
+        let key = &self.config.node;
+        let values = bindings(vec![
+            SqlValue::Blob(encode(&context)?),
+            SqlValue::Blob(sign_remembered(key, CONTEXT, &context)?),
+            SqlValue::Blob(encode(&head)?),
+            SqlValue::Blob(sign_remembered(key, HEAD, &head)?),
+        ]);
+        self.conn
+            .execute(
+                "INSERT INTO secure_admission_context VALUES(1,?,?,?,?)",
+                values,
+            )
+            .await?;
+        Ok(())
     }
     pub(crate) async fn finish_admission_revision(&self) -> Result<(), Error> {
         if self.conn.connection().total_changes()? > self.changes {
@@ -598,34 +619,25 @@ impl<A: RowApplication> Inner<A> {
                 .execute("UPDATE secure_read_epoch SET epoch=epoch+1 WHERE id=1", ())
                 .await?;
         }
-        let (context, mut head) = self.admission_context().await?;
+        let (_, mut head) = self.admission_context().await?;
         let revision = self.stored_revision().await?;
         if head.revision != revision {
             head.revision = revision;
-            self.write_context(&context, &head, false).await?;
+            self.write_head(&head).await?;
         }
         Ok(())
     }
-    async fn write_context(
-        &self,
-        context: &AdmissionContext,
-        head: &AdmissionHead,
-        insert: bool,
-    ) -> Result<(), Error> {
-        let key = &self.config.node;
+    async fn write_head(&self, head: &AdmissionHead) -> Result<(), Error> {
         let values = bindings(vec![
-            SqlValue::Blob(encode(context)?),
-            SqlValue::Blob(sign(key, CONTEXT, context)?.to_bytes().to_vec()),
             SqlValue::Blob(encode(head)?),
-            SqlValue::Blob(sign(key, HEAD, head)?.to_bytes().to_vec()),
+            SqlValue::Blob(sign_remembered(&self.config.node, HEAD, head)?),
         ]);
-        let sql = match insert {
-            true => "INSERT INTO secure_admission_context VALUES(1,?,?,?,?)",
-            false => {
-                "UPDATE secure_admission_context SET context=?,signature=?,head=?,head_signature=? WHERE id=1"
-            }
-        };
-        self.conn.execute(sql, values).await?;
+        self.conn
+            .execute(
+                "UPDATE secure_admission_context SET head=?,head_signature=? WHERE id=1",
+                values,
+            )
+            .await?;
         Ok(())
     }
     pub(in crate::replica) async fn admission_context(
@@ -787,7 +799,7 @@ impl<A: RowApplication> Inner<A> {
         head.count = index;
         head.chain = chain;
         head.revision = self.stored_revision().await?;
-        self.write_context(&context, &head, false).await?;
+        self.write_head(&head).await?;
         Ok(index)
     }
     async fn entry_claims(&self, entry: &AdmissionEntry) -> Result<Vec<DerivedClaim>, Error> {

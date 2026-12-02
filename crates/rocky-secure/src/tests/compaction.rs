@@ -1073,6 +1073,68 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pruning_drains_a_replayed_backlog_larger_than_a_step_on_an_idle_scope() {
+    let lineage = Lineage::pinned(134);
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::from_bytes(&[135; 32])).await;
+    follow_main(&lineage, &a).await;
+    let scope = lineage.scope("items");
+    churn(&a, 2 * crate::replica::checkpoint::STEP_OPERATIONS, "held-").await;
+    insert(&a, "live", "kept").await;
+    seal(&lineage, &a).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.pruned, 0, "no policy prunes nothing");
+    let replayed = "SELECT count(*) FROM secure_replayed";
+    let held = scalar(&a, replayed).await;
+    assert!(held > 2 * crate::replica::checkpoint::STEP_OPERATIONS as i64);
+    let hold = |sealed: i64| {
+        let a = &a;
+        async move {
+            let inner = a.inner.lock(crate::replica::Class::Background).await;
+            inner
+                .conn
+                .execute(&format!("UPDATE secure_replayed SET sealed={sealed}"), ())
+                .await
+                .unwrap();
+        }
+    };
+    hold(0).await;
+    a.set_retention_policy(
+        scope,
+        crate::RetentionPolicy {
+            copies: 0,
+            ..crate::RetentionPolicy::default()
+        },
+    )
+    .await
+    .unwrap();
+    let report = a.prune(scope).await.unwrap();
+    assert_eq!(report.blocked, None);
+    assert!(report.pruned > 0);
+    assert_eq!(scalar(&a, "SELECT count(*) FROM secure_applied").await, 0);
+    assert_eq!(
+        scalar(&a, replayed).await,
+        held,
+        "a guard holds every replayed row whose operation is pruned"
+    );
+    hold(1).await;
+    assert_eq!(
+        a.prune(scope).await.unwrap(),
+        crate::PruneReport {
+            pruned: 0,
+            blocked: None
+        }
+    );
+    assert_eq!(
+        scalar(&a, replayed).await,
+        1,
+        "an idle scope drains a released backlog of several steps in one prune"
+    );
+    a.audit(scope).await.unwrap();
+    assert_eq!(titles(&a).await, vec![vec![text("live"), text("kept")]]);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

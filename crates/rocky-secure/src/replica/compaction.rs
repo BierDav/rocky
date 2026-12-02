@@ -2186,15 +2186,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner = flush_guard(inner, &self.inner).await?;
                 let step = inner.prune_step(scope).await?;
                 report.pruned += step.pruned;
-                if let Some(block) = step.blocked {
-                    if !matches!(block, PruneBlock::NoPolicy) {
-                        report.blocked.push((scope, block));
-                    }
-                    break;
+                if step.more {
+                    continue;
                 }
-                if !step.more {
-                    break;
+                if let Some(block) = step
+                    .blocked
+                    .filter(|block| !matches!(block, PruneBlock::NoPolicy))
+                {
+                    report.blocked.push((scope, block));
                 }
+                break;
             }
         }
         if report.pruned > 0 {

@@ -529,7 +529,8 @@ async fn a_solo_replica_prunes_when_its_policy_asks_for_no_other_copy() {
             .unwrap();
     }
     compacted(&f, &solo).await;
-    solo.set_retention_policy(f.public, policy(&[], &[]))
+    assert_eq!(RetentionPolicy::default().copies, 1);
+    solo.set_retention_policy(f.public, RetentionPolicy::default())
         .await
         .unwrap();
     assert!(
@@ -540,10 +541,12 @@ async fn a_solo_replica_prunes_when_its_policy_asks_for_no_other_copy() {
                 blocked: Some(PruneBlock::SoleCopy { .. })
             }
         ),
-        "one required copy keeps every operation on a replica nobody acknowledged"
+        "the default policy keeps every operation on a replica nobody acknowledged"
     );
-    let mut no_other_copy = policy(&[], &[]);
-    no_other_copy.copies = 0;
+    let no_other_copy = RetentionPolicy {
+        copies: 0,
+        ..RetentionPolicy::default()
+    };
     solo.set_retention_policy(f.public, no_other_copy)
         .await
         .unwrap();

@@ -127,123 +127,25 @@ impl<A: RowApplication> Inner<A> {
                 .await?,
         )
         .await?;
-        let Some([SqlValue::Integer(bound)]) = bound.first().map(Vec::as_slice) else {
-            return Ok(PruneStep {
-                pruned: 0,
-                blocked: None,
-                more: false,
-            });
+        let bound = match bound.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(bound)]) => Some(*bound),
+            None => None,
+            Some(_) => return Err(Error::Corrupt("prune bound".into())),
         };
-        let bound = *bound;
-        let copies = policy.copies;
-        let blob = encode(&scope)?;
         let covered_outcomes = record
             .signed
             .as_ref()
             .filter(|signed| signed.statement.seal.is_some())
             .map(|signed| signed.statement.outcomes.clone());
         transaction!(self, |inner| {
-            let candidates = collect_rows(
-                inner
-                    .conn
-                    .query(
-                        "SELECT a.hash,o.header,LENGTH(o.header)+LENGTH(o.body) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position<=? ORDER BY a.position LIMIT ?",
-                        [id, bound, STEP_OPERATIONS as i64],
-                    )
-                    .await?,
-            )
-            .await?;
-            #[cfg(any(test, feature = "qualification"))]
-            inner
-                .flusher
-                .measurements
-                .work(lock::WorkUnit::PruneCandidate, candidates.len() as u64);
-            let mut step = PruneStep {
-                pruned: 0,
-                blocked: None,
-                more: candidates.len() == STEP_OPERATIONS,
+            let mut step = match bound {
+                Some(bound) => inner.prune_applied(scope, id, bound, &policy).await?,
+                None => PruneStep {
+                    pruned: 0,
+                    blocked: None,
+                    more: false,
+                },
             };
-            let mut bytes = 0;
-            for candidate in candidates {
-                let [
-                    SqlValue::Blob(hash),
-                    SqlValue::Blob(header),
-                    SqlValue::Integer(size),
-                ] = candidate.as_slice()
-                else {
-                    return Err(Error::Corrupt("prune candidate".into()));
-                };
-                let operation = hash_of(hash)?;
-                let header: p2panda_core::Header<Extensions> = decode(header)?;
-                let (mut peers, _) = inner
-                    .covering_peers(&blob, header.public_key, header.seq_num)
-                    .await?;
-                for peer in collect_rows(
-                    inner
-                        .conn
-                        .query(
-                            "SELECT peer,applied FROM secure_ack WHERE hash=?",
-                            [hash.clone()],
-                        )
-                        .await?,
-                )
-                .await?
-                {
-                    let [SqlValue::Blob(peer), SqlValue::Integer(_)] = peer.as_slice() else {
-                        return Err(Error::Corrupt("acknowledgment".into()));
-                    };
-                    peers.insert(super::super::roles::peer_id(peer)?);
-                }
-                step.blocked = policy
-                    .required
-                    .difference(&policy.behind)
-                    .find(|peer| !peers.contains(*peer))
-                    .map(|peer| PruneBlock::Unacknowledged {
-                        peer: *peer,
-                        operation,
-                    })
-                    .or_else(|| {
-                        (peers.len() < copies).then_some(PruneBlock::SoleCopy { operation })
-                    });
-                if step.blocked.is_some() {
-                    step.more = false;
-                    break;
-                }
-                for sql in [
-                    "DELETE FROM secure_operations WHERE hash=?",
-                    "DELETE FROM secure_outbox WHERE hash=?",
-                    "DELETE FROM secure_unoffered WHERE hash=?",
-                    "DELETE FROM secure_ack WHERE hash=?",
-                    "DELETE FROM secure_applied WHERE hash=?",
-                    "DELETE FROM secure_publication_frames WHERE hash=?",
-                ] {
-                    inner.conn.execute(sql, [hash.clone()]).await?;
-                }
-                inner.clear_applied_cache();
-                inner
-                    .conn
-                    .execute(
-                        "UPDATE secure_logs SET pruned_prefix=MAX(pruned_prefix,?) WHERE scope=? AND author=?",
-                        bindings(vec![
-                            SqlValue::Integer(header.seq_num as i64),
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(header.public_key.as_bytes().to_vec()),
-                        ]),
-                    )
-                    .await?;
-                bytes += *size;
-                step.pruned += 1;
-            }
-            if step.pruned > 0 {
-                inner.sweep_chains().await?;
-                inner
-                    .conn
-                    .execute(
-                        "UPDATE secure_retained SET records=records-?,bytes=bytes-?",
-                        [step.pruned as i64, bytes],
-                    )
-                    .await?;
-            }
             let forgotten = inner
                 .forget_pruned_replayed(scope, id, covered_outcomes.as_ref())
                 .await?;
@@ -252,5 +154,111 @@ impl<A: RowApplication> Inner<A> {
             inner.fault(Stage::Prune)?;
             Ok(step)
         })
+    }
+    async fn prune_applied(
+        &mut self,
+        scope: ResourceScope,
+        id: i64,
+        bound: i64,
+        policy: &RetentionPolicy,
+    ) -> Result<PruneStep, Error> {
+        let blob = encode(&scope)?;
+        let candidates = collect_rows(
+            self.conn
+                .query(
+                    "SELECT a.hash,o.header,LENGTH(o.header)+LENGTH(o.body) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position<=? ORDER BY a.position LIMIT ?",
+                    [id, bound, STEP_OPERATIONS as i64],
+                )
+                .await?,
+        )
+        .await?;
+        #[cfg(any(test, feature = "qualification"))]
+        self.flusher
+            .measurements
+            .work(lock::WorkUnit::PruneCandidate, candidates.len() as u64);
+        let mut step = PruneStep {
+            pruned: 0,
+            blocked: None,
+            more: candidates.len() == STEP_OPERATIONS,
+        };
+        let mut bytes = 0;
+        for candidate in candidates {
+            let [
+                SqlValue::Blob(hash),
+                SqlValue::Blob(header),
+                SqlValue::Integer(size),
+            ] = candidate.as_slice()
+            else {
+                return Err(Error::Corrupt("prune candidate".into()));
+            };
+            let operation = hash_of(hash)?;
+            let header: p2panda_core::Header<Extensions> = decode(header)?;
+            let (mut peers, _) = self
+                .covering_peers(&blob, header.public_key, header.seq_num)
+                .await?;
+            for peer in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT peer,applied FROM secure_ack WHERE hash=?",
+                        [hash.clone()],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [SqlValue::Blob(peer), SqlValue::Integer(_)] = peer.as_slice() else {
+                    return Err(Error::Corrupt("acknowledgment".into()));
+                };
+                peers.insert(super::super::roles::peer_id(peer)?);
+            }
+            step.blocked = policy
+                .required
+                .difference(&policy.behind)
+                .find(|peer| !peers.contains(*peer))
+                .map(|peer| PruneBlock::Unacknowledged {
+                    peer: *peer,
+                    operation,
+                })
+                .or_else(|| {
+                    (peers.len() < policy.copies).then_some(PruneBlock::SoleCopy { operation })
+                });
+            if step.blocked.is_some() {
+                step.more = false;
+                break;
+            }
+            for sql in [
+                "DELETE FROM secure_operations WHERE hash=?",
+                "DELETE FROM secure_outbox WHERE hash=?",
+                "DELETE FROM secure_unoffered WHERE hash=?",
+                "DELETE FROM secure_ack WHERE hash=?",
+                "DELETE FROM secure_applied WHERE hash=?",
+                "DELETE FROM secure_publication_frames WHERE hash=?",
+            ] {
+                self.conn.execute(sql, [hash.clone()]).await?;
+            }
+            self.clear_applied_cache();
+            self.conn
+                .execute(
+                    "UPDATE secure_logs SET pruned_prefix=MAX(pruned_prefix,?) WHERE scope=? AND author=?",
+                    bindings(vec![
+                        SqlValue::Integer(header.seq_num as i64),
+                        SqlValue::Integer(id),
+                        SqlValue::Blob(header.public_key.as_bytes().to_vec()),
+                    ]),
+                )
+                .await?;
+            bytes += *size;
+            step.pruned += 1;
+        }
+        if step.pruned > 0 {
+            self.sweep_chains().await?;
+            self.conn
+                .execute(
+                    "UPDATE secure_retained SET records=records-?,bytes=bytes-?",
+                    [step.pruned as i64, bytes],
+                )
+                .await?;
+        }
+        Ok(step)
     }
 }

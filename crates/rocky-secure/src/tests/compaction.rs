@@ -219,11 +219,19 @@ async fn checking_served_bases_again_reuses_the_verified_checkpoint_chain() {
 }
 
 pub(super) async fn sync(lineage: &Lineage, source: &Replica, target: &Replica, key: &PrivateKey) {
+    sync_scope(lineage, source, target, key, lineage.scope("items")).await;
+}
+async fn sync_scope(
+    lineage: &Lineage,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) {
     target
         .receive_tip_statements(&source.tip_statements(None, 32).await.unwrap())
         .await
         .unwrap();
-    let scope = lineage.scope("items");
     let credentials = lineage.credentials(3, key);
     source
         .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
@@ -324,6 +332,68 @@ async fn compacted_and_uncompacted_devices_apply_late_frames_across_two_seals_al
         expected,
         "the offline writer, back online, follows main to the same rows"
     );
+}
+
+async fn sealed_eras(replica: &Replica) -> std::collections::BTreeMap<Commitment, i64> {
+    replica
+        .replayed_positions()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, (_, sealed))| *sealed)
+        .map(|(transaction, ((era, _), _))| (transaction, era))
+        .collect()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_scope_held_after_compaction_places_writes_in_the_era_of_their_first_seal() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "x", "first").await;
+    identity_insert(
+        &session(&a).await,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![text("t"), text("before the first seal")],
+    )
+    .await
+    .unwrap();
+    seal(&lineage, &a).await;
+    insert(&a, "y", "between the seals").await;
+    seal(&lineage, &a).await;
+
+    let j = lineage
+        .open_scoped(&dir.path().join("j.db"), &keys[1], false, &["items"])
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&a, &j, lineage.domain).await;
+    sync(&lineage, &a, &j, &keys[1]).await;
+    j.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        j.compact(lineage.domain, 0)
+            .await
+            .unwrap()
+            .compacted
+            .is_some()
+    );
+    drop(j);
+    let j = open(&lineage, &dir, "j", &keys[1]).await;
+    sync_scope(&lineage, &a, &j, &keys[1], lineage.scope("tags")).await;
+    j.finalize_path(lineage.domain).await.unwrap();
+
+    a.finalize_path(lineage.domain).await.unwrap();
+    let expected = sealed_eras(&a).await;
+    let placed = sealed_eras(&j).await;
+    assert_eq!(placed.len(), 3, "{placed:?}");
+    for (transaction, era) in &placed {
+        assert_eq!(
+            expected.get(transaction),
+            Some(era),
+            "a seal compacted away before its scope was held still decides the era of the writes it covers"
+        );
+    }
 }
 
 fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {

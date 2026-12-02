@@ -1,4 +1,4 @@
-use crate::{PublicKey, Signature};
+use crate::{PrivateKey, PublicKey, Signature};
 use p2panda_core::IdentityError;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::{
@@ -38,13 +38,20 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
             return Ok(value.clone());
         }
         let value = compute()?;
+        self.insert(key, value.clone());
+        Ok(value)
+    }
+    fn insert<Q>(&self, key: &Q, value: V)
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+    {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entries = entries.get_or_insert_with(HashMap::new);
         if entries.len() >= self.capacity && !entries.contains_key(key) {
             entries.clear();
         }
-        entries.insert(key.to_owned(), value.clone());
-        Ok(value)
+        entries.insert(key.to_owned(), value);
     }
 }
 
@@ -66,16 +73,44 @@ const MAX_MEMOIZED_MESSAGE: usize = 1024;
 type SignedMessage = ([u8; 32], [u8; 64], Vec<u8>);
 static VERIFIED_SIGNATURES: Memo<SignedMessage, ()> = Memo::new(MEMOIZED_SIGNATURES);
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    pub(crate) static SIGNATURE_VERIFICATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_uncached(key: &PublicKey, message: &[u8], signature: &Signature) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    SIGNATURE_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+    key.verify(message, signature)
+}
 pub fn verify_signature(key: &PublicKey, message: &[u8], signature: &Signature) -> bool {
     if message.len() > MAX_MEMOIZED_MESSAGE {
-        return key.verify(message, signature);
+        return verify_uncached(key, message, signature);
     }
     VERIFIED_SIGNATURES
         .get_or_try(
             &(*key.as_bytes(), signature.to_bytes(), message.to_vec()),
-            || key.verify(message, signature).then_some(()).ok_or(()),
+            || {
+                verify_uncached(key, message, signature)
+                    .then_some(())
+                    .ok_or(())
+            },
         )
         .is_ok()
+}
+pub fn sign_remembered(key: &PrivateKey, message: &[u8]) -> Signature {
+    let signature = key.sign(message);
+    if message.len() <= MAX_MEMOIZED_MESSAGE {
+        VERIFIED_SIGNATURES.insert(
+            &(
+                *key.public_key().as_bytes(),
+                signature.to_bytes(),
+                message.to_vec(),
+            ),
+            (),
+        );
+    }
+    signature
 }
 
 pub mod decoded_public_key {
@@ -294,6 +329,44 @@ mod tests {
             serde_json::to_string(&Memoized { key, other: None }).unwrap(),
             serde_json::to_string(&Plain { key, other: None }).unwrap()
         );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_signature_signed_here_verifies_without_checking_it_again_and_nothing_else_does() {
+        let signer = PrivateKey::from_bytes(&[8; 32]);
+        let key = signer.public_key();
+        let checks = || SIGNATURE_VERIFICATIONS.with(std::cell::Cell::get);
+        let message = b"rocky.signed-here";
+        let signature = sign_remembered(&signer, message);
+        assert_eq!(
+            signature,
+            signer.sign(message),
+            "signing stays deterministic"
+        );
+        let before = checks();
+        assert!(verify_signature(&key, message, &signature));
+        assert_eq!(
+            checks(),
+            before,
+            "a signature signed here is remembered as verified"
+        );
+        let mut forged = signature.to_bytes();
+        forged[0] ^= 1;
+        let forged = Signature::from_bytes(&forged);
+        let stranger = PrivateKey::from_bytes(&[9; 32]).public_key();
+        assert!(!verify_signature(&key, message, &forged));
+        assert!(!verify_signature(
+            &key,
+            b"rocky.signed-elsewhere",
+            &signature
+        ));
+        assert!(!verify_signature(&stranger, message, &signature));
+        assert_eq!(checks(), before + 3, "anything else is still checked");
+        let long = vec![7; MAX_MEMOIZED_MESSAGE + 1];
+        let signature = sign_remembered(&signer, &long);
+        let before = checks();
+        assert!(verify_signature(&key, &long, &signature));
+        assert_eq!(checks(), before + 1, "an unmemoized message is checked");
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

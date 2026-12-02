@@ -209,3 +209,6 @@ pub fn key_provider_contract(provider: &dyn crate::KeyProvider) {
 pub fn chain_verifications_on_this_thread() -> u64 {
     crate::signed::CHAIN_VERIFICATIONS.with(std::cell::Cell::get)
 }
+pub fn signature_verifications_on_this_thread() -> u64 {
+    crate::memo::SIGNATURE_VERIFICATIONS.with(std::cell::Cell::get)
+}

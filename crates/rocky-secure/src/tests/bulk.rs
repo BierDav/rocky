@@ -134,7 +134,7 @@ async fn verified_membership_bypasses_only_ordinary_history_and_debits_atomicall
             .receive_migration_all(edit)
             .await
             .into_iter()
-            .all(|r| matches!(r, Err(Error::Backpressure))),
+            .all(|r| matches!(r, Err(Error::HistoryFull))),
         "a generic local publication acquires no migration capacity"
     );
     source

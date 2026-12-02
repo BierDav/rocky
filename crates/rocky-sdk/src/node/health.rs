@@ -8,7 +8,7 @@ const MAX_DEVICES: usize = 256;
 pub(super) const REFRESH: Duration = Duration::from_secs(60);
 const MAX_ITEMS: usize = 32;
 const SETTLE: Duration = Duration::from_secs(1);
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 #[derive(Default)]
 pub(super) struct AdminWatch {
@@ -104,6 +104,21 @@ fn signed_bytes(
         &(database, node, serde_bytes::Bytes::new(body)),
     )?)
 }
+const HISTORY_ALERT_RAISED_AT_QUARTERS: u128 = 3;
+const HISTORY_ALERT_HELD_FROM_QUARTERS: u128 = 2;
+fn history_near_limit(usage: rocky_secure::RetentionUsage, raised: bool) -> bool {
+    let quarters = if raised {
+        HISTORY_ALERT_HELD_FROM_QUARTERS
+    } else {
+        HISTORY_ALERT_RAISED_AT_QUARTERS
+    };
+    u128::from(usage.budgeted_bytes) * 4 >= u128::from(usage.hard_bytes) * quarters
+}
+fn reported_alerts(mut alerts: Vec<Alert>) -> Vec<Alert> {
+    alerts.sort();
+    alerts.truncate(MAX_ITEMS);
+    alerts
+}
 fn label(node: &PublicKey) -> String {
     node.to_hex().get(..12).unwrap_or_default().to_owned()
 }
@@ -167,7 +182,46 @@ impl Node {
                 .map(|kind| Alert { kind, since: None }),
         );
         alerts.extend(self.write_dropped_alerts().await?);
+        alerts.extend(self.history_alert().await?);
         Ok(alerts)
+    }
+    async fn history_alert(&self) -> Result<Option<Alert>, Failure> {
+        let usage = if self.settings.lock().await.issuer() {
+            None
+        } else {
+            Some(self.replica.retention_usage().await?)
+        };
+        let mut held = self
+            .history_near_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match usage.filter(|usage| history_near_limit(*usage, held.is_some())) {
+            Some(usage) => {
+                let kind = AlertKind::HistoryNearLimit {
+                    hard_bytes: usage.hard_bytes,
+                };
+                let since = match held.take() {
+                    Some(alert) => alert.since,
+                    None => {
+                        tracing::warn!(
+                            retained = usage.budgeted_bytes,
+                            limit = usage.hard_bytes,
+                            "retained history nears its limit: an admin device must publish a newer compacted checkpoint"
+                        );
+                        self.status_time()
+                            .ok()
+                            .map(crate::Timestamp::from_unix_seconds)
+                    }
+                };
+                *held = Some(Alert { kind, since });
+            }
+            None => {
+                if held.take().is_some() {
+                    tracing::info!("retained history fell back below half its limit");
+                }
+            }
+        }
+        Ok(held.clone())
     }
     async fn write_dropped_alerts(&self) -> Result<Vec<Alert>, Failure> {
         let admin = self.settings.lock().await.issuer();
@@ -441,12 +495,10 @@ impl Node {
             since: None,
         }));
         alerts.extend(self.replica_alerts().await?);
-        alerts.sort();
-        alerts.truncate(MAX_ITEMS);
         Ok(HealthReport {
             produced_at_epoch_seconds: self.status_time()?,
             schema: self.declared.version,
-            alerts,
+            alerts: reported_alerts(alerts),
             blockers: counts
                 .into_iter()
                 .take(MAX_ITEMS)
@@ -792,6 +844,40 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn the_history_alert_rises_at_three_quarters_and_holds_until_below_half() {
+        let at = |budgeted_bytes| rocky_secure::RetentionUsage {
+            budgeted_bytes,
+            hard_bytes: 64 << 20,
+        };
+        assert!(!history_near_limit(at((48 << 20) - 1), false));
+        assert!(history_near_limit(at(48 << 20), false));
+        assert!(history_near_limit(at(32 << 20), true));
+        assert!(!history_near_limit(at((32 << 20) - 1), true));
+        assert!(!history_near_limit(at(40 << 20), false));
+        assert!(history_near_limit(at(u64::MAX), false));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_history_alert_outranks_dropped_writes_within_the_report_bound() {
+        let node = crate::DeviceId::new(PrivateKey::new().public_key());
+        let dropped = (0..u8::try_from(MAX_ITEMS).unwrap()).map(|index| Alert {
+            kind: AlertKind::WriteDropped {
+                token: crate::TransactionToken::new([index; 32]),
+                node: node.clone(),
+                reason: crate::DropReason::Schema,
+            },
+            since: None,
+        });
+        let history = Alert {
+            kind: AlertKind::HistoryNearLimit { hard_bytes: 1 },
+            since: None,
+        };
+        let reported = reported_alerts(dropped.chain([history.clone()]).collect());
+        assert_eq!(reported.len(), MAX_ITEMS);
+        assert!(reported.contains(&history), "{reported:?}");
+    }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn health_evidence_is_bound_to_the_pinned_root_and_stable_scope() {

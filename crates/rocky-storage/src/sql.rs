@@ -135,7 +135,7 @@ impl Error {
     pub fn sql_certainty(&self) -> Certainty {
         match self {
             Self::Closed | Self::Rollback { .. } => Certainty::ResolveWithTransactionOutcome,
-            Self::Backpressure | Self::RetryExhausted => Certainty::Retryable,
+            Self::HistoryFull | Self::RetryExhausted => Certainty::Retryable,
             error if crate::storage::retryable(error) => Certainty::Retryable,
             _ => Certainty::Definite,
         }
@@ -244,7 +244,7 @@ mod tests {
             .sql_certainty(),
             Certainty::ResolveWithTransactionOutcome
         );
-        assert_eq!(Error::Backpressure.sql_certainty(), Certainty::Retryable);
+        assert_eq!(Error::HistoryFull.sql_certainty(), Certainty::Retryable);
         assert_eq!(
             Error::Sql(SqlError::Denied).sql_certainty(),
             Certainty::Definite

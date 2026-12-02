@@ -8,6 +8,13 @@ pub(super) const SCHEMA: &[&str] = &[
 pub(crate) type PartitionOffer = (ResourceScope, PartitionTuple, PartitionName);
 
 pub(super) const UNREGISTERED_PARTITION: &str = "the partition is not registered here";
+const MAX_PARTITIONS: usize = 4096;
+fn partitions_full() -> Error {
+    Error::Quota {
+        resource: "partitions",
+        limit: MAX_PARTITIONS,
+    }
+}
 pub(super) fn registered_scope(
     partitions: &BTreeMap<ResourceScope, PartitionTuple>,
     domain: rocky_core::Scope,
@@ -456,8 +463,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if inner.partitions.get(&scope) == Some(&tuple) {
             return Ok(());
         }
-        if inner.partitions.len() >= 4096 {
-            return Err(Error::Backpressure);
+        if inner.partitions.len() >= MAX_PARTITIONS {
+            return Err(partitions_full());
         }
         let accepted = vec![(scope, tuple, name)];
         transaction!(inner, |inner| inner.store_partitions(&accepted).await)?;
@@ -914,8 +921,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if accepted.is_empty() {
             return Ok(());
         }
-        if inner.partitions.len() + accepted.len() > 4096 {
-            return Err(Error::Backpressure);
+        if inner.partitions.len() + accepted.len() > MAX_PARTITIONS {
+            return Err(partitions_full());
         }
         transaction!(inner, |inner| inner.store_partitions(&accepted).await)?;
         inner.remember_partitions(accepted);

@@ -574,9 +574,8 @@ in the replica's history, adds to sync traffic and replay work on peers, and
 contributes to cross-scope ordering when one transaction mutates multiple
 scopes.
 
-Retained history is capped by `RetentionLimits::hard_bytes` (64 MiB by
-default). A member device that reaches three quarters of it raises
-`AlertKind::HistoryNearLimit` in `status().alerts()`, which also reaches admin
+Retained history is capped at 64 MiB by default. A member device that reaches
+three quarters of the limit raises `AlertKind::HistoryNearLimit` in `status().alerts()`, which also reaches admin
 devices in its health report, and the alert clears once the history falls below
 half. The device tracks this only while the database stays open; a reopen
 starts over and raises the alert again at three quarters. A write past the cap

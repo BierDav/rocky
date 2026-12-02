@@ -6,7 +6,7 @@ use rocky_credentials::{
     SignedBookmarkMove, SignedSeal,
 };
 
-fn bookmark(c: &Constrained, from: Option<TipId>, to: TipId) -> TipStatement {
+pub(super) fn bookmark(c: &Constrained, from: Option<TipId>, to: TipId) -> TipStatement {
     TipStatement::Bookmark(
         SignedBookmarkMove::sign(
             BookmarkMoveStatement {
@@ -22,7 +22,7 @@ fn bookmark(c: &Constrained, from: Option<TipId>, to: TipId) -> TipStatement {
     )
 }
 
-async fn follow_main(c: &Constrained, replica: &EncryptedReplica<TypedRows>) {
+pub(super) async fn follow_main(c: &Constrained, replica: &EncryptedReplica<TypedRows>) {
     let genesis = replica.followed_tip().await;
     replica
         .publish_tip_statements(&[bookmark(c, None, genesis)])

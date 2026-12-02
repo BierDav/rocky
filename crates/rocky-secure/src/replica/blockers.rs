@@ -293,6 +293,31 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(readiness)
     }
+    pub(super) async fn awaiting_listed_checkpoint(
+        &self,
+        domain: Scope,
+    ) -> Result<BTreeSet<ResourceScope>, Error> {
+        if !self.graphs.contains_key(&domain) {
+            return Ok(BTreeSet::new());
+        }
+        let readiness = self.readiness(domain).await?;
+        Ok(readiness
+            .scopes
+            .iter()
+            .filter(|(_, blockers)| {
+                blockers.iter().any(|blocker| {
+                    matches!(
+                        blocker.kind,
+                        BlockerKind::SealRebootstrap {
+                            replay: FrameReplay::Never,
+                            ..
+                        }
+                    )
+                })
+            })
+            .map(|(scope, _)| *scope)
+            .collect())
+    }
     pub(super) async fn workspace_blockers(&self, domain: Scope) -> Result<Vec<Blocker>, Error> {
         Ok(self.readiness(domain).await?.all())
     }
@@ -642,6 +667,16 @@ impl BlockerSource {
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub async fn awaiting_listed_checkpoint(
+        &self,
+        domain: Scope,
+    ) -> Result<BTreeSet<ResourceScope>, Error> {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .awaiting_listed_checkpoint(domain)
+            .await
+    }
     pub async fn blockers(&self) -> Result<Vec<Blocker>, Error> {
         for _ in 0..BLOCKER_PASSES {
             match self.blocker_pass().await {

@@ -406,7 +406,7 @@ impl<A: RowApplication> Inner<A> {
                 self.conn
                     .query(
                         format!(
-                            "SELECT scope,era,clock,author,sequence,undo FROM secure_replayed WHERE sealed=0 AND undo IS NOT NULL {filter} ORDER BY scope,era,clock,author,sequence LIMIT ?"
+                            "SELECT scope,era,clock,author,sequence,undo,txn,members FROM secure_replayed WHERE sealed=0 AND undo IS NOT NULL {filter} ORDER BY scope,era,clock,author,sequence LIMIT ?"
                         ),
                         bindings(params),
                     )
@@ -423,9 +423,22 @@ impl<A: RowApplication> Inner<A> {
                 .ok_or_else(|| Error::Corrupt("replayed member".into()))?;
             after = Some(order.to_vec());
             for record in &records {
-                let [_, era, clock, author, sequence, SqlValue::Blob(undo)] = record.as_slice()
+                let [
+                    _,
+                    era,
+                    clock,
+                    author,
+                    sequence,
+                    SqlValue::Blob(undo),
+                    SqlValue::Blob(transaction),
+                    SqlValue::Integer(members),
+                ] = record.as_slice()
                 else {
                     return Err(Error::Corrupt("replayed member".into()));
+                };
+                let [era, clock, author, sequence] = match *members {
+                    1 => [era, clock, author, sequence].map(SqlValue::clone),
+                    _ => self.unsealed_transaction_position(transaction).await?,
                 };
                 for undo in super::undo_of(undo)? {
                     self.conn
@@ -449,6 +462,25 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
+    }
+    async fn unsealed_transaction_position(
+        &self,
+        transaction: &[u8],
+    ) -> Result<[SqlValue; 4], Error> {
+        let first = collect_rows(
+            self.conn
+                .query(
+                    "SELECT era,clock,author,sequence FROM secure_replayed WHERE txn=? AND sealed=0 ORDER BY era,clock,author,sequence LIMIT 1",
+                    [transaction.to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| Error::Corrupt("replayed transaction".into()))?;
+        first
+            .try_into()
+            .map_err(|_| Error::Corrupt("replayed transaction".into()))
     }
     async fn take_table_rows(
         &self,

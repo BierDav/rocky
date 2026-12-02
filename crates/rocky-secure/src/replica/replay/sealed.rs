@@ -4,6 +4,11 @@ use crate::replica::checkpoint::{
     SealedTransaction,
 };
 
+struct ReplayedPrefixHorizon {
+    era: i64,
+    clock: i64,
+}
+
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn cover_for_test(
@@ -265,6 +270,144 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn replayed_prefix_horizon(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<Option<ReplayedPrefixHorizon>, Error> {
+        let corrupt = || Error::Corrupt("replayed horizon".into());
+        let mut era = self.open_era(scope.domain).await?;
+        let mut group = self.linked_scopes(id).await?;
+        group.push(id);
+        for member in group {
+            let rows = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT MIN(era),EXISTS(SELECT 1 FROM secure_seal_bounds WHERE scope=?1) FROM secure_replayed WHERE scope=?1 AND sealed=0",
+                        [member],
+                    )
+                    .await?,
+            )
+            .await?;
+            match rows.first().map(Vec::as_slice) {
+                Some([SqlValue::Null, _]) => {}
+                Some([SqlValue::Integer(_), SqlValue::Integer(0)]) => return Ok(None),
+                Some([SqlValue::Integer(unsealed), SqlValue::Integer(_)]) => {
+                    era = era.min(*unsealed);
+                }
+                _ => return Err(corrupt()),
+            }
+        }
+        let latest = collect_rows(
+            self.conn
+                .query("SELECT MAX(clock) FROM secure_replayed", ())
+                .await?,
+        )
+        .await?;
+        match latest.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(clock)]) => {
+                Ok(Some(ReplayedPrefixHorizon { era, clock: *clock }))
+            }
+            Some([SqlValue::Null]) => Ok(None),
+            _ => Err(corrupt()),
+        }
+    }
+
+    pub(in crate::replica) async fn forget_pruned_replayed(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        covered: Option<&SealedOutcomes>,
+    ) -> Result<usize, Error> {
+        let corrupt = || Error::Corrupt("pruned replayed member".into());
+        let Some(horizon) = self.replayed_prefix_horizon(scope, id).await? else {
+            return Ok(0);
+        };
+        let own = self
+            .node_author
+            .as_ref()
+            .map(|author| writer_value(author.writer));
+        let mut after: Option<Order> = None;
+        let mut forgotten = 0;
+        loop {
+            let mut params = vec![
+                SqlValue::Integer(id),
+                SqlValue::Integer(horizon.era),
+                SqlValue::Integer(horizon.clock),
+                SqlValue::Integer(checkpoint::STEP_ROWS as i64),
+            ];
+            let resume = match &after {
+                Some(order) => {
+                    params.extend(order_bindings(id, order)?.into_iter().skip(1));
+                    "AND (era,clock,author,sequence)>(?5,?6,?7,?8)"
+                }
+                None => "",
+            };
+            let page = collect_rows(
+                self.conn
+                    .query(
+                        format!("SELECT era,clock,author,sequence,hash,txn,dropped FROM secure_replayed r WHERE scope=?1 {resume} AND era<?2 AND clock<?3 AND sealed=1 AND NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.hash=r.hash) AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash) ORDER BY era,clock,author,sequence LIMIT ?4"),
+                        bindings(params),
+                    )
+                    .await?,
+            )
+            .await?;
+            for row in &page {
+                let (_, stamp) = order_of(row)?;
+                let [
+                    ..,
+                    author,
+                    _,
+                    SqlValue::Blob(hash),
+                    SqlValue::Blob(txn),
+                    dropped,
+                ] = row.as_slice()
+                else {
+                    return Err(corrupt());
+                };
+                let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+                let dropped_outcome_survives_in_base = match dropped {
+                    SqlValue::Null => true,
+                    SqlValue::Text(_) => covered.is_some_and(|covered| {
+                        matches!(covered.of(&stamp, &transaction), Some(Some(_)))
+                            || covered
+                                .horizon
+                                .as_ref()
+                                .is_some_and(|horizon| stamp <= *horizon)
+                    }),
+                    _ => return Err(corrupt()),
+                };
+                if !dropped_outcome_survives_in_base {
+                    continue;
+                }
+                if own.as_ref() == Some(author) {
+                    self.conn
+                        .execute(
+                            "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                            [hash.clone()],
+                        )
+                        .await?;
+                }
+                self.conn
+                    .execute("DELETE FROM secure_replayed WHERE hash=?", [hash.clone()])
+                    .await?;
+                forgotten += 1;
+                if forgotten == checkpoint::STEP_OPERATIONS {
+                    break;
+                }
+            }
+            if forgotten == checkpoint::STEP_OPERATIONS || page.len() < checkpoint::STEP_ROWS {
+                break;
+            }
+            after = page.last().map(Vec::as_slice).map(order_of).transpose()?;
+        }
+        if forgotten > 0 {
+            self.prune_kept_outcomes(super::rebuild::KEPT_OUTCOMES)
+                .await?;
+        }
+        Ok(forgotten)
     }
 
     fn based_outcome(

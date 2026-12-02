@@ -135,8 +135,13 @@ impl<A: RowApplication> Inner<A> {
             });
         };
         let bound = *bound;
-        let copies = policy.copies.max(1);
+        let copies = policy.copies;
         let blob = encode(&scope)?;
+        let covered_outcomes = record
+            .signed
+            .as_ref()
+            .filter(|signed| signed.statement.seal.is_some())
+            .map(|signed| signed.statement.outcomes.clone());
         transaction!(self, |inner| {
             let candidates = collect_rows(
                 inner
@@ -239,6 +244,10 @@ impl<A: RowApplication> Inner<A> {
                     )
                     .await?;
             }
+            let forgotten = inner
+                .forget_pruned_replayed(scope, id, covered_outcomes.as_ref())
+                .await?;
+            step.more |= forgotten == STEP_OPERATIONS;
             inner.forget_handles(STEP_OPERATIONS).await?;
             inner.fault(Stage::Prune)?;
             Ok(step)

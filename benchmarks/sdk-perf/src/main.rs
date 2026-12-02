@@ -5,6 +5,7 @@ mod network;
 mod rebootstrap;
 #[cfg(feature = "probes")]
 mod reopen;
+mod tables;
 mod workload;
 
 use measure::Report;
@@ -22,7 +23,7 @@ const USAGE: &str = "usage:
   rocky-sdk-perf run --scenario NAME --fixture DIR --work DIR [--seed S] [--run R] [--rev REV] [--quick] [--drop-caches]
   rocky-sdk-perf scenarios";
 
-const SCENARIOS: [&str; 11] = [
+const SCENARIOS: [&str; 12] = [
     "commit_small",
     "commit_to_event",
     "commit_rebootstrap",
@@ -34,6 +35,7 @@ const SCENARIOS: [&str; 11] = [
     "open",
     "sync",
     "bootstrap",
+    "bootstrap_tables",
 ];
 
 pub struct Context {
@@ -170,6 +172,7 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
         "read_import" => network::read_import(&context),
         "sync" => network::sync(&context),
         "bootstrap" => network::bootstrap(&context),
+        "bootstrap_tables" => tables::bootstrap_tables(&context),
         other => Err(format!("unknown scenario {other}; one of {SCENARIOS:?}").into()),
     };
     if let Err(error) = &result {

@@ -970,6 +970,109 @@ async fn compaction_at_seals_plateaus_under_insert_delete_churn() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
+    let lineage = Lineage::pinned(131);
+    let dir = Scratch::new().await;
+    let keys = [132, 133].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    follow_main(&lineage, &a).await;
+    sync(&lineage, &a, &b, &keys[1]).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let scope = lineage.scope("items");
+    a.set_retention_policy(
+        scope,
+        crate::RetentionPolicy {
+            required: BTreeSet::from([rocky_credentials::PeerId::of(keys[1].public_key())]),
+            behind: BTreeSet::new(),
+            copies: 1,
+            window: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let first = identity_insert(
+        &session(&a).await,
+        "INSERT INTO items(key,title) VALUES(?,?)",
+        vec![text("first"), text("kept")],
+    )
+    .await
+    .unwrap()
+    .committed
+    .expect("a replicated commit")
+    .handle;
+    let first = a.transaction_of(first);
+    let sealed_applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
+    let replayed = "SELECT count(*) FROM secure_replayed";
+    let mut plateau = None;
+    for round in 1..=6 {
+        churn(&a, 6, &format!("round{round}-")).await;
+        insert(&a, &format!("live{round}"), "kept").await;
+        assert!(scalar(&a, replayed).await >= 13);
+        seal(&lineage, &a).await;
+        sync(&lineage, &a, &b, &keys[1]).await;
+        a.acknowledge_frontier(
+            keys[1].public_key(),
+            &lineage.credentials(3, &keys[1]),
+            &b.frontier(scope).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let report = a.compact(lineage.domain, 0).await.unwrap();
+        assert_eq!(report.blocked, Vec::new());
+        assert!(report.pruned > 0);
+        a.audit(scope).await.unwrap();
+        let remaining = (
+            scalar(&a, replayed).await,
+            scalar(&a, "SELECT count(*) FROM secure_replayed WHERE sealed=0").await,
+            scalar(&a, "SELECT count(*) FROM secure_operations").await,
+        );
+        assert_eq!(
+            remaining,
+            (1, 0, 0),
+            "only the latest replayed clock outlives the pruned operations of round {round}"
+        );
+        if let Some(previous) = plateau {
+            assert_eq!(previous, remaining);
+        }
+        plateau = Some(remaining);
+        assert_eq!(
+            a.transaction_outcome(first).await.unwrap(),
+            sealed_applied,
+            "a pruned own transaction still reports its sealed outcome"
+        );
+    }
+    assert!(
+        scalar(
+            &a,
+            "SELECT count(*) FROM secure_kept_outcomes WHERE sealed=1 AND based=0"
+        )
+        .await
+            > 0
+    );
+    drop(a);
+    let a = lineage
+        .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
+        .await
+        .unwrap();
+    a.audit(scope).await.unwrap();
+    assert_eq!(a.transaction_outcome(first).await.unwrap(), sealed_applied);
+    insert(&a, "after", "reopen").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    a.audit(scope).await.unwrap();
+    let mut expected = vec![
+        vec![text("after"), text("reopen")],
+        vec![text("first"), text("kept")],
+    ];
+    expected.extend((1..=6).map(|round| vec![text(&format!("live{round}")), text("kept")]));
+    expected.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
+    let mut held = titles(&a).await;
+    held.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
+    assert_eq!(held, expected);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

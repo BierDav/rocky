@@ -1002,16 +1002,13 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
         }
     }
-    pub(in crate::replica) async fn trails_cascade_target(
+    pub(in crate::replica) async fn trails_linked_base(
         &self,
         scope: ResourceScope,
         id: i64,
     ) -> Result<bool, Error> {
         let own = self.base_path_index(scope.domain, id).await?;
         for linked in self.linked_resource_scopes(scope)? {
-            if !self.cascades_by_reusable_key(scope, linked) {
-                continue;
-            }
             let Some(linked_id) = self.find_scope_id(linked).await? else {
                 continue;
             };

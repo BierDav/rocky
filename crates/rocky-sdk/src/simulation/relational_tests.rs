@@ -64,30 +64,51 @@ async fn check(seed: u64, scenario: Scenario) -> Result<Report, Failure> {
     Ok(report)
 }
 macro_rules! seeds {
-    ($($name:ident = $seed:expr, $wall:ident),* $(,)?) => {$(
+    ($($name:ident = $seed:expr, $wall:ident, $invites:ident),* $(,)?) => {$(
         #[tokio::test(start_paused = true)]
         async fn $name() -> Result<(), Failure> {
-            check($seed, soak_at($seed, Wall::$wall)).await.map(drop)
+            let scenario = Scenario {
+                invites: Invites::$invites,
+                ..soak_at($seed, Wall::$wall)
+            };
+            check($seed, scenario).await.map(drop)
         }
     )*};
 }
 seeds!(
     seed_20080 = 20080,
     Moving,
+    Full,
     seed_20060 = 20060,
     Moving,
+    Full,
     seed_20084 = 20084,
     Moving,
+    Full,
     seed_20089 = 20089,
     Moving,
+    Full,
     seed_20091 = 20091,
     Moving,
+    Full,
     seed_20050 = 20050,
     Moving,
+    Full,
     seed_20101 = 20101,
     Moving,
+    Full,
     seed_20080_frozen = 20080,
     Frozen,
+    Full,
+    seed_210831_partial = 210831,
+    Moving,
+    Partial,
+    seed_213243_partial = 213243,
+    Moving,
+    Partial,
+    seed_215593_partial = 215593,
+    Moving,
+    Partial,
 );
 
 async fn replays_identically(seed: u64, scenario: Scenario) -> Result<(), Failure> {

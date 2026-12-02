@@ -296,6 +296,7 @@ pub(crate) struct Node {
     admin_stale_after: u64,
     tip_chain: Arc<tokio::sync::Mutex<()>>,
     seal_skipped: std::sync::Mutex<Option<crate::Alert>>,
+    history_near_limit: std::sync::Mutex<Option<crate::Alert>>,
     mesh_revision: watch::Sender<u64>,
     report_failing: AtomicBool,
     #[cfg(test)]
@@ -372,6 +373,7 @@ impl Node {
             admin_watch: Default::default(),
             admin_stale_after: crate::status::ADMIN_STALE_AFTER.as_secs(),
             seal_skipped: Default::default(),
+            history_near_limit: Default::default(),
             tip_chain: Default::default(),
             report_failing: AtomicBool::new(false),
             #[cfg(test)]
@@ -2465,7 +2467,8 @@ fn storage_error(error: &Error, detail: String) -> crate::Error {
         },
         Error::Incompatible(_) => Kind::UnsupportedGeneration,
         Error::Conflict => Kind::Conflict,
-        Error::Backpressure | Error::RetryExhausted => Kind::Busy,
+        Error::HistoryFull => return crate::Error::history_full(),
+        Error::RetryExhausted => Kind::Busy,
         Error::Storage(_) if error.is_retryable() => Kind::Busy,
         Error::Quota { .. } => Kind::Quota,
         Error::TooLarge { limit, size, max } => Kind::TooLarge {
@@ -2532,6 +2535,19 @@ mod error_tests {
             ahead.to_string().contains("an admin device must publish"),
             "{ahead}"
         );
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_full_history_is_its_own_kind_and_not_a_retryable_busy() {
+        let full: Failure = Box::new(Error::HistoryFull);
+        let typed = crate::Error::from_failure(&full);
+        assert_eq!(typed.kind(), &crate::ErrorKind::HistoryFull);
+        assert!(
+            typed
+                .to_string()
+                .contains("seal and publish a newer checkpoint"),
+            "{typed}"
+        );
+        assert_eq!(code(full), ("history_full".into(), false));
     }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_superseded_store_refusal_is_typed_and_final() {

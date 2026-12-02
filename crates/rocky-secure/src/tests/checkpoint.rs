@@ -1063,7 +1063,7 @@ async fn compaction_at_seals_keeps_retained_bytes_bounded_then_backpressure() {
     }
     let (index, error) = refused.expect("without acknowledgments the hard bound refuses");
     assert!(
-        matches!(error, Error::Backpressure) && error.is_retryable(),
+        matches!(error, Error::HistoryFull) && error.is_retryable(),
         "the hard bound answers with a retryable error instead of losing anything"
     );
     assert_eq!(a.lookup_mutation(handle(index)).await.unwrap(), None);

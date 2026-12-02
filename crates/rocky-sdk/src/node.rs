@@ -526,6 +526,7 @@ impl Node {
     pub(crate) async fn migration(
         &self,
         settings: &Settings,
+        application: crate::DeclaredSchema,
     ) -> Result<Option<crate::MigrationStatus>, Failure> {
         let (mut bundles, mut published) = (0, 0);
         let mut pending = false;
@@ -547,12 +548,10 @@ impl Node {
                 published,
             }));
         }
-        Ok(
-            (self.application(settings).await? == crate::DeclaredSchema::Ahead
-                && crate::generation::migrates(&self.declared, settings.generation)
-                && !settings.may_migrate(&self.domain())?)
-            .then_some(crate::MigrationStatus::FullAccessRequired),
-        )
+        Ok((application == crate::DeclaredSchema::Ahead
+            && crate::generation::migrates(&self.declared, settings.generation)
+            && !settings.may_migrate(&self.domain())?)
+        .then_some(crate::MigrationStatus::FullAccessRequired))
     }
     pub(crate) fn scopes(&self) -> Vec<ResourceScope> {
         self.granted
@@ -973,8 +972,11 @@ impl Node {
             checkpoint: status,
         })
     }
-    async fn bootstrap_progress(&self) -> Result<Option<crate::BootstrapProgress>, Failure> {
-        let Some(intent) = self.bootstrap_intent.load().await? else {
+    async fn bootstrap_progress(
+        &self,
+        intent: Option<&BootstrapIntent>,
+    ) -> Result<Option<crate::BootstrapProgress>, Failure> {
+        let Some(intent) = intent else {
             return Ok(None);
         };
         let totals = intent.totals();

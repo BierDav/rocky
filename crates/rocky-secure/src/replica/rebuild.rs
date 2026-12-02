@@ -24,8 +24,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if inner.has_pending(scope).await? {
             return Err(denied("projection rebuild has unresolved inputs"));
         }
-        transaction!(inner, |inner| {
-            inner
+        let unaligned = transaction!(inner, |inner| {
+            let unaligned = inner
                 .rebuild_rows(scope)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Projection))?;
@@ -34,9 +34,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.fail_before_commit -= 1;
                 return Err(Error::InjectedFailure);
             }
-            Ok(())
+            Ok(unaligned)
         })?;
-        inner.publish_revision().await
+        inner.publish_revision().await?;
+        blockers::refuse(inner.unaligned_blockers(&unaligned).await?)
     }
 }
 
@@ -44,22 +45,24 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn rebuild_rows(
         &self,
         scope: ResourceScope,
-    ) -> Result<Result<(), replay::BrokenReference>, Error> {
-        if self.replayed_scope(scope) {
-            if let Err(broken) = self.replay_from_frames(now()?).await? {
-                return Ok(Err(broken));
+    ) -> Result<Result<BTreeSet<i64>, replay::BrokenReference>, Error> {
+        let unaligned = if self.replayed_scope(scope) {
+            match self.replay_deferring_unaligned(now()?).await? {
+                Ok(unaligned) => unaligned,
+                Err(broken) => return Ok(Err(broken)),
             }
         } else {
             self.restore_rows(scope, i64::MAX).await?;
             self.reproject(scope).await?;
-        }
+            BTreeSet::new()
+        };
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
                 (),
             )
             .await?;
-        Ok(Ok(()))
+        Ok(Ok(unaligned))
     }
     pub(super) async fn restore_rows(
         &self,

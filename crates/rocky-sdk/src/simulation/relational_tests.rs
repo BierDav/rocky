@@ -94,6 +94,7 @@ async fn replays_identically(seed: u64, scenario: Scenario) -> Result<(), Failur
     let first = simulate(seed, scenario, plan(seed, scenario)).await?;
     let second = simulate(seed, scenario, plan(seed, scenario)).await?;
     assert!(!first.states.is_empty());
+    assert!(failure(&first).is_none(), "{}", first.dump());
     assert_eq!(first.dump(), second.dump());
     assert_eq!(first.coverage, second.coverage);
     assert_eq!(first.states, second.states, "seed {seed}");
@@ -1242,6 +1243,86 @@ mod regressions {
                 Seal(0),
                 Compact(0),
                 Restart(1),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinalized_sealed_base_waits_before_publishing_outcome() -> Result<(), Failure> {
+        let scenario = Scenario {
+            invites: Invites::Partial,
+            ..soak_at(199464, Wall::Moving)
+        };
+        holds_at(
+            199464,
+            scenario,
+            vec![
+                Change(
+                    0,
+                    Change::Upsert {
+                        list: "l1".into(),
+                        code: 3,
+                        cap: 8,
+                    },
+                ),
+                Change(
+                    1,
+                    Change::Pair {
+                        list: "l1".into(),
+                        code: 3,
+                        name: 2,
+                        points: 0,
+                    },
+                ),
+                Seal(0),
+                Sync(0),
+                Invite(0, 2),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn importing_linked_checkpoint_rederives_from_common_seal() -> Result<(), Failure> {
+        let scenario = Scenario {
+            invites: Invites::Partial,
+            ..soak_at(198970, Wall::Moving)
+        };
+        holds_at(
+            198970,
+            scenario,
+            vec![
+                Change(
+                    0,
+                    Change::Pair {
+                        list: "l1".into(),
+                        code: 1,
+                        name: 3,
+                        points: 3,
+                    },
+                ),
+                Offline(1),
+                Seal(0),
+                Compact(0),
+                Change(
+                    0,
+                    Change::DropBoard {
+                        list: "l1".into(),
+                        board: 3,
+                    },
+                ),
+                Seal(0),
+                Crash(1, Some(rocky_secure::CrashPoint::Switch)),
+                Change(
+                    1,
+                    Change::Upsert {
+                        list: "l1".into(),
+                        code: 1,
+                        cap: 8,
+                    },
+                ),
+                Sync(1),
             ],
         )
         .await

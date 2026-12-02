@@ -242,6 +242,27 @@ impl<A: RowApplication> Inner<A> {
         };
         Ok(self.path_ids(domain)?.get(index).copied())
     }
+    pub(super) async fn finalized_seals(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<(i64, Commitment)>, Error> {
+        let finalized = self.finalized(domain).await?;
+        let mut seals = Vec::with_capacity(finalized.len());
+        if let Some(oldest) = finalized.first()
+            && let Some(at) = self.path_index(domain, oldest.seal)?
+        {
+            for (index, seal) in self.path_ids(domain)?[..at].iter().enumerate() {
+                let behind = i64::try_from(at - index)
+                    .map_err(|_| Error::Corrupt("seal path depth".into()))?;
+                let depth = oldest.depth - behind;
+                if depth >= 1 {
+                    seals.push((depth, *seal));
+                }
+            }
+        }
+        seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
+        Ok(seals)
+    }
     async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
         let records = collect_rows(
             self.conn

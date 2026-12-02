@@ -1419,27 +1419,13 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<(i64, BTreeMap<WriterId, u64>)>, Error> {
         let graph = self.graph_for(domain)?;
         let mut frontiers = Vec::new();
-        for row in collect_rows(
-            self.conn
-                .query(
-                    "SELECT depth,seal FROM secure_finalized WHERE domain=? AND depth<=? ORDER BY depth",
-                    bindings(vec![
-                        SqlValue::Blob(encode(&domain)?),
-                        SqlValue::Integer(era),
-                    ]),
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Integer(depth), SqlValue::Blob(seal)] = row.as_slice() else {
-                return Err(Error::Corrupt("finalized seal".into()));
-            };
-            let seal = Commitment::try_from(seal.as_slice())
-                .map_err(|_| Error::Corrupt("finalized seal".into()))?;
+        for (depth, seal) in self.finalized_seals(domain).await? {
+            if depth > era {
+                continue;
+            }
             let statement = &graph.seal_by_id(seal).map_err(credential)?.statement;
             frontiers.push((
-                *depth,
+                depth,
                 statement
                     .frontier
                     .iter()

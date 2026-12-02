@@ -173,6 +173,32 @@ impl<A: RowApplication> Inner<A> {
             rocky_core::scope_label(&scope)
         )
     }
+    pub(in crate::replica) async fn base_outside_seal(
+        &self,
+        domain: Scope,
+        id: i64,
+        seal: Option<Commitment>,
+    ) -> Result<bool, Error> {
+        let Some(base) = self.base_seal(id).await? else {
+            return Ok(false);
+        };
+        let Some(at) = self.path_index(domain, base)? else {
+            return Ok(true);
+        };
+        let finalized = match self.finalized(domain).await?.last() {
+            Some(last) => self
+                .path_index(domain, last.seal)?
+                .is_some_and(|last| at <= last),
+            None => false,
+        };
+        let covered = match seal {
+            Some(seal) => self
+                .path_index(domain, seal)?
+                .is_some_and(|seal| at <= seal),
+            None => !self.prefix_pruned(id).await?,
+        };
+        Ok(!(finalized && covered))
+    }
     pub(in crate::replica) async fn unverified_scopes(
         &self,
         domain: Scope,
@@ -251,5 +277,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .into_iter()
             .map(|(scope, _)| scope)
             .collect())
+    }
+}
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn withholds_era_zero_outcomes_for_test(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let id = inner
+            .find_scope_id(scope)
+            .await?
+            .ok_or_else(|| Error::Corrupt("scope is not held".into()))?;
+        inner.base_outside_seal(scope.domain, id, None).await
     }
 }

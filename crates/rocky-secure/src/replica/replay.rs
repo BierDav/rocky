@@ -498,16 +498,19 @@ fn reason_named(name: &str) -> Result<DropReason, Error> {
 
 impl<A: RowApplication> Inner<A> {
     async fn linked_scopes(&self, scope: i64) -> Result<Vec<i64>, Error> {
+        self.linked_scopes_of(self.scope_of_id(scope).await?).await
+    }
+    async fn scope_of_id(&self, id: i64) -> Result<ResourceScope, Error> {
         let stored = collect_rows(
             self.conn
-                .query("SELECT scope FROM secure_scope_state WHERE id=?", [scope])
+                .query("SELECT scope FROM secure_scope_state WHERE id=?", [id])
                 .await?,
         )
         .await?;
         let Some([SqlValue::Blob(blob)]) = stored.first().map(Vec::as_slice) else {
             return Err(Error::Corrupt("replayed scope".into()));
         };
-        self.linked_scopes_of(decode(blob)?).await
+        decode(blob)
     }
     pub(super) async fn linked_scopes_of(&self, own: ResourceScope) -> Result<Vec<i64>, Error> {
         let mut ids = Vec::new();

@@ -1315,6 +1315,35 @@ async fn read_blocked_by_rederiving(replica: &Replica, table: &str) {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn only_a_base_compacted_here_publishes_era_zero_outcomes() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "p", "parent").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let items = lineage.scope("items");
+    assert!(
+        !a.withholds_era_zero_outcomes_for_test(items).await.unwrap(),
+        "a base compacted here replayed every era-zero frame it folded in"
+    );
+    insert(&a, "q", "after the seal").await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    import_checkpoint(&lineage, &a, &b, &keys[1], lineage.scope("tags")).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], items).await;
+    sync_scope(&lineage, &a, &b, &keys[1], items).await;
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        b.withholds_era_zero_outcomes_for_test(items).await.unwrap(),
+        "frames replayed after an imported base never fill the prefix the base folded in"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_child_imported_before_its_parent_withholds_orphans_blocks_reads_and_recovers() {
     let lineage = linked();
     let dir = Scratch::new().await;
@@ -1796,4 +1825,76 @@ async fn rewinding_multi_table_restricted_transaction_with_interleaved_peer_fram
     );
     b.audit(items).await.unwrap();
     b.audit(badges).await.unwrap();
+}
+
+async fn board(replica: &Replica, key: &str, title: &str) {
+    session(replica)
+        .await
+        .run(
+            "INSERT INTO boards(key,title) VALUES(?,?)",
+            vec![text(key), text(title)],
+        )
+        .await
+        .unwrap();
+}
+async fn cards(replica: &Replica) -> Vec<Vec<SqlValue>> {
+    stored(
+        replica,
+        "SELECT c.key,b.title FROM cards c LEFT JOIN boards b ON b.key=c.board ORDER BY c.key",
+    )
+    .await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_parent_checkpoint_past_its_childs_seal_rederives_a_child_its_recreated_key_cascaded() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    board(&a, "b", "first").await;
+    identity_insert(
+        &session(&a).await,
+        "INSERT INTO cards(key,board) VALUES(?,?)",
+        vec![text("c"), text("b")],
+    )
+    .await
+    .unwrap();
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let (boards, card_scope) = (lineage.scope("boards"), lineage.scope("cards"));
+    import_checkpoint(&lineage, &a, &b, &keys[1], boards).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], card_scope).await;
+    assert_eq!(cards(&b).await, vec![vec![text("c"), text("first")]]);
+    assert!(!marked_for_rederive(&b).await);
+
+    session(&a)
+        .await
+        .run("DELETE FROM boards WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    board(&a, "b", "second").await;
+    assert!(cards(&a).await.is_empty());
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+
+    import_checkpoint(&lineage, &a, &b, &keys[1], boards).await;
+    assert!(
+        marked_for_rederive(&b).await,
+        "a card the recreated board's delete cascaded must not survive under the new board"
+    );
+    read_blocked_by_rederiving(&b, "cards").await;
+
+    import_checkpoint(&lineage, &a, &b, &keys[1], card_scope).await;
+    b.settle().await.unwrap();
+    assert!(!marked_for_rederive(&b).await);
+    assert!(cards(&b).await.is_empty());
+    b.audit(boards).await.unwrap();
+    b.audit(card_scope).await.unwrap();
 }

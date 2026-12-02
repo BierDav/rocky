@@ -40,6 +40,14 @@ fn referencing(
     foreign_keys: Vec<rocky_core::LogicalForeignKey>,
 ) -> LogicalTable {
     columns.push(column("id", Affinity::Blob, true));
+    keyed_by(name, "id", columns, foreign_keys)
+}
+fn keyed_by(
+    name: &str,
+    primary_key: &str,
+    columns: Vec<LogicalColumn>,
+    foreign_keys: Vec<rocky_core::LogicalForeignKey>,
+) -> LogicalTable {
     let sql: Vec<String> = columns
         .iter()
         .map(|column| {
@@ -49,7 +57,7 @@ fn referencing(
                 _ => "TEXT",
             };
             let null = if column.not_null { " NOT NULL" } else { "" };
-            let key = if column.sql_name == "id" {
+            let key = if column.sql_name == primary_key {
                 " PRIMARY KEY"
             } else {
                 ""
@@ -73,7 +81,7 @@ fn referencing(
         create_sql: String::new(),
         auto_generate: false,
         columns,
-        primary_key: vec!["id".into()],
+        primary_key: vec![primary_key.into()],
         partition_by: Vec::new(),
         partition_group: None,
         indexes: vec![LogicalIndex {
@@ -107,6 +115,7 @@ pub(super) struct Lineage {
     pub(super) partitioned: bool,
     pub(super) linked: bool,
     pub(super) restricted: bool,
+    pub(super) coded: bool,
     pub(super) children_first: bool,
     pub(super) local_draft: bool,
     pub(super) local_note_from: Option<u32>,
@@ -255,6 +264,7 @@ impl Lineage {
             partitioned: false,
             linked: false,
             restricted: false,
+            coded: false,
             children_first: false,
             local_draft: false,
             local_note_from: None,
@@ -323,6 +333,32 @@ impl Lineage {
                 }
             }
             tables.push(referencing(self.child_table(), tags, tag_keys));
+            if self.coded {
+                tables.push(keyed_by(
+                    "boards",
+                    "key",
+                    vec![
+                        column("key", Affinity::Text, true),
+                        column("title", Affinity::Text, true),
+                    ],
+                    Vec::new(),
+                ));
+                tables.push(referencing(
+                    "cards",
+                    vec![
+                        column("key", Affinity::Text, true),
+                        column("board", Affinity::Text, true),
+                    ],
+                    vec![rocky_core::LogicalForeignKey {
+                        table: "boards".into(),
+                        columns: vec!["board".into()],
+                        references: vec!["key".into()],
+                        on_delete: "CASCADE".into(),
+                        on_update: "NO ACTION".into(),
+                        deferred: false,
+                    }],
+                ));
+            }
         }
         for tags in tables
             .iter_mut()
@@ -626,13 +662,14 @@ impl Lineage {
         ])
     }
     pub(super) fn config(&self, generation: u32, node: &PrivateKey) -> SecureConfig {
-        let keys = ["items", self.child_table()]
+        let held = match (matches!(generation, 2 | 3), self.partitioned, self.coded) {
+            (true, false, true) => 4,
+            (true, false, false) => 2,
+            _ => 1,
+        };
+        let keys = ["items", self.child_table(), "boards", "cards"]
             .iter()
-            .take(if matches!(generation, 2 | 3) && !self.partitioned {
-                2
-            } else {
-                1
-            })
+            .take(held)
             .enumerate()
             .map(|(index, name)| KeyMaterial::new(self.scope(name), 1, [40 + index as u8; 32]))
             .collect();

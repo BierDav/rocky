@@ -162,6 +162,7 @@ fn run(arguments: &Arguments) -> Result<(), Failure> {
         "commit_rebootstrap" => rebootstrap::commit_rebootstrap(&context),
         #[cfg(feature = "probes")]
         "open_rebootstrap" => reopen::open_rebootstrap(&context),
+        #[cfg(feature = "probes")]
         "rebootstrap_steady" => rebootstrap::rebootstrap_steady(&context),
         "read" => local::read(&context),
         "writes_sustained" => local::writes_sustained(&context),

@@ -84,7 +84,11 @@ impl Record {
         }
         Ok(record)
     }
-    pub fn domain(&self, settings: &Settings, expected: Commitment) -> Result<Domain, Failure> {
+    pub fn domain(
+        &self,
+        settings: &Settings,
+        expected: Commitment,
+    ) -> Result<std::sync::Arc<Domain>, Failure> {
         if self.schema.application != settings.schema.application {
             return Err("tip schema is another application".into());
         }

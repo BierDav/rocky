@@ -407,7 +407,7 @@ impl Node {
         draft.pending = None;
         settings.commit(Shared::new(draft), &self.replica).await?;
         *self.granted.lock().map_err(|_| "scope catalog poisoned")? = settings.granted(&domain);
-        *self.domain.write().map_err(|_| "domain catalog poisoned")? = Arc::new(domain);
+        *self.domain.write().map_err(|_| "domain catalog poisoned")? = domain;
         drop(settings);
         self.try_ensure_tip_node().await;
         Ok(())

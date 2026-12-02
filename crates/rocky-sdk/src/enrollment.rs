@@ -800,7 +800,7 @@ impl Settings {
     pub(crate) fn renews_from_issuer(&self) -> bool {
         !self.issuer() || !self.issuers.is_empty()
     }
-    pub fn domain(&self) -> Result<Domain, Failure> {
+    pub fn domain(&self) -> Result<std::sync::Arc<Domain>, Failure> {
         let publisher = *self.publisher.as_bytes();
         Domain::at(
             &self.schema,
@@ -2398,7 +2398,7 @@ impl Settings {
         self.issue_own(vault)
     }
     pub(crate) fn issue_own(&self, vault: &Vault) -> Result<CredentialChain, Failure> {
-        self.certify(vault, self.identity_links(), &self.domain()?)
+        self.certify(vault, self.identity_links(), &*self.domain()?)
     }
     fn renews_identity(
         &self,

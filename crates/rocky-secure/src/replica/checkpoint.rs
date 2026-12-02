@@ -552,12 +552,22 @@ impl SignedCheckpoint {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetentionPolicy {
     pub required: BTreeSet<rocky_credentials::PeerId>,
     pub behind: BTreeSet<rocky_credentials::PeerId>,
     pub copies: usize,
     pub window: usize,
+}
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            required: BTreeSet::new(),
+            behind: BTreeSet::new(),
+            copies: 1,
+            window: 0,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

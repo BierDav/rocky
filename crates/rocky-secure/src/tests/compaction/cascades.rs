@@ -684,6 +684,77 @@ async fn replicas_at_one_seal_report_identical_outcomes() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pruning_keeps_the_outcomes_of_peer_transactions() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let (a, _, _, late, kept) = tagged_before_a_seal_drops_one(&lineage, &dir).await;
+    let mut known = Vec::new();
+    for token in [late, kept] {
+        known.push((
+            token,
+            a.transaction_outcome(token).await.unwrap(),
+            a.transaction_violation(token).await.unwrap(),
+        ));
+    }
+    assert_eq!(known[0].1, sealed_drop());
+    assert!(known[0].2.is_some());
+    let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
+    for scope in [items, tag_scope] {
+        a.set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    insert(&a, "later", "row").await;
+    seal(&lineage, &a).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.blocked, Vec::new());
+    assert!(report.pruned > 0);
+    assert_eq!(
+        stored(
+            &a,
+            &format!(
+                "SELECT count(*) FROM secure_replayed WHERE txn IN(x'{}',x'{}')",
+                hex(&late),
+                hex(&kept)
+            )
+        )
+        .await,
+        vec![vec![SqlValue::Integer(0)]],
+        "pruning forgets the peer's replayed rows"
+    );
+    for (token, outcome, violation) in &known {
+        assert_eq!(
+            a.transaction_outcome(*token).await.unwrap(),
+            *outcome,
+            "a pruned peer transaction keeps its sealed outcome"
+        );
+        assert_eq!(a.transaction_violation(*token).await.unwrap(), *violation);
+    }
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DELETE FROM secure_kept_outcomes", ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.transaction_outcome(late).await.unwrap(),
+        known[0].1,
+        "the signed checkpoint still answers for a drop it lists"
+    );
+    assert_eq!(a.transaction_violation(late).await.unwrap(), known[0].2);
+    a.audit(items).await.unwrap();
+    a.audit(tag_scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_forged_drop_list_is_refused_on_import() {
     use crate::{SealedOutcome, SealedOutcomes, SealedTransaction};
     let lineage = linked();
@@ -799,14 +870,16 @@ async fn kept_outcomes_go_once_records_return_and_stay_bounded() {
         vec![vec![SqlValue::Integer(0)]]
     );
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let own = inner.config.node.public_key().as_bytes().to_vec();
     for clock in 1..=3 {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,0,NULL,1,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,0,NULL,1,NULL,0)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(vec![clock as u8; 32]),
                     SqlValue::Blob(vec![9; 32]),
+                    SqlValue::Blob(own.clone()),
                     SqlValue::Integer(clock),
                 ]),
             )
@@ -1942,4 +2015,207 @@ async fn compaction_realigns_unchanged_cascade_child_to_parent_seal() {
     assert_eq!(cards(&b).await, vec![vec![text("c"), text("second")]]);
     b.audit(boards).await.unwrap();
     b.audit(card_scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let local_key = PrivateKey::new();
+    let peer_key = PrivateKey::new();
+    let replica = open(&lineage, &dir, "local", &local_key).await;
+    let peer = open(&lineage, &dir, "peer", &peer_key).await;
+    follow_main(&lineage, &replica).await;
+    follow_main(&lineage, &peer).await;
+    let items = lineage.scope("items");
+
+    insert(&replica, "l1", "local").await;
+    insert(&replica, "l2", "local2").await;
+    let local_seal = seal(&lineage, &replica).await;
+
+    let peer_author = rocky_core::WriterId::from_bytes(*peer_key.public_key().as_bytes());
+    let peer_hash = vec![0xA1; 32];
+    let peer_txn = rocky_core::Commitment::from([0xB2; 32]);
+    let peer_clock = 5_i64;
+    let peer_sequence = 0_u64;
+    let peer_drop = crate::SealedOutcomes {
+        horizon: None,
+        listed: vec![crate::SealedTransaction {
+            stamp: rocky_core::SecureStamp {
+                clock: peer_clock as u64,
+                author: peer_author,
+                sequence: peer_sequence,
+            },
+            transaction: peer_txn,
+            outcome: crate::SealedOutcome::Dropped {
+                reason: rocky_core::replay::DropReason::Constraint,
+                violation: None,
+            },
+        }],
+    };
+    let empty_summary = crate::SetSummary {
+        count: 0,
+        digest: [0; 32],
+    };
+    let statement_for = |seal_id| crate::CheckpointStatement {
+        format: crate::replica::checkpoint::CHECKPOINT_FORMAT,
+        seal: Some(seal_id),
+        partition: None,
+        identities: Vec::new(),
+        moves: empty_summary,
+        tip: rocky_core::TipId([0; 32]),
+        schema: 1,
+        revocations: [0; 32],
+        scope: items,
+        state: crate::CheckpointState::NoFrames,
+        sequence: 1,
+        previous: None,
+        frontier: Vec::new(),
+        clock: 0,
+        operations: 0,
+        rows: empty_summary,
+        tombstones: 0,
+        creations: empty_summary,
+        handles: empty_summary,
+        custody: crate::CustodySummary {
+            superseded: 0,
+            sole: empty_summary,
+        },
+        outcomes: peer_drop.clone(),
+    };
+
+    let scope_id = {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        let rows = crate::storage::rows(&inner.conn, "SELECT scope FROM secure_replayed LIMIT 1")
+            .await
+            .unwrap();
+        let SqlValue::Integer(id) = rows[0][0] else {
+            panic!("expected scope id");
+        };
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,NULL,0,NULL,0)",
+                crate::storage::bindings(vec![
+                    SqlValue::Blob(peer_hash.clone()),
+                    SqlValue::Blob(peer_txn.to_vec()),
+                    SqlValue::Integer(id),
+                    SqlValue::Blob(peer_author.as_bytes().to_vec()),
+                    SqlValue::Integer(peer_clock),
+                    SqlValue::Integer(peer_sequence as i64),
+                ]),
+            )
+            .await
+            .unwrap();
+        let statement = statement_for(local_seal.id().unwrap());
+        inner.cover_kept(items, id, &statement).await.unwrap();
+        id
+    };
+
+    assert_eq!(
+        stored(
+            &replica,
+            &format!(
+                "SELECT dropped,sealed,based FROM secure_kept_outcomes WHERE txn=x'{}'",
+                hex(&peer_txn)
+            )
+        )
+        .await,
+        vec![vec![
+            SqlValue::Null,
+            SqlValue::Integer(0),
+            SqlValue::Integer(0),
+        ]]
+    );
+
+    peer.receive_tip_statements(&replica.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    insert(&peer, "p1", "peer").await;
+    sync_scope(&lineage, &peer, &replica, &local_key, items).await;
+    let both_seal = seal(&lineage, &replica).await;
+
+    {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        let statement = statement_for(both_seal.id().unwrap());
+        inner.cover_kept(items, scope_id, &statement).await.unwrap();
+    }
+
+    assert_eq!(
+        replica.transaction_outcome(peer_txn).await.unwrap(),
+        Some(rocky_core::replay::TransactionOutcome::Dropped {
+            reason: rocky_core::replay::DropReason::Constraint,
+            sealed: true,
+        })
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let local_key = PrivateKey::new();
+    let peer_key = PrivateKey::new();
+    let replica = open(&lineage, &dir, "local", &local_key).await;
+    follow_main(&lineage, &replica).await;
+    let local_txn = rocky_core::Commitment::from([0x11; 32]);
+    let peer_author = peer_key.public_key().as_bytes().to_vec();
+    let cap = crate::replica::replay::KEPT_OUTCOMES;
+    {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        let own = inner.config.node.public_key().as_bytes().to_vec();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,1,1,NULL,1,NULL,0)",
+                crate::storage::bindings(vec![
+                    SqlValue::Blob(vec![0x11; 32]),
+                    SqlValue::Blob(local_txn.to_vec()),
+                    SqlValue::Blob(own.clone()),
+                ]),
+            )
+            .await
+            .unwrap();
+        inner.conn.execute("BEGIN", ()).await.unwrap();
+        for i in 0..(cap + 10) {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            let mut txn = [0u8; 32];
+            txn[0] = 0x22;
+            txn[1..9].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,?,NULL,1,NULL,0)",
+                    crate::storage::bindings(vec![
+                        SqlValue::Blob(hash.to_vec()),
+                        SqlValue::Blob(txn.to_vec()),
+                        SqlValue::Blob(peer_author.clone()),
+                        SqlValue::Integer(i + 2),
+                        SqlValue::Integer(i + 1),
+                    ]),
+                )
+                .await
+                .unwrap();
+        }
+        inner.conn.execute("COMMIT", ()).await.unwrap();
+        inner.prune_kept_outcomes(cap).await.unwrap();
+        let peer_remaining = crate::storage::collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT count(*) FROM secure_kept_outcomes WHERE author!=?",
+                    [own],
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer_remaining, vec![vec![SqlValue::Integer(cap)]]);
+    }
+    assert_eq!(
+        replica.transaction_outcome(local_txn).await.unwrap(),
+        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+    );
 }

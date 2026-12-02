@@ -17,6 +17,7 @@ mod import_order;
 mod orphans;
 mod records;
 mod restrictions;
+mod snapshots;
 
 fn definition() -> serde_json::Value {
     serde_json::json!({

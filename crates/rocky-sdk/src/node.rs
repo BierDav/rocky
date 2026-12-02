@@ -346,7 +346,7 @@ impl Node {
     }
     pub fn new(
         replica: EncryptedReplica<TypedRows>,
-        domain: Domain,
+        domain: Arc<Domain>,
         vault: Vault,
         settings: Settings,
         path: PathBuf,
@@ -385,7 +385,7 @@ impl Node {
             background: Default::default(),
             replica,
             granted: std::sync::Mutex::new(settings.granted(&domain)),
-            domain: std::sync::RwLock::new(Arc::new(domain)),
+            domain: std::sync::RwLock::new(domain),
             vault,
             settings: SettingsCell::new(settings),
             revocation_notice,

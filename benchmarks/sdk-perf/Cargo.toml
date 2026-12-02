@@ -13,7 +13,7 @@ probes = ["rocky-sdk/test-support"]
 [dependencies]
 rocky-sdk = { path = "../../crates/rocky-sdk" }
 rocky-tcp = { path = "../../crates/rocky-tcp" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 serde_json = "1"
 
 [profile.release]

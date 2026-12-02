@@ -9,7 +9,6 @@ type ReplayChecked<'a> = std::pin::Pin<
 >;
 use rocky_credentials::SignedSeal;
 
-pub(in crate::replica) const KEPT_OUTCOMES: i64 = 4096;
 const NO_COMMON_SEAL: &str = "linked scopes have no common seal to replay from";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

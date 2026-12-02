@@ -601,19 +601,32 @@ impl<A: RowApplication> Inner<A> {
         };
         self.conn
             .execute(
-                "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? AND author=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? AND author=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
                 bindings(vec![SqlValue::Integer(id), writer_value(author)]),
             )
             .await?;
         self.prune_kept_outcomes(KEPT_OUTCOMES).await
     }
     pub(crate) async fn prune_kept_outcomes(&self, limit: i64) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes ORDER BY clock DESC,hash LIMIT -1 OFFSET ?)",
-                [limit],
-            )
-            .await?;
+        let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
+            self.conn
+                .execute(
+                    "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes ORDER BY clock DESC,hash LIMIT -1 OFFSET ?)",
+                    [limit],
+                )
+                .await?;
+            return Ok(());
+        };
+        for filter in ["author=?1", "author!=?1"] {
+            self.conn
+                .execute(
+                    format!(
+                        "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes WHERE {filter} ORDER BY clock DESC,hash LIMIT -1 OFFSET ?2)"
+                    ),
+                    bindings(vec![writer_value(author), SqlValue::Integer(limit)]),
+                )
+                .await?;
+        }
         Ok(())
     }
     fn scope_rows(

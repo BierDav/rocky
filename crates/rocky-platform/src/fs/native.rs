@@ -112,7 +112,7 @@ pub fn len(path: impl AsRef<Path>) -> io::Result<u64> {
 pub fn sync(path: impl AsRef<Path>) -> io::Result<bool> {
     let path = path.as_ref();
     match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file.sync_all().map(|()| true),
+        Ok(file) => file.sync_data().map(|()| true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }

@@ -3,9 +3,42 @@ use rocky_core::{
     ApplicationManifest, Commitment, DomainId, LogicalSchema, MeshId, ResourceScope,
     RowApplication, Scope, TypedRows,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 pub(crate) const REGISTRY: &str = "issuer_registry";
+const BUILT_DOMAINS_KEPT: usize = 8;
+static BUILT_DOMAINS: Mutex<Vec<Built>> = Mutex::new(Vec::new());
+
+struct Built {
+    schema: Schema,
+    publisher: [u8; 32],
+    mesh: MeshId,
+    domain: DomainId,
+    generation: u32,
+    engine: rocky_core::EngineIdentity,
+    built: Arc<Domain>,
+}
+impl Built {
+    fn matches(
+        &self,
+        schema: &Schema,
+        publisher: [u8; 32],
+        mesh: MeshId,
+        domain: DomainId,
+        generation: u32,
+        engine: rocky_core::EngineIdentity,
+    ) -> bool {
+        self.publisher == publisher
+            && self.mesh == mesh
+            && self.domain == domain
+            && self.generation == generation
+            && self.engine == engine
+            && self.schema == *schema
+    }
+}
 
 pub(crate) struct Domain {
     pub app: TypedRows,
@@ -20,7 +53,7 @@ impl Domain {
         publisher: [u8; 32],
         mesh: MeshId,
         domain: DomainId,
-    ) -> Result<Self, Failure> {
+    ) -> Result<Arc<Self>, Failure> {
         Self::at(
             schema,
             publisher,
@@ -31,6 +64,44 @@ impl Domain {
         )
     }
     pub fn at(
+        schema: &Schema,
+        publisher: [u8; 32],
+        mesh: MeshId,
+        domain: DomainId,
+        generation: u32,
+        engine: rocky_core::EngineIdentity,
+    ) -> Result<Arc<Self>, Failure> {
+        let kept = |built: &[Built]| {
+            built
+                .iter()
+                .find(|kept| kept.matches(schema, publisher, mesh, domain, generation, engine))
+                .map(|kept| kept.built.clone())
+        };
+        if let Some(built) = kept(&BUILT_DOMAINS.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return Ok(built);
+        }
+        let built = Arc::new(Self::build(
+            schema, publisher, mesh, domain, generation, engine,
+        )?);
+        let mut kept_domains = BUILT_DOMAINS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(raced) = kept(&kept_domains) {
+            return Ok(raced);
+        }
+        if kept_domains.len() >= BUILT_DOMAINS_KEPT {
+            kept_domains.remove(0);
+        }
+        kept_domains.push(Built {
+            schema: schema.clone(),
+            publisher,
+            mesh,
+            domain,
+            generation,
+            engine,
+            built: built.clone(),
+        });
+        Ok(built)
+    }
+    fn build(
         schema: &Schema,
         publisher: [u8; 32],
         mesh: MeshId,
@@ -273,6 +344,35 @@ mod tests {
             domain.readers(),
             Domain::new(&reordered, [9; 32], MeshId([1; 16]), DomainId([2; 16]))?.readers()
         );
+        Ok(())
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn equal_inputs_share_one_built_domain_and_any_changed_input_builds_another()
+    -> Result<(), Failure> {
+        let schema = Schema::parse(
+            r#"{"format":10,"application":"shared_build","version":1,"tables":[{"name":"items","class":"replayed","columns":[{"name":"title","type":"text"}],"primary_key":["id"]}]}"#,
+        )?;
+        let engine = rocky_core::EngineIdentity::current();
+        let build = |schema: &Schema, publisher, generation| {
+            Domain::at(
+                schema,
+                publisher,
+                MeshId([4; 16]),
+                DomainId([5; 16]),
+                generation,
+                engine,
+            )
+        };
+        let first = build(&schema, [6; 32], 1)?;
+        assert!(Arc::ptr_eq(&first, &build(&schema, [6; 32], 1)?));
+        assert!(!Arc::ptr_eq(&first, &build(&schema, [7; 32], 1)?));
+        assert!(!Arc::ptr_eq(&first, &build(&schema, [6; 32], 2)?));
+        let mut renamed = schema.clone();
+        renamed.application = "shared_build_renamed".into();
+        let other = build(&renamed, [6; 32], 1)?;
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_ne!(first.manifest().hash(), other.manifest().hash());
         Ok(())
     }
 

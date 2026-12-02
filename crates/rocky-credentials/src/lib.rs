@@ -29,7 +29,7 @@ mod membership;
 mod memo;
 mod migration;
 pub use membership::{MAX_MEMBERSHIP_NODES, MembershipLink, MembershipSet};
-pub use memo::{decoded_public_key, verify_signature};
+pub use memo::{decoded_public_key, sign_remembered, verify_signature};
 pub use migration::{MAX_MIGRATION_DESCRIPTOR_BYTES, SignedMigrationPublication};
 mod partition;
 mod peer;

@@ -350,7 +350,10 @@ impl<A: RowApplication> Inner<A> {
                 decided = Some((rank, outcome, violated));
             }
         }
-        Ok(decided.and_then(|(_, outcome, violated)| outcome.map(|outcome| (outcome, violated))))
+        match decided {
+            Some((_, outcome, violated)) => Ok(outcome.map(|outcome| (outcome, violated))),
+            None => self.checkpoint_listed_drop(transaction).await,
+        }
     }
 }
 

@@ -684,6 +684,77 @@ async fn replicas_at_one_seal_report_identical_outcomes() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn pruning_keeps_the_outcomes_of_peer_transactions() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let (a, _, _, late, kept) = tagged_before_a_seal_drops_one(&lineage, &dir).await;
+    let mut known = Vec::new();
+    for token in [late, kept] {
+        known.push((
+            token,
+            a.transaction_outcome(token).await.unwrap(),
+            a.transaction_violation(token).await.unwrap(),
+        ));
+    }
+    assert_eq!(known[0].1, sealed_drop());
+    assert!(known[0].2.is_some());
+    let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
+    for scope in [items, tag_scope] {
+        a.set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    insert(&a, "later", "row").await;
+    seal(&lineage, &a).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.blocked, Vec::new());
+    assert!(report.pruned > 0);
+    assert_eq!(
+        stored(
+            &a,
+            &format!(
+                "SELECT count(*) FROM secure_replayed WHERE txn IN(x'{}',x'{}')",
+                hex(&late),
+                hex(&kept)
+            )
+        )
+        .await,
+        vec![vec![SqlValue::Integer(0)]],
+        "pruning forgets the peer's replayed rows"
+    );
+    for (token, outcome, violation) in &known {
+        assert_eq!(
+            a.transaction_outcome(*token).await.unwrap(),
+            *outcome,
+            "a pruned peer transaction keeps its sealed outcome"
+        );
+        assert_eq!(a.transaction_violation(*token).await.unwrap(), *violation);
+    }
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DELETE FROM secure_kept_outcomes", ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.transaction_outcome(late).await.unwrap(),
+        known[0].1,
+        "the signed checkpoint still answers for a drop it lists"
+    );
+    assert_eq!(a.transaction_violation(late).await.unwrap(), known[0].2);
+    a.audit(items).await.unwrap();
+    a.audit(tag_scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_forged_drop_list_is_refused_on_import() {
     use crate::{SealedOutcome, SealedOutcomes, SealedTransaction};
     let lineage = linked();

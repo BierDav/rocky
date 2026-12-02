@@ -129,6 +129,42 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
+    pub(in crate::replica::replay) async fn checkpoint_listed_drop(
+        &self,
+        transaction: Commitment,
+    ) -> Result<Option<(TransactionOutcome, Option<String>)>, Error> {
+        for row in rows(&self.conn, "SELECT DISTINCT scope FROM secure_checkpoints").await? {
+            let [SqlValue::Integer(id)] = row.as_slice() else {
+                return Err(Error::Corrupt("checkpoint scope".into()));
+            };
+            let Some(signed) = self
+                .checkpoint_record(*id, true)
+                .await?
+                .and_then(|record| record.signed)
+                .filter(|signed| signed.statement.seal.is_some())
+            else {
+                continue;
+            };
+            if let Some(SealedOutcome::Dropped { reason, violation }) = signed
+                .statement
+                .outcomes
+                .listed
+                .into_iter()
+                .find(|listed| listed.transaction == transaction)
+                .map(|listed| listed.outcome)
+            {
+                return Ok(Some((
+                    TransactionOutcome::Dropped {
+                        reason,
+                        sealed: true,
+                    },
+                    violation,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     pub(in crate::replica) async fn keep_covered(
         &self,
         id: i64,
@@ -325,10 +361,6 @@ impl<A: RowApplication> Inner<A> {
         let Some(horizon) = self.replayed_prefix_horizon(scope, id).await? else {
             return Ok(0);
         };
-        let own = self
-            .node_author
-            .as_ref()
-            .map(|author| writer_value(author.writer));
         let mut after: Option<Order> = None;
         let mut forgotten = 0;
         loop {
@@ -356,14 +388,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
             for row in &page {
                 let (_, stamp) = order_of(row)?;
-                let [
-                    ..,
-                    author,
-                    _,
-                    SqlValue::Blob(hash),
-                    SqlValue::Blob(txn),
-                    dropped,
-                ] = row.as_slice()
+                let [.., SqlValue::Blob(hash), SqlValue::Blob(txn), dropped] = row.as_slice()
                 else {
                     return Err(corrupt());
                 };
@@ -382,14 +407,12 @@ impl<A: RowApplication> Inner<A> {
                 if !dropped_outcome_survives_in_base {
                     continue;
                 }
-                if own.as_ref() == Some(author) {
-                    self.conn
-                        .execute(
-                            "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
-                            [hash.clone()],
-                        )
-                        .await?;
-                }
+                self.conn
+                    .execute(
+                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                        [hash.clone()],
+                    )
+                    .await?;
                 self.conn
                     .execute("DELETE FROM secure_replayed WHERE hash=?", [hash.clone()])
                     .await?;

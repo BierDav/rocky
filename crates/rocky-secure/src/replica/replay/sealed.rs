@@ -423,8 +423,7 @@ impl<A: RowApplication> Inner<A> {
             after = page.last().map(Vec::as_slice).map(order_of).transpose()?;
         }
         if forgotten > 0 {
-            self.prune_kept_outcomes(super::rebuild::KEPT_OUTCOMES)
-                .await?;
+            self.prune_kept_outcomes(KEPT_OUTCOMES).await?;
         }
         Ok(forgotten)
     }

@@ -2018,7 +2018,7 @@ async fn compaction_realigns_unchanged_cascade_child_to_parent_seal() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied_after_rebootstrap() {
+async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
     let lineage = linked();
     let dir = Scratch::new().await;
     let local_key = PrivateKey::new();
@@ -2160,7 +2160,7 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
     follow_main(&lineage, &replica).await;
     let local_txn = rocky_core::Commitment::from([0x11; 32]);
     let peer_author = peer_key.public_key().as_bytes().to_vec();
-    let cap = 4096_i64;
+    let cap = crate::replica::replay::KEPT_OUTCOMES;
     {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         let own = inner.config.node.public_key().as_bytes().to_vec();

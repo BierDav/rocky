@@ -2,7 +2,7 @@ use super::*;
 
 const RED: &str = "INSERT INTO teams(name,cap,id) VALUES('red',2,#id)";
 
-fn split_records(
+pub(super) fn split_records(
     c: &Constrained,
     frames: Vec<EncryptedFrame>,
 ) -> (Vec<EncryptedFrame>, Vec<EncryptedFrame>) {
@@ -11,7 +11,7 @@ fn split_records(
         .partition(|frame| c.payload(frame).outcome().is_none())
 }
 
-fn position(frame: &EncryptedFrame) -> (u64, Option<rocky_core::WriterId>) {
+pub(super) fn position(frame: &EncryptedFrame) -> (u64, Option<rocky_core::WriterId>) {
     let header = &frame.operation_ref().unwrap().header;
     (
         header.timestamp,

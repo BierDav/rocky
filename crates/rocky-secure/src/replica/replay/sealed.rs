@@ -225,11 +225,12 @@ impl<A: RowApplication> Inner<A> {
         let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,1)",
+                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,?,1)",
                 bindings(vec![
                     SqlValue::Blob(hash.to_vec()),
                     SqlValue::Blob(transaction.to_vec()),
                     SqlValue::Integer(id),
+                    writer_value(author),
                     SqlValue::Integer(*clock),
                     SqlValue::Integer(*sequence),
                     dropped,
@@ -241,69 +242,64 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(in crate::replica) async fn cover_kept(
+    pub(crate) async fn cover_kept(
         &self,
         scope: ResourceScope,
         id: i64,
         statement: &CheckpointStatement,
     ) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("kept outcome".into());
-        let (Some(author), Some(seal)) = (
-            self.node_author.as_ref().map(|author| author.writer),
-            statement.seal,
-        ) else {
+        let Some(seal) = statement.seal else {
             return Ok(());
         };
         let Ok(seal) = self.graph_for(scope.domain)?.seal_by_id(seal) else {
             return Ok(());
         };
-        let Some(through) = seal
-            .statement
-            .frontier
-            .iter()
-            .find(|mark| mark.author == author)
-            .map(|mark| mark.sequence)
-        else {
-            return Ok(());
-        };
-        for row in collect_rows(
-            self.conn
-                .query(
-                    "SELECT hash,txn,clock,sequence FROM secure_kept_outcomes WHERE scope=? AND based=0 AND sealed=0 AND sequence<=?",
-                    [id, i64::try_from(through).map_err(|_| corrupt())?],
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [
-                SqlValue::Blob(hash),
-                SqlValue::Blob(txn),
-                SqlValue::Integer(clock),
-                SqlValue::Integer(sequence),
-            ] = row.as_slice()
-            else {
-                return Err(corrupt());
-            };
-            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-            let stamp = Stamp {
-                clock: stored_clock(*clock)?,
-                author,
-                sequence: *sequence as u64,
-            };
-            let listed = statement.outcomes.of(&stamp, &transaction);
-            let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
-            self.conn
-                .execute(
-                    "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1 WHERE hash=?",
-                    bindings(vec![
-                        dropped,
-                        SqlValue::Integer(sealed),
-                        violated,
-                        SqlValue::Blob(hash.clone()),
-                    ]),
-                )
-                .await?;
+        for mark in &seal.statement.frontier {
+            let through = i64::try_from(mark.sequence).map_err(|_| corrupt())?;
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT hash,txn,clock,sequence FROM secure_kept_outcomes WHERE scope=? AND author=? AND based=0 AND sealed=0 AND sequence<=?",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            writer_value(mark.author),
+                            SqlValue::Integer(through),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [
+                    SqlValue::Blob(hash),
+                    SqlValue::Blob(txn),
+                    SqlValue::Integer(clock),
+                    SqlValue::Integer(sequence),
+                ] = row.as_slice()
+                else {
+                    return Err(corrupt());
+                };
+                let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+                let stamp = Stamp {
+                    clock: stored_clock(*clock)?,
+                    author: mark.author,
+                    sequence: *sequence as u64,
+                };
+                let listed = statement.outcomes.of(&stamp, &transaction);
+                let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
+                self.conn
+                    .execute(
+                        "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1 WHERE hash=?",
+                        bindings(vec![
+                            dropped,
+                            SqlValue::Integer(sealed),
+                            violated,
+                            SqlValue::Blob(hash.clone()),
+                        ]),
+                    )
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -409,7 +405,7 @@ impl<A: RowApplication> Inner<A> {
                 }
                 self.conn
                     .execute(
-                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
                         [hash.clone()],
                     )
                     .await?;

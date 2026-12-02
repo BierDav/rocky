@@ -865,7 +865,7 @@ mod tests {
         let dropped = (0..u8::try_from(MAX_ITEMS).unwrap()).map(|index| Alert {
             kind: AlertKind::WriteDropped {
                 token: crate::TransactionToken::new([index; 32]),
-                node: node.clone(),
+                node,
                 reason: crate::DropReason::Schema,
             },
             since: None,

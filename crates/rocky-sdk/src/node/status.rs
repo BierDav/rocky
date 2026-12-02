@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::*;
+use crate::{bootstrap_intent::RecordedIntent, status::*};
 
 impl Node {
     pub(super) fn status_time(&self) -> Result<u64, Failure> {
@@ -194,7 +194,8 @@ impl Node {
         Ok(status)
     }
     pub(super) async fn observed_status(&self) -> Result<DatabaseStatus, Failure> {
-        self.refresh_admin_watch().await?;
+        let collects = self.collects().await;
+        self.refresh_admin_watch(collects).await?;
         let settings = self.settings.lock().await.clone();
         let generation = self.replica.generations().await?;
         let mut imports = Vec::new();
@@ -208,11 +209,12 @@ impl Node {
                 pages_complete: staging.map(|(_, _, complete)| complete),
             });
         }
-        let bootstrap_pending = self.bootstrap_intent.exists().await
-            || imports.iter().any(|scope| scope.checkpoint.is_some());
+        let recorded = self.bootstrap_intent.load_recorded().await?;
+        let bootstrap_pending =
+            recorded.is_some() || imports.iter().any(|scope| scope.checkpoint.is_some());
         let renewal_routes = settings.renewal_routes();
         let revision = *self.replica.observe_revision().borrow();
-        let mut blockers = self.blockers().await?;
+        let mut blockers = self.blockers_with(recorded.as_ref()).await?;
         blockers.extend(
             self.withheld_tables()
                 .await?
@@ -220,6 +222,7 @@ impl Node {
                 .map(|(_, blocker)| blocker),
         );
         blockers.sort();
+        let application = self.application(&settings).await?;
         let mut status = DatabaseStatus {
             token: String::new(),
             observed_at_epoch_millis: epoch_millis(),
@@ -270,10 +273,10 @@ impl Node {
                             manifest: HEXLOWER.encode(&pending.manifest),
                         }
                     }),
-                    application: self.application(&settings).await?,
-                    migration: self.migration(&settings).await?,
+                    application,
+                    migration: self.migration(&settings, application).await?,
                     waiting_for_issuer: !settings.issuer()
-                        && self.application(&settings).await? == crate::DeclaredSchema::Ahead,
+                        && application == crate::DeclaredSchema::Ahead,
                     engine: generation.engine.into(),
                     rebuilding: generation.plan.map(|plan| RebuildProgress {
                         schema: HEXLOWER.encode(&plan.schema),
@@ -283,7 +286,9 @@ impl Node {
                 partitions: self.partition_progress(&settings, &blockers).await?,
                 blockers,
                 bootstrap_pending,
-                bootstrap: self.bootstrap_progress().await?,
+                bootstrap: self
+                    .bootstrap_progress(recorded.as_ref().map(|recorded| &recorded.intent))
+                    .await?,
                 imports,
                 key_epochs: settings
                     .keys
@@ -311,7 +316,7 @@ impl Node {
                 alerts.sort();
                 alerts
             },
-            mesh: self.mesh_status().await?,
+            mesh: self.mesh_status(collects)?,
         };
         let mut token_status = status.clone();
         token_status.observed_at_epoch_millis = None;
@@ -387,6 +392,13 @@ impl Node {
         }
     }
     pub(crate) async fn blockers(&self) -> Result<Vec<rocky_core::Blocker>, Failure> {
+        let recorded = self.bootstrap_intent.load_recorded().await?;
+        self.blockers_with(recorded.as_ref()).await
+    }
+    async fn blockers_with(
+        &self,
+        recorded: Option<&RecordedIntent>,
+    ) -> Result<Vec<rocky_core::Blocker>, Failure> {
         use rocky_core::{Blocker, BlockerKind, ClearsBy, domain_label, scope_label};
         let mut blockers = self.replica.blockers().await?;
         for ((peer, scope), failure) in self
@@ -406,13 +418,16 @@ impl Node {
                 since: failure.since,
             });
         }
-        let file = &self.bootstrap_intent;
-        let Some(intent) = file.load().await? else {
+        let Some(RecordedIntent {
+            intent,
+            recorded_at_epoch_seconds,
+        }) = recorded
+        else {
             return Ok(blockers);
         };
-        let since = file.recorded_at_epoch_seconds().await;
+        let since = Some(*recorded_at_epoch_seconds);
         let registry = self.domain().registry();
-        for scope in self.bootstrap_pending(&intent).await.unwrap_or_default() {
+        for scope in self.bootstrap_pending(intent).await.unwrap_or_default() {
             blockers.push(Blocker {
                 scope: scope_label(&scope),
                 kind: BlockerKind::BootstrapMarker,

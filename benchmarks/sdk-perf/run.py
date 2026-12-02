@@ -65,6 +65,7 @@ MATRIX = (
     ('open', 'large'),
     ('sync', 'small'),
     ('bootstrap', 'large'),
+    ('bootstrap_tables', 'small'),
 )
 
 

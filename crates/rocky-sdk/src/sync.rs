@@ -204,6 +204,7 @@ pub(crate) async fn bootstrap(
     let mut pending = scopes.to_vec();
     let mut totals = expected.totals().to_vec();
     let mut planned = Vec::new();
+    let mut offerless = Vec::new();
     let mut tips_synced = false;
     for scope in scopes {
         let offer = async {
@@ -226,50 +227,60 @@ pub(crate) async fn bootstrap(
                 .into_iter()
                 .next()
                 .flatten();
-            let authoritative = match offer {
-                Some(_) => true,
-                None => {
-                    let held = planning.changed_scopes(replica, &[*scope]).await?;
-                    !held.refused.contains(scope) && !held.importing.contains(scope)
-                }
-            };
             first = Some(planning);
-            Ok(Some((offer, authoritative)))
+            Ok(Some(offer))
         }
         .await;
+        let offer = match offer {
+            Err(error) => {
+                transfer.request_failed(*scope, &error);
+                continue;
+            }
+            Ok(None) => continue,
+            Ok(Some(offer)) => offer,
+        };
+        if deferred(
+            replica,
+            upstream,
+            *scope,
+            offer.map(|(checkpoint, _)| checkpoint),
+        )
+        .await?
+        {
+            continue;
+        }
         match offer {
-            Err(error) => transfer.request_failed(*scope, &error),
-            Ok(None) => {}
-            Ok(Some((offer, authoritative))) => {
-                if deferred(
-                    replica,
-                    upstream,
-                    *scope,
-                    offer.map(|(checkpoint, _)| checkpoint),
-                )
-                .await?
-                {
-                    continue;
-                }
-                if let Some((checkpoint, _)) = offer
-                    && replica.import_failures(*scope, checkpoint).await?
-                        >= rocky_secure::IMPORT_ATTEMPTS
-                {
-                    pending.retain(|known| known != scope);
-                } else if let Some((checkpoint, rows)) = offer {
-                    let plan = Planned {
-                        scope: *scope,
-                        checkpoint,
-                        rows,
-                    };
-                    totals.retain(|old| old.scope != *scope);
-                    totals.push(plan.clone());
-                    planned.push(plan);
-                } else if authoritative
-                    && replica.rebootstrap_progress(*scope).await?.is_none()
+            Some((checkpoint, _))
+                if replica.import_failures(*scope, checkpoint).await?
+                    >= rocky_secure::IMPORT_ATTEMPTS =>
+            {
+                pending.retain(|known| known != scope);
+            }
+            Some((checkpoint, rows)) => {
+                let plan = Planned {
+                    scope: *scope,
+                    checkpoint,
+                    rows,
+                };
+                totals.retain(|old| old.scope != *scope);
+                totals.push(plan.clone());
+                planned.push(plan);
+            }
+            None => {
+                if replica.rebootstrap_progress(*scope).await?.is_none()
                     && !replica.holds_revoked_frames(*scope).await?
                 {
-                    pending.retain(|known| known != scope);
+                    offerless.push(*scope);
+                }
+            }
+        }
+    }
+    if !offerless.is_empty() {
+        match held_without_import(replica, upstream, &mut first, &offerless).await {
+            Ok(held) => pending.retain(|known| !held.contains(known)),
+            Err(error) => {
+                for scope in &offerless {
+                    transfer.request_failed(*scope, &error);
                 }
             }
         }
@@ -400,6 +411,27 @@ pub(crate) async fn bootstrap(
     }
     let (pending, expected) = settling.into_inner();
     Ok(pending.is_empty().then_some(expected))
+}
+async fn held_without_import(
+    replica: &EncryptedReplica<TypedRows>,
+    upstream: &Upstream<'_>,
+    first: &mut Option<NativeSession>,
+    scopes: &[ResourceScope],
+) -> Result<Vec<ResourceScope>, Failure> {
+    let mut planning = match first.take() {
+        Some(session) => session,
+        None => session(replica, upstream).await?,
+    };
+    if !planning.follows_same_tip(replica).await {
+        return Ok(Vec::new());
+    }
+    let exchange = planning.changed_scopes(replica, scopes).await?;
+    *first = Some(planning);
+    Ok(scopes
+        .iter()
+        .copied()
+        .filter(|scope| !exchange.refused.contains(scope) && !exchange.importing.contains(scope))
+        .collect())
 }
 async fn deferred(
     replica: &EncryptedReplica<TypedRows>,

@@ -649,6 +649,9 @@ impl Simulation {
                 crate::AlertKind::WriteDropped { node, reason, .. } => {
                     format!("{} write dropped ({reason:?})", name(node))
                 }
+                crate::AlertKind::HistoryNearLimit { hard_bytes } => {
+                    format!("history near {hard_bytes} bytes")
+                }
                 crate::AlertKind::AdminStale { identity, .. } => format!(
                     "{} stale",
                     self.identities.get(identity).map_or("?", String::as_str)

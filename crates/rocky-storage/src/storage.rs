@@ -53,7 +53,7 @@ pub enum Error {
     Incompatible(String),
     Corrupt(String),
     Durability(String),
-    Backpressure,
+    HistoryFull,
     Quota {
         resource: &'static str,
         limit: usize,
@@ -85,7 +85,7 @@ impl Error {
             Self::Incompatible(_) => "incompatible",
             Self::Corrupt(_) => "corrupt",
             Self::Durability(_) => "durability",
-            Self::Backpressure => "backpressure",
+            Self::HistoryFull => "history_full",
             Self::Quota { .. } => "quota",
             Self::TooLarge { .. } => "too_large",
             Self::Rejected(_) => "rejected",
@@ -105,7 +105,7 @@ impl Error {
             | Self::Blocked(_)
             | Self::Sql(crate::sql::SqlError::Denied) => FailureReason::Denial,
             Self::Incompatible(_) => FailureReason::UnsupportedGeneration,
-            Self::Quota { .. } | Self::TooLarge { .. } | Self::Backpressure => FailureReason::Quota,
+            Self::Quota { .. } | Self::TooLarge { .. } | Self::HistoryFull => FailureReason::Quota,
             Self::Corrupt(_) | Self::Rollback { .. } => FailureReason::Corruption,
             Self::Conflict => FailureReason::Conflict,
             Self::Closed => FailureReason::Closed,
@@ -120,7 +120,7 @@ impl Error {
                     source: sqlite::Error::Deadline
                 })
             )
-            || matches!(self, Self::Backpressure | Self::RetryExhausted)
+            || matches!(self, Self::HistoryFull | Self::RetryExhausted)
     }
 }
 impl std::fmt::Display for Error {
@@ -139,9 +139,10 @@ impl std::fmt::Display for Error {
             Self::TooLarge { limit, size, max } => {
                 write!(f, "{limit} holds at most {max} bytes; this one is {size}")
             }
-            Self::Backpressure => {
-                write!(f, "storage queue is full; retry when pending work finishes")
-            }
+            Self::HistoryFull => write!(
+                f,
+                "retained history reached its byte limit; a newer compacted checkpoint frees it"
+            ),
             Self::Conflict => write!(
                 f,
                 "the operation conflicts with a concurrent change or an earlier submission of the same identity; retry against the current state"

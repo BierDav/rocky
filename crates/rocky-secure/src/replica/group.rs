@@ -876,7 +876,7 @@ pub(super) fn shared(error: &Error) -> Error {
         Error::Conflict => Error::Conflict,
         Error::Blocked(blockers) => Error::Blocked(blockers.clone()),
         Error::Sql(error) => Error::Sql(error.clone()),
-        Error::Backpressure => Error::Backpressure,
+        Error::HistoryFull => Error::HistoryFull,
         Error::Quota { resource, limit } => Error::Quota {
             resource,
             limit: *limit,

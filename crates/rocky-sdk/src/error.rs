@@ -51,6 +51,10 @@ pub enum ErrorKind {
     },
     /// Storage is over its quota.
     Quota,
+    /// This device's retained history reached `RetentionLimits::hard_bytes`, so a retry fails until
+    /// space frees. An admin device must seal and publish a newer checkpoint, and this device frees
+    /// space once it installs that checkpoint or compacts.
+    HistoryFull,
     /// SQLite or Rocky refused a statement.
     Sql {
         /// The SQLite result code.
@@ -245,6 +249,7 @@ impl ErrorKind {
             Self::TimedOut => "timed_out",
             Self::TooLarge { .. } => "too_large",
             Self::Quota => "quota",
+            Self::HistoryFull => "history_full",
             Self::Sql { .. } => "sql",
             Self::Decode(_) => "decode",
             Self::Schema(_) => "invalid_schema",
@@ -421,6 +426,13 @@ impl Error {
         Self::new(
             ErrorKind::JoinUnfinished,
             "a join or link in this directory is unfinished: repeat it to resume",
+        )
+    }
+
+    pub(crate) fn history_full() -> Self {
+        Self::new(
+            ErrorKind::HistoryFull,
+            "this device's retained history reached RetentionLimits::hard_bytes: an admin device must seal and publish a newer checkpoint, and writes resume once this device installs it or compacts",
         )
     }
 

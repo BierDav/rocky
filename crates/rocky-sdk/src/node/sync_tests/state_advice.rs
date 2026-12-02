@@ -268,6 +268,115 @@ async fn a_failed_scope_does_not_skip_the_next_scope_on_the_same_link() -> Resul
         .await
 }
 
+fn tables(count: usize) -> Result<(Vec<String>, Schema), Failure> {
+    let names: Vec<String> = (0..count).map(|n| format!("table_{n}")).collect();
+    let mut schema: Value = serde_json::from_str(SCHEMA)?;
+    let table = schema["tables"][0].clone();
+    schema["tables"] = Value::Array(
+        names
+            .iter()
+            .map(|name| {
+                let mut table = table.clone();
+                table["name"] = json!(name);
+                table
+            })
+            .collect(),
+    );
+    Ok((names, Schema::parse(&schema.to_string())?))
+}
+
+#[tokio::test]
+async fn bootstrap_asks_for_the_frontiers_of_all_scopes_without_an_offer_in_one_request()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (names, schema) = tables(12)?;
+            let a = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
+            let b = enrolled_schema(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Read)),
+                &schema,
+            )
+            .await?;
+            let peer = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            b.bootstrap_intent.join(peer).await?;
+            let expected = b
+                .bootstrap_intent
+                .load()
+                .await?
+                .ok_or("the join records an intent")?;
+            let contact = b
+                .settings
+                .lock()
+                .await
+                .targets()
+                .into_iter()
+                .find(|(node, _)| *node == peer)
+                .ok_or("owner contact")?
+                .1;
+            let service = b.current().ok_or("service")?;
+            let upstream = Upstream {
+                link: b
+                    .request_link(&*service.transport, peer, &contact, false)
+                    .await?,
+                observations: &b.observations,
+                peer,
+                contacts: None,
+                refresh_control: true,
+                control_started: Default::default(),
+                renew_from: None,
+                keep: None,
+            };
+            let scopes = b.app_scopes();
+            assert_eq!(scopes.len(), names.len());
+            let sent = |family| {
+                upstream
+                    .link
+                    .traffic()
+                    .families
+                    .get(family)
+                    .copied()
+                    .unwrap_or_default()
+            };
+            let (offers, frontiers) = (sent("checkpoints"), sent("frontiers"));
+            let mut transfer = sync::Transfer::default();
+            let completed = sync::bootstrap(
+                &b.replica,
+                &upstream,
+                &scopes,
+                &b.bootstrap_intent,
+                expected,
+                &mut transfer,
+                None,
+            )
+            .await?;
+            assert!(transfer.failed.is_empty(), "{:?}", transfer.failed);
+            assert!(
+                completed.is_some(),
+                "empty tables the issuer holds need no import"
+            );
+            assert_eq!(
+                sent("checkpoints") - offers,
+                scopes.len(),
+                "every scope was asked for a checkpoint and got no offer"
+            );
+            assert_eq!(
+                sent("frontiers") - frontiers,
+                1,
+                "the scopes without an offer share one frontier request"
+            );
+            for node in [&a, &b] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+
 #[tokio::test]
 async fn many_changed_scopes_reconcile_with_a_channel_left_for_publication() -> Result<(), Failure>
 {
@@ -275,20 +384,7 @@ async fn many_changed_scopes_reconcile_with_a_channel_left_for_publication() -> 
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let names: Vec<String> = (0..6).map(|n| format!("table_{n}")).collect();
-            let mut schema: Value = serde_json::from_str(SCHEMA)?;
-            let table = schema["tables"][0].clone();
-            schema["tables"] = Value::Array(
-                names
-                    .iter()
-                    .map(|name| {
-                        let mut table = table.clone();
-                        table["name"] = json!(name);
-                        table
-                    })
-                    .collect(),
-            );
-            let schema = Schema::parse(&schema.to_string())?;
+            let (names, schema) = tables(6)?;
             let a = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
             let b = enrolled_schema(
                 &root.path().join("b"),

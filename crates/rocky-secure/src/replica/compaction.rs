@@ -1453,13 +1453,20 @@ impl<A: RowApplication> Inner<A> {
                     .map(|rows| replay::base_sets(rows).rows_summary())
             })
         };
-        if let Some((position, signed)) = base
-            && *position == through
-            && seal_rows().is_none_or(|summary| summary == signed.statement.rows)
-            && signed.statement.key_epoch() == Some(self.scope_key(scope)?.0)
-            && signed.statement.revocations == self.revocation_digest()?
-            && !signed.statement.empty_partition_off(target.seal)
-        {
+        let unchanged = match base {
+            Some((position, signed)) => {
+                *position == through
+                    && seal_rows().is_none_or(|summary| summary == signed.statement.rows)
+                    && signed.statement.key_epoch() == Some(self.scope_key(scope)?.0)
+                    && signed.statement.revocations == self.revocation_digest()?
+                    && !signed.statement.empty_partition_off(target.seal)
+            }
+            None => false,
+        };
+        let realigned = unchanged
+            && base.is_some_and(|(_, signed)| signed.statement.seal != Some(target.seal))
+            && self.trails_cascade_target(scope, id).await?;
+        if unchanged && !realigned {
             self.conn
                 .execute(
                     "DELETE FROM secure_seal_bounds WHERE scope=? AND depth<?",
@@ -1487,6 +1494,7 @@ impl<A: RowApplication> Inner<A> {
             None if base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) => {
                 return Ok(false);
             }
+            None if realigned => self.stored_images("secure_replayed_base", id, None).await?,
             None if collect_rows(
                 self.conn
                     .query(
@@ -2274,9 +2282,10 @@ impl<A: RowApplication> Inner<A> {
         history: &BTreeMap<i64, history_transition::PreparedHistory>,
     ) -> Result<(), Error> {
         if scopes.iter().any(|(scope, _)| self.replayed_scope(*scope)) {
+            let ordered = self.cascade_targets_first(scopes)?;
             self.cut_wal().await;
             transaction!(self, |inner| {
-                for &(scope, id) in scopes {
+                for &(scope, id) in &ordered {
                     if inner.importing(scope).await? {
                         return Err(Error::Conflict);
                     }

@@ -508,7 +508,7 @@ async fn status_verifies_revocations_outside_the_settings_lock() -> Result<(), F
     let directory = tempfile::tempdir()?;
     let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
     assert!(node.collects().await);
-    node.refresh_admin_watch().await?;
+    node.refresh_admin_watch(true).await?;
     node.observed_status().await?;
     node.health_report().await?;
     assert_eq!(node.verified_under_settings.load(Ordering::Relaxed), 0);

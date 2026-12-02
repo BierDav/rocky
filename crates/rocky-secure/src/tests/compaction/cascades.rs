@@ -2017,6 +2017,58 @@ async fn compaction_realigns_unchanged_cascade_child_to_parent_seal() {
     b.audit(card_scope).await.unwrap();
 }
 
+async fn card(replica: &Replica, key: &str, board: &str) {
+    identity_insert(
+        &session(replica).await,
+        "INSERT INTO cards(key,board) VALUES(?,?)",
+        vec![text(key), text(board)],
+    )
+    .await
+    .unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compaction_realigns_an_unchanged_parent_to_its_changed_childs_seal() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    board(&a, "b", "first").await;
+    card(&a, "c", "b").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let (boards, card_scope) = (lineage.scope("boards"), lineage.scope("cards"));
+
+    card(&a, "d", "b").await;
+    let second = seal(&lineage, &a).await.id().unwrap();
+    a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(a.scope_base_seal(card_scope).await, Some(second));
+    assert_eq!(
+        a.scope_base_seal(boards).await,
+        Some(second),
+        "a parent whose child moved to a newer seal is re-signed there, so a checkpoint-only peer can align both"
+    );
+
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    import_checkpoint(&lineage, &a, &b, &keys[1], card_scope).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], boards).await;
+    b.settle().await.unwrap();
+    assert!(!marked_for_rederive(&b).await);
+    assert_eq!(
+        cards(&b).await,
+        vec![
+            vec![text("c"), text("first")],
+            vec![text("d"), text("first")]
+        ]
+    );
+    b.audit(boards).await.unwrap();
+    b.audit(card_scope).await.unwrap();
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
     let lineage = linked();

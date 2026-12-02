@@ -466,6 +466,7 @@ async fn rows(
         planning.close().await?;
         return Err(Box::new(Unfinished));
     }
+    let awaiting = awaiting_listed_checkpoint(replica, scopes).await?;
     if !replica.tip_statements(None, 1).await?.is_empty() {
         let ordered: Vec<_> = replica
             .dependency_graph(scopes.to_vec(), |scope| *scope)
@@ -575,6 +576,20 @@ async fn rows(
             pending.push(run_node(index, node_scopes));
         }
     }
+    if !awaiting_listed_checkpoint(replica, scopes)
+        .await?
+        .is_subset(&awaiting)
+    {
+        let mut linked = match planning.take() {
+            Some(session) => session,
+            None => session(replica, upstream).await?,
+        };
+        if !linked.rebootstrap_scopes_at_seals(replica, scopes).await? {
+            linked.close().await?;
+            return Err(Box::new(Unfinished));
+        }
+        planning = Some(linked);
+    }
     if upstream.refresh_control {
         let mut placements = match planning.take() {
             Some(session) => session,
@@ -586,6 +601,19 @@ async fn rows(
         planning.close().await?;
     }
     Ok(())
+}
+async fn awaiting_listed_checkpoint(
+    replica: &EncryptedReplica<TypedRows>,
+    scopes: &[ResourceScope],
+) -> Result<std::collections::BTreeSet<ResourceScope>, Failure> {
+    let Some((domain, _)) = replica.followed_bookmark().await else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let mut awaiting = replica.awaiting_listed_checkpoint(domain).await?;
+    if !scopes.is_empty() {
+        awaiting.retain(|scope| scopes.contains(scope));
+    }
+    Ok(awaiting)
 }
 async fn rows_scope(
     replica: &EncryptedReplica<TypedRows>,

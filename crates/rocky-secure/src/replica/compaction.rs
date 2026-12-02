@@ -467,6 +467,10 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Some("a scope is being imported".into()));
             }
         }
+        let awaiting = self.awaiting_listed_checkpoint(domain).await?;
+        if scopes.iter().any(|(scope, _)| awaiting.contains(scope)) {
+            return Ok(Some("a scope waits for a listed checkpoint".into()));
+        }
         self.seal_coverage_waits(domain, seal, previous, scopes)
             .await
     }
@@ -1465,7 +1469,7 @@ impl<A: RowApplication> Inner<A> {
         };
         let realigned = unchanged
             && base.is_some_and(|(_, signed)| signed.statement.seal != Some(target.seal))
-            && self.trails_cascade_target(scope, id).await?;
+            && self.trails_linked_base(scope, id).await?;
         if unchanged && !realigned {
             self.conn
                 .execute(
@@ -2274,6 +2278,35 @@ impl<A: RowApplication> Inner<A> {
         Ok(self.seal_outcomes(id, seal).await?.is_some()
             && self.prepared_base(id, seal).await?.is_none())
     }
+    async fn realign_trailing_links(
+        &mut self,
+        scopes: &[(ResourceScope, i64)],
+        target: &Finalized,
+        seal: &SignedSeal,
+    ) -> Result<(), Error> {
+        let mut trailing: Vec<(ResourceScope, i64)> = scopes
+            .iter()
+            .copied()
+            .filter(|(scope, _)| self.replayed_scope(*scope))
+            .collect();
+        loop {
+            let mut realigned = false;
+            let mut still = Vec::with_capacity(trailing.len());
+            for (scope, id) in trailing {
+                if self.trails_linked_base(scope, id).await?
+                    && self.compact_scope(scope, id, target, seal, None).await?
+                {
+                    realigned = true;
+                } else {
+                    still.push((scope, id));
+                }
+            }
+            if !realigned {
+                return Ok(());
+            }
+            trailing = still;
+        }
+    }
     async fn publish_compaction(
         &mut self,
         domain: Scope,
@@ -2295,6 +2328,7 @@ impl<A: RowApplication> Inner<A> {
                         .await?;
                     inner.fault(checkpoint::Stage::Compact)?;
                 }
+                inner.realign_trailing_links(&ordered, target, seal).await?;
                 inner.mark_compacted(domain, target.depth).await
             })?;
             for &(_, id) in scopes {

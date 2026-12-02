@@ -203,25 +203,46 @@ impl EncryptedFrame {
             .map(|operation| &**operation)
             .ok_or_else(|| Error::Corrupt("decoded frame".into()))
     }
-    fn verified_operation(&self) -> Result<Operation<Extensions>, Error> {
-        let digest = Hash::new(
+    fn signed_by_this_node(&self, header: Header<Extensions>, body: Body) {
+        let consistent = header.version == 1
+            && header.payload_hash == Some(body.hash())
+            && header.payload_size == body.size()
+            && body.size() > 0
+            && header.backlink.is_some() == (header.seq_num > 0);
+        if !consistent || check_header(&header).is_err() {
+            return;
+        }
+        let operation = Operation {
+            hash: Hash::new(&self.header),
+            header,
+            body: Some(body),
+        };
+        let digest = self.digest();
+        remember_verified(digest);
+        remember_decoded(digest, &operation);
+        let _ = self.decoded.set(Box::new(operation));
+    }
+    fn digest(&self) -> Hash {
+        Hash::new(
             [
                 &(self.header.len() as u64).to_le_bytes()[..],
                 &self.header,
                 &self.body,
             ]
             .concat(),
-        );
-        let decoded = || DECODED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(operation) = decoded().get(&digest) {
+        )
+    }
+    fn verified_operation(&self) -> Result<Operation<Extensions>, Error> {
+        let digest = self.digest();
+        if let Some(operation) = DECODED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+        {
             return Ok(operation.clone());
         }
         let operation = self.decode_operation(digest)?;
-        let mut decoded = decoded();
-        if decoded.len() >= DECODED_FRAMES {
-            decoded.clear();
-        }
-        decoded.insert(digest, operation.clone());
+        remember_decoded(digest, &operation);
         Ok(operation)
     }
     fn decode_operation(&self, digest: Hash) -> Result<Operation<Extensions>, Error> {
@@ -232,20 +253,34 @@ impl EncryptedFrame {
             header,
             body: Some(Body::new(&self.body)),
         };
-        let verified = || VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        if !verified().contains(&digest) {
+        let verified = VERIFIED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&digest);
+        if !verified {
             #[cfg(test)]
             SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
             validate_operation(&operation)
                 .map_err(|_| denied("invalid operation signature or payload"))?;
-            let mut verified = verified();
-            if verified.len() >= VERIFIED_FRAMES {
-                verified.clear();
-            }
-            verified.insert(digest);
+            remember_verified(digest);
         }
         Ok(operation)
     }
+}
+
+fn remember_verified(digest: Hash) {
+    let mut verified = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if verified.len() >= VERIFIED_FRAMES {
+        verified.clear();
+    }
+    verified.insert(digest);
+}
+fn remember_decoded(digest: Hash, operation: &Operation<Extensions>) {
+    let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
+    if decoded.len() >= DECODED_FRAMES {
+        decoded.clear();
+    }
+    decoded.insert(digest, operation.clone());
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -389,6 +424,7 @@ pub(crate) fn author(key: &PrivateKey, draft: FrameDraft<'_>) -> Result<Encrypte
     header.sign(key);
     let frame = EncryptedFrame::bare(header.to_bytes(), bytes).with_chain(chain);
     frame.to_bytes()?;
+    frame.signed_by_this_node(header, body);
     Ok(frame)
 }
 
@@ -706,6 +742,26 @@ impl EncryptedPackage {
 mod tests {
     use super::*;
 
+    fn extensions(chain: Commitment) -> Extensions {
+        Extensions {
+            tip: rocky_core::TipId([1; 32]),
+            scope: ResourceScope {
+                domain: rocky_core::Scope {
+                    mesh: rocky_core::MeshId([1; 16]),
+                    app: rocky_core::AppId([2; 16]),
+                    domain: rocky_core::DomainId([3; 16]),
+                },
+                encryption: [4; 32],
+                table: [5; 32],
+            },
+            generation: rocky_core::KeyEpoch::new(1, &[6; 32]),
+            chain,
+            authored: true,
+            author_sequence: 1,
+            row_format: ROW_FORMAT,
+            births: vec![],
+        }
+    }
     fn signed_frame(body: &[u8]) -> EncryptedFrame {
         let key = PrivateKey::from_bytes(&[82; 32]);
         let mut header = Header {
@@ -718,24 +774,7 @@ mod tests {
             seq_num: 0,
             backlink: None,
             previous: vec![],
-            extensions: Extensions {
-                tip: rocky_core::TipId([1; 32]),
-                scope: ResourceScope {
-                    domain: rocky_core::Scope {
-                        mesh: rocky_core::MeshId([1; 16]),
-                        app: rocky_core::AppId([2; 16]),
-                        domain: rocky_core::DomainId([3; 16]),
-                    },
-                    encryption: [4; 32],
-                    table: [5; 32],
-                },
-                generation: rocky_core::KeyEpoch::new(1, &[6; 32]),
-                chain: [7; 32],
-                authored: true,
-                author_sequence: 1,
-                row_format: ROW_FORMAT,
-                births: vec![],
-            },
+            extensions: extensions([7; 32]),
         };
         header.sign(&key);
         EncryptedFrame::bare(header.to_bytes(), body.to_vec())
@@ -765,5 +804,42 @@ mod tests {
         altered.body = b"altered payload".to_vec();
         assert!(altered.operation_ref().is_err());
         assert_eq!(checks(), before + 2, "changed bytes are verified again");
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_frame_this_node_signs_is_not_verified_again() {
+        let fixture = crate::tests::Fixture::new();
+        let node = PrivateKey::from_bytes(&[83; 32]);
+        let chain = Chain::new(fixture.credentials(&node, fixture.full())).unwrap();
+        let signed = |log| {
+            author(
+                &node,
+                FrameDraft {
+                    extensions: extensions(chain.digest()),
+                    chain: chain.clone(),
+                    encryption_key: &[11; 32],
+                    log,
+                    previous: vec![],
+                    partition: None,
+                    plaintext: b"authored payload",
+                },
+            )
+            .unwrap()
+        };
+        let before = checks();
+        let frame = signed((0, None, 1));
+        let operation = frame.operation_ref().unwrap();
+        assert_eq!(checks(), before, "the signer knows its own signature");
+        let stored = EncryptedFrame::bare(frame.header.clone(), frame.body.clone());
+        let decoded = stored.decode_operation(stored.digest()).unwrap();
+        validate_operation(&decoded).unwrap();
+        assert_eq!(decoded.hash, operation.hash);
+        assert_eq!(decoded.header.to_bytes(), operation.header.to_bytes());
+        assert_eq!(decoded.body, operation.body);
+        let missing_backlink = signed((1, None, 1));
+        assert!(
+            missing_backlink.operation_ref().is_err(),
+            "a header p2panda refuses is still refused"
+        );
     }
 }

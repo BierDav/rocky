@@ -75,7 +75,7 @@ async fn unsupported_checkpoint_formats_refuse_before_writes() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unsupported_replica_formats_refuse_before_writes() {
     let (f, _template, source, node) = format_template().await;
-    for version in (0..72).chain([73]) {
+    for version in (0..73).chain([74]) {
         let directory = Scratch::new().await;
         let path = directory.path().join("replica.sqlite");
         rocky_platform::fs::copy(&source, &path).unwrap();
@@ -114,6 +114,56 @@ async fn unsupported_replica_formats_refuse_before_writes() {
         );
         assert_eq!(rocky_platform::fs::read(&path).unwrap(), before);
     }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_v72_replica_with_authorless_kept_outcomes_is_incompatible_before_writes() {
+    let (f, _template, source, node) = format_template().await;
+    let directory = Scratch::new().await;
+    let path = directory.path().join("replica.sqlite");
+    rocky_platform::fs::copy(&source, &path).unwrap();
+    let replica = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .unwrap();
+    {
+        let mut inner = replica.inner.lock(crate::replica::Class::Background).await;
+        for statement in [
+            "DROP TABLE secure_kept_outcomes",
+            "CREATE TABLE secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID",
+            "CREATE INDEX secure_kept_outcomes_txn ON secure_kept_outcomes(txn)",
+        ] {
+            inner.conn.execute(statement, ()).await.unwrap();
+        }
+        inner
+            .conn
+            .execute(
+                "UPDATE secure_metadata SET identity=?",
+                [encode(&(
+                    "rocky.encrypted-replica.v72",
+                    rocky_credentials::genesis_tip(f.app().definition().hash()),
+                    node.public_key(),
+                ))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        inner.flush().unwrap();
+    }
+    drop(replica);
+    let before = rocky_platform::fs::read(&path).unwrap();
+    let checked = crate::check_replica_format(&path).await;
+    assert!(
+        matches!(&checked, Err(Error::Incompatible(reason)) if reason == "unsupported encrypted replica format"),
+        "{checked:?}"
+    );
+    let opened = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .err();
+    assert!(
+        matches!(&opened, Some(Error::Incompatible(reason)) if reason == "unsupported encrypted replica format"),
+        "{opened:?}"
+    );
+    assert_eq!(rocky_platform::fs::read(&path).unwrap(), before);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -445,7 +495,7 @@ async fn a_parent_checkpoint_binding_is_refused_even_with_the_same_version_label
 fn pinned_persisted_and_wire_formats() {
     assert_eq!(
         crate::replica::generation::FILE_IDENTITY,
-        "rocky.encrypted-replica.v72"
+        "rocky.encrypted-replica.v73"
     );
     assert_eq!(crate::wire::ROW_FORMAT, 21);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 22);

@@ -517,6 +517,59 @@ async fn pruning_needs_a_verified_checkpoint_acknowledgments_and_custody() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_solo_replica_prunes_when_its_policy_asks_for_no_other_copy() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("solo.db");
+    let key = PrivateKey::new();
+    let (solo, _) = open(&f, &path, &key).await;
+    for index in 0..20 {
+        solo.author_buffered(handle(index), insert(&f, index, "new"), vec![])
+            .await
+            .unwrap();
+    }
+    compacted(&f, &solo).await;
+    assert_eq!(RetentionPolicy::default().copies, 1);
+    solo.set_retention_policy(f.public, RetentionPolicy::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            solo.prune(f.public).await.unwrap(),
+            PruneReport {
+                pruned: 0,
+                blocked: Some(PruneBlock::SoleCopy { .. })
+            }
+        ),
+        "the default policy keeps every operation on a replica nobody acknowledged"
+    );
+    let no_other_copy = RetentionPolicy {
+        copies: 0,
+        ..RetentionPolicy::default()
+    };
+    solo.set_retention_policy(f.public, no_other_copy)
+        .await
+        .unwrap();
+    assert_eq!(
+        solo.prune(f.public).await.unwrap(),
+        PruneReport {
+            pruned: 20,
+            blocked: None
+        },
+        "an explicit zero-copy policy prunes without custody evidence"
+    );
+    assert_eq!(
+        count(&solo, "SELECT COUNT(*) FROM secure_operations").await,
+        0
+    );
+    solo.audit(f.public).await.unwrap();
+    drop(solo);
+    let solo = open(&f, &path, &key).await.0;
+    solo.audit(f.public).await.unwrap();
+    assert_eq!(all_rows(&f, &solo).await.len(), 20);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn late_frames_and_retried_handles_from_before_the_pruned_prefix_do_nothing() {
     let f = Fixture::new();
     let dir = Scratch::new().await;

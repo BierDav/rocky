@@ -27,7 +27,8 @@ const REPLAYED_UNSEALED_INDEX: &str =
 const REPLAYED_CLOCK_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_clock ON secure_replayed(clock)";
 const REPLAYED_AUTHOR_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_replayed_author ON secure_replayed(scope,era,author,sequence,clock)";
-const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
+pub(crate) const KEPT_OUTCOMES: i64 = 4096;
+const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
 const REPLAYED_REDERIVE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS secure_replayed_rederive(scope INTEGER PRIMARY KEY)";
 const REPLAYED_STUCK_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed_stuck(id INTEGER PRIMARY KEY CHECK(id=1),inputs BLOB NOT NULL,violation TEXT NOT NULL)";
@@ -350,7 +351,10 @@ impl<A: RowApplication> Inner<A> {
                 decided = Some((rank, outcome, violated));
             }
         }
-        Ok(decided.and_then(|(_, outcome, violated)| outcome.map(|outcome| (outcome, violated))))
+        match decided {
+            Some((_, outcome, violated)) => Ok(outcome.map(|outcome| (outcome, violated))),
+            None => self.checkpoint_listed_drop(transaction).await,
+        }
     }
 }
 

@@ -27,10 +27,9 @@ impl Node {
         Box::pin(registry::read(&self.replica, self.domain().registry())).await
     }
     pub(crate) async fn imported_registry(&self, settings: &Settings) -> Result<Registry, Failure> {
-        let file = &self.bootstrap_intent;
-        if let Some(intent) = file.load().await?
+        if let Some(recorded) = self.bootstrap_intent.load_recorded().await?
             && self
-                .bootstrap_pending(&intent)
+                .bootstrap_pending(&recorded.intent)
                 .await
                 .unwrap_or_default()
                 .contains(&self.domain().registry())
@@ -38,7 +37,7 @@ impl Node {
             return Err(self.registry_waits_on(
                 rocky_core::BlockerKind::BootstrapMarker,
                 rocky_core::ClearsBy::Admin,
-                file.recorded_at_epoch_seconds().await,
+                Some(recorded.recorded_at_epoch_seconds),
             ));
         }
         self.registry(settings).await

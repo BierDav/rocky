@@ -277,8 +277,8 @@ impl Node {
             .map(|kind| Alert { kind, since: None })
             .collect())
     }
-    pub(super) async fn refresh_admin_watch(&self) -> Result<(), Failure> {
-        let registry = if self.collects().await {
+    pub(super) async fn refresh_admin_watch(&self, collects: bool) -> Result<(), Failure> {
+        let registry = if collects {
             let Some(registry) = self
                 .readable_registry(&*self.settings_snapshot().await)
                 .await?
@@ -442,7 +442,7 @@ impl Node {
             .deadline(time)
     }
     pub(super) async fn collects(&self) -> bool {
-        self.settings.lock().await.admin_links().is_some()
+        self.settings_snapshot().await.admin_links().is_some()
     }
     fn proves_collector(
         &self,
@@ -474,7 +474,7 @@ impl Node {
             .is_ok())
     }
     pub(super) async fn health_report(&self) -> Result<HealthReport, Failure> {
-        self.refresh_admin_watch().await?;
+        self.refresh_admin_watch(self.collects().await).await?;
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for blocker in self.blockers().await? {
             let kind = serde_json::to_value(&blocker.kind)?["type"]
@@ -809,8 +809,8 @@ impl Node {
     fn silent(&self, received: u64, time: u64) -> bool {
         time.saturating_sub(received) >= SILENT_AFTER.as_secs()
     }
-    pub(super) async fn mesh_status(&self) -> Result<Option<Vec<MeshDevice>>, Failure> {
-        if !self.collects().await {
+    pub(super) fn mesh_status(&self, collects: bool) -> Result<Option<Vec<MeshDevice>>, Failure> {
+        if !collects {
             return Ok(None);
         }
         let time = self.status_time()?;

@@ -97,6 +97,11 @@ pub(crate) enum Finished {
     AwaitingInviter,
 }
 
+pub(crate) struct RecordedIntent {
+    pub(crate) intent: BootstrapIntent,
+    pub(crate) recorded_at_epoch_seconds: u64,
+}
+
 pub(crate) struct BootstrapIntentFile {
     directory: PathBuf,
     database: PathBuf,
@@ -122,7 +127,13 @@ impl BootstrapIntentFile {
         })
     }
     async fn load_unlocked(&self) -> Result<Option<BootstrapIntent>, Failure> {
-        let Some((bytes, _)) = self.read_raw().await? else {
+        Ok(self
+            .load_recorded_unlocked()
+            .await?
+            .map(|recorded| recorded.intent))
+    }
+    async fn load_recorded_unlocked(&self) -> Result<Option<RecordedIntent>, Failure> {
+        let Some((bytes, recorded_at_epoch_seconds)) = self.read_raw().await? else {
             return Ok(None);
         };
         let intent: BootstrapIntent = serde_json::from_slice(&bytes)
@@ -130,7 +141,10 @@ impl BootstrapIntentFile {
         if intent.version != BOOTSTRAP_INTENT_VERSION {
             return Err("unsupported bootstrap intent version; reinstall the domain".into());
         }
-        Ok(Some(intent))
+        Ok(Some(RecordedIntent {
+            intent,
+            recorded_at_epoch_seconds,
+        }))
     }
     async fn save_unlocked(&self, intent: &BootstrapIntent) -> Result<(), Failure> {
         let bytes = serde_json::to_vec(intent)?;
@@ -196,17 +210,13 @@ impl BootstrapIntentFile {
         let _guard = self.locked().await;
         self.read_raw().await.ok().flatten().is_some()
     }
-    pub(crate) async fn recorded_at_epoch_seconds(&self) -> Option<u64> {
-        let _guard = self.locked().await;
-        self.read_raw()
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, updated_at)| updated_at)
-    }
     pub(crate) async fn load(&self) -> Result<Option<BootstrapIntent>, Failure> {
         let _guard = self.locked().await;
         self.load_unlocked().await
+    }
+    pub(crate) async fn load_recorded(&self) -> Result<Option<RecordedIntent>, Failure> {
+        let _guard = self.locked().await;
+        self.load_recorded_unlocked().await
     }
     pub(crate) async fn request_checkpoint_import(&self) -> Result<(), Failure> {
         self.update(BootstrapIntent::regranted).await

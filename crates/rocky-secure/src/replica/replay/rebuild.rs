@@ -990,6 +990,62 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
         }
     }
+    pub(in crate::replica) async fn trails_cascade_target(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<bool, Error> {
+        let own = self.base_path_index(scope.domain, id).await?;
+        for linked in self.linked_resource_scopes(scope)? {
+            if !self.cascades_by_reusable_key(scope, linked) {
+                continue;
+            }
+            let Some(linked_id) = self.find_scope_id(linked).await? else {
+                continue;
+            };
+            if self.base_path_index(linked.domain, linked_id).await? > own {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(in crate::replica) fn cascade_targets_first(
+        &self,
+        scopes: &[(ResourceScope, i64)],
+    ) -> Result<Vec<(ResourceScope, i64)>, Error> {
+        let present: BTreeSet<ResourceScope> = scopes.iter().map(|(scope, _)| *scope).collect();
+        let mut targets = BTreeMap::new();
+        for (scope, _) in scopes {
+            let cascaded: BTreeSet<ResourceScope> = self
+                .linked_resource_scopes(*scope)?
+                .into_iter()
+                .filter(|linked| {
+                    linked != scope
+                        && present.contains(linked)
+                        && self.cascades_by_reusable_key(*scope, *linked)
+                })
+                .collect();
+            targets.insert(*scope, cascaded);
+        }
+        let mut ordered: Vec<(ResourceScope, i64)> = Vec::with_capacity(scopes.len());
+        let mut placed = BTreeSet::new();
+        let mut pending = scopes.to_vec();
+        while !pending.is_empty() {
+            let (ready, waiting): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(scope, _)| {
+                targets
+                    .get(scope)
+                    .is_none_or(|cascaded| cascaded.is_subset(&placed))
+            });
+            if ready.is_empty() {
+                ordered.extend(waiting);
+                break;
+            }
+            placed.extend(ready.iter().map(|(scope, _)| *scope));
+            ordered.extend(ready);
+            pending = waiting;
+        }
+        Ok(ordered)
+    }
     pub(in crate::replica) async fn prune_shadowed_outcomes(
         &self,
         id: Option<i64>,
@@ -1622,6 +1678,13 @@ impl<A: RowApplication> Inner<A> {
             let operation = frame.operation()?;
             if !self.visible_in_workspace(&operation)? {
                 continue;
+            }
+            let extension = &operation.header.extensions;
+            if self
+                .opening_key(extension.scope, extension.generation)
+                .is_none()
+            {
+                return Err(Error::Rejected(KEY_WAITS.into()));
             }
             let payload = self.row_payload(&frame)?;
             let (Some(_), Some(membership)) = (payload.intent(), payload.membership()) else {

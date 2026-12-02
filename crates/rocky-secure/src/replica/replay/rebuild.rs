@@ -930,6 +930,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         scope: ResourceScope,
         id: i64,
+        incoming_seal: Option<Commitment>,
     ) -> Result<(), Error> {
         let Some(table) = self
             .workspace
@@ -944,7 +945,10 @@ impl<A: RowApplication> Inner<A> {
             self.mark_rederive(Some(id)).await?;
             return Ok(());
         }
-        let based_at = self.base_path_index(scope.domain, id).await?;
+        let based_at = match incoming_seal {
+            Some(seal) => self.path_index(scope.domain, seal)?,
+            None => None,
+        };
         for linked in self.linked_resource_scopes(scope)? {
             let Some(linked_id) = self.find_scope_id(linked).await? else {
                 continue;

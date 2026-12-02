@@ -279,3 +279,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .collect())
     }
 }
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn withholds_era_zero_outcomes_for_test(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let id = inner
+            .find_scope_id(scope)
+            .await?
+            .ok_or_else(|| Error::Corrupt("scope is not held".into()))?;
+        inner.base_outside_seal(scope.domain, id, None).await
+    }
+}

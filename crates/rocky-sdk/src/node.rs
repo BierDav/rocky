@@ -235,9 +235,17 @@ impl PublicationPace {
             .map(|last| last + self.window)
             .filter(|due| *due > now)
     }
-    async fn start(&mut self) {
+    async fn start<P: Future<Output = ()>>(&mut self, passes: &mut stream::FuturesUnordered<P>) {
         if let Some(due) = self.wait_until(rocky_platform::time::Instant::now()) {
-            rocky_platform::time::sleep_until(due).await;
+            let window = rocky_platform::time::sleep_until(due);
+            tokio::pin!(window);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut window => break,
+                    Some(()) = passes.next(), if !passes.is_empty() => {}
+                }
+            }
         }
         self.last = Some(rocky_platform::time::Instant::now());
     }
@@ -2591,6 +2599,26 @@ mod publication_pace_tests {
     use super::PublicationPace;
     use rocky_platform::time::Instant;
     use std::time::Duration;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_in_flight_keeps_running_while_a_burst_waits_out_the_window() {
+        let window = Duration::from_millis(20);
+        let mut pace = PublicationPace::new(window);
+        let mut idle = futures_util::stream::FuturesUnordered::<std::future::Ready<()>>::new();
+        pace.start(&mut idle).await;
+        let burst = Instant::now();
+        let ran = std::cell::Cell::new(None);
+        let mut passes = futures_util::stream::FuturesUnordered::new();
+        passes.push(async { ran.set(Some(Instant::now())) });
+        pace.start(&mut passes).await;
+        assert_eq!(
+            ran.get(),
+            Some(burst),
+            "a pass in flight stalled until the window ended, so a replica lock handed to it stayed taken"
+        );
+        assert_eq!(Instant::now(), burst + window);
+    }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_lone_change_publishes_at_once_and_a_burst_waits_out_the_window() {

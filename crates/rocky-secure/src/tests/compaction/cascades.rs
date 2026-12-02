@@ -1898,3 +1898,48 @@ async fn a_parent_checkpoint_past_its_childs_seal_rederives_a_child_its_recreate
     b.audit(boards).await.unwrap();
     b.audit(card_scope).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compaction_realigns_unchanged_cascade_child_to_parent_seal() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    board(&a, "b", "first").await;
+    identity_insert(
+        &session(&a).await,
+        "INSERT INTO cards(key,board) VALUES(?,?)",
+        vec![text("c"), text("b")],
+    )
+    .await
+    .unwrap();
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let (boards, card_scope) = (lineage.scope("boards"), lineage.scope("cards"));
+    import_checkpoint(&lineage, &a, &b, &keys[1], boards).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], card_scope).await;
+    assert_eq!(cards(&b).await, vec![vec![text("c"), text("first")]]);
+
+    session(&a)
+        .await
+        .run("UPDATE boards SET title='second' WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+
+    import_checkpoint(&lineage, &a, &b, &keys[1], boards).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], card_scope).await;
+    b.settle().await.unwrap();
+    assert!(!marked_for_rederive(&b).await);
+    assert_eq!(cards(&b).await, vec![vec![text("c"), text("second")]]);
+    b.audit(boards).await.unwrap();
+    b.audit(card_scope).await.unwrap();
+}

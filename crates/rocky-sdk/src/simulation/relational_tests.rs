@@ -94,6 +94,7 @@ async fn replays_identically(seed: u64, scenario: Scenario) -> Result<(), Failur
     let first = simulate(seed, scenario, plan(seed, scenario)).await?;
     let second = simulate(seed, scenario, plan(seed, scenario)).await?;
     assert!(!first.states.is_empty());
+    assert!(failure(&first).is_none(), "{}", first.dump());
     assert_eq!(first.dump(), second.dump());
     assert_eq!(first.coverage, second.coverage);
     assert_eq!(first.states, second.states, "seed {seed}");

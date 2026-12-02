@@ -1013,6 +1013,12 @@ impl<A: RowApplication> Inner<A> {
                 self.conn.execute("SAVEPOINT replay_checked", ()).await?;
                 let result = async {
                     let unaligned = Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
+                    if !unaligned.is_empty() {
+                        return Ok(Ok(Replayed {
+                            withheld: Vec::new(),
+                            unaligned,
+                        }));
+                    }
                     if let Some(broken) = self.broken_reference(None).await? {
                         return Ok(Err(broken));
                     }
@@ -1076,7 +1082,9 @@ impl<A: RowApplication> Inner<A> {
                 None => unaligned.extend(component.iter().map(|(id, _)| *id)),
             }
         }
-        scopes.retain(|(id, _)| !unaligned.contains(id));
+        if !unaligned.is_empty() {
+            return Ok(unaligned);
+        }
         let mut members = Vec::new();
         let mut bounds = BTreeMap::new();
         let mut restored = Vec::new();
@@ -1176,7 +1184,7 @@ impl<A: RowApplication> Inner<A> {
         for (id, bound) in bounds {
             self.seal_replayed(id, bound).await?;
         }
-        Ok(unaligned)
+        Ok(BTreeSet::new())
     }
 
     async fn linked_components(
@@ -1264,7 +1272,7 @@ impl<A: RowApplication> Inner<A> {
             );
         }
         let mut pinned = BTreeSet::new();
-        while plans.values().any(|plan| !plan.scanned.members.is_empty()) {
+        loop {
             let movable: Vec<&Planned> = plans
                 .iter()
                 .filter(|(id, _)| !pinned.contains(*id))
@@ -1294,18 +1302,45 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         for id in &pinned {
-            let base = plans.get(id).ok_or_else(corrupt)?.start.end;
+            let ahead = plans.get(id).ok_or_else(corrupt)?;
+            let base = ahead.start.end;
             let seal = base
                 .checked_sub(1)
                 .and_then(|index| path.get(index))
                 .ok_or_else(corrupt)?;
             for behind in plans.values().filter(|plan| plan.start.end < base) {
-                if self.covers_any(&behind.scanned.members, seal).await? {
+                let stale_cascade = !behind.start.empty()
+                    && self.cascades_by_reusable_key(behind.inputs.scope, ahead.inputs.scope);
+                if stale_cascade || self.covers_any(&behind.scanned.members, seal).await? {
                     return Ok(None);
                 }
             }
         }
         Ok(Some(plans.into_iter().collect()))
+    }
+
+    fn cascades_by_reusable_key(&self, child: ResourceScope, parent: ResourceScope) -> bool {
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return false;
+        };
+        let schema = typed.rows.schema();
+        let table = |scope| {
+            typed
+                .by_scope(scope)
+                .and_then(|projected| schema.table(&projected.table.sql_name))
+        };
+        let (Some(child), Some(parent)) = (table(child), table(parent)) else {
+            return false;
+        };
+        child.foreign_keys.iter().any(|key| {
+            key.table.eq_ignore_ascii_case(&parent.sql_name)
+                && key.acts_on_delete()
+                && !(parent.generated_id()
+                    && key
+                        .references
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(rocky_core::GENERATED_ID)))
+        })
     }
 
     async fn common_cut(&self, plans: &[&Planned], path: &[SignedSeal]) -> Result<usize, Error> {

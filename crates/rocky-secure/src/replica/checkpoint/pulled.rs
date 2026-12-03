@@ -185,7 +185,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             && staging.sets.tombstones == statement.tombstones
             && staging.sets.creations_summary() == statement.creations;
         let refused = match matches {
-            true => match inner.verify_pulled_statement(&staging.signed).await {
+            true => match inner.verify_pulled_statement(id, &staging.signed).await {
                 Ok(()) => None,
                 Err(error) if refusal(&error) => Some(error),
                 Err(error) => return Err(error),
@@ -311,7 +311,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(PulledRecord { signed, sets }))
     }
-    async fn verify_pulled_statement(&self, signed: &SignedCheckpoint) -> Result<(), Error> {
+    async fn verify_pulled_statement(
+        &self,
+        id: i64,
+        signed: &SignedCheckpoint,
+    ) -> Result<(), Error> {
         self.verify_import_statement(signed).await?;
         let statement = &signed.statement;
         let sealed = statement
@@ -325,7 +329,7 @@ impl<A: RowApplication> Inner<A> {
         if seal.statement.scope != statement.scope.domain || seal.statement.tip != statement.tip {
             return Err(denied("a pulled checkpoint names its seal's tip"));
         }
-        Ok(())
+        self.check_frontier(id, signed).await
     }
     pub(in crate::replica) async fn available_pulled_seal(
         &self,
@@ -334,7 +338,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(pulled) = self.pulled_record(id).await? else {
             return Ok(None);
         };
-        match self.verify_pulled_statement(&pulled.signed).await {
+        match self.verify_pulled_statement(id, &pulled.signed).await {
             Ok(()) => Ok(pulled.signed.statement.seal),
             Err(error) if refusal(&error) => Ok(None),
             Err(error) => Err(error),
@@ -344,11 +348,22 @@ impl<A: RowApplication> Inner<A> {
         let Some(pulled) = self.pulled_record(id).await? else {
             return Ok(false);
         };
-        match self.verify_pulled_statement(&pulled.signed).await {
-            Ok(()) => Ok(self.base_seal(id).await? == pulled.signed.statement.seal),
+        match self.verify_pulled_statement(id, &pulled.signed).await {
+            Ok(()) => self.at_or_behind_base(id, &pulled.signed).await,
             Err(error) if refusal(&error) => Ok(true),
             Err(error) => Err(error),
         }
+    }
+    async fn at_or_behind_base(&self, id: i64, signed: &SignedCheckpoint) -> Result<bool, Error> {
+        let (Some(base), Some(pulled)) = (self.base_seal(id).await?, signed.statement.seal) else {
+            return Ok(false);
+        };
+        let domain = signed.statement.scope.domain;
+        Ok(base == pulled
+            || matches!(
+                (self.path_index(domain, base)?, self.path_index(domain, pulled)?),
+                (Some(base), Some(pulled)) if pulled < base
+            ))
     }
     pub(in crate::replica) async fn revalidate_pulled(&self) -> Result<(), Error> {
         for record in rows(&self.conn, "SELECT scope FROM secure_pulled").await? {
@@ -358,7 +373,7 @@ impl<A: RowApplication> Inner<A> {
             let Some(pulled) = self.pulled_record(*id).await? else {
                 continue;
             };
-            match self.verify_pulled_statement(&pulled.signed).await {
+            match self.verify_pulled_statement(*id, &pulled.signed).await {
                 Ok(()) => {}
                 Err(error) if refusal(&error) => self.drop_pulled(*id).await?,
                 Err(error) => return Err(error),
@@ -375,7 +390,7 @@ impl<A: RowApplication> Inner<A> {
             .pulled_record(id)
             .await?
             .ok_or_else(|| denied("no state was pulled for this scope"))?;
-        match self.verify_pulled_statement(&signed).await {
+        match self.verify_pulled_statement(id, &signed).await {
             Ok(()) => {}
             Err(error) if refusal(&error) => {
                 self.drop_pulled(id).await?;

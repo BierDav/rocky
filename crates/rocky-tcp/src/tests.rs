@@ -566,6 +566,69 @@ mod websocket {
         Ok(())
     }
 
+    const HANG_GUARD: Duration = Duration::from_secs(3600);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_acknowledges_close_still_gets_its_reply_and_frees_the_slot()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let (mut held, request) = held_rpc(&attachment).await?;
+        tokio::time::timeout(HANG_GUARD, request.respond(b"linked".to_vec()))
+            .await
+            .map_err(|_| "the reply waited on the Close acknowledgement")??;
+        tokio::time::timeout(HANG_GUARD, &mut held.admitted)
+            .await
+            .map_err(|_| "a peer that never acknowledges Close held the RPC slot")???;
+        assert_eq!(attachment.0.rpc.available_permits(), RPC_REQUESTS);
+        assert_eq!(framing::read(&mut held.client).await?, b"linked");
+        attachment.close().await;
+        Ok(())
+    }
+
+    async fn admission_with_a_peer_that_stops_reading(
+        hello_scope: Scope,
+    ) -> Result<Result<(), Failure>, Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let port = attachment.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (client, upgraded) = tokio::io::duplex(16);
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let mut client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        framing::write(
+            &mut client,
+            &rocky_credentials::encode(&Hello {
+                version: VERSION,
+                protocol: Wire::Rpc,
+                scope: Some(hello_scope),
+            })?,
+        )
+        .await?;
+        let admitted = tokio::time::timeout(HANG_GUARD, admitted)
+            .await
+            .map_err(|_| "a peer that stopped reading held its admission")??;
+        assert_eq!(attachment.0.rpc.available_permits(), RPC_REQUESTS);
+        drop(client);
+        attachment.close().await;
+        Ok(admitted)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_cannot_hold_an_rpc_admission() -> Result<(), Failure> {
+        let admitted = admission_with_a_peer_that_stops_reading(scope(1)).await?;
+        assert!(admitted.is_err_and(|error| error.is::<rocky_platform::time::error::Elapsed>()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_peer_that_stops_reading_cannot_hold_its_connection() -> Result<(), Failure> {
+        let admitted = admission_with_a_peer_that_stops_reading(scope(9)).await?;
+        assert!(admitted.is_err());
+        Ok(())
+    }
+
     async fn pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
         super::super::websocket::Io<tokio::io::DuplexStream>,

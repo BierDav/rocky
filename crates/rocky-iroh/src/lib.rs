@@ -677,7 +677,9 @@ impl ProtocolHandler for Handler {
                     .and_then(Result::ok)
             };
             let Some(route) = route else { continue };
-            inbound.port = PortState::of(&route);
+            if protocol != Protocol::Rpc {
+                inbound.port = PortState::of(&route);
+            }
             let mut inbound = Stream::new(inbound);
             if protocol == Protocol::Rpc {
                 let Ok(permit) = self.0.rpc.clone().try_acquire_owned() else {
@@ -687,15 +689,15 @@ impl ProtocolHandler for Handler {
                 rocky_platform::task::spawn(async move {
                     let _permit = permit;
                     let mut closed = route.closed.subscribe();
-                    let served = tokio::select! {
-                        served = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(&mut inbound, &route.sender)) => served.is_ok(),
-                        _ = closed.wait_for(|closed| *closed) => false,
-                    };
-                    if !served {
-                        let _ =
-                            rocky_platform::time::timeout(TIMEOUT, framing::close(&mut inbound))
-                                .await;
+                    tokio::select! {
+                        _ = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(&mut inbound, &route.sender)) => {},
+                        _ = closed.wait_for(|closed| *closed) => {},
                     }
+                    let _ = rocky_platform::time::timeout(
+                        framing::CLOSE_GRACE,
+                        framing::close(&mut inbound),
+                    )
+                    .await;
                 });
             } else if route
                 .sender

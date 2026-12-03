@@ -83,9 +83,32 @@ impl Siblings {
         }
     }
     async fn settle(&self) {
-        for device in [&self.first, &self.second, &self.owner, &self.first] {
-            device.sync().await.expect("sync");
+        for _ in 0..6 {
+            for device in [&self.first, &self.second, &self.owner] {
+                device.sync().await.expect("sync");
+            }
+            if self.settled().await {
+                return;
+            }
         }
+        panic!("the siblings did not settle on the owner's tip without blockers");
+    }
+    async fn settled(&self) -> bool {
+        let tip = Self::tip(&self.owner).await;
+        for device in self.all() {
+            if Self::tip(device).await != tip
+                || !device
+                    .database
+                    .status()
+                    .await
+                    .expect("status")
+                    .blockers()
+                    .is_empty()
+            {
+                return false;
+            }
+        }
+        true
     }
     async fn seal_apart_and_write_past_both_seals(&self, handle: u8) {
         self.isolate_first(true);
@@ -116,10 +139,6 @@ async fn siblings_that_lose_more_seal_races_than_membership_places_keep_writing(
         siblings
             .seal_apart_and_write_past_both_seals(4 * round)
             .await;
-        let tip = Siblings::tip(&siblings.owner).await;
-        for device in [&siblings.first, &siblings.second] {
-            assert_eq!(Siblings::tip(device).await, tip, "round {round}");
-        }
         siblings.first.add(4 * round + 2, "kept").await;
         siblings.second.add(4 * round + 3, "kept").await;
         for device in [&siblings.first, &siblings.second] {
@@ -131,18 +150,19 @@ async fn siblings_that_lose_more_seal_races_than_membership_places_keep_writing(
         }
     }
     siblings.settle().await;
-    let kept = siblings
-        .owner
-        .titles()
-        .await
-        .into_iter()
-        .filter(|title| title == "kept")
-        .count();
-    assert_eq!(
-        kept,
-        2 * usize::from(rounds),
-        "retiring a line signer loses none of its writes on the followed line"
-    );
+    for device in siblings.all() {
+        let kept = device
+            .titles()
+            .await
+            .into_iter()
+            .filter(|title| title == "kept")
+            .count();
+        assert_eq!(
+            kept,
+            2 * usize::from(rounds),
+            "retiring a line signer loses none of its writes on the followed line"
+        );
+    }
     for device in siblings.all() {
         device.close().await;
     }

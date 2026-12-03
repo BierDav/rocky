@@ -43,6 +43,9 @@ filter = '''
           test(=bootstrap::join_restores_large_rows_across_checkpoint_pages)
     ))
     | (binary_id(rocky-sdk::integration) & (
+          test(=line_signers::siblings_that_lose_more_seal_races_than_membership_places_keep_writing)
+    ))
+    | (binary_id(rocky-sdk::integration) & (
           test(=composition::a_closing_service_cancels_work_that_outlasts_its_drain)
     ))
     | (binary_id(rocky-iroh::integration) & (

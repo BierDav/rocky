@@ -21,15 +21,16 @@ commits cache their built binary under ~/.cache/rocky-sdk-perf/bin/<key>/
 a clean checkout of REV and records `cargo_lock: re-resolved` when the copied
 lockfile does not fit REV.
 
-`measure` holds an exclusive flock on ~/.cache/rocky-sdk-perf/bench.lock only
-during seeding and measurement (never during builds).
+`measure` holds an exclusive flock on ~/.cache/rocky-sdk-perf/bench.lock
+during seeding and measurement; builds take a shared flock on the same file
+and wait for an active measurement.
 
 `compare` builds both sides, runs them in ABBA order scenario by scenario with
 an even number of repeats (default 6, minimum 6) and prints `summarize.py compare`.
 `screen` is a cheaper exploratory ABBA run (default 4 repeats, requires
 --scenarios) that marks every verdict exploratory; full `compare` gates
-finalists. `--require scenario/metric,...` fails if a required metric or pair
-is missing from either side. That
+finalists. `--require scenario/metric,...` fails if a required metric is
+missing, unpaired, or has no decided verdict (better, worse, or within noise). That
 takes each side's median over runs and the paired per-run deltas, from one
 invocation per side with the same seed, settings, warm-up and resolved
 lockfile, and none for a process and fixture that failed on either side,
@@ -170,8 +171,19 @@ def cargo_configs(harness):
             for name in ('config', 'config.toml') if (path / name).is_file()}
 
 
-C_ENV = ('CC', 'CFLAGS', 'CXX', 'CXXFLAGS', 'AR', 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET')
-IGNORED_ENV = {'CARGO_TERM_COLOR', 'CARGO_BUILD_JOBS', 'CARGO_TARGET_DIR', 'RUST_LOG', 'RUST_BACKTRACE'}
+VOLATILE_ENV = {
+    'PWD', 'OLDPWD', 'SHLVL', '_', 'TMPDIR', 'TEMP', 'TMP', 'RUST_LOG', 'RUST_BACKTRACE',
+    'CARGO_BUILD_JOBS', 'CARGO_TARGET_DIR', 'CARGO_TERM_COLOR', 'PATH', 'HOME', 'USER',
+    'LOGNAME', 'SHELL', 'LANG', 'DISPLAY', 'EDITOR', 'VISUAL', 'PAGER', 'MANPATH', 'INFOPATH',
+    'COLORTERM', 'FORCE_COLOR', 'NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE', 'XDG_RUNTIME_DIR',
+    'XDG_SESSION_ID', 'DBUS_SESSION_BUS_ADDRESS', 'GPG_TTY', 'HISTFILE', 'HISTSIZE',
+}
+VOLATILE_PREFIXES = (
+    'TERM', 'SSH_', 'LC_', 'XPC_', 'Apple_', 'ITERM_', 'TMUX', 'KITTY_', 'VSCODE_',
+    'T3_', 'ANTIGRAVITY_', 'CLAUDE_', 'CODEX_', 'GITHUB_', 'GH_', 'AWS_', 'GOOGLE_',
+    'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'NIX_SSL_', 'LESS',
+)
+SECRET_PARTS = ('TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'API_KEY', 'APIKEY', 'PRIVATE_KEY', 'CREDENTIAL', 'AUTH')
 CACHE_MAX_ENTRIES = 20
 STAGING_MAX_AGE_S = 86_400
 EMITTED = {
@@ -182,6 +194,15 @@ EMITTED = {
 }
 
 
+def build_env():
+    return sorted(
+        (name, value) for name, value in os.environ.items()
+        if name not in VOLATILE_ENV
+        and not name.startswith(VOLATILE_PREFIXES)
+        and not any(part in name.upper() for part in SECRET_PARTS)
+    )
+
+
 def build_key(sha, harness, command):
     cc = os.environ.get('CC', 'cc')
     toolchain = (output('rustc', '-vV', cwd=harness),
@@ -189,18 +210,24 @@ def build_key(sha, harness, command):
                  output(cc, '--version', cwd=harness))
     if not sha or not all(toolchain):
         return None
-    env = sorted((name, value) for name, value in os.environ.items()
-                 if (name.startswith(('CARGO_', 'RUST')) or name in C_ENV) and name not in IGNORED_ENV)
     inputs = {
         'rev': sha,
         'harness': harness_source(harness),
         'toolchain': toolchain,
         'command': command,
         'lockfile': file_digest(harness / 'Cargo.lock'),
-        'environment': hashlib.sha256(json.dumps(env).encode()).hexdigest(),
+        'environment': hashlib.sha256(json.dumps(build_env()).encode()).hexdigest(),
         'cargo_config': cargo_configs(harness),
     }
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:32], inputs
+
+
+def entry_valid(entry):
+    try:
+        record = json.loads((entry / 'build.json').read_text())
+        return file_digest(entry / 'rocky-sdk-perf') == record['binary']
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def cached(key, rev):
@@ -214,6 +241,10 @@ def cached(key, rev):
     except (OSError, ValueError, KeyError):
         shutil.rmtree(binary.parent, ignore_errors=True)
         return None
+    try:
+        os.utime(entry, None)
+    except OSError:
+        pass
     print(f'reusing cached build {key} of {rev}, which took {record["seconds"]:.0f} s to build',
           file=sys.stderr, flush=True)
     return binary, record['cargo_lock'], record['lockfile'], 'cached', key
@@ -244,7 +275,7 @@ def store(key, inputs, built, seconds, replace=False):
     entries = CACHE / 'bin'
     entries.mkdir(parents=True, exist_ok=True)
     target = entries / key
-    if target.exists() and not replace:
+    if target.exists() and not replace and entry_valid(target):
         prune_cache(entries)
         return
     staging = Path(tempfile.mkdtemp(prefix=f'.{key}-', dir=entries))
@@ -254,7 +285,7 @@ def store(key, inputs, built, seconds, replace=False):
         'binary': file_digest(staging / 'rocky-sdk-perf'),
         'date': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
     }, indent=1) + '\n')
-    if replace:
+    if target.exists():
         shutil.rmtree(target, ignore_errors=True)
     try:
         staging.rename(target)
@@ -285,6 +316,11 @@ def tree_clean(repo, sha):
             and not output('git', 'status', '--porcelain', '--', '.', ':!benchmarks/sdk-perf', cwd=repo))
 
 
+def build_lock_path(harness):
+    digest = hashlib.sha256(str(Path(harness).resolve()).encode()).hexdigest()[:16]
+    return CACHE / 'locks' / f'build-{digest}.lock'
+
+
 def build(harness, sha, rev, locked, arguments, repo):
     harness = Path(harness)
     attempts = [['--locked']] if locked else [['--locked'], []]
@@ -295,29 +331,27 @@ def build(harness, sha, rev, locked, arguments, repo):
     hit = keyed and not arguments.rebuild and cached(keyed[0], rev)
     if hit:
         return hit
-    with host_lock(CACHE / 'bench.lock', exclusive=False):
-        started = time.monotonic()
-        built = compile_harness(harness, attempts, command)
-        seconds = time.monotonic() - started
-    print(f'built {rev} in {seconds:.0f} s', file=sys.stderr, flush=True)
-    key = keyed[0] if keyed else ''
-    if keyed:
-        if harness_source(harness) == keyed[1]['harness'] and tree_clean(repo, sha):
-            store(*keyed, built, seconds, replace=arguments.rebuild)
-        else:
-            print(f'tree or harness changed while building {rev}; skipping binary cache store',
-                  file=sys.stderr, flush=True)
-            key = ''
-    executable, lock, lockfile = built
-    binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
-    shutil.copy2(executable, binary)
+    with host_lock(build_lock_path(harness), exclusive=True, role='before building this checkout'):
+        with host_lock(CACHE / 'bench.lock', exclusive=False, role='before building'):
+            started = time.monotonic()
+            built = compile_harness(harness, attempts, command)
+            seconds = time.monotonic() - started
+        print(f'built {rev} in {seconds:.0f} s', file=sys.stderr, flush=True)
+        executable, lock, lockfile = built
+        binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
+        shutil.copy2(executable, binary)
+        key = keyed[0] if keyed else ''
+        if keyed:
+            if harness_source(harness) == keyed[1]['harness'] and tree_clean(repo, sha):
+                store(*keyed, (binary, lock, lockfile), seconds, replace=arguments.rebuild)
+            else:
+                print(f'tree or harness changed while building {rev}; skipping binary cache store',
+                      file=sys.stderr, flush=True)
+                key = ''
     return binary, lock, lockfile, 'fresh', key
 
 
-def checkout(revision, worktrees):
-    sha = output('git', 'rev-parse', '--verify', f'{revision}^{{commit}}', cwd=REPOSITORY)
-    if not sha:
-        raise SystemExit(f'unknown revision {revision}')
+def checkout(sha, worktrees):
     worktree = Path(worktrees) / sha[:12]
     if not worktree.exists():
         worktree.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +382,8 @@ class Side:
             try:
                 os.close(os.open(self.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
             except FileExistsError:
-                raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
+                hint = '; pass --append to add runs to it' if arguments.command in ('run', 'rev') else ''
+                raise SystemExit(f'{self.out} exists{hint}')
         small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
         rebootstrap = QUICK_REBOOTSTRAP if arguments.quick else REBOOTSTRAP
         self.fixtures = {'small': (self.work / 'fixture-small', small),
@@ -426,20 +461,20 @@ def selection(arguments):
 
 
 @contextlib.contextmanager
-def host_lock(path, exclusive=True):
+def host_lock(path, exclusive=True, role=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    role = 'before measuring' if exclusive else 'before building'
+    role = role or ('before measuring' if exclusive else 'before building')
     with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), 'r+') as lock:
         try:
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             holder = lock.read().strip() or 'another process'
-            print(f'== waiting for the host benchmark lock {path} {role}, held by {holder}',
+            print(f'== waiting for the lock {path} {role}, held by {holder}',
                   file=sys.stderr, flush=True)
             started = time.monotonic()
             fcntl.flock(lock, mode)
-            print(f'== took the host benchmark lock {role} after {time.monotonic() - started:.0f} s',
+            print(f'== took the lock {role} after {time.monotonic() - started:.0f} s',
                   file=sys.stderr, flush=True)
         if exclusive:
             lock.seek(0)
@@ -490,10 +525,8 @@ def revision(name, arguments):
     sha = output('git', 'rev-parse', '--verify', f'{name}^{{commit}}', cwd=REPOSITORY)
     if not sha:
         raise SystemExit(f'unknown revision {name}')
-    lock_path = Path(arguments.worktrees) / f'{sha[:12]}.lock'
-    with host_lock(lock_path, exclusive=True):
-        sha, harness = checkout(name, arguments.worktrees)
-        built = build(harness, sha, sha[:12], locked=False, arguments=arguments, repo=harness.parent.parent)
+    sha, harness = checkout(sha, arguments.worktrees)
+    built = build(harness, sha, sha[:12], locked=False, arguments=arguments, repo=harness.parent.parent)
     return sha[:12], built
 
 
@@ -510,9 +543,9 @@ def rev(arguments):
 def validate_required(arguments):
     required = [spec.strip() for spec in arguments.require.split(',') if spec.strip()]
     selected = {scenario for scenario, _ in selection(arguments)}
-    allowed = set(selected)
-    for scenario in selected:
-        allowed.update(EMITTED.get(scenario, ()))
+    allowed = {emitted for scenario in selected for emitted in EMITTED.get(scenario, (scenario,))}
+    if arguments.no_drop_caches:
+        allowed.discard('open_cold')
     for spec in required:
         parts = spec.split('/')
         if len(parts) not in (2, 3) or '' in parts:

@@ -538,3 +538,103 @@ async fn finalizing_takes_rows_and_open_undo_a_page_at_a_time() {
         .await
         .expect("replaying the open members over the taken rows reaches the live rows");
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn incremental_base_digest_matches_full_across_mutations_prune_and_reopen() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let replica = open(&lineage, &dir, "incremental", &key).await;
+    follow_main(&lineage, &replica).await;
+    let initial = Replica::BASE_TRANSITION_ROWS * 3 + 5;
+    populate(&replica, initial).await;
+    seal(&lineage, &replica).await;
+    replica.finalize_path(lineage.domain).await.unwrap();
+    replica.compact(lineage.domain, 0).await.unwrap();
+    replica.audit(lineage.scope("items")).await.unwrap();
+
+    for index in 0..3 {
+        insert(&replica, &format!("added{index}"), "new").await;
+    }
+    update(&replica, "k0000", "updated0").await;
+    update(&replica, "k0001", "updated1").await;
+    for index in 2..6 {
+        delete(&replica, &format!("k{index:04}")).await;
+    }
+    seal(&lineage, &replica).await;
+    replica.finalize_path(lineage.domain).await.unwrap();
+
+    let measurements = replica.lock_measurements();
+    measurements.start();
+    replica.compact(lineage.domain, 0).await.unwrap();
+    let measured = measurements.stop();
+    let hashed: u64 = measured
+        .holders
+        .values()
+        .flat_map(|holder| holder.units.get("transition_hash_row"))
+        .flatten()
+        .map(|(work, _)| *work)
+        .sum();
+    assert_eq!(
+        hashed,
+        3 + 2 * 2 + 4,
+        "incremental compaction must hash only changed rows"
+    );
+    replica.audit(lineage.scope("items")).await.unwrap();
+    let checkpoint = replica.checkpoint(lineage.scope("items")).await.unwrap();
+    assert_eq!(checkpoint.statement.rows.count, (initial + 3 - 4) as u64);
+
+    replica
+        .set_retention_policy(
+            lineage.scope("items"),
+            crate::RetentionPolicy {
+                copies: 0,
+                window: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    update(&replica, "k0006", "after prune").await;
+    delete(&replica, "k0007").await;
+    insert(&replica, "after_prune", "new").await;
+    seal(&lineage, &replica).await;
+    replica.finalize_path(lineage.domain).await.unwrap();
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert!(report.pruned > 0);
+    replica.audit(lineage.scope("items")).await.unwrap();
+
+    update(&replica, "k0008", "before crash").await;
+    delete(&replica, "k0009").await;
+    seal(&lineage, &replica).await;
+    replica.finalize_path(lineage.domain).await.unwrap();
+    replica.arm_crash(Some(CrashPoint::BasePrepare)).await;
+    assert!(replica.compact(lineage.domain, 0).await.is_err());
+    drop(replica);
+
+    let reopened = open(&lineage, &dir, "incremental", &key).await;
+    reopened.compact(lineage.domain, 0).await.unwrap();
+    reopened.audit(lineage.scope("items")).await.unwrap();
+
+    insert(&reopened, "after_reopen", "new").await;
+    update(&reopened, "k0010", "after reopen").await;
+    seal(&lineage, &reopened).await;
+    reopened.finalize_path(lineage.domain).await.unwrap();
+    let measurements = reopened.lock_measurements();
+    measurements.start();
+    reopened.compact(lineage.domain, 0).await.unwrap();
+    let measured = measurements.stop();
+    let hashed: u64 = measured
+        .holders
+        .values()
+        .flat_map(|holder| holder.units.get("transition_hash_row"))
+        .flatten()
+        .map(|(work, _)| *work)
+        .sum();
+    assert_eq!(
+        hashed,
+        1 + 2,
+        "compaction after reopen resumes incremental hashing on subsequent seals"
+    );
+    reopened.audit(lineage.scope("items")).await.unwrap();
+}

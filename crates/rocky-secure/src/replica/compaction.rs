@@ -7,7 +7,7 @@ use rocky_core::Scope;
 use rocky_credentials::SignedSeal;
 mod anchors;
 mod base_transition;
-pub(super) use base_transition::SCHEMA as TRANSITION_SCHEMA;
+pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;

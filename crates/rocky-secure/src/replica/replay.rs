@@ -13,7 +13,7 @@ mod rebuild;
 mod references;
 mod restrictions;
 mod sealed;
-pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of};
+pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of, remove_row};
 use bystanders::{Bystanders, plan_table};
 pub(super) use constraints::{
     Written, cascades, check_member_order, checked, leaf_first, leaf_first_ranks, linked, note,

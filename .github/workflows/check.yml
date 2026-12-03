@@ -178,6 +178,8 @@ jobs:
       - uses: ./source/.github/actions/setup-sccache
         if: steps.passed.outputs.cache-hit != 'true'
 
+      # Save the wasm cache on main only so PRs restore a warm cache without
+      # competing for the 10 GB repository cache budget.
       - uses: Swatinem/rust-cache@v2
         if: steps.passed.outputs.cache-hit != 'true'
         with:

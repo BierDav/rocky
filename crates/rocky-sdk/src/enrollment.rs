@@ -2984,18 +2984,22 @@ impl Settings {
                 .identities
                 .iter()
                 .map(|identity| ReadBound::of(registry, &domain, Some(identity)))
-                .chain(signed.statement.nodes.iter().map(|node| {
-                    ReadBound::of(
+                .chain(signed.statement.nodes.iter().filter_map(|node| {
+                    let certificate = self.revocations.certificates().find(|certificate| {
+                        rocky_credentials::PeerId::of(certificate.capability.subject) == *node
+                    });
+                    if signed.statement.mode == rocky_credentials::RevocationMode::Lost
+                        && certificate.is_some_and(|certificate| {
+                            certificate.is_line_signer().unwrap_or(false)
+                        })
+                    {
+                        return None;
+                    }
+                    Some(ReadBound::of(
                         registry,
                         &domain,
-                        self.revocations
-                            .certificates()
-                            .find(|certificate| {
-                                rocky_credentials::PeerId::of(certificate.capability.subject)
-                                    == *node
-                            })
-                            .map(|certificate| &certificate.issuer),
-                    )
+                        certificate.map(|certificate| &certificate.issuer),
+                    ))
                 }))
                 .collect();
             for (name, epochs) in &self.keys {

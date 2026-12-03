@@ -2195,6 +2195,25 @@ impl<A: RowApplication> Inner<A> {
                 "frame belongs to a tip this replica does not follow",
             ));
         }
+        if reach == tips::FrameReach::Sealed {
+            let operation = frame.operation_ref()?;
+            let credentials = frame.chain()?.credentials();
+            return match self.standing(credentials)? {
+                Standing::Unrevoked => self.verify_frame_authority(frame, time),
+                Standing::Departed { at } => {
+                    let revoked = &self
+                        .graph_for(operation.header.extensions.scope.domain)?
+                        .revoked;
+                    if operation.header.timestamp / 1_000_000 > at
+                        || revoked.contains(&operation.header.extensions.tip.0)
+                    {
+                        return Err(denied("frame written after its author's revocation"));
+                    }
+                    self.historical_frame_authority(frame)
+                }
+                Standing::Distrusted => Err(denied("frame author is compromised")),
+            };
+        }
         self.verify_frame_authority(frame, time)
     }
     pub(super) fn verify_frame_authority(

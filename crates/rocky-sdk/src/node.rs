@@ -2446,6 +2446,22 @@ fn typed_cause(
         Kind::RolloutConfirmation(Box::new(required.clone()))
     } else if let Some(in_use) = error.downcast_ref::<crate::RoleInUse>() {
         Kind::RoleInUse(in_use.clone())
+    } else if let Some(failure) = error.downcast_ref::<rocky_core::LineNodeFailure>() {
+        let blocker = rocky_core::Blocker {
+            scope: String::new(),
+            kind: rocky_core::BlockerKind::LineNode {
+                failure: Some(failure.clone()),
+            },
+            clears_by: failure.clears_by(),
+            since: None,
+        };
+        match crate::Blockers::new(vec![blocker]) {
+            Some(blockers) => Kind::Blocked {
+                table: None,
+                blockers,
+            },
+            None => Kind::Internal,
+        }
     } else if let Some(credentials) = error.downcast_ref::<rocky_credentials::Error>() {
         match credentials {
             rocky_credentials::Error::Provider(_) => Kind::Storage,

@@ -137,8 +137,13 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
+        let custody = match self.custody_scopes(now()?) {
+            Ok(scopes) => scopes,
+            Err(Error::Rejected(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let mut scopes = Vec::new();
-        for scope in self.custody_scopes(now()?)? {
+        for scope in custody {
             if scope.domain == domain
                 && self.tables.contains(&scope.table)
                 && self.holds(scope).await?

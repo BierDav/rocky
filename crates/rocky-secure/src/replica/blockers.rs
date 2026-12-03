@@ -141,11 +141,14 @@ impl Readiness {
 
 impl<A: RowApplication> Inner<A> {
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
-        let custody = self
-            .custody_scopes(now()?)?
-            .into_iter()
-            .filter(|scope| scope.domain == domain)
-            .collect();
+        let custody = match self.custody_scopes(now()?) {
+            Ok(scopes) => scopes
+                .into_iter()
+                .filter(|scope| scope.domain == domain)
+                .collect(),
+            Err(Error::Rejected(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let graph_sizes = self.graphs.get(&domain).map(|graph| {
             [
                 graph.seals().len(),
@@ -392,12 +395,18 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
+        let time = now()?;
+        let device_valid = self
+            .verified_chain(&self.config.credentials, &self.config.revocations, time)
+            .is_ok();
         let unrecorded = match &self.node_author {
-            None => ClearsBy::LocalWork,
+            None if device_valid => ClearsBy::LocalWork,
+            None => ClearsBy::Application,
             Some(author)
-                if self
-                    .verified_chain(&author.credentials, &self.config.revocations, now()?)
-                    .is_ok() =>
+                if device_valid
+                    && self
+                        .verified_chain(&author.credentials, &self.config.revocations, time)
+                        .is_ok() =>
             {
                 return Ok(Vec::new());
             }

@@ -87,7 +87,7 @@ impl Node {
         if !needed && !refresh {
             return Ok(());
         }
-        let Some((scope, _)) = self.replica.followed_bookmark().await else {
+        let Some((scope, followed)) = self.replica.followed_bookmark().await else {
             return Ok(());
         };
         let lines: Vec<String> = self
@@ -169,8 +169,11 @@ impl Node {
             return Ok(());
         }
         let identity = settings.identity()?;
-        self.retire_stranded_line_signers(settings, &*identity, &mut known, &mut saved, &lines)
-            .await?;
+        let _ = self
+            .retire_stranded_line_signers(
+                settings, &*identity, &mut known, &mut saved, scope, &followed, &lines,
+            )
+            .await;
         let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
         let links = settings.identity_links();
         let membership = known.membership()?;
@@ -204,45 +207,71 @@ impl Node {
         self.replica.register_line_node(node).await?;
         Ok(())
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retirement threads open settings, identity, revocations, saved nodes, and bookmark line context"
+    )]
     async fn retire_stranded_line_signers(
         &self,
         settings: &mut super::SettingsGuard<'_>,
         identity: &dyn rocky_credentials::IdentityProvider,
         known: &mut RevocationSet,
         saved: &mut SavedNodes,
+        scope: rocky_core::Scope,
+        followed: &str,
         lines: &[String],
     ) -> Result<(), Failure> {
+        let graph = self.replica.tip_graph(scope).await?;
+        let mut other_bookmark_lines = std::collections::BTreeSet::new();
+        let names: std::collections::BTreeSet<&str> = graph
+            .moves()
+            .iter()
+            .filter(|movement| {
+                movement.statement.scope == scope && movement.statement.name != followed
+            })
+            .map(|movement| movement.statement.name.as_str())
+            .collect();
+        for name in names {
+            if let Ok(Some(tip)) = graph.bookmark(name)
+                && let Ok(roots) = graph.author_line_roots(tip)
+            {
+                other_bookmark_lines.extend(roots.into_iter().map(|root| HEXLOWER.encode(&root.0)));
+            }
+        }
         let candidates: Vec<PublicKey> = saved
             .nodes
             .iter()
-            .filter(|node| lines.contains(&node.line))
+            .filter(|node| lines.contains(&node.line) || !other_bookmark_lines.contains(&node.line))
             .map(|node| PrivateKey::from_bytes(&node.key).public_key())
             .collect();
         let retirable = self.replica.retirable_line_nodes(candidates).await?;
         if retirable.is_empty() {
             return Ok(());
         }
-        let graph = self.replica.tip_graph(self.domain().scope).await?;
         let database = settings.database_context()?;
         let mut retired = Vec::new();
         for node in retirable {
             let peer = rocky_credentials::PeerId::of(node);
             if !known.identity_unlinks(settings.identity, peer) {
-                let certificate = known
+                let Some(certificate) = known
                     .certificates()
                     .find(|certificate| {
                         certificate.issuer == settings.identity
                             && certificate.capability.subject == node
                     })
-                    .ok_or("a stranded line signer has no certificate of this identity")?
-                    .clone();
-                let heads = graph.heads(&settings.identity, &node)?;
+                    .cloned()
+                else {
+                    continue;
+                };
+                let Ok(heads) = graph.heads(&settings.identity, &node) else {
+                    continue;
+                };
                 let cut = if heads.statements.is_empty() {
                     Vec::new()
                 } else {
                     vec![heads]
                 };
-                let signed = rocky_credentials::SignedRevocation::sign(
+                let Ok(signed) = rocky_credentials::SignedRevocation::sign(
                     rocky_credentials::Revocation {
                         app: self.domain().manifest().app,
                         issuer: settings.identity,
@@ -255,10 +284,20 @@ impl Node {
                     },
                     identity,
                     &settings.identity_links().with_certificate(certificate),
-                )?;
-                known.merge_in(&RevocationSet::try_from(vec![signed])?, database, now()?)?;
+                ) else {
+                    continue;
+                };
+                let Ok(update) = RevocationSet::try_from(vec![signed]) else {
+                    continue;
+                };
+                if known.merge_in(&update, database, now()?).is_err() {
+                    continue;
+                }
             }
             retired.push(node);
+        }
+        if retired.is_empty() {
+            return Ok(());
         }
         settings.learn_revocations(known)?;
         settings.save(&self.replica).await?;

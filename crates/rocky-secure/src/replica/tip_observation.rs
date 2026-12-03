@@ -610,19 +610,28 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.workspace.followed.is_some()
+            && now().is_ok_and(|time| {
+                inner
+                    .verified_chain(&inner.config.credentials, &inner.config.revocations, time)
+                    .is_ok()
+            })
             && match &inner.node_author {
                 None => true,
                 Some(author) => {
                     author.key.public_key() != inner.config.node.public_key()
-                        && now().is_ok_and(|time| {
-                            inner
-                                .verified_chain(
-                                    &author.credentials,
-                                    &inner.config.revocations,
-                                    time,
-                                )
-                                .is_err()
-                        })
+                        && author
+                            .credentials
+                            .certificate()
+                            .and_then(|certificate| certificate.id().ok())
+                            .is_some_and(|id| {
+                                inner
+                                    .config
+                                    .revocations
+                                    .membership()
+                                    .is_ok_and(|membership| {
+                                        membership.void_certificates().contains(&id)
+                                    })
+                            })
                 }
             }
     }
@@ -651,9 +660,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Ok(Vec::new());
         };
         let target = inner.workspace.tip;
+        let device = inner.config.node.public_key();
         let mut retirable = Vec::new();
         for node in nodes {
-            if !inner.node_continues(scope, target, node).await?
+            if node != device
+                && !inner.node_continues(scope, target, node).await?
                 && !inner.authored_unsealed_on_line(node).await?
             {
                 retirable.push(node);
@@ -719,8 +730,10 @@ impl<A: RowApplication> Inner<A> {
                         header.timestamp,
                     ) {
                         Ok(tips::FrameReach::Sealed) => break 'log,
-                        Ok(tips::FrameReach::Live) | Err(_) => return Ok(true),
-                        Ok(tips::FrameReach::Held | tips::FrameReach::Unfollowed) => {}
+                        Ok(tips::FrameReach::Live | tips::FrameReach::Held) | Err(_) => {
+                            return Ok(true);
+                        }
+                        Ok(tips::FrameReach::Unfollowed) => {}
                     }
                 }
             }

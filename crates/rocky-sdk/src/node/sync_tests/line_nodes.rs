@@ -111,6 +111,18 @@ async fn unminted_line_signer() -> Result<(), Failure> {
         limit.downcast_ref::<LineNodeFailure>(),
         Some(&LineNodeFailure::MembershipLimit)
     );
+    match typed_error(&limit).kind() {
+        crate::ErrorKind::Blocked { blockers, .. } => assert!(
+            blockers.iter().any(|blocker| matches!(
+                blocker.kind,
+                crate::status::BlockerKind::LineNode {
+                    failure: Some(LineNodeFailure::MembershipLimit)
+                }
+            )),
+            "typed_error should wrap LineNodeFailure::MembershipLimit as Blocked"
+        ),
+        other => panic!("expected Blocked for MembershipLimit, got {other:?}"),
+    }
     let full = node.blockers().await?;
     let blocker = line_node(&full).ok_or("no line node blocker")?.clone();
     assert_eq!(
@@ -193,5 +205,626 @@ async fn forked_line_signer() -> Result<(), Failure> {
     assert!(!node.replica.line_node_needed().await);
     assert!(line_node(&node.blockers().await?).is_none());
     add(&node, 2).await?;
+    Ok(())
+}
+
+struct CountingIdentity {
+    inner: Arc<dyn rocky_credentials::IdentityProvider>,
+    signs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rocky_credentials::IdentityProvider for CountingIdentity {
+    fn public_key(&self) -> Result<PublicKey, rocky_credentials::Error> {
+        self.inner.public_key()
+    }
+    fn sign(
+        &self,
+        purpose: rocky_credentials::Purpose,
+        message: &[u8],
+    ) -> Result<rocky_credentials::Signature, rocky_credentials::Error> {
+        self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.sign(purpose, message)
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_device_keeps_an_application_blocker_without_minting_a_line_signer()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(revoked_device_does_not_mint())
+        .await
+}
+async fn revoked_device_does_not_mint() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    node.replica.lose_node_author().await;
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    add(&node, 1).await?;
+
+    let before_certs = node.replica.revocations().await.certificates().count();
+    {
+        let mut settings = node.settings.lock().await;
+        let mut known = node.replica.revocations().await;
+        known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+        let device_certificate = settings
+            .credentials
+            .certificate()
+            .ok_or("missing device certificate")?
+            .clone();
+        assert!(
+            !device_certificate.is_line_signer()?,
+            "device certificate must not be a line signer"
+        );
+        let peer = rocky_credentials::PeerId::of(device_certificate.capability.subject);
+        let graph = node.replica.tip_graph(node.domain().scope).await?;
+        let heads = graph.heads(&settings.identity, &device_certificate.capability.subject)?;
+        let cut = if heads.statements.is_empty() {
+            Vec::new()
+        } else {
+            vec![heads]
+        };
+        let signed = rocky_credentials::SignedRevocation::sign(
+            rocky_credentials::Revocation {
+                app: node.domain().manifest().app,
+                issuer: settings.identity,
+                time: now()?,
+                nodes: [peer].into(),
+                identities: Default::default(),
+                capabilities: Default::default(),
+                cut,
+                mode: rocky_credentials::RevocationMode::Lost,
+            },
+            &*identity,
+            &settings
+                .identity_links()
+                .with_certificate(device_certificate),
+        )?;
+        known.merge_in(
+            &RevocationSet::try_from(vec![signed])?,
+            settings.database_context()?,
+            now()?,
+        )?;
+        settings.learn_revocations(&known)?;
+        settings.save(&node.replica).await?;
+        node.replica.learn_revocations(&known).await?;
+    }
+
+    let signs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(CountingIdentity {
+        inner: identity.clone(),
+        signs: signs.clone(),
+    });
+
+    assert!(!node.replica.line_node_needed().await);
+    crate::identities::supplying(Some(counted.clone()), node.try_ensure_tip_node()).await;
+    assert_eq!(
+        signs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "revoked device must not call identity provider"
+    );
+    assert_eq!(
+        node.replica.revocations().await.certificates().count(),
+        before_certs,
+        "revoked device must not mint a new line signer certificate"
+    );
+
+    node.replica.lose_node_author().await;
+    assert!(!node.replica.line_node_needed().await);
+    crate::identities::supplying(Some(counted), node.try_ensure_tip_node()).await;
+    assert_eq!(
+        signs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "revoked device without node author must not call identity provider"
+    );
+    assert_eq!(
+        node.replica.revocations().await.certificates().count(),
+        before_certs,
+        "revoked device without node author must not mint a new line signer certificate"
+    );
+    let blockers = node.blockers().await?;
+    let blocker = line_node(&blockers).ok_or("no line node blocker")?;
+    assert_eq!(blocker.kind, BlockerKind::LineNode { failure: None });
+    assert_eq!(blocker.clears_by, ClearsBy::Application);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retiring_a_line_signer_does_not_start_an_exposure_rotation() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(line_signer_retirement_skips_rotation())
+        .await
+}
+async fn line_signer_retirement_skips_rotation() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    node.replica.lose_node_author().await;
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    add(&node, 1).await?;
+
+    let mut settings = node.settings.lock().await;
+    let mut known = node.replica.revocations().await;
+    known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+    let line_certificate = known
+        .certificates()
+        .find(|certificate| certificate.is_line_signer().unwrap_or(false))
+        .ok_or("missing line signer certificate")?
+        .clone();
+    let signed = rocky_credentials::SignedRevocation::sign(
+        rocky_credentials::Revocation {
+            app: node.domain().manifest().app,
+            issuer: settings.identity,
+            time: now()?,
+            nodes: [rocky_credentials::PeerId::of(
+                line_certificate.capability.subject,
+            )]
+            .into(),
+            identities: Default::default(),
+            capabilities: Default::default(),
+            cut: Vec::new(),
+            mode: rocky_credentials::RevocationMode::Lost,
+        },
+        &*identity,
+        &settings.identity_links().with_certificate(line_certificate),
+    )?;
+    known.merge_in(
+        &RevocationSet::try_from(vec![signed])?,
+        settings.database_context()?,
+        now()?,
+    )?;
+    settings.learn_revocations(&known)?;
+    let before_keys = settings.keys.clone();
+    let registry = node.registry(&settings).await?;
+    let mut draft = (**settings).clone();
+    assert!(
+        !draft.begin_exposure_rotation(&registry)?,
+        "Lost revocation of a line signer must not start an exposure rotation"
+    );
+    assert!(
+        draft
+            .authority
+            .as_ref()
+            .and_then(|authority| authority.rotation.as_ref())
+            .is_none()
+    );
+    assert_eq!(draft.keys, before_keys);
+
+    let device_certificate = settings
+        .credentials
+        .certificate()
+        .ok_or("missing device certificate")?
+        .clone();
+    let device_revocation = rocky_credentials::SignedRevocation::sign(
+        rocky_credentials::Revocation {
+            app: node.domain().manifest().app,
+            issuer: settings.identity,
+            time: now()?,
+            nodes: [rocky_credentials::PeerId::of(
+                device_certificate.capability.subject,
+            )]
+            .into(),
+            identities: Default::default(),
+            capabilities: Default::default(),
+            cut: Vec::new(),
+            mode: rocky_credentials::RevocationMode::Lost,
+        },
+        &*identity,
+        &settings
+            .identity_links()
+            .with_certificate(device_certificate),
+    )?;
+    known.merge_in(
+        &RevocationSet::try_from(vec![device_revocation])?,
+        settings.database_context()?,
+        now()?,
+    )?;
+    draft.learn_revocations(&known)?;
+    assert!(
+        draft.begin_exposure_rotation(&registry)?,
+        "Lost revocation of a regular device node must still trigger exposure rotation"
+    );
+    Ok(())
+}
+
+async fn sync_with(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
+    let transport = node.current().ok_or("service")?.transport.clone();
+    node.reconcile(&*transport, peer.0, peer.1, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_owner_at_membership_limit_recovers_on_reopen_without_relinking()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(exhausted_owner_reopens_and_recovers())
+        .await
+}
+async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = Schema::parse(SCHEMA)?;
+    let root_key = rocky_credentials::RootKey::generate();
+    let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(root_key.identity());
+
+    let dir_a = root.path().join("owner-a");
+    let secrets_a: Arc<dyn crate::SecretStore> =
+        Arc::new(FileSecretStore::new(root.path().join("secrets-a")));
+    std::fs::create_dir_all(&dir_a)?;
+    let settings_a = Settings::create(
+        &schema,
+        &secrets_a,
+        crate::enrollment::DEFAULT_TTL,
+        identity.clone(),
+        &root_key,
+    )?;
+    settings_a.save(&dir_a.join("rocky.sqlite")).await?;
+    let vault_a = settings_a.vault(&secrets_a);
+    let transport_a = hub
+        .connector("owner-a")
+        .start(true, Settings::route_secret(&vault_a)?)
+        .await?;
+    let node_a = node(&dir_a, settings_a, vault_a, transport_a).await?;
+    crate::identities::supplying(Some(identity.clone()), node_a.follow_main()).await?;
+    add(&node_a, 1).await?;
+
+    let dir_b = root.path().join("owner-b");
+    let secrets_b: Arc<dyn crate::SecretStore> =
+        Arc::new(FileSecretStore::new(root.path().join("secrets-b")));
+    std::fs::create_dir_all(&dir_b)?;
+    let contact_a = {
+        let link = node_a.network.read().await;
+        node_a
+            .settings
+            .lock()
+            .await
+            .contact(&node_a.vault, &*link.as_ref().ok_or("link")?.transport)
+            .await?
+            .0
+    };
+    let path_b = dir_b.join("rocky.sqlite");
+    let prepared = Settings::prepare_identity(&path_b, &secrets_b, &identity, &contact_a)?;
+    let link_vault = prepared.vault.clone();
+    let transport_b = hub
+        .connector("owner-b")
+        .start(true, Settings::route_secret(&link_vault)?)
+        .await?;
+    let awaiting = Settings::enroll_identity(
+        &path_b,
+        (prepared.intent, prepared.vault),
+        identity.clone(),
+        &contact_a,
+        &*transport_b,
+        None,
+    )
+    .await
+    .err()
+    .ok_or("expected link confirmation challenge")?
+    .downcast::<crate::self_enrollment::AwaitingLink>()
+    .map_err(|error| format!("expected awaiting link challenge, got: {error}"))?;
+    node_a.approve_link(awaiting.node, &awaiting.code)?;
+    let prepared = Settings::prepare_identity(&path_b, &secrets_b, &identity, &contact_a)?;
+    let settings_b = Settings::enroll_identity(
+        &path_b,
+        (prepared.intent, prepared.vault),
+        identity.clone(),
+        &contact_a,
+        &*transport_b,
+        Some(Arc::new(*awaiting)),
+    )
+    .await?;
+    let node_b = node(&dir_b, settings_b, link_vault, transport_b).await?;
+    let contact_b = {
+        let link = node_b.network.read().await;
+        node_b
+            .settings
+            .lock()
+            .await
+            .contact(&node_b.vault, &*link.as_ref().ok_or("link")?.transport)
+            .await?
+            .0
+    };
+    node_a
+        .configure(|settings| settings.add_peer(&node_a.vault, &contact_b))
+        .await?;
+    let peer_a = PrivateKey::from_bytes(&node_a.vault.get("node")?).public_key();
+    let peer_b = PrivateKey::from_bytes(&node_b.vault.get("node")?).public_key();
+    let target_a = node_b
+        .settings
+        .lock()
+        .await
+        .targets()
+        .into_iter()
+        .find(|(peer, _)| *peer == peer_a)
+        .ok_or("missing peer a")?
+        .1;
+    let target_b = node_a
+        .settings
+        .lock()
+        .await
+        .targets()
+        .into_iter()
+        .find(|(peer, _)| *peer == peer_b)
+        .ok_or("missing peer b")?
+        .1;
+    sync_with(&node_b, (peer_a, &target_a)).await?;
+    crate::identities::supplying(Some(identity.clone()), node_b.follow_main_when_held()).await?;
+    sync_with(&node_a, (peer_b, &target_b)).await?;
+
+    hub.set_down("owner-a", "owner-b", true);
+    let scope = node_a.domain().scope;
+    node_a.seal_followed(scope).await?;
+    node_b.seal_followed(scope).await?;
+    let tip_a = node_a.replica.followed_tip().await;
+    let tip_b = node_b.replica.followed_tip().await;
+    assert_ne!(tip_a, tip_b);
+
+    let (loser, winner, loser_dir, loser_secrets, loser_name, winner_peer, winner_target) = {
+        let mut combined = node_a.replica.tip_graph(scope).await?;
+        for statement in node_b.replica.tip_statements(None, 32).await? {
+            statement.append(&mut combined);
+        }
+        let winning = combined
+            .bookmark("main")?
+            .ok_or("missing main bookmark after seal race")?;
+        if winning == tip_b {
+            (
+                &node_a, &node_b, dir_a, secrets_a, "owner-a", peer_b, target_b,
+            )
+        } else {
+            (
+                &node_b, &node_a, dir_b, secrets_b, "owner-b", peer_a, target_a,
+            )
+        }
+    };
+
+    let line_root = HEXLOWER.encode(
+        &loser
+            .replica
+            .tip_graph(scope)
+            .await?
+            .author_line_roots(loser.replica.followed_tip().await)?[0]
+            .0,
+    );
+    let mut saved_entries: Vec<serde_json::Value> = Vec::new();
+    let mut handle = 10_u8;
+    loop {
+        let mut settings = loser.settings.lock().await;
+        let mut known = loser.replica.revocations().await;
+        known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+        let owner_id = settings.identity;
+        let membership = known.membership()?;
+        if !membership.can_link(owner_id, |node| known.identity_unlinks(owner_id, node)) {
+            break;
+        }
+        let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
+        let links = settings.identity_links();
+        let certificate = links
+            .clone()
+            .certify_line_signer(
+                &*identity,
+                &key,
+                membership.next_sequence(owner_id)?,
+                membership.head(owner_id).map(|head| head.certificate),
+            )?
+            .0
+            .pop()
+            .ok_or("missing line signer certificate")?;
+        known.link(certificate.clone())?;
+        let credentials = settings.chain_for(&key, links, certificate, &loser.domain())?;
+        settings.learn_revocations(&known)?;
+        settings.save(&loser.replica).await?;
+        loser.replica.learn_revocations(&known).await?;
+        drop(settings);
+
+        loser
+            .replica
+            .register_line_node(rocky_secure::LineNode {
+                key: key.clone(),
+                credentials: credentials.clone(),
+            })
+            .await?;
+        add(loser, handle).await?;
+        let tagged_line = if handle == 10 {
+            HEXLOWER.encode(&[0xee; 32])
+        } else {
+            line_root.clone()
+        };
+        saved_entries.push(json!({
+            "line": tagged_line,
+            "key": key.as_bytes().to_vec(),
+            "credentials": credentials,
+        }));
+        handle += 1;
+    }
+    assert!(
+        saved_entries.len() >= rocky_credentials::MAX_MEMBERSHIP_NODES - 2,
+        "expected exhausted membership, got {} line signers",
+        saved_entries.len()
+    );
+    loser.vault.store_bytes(
+        crate::node::tip_nodes::ROLE,
+        &serde_json::to_vec(&json!({
+            "format": 2,
+            "nodes": saved_entries,
+        }))?,
+    )?;
+
+    hub.set_down("owner-a", "owner-b", false);
+    sync_with(loser, (winner_peer, &winner_target)).await?;
+    winner.seal_followed(scope).await?;
+    sync_with(loser, (winner_peer, &winner_target)).await?;
+
+    let known = loser.replica.revocations().await;
+    let owner_id = loser.settings.lock().await.identity;
+    assert!(
+        !known
+            .membership()?
+            .can_link(owner_id, |node| known.identity_unlinks(owner_id, node)),
+        "loser must be at 32/32 membership places before reopen"
+    );
+    assert!(loser.replica.line_node_needed().await);
+    assert!(
+        line_node(&loser.blockers().await?).is_some(),
+        "loser must show LineNode blocker before reopen"
+    );
+
+    loser.detach().await;
+    winner.detach().await;
+    drop(node_a);
+    drop(node_b);
+
+    let reopened = crate::Configuration::new(&loser_dir, &schema)?
+        .secrets(loser_secrets)
+        .identity(identity)
+        .sync(crate::SyncMode::Manual)
+        .network(Network::Owned(hub.connector(loser_name)))
+        .open()
+        .await?;
+    let blockers = reopened.status().await?.blockers();
+    assert!(
+        blockers.is_empty(),
+        "reopen with owner identity must automatically retire stranded signers and clear blockers: {blockers:?}"
+    );
+    reopened
+        .write(async |tx| {
+            tx.execute(
+                "INSERT INTO items(key, title) VALUES ('recovered', 'After reopen')",
+                crate::params![],
+            )
+            .await?;
+            Ok::<(), crate::Error>(())
+        })
+        .await?;
+    let rows = reopened
+        .query(
+            "SELECT title FROM items WHERE key = 'recovered'",
+            crate::params![],
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(rows.len(), 1);
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn routine_seal_staggers_when_a_lower_admin_is_live_linked_and_seals_after_disconnect()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(routine_seal_staggers_by_live_admin_rank())
+        .await
+}
+async fn routine_seal_staggers_by_live_admin_rank() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = Schema::parse(SCHEMA)?;
+
+    let owner_dir = root.path().join("owner");
+    std::fs::create_dir_all(&owner_dir)?;
+    let owner_store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
+    let root_key = Arc::new(rocky_credentials::RootKey::generate());
+    let owner_settings = Settings::create(
+        &schema,
+        &owner_store,
+        crate::enrollment::DEFAULT_TTL,
+        Arc::new(root_key.identity()),
+        &*root_key,
+    )?;
+    owner_settings.save(&owner_dir.join("rocky.sqlite")).await?;
+    let owner_vault = owner_settings.vault(&owner_store);
+    let owner_transport = hub
+        .connector("owner")
+        .start(true, Settings::route_secret(&owner_vault)?)
+        .await?;
+    let a = node(&owner_dir, owner_settings, owner_vault, owner_transport).await?;
+    a.follow_main().await?;
+
+    let b = enrolled(
+        &root.path().join("admin"),
+        &hub,
+        "admin",
+        Some((&a, crate::Access::Full)),
+    )
+    .await?;
+    let person = b.me().await?.person;
+    let signer: Arc<dyn crate::IdentityProvider> = root_key.clone();
+    a.make_admin(
+        person,
+        &crate::node::Root::lent(Some(crate::identities::Loan::untracked(signer))),
+    )
+    .await?;
+    b.renew_now().await?;
+
+    let contact_b = {
+        let link = b.network.read().await;
+        b.settings
+            .lock()
+            .await
+            .contact(&b.vault, &*link.as_ref().ok_or("link")?.transport)
+            .await?
+            .0
+    };
+    a.configure(|settings| settings.add_peer(&a.vault, &contact_b))
+        .await?;
+    let key_a = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+    let key_b = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+    a.configure(|settings| {
+        settings.regard_as_issuers(&[key_b].into());
+        Ok(())
+    })
+    .await?;
+    b.configure(|settings| {
+        settings.regard_as_issuers(&[key_a].into());
+        Ok(())
+    })
+    .await?;
+
+    enable(&a).await?;
+    enable(&b).await?;
+    while !a.current().is_some_and(|link| link.live.contains(key_b))
+        || !b.current().is_some_and(|link| link.live.contains(key_a))
+    {
+        tokio::task::yield_now().await;
+    }
+
+    let (higher, lower, lower_key) = if key_a > key_b {
+        (&a, &b, key_b)
+    } else {
+        (&b, &a, key_a)
+    };
+    a.automatic.store(false, Ordering::SeqCst);
+    b.automatic.store(false, Ordering::SeqCst);
+    let start_tip = higher.replica.followed_tip().await;
+    let batch = rocky_secure::ROUTINE_SEAL_TRANSACTIONS as u8;
+    for handle in 0..batch {
+        add(higher, handle).await?;
+    }
+    assert!(
+        higher
+            .current()
+            .is_some_and(|link| link.live.contains(lower_key)),
+        "lower admin must still be live-linked"
+    );
+    assert!(higher.seal_routinely().await.is_none());
+    assert_eq!(
+        higher.replica.followed_tip().await,
+        start_tip,
+        "higher-ranked admin must wait past the base threshold while a lower admin is live-linked"
+    );
+
+    lower.detach().await;
+    while higher
+        .current()
+        .is_some_and(|link| link.live.contains(lower_key))
+    {
+        tokio::task::yield_now().await;
+    }
+    assert!(higher.seal_routinely().await.is_none());
+    assert_ne!(
+        higher.replica.followed_tip().await,
+        start_tip,
+        "once the lower admin disconnects, the remaining admin must seal immediately at the base threshold"
+    );
+    higher.detach().await;
     Ok(())
 }

@@ -4,6 +4,7 @@ use rocky_secure::EarlierEpochWrites;
 
 const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
+const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
 
 fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
     watch.borrow_and_update();
@@ -68,12 +69,43 @@ impl Node {
         None
     }
     pub(super) async fn seal_routinely(&self) -> Option<crate::SealSkip> {
-        self.settings.lock().await.admin_links()?;
+        let (identity, issuers) = {
+            let settings = self.settings.lock().await;
+            settings.admin_links()?;
+            (settings.identity, settings.issuers.clone())
+        };
         let scope = self.domain().scope;
         let sealed = async {
-            let byte_threshold = (self.replica.retention_limits().await.hard_bytes / 4) as u64;
-            let routine_due = self.replica.unsealed_replayed_transactions().await?
-                >= rocky_secure::ROUTINE_SEAL_TRANSACTIONS
+            let own = Settings::node_key(&self.vault)?.public_key();
+            let revocations = self.replica.revocations().await;
+            let live_lower_admins = self
+                .current()
+                .map(|link| {
+                    issuers
+                        .into_iter()
+                        .chain(
+                            revocations
+                                .certificates()
+                                .filter(|certificate| {
+                                    certificate.issuer == identity
+                                        && !certificate.is_line_signer().unwrap_or(false)
+                                })
+                                .map(|certificate| certificate.capability.subject),
+                        )
+                        .filter(|peer| *peer < own && link.live.contains(*peer))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len() as u64
+                })
+                .unwrap_or(0);
+            let tx_threshold = rocky_secure::ROUTINE_SEAL_TRANSACTIONS.saturating_add(
+                live_lower_admins.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS),
+            );
+            let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
+            let base_bytes = hard_bytes / 4;
+            let byte_threshold = base_bytes
+                .saturating_add((base_bytes / 4).saturating_mul(live_lower_admins))
+                .min(hard_bytes / 2);
+            let routine_due = self.replica.unsealed_replayed_transactions().await? >= tx_threshold
                 || (byte_threshold > 0
                     && self.replica.retained_bytes().await? >= byte_threshold
                     && self

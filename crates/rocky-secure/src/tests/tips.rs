@@ -1693,3 +1693,58 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
         "a deleted statement stays out after reopening"
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_sealed_frame_still_applies_when_its_signers_retirement_revocation_arrives_first() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let a_key = PrivateKey::new();
+    let b_key = PrivateKey::new();
+    let c_key = PrivateKey::new();
+    let a = open(&f, &dir.path().join("a.db"), &a_key).await;
+    let b = open(&f, &dir.path().join("b.db"), &b_key).await;
+    let c = open(&f, &dir.path().join("c.db"), &c_key).await;
+    for replica in [&a, &b, &c] {
+        main(&f, replica).await;
+    }
+
+    let frame = insert(&f, &a, 1, "Sealed before retirement").await;
+    b.receive(frame.clone()).await.unwrap();
+    let sealed = advance(&f, &b).await;
+
+    c.receive_tip_statements(&sealed).await.unwrap();
+    let retirement = RevocationSet::try_from(vec![
+        SignedRevocation::sign_in(
+            Revocation {
+                app: f.public.domain.app,
+                issuer: f.publisher.public_key(),
+                time: now().unwrap(),
+                nodes: [PeerId::of(a_key.public_key())].into(),
+                identities: Default::default(),
+                capabilities: Default::default(),
+                cut: Vec::new(),
+                mode: rocky_credentials::RevocationMode::Lost,
+            },
+            &f.publisher,
+            &CredentialChain::default(),
+            rocky_credentials::DatabaseContext {
+                publisher: f.publisher.public_key(),
+                scope: f.public.domain,
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    c.learn_revocations(&retirement).await.unwrap();
+
+    c.receive(frame).await.unwrap();
+    assert_eq!(c.snapshot(f.public).await.unwrap().rows.len(), 1);
+    assert!(
+        !c.blockers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|blocker| matches!(blocker.kind, crate::BlockerKind::PendingFrames { .. })),
+        "C should not be stuck on pending frames"
+    );
+}

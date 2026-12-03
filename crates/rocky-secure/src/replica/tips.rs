@@ -1074,6 +1074,9 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             self.line_nodes.insert(bound_root, author.clone());
         }
+        if selected.is_some() {
+            self.line_node_failure = None;
+        }
         self.node_author = selected;
         Ok(())
     }
@@ -2109,6 +2112,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         })?;
         inner.line_nodes.insert(bound_root, selected.clone());
         inner.node_author = Some(selected);
+        inner.line_node_failure = None;
         flush_guard(inner, &self.inner).await.map(|_| ())
     }
     pub async fn own_chain(

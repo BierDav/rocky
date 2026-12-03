@@ -504,8 +504,11 @@ impl<A: RowApplication> Inner<A> {
         }
         self.ledger_marks(scope).await
     }
+    async fn ledger_suspended(&self, scope: ResourceScope) -> Result<bool, Error> {
+        Ok(!self.ledger_readable(scope) || self.ledger_queued(scope).await?)
+    }
     pub(super) async fn ledger_waits(&self, scope: ResourceScope) -> Result<bool, Error> {
-        if !self.ledger_readable(scope) || self.ledger_queued(scope).await? {
+        if self.ledger_suspended(scope).await? {
             return Ok(true);
         }
         if !self.has_pruned_prefix(scope).await? {
@@ -529,9 +532,10 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         mark: Option<(i64, IdentityLedger)>,
     ) -> Result<IdentityLedger, Error> {
-        if self.ledger_waits(scope).await? {
+        if self.ledger_suspended(scope).await? {
             return Ok(IdentityLedger::default());
         }
+        let retained_only = self.ledger_waits(scope).await?;
         let (mut after, mut ledger) = match (self.checkpoint_record(id, true).await?, mark) {
             (record, Some(mark)) => {
                 if let Some(record) = record {
@@ -541,10 +545,11 @@ impl<A: RowApplication> Inner<A> {
             }
             (Some(record), None) => {
                 let signed = self.verify_record(scope, &record)?;
-                (
-                    record.position,
-                    IdentityLedger::based(&signed.statement.identities)?,
-                )
+                let based = match retained_only {
+                    true => IdentityLedger::default(),
+                    false => IdentityLedger::based(&signed.statement.identities)?,
+                };
+                (record.position, based)
             }
             (None, None) => (0, IdentityLedger::default()),
         };
@@ -592,7 +597,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         births: &[checkpoint::IdentityMark],
     ) -> Result<(), Error> {
-        if births.is_empty() || self.ledger_waits(scope).await? {
+        if births.is_empty() || self.ledger_suspended(scope).await? {
             return Ok(());
         }
         for birth in births {
@@ -605,7 +610,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         ledger: IdentityLedger,
     ) -> Result<(), Error> {
-        let marks = match self.ledger_waits(scope).await? {
+        let marks = match self.ledger_suspended(scope).await? {
             true => Vec::new(),
             false => ledger.into_marks(),
         };
@@ -742,6 +747,34 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .map(|(table, updates)| (table.as_str(), *updates)),
         ))
+    }
+    pub(super) async fn rebuild_waiting_ledgers(&self) -> Result<(), Error> {
+        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
+                return Err(Error::Corrupt("identity ledger scope".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if self.ledger_suspended(scope).await? || !self.ledger_waits(scope).await? {
+                continue;
+            }
+            let permanent = self.identity_marks(scope).await?;
+            let stored = self.ledger_marks(scope).await?;
+            let within_permanent = stored.iter().all(|mark| {
+                permanent.iter().any(|held| {
+                    held.author == mark.author
+                        && held.signer == mark.signer
+                        && held.sequence >= mark.sequence
+                })
+            });
+            if !within_permanent {
+                continue;
+            }
+            let recomputed = self.recomputed_ledger(scope, *id).await?;
+            if recomputed.clone().into_marks() != stored {
+                self.replace_ledger(scope, recomputed).await?;
+            }
+        }
+        Ok(())
     }
     pub(super) async fn verify_identity_ledgers(&self) -> Result<(), Error> {
         self.verify_identity_ledgers_from(&BTreeMap::new())

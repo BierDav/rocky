@@ -361,6 +361,36 @@ async fn reopened(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey
         .unwrap()
 }
 
+async fn deliver_ignoring_failures(
+    lineage: &Lineage,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) {
+    target
+        .receive_tip_statements(&source.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    let credentials = lineage.credentials(3, key);
+    source
+        .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
+        .await
+        .unwrap();
+    let page = source
+        .range_page(
+            key.public_key(),
+            &credentials,
+            &target.frontier(scope).await.unwrap(),
+            None,
+            MAX_SECURE_FRAME,
+        )
+        .await
+        .unwrap();
+    assert!(page.next.is_none());
+    let _interrupted_receive_leaves_nothing_behind = target.receive_all(page.frames).await;
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_replayed_scope_on_a_pruned_base_rewinds_and_rebuilds_into_a_ledger_that_reopens() {
     let lineage = Lineage::pinned(231);
@@ -409,6 +439,15 @@ async fn a_replayed_scope_on_a_pruned_base_rewinds_and_rebuilds_into_a_ledger_th
     insert(&b, "early", "from b").await;
     insert(&a, "late", "from a").await;
     churn(&a, 2, "d").await;
+    a.arm_crash(Some(crate::CrashPoint::Rewind)).await;
+    deliver_ignoring_failures(&lineage, &b, &a, &keys[0], scope).await;
+    assert_eq!(
+        a.crashed().await,
+        Some(crate::CrashPoint::Rewind),
+        "b's earlier birth rewinds a's later frames"
+    );
+    drop(a);
+    let a = reopened(&lineage, &dir, "a", &keys[0]).await;
     sync(&lineage, &b, &a, &keys[0]).await;
     a.audit(scope).await.unwrap();
     drop(a);

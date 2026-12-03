@@ -1084,8 +1084,124 @@ async fn an_approval_outlives_a_catch_up_that_left_the_gap_open() {
     behind.listing.begin_rebootstrap(again).await.unwrap();
 }
 
+async fn query(replica: &Replica, sql: &str, scope: ResourceScope) -> Vec<Vec<SqlValue>> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::collect_rows(
+        inner
+            .conn
+            .query(sql, [encode(&scope).unwrap()])
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn ledger(replica: &Replica, scope: ResourceScope) -> Vec<Vec<SqlValue>> {
+    query(
+        replica,
+        "SELECT author,signer,sequence FROM secure_identity_ledger WHERE scope=? ORDER BY author",
+        scope,
+    )
+    .await
+}
+
+async fn own_marks(replica: &Replica, scope: ResourceScope) -> Vec<(Vec<u8>, i64)> {
+    query(
+        replica,
+        "SELECT author,sequence FROM secure_identity_own WHERE scope=? ORDER BY author",
+        scope,
+    )
+    .await
+    .into_iter()
+    .map(|record| match record.as_slice() {
+        [SqlValue::Blob(author), SqlValue::Integer(sequence)] => (author.clone(), *sequence),
+        other => panic!("{other:?}"),
+    })
+    .collect()
+}
+
+async fn wind_back(replica: &Replica, scope: ResourceScope, author: &[u8], sequence: i64) {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    for sql in [
+        "UPDATE secure_identity_marks SET sequence=? WHERE scope=? AND author=?",
+        "UPDATE secure_identity_own SET sequence=? WHERE scope=? AND author=?",
+        "UPDATE secure_identity_ledger SET sequence=? WHERE scope=? AND author=?",
+    ] {
+        inner
+            .conn
+            .execute(
+                sql,
+                crate::storage::bindings(vec![
+                    SqlValue::Integer(sequence),
+                    SqlValue::Blob(encode(&scope).unwrap()),
+                    SqlValue::Blob(author.to_vec()),
+                ]),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn dropped(replica: &Replica, hash: Hash) -> Option<String> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    match crate::storage::collect_rows(
+        inner
+            .conn
+            .query(
+                "SELECT dropped FROM secure_replayed WHERE hash=?",
+                [hash.as_bytes().to_vec()],
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .first()
+    .map(Vec::as_slice)
+    {
+        Some([SqlValue::Text(reason)]) => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+async fn reborn_on(replica: &Replica, scope: ResourceScope) -> Hash {
+    let before = own_marks(replica, scope).await;
+    insert(replica, "r", "first birth").await;
+    let after = own_marks(replica, scope).await;
+    let (author, sequence) = after
+        .into_iter()
+        .find(|mark| !before.contains(mark))
+        .expect("the insert raised its author's mark");
+    delete(replica, "r").await;
+    wind_back(replica, scope, &author, sequence - 1).await;
+    let operations = "SELECT hash FROM secure_operations WHERE scope=? ORDER BY hash";
+    let earlier = query(replica, operations, scope).await;
+    insert(replica, "z", "second birth of r's identity").await;
+    let mut added: Vec<_> = query(replica, operations, scope)
+        .await
+        .into_iter()
+        .filter(|record| !earlier.contains(record))
+        .collect();
+    let (Some(record), None) = (added.pop(), added.pop()) else {
+        panic!("one operation");
+    };
+    let [SqlValue::Blob(hash)] = record.as_slice() else {
+        panic!("{record:?}");
+    };
+    assert_eq!(
+        own_marks(replica, scope)
+            .await
+            .into_iter()
+            .find(|(held, _)| *held == author),
+        Some((author, sequence)),
+        "the forged insert reuses r's identity"
+    );
+    Hash::from_bytes(hash.as_slice().try_into().unwrap())
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn births_on_an_off_path_pruned_base_keep_the_waiting_ledger_empty_across_reopen() {
+async fn births_applied_while_an_off_path_pruned_base_waits_keep_admission_and_reopen() {
     let Rivals {
         lineage,
         _dir: dir,
@@ -1095,15 +1211,18 @@ async fn births_on_an_off_path_pruned_base_keep_the_waiting_ledger_empty_across_
     } = off_path_base(true).await;
     let scope = lineage.scope("items");
     let path = dir.path().join("a.db");
-    let ledger = "SELECT count(*) FROM secure_identity_ledger";
     insert(&b, "n", "new").await;
-    insert(&b, "m", "more").await;
+    let second_birth = reborn_on(&b, scope).await;
     sync(&lineage, &b, &a, &keys[0]).await;
     assert!(need(&a, &lineage, scope).await.is_some());
+    assert!(
+        !ledger(&a, scope).await.is_empty(),
+        "births applied while the base waits stay in the ledger"
+    );
     assert_eq!(
-        scalar(&a, ledger).await,
-        0,
-        "a scope whose pruned base lost its seal keeps no ledger while it waits"
+        dropped(&a, second_birth).await.as_deref(),
+        Some("admission"),
+        "a second birth of an identity born while the base waits is refused"
     );
     drop(a);
     let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
@@ -1114,14 +1233,74 @@ async fn births_on_an_off_path_pruned_base_keep_the_waiting_ledger_empty_across_
     );
     assert_eq!(need(&a, &lineage, scope).await, None);
     sync(&lineage, &b, &a, &keys[0]).await;
-    insert(&a, "z", "after the restore").await;
-    assert!(scalar(&a, ledger).await > 0);
+    assert_eq!(
+        dropped(&a, second_birth).await.as_deref(),
+        Some("admission"),
+        "the restored base refuses the second birth alike"
+    );
+    insert(&a, "after", "the restore").await;
     a.audit(scope).await.unwrap();
     drop(a);
     let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
     a.audit(scope).await.unwrap();
     let held = titles(&a).await;
-    for row in [["n", "new"], ["m", "more"], ["z", "after the restore"]] {
+    for row in [["n", "new"], ["after", "the restore"]] {
+        assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
+    }
+    assert!(!held.iter().any(|row| row[0] == text("z")), "{held:?}");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_rebuilds_a_waiting_ledger_an_earlier_version_left_behind() {
+    let Rivals {
+        lineage,
+        _dir: dir,
+        keys,
+        a,
+        b,
+    } = off_path_base(true).await;
+    let scope = lineage.scope("items");
+    let path = dir.path().join("a.db");
+    insert(&b, "n", "new").await;
+    insert(&b, "m", "more").await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    let rebuilt = ledger(&a, scope).await;
+    assert!(!rebuilt.is_empty());
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "DELETE FROM secure_identity_ledger WHERE scope=?",
+                [encode(&scope).unwrap()],
+            )
+            .await
+            .unwrap();
+    }
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    assert_eq!(
+        ledger(&a, scope).await,
+        rebuilt,
+        "open rebuilds the waiting ledger from the retained history"
+    );
+    a.flush().await.unwrap();
+    a.maintain().await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
+            .await
+            .unwrap()
+    );
+    assert_eq!(need(&a, &lineage, scope).await, None);
+    sync(&lineage, &b, &a, &keys[0]).await;
+    insert(&a, "after", "the restore").await;
+    a.audit(scope).await.unwrap();
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    a.audit(scope).await.unwrap();
+    let held = titles(&a).await;
+    for row in [["n", "new"], ["m", "more"], ["after", "the restore"]] {
         assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
     }
 }

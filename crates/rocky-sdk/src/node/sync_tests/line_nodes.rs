@@ -197,8 +197,8 @@ async fn forked_line_signer() -> Result<(), Failure> {
     let voided = node.blockers().await?;
     assert_eq!(
         line_node(&voided).map(|blocker| blocker.clears_by.clone()),
-        Some(ClearsBy::Application),
-        "a fork voids the line signer: {voided:?}"
+        Some(ClearsBy::LocalWork),
+        "a fork voids the line signer, and this device mints its replacement: {voided:?}"
     );
 
     crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
@@ -425,20 +425,101 @@ async fn line_signer_retirement_skips_rotation() -> Result<(), Failure> {
     Ok(())
 }
 
+#[tokio::test]
+async fn revoking_a_node_certified_as_device_and_line_signer_still_rotates_exposure()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(doubly_certified_node_revocation_rotates())
+        .await
+}
+async fn doubly_certified_node_revocation_rotates() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    let mut settings = node.settings.lock().await;
+    let mut known = node.replica.revocations().await;
+    known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+    let owner_id = settings.identity;
+    let membership = known.membership()?;
+    let sequence = membership.next_sequence(owner_id)?;
+    let head = membership.head(owner_id).map(|head| head.certificate);
+    let (key, device, line_signer) = loop {
+        let key = PrivateKey::new();
+        let device = settings
+            .identity_links()
+            .certify_member(&*identity, &key, sequence, head)?
+            .0
+            .pop()
+            .ok_or("missing device certificate")?;
+        let line_signer = settings
+            .identity_links()
+            .certify_line_signer(&*identity, &key, sequence + 1, Some(device.id()?))?
+            .0
+            .pop()
+            .ok_or("missing line signer certificate")?;
+        if line_signer.id()? < device.id()? {
+            break (key, device, line_signer);
+        }
+    };
+    known.link(device.clone())?;
+    known.link(line_signer)?;
+    assert!(
+        known
+            .certificates()
+            .find(|certificate| certificate.capability.subject == key.public_key())
+            .is_some_and(|certificate| certificate.is_line_signer().unwrap_or(false)),
+        "the line-signer certificate is the first one listed for the node"
+    );
+    let revocation = rocky_credentials::SignedRevocation::sign(
+        rocky_credentials::Revocation {
+            app: node.domain().manifest().app,
+            issuer: owner_id,
+            time: now()?,
+            nodes: [rocky_credentials::PeerId::of(key.public_key())].into(),
+            identities: Default::default(),
+            capabilities: Default::default(),
+            cut: Vec::new(),
+            mode: rocky_credentials::RevocationMode::Lost,
+        },
+        &*identity,
+        &settings.identity_links().with_certificate(device),
+    )?;
+    known.merge_in(
+        &RevocationSet::try_from(vec![revocation])?,
+        settings.database_context()?,
+        now()?,
+    )?;
+    settings.learn_revocations(&known)?;
+    let registry = node.registry(&settings).await?;
+    let mut draft = (**settings).clone();
+    assert!(
+        draft.begin_exposure_rotation(&registry)?,
+        "losing a device rotates exposure even when the same node also signs lines"
+    );
+    Ok(())
+}
+
 async fn sync_with(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
     let transport = node.current().ok_or("service")?.transport.clone();
     node.reconcile(&*transport, peer.0, peer.1, false).await?;
     Ok(())
 }
 
-#[tokio::test]
-async fn exhausted_owner_at_membership_limit_recovers_on_reopen_without_relinking()
--> Result<(), Failure> {
-    tokio::task::LocalSet::new()
-        .run_until(exhausted_owner_reopens_and_recovers())
-        .await
+struct LostSealRace {
+    _root: tempfile::TempDir,
+    hub: Arc<Hub>,
+    schema: Schema,
+    identity: Arc<dyn rocky_credentials::IdentityProvider>,
+    loser: Arc<Node>,
+    winner: Arc<Node>,
+    loser_dir: std::path::PathBuf,
+    loser_secrets: Arc<dyn crate::SecretStore>,
+    loser_name: &'static str,
+    winner_peer: PublicKey,
+    winner_target: Contact,
+    line_root: String,
 }
-async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
+
+async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
     let schema = Schema::parse(SCHEMA)?;
@@ -557,25 +638,23 @@ async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
     let tip_b = node_b.replica.followed_tip().await;
     assert_ne!(tip_a, tip_b);
 
-    let (loser, winner, loser_dir, loser_secrets, loser_name, winner_peer, winner_target) = {
-        let mut combined = node_a.replica.tip_graph(scope).await?;
-        for statement in node_b.replica.tip_statements(None, 32).await? {
-            statement.append(&mut combined);
-        }
-        let winning = combined
-            .bookmark("main")?
-            .ok_or("missing main bookmark after seal race")?;
+    let mut combined = node_a.replica.tip_graph(scope).await?;
+    for statement in node_b.replica.tip_statements(None, 32).await? {
+        statement.append(&mut combined);
+    }
+    let winning = combined
+        .bookmark("main")?
+        .ok_or("missing main bookmark after seal race")?;
+    let (loser, winner, loser_dir, loser_secrets, loser_name, winner_peer, winner_target) =
         if winning == tip_b {
             (
-                &node_a, &node_b, dir_a, secrets_a, "owner-a", peer_b, target_b,
+                node_a, node_b, dir_a, secrets_a, "owner-a", peer_b, target_b,
             )
         } else {
             (
-                &node_b, &node_a, dir_b, secrets_b, "owner-b", peer_a, target_a,
+                node_b, node_a, dir_b, secrets_b, "owner-b", peer_a, target_a,
             )
-        }
-    };
-
+        };
     let line_root = HEXLOWER.encode(
         &loser
             .replica
@@ -584,127 +663,210 @@ async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
             .author_line_roots(loser.replica.followed_tip().await)?[0]
             .0,
     );
-    let mut saved_entries: Vec<serde_json::Value> = Vec::new();
-    let mut handle = 10_u8;
-    loop {
-        let mut settings = loser.settings.lock().await;
-        let mut known = loser.replica.revocations().await;
-        known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
-        let owner_id = settings.identity;
-        let membership = known.membership()?;
-        if !membership.can_link(owner_id, |node| known.identity_unlinks(owner_id, node)) {
-            break;
-        }
-        let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
-        let links = settings.identity_links();
-        let certificate = links
-            .clone()
-            .certify_line_signer(
-                &*identity,
-                &key,
-                membership.next_sequence(owner_id)?,
-                membership.head(owner_id).map(|head| head.certificate),
-            )?
-            .0
-            .pop()
-            .ok_or("missing line signer certificate")?;
-        known.link(certificate.clone())?;
-        let credentials = settings.chain_for(&key, links, certificate, &loser.domain())?;
-        settings.learn_revocations(&known)?;
-        settings.save(&loser.replica).await?;
-        loser.replica.learn_revocations(&known).await?;
-        drop(settings);
+    Ok(LostSealRace {
+        _root: root,
+        hub,
+        schema,
+        identity,
+        loser,
+        winner,
+        loser_dir,
+        loser_secrets,
+        loser_name,
+        winner_peer,
+        winner_target,
+        line_root,
+    })
+}
 
-        loser
-            .replica
-            .register_line_node(rocky_secure::LineNode {
-                key: key.clone(),
-                credentials: credentials.clone(),
+const DEAD_LINE: [u8; 32] = [0xee; 32];
+
+impl LostSealRace {
+    async fn fill_membership_with_line_signers(
+        &self,
+        place: impl Fn(u8) -> (bool, String),
+    ) -> Result<(), Failure> {
+        let loser = &self.loser;
+        let mut saved_entries: Vec<serde_json::Value> = Vec::new();
+        let mut handle = 10_u8;
+        loop {
+            let mut settings = loser.settings.lock().await;
+            let mut known = loser.replica.revocations().await;
+            known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+            let owner_id = settings.identity;
+            let membership = known.membership()?;
+            if !membership.can_link(owner_id, |node| known.identity_unlinks(owner_id, node)) {
+                break;
+            }
+            let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
+            let links = settings.identity_links();
+            let certificate = links
+                .clone()
+                .certify_line_signer(
+                    &*self.identity,
+                    &key,
+                    membership.next_sequence(owner_id)?,
+                    membership.head(owner_id).map(|head| head.certificate),
+                )?
+                .0
+                .pop()
+                .ok_or("missing line signer certificate")?;
+            known.link(certificate.clone())?;
+            let credentials = settings.chain_for(&key, links, certificate, &loser.domain())?;
+            settings.learn_revocations(&known)?;
+            settings.save(&loser.replica).await?;
+            loser.replica.learn_revocations(&known).await?;
+            drop(settings);
+
+            let (used, line) = place(handle);
+            if used {
+                loser
+                    .replica
+                    .register_line_node(rocky_secure::LineNode {
+                        key: key.clone(),
+                        credentials: credentials.clone(),
+                    })
+                    .await?;
+                add(loser, handle).await?;
+            }
+            saved_entries.push(json!({
+                "line": line,
+                "key": key.as_bytes().to_vec(),
+                "credentials": credentials,
+            }));
+            handle += 1;
+        }
+        assert!(
+            saved_entries.len() >= rocky_credentials::MAX_MEMBERSHIP_NODES - 2,
+            "expected exhausted membership, got {} line signers",
+            saved_entries.len()
+        );
+        loser.vault.store_bytes(
+            crate::node::tip_nodes::ROLE,
+            &serde_json::to_vec(&json!({
+                "format": 2,
+                "nodes": saved_entries,
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    async fn follow_the_winner_at_full_membership(&self) -> Result<(), Failure> {
+        let target = (self.winner_peer, &self.winner_target);
+        self.hub.set_down("owner-a", "owner-b", false);
+        sync_with(&self.loser, target).await?;
+        self.winner
+            .seal_followed(self.winner.domain().scope)
+            .await?;
+        sync_with(&self.loser, target).await?;
+
+        let known = self.loser.replica.revocations().await;
+        let owner_id = self.loser.settings.lock().await.identity;
+        assert!(
+            !known
+                .membership()?
+                .can_link(owner_id, |node| known.identity_unlinks(owner_id, node)),
+            "loser must be at 32/32 membership places before reopen"
+        );
+        assert!(self.loser.replica.line_node_needed().await);
+        assert!(
+            line_node(&self.loser.blockers().await?).is_some(),
+            "loser must show LineNode blocker before reopen"
+        );
+        Ok(())
+    }
+
+    async fn reopen_the_loser_and_write(self) -> Result<(), Failure> {
+        self.loser.detach().await;
+        self.winner.detach().await;
+        let Self {
+            _root,
+            hub,
+            schema,
+            identity,
+            loser,
+            winner,
+            loser_dir,
+            loser_secrets,
+            loser_name,
+            ..
+        } = self;
+        drop(loser);
+        drop(winner);
+
+        let reopened = crate::Configuration::new(&loser_dir, &schema)?
+            .secrets(loser_secrets)
+            .identity(identity)
+            .sync(crate::SyncMode::Manual)
+            .network(Network::Owned(hub.connector(loser_name)))
+            .open()
+            .await?;
+        let blockers = reopened.status().await?.blockers();
+        assert!(
+            blockers.is_empty(),
+            "reopen with owner identity must automatically retire stranded signers and clear blockers: {blockers:?}"
+        );
+        reopened
+            .write(async |tx| {
+                tx.execute(
+                    "INSERT INTO items(key, title) VALUES ('recovered', 'After reopen')",
+                    crate::params![],
+                )
+                .await?;
+                Ok::<(), crate::Error>(())
             })
             .await?;
-        add(loser, handle).await?;
-        let tagged_line = if handle == 10 {
-            HEXLOWER.encode(&[0xee; 32])
+        let rows = reopened
+            .query(
+                "SELECT title FROM items WHERE key = 'recovered'",
+                crate::params![],
+            )
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(rows.len(), 1);
+        reopened.close().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn exhausted_owner_at_membership_limit_recovers_on_reopen_without_relinking()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(exhausted_owner_reopens_and_recovers())
+        .await
+}
+async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
+    let race = lose_a_seal_race().await?;
+    let line_root = race.line_root.clone();
+    race.fill_membership_with_line_signers(|handle| {
+        let line = if handle == 10 {
+            HEXLOWER.encode(&DEAD_LINE)
         } else {
             line_root.clone()
         };
-        saved_entries.push(json!({
-            "line": tagged_line,
-            "key": key.as_bytes().to_vec(),
-            "credentials": credentials,
-        }));
-        handle += 1;
-    }
-    assert!(
-        saved_entries.len() >= rocky_credentials::MAX_MEMBERSHIP_NODES - 2,
-        "expected exhausted membership, got {} line signers",
-        saved_entries.len()
-    );
-    loser.vault.store_bytes(
-        crate::node::tip_nodes::ROLE,
-        &serde_json::to_vec(&json!({
-            "format": 2,
-            "nodes": saved_entries,
-        }))?,
-    )?;
+        (true, line)
+    })
+    .await?;
+    race.follow_the_winner_at_full_membership().await?;
+    race.reopen_the_loser_and_write().await
+}
 
-    hub.set_down("owner-a", "owner-b", false);
-    sync_with(loser, (winner_peer, &winner_target)).await?;
-    winner.seal_followed(scope).await?;
-    sync_with(loser, (winner_peer, &winner_target)).await?;
-
-    let known = loser.replica.revocations().await;
-    let owner_id = loser.settings.lock().await.identity;
-    assert!(
-        !known
-            .membership()?
-            .can_link(owner_id, |node| known.identity_unlinks(owner_id, node)),
-        "loser must be at 32/32 membership places before reopen"
-    );
-    assert!(loser.replica.line_node_needed().await);
-    assert!(
-        line_node(&loser.blockers().await?).is_some(),
-        "loser must show LineNode blocker before reopen"
-    );
-
-    loser.detach().await;
-    winner.detach().await;
-    drop(node_a);
-    drop(node_b);
-
-    let reopened = crate::Configuration::new(&loser_dir, &schema)?
-        .secrets(loser_secrets)
-        .identity(identity)
-        .sync(crate::SyncMode::Manual)
-        .network(Network::Owned(hub.connector(loser_name)))
-        .open()
+#[tokio::test]
+async fn unused_line_signers_saved_for_a_dead_line_are_retired_on_reopen_at_full_membership()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(unused_dead_line_signers_retire_on_reopen())
+        .await
+}
+async fn unused_dead_line_signers_retire_on_reopen() -> Result<(), Failure> {
+    let race = lose_a_seal_race().await?;
+    add(&race.loser, 9).await?;
+    race.fill_membership_with_line_signers(|_| (false, HEXLOWER.encode(&DEAD_LINE)))
         .await?;
-    let blockers = reopened.status().await?.blockers();
-    assert!(
-        blockers.is_empty(),
-        "reopen with owner identity must automatically retire stranded signers and clear blockers: {blockers:?}"
-    );
-    reopened
-        .write(async |tx| {
-            tx.execute(
-                "INSERT INTO items(key, title) VALUES ('recovered', 'After reopen')",
-                crate::params![],
-            )
-            .await?;
-            Ok::<(), crate::Error>(())
-        })
-        .await?;
-    let rows = reopened
-        .query(
-            "SELECT title FROM items WHERE key = 'recovered'",
-            crate::params![],
-        )
-        .await?
-        .collect()
-        .await?;
-    assert_eq!(rows.len(), 1);
-    reopened.close().await?;
-    Ok(())
+    race.follow_the_winner_at_full_membership().await?;
+    race.reopen_the_loser_and_write().await
 }
 
 #[tokio::test]

@@ -672,11 +672,27 @@ impl<A: RowApplication> EncryptedReplica<A> {
 const RETIREMENT_PAGE: i64 = 64;
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn valid_node_credential(
+        &self,
+        chain: &CredentialChain,
+        node: PublicKey,
+        time: u64,
+    ) -> bool {
+        self.verified_chain(chain, &self.config.revocations, time)
+            .and_then(|verified| {
+                verified
+                    .selectors(node, &self.config.revocations, time)
+                    .map_err(credential)
+            })
+            .is_ok()
+    }
     pub(super) fn needs_line_node(&self, time: u64) -> bool {
         self.workspace.followed.is_some()
-            && self
-                .verified_chain(&self.config.credentials, &self.config.revocations, time)
-                .is_ok()
+            && self.valid_node_credential(
+                &self.config.credentials,
+                self.config.node.public_key(),
+                time,
+            )
             && match &self.node_author {
                 None => true,
                 Some(author) => {

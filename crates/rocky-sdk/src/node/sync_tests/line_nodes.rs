@@ -208,6 +208,64 @@ async fn forked_line_signer() -> Result<(), Failure> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_valid_device_replaces_its_line_signer_once_that_signer_is_unlinked()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(unlinked_line_signer_is_replaced())
+        .await
+}
+async fn unlinked_line_signer_is_replaced() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    node.replica.lose_node_author().await;
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    add(&node, 1).await?;
+    let tip = node.replica.followed_tip().await;
+    {
+        let mut settings = node.settings.lock().await;
+        let mut known = node.replica.revocations().await;
+        known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+        let line_signer = known
+            .certificates()
+            .find(|certificate| certificate.is_line_signer().unwrap_or(false))
+            .ok_or("missing line signer certificate")?
+            .clone();
+        let unlink = settings
+            .identity_links()
+            .with_certificate(line_signer.clone())
+            .unlink(
+                &*identity,
+                node.domain().manifest().app,
+                now()?,
+                line_signer.capability.subject,
+            )?;
+        known.merge_in(
+            &RevocationSet::try_from(vec![unlink])?,
+            settings.database_context()?,
+            now()?,
+        )?;
+        settings.learn_revocations(&known)?;
+        settings.save(&node.replica).await?;
+        node.replica.learn_revocations(&known).await?;
+    }
+    assert_eq!(
+        node.replica.followed_tip().await,
+        tip,
+        "the unlink leaves the followed tip unchanged"
+    );
+    assert!(
+        node.replica.line_node_needed().await,
+        "an unlinked line signer needs a replacement"
+    );
+
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    assert!(!node.replica.line_node_needed().await);
+    assert!(line_node(&node.blockers().await?).is_none());
+    add(&node, 2).await?;
+    Ok(())
+}
+
 struct CountingIdentity {
     inner: Arc<dyn rocky_credentials::IdentityProvider>,
     signs: Arc<std::sync::atomic::AtomicUsize>,
@@ -685,8 +743,9 @@ impl LostSealRace {
     async fn fill_membership_with_line_signers(
         &self,
         place: impl Fn(u8) -> (bool, String),
-    ) -> Result<(), Failure> {
+    ) -> Result<Vec<PublicKey>, Failure> {
         let loser = &self.loser;
+        let mut used_signers = Vec::new();
         let mut saved_entries: Vec<serde_json::Value> = Vec::new();
         let mut handle = 10_u8;
         loop {
@@ -728,6 +787,7 @@ impl LostSealRace {
                     })
                     .await?;
                 add(loser, handle).await?;
+                used_signers.push(key.public_key());
             }
             saved_entries.push(json!({
                 "line": line,
@@ -748,7 +808,7 @@ impl LostSealRace {
                 "nodes": saved_entries,
             }))?,
         )?;
-        Ok(())
+        Ok(used_signers)
     }
 
     async fn follow_the_winner_at_full_membership(&self) -> Result<(), Failure> {
@@ -831,7 +891,7 @@ impl LostSealRace {
 }
 
 #[tokio::test]
-async fn exhausted_owner_at_membership_limit_recovers_on_reopen_without_relinking()
+async fn exhausted_owner_retires_checkpointed_signers_on_reopen_despite_a_shared_root_bookmark()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(exhausted_owner_reopens_and_recovers())
@@ -840,16 +900,43 @@ async fn exhausted_owner_at_membership_limit_recovers_on_reopen_without_relinkin
 async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
     let race = lose_a_seal_race().await?;
     let line_root = race.line_root.clone();
-    race.fill_membership_with_line_signers(|handle| {
-        let line = if handle == 10 {
-            HEXLOWER.encode(&DEAD_LINE)
-        } else {
-            line_root.clone()
-        };
-        (true, line)
-    })
-    .await?;
+    let used = race
+        .fill_membership_with_line_signers(|_| (true, line_root.clone()))
+        .await?;
     race.follow_the_winner_at_full_membership().await?;
+    let scope = race.winner.domain().scope;
+    race.winner.create_bookmark(scope, "shared-root").await?;
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    let graph = race.loser.replica.tip_graph(scope).await?;
+    let shared = graph
+        .bookmark("shared-root")?
+        .ok_or("the second bookmark did not arrive")?;
+    assert!(
+        graph
+            .author_line_roots(shared)?
+            .iter()
+            .any(|root| HEXLOWER.encode(&root.0) == line_root),
+        "the second bookmark shares the used signers' saved root"
+    );
+    let candidates = || used.iter().map(|node| (*node, None)).collect::<Vec<_>>();
+    assert!(
+        race.loser
+            .replica
+            .retirable_line_nodes(candidates())
+            .await?
+            .is_empty(),
+        "used signers stay until a checkpoint covers their writes"
+    );
+    race.loser.compact_for_members(scope).await?;
+    assert_eq!(
+        race.loser
+            .replica
+            .retirable_line_nodes(candidates())
+            .await?
+            .len(),
+        used.len(),
+        "a checkpoint covering their writes makes the used signers retirable"
+    );
     race.reopen_the_loser_and_write().await
 }
 
@@ -876,17 +963,16 @@ async fn routine_seal_staggers_when_a_lower_admin_is_live_linked_and_seals_after
         .run_until(routine_seal_staggers_by_live_admin_rank())
         .await
 }
-async fn routine_seal_staggers_by_live_admin_rank() -> Result<(), Failure> {
-    let root = tempfile::tempdir()?;
-    let hub = Arc::new(Hub::default());
-    let schema = Schema::parse(SCHEMA)?;
-
-    let owner_dir = root.path().join("owner");
+async fn owner_with_root(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+) -> Result<(Arc<Node>, Arc<rocky_credentials::RootKey>), Failure> {
+    let owner_dir = root.join("owner");
     std::fs::create_dir_all(&owner_dir)?;
     let owner_store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
     let root_key = Arc::new(rocky_credentials::RootKey::generate());
     let owner_settings = Settings::create(
-        &schema,
+        &Schema::parse(SCHEMA)?,
         &owner_store,
         crate::enrollment::DEFAULT_TTL,
         Arc::new(root_key.identity()),
@@ -898,61 +984,58 @@ async fn routine_seal_staggers_by_live_admin_rank() -> Result<(), Failure> {
         .connector("owner")
         .start(true, Settings::route_secret(&owner_vault)?)
         .await?;
-    let a = node(&owner_dir, owner_settings, owner_vault, owner_transport).await?;
-    a.follow_main().await?;
+    let owner = node(&owner_dir, owner_settings, owner_vault, owner_transport).await?;
+    owner.follow_main().await?;
+    Ok((owner, root_key))
+}
 
-    let b = enrolled(
-        &root.path().join("admin"),
-        &hub,
-        "admin",
-        Some((&a, crate::Access::Full)),
-    )
-    .await?;
-    let person = b.me().await?.person;
+async fn promote(
+    owner: &Node,
+    root_key: &Arc<rocky_credentials::RootKey>,
+    admin: &Node,
+) -> Result<(), Failure> {
     let signer: Arc<dyn crate::IdentityProvider> = root_key.clone();
-    a.make_admin(
-        person,
-        &crate::node::Root::lent(Some(crate::identities::Loan::untracked(signer))),
-    )
-    .await?;
-    b.renew_now().await?;
-
-    let contact_b = {
-        let link = b.network.read().await;
-        b.settings
-            .lock()
-            .await
-            .contact(&b.vault, &*link.as_ref().ok_or("link")?.transport)
-            .await?
-            .0
-    };
-    a.configure(|settings| settings.add_peer(&a.vault, &contact_b))
+    owner
+        .make_admin(
+            admin.me().await?.person,
+            &crate::node::Root::lent(Some(crate::identities::Loan::untracked(signer))),
+        )
         .await?;
-    let key_a = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
-    let key_b = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
-    a.configure(|settings| {
-        settings.regard_as_issuers(&[key_b].into());
-        Ok(())
-    })
-    .await?;
-    b.configure(|settings| {
-        settings.regard_as_issuers(&[key_a].into());
-        Ok(())
-    })
-    .await?;
+    admin.renew_now().await?;
+    Ok(())
+}
 
-    enable(&a).await?;
-    enable(&b).await?;
+async fn contact_of(node: &Node) -> Result<String, Failure> {
+    let link = node.network.read().await;
+    Ok(node
+        .settings
+        .lock()
+        .await
+        .contact(&node.vault, &*link.as_ref().ok_or("link")?.transport)
+        .await?
+        .0)
+}
+
+fn node_key(node: &Node) -> Result<PublicKey, Failure> {
+    Ok(PrivateKey::from_bytes(&node.vault.get("node")?).public_key())
+}
+
+async fn live_with_each_other(a: &Node, b: &Node) -> Result<(), Failure> {
+    let (key_a, key_b) = (node_key(a)?, node_key(b)?);
     while !a.current().is_some_and(|link| link.live.contains(key_b))
         || !b.current().is_some_and(|link| link.live.contains(key_a))
     {
         tokio::task::yield_now().await;
     }
+    Ok(())
+}
 
+async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result<(), Failure> {
+    let (key_a, key_b) = (node_key(a)?, node_key(b)?);
     let (higher, lower, lower_key) = if key_a > key_b {
-        (&a, &b, key_b)
+        (a, b, key_b)
     } else {
-        (&b, &a, key_a)
+        (b, a, key_a)
     };
     a.automatic.store(false, Ordering::SeqCst);
     b.automatic.store(false, Ordering::SeqCst);
@@ -989,4 +1072,120 @@ async fn routine_seal_staggers_by_live_admin_rank() -> Result<(), Failure> {
     );
     higher.detach().await;
     Ok(())
+}
+
+async fn routine_seal_staggers_by_live_admin_rank() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let (a, root_key) = owner_with_root(root.path(), &hub).await?;
+    let b = enrolled(
+        &root.path().join("admin"),
+        &hub,
+        "admin",
+        Some((&a, crate::Access::Full)),
+    )
+    .await?;
+    promote(&a, &root_key, &b).await?;
+    let contact_b = contact_of(&b).await?;
+    a.configure(|settings| settings.add_peer(&a.vault, &contact_b))
+        .await?;
+    let (key_a, key_b) = (node_key(&a)?, node_key(&b)?);
+    a.configure(|settings| {
+        settings.regard_as_issuers(&[key_b].into());
+        Ok(())
+    })
+    .await?;
+    b.configure(|settings| {
+        settings.regard_as_issuers(&[key_a].into());
+        Ok(())
+    })
+    .await?;
+
+    enable(&a).await?;
+    enable(&b).await?;
+    live_with_each_other(&a, &b).await?;
+    higher_admin_waits_for_the_live_lower_one(&a, &b).await
+}
+
+#[tokio::test]
+async fn promoted_admins_that_were_already_contacts_stagger_routine_seals_by_rank()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(promoted_contacts_stagger())
+        .await
+}
+async fn promoted_contacts_stagger() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let (owner, root_key) = owner_with_root(root.path(), &hub).await?;
+    let first = enrolled(
+        &root.path().join("first"),
+        &hub,
+        "first",
+        Some((&owner, crate::Access::Full)),
+    )
+    .await?;
+    let second = enrolled(
+        &root.path().join("second"),
+        &hub,
+        "second",
+        Some((&owner, crate::Access::Full)),
+    )
+    .await?;
+    let contact_second = contact_of(&second).await?;
+    first
+        .configure(|settings| settings.add_peer(&first.vault, &contact_second))
+        .await?;
+    promote(&owner, &root_key, &first).await?;
+    promote(&owner, &root_key, &second).await?;
+    let owner_key = node_key(&owner)?;
+    for admin in [&first, &second] {
+        assert_eq!(
+            admin.settings.lock().await.issuers,
+            vec![owner_key],
+            "each promoted admin regards only the owner as an issuer"
+        );
+    }
+    for admin in [&first, &second] {
+        let contact = contact_of(admin).await?;
+        owner
+            .configure(|settings| settings.add_peer(&owner.vault, &contact))
+            .await?;
+    }
+
+    for node in [&owner, &first, &second] {
+        enable(node).await?;
+    }
+    live_with_each_other(&first, &owner).await?;
+    live_with_each_other(&second, &owner).await?;
+    live_with_each_other(&first, &second).await?;
+    for (admin, other) in [(&first, &second), (&second, &first)] {
+        let other_identity = other.settings.lock().await.identity;
+        while !admin
+            .registry(&*admin.settings_snapshot().await)
+            .await?
+            .admin_identities(
+                admin.settings.lock().await.database_context()?,
+                &admin.replica.revocations().await,
+                now()?,
+            )?
+            .contains(&other_identity)
+        {
+            admin.wake_sync();
+            tokio::task::yield_now().await;
+        }
+    }
+    for (admin, other) in [(&first, &second), (&second, &first)] {
+        assert!(
+            !admin
+                .settings
+                .lock()
+                .await
+                .issuers
+                .contains(&node_key(other)?),
+            "the other admin is known only through its verified admin grant"
+        );
+    }
+    owner.detach().await;
+    higher_admin_waits_for_the_live_lower_one(&first, &second).await
 }

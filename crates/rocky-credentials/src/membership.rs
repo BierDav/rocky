@@ -153,7 +153,7 @@ impl MembershipSet {
             })
     }
 
-    pub fn void_certificates(&self) -> BTreeSet<Commitment> {
+    pub(crate) fn void_certificates(&self) -> BTreeSet<Commitment> {
         let mut void: BTreeSet<_> = self
             .links
             .values()

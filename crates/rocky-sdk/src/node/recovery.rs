@@ -68,35 +68,37 @@ impl Node {
         }
         None
     }
-    pub(super) async fn seal_routinely(&self) -> Option<crate::SealSkip> {
-        let (identity, issuers) = {
-            let settings = self.settings.lock().await;
-            settings.admin_links()?;
-            (settings.identity, settings.issuers.clone())
+    async fn live_lower_admins(&self, own: PublicKey) -> Result<u64, Failure> {
+        let Some(link) = self.current() else {
+            return Ok(0);
         };
+        let settings = self.settings_snapshot().await;
+        let registry = self.registry(&settings).await?;
+        let membership = self.membership().await?;
+        let database = settings.database_context()?;
+        let mut known = self.replica.revocations().await;
+        known.merge_in(&settings.revocations, database, now()?)?;
+        let admins = registry.admin_identities(database, &known, now()?)?;
+        let lower: std::collections::BTreeSet<PublicKey> = settings
+            .issuers
+            .iter()
+            .copied()
+            .chain(
+                admins
+                    .iter()
+                    .chain([&settings.identity])
+                    .flat_map(|identity| membership.devices(identity).map(|linked| linked.node)),
+            )
+            .filter(|peer| *peer < own && link.live.contains(*peer))
+            .collect();
+        Ok(lower.len() as u64)
+    }
+    pub(super) async fn seal_routinely(&self) -> Option<crate::SealSkip> {
+        self.settings.lock().await.admin_links()?;
         let scope = self.domain().scope;
         let sealed = async {
             let own = Settings::node_key(&self.vault)?.public_key();
-            let revocations = self.replica.revocations().await;
-            let live_lower_admins = self
-                .current()
-                .map(|link| {
-                    issuers
-                        .into_iter()
-                        .chain(
-                            revocations
-                                .certificates()
-                                .filter(|certificate| {
-                                    certificate.issuer == identity
-                                        && !certificate.is_line_signer().unwrap_or(false)
-                                })
-                                .map(|certificate| certificate.capability.subject),
-                        )
-                        .filter(|peer| *peer < own && link.live.contains(*peer))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len() as u64
-                })
-                .unwrap_or(0);
+            let live_lower_admins = self.live_lower_admins(own).await?;
             let tx_threshold = rocky_secure::ROUTINE_SEAL_TRANSACTIONS.saturating_add(
                 live_lower_admins.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS),
             );

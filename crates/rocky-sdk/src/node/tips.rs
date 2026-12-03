@@ -417,7 +417,7 @@ impl Node {
         self.list_checkpoints(scope).await
     }
 
-    async fn create_bookmark(&self, scope: Scope, name: &str) -> Result<(), Failure> {
+    pub(super) async fn create_bookmark(&self, scope: Scope, name: &str) -> Result<(), Failure> {
         let tip = self.replica.followed_tip().await;
         let signer = self
             .hold_chain(self.tip_signer(scope).await?, scope)

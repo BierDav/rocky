@@ -661,7 +661,9 @@ impl Flusher {
             )));
         }
         #[cfg(test)]
-        if let Some((entered, resume)) = self.pause.lock().unwrap().take() {
+        let armed_pause = self.pause.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some((entered, resume)) = armed_pause {
             let _ = entered.send(());
             let _ = resume.recv();
         }
@@ -706,21 +708,21 @@ async fn flushed<'a, A: RowApplication>(
     mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
     owner: &'a ReplicaLock<Inner<A>>,
 ) -> Result<Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, Error> {
-    loop {
-        let (flusher, commit) = (inner.flusher.clone(), inner.locked_commit());
-        if flusher.durable() >= commit.count() {
-            let context = inner.quarantine_context();
-            inner.recovery_events.send_if_modified(|current| {
-                let changed = *current != context;
-                *current = context;
-                changed
-            });
-            return Ok(inner);
-        }
+    let (flusher, commit) = (inner.flusher.clone(), inner.locked_commit());
+    if flusher.durable() < commit.count() {
         drop(inner);
         flusher.run(commit).await?;
         inner = owner.lock(Class::Background).await;
+        let (flusher, landed_while_flushing) = (inner.flusher.clone(), inner.locked_commit());
+        flusher.run(landed_while_flushing).await?;
     }
+    let context = inner.quarantine_context();
+    inner.recovery_events.send_if_modified(|current| {
+        let changed = *current != context;
+        *current = context;
+        changed
+    });
+    Ok(inner)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffered<T> {

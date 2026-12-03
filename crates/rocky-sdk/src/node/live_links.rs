@@ -487,7 +487,7 @@ impl Node {
                 changed = revisions.changed() => { if changed.is_err() { break; } },
                 Some(()) = passes.next(), if !passes.is_empty() => continue,
             }
-            pace.start().await;
+            pace.start(&mut passes).await;
             membership.borrow_and_update();
             frames.borrow_and_update();
             ready.borrow_and_update();

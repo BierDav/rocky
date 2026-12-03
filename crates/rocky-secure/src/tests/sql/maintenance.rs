@@ -122,6 +122,51 @@ async fn authority_change_during_flush_leaves_held_listing_current() {
     assert!(listing.await.unwrap().is_empty());
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_flush_wait_overtaken_by_a_commit_flushes_it_without_releasing_the_lock() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let replica = t
+        .open(
+            &dir.path().join("overtaken.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    let sql = buffered(&replica, t.items).await;
+    insert(&sql, "INSERT INTO items VALUES('a','first',0)", vec![])
+        .await
+        .unwrap();
+    let (entered, resume) = replica.pause_flush().await;
+    let listing = replica.held_changes();
+    tokio::pin!(listing);
+    tokio::select! {
+        result = &mut listing => panic!("listing did not flush: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    insert(&sql, "INSERT INTO items VALUES('b','second',0)", vec![])
+        .await
+        .unwrap();
+    let (entered, resume_overtaken) = replica.pause_flush().await;
+    resume.send(()).unwrap();
+    tokio::select! {
+        result = &mut listing => panic!("listing returned before the overtaking commit was durable: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    assert!(
+        replica.inner.held(),
+        "the lock was free while the overtaking commit flushed, so a writer committing back to back keeps the wait from ever finishing"
+    );
+    resume_overtaken.send(()).unwrap();
+    assert!(listing.await.unwrap().is_empty());
+    assert_eq!(
+        select(&sql, "SELECT key FROM items ORDER BY key").await,
+        vec![vec![text("a")], vec![text("b")]]
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn flushed_commit_defers_maintenance_until_driver_runs() {
     let t = Typed::new();

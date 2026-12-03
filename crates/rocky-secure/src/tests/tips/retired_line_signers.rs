@@ -135,51 +135,66 @@ async fn an_ordinary_revoked_devices_sealed_frame_is_rejected() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_retired_line_signers_sealed_frame_from_before_its_retirement_is_accepted() {
+async fn a_retired_line_signers_frames_are_rejected_including_a_conflicting_frame_at_a_sealed_position()
+ {
     let s = line_signer_frame_sealed_by_another_replica().await;
-    s.lagging
-        .learn_revocations(&s.retirement(s.written_at()))
-        .await
-        .unwrap();
-
+    let (forger, _) = identity_replica(
+        &s.f,
+        &s._dir.path().join("forger.db"),
+        &s.identity,
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&s.f, &forger).await;
+    forger.register_line_node(s.signer.clone()).await.unwrap();
+    let conflicting = insert(&s.f, &forger, 2, "Forged with the retired key").await;
+    let (sealed, forged) = (
+        s.frame.operation().unwrap(),
+        conflicting.operation().unwrap(),
+    );
+    assert_eq!(sealed.header.public_key, forged.header.public_key);
     assert_eq!(
-        s.lagging.receive(s.frame.clone()).await.unwrap(),
-        ReceiveStatus::Applied
+        sealed.header.extensions.author_sequence,
+        forged.header.extensions.author_sequence
     );
-    assert_eq!(s.rows(&s.lagging).await, 1);
-    assert!(
-        !s.lagging
-            .blockers()
-            .await
-            .unwrap()
-            .iter()
-            .any(|blocker| matches!(blocker.kind, crate::BlockerKind::PendingFrames { .. })),
-        "the accepted frame leaves nothing pending"
-    );
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_retired_line_signers_frame_written_after_its_retirement_is_rejected() {
-    let s = line_signer_frame_sealed_by_another_replica().await;
+    assert_ne!(sealed.hash, forged.hash);
+    let retired_after_both = sealed.header.timestamp.max(forged.header.timestamp) / 1_000_000 + 1;
     s.lagging
-        .learn_revocations(&s.retirement(s.written_at() - 1))
+        .learn_revocations(&s.retirement(retired_after_both))
         .await
         .unwrap();
 
-    assert!(matches!(
-        s.lagging.receive(s.frame.clone()).await,
-        Err(Error::Rejected(_))
-    ));
+    for frame in [conflicting, s.frame.clone()] {
+        assert!(matches!(
+            s.lagging.receive(frame).await,
+            Err(Error::Rejected(_))
+        ));
+    }
     assert_eq!(s.rows(&s.lagging).await, 0);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_lagging_replica_syncs_a_retired_line_signers_sealed_frames_from_a_peer() {
+async fn a_lagging_replica_recovers_a_retired_line_signers_sealed_writes_through_a_checkpoint() {
     let s = line_signer_frame_sealed_by_another_replica().await;
-    let retirement = s.retirement(s.written_at());
+    s.sealer.compact(s.f.public.domain, 0).await.unwrap();
+    let signed = s.sealer.checkpoint(s.f.public).await.unwrap();
+    let written = s.frame.operation().unwrap();
+    assert!(
+        signed.statement.frontier.iter().any(|position| {
+            position.author == written.header.public_key
+                && position.sequence >= written.header.extensions.author_sequence
+        }),
+        "the checkpoint commits the retired signer's log head by hash"
+    );
+    let retirement = s.retirement(s.written_at() + 1);
     for replica in [&s.writer, &s.sealer, &s.lagging] {
         replica.learn_revocations(&retirement).await.unwrap();
     }
+    assert!(matches!(
+        s.lagging.receive(s.frame.clone()).await,
+        Err(Error::Rejected(_))
+    ));
+
     link_up(&s.sealer, &s.lagging, s.f.public.domain).await;
     let (peer, credentials) = {
         let inner = s
@@ -192,34 +207,41 @@ async fn a_lagging_replica_syncs_a_retired_line_signers_sealed_frames_from_a_pee
             inner.config.credentials.clone(),
         )
     };
-
+    let offered = s
+        .sealer
+        .checkpoint_offer(peer, &credentials, s.f.public)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered.id().unwrap(), signed.id().unwrap());
+    s.lagging.begin_rebootstrap(offered).await.unwrap();
     let mut after = None;
     loop {
         let page = s
             .sealer
-            .range_page(
+            .checkpoint_page(
                 peer,
                 &credentials,
-                &s.lagging.frontier(s.f.public).await.unwrap(),
+                s.f.public,
+                signed.id().unwrap(),
                 after,
                 MAX_SECURE_FRAME,
             )
             .await
             .unwrap();
-        for status in s.lagging.receive_all(page.frames).await {
-            status.unwrap();
-        }
-        after = page.next;
+        after = page.next.clone();
+        s.lagging.stage_checkpoint_page(page).await.unwrap();
         if after.is_none() {
             break;
         }
     }
+    s.lagging.finish_rebootstrap(s.f.public).await.unwrap();
 
     assert_eq!(s.rows(&s.lagging).await, 1);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_line_signer_whose_tip_another_live_bookmark_still_follows_is_not_retirable() {
+async fn a_used_line_signer_is_judged_by_its_last_tip_and_an_unused_one_by_its_saved_line() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let identity = PrivateKey::new();
@@ -236,7 +258,7 @@ async fn a_line_signer_whose_tip_another_live_bookmark_still_follows_is_not_reti
     let TipStatement::Seal(seal) = &continued[0] else {
         panic!("seal")
     };
-    let (_, records) = branch(&f, seal);
+    let (dev, records) = branch(&f, seal);
     replica.receive_tip_statements(&records).await.unwrap();
     replica
         .follow_bookmark(f.public.domain, "dev")
@@ -265,31 +287,34 @@ async fn a_line_signer_whose_tip_another_live_bookmark_still_follows_is_not_reti
         .follow_bookmark(f.public.domain, "main")
         .await
         .unwrap();
-    let unused = PrivateKey::new().public_key();
+    let graph = replica.tip_graph(f.public.domain).await.unwrap();
+    let root = |tip| graph.author_line_roots(tip).unwrap()[0];
+    let (main_root, dev_root) = (root(replica.followed_tip().await), root(dev));
+    let dead_root = TipId([0xee; 32]);
+    let retirable = async |node: PublicKey, saved_root: Option<TipId>| {
+        replica
+            .retirable_line_nodes([(node, saved_root)])
+            .await
+            .unwrap()
+    };
 
-    for on_followed_line in [true, false] {
+    for saved_root in [Some(main_root), Some(dead_root), None] {
         assert_eq!(
-            replica
-                .retirable_line_nodes([(dev_key.public_key(), on_followed_line)])
-                .await
-                .unwrap(),
+            retirable(dev_key.public_key(), saved_root).await,
             Vec::<PublicKey>::new(),
-            "the signer's tip is still the live dev bookmark"
+            "a used signer is judged by its last tip, which the live dev bookmark still holds"
+        );
+    }
+    let unused = PrivateKey::new().public_key();
+    for saved_root in [Some(main_root), Some(dev_root), None] {
+        assert_eq!(
+            retirable(unused, saved_root).await,
+            Vec::<PublicKey>::new(),
+            "an unused signer saved for a live line or an unknown one stays"
         );
     }
     assert_eq!(
-        replica
-            .retirable_line_nodes([(unused, true)])
-            .await
-            .unwrap(),
-        Vec::<PublicKey>::new(),
-        "an unused signer saved for the followed line stays"
-    );
-    assert_eq!(
-        replica
-            .retirable_line_nodes([(unused, false)])
-            .await
-            .unwrap(),
+        retirable(unused, Some(dead_root)).await,
         vec![unused],
         "an unused signer saved for a dead line is retirable"
     );

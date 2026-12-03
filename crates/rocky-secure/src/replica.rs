@@ -2184,34 +2184,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(super) fn sealed_retired_line_signer(
-        &self,
-        frame: &EncryptedFrame,
-        reach: tips::FrameReach,
-    ) -> Result<Option<RevocationSet>, Error> {
-        if reach != tips::FrameReach::Sealed {
-            return Ok(None);
-        }
-        let operation = frame.operation_ref()?;
-        let credentials = frame.chain()?.credentials();
-        let Some((retired_at, without)) = self
-            .config
-            .revocations
-            .retired_line_signer_without(credentials)
-            .map_err(credential)?
-        else {
-            return Ok(None);
-        };
-        let revoked = &self
-            .graph_for(operation.header.extensions.scope.domain)?
-            .revoked;
-        if operation.header.timestamp / 1_000_000 > retired_at
-            || revoked.contains(&operation.header.extensions.tip.0)
-        {
-            return Ok(None);
-        }
-        Ok(Some(without))
-    }
     pub(super) fn verify_frame(
         &self,
         frame: &EncryptedFrame,
@@ -2222,15 +2194,6 @@ impl<A: RowApplication> Inner<A> {
             return Err(denied(
                 "frame belongs to a tip this replica does not follow",
             ));
-        }
-        if let Some(without) = self.sealed_retired_line_signer(frame, reach)? {
-            let operation = frame.operation_ref()?;
-            return self.header_authority(
-                &operation.header,
-                frame.chain()?.credentials(),
-                &without,
-                time,
-            );
         }
         self.verify_frame_authority(frame, time)
     }

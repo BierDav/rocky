@@ -191,15 +191,6 @@ impl SignedRevocation {
     pub fn is_identity_unlink(&self) -> bool {
         self.identity_unlink()
     }
-    pub fn is_line_signer_retirement(&self) -> Result<bool, Error> {
-        if !self.identity_unlink() || self.statement.mode != RevocationMode::Lost {
-            return Ok(false);
-        }
-        match self.chain.certificate() {
-            Some(certificate) => certificate.is_line_signer(),
-            None => Ok(false),
-        }
-    }
     pub fn verify_historic(&self, publisher: PublicKey, app: AppId) -> Result<Commitment, Error> {
         let statement = &self.statement;
         if let Some(database) = self.database {
@@ -965,53 +956,6 @@ impl RevocationSet {
             }
         }
         Ok(false)
-    }
-    pub fn retired_line_signer_without(
-        &self,
-        chain: &CredentialChain,
-    ) -> Result<Option<(u64, RevocationSet)>, Error> {
-        let Some(certificate) = chain.certificate() else {
-            return Ok(None);
-        };
-        if !certificate.is_line_signer()? {
-            return Ok(None);
-        }
-        let issuer = certificate.issuer;
-        let node = crate::PeerId::of(certificate.capability.subject);
-        let mut retired_at: Option<u64> = None;
-        for signed in self.statements.values() {
-            if signed.is_line_signer_retirement()?
-                && signed.statement.issuer == issuer
-                && signed.statement.nodes.contains(&node)
-            {
-                retired_at = Some(retired_at.map_or(signed.statement.time, |earliest| {
-                    earliest.min(signed.statement.time)
-                }));
-            }
-        }
-        let Some(retired_at) = retired_at else {
-            return Ok(None);
-        };
-        let mut without = Self {
-            database: self.database.clone(),
-            ..Self::default()
-        };
-        for signed in self.statements.values() {
-            if signed.is_line_signer_retirement()?
-                && signed.statement.issuer == issuer
-                && signed.statement.nodes.contains(&node)
-            {
-                continue;
-            }
-            without.insert(signed.clone())?;
-        }
-        for certificate in self.certificates.values() {
-            without.add_link(certificate.clone())?;
-        }
-        if without.ends_chain(chain)? {
-            return Ok(None);
-        }
-        Ok(Some((retired_at, without)))
     }
     fn reinsert(&mut self, signed: SignedRevocation) {
         let _ = self.insert(signed);

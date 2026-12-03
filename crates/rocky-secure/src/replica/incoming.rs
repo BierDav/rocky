@@ -611,7 +611,6 @@ impl<A: RowApplication> Inner<A> {
                 .revoking(frame.chain()?.credentials())
                 .map_err(credential)?
                 .is_some()
-                && self.sealed_retired_line_signer(frame, reach)?.is_none()
             {
                 self.reject(operation.hash).await?;
                 return Ok(Outcome::Rejected("the frame's author is revoked".into()));

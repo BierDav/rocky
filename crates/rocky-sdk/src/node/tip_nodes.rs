@@ -87,7 +87,7 @@ impl Node {
         if !needed && !refresh {
             return Ok(());
         }
-        let Some((scope, followed)) = self.replica.followed_bookmark().await else {
+        let Some((scope, _)) = self.replica.followed_bookmark().await else {
             return Ok(());
         };
         let lines: Vec<String> = self
@@ -170,9 +170,7 @@ impl Node {
         }
         let identity = settings.identity()?;
         let _ = self
-            .retire_stranded_line_signers(
-                settings, &*identity, &mut known, &mut saved, scope, &followed, &lines,
-            )
+            .retire_stranded_line_signers(settings, &*identity, &mut known, &mut saved)
             .await;
         let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
         let links = settings.identity_links();
@@ -207,52 +205,30 @@ impl Node {
         self.replica.register_line_node(node).await?;
         Ok(())
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "retirement threads open settings, identity, revocations, saved nodes, and bookmark line context"
-    )]
     async fn retire_stranded_line_signers(
         &self,
         settings: &mut super::SettingsGuard<'_>,
         identity: &dyn rocky_credentials::IdentityProvider,
         known: &mut RevocationSet,
         saved: &mut SavedNodes,
-        scope: rocky_core::Scope,
-        followed: &str,
-        lines: &[String],
     ) -> Result<(), Failure> {
-        let graph = self.replica.tip_graph(scope).await?;
-        let mut other_bookmark_lines = std::collections::BTreeSet::new();
-        let names: std::collections::BTreeSet<&str> = graph
-            .moves()
-            .iter()
-            .filter(|movement| {
-                movement.statement.scope == scope && movement.statement.name != followed
-            })
-            .map(|movement| movement.statement.name.as_str())
-            .collect();
-        for name in names {
-            if let Ok(Some(tip)) = graph.bookmark(name)
-                && let Ok(roots) = graph.author_line_roots(tip)
-            {
-                other_bookmark_lines.extend(roots.into_iter().map(|root| HEXLOWER.encode(&root.0)));
-            }
-        }
-        let candidates: Vec<(PublicKey, bool)> = saved
+        let candidates: Vec<(PublicKey, Option<rocky_core::TipId>)> = saved
             .nodes
             .iter()
-            .filter(|node| !other_bookmark_lines.contains(&node.line))
             .map(|node| {
-                (
-                    PrivateKey::from_bytes(&node.key).public_key(),
-                    lines.contains(&node.line),
-                )
+                let root = HEXLOWER
+                    .decode(node.line.as_bytes())
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .map(rocky_core::TipId);
+                (PrivateKey::from_bytes(&node.key).public_key(), root)
             })
             .collect();
         let retirable = self.replica.retirable_line_nodes(candidates).await?;
         if retirable.is_empty() {
             return Ok(());
         }
+        let graph = self.replica.tip_graph(self.domain().scope).await?;
         let database = settings.database_context()?;
         let mut retired = Vec::new();
         for node in retirable {

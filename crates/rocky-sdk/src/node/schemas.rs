@@ -246,10 +246,8 @@ impl Node {
         if self.replica.private_schema().await? {
             return Err("schema publication is private".into());
         }
-        let mut graph = self.replica.tip_graph(self.domain().scope).await?;
-        graph.retain_chained_checkpoints()?;
         Ok(crate::tip_schemas::Bootstrap {
-            graph,
+            graph: self.replica.tip_graph(self.domain().scope).await?,
             followed: self.replica.followed_bookmark().await.map(|(_, name)| name),
         })
     }

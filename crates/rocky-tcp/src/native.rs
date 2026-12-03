@@ -232,9 +232,18 @@ pub(super) async fn admit(
         Admitted::Rpc(inbox, permit) => {
             let _permit = permit;
             let mut closed = inbox.closed.subscribe();
-            tokio::select! {
-                served = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(Stream::new(stream), &inbox.sender)) => served??,
-                _ = closed.wait_for(|closed| *closed) => {},
+            let mut stream = Stream::new(stream);
+            let served = tokio::select! {
+                served = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(&mut stream, &inbox.sender)) => Some(served),
+                _ = closed.wait_for(|closed| *closed) => None,
+            };
+            match served {
+                Some(Ok(served)) => served?,
+                Some(Err(elapsed)) => {
+                    close_within_timeout(&mut stream).await;
+                    return Err(elapsed.into());
+                }
+                None => close_within_timeout(&mut stream).await,
             }
         }
         Admitted::Stream(inbox, protocol) => {
@@ -248,4 +257,8 @@ pub(super) async fn admit(
         }
     }
     Ok(())
+}
+
+async fn close_within_timeout(stream: &mut Stream) {
+    let _ = rocky_platform::time::timeout(TIMEOUT, framing::close(stream)).await;
 }

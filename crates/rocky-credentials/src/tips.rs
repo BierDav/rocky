@@ -1018,38 +1018,6 @@ impl TipGraph {
         *self.index.places() = Places::default();
         Ok(())
     }
-    pub fn retain_chained_checkpoints(&mut self) -> Result<(), Error> {
-        let mut predecessor_of_checkpoint = BTreeMap::new();
-        for record in &self.checkpoints {
-            predecessor_of_checkpoint
-                .insert(record.id()?, record.link.and_then(|link| link.previous));
-        }
-        let mut pending: Vec<Commitment> = self
-            .seals
-            .iter()
-            .map(|signed| signed.link)
-            .chain(self.openings.iter().map(|signed| signed.link))
-            .chain(self.moves.iter().map(|signed| signed.link))
-            .filter_map(|link| link.and_then(|link| link.previous))
-            .collect();
-        let mut chained = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if chained.insert(id)
-                && let Some(Some(previous)) = predecessor_of_checkpoint.get(&id)
-            {
-                pending.push(*previous);
-            }
-        }
-        let mut kept = Vec::new();
-        for record in std::mem::take(&mut self.checkpoints) {
-            if chained.contains(&record.id()?) {
-                kept.push(record);
-            }
-        }
-        self.checkpoints = kept;
-        self.index.reset();
-        Ok(())
-    }
     pub fn heads(&self, identity: &PublicKey, lane: &PublicKey) -> Result<Cut, Error> {
         let statements = self.chained()?;
         let ours: Vec<&Chained<'_>> = statements

@@ -609,31 +609,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.workspace.followed.is_some()
-            && now().is_ok_and(|time| {
-                inner
-                    .verified_chain(&inner.config.credentials, &inner.config.revocations, time)
-                    .is_ok()
-            })
-            && match &inner.node_author {
-                None => true,
-                Some(author) => {
-                    author.key.public_key() != inner.config.node.public_key()
-                        && author
-                            .credentials
-                            .certificate()
-                            .and_then(|certificate| certificate.id().ok())
-                            .is_some_and(|id| {
-                                inner
-                                    .config
-                                    .revocations
-                                    .membership()
-                                    .is_ok_and(|membership| {
-                                        membership.void_certificates().contains(&id)
-                                    })
-                            })
-                }
-            }
+        now().is_ok_and(|time| inner.needs_line_node(time))
     }
     pub async fn record_line_node_failure(
         &self,
@@ -653,20 +629,39 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn retirable_line_nodes(
         &self,
-        nodes: impl IntoIterator<Item = PublicKey>,
+        nodes: impl IntoIterator<Item = (PublicKey, bool)>,
     ) -> Result<Vec<PublicKey>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let Some((scope, _)) = inner.workspace.followed else {
             return Ok(Vec::new());
         };
         let target = inner.workspace.tip;
+        let graph = inner.graph_for(scope)?;
+        let mut live_tips = BTreeSet::from([target]);
+        let names: BTreeSet<&str> = graph
+            .moves()
+            .iter()
+            .filter(|movement| movement.statement.scope == scope)
+            .map(|movement| movement.statement.name.as_str())
+            .collect();
+        for name in names {
+            if let Ok(Some(tip)) = graph.bookmark(name) {
+                live_tips.insert(tip);
+            }
+        }
         let device = inner.config.node.public_key();
         let mut retirable = Vec::new();
-        for node in nodes {
-            if node != device
-                && !inner.node_continues(scope, target, node).await?
-                && !inner.authored_unsealed_on_line(node).await?
-            {
+        for (node, on_followed_line) in nodes {
+            if node == device {
+                continue;
+            }
+            let continues_any = match inner.node_tip(scope, node).await? {
+                None => on_followed_line,
+                Some(previous) => live_tips
+                    .iter()
+                    .any(|tip| previous == *tip || graph.succeeds(previous, *tip).unwrap_or(false)),
+            };
+            if !continues_any && !inner.authored_unsealed_on_line(node).await? {
                 retirable.push(node);
             }
         }
@@ -677,6 +672,30 @@ impl<A: RowApplication> EncryptedReplica<A> {
 const RETIREMENT_PAGE: i64 = 64;
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn needs_line_node(&self, time: u64) -> bool {
+        self.workspace.followed.is_some()
+            && self
+                .verified_chain(&self.config.credentials, &self.config.revocations, time)
+                .is_ok()
+            && match &self.node_author {
+                None => true,
+                Some(author) => {
+                    author.key.public_key() != self.config.node.public_key()
+                        && author
+                            .credentials
+                            .certificate()
+                            .and_then(|certificate| certificate.id().ok())
+                            .is_some_and(|id| {
+                                self.config
+                                    .revocations
+                                    .membership()
+                                    .is_ok_and(|membership| {
+                                        membership.void_certificates().contains(&id)
+                                    })
+                            })
+                }
+            }
+    }
     async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
         let author = node.as_bytes().to_vec();
         let logs = collect_rows(

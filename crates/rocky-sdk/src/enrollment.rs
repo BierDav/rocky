@@ -2984,22 +2984,29 @@ impl Settings {
                 .identities
                 .iter()
                 .map(|identity| ReadBound::of(registry, &domain, Some(identity)))
-                .chain(signed.statement.nodes.iter().filter_map(|node| {
-                    let certificate = self.revocations.certificates().find(|certificate| {
-                        rocky_credentials::PeerId::of(certificate.capability.subject) == *node
-                    });
-                    if signed.statement.mode == rocky_credentials::RevocationMode::Lost
-                        && certificate.is_some_and(|certificate| {
-                            certificate.is_line_signer().unwrap_or(false)
+                .chain(signed.statement.nodes.iter().flat_map(|node| {
+                    let matching: Vec<_> = self
+                        .revocations
+                        .certificates()
+                        .filter(|certificate| {
+                            rocky_credentials::PeerId::of(certificate.capability.subject) == *node
+                                && (!signed.is_identity_unlink()
+                                    || certificate.issuer == signed.statement.issuer)
                         })
-                    {
-                        return None;
+                        .collect();
+                    if matching.is_empty() {
+                        return vec![ReadBound::of(registry, &domain, None)];
                     }
-                    Some(ReadBound::of(
-                        registry,
-                        &domain,
-                        certificate.map(|certificate| &certificate.issuer),
-                    ))
+                    matching
+                        .into_iter()
+                        .filter(|certificate| {
+                            !(signed.statement.mode == rocky_credentials::RevocationMode::Lost
+                                && certificate.is_line_signer().unwrap_or(false))
+                        })
+                        .map(|certificate| {
+                            ReadBound::of(registry, &domain, Some(&certificate.issuer))
+                        })
+                        .collect()
                 }))
                 .collect();
             for (name, epochs) in &self.keys {

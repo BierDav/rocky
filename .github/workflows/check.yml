@@ -178,6 +178,19 @@ jobs:
       - uses: ./source/.github/actions/setup-sccache
         if: steps.passed.outputs.cache-hit != 'true'
 
+      - uses: Swatinem/rust-cache@v2
+        if: steps.passed.outputs.cache-hit != 'true'
+        with:
+          workspaces: source -> target
+          shared-key: wasm
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Reuse timestamps of unchanged Cargo inputs
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: source
+        run: ./scripts/ci/source-times
+
       - name: Install the browser test runner and geckodriver
         if: steps.passed.outputs.cache-hit != 'true'
         working-directory: source
@@ -195,6 +208,10 @@ jobs:
         if: steps.passed.outputs.cache-hit != 'true'
         working-directory: source
         run: ./scripts/check-wasm-consumer
+
+      - name: Show sccache statistics
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: sccache --show-stats
 
       - name: Record the passing tree
         if: steps.passed.outputs.cache-hit != 'true'
@@ -300,6 +317,17 @@ jobs:
           ./scripts/check --build "$RUNNER_TEMP/build"
           cp "$(command -v cargo-nextest)" "$RUNNER_TEMP/build/cargo-nextest"
 
+      - name: Check the packaged voter
+        if: steps.passed.outputs.cache-hit != 'true'
+        working-directory: source
+        run: |
+          ./scripts/clippy --locked -p rocky-voter --bin rocky-voter --tests -- -D warnings
+          cargo test --locked -p rocky-voter --bin rocky-voter
+
+      - name: Show sccache statistics
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: sccache --show-stats
+
       # One artifact per consumer so a failure to finalize the large shared
       # archive cannot also lose the small ones, and every consumer downloads
       # only what it runs. A consumer rebuilds when its artifact is gone.
@@ -373,13 +401,6 @@ jobs:
             # Rebuild the test binaries without repeating clippy.
             ./scripts/check --no-clippy
           fi
-
-      - name: Check the packaged voter
-        if: steps.reuse.outputs.passed != 'true'
-        working-directory: source
-        run: |
-          ./scripts/clippy --locked -p rocky-voter --bin rocky-voter --tests -- -D warnings
-          cargo test --locked -p rocky-voter --bin rocky-voter
 
       - uses: ./source/.github/actions/record-pass
         if: steps.reuse.outputs.passed != 'true'

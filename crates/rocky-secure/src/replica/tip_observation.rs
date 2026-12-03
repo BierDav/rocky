@@ -611,6 +611,107 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.workspace.followed.is_some() && inner.node_author.is_none()
     }
+    pub async fn record_line_node_failure(
+        &self,
+        failure: Option<rocky_core::LineNodeFailure>,
+    ) -> bool {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let changed = inner.line_node_failure != failure;
+        inner.line_node_failure = failure;
+        changed
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn lose_node_author(&self) {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .node_author = None;
+    }
+    pub async fn retirable_line_nodes(
+        &self,
+        nodes: impl IntoIterator<Item = PublicKey>,
+    ) -> Result<Vec<PublicKey>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let Some((scope, _)) = inner.workspace.followed else {
+            return Ok(Vec::new());
+        };
+        let target = inner.workspace.tip;
+        let mut retirable = Vec::new();
+        for node in nodes {
+            if !inner.node_continues(scope, target, node).await?
+                && !inner.authored_unsealed_on_line(node).await?
+            {
+                retirable.push(node);
+            }
+        }
+        Ok(retirable)
+    }
+}
+
+const RETIREMENT_PAGE: i64 = 64;
+
+impl<A: RowApplication> Inner<A> {
+    async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
+        let author = node.as_bytes().to_vec();
+        let logs = collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT scope FROM secure_operations WHERE author=?",
+                    [author.clone()],
+                )
+                .await?,
+        )
+        .await?;
+        for log in logs {
+            let [SqlValue::Blob(log)] = log.as_slice() else {
+                return Err(Error::Corrupt("operation log".into()));
+            };
+            let mut below = i64::MAX;
+            'log: loop {
+                let page = collect_rows(
+                    self.conn
+                        .query(
+                            "SELECT sequence,header FROM secure_operations WHERE author=? AND scope=? AND sequence<? AND status NOT IN ('rejected','abandoned') ORDER BY sequence DESC LIMIT ?",
+                            bindings(vec![
+                                SqlValue::Blob(author.clone()),
+                                SqlValue::Blob(log.clone()),
+                                SqlValue::Integer(below),
+                                SqlValue::Integer(RETIREMENT_PAGE),
+                            ]),
+                        )
+                        .await?,
+                )
+                .await?;
+                if page.is_empty() {
+                    break;
+                }
+                for record in page {
+                    let [SqlValue::Integer(sequence), SqlValue::Blob(header)] = record.as_slice()
+                    else {
+                        return Err(Error::Corrupt("operation header".into()));
+                    };
+                    below = *sequence;
+                    let header: p2panda_core::Header<Extensions> = decode(header)?;
+                    let extensions = &header.extensions;
+                    let Some(writer) = extensions.author(&header.public_key) else {
+                        return Ok(true);
+                    };
+                    match self.frame_reach_at(
+                        extensions.scope.domain,
+                        extensions.tip,
+                        writer,
+                        extensions.author_sequence,
+                        header.timestamp,
+                    )? {
+                        tips::FrameReach::Sealed => break 'log,
+                        tips::FrameReach::Live => return Ok(true),
+                        tips::FrameReach::Held | tips::FrameReach::Unfollowed => {}
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

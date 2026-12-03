@@ -957,17 +957,15 @@ impl Transport for Node {
                     let _slot = rpc_slot;
                     let mut closed = listener.closed.subscribe();
                     let mut far = Stream::new(far);
-                    let served = tokio::select! {
-                        served = rocky_platform::time::timeout(std::time::Duration::from_secs(30), rocky_core::net::framing::serve(&mut far, &listener.sender)) => served.is_ok(),
-                        _ = closed.wait_for(|closed| *closed) => false,
-                    };
-                    if !served {
-                        let _ = rocky_platform::time::timeout(
-                            std::time::Duration::from_secs(15),
-                            rocky_core::net::framing::close(&mut far),
-                        )
-                        .await;
+                    tokio::select! {
+                        _ = rocky_platform::time::timeout(std::time::Duration::from_secs(30), rocky_core::net::framing::serve(&mut far, &listener.sender)) => {},
+                        _ = closed.wait_for(|closed| *closed) => {},
                     }
+                    let _ = rocky_platform::time::timeout(
+                        rocky_core::net::framing::CLOSE_GRACE,
+                        rocky_core::net::framing::close(&mut far),
+                    )
+                    .await;
                 });
             } else {
                 listener

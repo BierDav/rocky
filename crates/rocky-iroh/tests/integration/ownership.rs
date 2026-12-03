@@ -431,3 +431,44 @@ async fn an_unknown_scope_keeps_another_databases_link_open() -> Result<(), Fail
     tokio::join!(server.close(), client.close());
     Ok(())
 }
+
+#[tokio::test]
+async fn closing_a_borrowed_port_ends_its_held_rpc_with_end_of_stream_instead_of_a_reset()
+-> Result<(), Failure> {
+    let endpoint = local().bind([93; 32]).await?;
+    let attachment = Attachment::new(endpoint.clone());
+    let router = attachment
+        .register(Router::builder(endpoint.clone()))
+        .spawn();
+    let port = attachment.transport();
+    port.listen(Some(TEST_SCOPE), true)?;
+    let routes = [port.address().await?.ok_or("no route")?];
+    let client = local().start([94; 32]).await?;
+    let caller = client.transport();
+    let asked = caller.request(&routes, TEST_SCOPE, b"held");
+    tokio::pin!(asked);
+    let held = tokio::select! {
+        incoming = port.accept() => incoming,
+        _ = &mut asked => return Err("the request ended before the server held it".into()),
+    };
+    let Some(Incoming::Request(_held)) = held else {
+        return Err("RPC expected".into());
+    };
+    port.close().await;
+    assert!(!endpoint.is_closed());
+    let error = tokio::time::timeout(HANG_GUARD, asked)
+        .await
+        .map_err(|_| "the caller waited past the port's close")?
+        .err()
+        .ok_or("a closed port answered")?;
+    let ended = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof);
+    assert!(
+        ended,
+        "the caller sees end of stream, not a reset: {error:?}"
+    );
+    caller.close().await;
+    router.shutdown().await?;
+    Ok(())
+}

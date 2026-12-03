@@ -33,25 +33,27 @@ pub async fn read_bounded(
     Ok(bytes)
 }
 
+pub const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub async fn serve(
     stream: &mut super::Stream,
     incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
 ) -> Result<(), Failure> {
-    let answered = answer(stream, incoming).await;
-    let shut = stream.shutdown().await;
-    let _ = drain(stream).await;
-    let delivered = answered?;
-    shut?;
+    let bytes = read(stream).await?;
+    let (request, answer, delivered) = super::Request::channel(bytes);
+    incoming
+        .try_send(super::Incoming::Request(request))
+        .map_err(|_| "RPC admission queue is closed or full")?;
+    let reply = answer
+        .await
+        .map_err(|_| "the RPC handler dropped the request without a reply")?;
+    write(stream, &reply).await?;
     let _ = delivered.send(());
     Ok(())
 }
 
 pub async fn close(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
     stream.shutdown().await?;
-    drain(stream).await
-}
-
-async fn drain(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
     let mut drained = 0;
     let mut rest = [0; 1024];
     loop {
@@ -64,20 +66,4 @@ async fn drain(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure
             return Err("the peer kept writing after its request".into());
         }
     }
-}
-
-async fn answer(
-    stream: &mut super::Stream,
-    incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
-) -> Result<tokio::sync::oneshot::Sender<()>, Failure> {
-    let bytes = read(stream).await?;
-    let (request, answer, delivered) = super::Request::channel(bytes);
-    incoming
-        .try_send(super::Incoming::Request(request))
-        .map_err(|_| "RPC admission queue is closed or full")?;
-    let reply = answer
-        .await
-        .map_err(|_| "the RPC handler dropped the request without a reply")?;
-    write(stream, &reply).await?;
-    Ok(delivered)
 }

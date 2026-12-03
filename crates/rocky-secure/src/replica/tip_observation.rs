@@ -609,7 +609,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.workspace.followed.is_some() && inner.node_author.is_none()
+        inner.workspace.followed.is_some()
+            && match &inner.node_author {
+                None => true,
+                Some(author) => {
+                    author.key.public_key() != inner.config.node.public_key()
+                        && now().is_ok_and(|time| {
+                            inner
+                                .verified_chain(
+                                    &author.credentials,
+                                    &inner.config.revocations,
+                                    time,
+                                )
+                                .is_err()
+                        })
+                }
+            }
     }
     pub async fn record_line_node_failure(
         &self,
@@ -702,10 +717,10 @@ impl<A: RowApplication> Inner<A> {
                         writer,
                         extensions.author_sequence,
                         header.timestamp,
-                    )? {
-                        tips::FrameReach::Sealed => break 'log,
-                        tips::FrameReach::Live => return Ok(true),
-                        tips::FrameReach::Held | tips::FrameReach::Unfollowed => {}
+                    ) {
+                        Ok(tips::FrameReach::Sealed) => break 'log,
+                        Ok(tips::FrameReach::Live) | Err(_) => return Ok(true),
+                        Ok(tips::FrameReach::Held | tips::FrameReach::Unfollowed) => {}
                     }
                 }
             }

@@ -134,3 +134,64 @@ async fn unminted_line_signer() -> Result<(), Failure> {
     }
     Ok(())
 }
+
+async fn fork_membership_head(
+    node: &Node,
+    identity: &Arc<dyn rocky_credentials::IdentityProvider>,
+) -> Result<(), Failure> {
+    let mut settings = node.settings.lock().await;
+    let mut known = node.replica.revocations().await;
+    known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+    let owner = settings.identity;
+    let head = known
+        .membership()?
+        .head(owner)
+        .ok_or("no membership head")?;
+    let twin = settings
+        .identity_links()
+        .certify_line_signer(
+            &**identity,
+            &PrivateKey::new(),
+            head.sequence,
+            head.previous,
+        )?
+        .0
+        .pop()
+        .ok_or("missing line signer certificate")?;
+    known.link(twin)?;
+    assert!(known.membership()?.is_forked(owner));
+    settings.learn_revocations(&known)?;
+    settings.save(&node.replica).await?;
+    node.replica.learn_revocations(&known).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_line_signer_voided_by_a_membership_fork_is_replaced_and_writes_resume()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(forked_line_signer())
+        .await
+}
+async fn forked_line_signer() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    node.replica.lose_node_author().await;
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    add(&node, 1).await?;
+
+    fork_membership_head(&node, &identity).await?;
+    assert!(node.replica.line_node_needed().await);
+    let voided = node.blockers().await?;
+    assert_eq!(
+        line_node(&voided).map(|blocker| blocker.clears_by.clone()),
+        Some(ClearsBy::Application),
+        "a fork voids the line signer: {voided:?}"
+    );
+
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    assert!(!node.replica.line_node_needed().await);
+    assert!(line_node(&node.blockers().await?).is_none());
+    add(&node, 2).await?;
+    Ok(())
+}

@@ -392,14 +392,8 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
-        let (failure, clears_by) = match &self.node_author {
-            None => {
-                let failure = self.line_node_failure.clone();
-                let clears_by = failure
-                    .as_ref()
-                    .map_or(ClearsBy::LocalWork, LineNodeFailure::clears_by);
-                (failure, clears_by)
-            }
+        let unrecorded = match &self.node_author {
+            None => ClearsBy::LocalWork,
             Some(author)
                 if self
                     .verified_chain(&author.credentials, &self.config.revocations, now()?)
@@ -407,8 +401,12 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Vec::new());
             }
-            Some(_) => (None, ClearsBy::Application),
+            Some(_) => ClearsBy::Application,
         };
+        let failure = self.line_node_failure.clone();
+        let clears_by = failure
+            .as_ref()
+            .map_or(unrecorded, LineNodeFailure::clears_by);
         let domain = match (&self.workspace.followed, &self.workspace.typed) {
             (Some((domain, _)), _) => *domain,
             (None, Some(typed)) => typed.domain,

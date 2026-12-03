@@ -87,6 +87,9 @@ impl<A: RowApplication> Inner<A> {
         self.audit_positions().await?;
         self.audit_migration_accounts().await?;
         self.verify_admission_head().await?;
+        transaction!(@without_wal_checkpoint self, |inner| {
+            inner.rebuild_waiting_ledgers().await
+        })?;
         let mut marks = BTreeMap::new();
         for (scope, id) in self.scope_ids().await? {
             if let Some(mark) = self.audit_mark(scope, id).await? {

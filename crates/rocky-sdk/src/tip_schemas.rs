@@ -113,7 +113,79 @@ pub(crate) struct Bootstrap {
     pub graph: rocky_credentials::TipGraph,
     pub followed: Option<String>,
 }
+const ENROLLMENT_ENVELOPE_BYTES: usize = 64 * 1024;
+const MAX_FETCHED_GRAPH_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn enrollment_bytes<T: Serialize>(
+    enrollment: &mut T,
+    bootstrap: impl FnOnce(&mut T) -> &mut Bootstrap,
+) -> Result<Vec<u8>, Failure> {
+    let bytes = serde_json::to_vec(enrollment)?;
+    if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= rocky_credentials::MAX_PEER_RPC_MESSAGE {
+        return Ok(bytes);
+    }
+    let carried = bootstrap(enrollment);
+    carried.graph =
+        rocky_credentials::TipGraph::new(carried.graph.scope, carried.graph.genesis_schema);
+    Ok(serde_json::to_vec(enrollment)?)
+}
+
+fn statement_free(graph: &rocky_credentials::TipGraph) -> bool {
+    graph.seals().is_empty()
+        && graph.openings().is_empty()
+        && graph.moves().is_empty()
+        && graph.checkpoints().is_empty()
+}
+
 impl Bootstrap {
+    pub(crate) async fn fetched(
+        mut self,
+        transport: &dyn crate::transport::Transport,
+        addresses: &[String],
+        database: rocky_core::Scope,
+    ) -> Result<Self, Failure> {
+        if self.followed.is_none() || !statement_free(&self.graph) {
+            return Ok(self);
+        }
+        let mut after = None;
+        let mut fetched = 0;
+        loop {
+            let reply = crate::enrollment::exchange(
+                transport,
+                addresses,
+                database,
+                &crate::peer::PeerRequest::TipStatements { after },
+            )
+            .await?;
+            let crate::peer::PeerReply::TipStatements(page) = reply else {
+                return Err("tip statement reply kind".into());
+            };
+            if page.is_empty() {
+                return Ok(self);
+            }
+            if page.len() > rocky_credentials::TIP_STATEMENT_PAGE {
+                return Err("tip statement page quota".into());
+            }
+            for bytes in &page {
+                fetched += bytes.len();
+                if fetched > MAX_FETCHED_GRAPH_BYTES {
+                    return Err("the tip graph exceeds what an enrollment fetches".into());
+                }
+                let statement: rocky_secure::TipStatement = rocky_credentials::decode_bounded(
+                    bytes,
+                    rocky_credentials::MAX_PEER_RPC_MESSAGE,
+                )?;
+                let id = statement.id()?;
+                if after.is_some_and(|previous| id <= previous) {
+                    return Err("tip statements arrive out of order".into());
+                }
+                after = Some(id);
+                if statement.scope() == self.graph.scope {
+                    statement.append(&mut self.graph);
+                }
+            }
+        }
+    }
     pub fn verify(&self, settings: &Settings) -> Result<(), Failure> {
         let genesis = settings.manifest()?;
         let root = genesis.verify_historic(settings.publisher)?;

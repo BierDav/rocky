@@ -114,7 +114,7 @@ impl Settings {
             .credentials
             .held()
             .ok_or("missing identity capability")?;
-        let bundle = Bundle {
+        let mut bundle = Bundle {
             format: BUNDLE_FORMAT,
             mesh: self.mesh,
             domain: self.domain,
@@ -141,9 +141,9 @@ impl Settings {
             },
             issuers: self.issuer_contacts(&[request.node])?,
         };
-        Ok(request
-            .answer(&node, &serde_json::to_vec(&bundle)?)?
-            .to_bytes()?)
+        let bytes =
+            crate::tip_schemas::enrollment_bytes(&mut bundle, |bundle| &mut bundle.bootstrap)?;
+        Ok(request.answer(&node, &bytes)?.to_bytes()?)
     }
 
     pub(crate) fn prepare_identity(
@@ -267,9 +267,14 @@ impl Settings {
             bundle.ttl,
         );
         settings.generation = bundle.record.generation;
-        settings.bootstrap = Some(bundle.bootstrap);
-        settings.verify_schema()?;
+        settings.bootstrap = Some(
+            bundle
+                .bootstrap
+                .fetched(transport, &addresses, record.database.scope)
+                .await?,
+        );
         settings.learn_revocations(&bundle.revocations)?;
+        settings.verify_schema()?;
         let domain = settings.domain()?;
         let issues = bundle
             .links

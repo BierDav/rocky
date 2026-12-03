@@ -259,3 +259,136 @@ async fn a_peer_rpc_over_the_admission_budget_is_refused_as_retryable_and_a_retr
         })
         .await
 }
+
+async fn grow_tip_history_past_the_peer_rpc_quota(node: &Node) -> Result<(), Failure> {
+    let scope = node.domain().scope;
+    let genesis = node.replica.tip_graph(scope).await?.genesis();
+    for batch in 0.. {
+        let bootstrap = serde_json::to_vec(&node.enrollment_bootstrap().await?)?;
+        if bootstrap.len() > rocky_credentials::MAX_PEER_RPC_MESSAGE {
+            return Ok(());
+        }
+        let signer = node
+            .hold_chain(node.tip_signer(scope).await?, scope)
+            .await?;
+        let scratch = format!("scratch-{batch}");
+        let mut moves = Vec::new();
+        for _ in 0..250 {
+            moves.push(Node::bookmark_move(
+                &signer,
+                scope,
+                &scratch,
+                None,
+                Some(genesis),
+            )?);
+            moves.push(Node::bookmark_move(
+                &signer,
+                scope,
+                &scratch,
+                Some(genesis),
+                None,
+            )?);
+        }
+        node.replica.publish_tip_statements(&moves).await?;
+    }
+    Err("the tip history never outgrew the peer RPC quota".into())
+}
+
+#[tokio::test]
+async fn a_link_confirms_when_the_owner_s_tip_history_exceeds_the_peer_rpc_quota()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let owner = Owner::create(root.path(), &hub).await?;
+            let owner_node = running(&owner.hosted)?;
+            let scope = owner_node.domain().scope;
+            grow_tip_history_past_the_peer_rpc_quota(&owner_node).await?;
+            let linked = owner
+                .approved_link(root.path(), &hub)
+                .await?
+                .confirm()
+                .await?;
+            let owner_main = owner_node
+                .replica
+                .tip_graph(scope)
+                .await?
+                .bookmark("main")?
+                .ok_or("main resolves at the owner")?;
+            assert!(linked.me().await?.admin);
+            assert_eq!(
+                linked.tip_status().await?.tip,
+                data_encoding::HEXLOWER.encode(&owner_main.0),
+                "the linked device follows main through the paged tip graph"
+            );
+            linked.close().await?;
+            drop(owner_node);
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_link_whose_tip_pages_are_refused_installs_nothing_and_confirms_on_retry()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let owner = Owner::create(root.path(), &hub).await?;
+            let owner_node = running(&owner.hosted)?;
+            let scope = owner_node.domain().scope;
+            grow_tip_history_past_the_peer_rpc_quota(&owner_node).await?;
+            let pending = owner.approved_link(root.path(), &hub).await?;
+            let link = owner_node
+                .network
+                .read()
+                .await
+                .clone()
+                .ok_or("the owner is offline")?;
+            let every_metadata_slot = link.peer_admission
+                [rocky_credentials::PeerAdmission::Metadata as usize]
+                .acquire_many(u32::try_from(INBOUND)?)
+                .await?;
+            let error = pending
+                .confirm()
+                .await
+                .err()
+                .ok_or("a link whose tip pages are refused cannot install")?;
+            assert!(
+                matches!(error.kind(), crate::ErrorKind::Remote { retryable: true }),
+                "{error:?}"
+            );
+            let file = rocky_secure::ReplicaFile::check(
+                &root
+                    .path()
+                    .join("linked")
+                    .join(crate::enrollment::REPLICA_FILE),
+            )
+            .await?;
+            assert!(
+                !Settings::exists_in(&file)?,
+                "nothing is installed from a tip graph that was not fully fetched"
+            );
+            drop(file);
+            drop(every_metadata_slot);
+            let linked = pending.confirm().await?;
+            let owner_main = owner_node
+                .replica
+                .tip_graph(scope)
+                .await?
+                .bookmark("main")?
+                .ok_or("main resolves at the owner")?;
+            assert_eq!(
+                linked.tip_status().await?.tip,
+                data_encoding::HEXLOWER.encode(&owner_main.0)
+            );
+            linked.close().await?;
+            drop((link, owner_node));
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}

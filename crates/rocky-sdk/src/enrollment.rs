@@ -461,6 +461,21 @@ pub(crate) struct Enrollment {
     issuers: Vec<String>,
 }
 impl Enrollment {
+    pub(crate) fn into_answer_bytes(mut self) -> Result<Vec<u8>, Failure> {
+        crate::tip_schemas::enrollment_bytes(&mut self, |enrollment| &mut enrollment.bootstrap)
+    }
+    pub(crate) async fn fetched(
+        mut self,
+        transport: &dyn crate::transport::Transport,
+        addresses: &[String],
+        database: rocky_core::Scope,
+    ) -> Result<Self, Failure> {
+        self.bootstrap = self
+            .bootstrap
+            .fetched(transport, addresses, database)
+            .await?;
+        Ok(self)
+    }
     pub(crate) fn issuer(&self) -> PublicKey {
         self.issuer
     }
@@ -1992,10 +2007,10 @@ impl Settings {
             groups: BTreeMap::new(),
             epoch_statements: BTreeMap::new(),
         };
-        settings.verify_schema()?;
         let domain = settings.domain()?;
         settings.epoch_statements = enrollment.epoch_statements.clone();
         settings.learn_revocations(&enrollment.revocations)?;
+        settings.verify_schema()?;
         let expected = domain.compile(&settings.access, &enrollment.partitions)?;
         let grants = domain.expand(&expected);
         let signer = if enrollment.chain.0.is_empty() {

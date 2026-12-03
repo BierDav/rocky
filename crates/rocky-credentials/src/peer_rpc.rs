@@ -230,7 +230,13 @@ pub enum PeerRequest {
         #[serde(with = "rocky_core::byte_arrays::one")]
         manifest: Commitment,
     },
+    TipStatements {
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        after: Option<Commitment>,
+    },
 }
+
+pub const TIP_STATEMENT_PAGE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerTrust {
@@ -255,9 +261,10 @@ impl PeerRequest {
             Self::Identity(_) | Self::LinkEnroll(_) | Self::Unlink(_) => {
                 (PeerTrust::Identity, PeerAdmission::Membership)
             }
-            Self::Policy | Self::Resolve(_) | Self::TipSchema { .. } => {
-                (PeerTrust::Public, PeerAdmission::Metadata)
-            }
+            Self::Policy
+            | Self::Resolve(_)
+            | Self::TipSchema { .. }
+            | Self::TipStatements { .. } => (PeerTrust::Public, PeerAdmission::Metadata),
         }
     }
     pub fn accepts(&self, reply: &PeerReply) -> bool {
@@ -281,6 +288,7 @@ impl PeerRequest {
                 | (Self::Unlink(_), PeerReply::Unlink(_))
                 | (Self::Resolve(_), PeerReply::Resolve(_))
                 | (Self::TipSchema { .. }, PeerReply::TipSchema(_))
+                | (Self::TipStatements { .. }, PeerReply::TipStatements(_))
         )
     }
 }
@@ -300,6 +308,7 @@ pub enum PeerReply {
     Unlink(Box<UnlinkReply>),
     Resolve(PeerResolutionProof),
     TipSchema(#[serde(with = "rocky_core::byte_arrays::one")] Option<Vec<u8>>),
+    TipStatements(Vec<serde_bytes::ByteBuf>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -517,6 +526,36 @@ mod tests {
                 .request
                 .accepts(&PeerReply::Policy(RevocationSet::default()))
         );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_tip_statement_page_is_public_metadata_answered_only_by_a_page() {
+        let request = PeerRequest::TipStatements {
+            after: Some([3; 32]),
+        };
+        assert_eq!(
+            request.requirements(),
+            (PeerTrust::Public, PeerAdmission::Metadata)
+        );
+        assert!(request.accepts(&PeerReply::TipStatements(Vec::new())));
+        assert!(!request.accepts(&PeerReply::TipSchema(None)));
+        let frame = PeerRequestFrame::from_bytes(&request.to_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            frame.request,
+            PeerRequest::TipStatements { after: Some(after) } if after == [3; 32]
+        ));
+        let reply = PeerReplyFrame {
+            version: VERSION,
+            result: Ok(PeerReply::TipStatements(vec![serde_bytes::ByteBuf::from(
+                vec![1, 2],
+            )])),
+        };
+        let decoded = PeerReplyFrame::from_bytes(&reply.to_bytes().unwrap()).unwrap();
+        let Ok(PeerReply::TipStatements(page)) = decoded.result else {
+            panic!("the page changed kind on the wire");
+        };
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].as_ref(), [1, 2]);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

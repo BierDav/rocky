@@ -587,12 +587,28 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+    pub(super) async fn raise_ledger(
+        &self,
+        scope: ResourceScope,
+        births: &[checkpoint::IdentityMark],
+    ) -> Result<(), Error> {
+        if births.is_empty() || self.ledger_waits(scope).await? {
+            return Ok(());
+        }
+        for birth in births {
+            self.fold_ledger(scope, birth).await?;
+        }
+        Ok(())
+    }
     pub(super) async fn replace_ledger(
         &self,
         scope: ResourceScope,
         ledger: IdentityLedger,
     ) -> Result<(), Error> {
-        let marks = ledger.into_marks();
+        let marks = match self.ledger_waits(scope).await? {
+            true => Vec::new(),
+            false => ledger.into_marks(),
+        };
         let ledger_unchanged = self.ledger_marks(scope).await? == marks;
         if ledger_unchanged {
             return Ok(());

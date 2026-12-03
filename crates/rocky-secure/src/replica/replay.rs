@@ -2000,11 +2000,7 @@ impl<A: RowApplication> Inner<A> {
                 [encode(&births)?, frame.id()?.as_bytes().to_vec()],
             )
             .await?;
-        let scope = frame.scope()?;
-        for birth in births {
-            self.fold_ledger(scope, birth).await?;
-        }
-        Ok(())
+        self.raise_ledger(frame.scope()?, births).await
     }
     fn replay_intent(
         &self,

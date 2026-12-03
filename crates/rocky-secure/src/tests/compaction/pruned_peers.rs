@@ -1083,3 +1083,45 @@ async fn an_approval_outlives_a_catch_up_that_left_the_gap_open() {
     let again = offered(&behind.signer, lineage, &keys[2], scope).await;
     behind.listing.begin_rebootstrap(again).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn births_on_an_off_path_pruned_base_keep_the_waiting_ledger_empty_across_reopen() {
+    let Rivals {
+        lineage,
+        _dir: dir,
+        keys,
+        a,
+        b,
+    } = off_path_base(true).await;
+    let scope = lineage.scope("items");
+    let path = dir.path().join("a.db");
+    let ledger = "SELECT count(*) FROM secure_identity_ledger";
+    insert(&b, "n", "new").await;
+    insert(&b, "m", "more").await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    assert!(need(&a, &lineage, scope).await.is_some());
+    assert_eq!(
+        scalar(&a, ledger).await,
+        0,
+        "a scope whose pruned base lost its seal keeps no ledger while it waits"
+    );
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    assert!(
+        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
+            .await
+            .unwrap()
+    );
+    assert_eq!(need(&a, &lineage, scope).await, None);
+    sync(&lineage, &b, &a, &keys[0]).await;
+    insert(&a, "z", "after the restore").await;
+    assert!(scalar(&a, ledger).await > 0);
+    a.audit(scope).await.unwrap();
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    a.audit(scope).await.unwrap();
+    let held = titles(&a).await;
+    for row in [["n", "new"], ["m", "more"], ["z", "after the restore"]] {
+        assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
+    }
+}

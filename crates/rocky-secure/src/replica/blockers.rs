@@ -396,14 +396,14 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let time = now()?;
-        let device_valid = self
-            .verified_chain(&self.config.credentials, &self.config.revocations, time)
-            .is_ok();
+        let device_valid = self.valid_node_credential(
+            &self.config.credentials,
+            self.config.node.public_key(),
+            time,
+        );
         if device_valid
             && let Some(author) = &self.node_author
-            && self
-                .verified_chain(&author.credentials, &self.config.revocations, time)
-                .is_ok()
+            && self.valid_node_credential(&author.credentials, author.key.public_key(), time)
         {
             return Ok(Vec::new());
         }

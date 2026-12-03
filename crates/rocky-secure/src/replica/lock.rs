@@ -111,6 +111,11 @@ impl<T> ReplicaLock<T> {
         self.acquire(class, move || mutex.clone().lock_owned())
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn held(&self) -> bool {
+        self.mutex.try_lock().is_err()
+    }
+
     #[cfg(test)]
     pub(crate) fn interactive_waiting(&self) -> bool {
         self.gate.state().waiting > 0

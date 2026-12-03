@@ -1456,6 +1456,7 @@ impl<A: RowApplication> Inner<A> {
         history: Option<&history_transition::PreparedHistory>,
     ) -> Result<bool, Error> {
         let base = previous.filter(|(_, signed)| signed.statement.seal.is_some());
+        let folds_exact_ledger = history.is_some() && !self.ledger_waits(scope).await?;
         if let Some(history) = history {
             if history.through != through {
                 return Err(Error::Conflict);
@@ -1641,7 +1642,7 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         }
-        if history.is_some() {
+        if folds_exact_ledger {
             for mark in signed
                 .statement
                 .identities

@@ -22,9 +22,10 @@ host and compare. Baselines and hotspots are in [results/](results/).
 `./run.py -h` explains how sides are built, cached, seeded, warmed up, locked
 during measurement, and ordered, and the rules behind `compare` and `screen`
 verdicts. Built binaries from clean commits are cached under
-`~/.cache/rocky-sdk-perf/bin/` (`--rebuild` bypasses the cache), and
-measurement acquires `~/.cache/rocky-sdk-perf/bench.lock` only after builds
-finish.
+`~/.cache/rocky-sdk-perf/bin/` (`--rebuild` bypasses the cache, newest 20
+entries kept). Builds take a shared lock and measurement takes an exclusive
+lock on `~/.cache/rocky-sdk-perf/bench.lock` (continuous concurrent builds can
+delay a waiting measurement).
 
 Output is JSON lines: one `environment` line per invocation (CPU, cores,
 memory, OS, rustc, load, lockfile state) and one `result` line per

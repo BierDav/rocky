@@ -170,19 +170,34 @@ def cargo_configs(harness):
             for name in ('config', 'config.toml') if (path / name).is_file()}
 
 
+C_ENV = ('CC', 'CFLAGS', 'CXX', 'CXXFLAGS', 'AR', 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET')
+IGNORED_ENV = {'CARGO_TERM_COLOR', 'CARGO_BUILD_JOBS', 'CARGO_TARGET_DIR', 'RUST_LOG', 'RUST_BACKTRACE'}
+CACHE_MAX_ENTRIES = 20
+STAGING_MAX_AGE_S = 86_400
+EMITTED = {
+    'read': ('read_point', 'read_list_50'),
+    'read_import': ('read_point', 'read_list_50', 'sync_import'),
+    'open': ('reopen', 'open_cold'),
+    'sync': ('sync_converge', 'sync_latency'),
+}
+
+
 def build_key(sha, harness, command):
-    toolchain = output('rustc', '-vV', cwd=harness), output('cargo', '-V', cwd=harness)
+    cc = os.environ.get('CC', 'cc')
+    toolchain = (output('rustc', '-vV', cwd=harness),
+                 output('cargo', '-V', cwd=harness),
+                 output(cc, '--version', cwd=harness))
     if not sha or not all(toolchain):
         return None
+    env = sorted((name, value) for name, value in os.environ.items()
+                 if (name.startswith(('CARGO_', 'RUST')) or name in C_ENV) and name not in IGNORED_ENV)
     inputs = {
         'rev': sha,
         'harness': harness_source(harness),
         'toolchain': toolchain,
         'command': command,
         'lockfile': file_digest(harness / 'Cargo.lock'),
-        'environment': hashlib.sha256(json.dumps(sorted(
-            (name, value) for name, value in os.environ.items()
-            if name.startswith(('CARGO_', 'RUST')) and name != 'CARGO_TERM_COLOR')).encode()).hexdigest(),
+        'environment': hashlib.sha256(json.dumps(env).encode()).hexdigest(),
         'cargo_config': cargo_configs(harness),
     }
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:32], inputs
@@ -190,24 +205,48 @@ def build_key(sha, harness, command):
 
 def cached(key, rev):
     entry = CACHE / 'bin' / key
+    binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
     try:
+        shutil.copy2(entry / 'rocky-sdk-perf', binary)
         record = json.loads((entry / 'build.json').read_text())
-        if file_digest(entry / 'rocky-sdk-perf') != record['binary']:
+        if file_digest(binary) != record['binary']:
             raise ValueError('binary does not match its record')
-    except (OSError, ValueError, KeyError) as error:
-        if entry.exists():
-            print(f'discarding cached build {key}: {error}', file=sys.stderr)
-            shutil.rmtree(entry, ignore_errors=True)
+    except (OSError, ValueError, KeyError):
+        shutil.rmtree(binary.parent, ignore_errors=True)
         return None
     print(f'reusing cached build {key} of {rev}, which took {record["seconds"]:.0f} s to build',
           file=sys.stderr, flush=True)
-    return entry / 'rocky-sdk-perf', record['cargo_lock'], record['lockfile']
+    return binary, record['cargo_lock'], record['lockfile'], 'cached', key
 
 
-def store(key, inputs, built, seconds):
+def prune_cache(entries, keep=CACHE_MAX_ENTRIES, max_staging_age=STAGING_MAX_AGE_S):
+    now = time.time()
+    cached_entries = []
+    for path in entries.iterdir():
+        if not path.is_dir():
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if path.name.startswith('.'):
+            if now - mtime > max_staging_age:
+                shutil.rmtree(path, ignore_errors=True)
+        else:
+            cached_entries.append((mtime, path))
+    cached_entries.sort(key=lambda item: item[0])
+    for _, path in cached_entries[:-keep] if len(cached_entries) > keep else ():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def store(key, inputs, built, seconds, replace=False):
     executable, lock, lockfile = built
     entries = CACHE / 'bin'
     entries.mkdir(parents=True, exist_ok=True)
+    target = entries / key
+    if target.exists() and not replace:
+        prune_cache(entries)
+        return
     staging = Path(tempfile.mkdtemp(prefix=f'.{key}-', dir=entries))
     shutil.copy2(executable, staging / 'rocky-sdk-perf')
     (staging / 'build.json').write_text(json.dumps({
@@ -215,11 +254,13 @@ def store(key, inputs, built, seconds):
         'binary': file_digest(staging / 'rocky-sdk-perf'),
         'date': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
     }, indent=1) + '\n')
-    shutil.rmtree(entries / key, ignore_errors=True)
+    if replace:
+        shutil.rmtree(target, ignore_errors=True)
     try:
-        staging.rename(entries / key)
+        staging.rename(target)
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
+    prune_cache(entries)
 
 
 def compile_harness(harness, attempts, command):
@@ -239,25 +280,38 @@ def compile_harness(harness, attempts, command):
     return Path(executables[-1]), 'locked' if flags else 're-resolved', file_digest(harness / 'Cargo.lock')[:16]
 
 
-def build(harness, sha, rev, locked, arguments):
+def tree_clean(repo, sha):
+    return (output('git', 'rev-parse', 'HEAD', cwd=repo) == sha
+            and not output('git', 'status', '--porcelain', '--', '.', ':!benchmarks/sdk-perf', cwd=repo))
+
+
+def build(harness, sha, rev, locked, arguments, repo):
     harness = Path(harness)
     attempts = [['--locked']] if locked else [['--locked'], []]
     command = ['cargo', 'build', '--release', '--message-format=json-render-diagnostics', *features(arguments)]
     keyed = build_key(sha, harness, [*command, *map(' '.join, attempts)])
     if keyed is None:
         print(f'building {rev} without the binary cache', file=sys.stderr, flush=True)
-    found = keyed and not arguments.rebuild and cached(keyed[0], rev)
-    if not found:
+    hit = keyed and not arguments.rebuild and cached(keyed[0], rev)
+    if hit:
+        return hit
+    with host_lock(CACHE / 'bench.lock', exclusive=False):
         started = time.monotonic()
-        found = compile_harness(harness, attempts, command)
+        built = compile_harness(harness, attempts, command)
         seconds = time.monotonic() - started
-        print(f'built {rev} in {seconds:.0f} s', file=sys.stderr, flush=True)
-        if keyed:
-            store(*keyed, found, seconds)
-    executable, lock, lockfile = found
+    print(f'built {rev} in {seconds:.0f} s', file=sys.stderr, flush=True)
+    key = keyed[0] if keyed else ''
+    if keyed:
+        if harness_source(harness) == keyed[1]['harness'] and tree_clean(repo, sha):
+            store(*keyed, built, seconds, replace=arguments.rebuild)
+        else:
+            print(f'tree or harness changed while building {rev}; skipping binary cache store',
+                  file=sys.stderr, flush=True)
+            key = ''
+    executable, lock, lockfile = built
     binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
     shutil.copy2(executable, binary)
-    return binary, lock, lockfile
+    return binary, lock, lockfile, 'fresh', key
 
 
 def checkout(revision, worktrees):
@@ -287,10 +341,14 @@ def checkout(revision, worktrees):
 
 class Side:
     def __init__(self, rev, build, work, out, arguments):
-        (self.binary, self.lock, self.lockfile), self.rev = build, rev
+        (self.binary, self.lock, self.lockfile, self.build_source, self.build_key), self.rev = build, rev
         self.work, self.out = Path(work), Path(out)
-        if self.out.exists() and not arguments.append:
-            raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
+        if not arguments.append:
+            self.out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.close(os.open(self.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+            except FileExistsError:
+                raise SystemExit(f'{self.out} exists; pass --append to add runs to it')
         small, large = (QUICK_SMALL, QUICK_LARGE) if arguments.quick else (SMALL, LARGE)
         rebootstrap = QUICK_REBOOTSTRAP if arguments.quick else REBOOTSTRAP
         self.fixtures = {'small': (self.work / 'fixture-small', small),
@@ -306,6 +364,8 @@ class Side:
         with self.out.open('a') as results:
             results.write(json.dumps({**environment(self.rev, self.work),
                                       'cargo_lock': self.lock, 'lockfile': self.lockfile,
+                                      'build_source': self.build_source, 'build_key': self.build_key,
+                                      'mode': arguments.command,
                                       'warmup': arguments.warmup, 'seed': arguments.seed,
                                       'invocation': uuid.uuid4().hex}) + '\n')
         for size in sorted({size for _, size in selected}):
@@ -366,37 +426,41 @@ def selection(arguments):
 
 
 @contextlib.contextmanager
-def host_lock(path):
+def host_lock(path, exclusive=True):
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    role = 'before measuring' if exclusive else 'before building'
     with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), 'r+') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             holder = lock.read().strip() or 'another process'
-            print(f'== waiting for the host benchmark lock {path}, held by {holder}',
+            print(f'== waiting for the host benchmark lock {path} {role}, held by {holder}',
                   file=sys.stderr, flush=True)
             started = time.monotonic()
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            print(f'== took the host benchmark lock after {time.monotonic() - started:.0f} s',
+            fcntl.flock(lock, mode)
+            print(f'== took the host benchmark lock {role} after {time.monotonic() - started:.0f} s',
                   file=sys.stderr, flush=True)
-        lock.seek(0)
-        lock.truncate()
-        lock.write(f'pid {os.getpid()} since '
-                   f'{datetime.datetime.now().isoformat(timespec="seconds")}: {" ".join(sys.argv)}\n')
-        lock.flush()
+        if exclusive:
+            lock.seek(0)
+            lock.truncate()
+            lock.write(f'pid {os.getpid()} since '
+                       f'{datetime.datetime.now().isoformat(timespec="seconds")}: {" ".join(sys.argv)}\n')
+            lock.flush()
         try:
             yield
         finally:
-            lock.seek(0)
-            lock.truncate()
-            lock.flush()
+            if exclusive:
+                lock.seek(0)
+                lock.truncate()
+                lock.flush()
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def measure(sides, arguments):
     selected = selection(arguments)
     failures = []
-    with host_lock(CACHE / 'bench.lock'):
+    with host_lock(CACHE / 'bench.lock', exclusive=True):
         for side in sides:
             side.seed(selected, arguments)
         for repeat in range(0 if arguments.warmup else 1, arguments.repeats + 1):
@@ -419,12 +483,18 @@ def this_checkout(arguments):
               file=sys.stderr)
         sha = ''
     rev = arguments.rev or describe(REPOSITORY)
-    return rev, build(HERE, sha, rev, locked=not arguments.unlocked, arguments=arguments)
+    return rev, build(HERE, sha, rev, locked=not arguments.unlocked, arguments=arguments, repo=REPOSITORY)
 
 
 def revision(name, arguments):
-    sha, harness = checkout(name, arguments.worktrees)
-    return sha[:12], build(harness, sha, sha[:12], locked=False, arguments=arguments)
+    sha = output('git', 'rev-parse', '--verify', f'{name}^{{commit}}', cwd=REPOSITORY)
+    if not sha:
+        raise SystemExit(f'unknown revision {name}')
+    lock_path = Path(arguments.worktrees) / f'{sha[:12]}.lock'
+    with host_lock(lock_path, exclusive=True):
+        sha, harness = checkout(name, arguments.worktrees)
+        built = build(harness, sha, sha[:12], locked=False, arguments=arguments, repo=harness.parent.parent)
+    return sha[:12], built
 
 
 def run(arguments):
@@ -437,15 +507,28 @@ def rev(arguments):
     measure([Side(rev, built, arguments.work, arguments.out, arguments)], arguments)
 
 
+def validate_required(arguments):
+    required = [spec.strip() for spec in arguments.require.split(',') if spec.strip()]
+    selected = {scenario for scenario, _ in selection(arguments)}
+    allowed = set(selected)
+    for scenario in selected:
+        allowed.update(EMITTED.get(scenario, ()))
+    for spec in required:
+        parts = spec.split('/')
+        if len(parts) not in (2, 3) or '' in parts:
+            raise SystemExit('--require takes scenario/metric or scenario/variant/metric, comma separated')
+        if parts[0] not in allowed:
+            raise SystemExit(f'--require {spec}: scenario {parts[0]} is not in the selected scenarios')
+    return required
+
+
 def compare(arguments):
     least = 4 if arguments.command == 'screen' else 6
     if arguments.repeats < least or arguments.repeats % 2:
         raise SystemExit(f'{arguments.command} needs an even --repeats of {least} or more for its ABBA order')
     if arguments.command == 'screen' and not arguments.scenarios:
         raise SystemExit('screen needs --scenarios: it measures only the scenarios a change targets')
-    required = [spec for spec in arguments.require.split(',') if spec]
-    if any(len(spec.split('/')) not in (2, 3) or '' in spec.split('/') for spec in required):
-        raise SystemExit('--require takes scenario/metric or scenario/variant/metric, comma separated')
+    required = validate_required(arguments)
     base_rev, base_build = revision(arguments.base, arguments)
     head_rev, head_build = revision(arguments.head, arguments) if arguments.head else this_checkout(arguments)
     out = Path(arguments.out_dir)

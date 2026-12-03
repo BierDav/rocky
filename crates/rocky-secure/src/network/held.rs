@@ -1,11 +1,17 @@
 use super::*;
+use crate::replica::roles::MAX_FRONTIER_SCOPES;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HeldToken {
+    scope: ResourceScope,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    digest: Commitment,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum HeldMessage {
-    Token {
-        scope: ResourceScope,
-        #[serde(with = "rocky_core::byte_arrays::one")]
-        digest: Commitment,
+    Tokens {
+        tokens: Vec<HeldToken>,
     },
     Pull {
         scope: ResourceScope,
@@ -28,55 +34,80 @@ impl NativeSession {
     pub async fn sync_held_changes<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        scope: ResourceScope,
+        scopes: &[ResourceScope],
         quota: usize,
     ) -> Result<bool, Error> {
-        if !replica
-            .held_exchange_allowed(self.peer, &self.credentials, scope)
-            .await?
-        {
-            return Ok(false);
+        let mut allowed = Vec::new();
+        for scope in scopes {
+            if replica
+                .held_exchange_allowed(self.peer, &self.credentials, *scope)
+                .await?
+            {
+                allowed.push(*scope);
+            }
         }
-        if !self.try_scoped_holding(replica, &[scope], true).await? {
-            return Ok(false);
+        self.try_scoped_holding(replica, &allowed, true).await?;
+        let mut proven = Vec::new();
+        for scope in allowed {
+            if self.offered.contains(&scope) || !replica.holding_required(scope).await {
+                proven.push(scope);
+            }
         }
-        let digest = replica
-            .held_token(self.peer, &self.credentials, scope)
+        let mut differing = Vec::new();
+        for batch in proven.chunks(MAX_FRONTIER_SCOPES) {
+            let mut ours = Vec::with_capacity(batch.len());
+            for scope in batch {
+                ours.push(HeldToken {
+                    scope: *scope,
+                    digest: replica
+                        .held_token(self.peer, &self.credentials, *scope)
+                        .await?,
+                });
+            }
+            self.send(HeldMessage::Tokens {
+                tokens: ours.clone(),
+            })
             .await?;
-        self.send(HeldMessage::Token { scope, digest }).await?;
-        let HeldMessage::Token {
-            scope: returned,
-            digest: theirs,
-        } = self.reply::<HeldMessage>().await?
-        else {
-            return Err(denied("unexpected held token response"));
-        };
-        if returned != scope {
-            return Err(denied("held token outside request"));
-        }
-        if digest == theirs {
-            return Ok(false);
-        }
-        let mut after = None;
-        loop {
-            if self.budget_low(MAX_SECURE_FRAME) {
-                return Ok(true);
+            let HeldMessage::Tokens { tokens: theirs } = self.reply::<HeldMessage>().await? else {
+                return Err(denied("unexpected held token response"));
+            };
+            if theirs.len() != ours.len()
+                || ours
+                    .iter()
+                    .zip(&theirs)
+                    .any(|(ours, theirs)| ours.scope != theirs.scope)
+            {
+                return Err(denied("held token outside request"));
             }
-            let (_, next) = self.pull_held_page(replica, scope, after, quota).await?;
-            match next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
+            differing.extend(
+                ours.iter()
+                    .zip(&theirs)
+                    .filter(|(ours, theirs)| ours.digest != theirs.digest)
+                    .map(|(ours, _)| ours.scope),
+            );
         }
-        after = None;
-        loop {
-            if self.budget_low(MAX_SECURE_FRAME) {
-                return Ok(true);
+        for scope in differing {
+            let mut after = None;
+            loop {
+                if self.budget_low(MAX_SECURE_FRAME) {
+                    return Ok(true);
+                }
+                let (_, next) = self.pull_held_page(replica, scope, after, quota).await?;
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
             }
-            let (_, next) = self.push_held_page(replica, scope, after, quota).await?;
-            match next {
-                Some(next) => after = Some(next),
-                None => break,
+            after = None;
+            loop {
+                if self.budget_low(MAX_SECURE_FRAME) {
+                    return Ok(true);
+                }
+                let (_, next) = self.push_held_page(replica, scope, after, quota).await?;
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
             }
         }
         Ok(false)
@@ -145,12 +176,21 @@ impl NativeSession {
         message: HeldMessage,
     ) -> Result<(), Error> {
         match message {
-            HeldMessage::Token { scope, .. } => {
-                self.require_holding(replica, scope).await?;
-                let digest = replica
-                    .held_token(self.peer, &self.credentials, scope)
-                    .await?;
-                self.send(HeldMessage::Token { scope, digest }).await
+            HeldMessage::Tokens { tokens } => {
+                if tokens.is_empty() || tokens.len() > MAX_FRONTIER_SCOPES {
+                    return Err(denied("held token batch outside limits"));
+                }
+                let mut replies = Vec::with_capacity(tokens.len());
+                for HeldToken { scope, .. } in tokens {
+                    self.require_holding(replica, scope).await?;
+                    replies.push(HeldToken {
+                        scope,
+                        digest: replica
+                            .held_token(self.peer, &self.credentials, scope)
+                            .await?,
+                    });
+                }
+                self.send(HeldMessage::Tokens { tokens: replies }).await
             }
 
             HeldMessage::Pull {

@@ -5,8 +5,9 @@
   summarize.py compare BASE.jsonl HEAD.jsonl  deltas, flagged against run-to-run noise
 
 compare --require scenario/metric,... (or scenario/variant/metric) exits nonzero when a
-named metric is missing from either file or any of its runs lacks a pair; --exploratory
-marks every verdict exploratory.
+named metric is missing from either file, any of its runs lacks a pair, or no requested
+stat reaches a decided verdict (better, worse, or within noise); --exploratory marks
+every verdict exploratory.
 """
 import argparse
 import json
@@ -21,7 +22,7 @@ MIN_RUNS = 3
 MIN_SAMPLES = {'p95': 20, 'p99': 100}
 SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'cargo_lock',
             'lockfile', 'warmup')
-INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup', 'build_source', 'build_key', 'mode')
+INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup', 'build_source', 'mode')
 DECIDED = ('better', 'worse', 'within noise')
 NOTICES = ('never_notified', 'unconfirmed')
 NOTIFIED = ('recheck_to_event',)

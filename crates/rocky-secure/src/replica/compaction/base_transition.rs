@@ -1,6 +1,30 @@
 use super::*;
 
 pub(super) const BASE_ROWS: usize = 64;
+const INCREMENTAL_ADDED_ROWS: usize = BASE_ROWS / 2;
+
+#[derive(Clone, PartialEq, Eq)]
+enum BaseSource {
+    SealRows(Vec<u8>, i64),
+    BaseRows,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IncrementalPhase {
+    AddedOrUpdated,
+    Removed,
+}
+
+#[derive(Clone)]
+pub(in crate::replica) struct IncrementalBaseTransition {
+    seal: Commitment,
+    version: i64,
+    checkpoint_sequence: u64,
+    base_source: BaseSource,
+    phase: IncrementalPhase,
+    cursor: SqlValue,
+    sets: Sets,
+}
 
 pub(in crate::replica) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_base_transition(scope INTEGER PRIMARY KEY,seal BLOB NOT NULL,version INTEGER NOT NULL,cursor BLOB,sets BLOB NOT NULL,ready INTEGER NOT NULL CHECK(ready IN(0,1))) WITHOUT ROWID",
@@ -49,6 +73,284 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn current_base_source(&self, id: i64) -> Result<BaseSource, Error> {
+        let rows = collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal,version FROM secure_replayed_base_source WHERE scope=?",
+                    [id],
+                )
+                .await?,
+        )
+        .await?;
+        match rows.first().map(Vec::as_slice) {
+            None => Ok(BaseSource::BaseRows),
+            Some([SqlValue::Blob(seal), SqlValue::Integer(version)]) => {
+                Ok(BaseSource::SealRows(seal.clone(), *version))
+            }
+            Some(_) => Err(Error::Corrupt("replayed base source".into())),
+        }
+    }
+
+    async fn query_added_or_updated(
+        &self,
+        id: i64,
+        seal: Commitment,
+        version: i64,
+        base_source: &BaseSource,
+        cursor: &SqlValue,
+    ) -> Result<Vec<Vec<SqlValue>>, Error> {
+        let (sql, params) = match base_source {
+            BaseSource::SealRows(prev_seal, prev_version) => (
+                "SELECT t.row,t.image,p.image FROM secure_replayed_seal_rows t LEFT JOIN secure_replayed_seal_rows p ON p.scope=t.scope AND p.seal=?4 AND p.version=?5 AND p.row=t.row WHERE t.scope=?1 AND t.seal=?2 AND t.version=?3 AND t.row>COALESCE(?6,x'') AND (p.row IS NULL OR p.image<>t.image) ORDER BY t.row LIMIT ?7",
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Blob(seal.to_vec()),
+                    SqlValue::Integer(version),
+                    SqlValue::Blob(prev_seal.clone()),
+                    SqlValue::Integer(*prev_version),
+                    cursor.clone(),
+                    SqlValue::Integer(INCREMENTAL_ADDED_ROWS as i64),
+                ],
+            ),
+            BaseSource::BaseRows => (
+                "SELECT t.row,t.image,p.image FROM secure_replayed_seal_rows t LEFT JOIN secure_replayed_base_rows p ON p.scope=t.scope AND p.row=t.row WHERE t.scope=?1 AND t.seal=?2 AND t.version=?3 AND t.row>COALESCE(?4,x'') AND (p.row IS NULL OR p.image<>t.image) ORDER BY t.row LIMIT ?5",
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Blob(seal.to_vec()),
+                    SqlValue::Integer(version),
+                    cursor.clone(),
+                    SqlValue::Integer(INCREMENTAL_ADDED_ROWS as i64),
+                ],
+            ),
+        };
+        collect_rows(self.conn.query(sql, bindings(params)).await?).await
+    }
+
+    async fn query_removed(
+        &self,
+        id: i64,
+        seal: Commitment,
+        version: i64,
+        base_source: &BaseSource,
+        cursor: &SqlValue,
+    ) -> Result<Vec<Vec<SqlValue>>, Error> {
+        let (sql, params) = match base_source {
+            BaseSource::SealRows(prev_seal, prev_version) => (
+                "SELECT p.row,p.image FROM secure_replayed_seal_rows p LEFT JOIN secure_replayed_seal_rows t ON t.scope=p.scope AND t.seal=?4 AND t.version=?5 AND t.row=p.row WHERE p.scope=?1 AND p.seal=?2 AND p.version=?3 AND p.row>COALESCE(?6,x'') AND t.row IS NULL ORDER BY p.row LIMIT ?7",
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Blob(prev_seal.clone()),
+                    SqlValue::Integer(*prev_version),
+                    SqlValue::Blob(seal.to_vec()),
+                    SqlValue::Integer(version),
+                    cursor.clone(),
+                    SqlValue::Integer(BASE_ROWS as i64),
+                ],
+            ),
+            BaseSource::BaseRows => (
+                "SELECT p.row,p.image FROM secure_replayed_base_rows p LEFT JOIN secure_replayed_seal_rows t ON t.scope=p.scope AND t.seal=?2 AND t.version=?3 AND t.row=p.row WHERE p.scope=?1 AND p.row>COALESCE(?4,x'') AND t.row IS NULL ORDER BY p.row LIMIT ?5",
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Blob(seal.to_vec()),
+                    SqlValue::Integer(version),
+                    cursor.clone(),
+                    SqlValue::Integer(BASE_ROWS as i64),
+                ],
+            ),
+        };
+        collect_rows(self.conn.query(sql, bindings(params)).await?).await
+    }
+
+    async fn full_recompute_seal_sets(
+        &self,
+        id: i64,
+        seal: Commitment,
+        version: i64,
+    ) -> Result<Sets, Error> {
+        let mut sets = Sets::new();
+        let mut cursor = SqlValue::Null;
+        loop {
+            let records = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT row,image FROM secure_replayed_seal_rows WHERE scope=?1 AND seal=?2 AND version=?3 AND row>COALESCE(?4,x'') ORDER BY row LIMIT ?5",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Blob(seal.to_vec()),
+                            SqlValue::Integer(version),
+                            cursor.clone(),
+                            SqlValue::Integer(BASE_ROWS as i64),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?;
+            if records.is_empty() {
+                break;
+            }
+            let images = records
+                .iter()
+                .map(|record| match record.as_slice() {
+                    [SqlValue::Blob(_), SqlValue::Blob(image)] => Ok(image.as_slice()),
+                    _ => Err(Error::Corrupt("base transition row".into())),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let ordinals = self.chunk_field_ordinals(images).await?;
+            for record in &records {
+                let [SqlValue::Blob(row), SqlValue::Blob(image)] = record.as_slice() else {
+                    return Err(Error::Corrupt("base transition row".into()));
+                };
+                replay::add_row(
+                    &mut sets,
+                    &checkpoint::row_of(row)?,
+                    &ordinals.unpack(image)?,
+                );
+                cursor = SqlValue::Blob(row.clone());
+            }
+            if records.len() < BASE_ROWS {
+                break;
+            }
+        }
+        Ok(sets)
+    }
+
+    async fn prepare_base_incremental_step(
+        &mut self,
+        id: i64,
+        mut state: IncrementalBaseTransition,
+    ) -> Result<(bool, Option<IncrementalBaseTransition>), Error> {
+        if state.phase == IncrementalPhase::AddedOrUpdated {
+            let records = self
+                .query_added_or_updated(
+                    id,
+                    state.seal,
+                    state.version,
+                    &state.base_source,
+                    &state.cursor,
+                )
+                .await?;
+            if !records.is_empty() {
+                let mut images = Vec::with_capacity(records.len() * 2);
+                for record in &records {
+                    match record.as_slice() {
+                        [SqlValue::Blob(_), SqlValue::Blob(new_image), SqlValue::Null] => {
+                            images.push(new_image.as_slice());
+                        }
+                        [
+                            SqlValue::Blob(_),
+                            SqlValue::Blob(new_image),
+                            SqlValue::Blob(old_image),
+                        ] => {
+                            images.push(new_image.as_slice());
+                            images.push(old_image.as_slice());
+                        }
+                        _ => return Err(Error::Corrupt("base transition row".into())),
+                    }
+                }
+                let ordinals = self.chunk_field_ordinals(images).await?;
+                let mut hashed = 0u64;
+                for record in &records {
+                    let (row, new_image, old_image) = match record.as_slice() {
+                        [
+                            SqlValue::Blob(row),
+                            SqlValue::Blob(new_image),
+                            SqlValue::Null,
+                        ] => (row, new_image, None),
+                        [
+                            SqlValue::Blob(row),
+                            SqlValue::Blob(new_image),
+                            SqlValue::Blob(old_image),
+                        ] => (row, new_image, Some(old_image)),
+                        _ => return Err(Error::Corrupt("base transition row".into())),
+                    };
+                    let row_id = checkpoint::row_of(row)?;
+                    if let Some(old_image) = old_image {
+                        replay::remove_row(&mut state.sets, &row_id, &ordinals.unpack(old_image)?);
+                        hashed += 1;
+                    }
+                    replay::add_row(&mut state.sets, &row_id, &ordinals.unpack(new_image)?);
+                    hashed += 1;
+                    state.cursor = SqlValue::Blob(row.clone());
+                }
+                #[cfg(any(test, feature = "qualification"))]
+                self.flusher
+                    .measurements
+                    .work(lock::WorkUnit::TransitionHashRow, hashed);
+                #[cfg(not(any(test, feature = "qualification")))]
+                let _ = hashed;
+                if records.len() == INCREMENTAL_ADDED_ROWS {
+                    self.fault(checkpoint::Stage::BasePrepare)?;
+                    return Ok((true, Some(state)));
+                }
+                state.phase = IncrementalPhase::Removed;
+                state.cursor = SqlValue::Null;
+                self.fault(checkpoint::Stage::BasePrepare)?;
+                return Ok((true, Some(state)));
+            }
+            state.phase = IncrementalPhase::Removed;
+            state.cursor = SqlValue::Null;
+        }
+        let records = self
+            .query_removed(
+                id,
+                state.seal,
+                state.version,
+                &state.base_source,
+                &state.cursor,
+            )
+            .await?;
+        let images = records
+            .iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(_), SqlValue::Blob(image)] => Ok(image.as_slice()),
+                _ => Err(Error::Corrupt("base transition row".into())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ordinals = self.chunk_field_ordinals(images).await?;
+        for record in &records {
+            let [SqlValue::Blob(row), SqlValue::Blob(image)] = record.as_slice() else {
+                return Err(Error::Corrupt("base transition row".into()));
+            };
+            replay::remove_row(
+                &mut state.sets,
+                &checkpoint::row_of(row)?,
+                &ordinals.unpack(image)?,
+            );
+            state.cursor = SqlValue::Blob(row.clone());
+        }
+        #[cfg(any(test, feature = "qualification"))]
+        self.flusher
+            .measurements
+            .work(lock::WorkUnit::TransitionHashRow, records.len() as u64);
+        if records.len() == BASE_ROWS {
+            self.fault(checkpoint::Stage::BasePrepare)?;
+            return Ok((true, Some(state)));
+        }
+        if cfg!(debug_assertions) {
+            let full = self
+                .full_recompute_seal_sets(id, state.seal, state.version)
+                .await?;
+            assert!(
+                state.sets == full,
+                "incremental base digest mismatch: rows {} vs {}",
+                state.sets.rows,
+                full.rows
+            );
+        }
+        self.conn
+            .execute(
+                "UPDATE secure_base_transition SET cursor=NULL,sets=?,ready=1 WHERE scope=?",
+                bindings(vec![
+                    SqlValue::Blob(state.sets.to_bytes()),
+                    SqlValue::Integer(id),
+                ]),
+            )
+            .await?;
+        self.fault(checkpoint::Stage::BasePrepare)?;
+        Ok((false, None))
+    }
+
     pub(super) async fn prepare_base_step(
         &mut self,
         scope: ResourceScope,
@@ -77,7 +379,15 @@ impl<A: RowApplication> Inner<A> {
             };
         };
         let version = *version;
-        transaction!(self, |inner| {
+        let previous = self.checkpoint_record(id, false).await?.and_then(|record| {
+            record
+                .signed
+                .filter(|signed| signed.statement.seal.is_some())
+                .map(|signed| (signed.statement.sequence, record.sets))
+        });
+        let base_source = self.current_base_source(id).await?;
+        let in_memory = self.base_transition_incremental.get(&id).cloned();
+        let (more, next_in_memory) = transaction!(self, |inner| {
             inner
                 .conn
                 .execute(
@@ -89,19 +399,7 @@ impl<A: RowApplication> Inner<A> {
                     ]),
                 )
                 .await?;
-            inner
-                .conn
-                .execute(
-                    "INSERT OR IGNORE INTO secure_base_transition VALUES(?,?,?,NULL,?,0)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(seal.to_vec()),
-                        SqlValue::Integer(version),
-                        SqlValue::Blob(Sets::new().to_bytes()),
-                    ]),
-                )
-                .await?;
-            let state = collect_rows(
+            let existing = collect_rows(
                 inner
                     .conn
                     .query(
@@ -111,16 +409,51 @@ impl<A: RowApplication> Inner<A> {
                     .await?,
             )
             .await?;
-            let Some([cursor, SqlValue::Blob(sets), SqlValue::Integer(ready)]) =
-                state.first().map(Vec::as_slice)
-            else {
-                return Err(Error::Corrupt("base transition".into()));
-            };
-            if *ready == 1 {
-                return Ok(false);
+            let existing_row = existing.first().map(Vec::as_slice);
+            if let Some([_, _, SqlValue::Integer(1)]) = existing_row {
+                return Ok((false, None));
             }
-            let mut sets = Sets::from_bytes(sets)?;
-            let mut cursor = cursor.clone();
+            if existing_row.is_none() {
+                inner
+                    .conn
+                    .execute(
+                        "INSERT INTO secure_base_transition VALUES(?,?,?,NULL,?,0)",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Blob(seal.to_vec()),
+                            SqlValue::Integer(version),
+                            SqlValue::Blob(Sets::new().to_bytes()),
+                        ]),
+                    )
+                    .await?;
+                if let Some((checkpoint_sequence, sets)) = previous.clone() {
+                    let state = IncrementalBaseTransition {
+                        seal,
+                        version,
+                        checkpoint_sequence,
+                        base_source: base_source.clone(),
+                        phase: IncrementalPhase::AddedOrUpdated,
+                        cursor: SqlValue::Null,
+                        sets,
+                    };
+                    return inner.prepare_base_incremental_step(id, state).await;
+                }
+            } else if let Some(state) = in_memory.clone()
+                && let Some((checkpoint_sequence, _)) = &previous
+                && state.seal == seal
+                && state.version == version
+                && state.checkpoint_sequence == *checkpoint_sequence
+                && state.base_source == base_source
+            {
+                return inner.prepare_base_incremental_step(id, state).await;
+            }
+            let (mut cursor, mut sets) = match existing_row {
+                None => (SqlValue::Null, Sets::new()),
+                Some([cursor, SqlValue::Blob(sets), SqlValue::Integer(0)]) => {
+                    (cursor.clone(), Sets::from_bytes(sets)?)
+                }
+                _ => return Err(Error::Corrupt("base transition".into())),
+            };
             let records = collect_rows(inner.conn.query(
                 "SELECT row,image FROM secure_replayed_seal_rows WHERE scope=?1 AND seal=?2 AND version=?3 AND row>COALESCE(?4,x'') ORDER BY row LIMIT ?5",
                 bindings(vec![SqlValue::Integer(id), SqlValue::Blob(seal.to_vec()), SqlValue::Integer(version), cursor.clone(), SqlValue::Integer(BASE_ROWS as i64)]),
@@ -163,8 +496,17 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
             inner.fault(checkpoint::Stage::BasePrepare)?;
-            Ok(more)
-        })
+            Ok((more, None))
+        })?;
+        match next_in_memory {
+            Some(state) => {
+                self.base_transition_incremental.insert(id, state);
+            }
+            None => {
+                self.base_transition_incremental.remove(&id);
+            }
+        }
+        Ok(more)
     }
 
     pub(super) async fn prepared_base(

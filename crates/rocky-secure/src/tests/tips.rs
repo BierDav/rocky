@@ -744,13 +744,14 @@ async fn identity_replica(
     identity: &PrivateKey,
     node: &PrivateKey,
 ) -> (Replica, CredentialChain) {
-    identity_replica_at(f, path, identity, node).await
+    identity_replica_at(f, path, identity, node, f.full()).await
 }
 async fn identity_replica_at(
     f: &Fixture,
     path: &Path,
     identity: &PrivateKey,
     node: &PrivateKey,
+    grants: Vec<ResourceGrant>,
 ) -> (Replica, CredentialChain) {
     let root = Authority::owner_in(
         &f.publisher,
@@ -760,10 +761,10 @@ async fn identity_replica_at(
         },
     )
     .unwrap()
-    .issue(identity.public_key(), f.full(), validity())
+    .issue(identity.public_key(), grants.clone(), validity())
     .unwrap();
     let identity_chain = CredentialChain(vec![root]);
-    let mut config = f.config(node, f.full(), &[f.public]);
+    let mut config = f.config(node, grants, &[f.public]);
     config.credentials = identity_chain.clone().complete(identity, node).unwrap();
     (
         EncryptedReplica::open(path, f.app(), config).await.unwrap(),
@@ -1049,7 +1050,8 @@ async fn reopening_a_branch_waits_for_its_saved_line_node_and_returns_to_main() 
             )
             .await,
     );
-    let line_node = |kind: &crate::BlockerKind| *kind == crate::BlockerKind::LineNode;
+    let line_node =
+        |kind: &crate::BlockerKind| *kind == crate::BlockerKind::LineNode { failure: None };
     let domain = crate::domain_label(&f.public.domain);
     super::blockers::assert_named(&refusal, &domain, line_node, crate::ClearsBy::LocalWork);
     super::blockers::assert_named(
@@ -1081,6 +1083,74 @@ async fn reopening_a_branch_waits_for_its_saved_line_node_and_returns_to_main() 
             .header
             .public_key,
         original.public_key()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_reader_on_a_line_without_its_node_reports_the_line_node_and_why_minting_failed() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let reads = vec![grant(
+        f.public,
+        &[Right::Read, Right::Custody],
+        &[f.app().field("display_name")],
+    )];
+    let (replica, _) = identity_replica_at(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+        reads,
+    )
+    .await;
+    main(&f, &replica).await;
+    let continued = advance(&f, &replica).await;
+    let TipStatement::Seal(seal) = &continued[0] else {
+        panic!("seal")
+    };
+    let (dev, records) = branch(&f, seal);
+    replica.receive_tip_statements(&records).await.unwrap();
+    replica
+        .follow_bookmark(f.public.domain, "dev")
+        .await
+        .unwrap();
+    assert_eq!(replica.followed_tip().await, dev);
+    let domain = crate::domain_label(&f.public.domain);
+    super::blockers::assert_named(
+        &replica.blockers().await.unwrap(),
+        &domain,
+        |kind| *kind == crate::BlockerKind::LineNode { failure: None },
+        crate::ClearsBy::LocalWork,
+    );
+    let failed = rocky_core::LineNodeFailure::Failed {
+        error: "the vault refused the line signer".into(),
+    };
+    assert!(replica.record_line_node_failure(Some(failed.clone())).await);
+    assert!(!replica.record_line_node_failure(Some(failed.clone())).await);
+    super::blockers::assert_named(
+        &replica.blockers().await.unwrap(),
+        &domain,
+        |kind| {
+            *kind
+                == crate::BlockerKind::LineNode {
+                    failure: Some(failed.clone()),
+                }
+        },
+        crate::ClearsBy::LocalWork,
+    );
+    replica
+        .record_line_node_failure(Some(rocky_core::LineNodeFailure::MembershipLimit))
+        .await;
+    super::blockers::assert_named(
+        &replica.blockers().await.unwrap(),
+        &domain,
+        |kind| {
+            *kind
+                == crate::BlockerKind::LineNode {
+                    failure: Some(rocky_core::LineNodeFailure::MembershipLimit),
+                }
+        },
+        crate::ClearsBy::Application,
     );
 }
 

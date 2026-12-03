@@ -71,6 +71,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .revoking(frame.chain()?.credentials())
                 .map_err(credential)?
                 .is_some()
+                && inner
+                    .sealed_retired_line_signer(&frame, inner.frame_reach(&frame)?)?
+                    .is_none()
             {
                 return Ok(true);
             }

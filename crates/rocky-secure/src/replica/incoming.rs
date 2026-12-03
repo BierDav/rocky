@@ -605,13 +605,13 @@ impl<A: RowApplication> Inner<A> {
                 }
                 return self.hold_closed_one(frame, time).await;
             }
-            if reach != tips::FrameReach::Sealed
-                && self
-                    .config
-                    .revocations
-                    .revoking(frame.chain()?.credentials())
-                    .map_err(credential)?
-                    .is_some()
+            if self
+                .config
+                .revocations
+                .revoking(frame.chain()?.credentials())
+                .map_err(credential)?
+                .is_some()
+                && self.sealed_retired_line_signer(frame, reach)?.is_none()
             {
                 self.reject(operation.hash).await?;
                 return Ok(Outcome::Rejected("the frame's author is revoked".into()));

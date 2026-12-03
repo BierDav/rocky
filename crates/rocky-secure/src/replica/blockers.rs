@@ -399,23 +399,25 @@ impl<A: RowApplication> Inner<A> {
         let device_valid = self
             .verified_chain(&self.config.credentials, &self.config.revocations, time)
             .is_ok();
-        let unrecorded = match &self.node_author {
-            None if device_valid => ClearsBy::LocalWork,
-            None => ClearsBy::Application,
-            Some(author)
-                if device_valid
-                    && self
-                        .verified_chain(&author.credentials, &self.config.revocations, time)
-                        .is_ok() =>
-            {
-                return Ok(Vec::new());
-            }
-            Some(_) => ClearsBy::Application,
+        if device_valid
+            && let Some(author) = &self.node_author
+            && self
+                .verified_chain(&author.credentials, &self.config.revocations, time)
+                .is_ok()
+        {
+            return Ok(Vec::new());
+        }
+        let can_mint = self.needs_line_node(time)
+            || (device_valid && self.workspace.followed.is_none() && self.node_author.is_none());
+        let (failure, clears_by) = if can_mint {
+            let failure = self.line_node_failure.clone();
+            let clears_by = failure
+                .as_ref()
+                .map_or(ClearsBy::LocalWork, LineNodeFailure::clears_by);
+            (failure, clears_by)
+        } else {
+            (None, ClearsBy::Application)
         };
-        let failure = self.line_node_failure.clone();
-        let clears_by = failure
-            .as_ref()
-            .map_or(unrecorded, LineNodeFailure::clears_by);
         let domain = match (&self.workspace.followed, &self.workspace.typed) {
             (Some((domain, _)), _) => *domain,
             (None, Some(typed)) => typed.domain,

@@ -238,11 +238,16 @@ impl Node {
                 other_bookmark_lines.extend(roots.into_iter().map(|root| HEXLOWER.encode(&root.0)));
             }
         }
-        let candidates: Vec<PublicKey> = saved
+        let candidates: Vec<(PublicKey, bool)> = saved
             .nodes
             .iter()
-            .filter(|node| lines.contains(&node.line) || !other_bookmark_lines.contains(&node.line))
-            .map(|node| PrivateKey::from_bytes(&node.key).public_key())
+            .filter(|node| !other_bookmark_lines.contains(&node.line))
+            .map(|node| {
+                (
+                    PrivateKey::from_bytes(&node.key).public_key(),
+                    lines.contains(&node.line),
+                )
+            })
             .collect();
         let retirable = self.replica.retirable_line_nodes(candidates).await?;
         if retirable.is_empty() {

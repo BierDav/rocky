@@ -671,12 +671,15 @@ impl<A: RowApplication> Inner<A> {
                 let operation = frame.operation_ref()?;
                 if !self.visible_in_workspace(operation)?
                     || !self.offered(&operation.header).await?
-                    || self
+                    || (self
                         .config
                         .revocations
                         .revoking(frame.chain()?.credentials())
                         .map_err(credential)?
                         .is_some()
+                        && self
+                            .sealed_retired_line_signer(&frame, self.frame_reach(&frame)?)?
+                            .is_none())
                 {
                     break;
                 }

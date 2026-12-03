@@ -229,7 +229,7 @@ async fn a_lagging_replica_recovers_a_retired_line_signers_sealed_writes_through
             )
             .await
             .unwrap();
-        after = page.next.clone();
+        after = page.next;
         s.lagging.stage_checkpoint_page(page).await.unwrap();
         if after.is_none() {
             break;

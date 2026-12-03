@@ -64,6 +64,25 @@ impl Node {
         settings: &mut super::SettingsGuard<'_>,
         refresh: bool,
     ) -> Result<(), Failure> {
+        let result = self.bind_line_node(settings, refresh).await;
+        let failure = result.as_ref().err().map(|error| {
+            error
+                .downcast_ref::<rocky_core::LineNodeFailure>()
+                .cloned()
+                .unwrap_or_else(|| rocky_core::LineNodeFailure::Failed {
+                    error: error.to_string(),
+                })
+        });
+        if self.replica.record_line_node_failure(failure).await {
+            self.observations.touch();
+        }
+        result
+    }
+    async fn bind_line_node(
+        &self,
+        settings: &mut super::SettingsGuard<'_>,
+        refresh: bool,
+    ) -> Result<(), Failure> {
         let needed = self.replica.line_node_needed().await;
         if !needed && !refresh {
             return Ok(());
@@ -150,13 +169,15 @@ impl Node {
             return Ok(());
         }
         let identity = settings.identity()?;
+        self.retire_stranded_line_signers(settings, &*identity, &mut known, &mut saved, &lines)
+            .await?;
         let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
         let links = settings.identity_links();
         let membership = known.membership()?;
         if !membership.can_link(settings.identity, |node| {
             known.identity_unlinks(settings.identity, node)
         }) {
-            return Err("identity membership limit reached".into());
+            return Err(Box::new(rocky_core::LineNodeFailure::MembershipLimit));
         }
         let sequence = membership.next_sequence(settings.identity)?;
         let previous = membership
@@ -182,6 +203,70 @@ impl Node {
         self.replica.learn_revocations(&known).await?;
         self.replica.register_line_node(node).await?;
         Ok(())
+    }
+    async fn retire_stranded_line_signers(
+        &self,
+        settings: &mut super::SettingsGuard<'_>,
+        identity: &dyn rocky_credentials::IdentityProvider,
+        known: &mut RevocationSet,
+        saved: &mut SavedNodes,
+        lines: &[String],
+    ) -> Result<(), Failure> {
+        let candidates: Vec<PublicKey> = saved
+            .nodes
+            .iter()
+            .filter(|node| lines.contains(&node.line))
+            .map(|node| PrivateKey::from_bytes(&node.key).public_key())
+            .collect();
+        let retirable = self.replica.retirable_line_nodes(candidates).await?;
+        if retirable.is_empty() {
+            return Ok(());
+        }
+        let graph = self.replica.tip_graph(self.domain().scope).await?;
+        let database = settings.database_context()?;
+        let mut retired = Vec::new();
+        for node in retirable {
+            let peer = rocky_credentials::PeerId::of(node);
+            if !known.identity_unlinks(settings.identity, peer) {
+                let certificate = known
+                    .certificates()
+                    .find(|certificate| {
+                        certificate.issuer == settings.identity
+                            && certificate.capability.subject == node
+                    })
+                    .ok_or("a stranded line signer has no certificate of this identity")?
+                    .clone();
+                let heads = graph.heads(&settings.identity, &node)?;
+                let cut = if heads.statements.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![heads]
+                };
+                let signed = rocky_credentials::SignedRevocation::sign(
+                    rocky_credentials::Revocation {
+                        app: self.domain().manifest().app,
+                        issuer: settings.identity,
+                        time: now()?,
+                        nodes: [peer].into(),
+                        identities: Default::default(),
+                        capabilities: Default::default(),
+                        cut,
+                        mode: rocky_credentials::RevocationMode::Lost,
+                    },
+                    identity,
+                    &settings.identity_links().with_certificate(certificate),
+                )?;
+                known.merge_in(&RevocationSet::try_from(vec![signed])?, database, now()?)?;
+            }
+            retired.push(node);
+        }
+        settings.learn_revocations(known)?;
+        settings.save(&self.replica).await?;
+        self.replica.learn_revocations(known).await?;
+        saved
+            .nodes
+            .retain(|node| !retired.contains(&PrivateKey::from_bytes(&node.key).public_key()));
+        self.save_line_nodes(saved)
     }
     fn save_line_nodes(&self, saved: &SavedNodes) -> Result<(), Failure> {
         self.vault.store_bytes(ROLE, &serde_json::to_vec(saved)?)?;

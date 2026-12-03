@@ -1134,7 +1134,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    async fn node_continues(
+    pub(super) async fn node_continues(
         &self,
         scope: Scope,
         target: TipId,

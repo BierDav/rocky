@@ -1,5 +1,5 @@
 use super::*;
-use rocky_core::{Scope, domain_label, scope_label};
+use rocky_core::{LineNodeFailure, Scope, domain_label, scope_label};
 
 fn blocker(scope: String, kind: BlockerKind, clears_by: ClearsBy) -> Blocker {
     Blocker {
@@ -392,37 +392,46 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
-        let time = now()?;
-        let clears_by = match &self.node_author {
-            None => ClearsBy::LocalWork,
+        let (failure, clears_by) = match &self.node_author {
+            None => {
+                let failure = self.line_node_failure.clone();
+                let clears_by = failure
+                    .as_ref()
+                    .map_or(ClearsBy::LocalWork, LineNodeFailure::clears_by);
+                (failure, clears_by)
+            }
             Some(author)
                 if self
-                    .verified_chain(&author.credentials, &self.config.revocations, time)
+                    .verified_chain(&author.credentials, &self.config.revocations, now()?)
                     .is_ok() =>
             {
                 return Ok(Vec::new());
             }
-            Some(_) => ClearsBy::Application,
+            Some(_) => (None, ClearsBy::Application),
         };
-        let writes = self.local_grants(time)?.iter().any(|grant| {
-            [Right::Insert, Right::Update, Right::Delete]
-                .iter()
-                .any(|right| grant.rights.contains(right))
-        });
         let domain = match (&self.workspace.followed, &self.workspace.typed) {
             (Some((domain, _)), _) => *domain,
             (None, Some(typed)) => typed.domain,
             (None, None) => return Ok(Vec::new()),
         };
-        Ok(if writes {
-            vec![blocker(
-                domain_label(&domain),
-                BlockerKind::LineNode,
-                clears_by,
-            )]
-        } else {
-            Vec::new()
-        })
+        Ok(vec![blocker(
+            domain_label(&domain),
+            BlockerKind::LineNode { failure },
+            clears_by,
+        )])
+    }
+    pub(super) fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
+        match &self.node_author {
+            Some(author) => Ok(author),
+            None => Err(self.missing_line_node()),
+        }
+    }
+    pub(super) fn missing_line_node(&self) -> Error {
+        match self.line_node_blockers() {
+            Ok(blockers) if blockers.is_empty() => denied("this device follows no tip to write on"),
+            Ok(blockers) => Error::Blocked(blockers),
+            Err(error) => error,
+        }
     }
     async fn pending_heads(
         &self,

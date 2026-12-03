@@ -633,6 +633,10 @@ async fn seal_on(
 }
 
 async fn dev_pull(resign: bool) -> DevPull {
+    dev_pull_from(resign, false).await
+}
+
+async fn dev_pull_from(resign: bool, pruned: bool) -> DevPull {
     use rocky_credentials::{
         BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, SignedBookmarkMove, SignedTipOpening,
         TIP_OPENING_FORMAT, TipOpeningStatement,
@@ -659,7 +663,34 @@ async fn dev_pull(resign: bool) -> DevPull {
     seal_main(&a, &f.publisher, domain).await;
     let second = seal_on(&a, domain, tip).await;
     sync(&f, &a, (&b, &keys[1], &b_credentials)).await;
-    assert_eq!(b.compact(domain, 0).await.unwrap().compacted, Some(second));
+    if pruned {
+        b.set_retention_policy(
+            f.public,
+            crate::RetentionPolicy {
+                required: std::collections::BTreeSet::from([rocky_credentials::PeerId::of(
+                    keys[0].public_key(),
+                )]),
+                behind: std::collections::BTreeSet::new(),
+                copies: 1,
+                window: 0,
+            },
+        )
+        .await
+        .unwrap();
+        b.admit_peer(keys[0].public_key(), &a_credentials, a.followed_tip().await)
+            .await
+            .unwrap();
+        b.acknowledge_frontier(
+            keys[0].public_key(),
+            &a_credentials,
+            &a.frontier(f.public).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let report = b.compact(domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(second));
+    assert_eq!(report.pruned > 0, pruned);
     assert!(b.checkpoint(f.private).await.unwrap().statement.no_frames());
     let opening = SignedTipOpening::sign(
         TipOpeningStatement {
@@ -789,6 +820,35 @@ async fn following_through_a_pulled_no_frames_seal_installs_it_and_serves_it_onw
         empty.id().unwrap(),
         "a joiner on the branch imports the same statement onward"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_pruned_replica_follows_another_bookmark_from_a_checkpoint_behind_its_pruned_prefix() {
+    let x = dev_pull_from(false, true).await;
+    let (f, b) = (&x.f, &x.b);
+    let domain = f.public.domain;
+    assert_eq!(x.pulled_scopes().await, 2);
+    assert_eq!(
+        b.held_seal(domain, x.first).await.unwrap(),
+        Some(crate::HeldSeal::Checkpoint),
+        "a checkpoint for another line counts as held though this line pruned past it"
+    );
+    assert_eq!(b.missing_bookmark_start(domain, "dev").await.unwrap(), None);
+    b.flush().await.unwrap();
+    b.maintain().await;
+    b.finalize_path(domain).await.unwrap();
+    assert_eq!(x.pulled_scopes().await, 2, "maintenance keeps it");
+    b.follow_bookmark(domain, "dev").await.unwrap();
+    assert_eq!(
+        b.checkpoint(f.public).await.unwrap().id().unwrap(),
+        x.pulled[&f.public].id().unwrap(),
+        "following the other line installs its checkpoint"
+    );
+    assert_eq!(x.pulled_scopes().await, 0);
+    assert!(b.seal_rebootstraps(domain).await.unwrap().is_empty());
+    drop(x.b);
+    let b = reopen(f, &x.b_path, &x.b_key).await;
+    b.audit(f.public).await.unwrap();
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

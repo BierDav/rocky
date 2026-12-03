@@ -3,6 +3,11 @@
 
   summarize.py table RESULTS.jsonl...        median of runs per scenario
   summarize.py compare BASE.jsonl HEAD.jsonl  deltas, flagged against run-to-run noise
+
+compare --require scenario/metric,... (or scenario/variant/metric) exits nonzero when a
+named metric is missing from either file, any of its runs lacks a pair, or no requested
+stat reaches a decided verdict (better, worse, or within noise); --exploratory marks
+every verdict exploratory.
 """
 import argparse
 import json
@@ -17,7 +22,8 @@ MIN_RUNS = 3
 MIN_SAMPLES = {'p95': 20, 'p99': 100}
 SETTINGS = ('interval_us', 'changes', 'import_rows', 'page_cache', 'seed', 'cargo_lock',
             'lockfile', 'warmup')
-INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup')
+INVOCATION = ('seed', 'cargo_lock', 'lockfile', 'warmup', 'build_source', 'mode')
+DECIDED = ('better', 'worse', 'within noise')
 NOTICES = ('never_notified', 'unconfirmed')
 NOTIFIED = ('recheck_to_event',)
 RECORDED = ('lockfile', 'warmup')
@@ -191,24 +197,55 @@ def invocations(records):
     return len({record['invocation'] for record in records})
 
 
-def verdict(delta, noise, overlapping, pairs, better_when_higher):
+def verdict(delta, noise, overlapping, pairs, better_when_higher, exploratory):
     if len(pairs) < MIN_RUNS:
         return f'fewer than {MIN_RUNS} paired runs'
     consistent = all(pair > 0 for pair in pairs) or all(pair < 0 for pair in pairs)
     if noise is None or abs(delta) <= noise or overlapping or not consistent:
-        return 'within noise'
-    improved = delta > 0 if better_when_higher else delta < 0
-    return ('better' if improved else 'worse') + (' (exploratory)' if len(pairs) < 5 else '')
+        found = 'within noise'
+    else:
+        improved = delta > 0 if better_when_higher else delta < 0
+        found = 'better' if improved else 'worse'
+    return found + (' (exploratory)' if exploratory or len(pairs) < 5 else '')
+
+
+def requirement_gaps(required, base, head, verdicts):
+    gaps = []
+    for spec in required:
+        parts = tuple(spec.split('/'))
+        if len(parts) not in (2, 3) or '' in parts:
+            raise SystemExit(f'--require {spec}: use scenario/metric or scenario/variant/metric')
+        keys = sorted(key for key in base.keys() | head.keys()
+                      if parts == ((key[0], key[3]) if len(parts) == 2 else (key[0], key[1], key[3])))
+        if not keys:
+            gaps.append(f'{spec} is on neither side')
+        for key in keys:
+            name = '/'.join(map(str, key))
+            runs = [sorted({record['run'] for record in side.get(key, [])}) for side in (base, head)]
+            if not runs[0] or not runs[1]:
+                gaps.append(f'{name} is missing from {"base" if not runs[0] else "head"}')
+            elif runs[0] != runs[1]:
+                gaps.append(f'{name} is unpaired: base runs {runs[0]}, head runs {runs[1]}')
+            else:
+                row_verdicts = verdicts.get(key, [])
+                if not any(v.startswith(DECIDED) for v in row_verdicts):
+                    reason = ', '.join(sorted(set(row_verdicts))) or 'no stats'
+                    gaps.append(f'{name} has no verdict ({reason})')
+    return gaps
 
 
 def compare(arguments):
-    _, base, base_failures = load([arguments.base])
-    _, head, head_failures = load([arguments.head])
+    base_envs, base, base_failures = load([arguments.base])
+    head_envs, head, head_failures = load([arguments.head])
     for name, side in (('base', base), ('head', head)):
         revs = {record['rev'] for records in side.values() for record in records}
         if len(revs) > 1:
             raise SystemExit(f'{name} mixes revisions {sorted(revs)}')
+    required = [spec.strip() for spec in arguments.require.split(',') if spec.strip()]
+    exploratory = arguments.exploratory or any(env.get('mode') == 'screen' for env in base_envs + head_envs)
     print(f'base: {arguments.base} · head: {arguments.head}')
+    if exploratory:
+        print('Screen: every verdict is exploratory; a full compare gates finalists.')
     for field in INVOCATION:
         values = [sorted({str(record.get(field)) for records in side.values() for record in records})
                   for side in (base, head)]
@@ -218,12 +255,14 @@ def compare(arguments):
     print('| scenario | variant | rows | metric | stat | base | head | delta | paired | noise | verdict |')
     print('| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |')
     failures = base_failures + head_failures
+    verdicts = defaultdict(list)
     for key in sorted(base.keys() & head.keys()):
         scenario, variant, rows, metric = key
         for stat in arguments.stats.split(','):
             if sparse(base[key], stat) and sparse(head[key], stat):
                 continue
             if sparse(base[key], stat) or sparse(head[key], stat):
+                verdicts[key].append('too few samples')
                 print(f'| {scenario} | {variant} | {number(rows)} | {metric} | {stat} '
                       '|  |  |  |  |  | too few samples |')
                 continue
@@ -236,20 +275,25 @@ def compare(arguments):
             noise = max(noises) if noises else None
             pairs = paired(base[key], head[key], stat)
             shown = number if stat in HIGHER_IS_BETTER else duration
+            row_verdict = (gate(key, base[key], head[key], failures)
+                           or verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
+                                      stat in HIGHER_IS_BETTER, exploratory))
+            verdicts[key].append(row_verdict)
             print('| ' + ' | '.join([
                 scenario, variant, number(rows), metric, stat, shown(before), shown(after),
                 f'{delta * 100:+.1f}%',
                 f'{min(pairs) * 100:+.0f}…{max(pairs) * 100:+.0f}%' if pairs else '',
                 percent(noise),
-                gate(key, base[key], head[key], failures)
-                or verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
-                           stat in HIGHER_IS_BETTER),
+                row_verdict,
             ]) + ' |')
     missing = sorted(base.keys() ^ head.keys())
     if missing:
         print()
         print('Only in one file: ' + ', '.join('/'.join(map(str, key)) for key in missing))
     print_failures(failures)
+    gaps = requirement_gaps(required, base, head, verdicts)
+    if gaps:
+        raise SystemExit('required metrics missing: ' + '; '.join(gaps))
 
 
 def main():
@@ -263,6 +307,8 @@ def main():
     compare_parser.add_argument('base')
     compare_parser.add_argument('head')
     compare_parser.add_argument('--stats', default='p50,p99,ops_per_s')
+    compare_parser.add_argument('--exploratory', action='store_true')
+    compare_parser.add_argument('--require', default='')
     compare_parser.set_defaults(handler=compare)
     arguments = parser.parse_args()
     arguments.handler(arguments)

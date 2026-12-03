@@ -12,13 +12,20 @@ host and compare. Baselines and hotspots are in [results/](results/).
 ./run.py run --scenarios read,sync --repeats 5     # a subset
 ./run.py run --quick --no-drop-caches              # smoke test, small fixtures, about 2 min
 ./run.py rev origin/main --out results/base.jsonl  # any revision, same harness
+./run.py screen origin/main --scenarios read       # exploratory A/B, ABBA, 4 runs
 ./run.py compare origin/main --scenarios read      # A/B against this checkout, ABBA, 6 runs
+./run.py compare origin/main --require commit_small/latency
 ./summarize.py table results/mine.jsonl
 ./summarize.py compare results/base.jsonl results/mine.jsonl
 ```
 
-`./run.py -h` explains how sides are built, seeded, warmed up and ordered, and
-the rules behind `compare` verdicts.
+`./run.py -h` explains how sides are built, cached, seeded, warmed up, locked
+during measurement, and ordered, and the rules behind `compare` and `screen`
+verdicts. Built binaries from clean commits are cached under
+`~/.cache/rocky-sdk-perf/bin/` (`--rebuild` bypasses the cache, newest 20
+entries kept). Builds take a shared lock and measurement takes an exclusive
+lock on `~/.cache/rocky-sdk-perf/bench.lock` (continuous concurrent builds can
+delay a waiting measurement).
 
 Output is JSON lines: one `environment` line per invocation (CPU, cores,
 memory, OS, rustc, load, lockfile state) and one `result` line per

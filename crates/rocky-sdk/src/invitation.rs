@@ -814,11 +814,9 @@ impl Settings {
             Some(id),
             registry,
         )?;
+        let bytes = enrollment.into_answer_bytes()?;
         Ok(Redeemed {
-            answer: wire
-                .request
-                .answer(&answering, &serde_json::to_vec(&enrollment)?)?
-                .to_bytes()?,
+            answer: wire.request.answer(&answering, &bytes)?.to_bytes()?,
             changes,
             id,
             device,
@@ -880,6 +878,9 @@ impl Settings {
         };
         let enrollment: Enrollment =
             serde_json::from_slice(&IdentityAnswer::from_bytes(&sealed)?.open(&request, &secret)?)?;
+        let enrollment = enrollment
+            .fetched(transport, &addresses, invite.database.scope)
+            .await?;
         if enrollment.issuer() != invite.issuer {
             return Err("the answer comes from another admin than the invitation names".into());
         }

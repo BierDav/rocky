@@ -2337,6 +2337,9 @@ impl Node {
             PeerRequest::Resolve(request) => Ok(PeerReply::Resolve(
                 request.answer(&Settings::node_key(&self.vault)?)?,
             )),
+            PeerRequest::TipStatements { after } => Ok(PeerReply::TipStatements(
+                self.tip_statement_page(after).await?,
+            )),
             PeerRequest::TipSchema { manifest } => Ok(PeerReply::TipSchema(
                 if self.replica.private_schema().await? {
                     None

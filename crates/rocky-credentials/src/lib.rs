@@ -64,7 +64,7 @@ pub use peer_rpc::{
     EpochRequest, IdentityEnrollment, IdentityEnrollmentRequest, IdentityReply,
     InvitedEnrollmentRequest, MAX_MESSAGE as MAX_PEER_RPC_MESSAGE, PeerAdmission, PeerError,
     PeerReply, PeerReplyFrame, PeerRequest, PeerRequestFrame, PeerResolutionProof,
-    PeerResolutionRequest, PeerTrust, UnlinkReply, VERSION as PEER_RPC_VERSION,
+    PeerResolutionRequest, PeerTrust, TIP_STATEMENT_PAGE, UnlinkReply, VERSION as PEER_RPC_VERSION,
 };
 pub use possession::NodePossession;
 pub use revocation::{

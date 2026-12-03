@@ -601,9 +601,7 @@ impl Node {
 
             result
         };
-        if result.is_ok() {
-            self.try_ensure_tip_node().await;
-        }
+        self.try_ensure_tip_node().await;
         let peers = peers.into_inner().unwrap_or_else(PoisonError::into_inner);
         let report = SyncReport {
             contact_resolutions: self

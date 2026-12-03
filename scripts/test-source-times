@@ -18,8 +18,7 @@ class SourceTimesTest(unittest.TestCase):
             (root / "src").mkdir(parents=True)
             (root / "Cargo.toml").write_text('[package]\nname = "source-times-fixture"\nversion = "0.1.0"\nedition = "2024"\n')
             (root / ".cargo").mkdir()
-            configuration = root / ".cargo/config.toml"
-            configuration.write_text("# CI source tree: first\n")
+            (root / ".cargo/config.toml").write_text("[build]\n")
             source = root / "src/main.rs"
             source.write_text('fn main() { println!("before"); }\n')
             cache = Path(directory) / "times.json"
@@ -37,7 +36,6 @@ class SourceTimesTest(unittest.TestCase):
             self.assertFalse(build())
             normalized = source.stat().st_mtime_ns
             os.utime(source, ns=(time.time_ns(), time.time_ns() + 1_000_000_000))
-            configuration.write_text("# CI source tree: second\n")
             normalize()
             self.assertEqual(source.stat().st_mtime_ns, normalized)
             self.assertTrue(build())

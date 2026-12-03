@@ -50,14 +50,6 @@ runs:
       working-directory: source
       run: ./scripts/ci/install-system-deps
 
-    - name: Configure the test profile and source cache key
-      if: steps.passed.outputs.cache-hit != 'true'
-      shell: sh
-      working-directory: source
-      env:
-        SOURCE_TREE: ${{ inputs.tree }}
-      run: ./scripts/ci/test-profile "$SOURCE_TREE"
-
     - name: Bootstrap Rustup and register its tool paths
       if: steps.passed.outputs.cache-hit != 'true'
       shell: sh

@@ -37,15 +37,28 @@ pub async fn serve(
     mut stream: super::Stream,
     incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
 ) -> Result<(), Failure> {
-    let bytes = read(&mut stream).await?;
-    let (request, answer, delivered) = super::Request::channel(bytes);
-    incoming
-        .try_send(super::Incoming::Request(request))
-        .map_err(|_| "RPC admission queue is closed or full")?;
-    write(&mut stream, &answer.await?).await?;
-    stream.shutdown().await?;
+    let answered = answer(&mut stream, incoming).await;
+    let closed = stream.shutdown().await;
+    let delivered = answered?;
+    closed?;
     let mut rest = [0; 1];
     let _ = stream.read(&mut rest).await;
     let _ = delivered.send(());
     Ok(())
+}
+
+async fn answer(
+    stream: &mut super::Stream,
+    incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
+) -> Result<tokio::sync::oneshot::Sender<()>, Failure> {
+    let bytes = read(stream).await?;
+    let (request, answer, delivered) = super::Request::channel(bytes);
+    incoming
+        .try_send(super::Incoming::Request(request))
+        .map_err(|_| "RPC admission queue is closed or full")?;
+    let reply = answer
+        .await
+        .map_err(|_| "the RPC handler dropped the request without a reply")?;
+    write(stream, &reply).await?;
+    Ok(delivered)
 }

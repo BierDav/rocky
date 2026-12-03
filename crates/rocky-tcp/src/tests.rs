@@ -389,6 +389,52 @@ mod websocket {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_rpc_dropped_unanswered_still_closes_the_websocket_with_a_handshake()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let port = attachment.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (client, upgraded) = tokio::io::duplex(1 << 16);
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let mut client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        framing::write(
+            &mut client,
+            &rocky_credentials::encode(&Hello {
+                version: VERSION,
+                protocol: Wire::Rpc,
+                scope: Some(scope(1)),
+            })?,
+        )
+        .await?;
+        let reply: Accepted = rocky_credentials::decode_bounded(
+            &framing::read_bounded(&mut client, MAX_HEADER).await?,
+            MAX_HEADER,
+        )?;
+        assert_eq!(reply.result, Ok(()));
+        framing::write(&mut client, b"confirm").await?;
+        let Some(Incoming::Request(request)) = port.accept().await else {
+            return Err("expected a request".into());
+        };
+        assert_eq!(request.bytes, b"confirm");
+        drop(request);
+        let served = admitted.await?;
+        assert!(
+            served.is_err(),
+            "the attachment reports the unanswered request"
+        );
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.map_err(|error| {
+            format!("the server closes with a handshake instead of a reset: {error}")
+        })?;
+        assert!(rest.is_empty());
+        attachment.close().await;
+        Ok(())
+    }
+
     async fn pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
         super::super::websocket::Io<tokio::io::DuplexStream>,

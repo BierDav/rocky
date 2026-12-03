@@ -767,6 +767,9 @@ impl Node {
             };
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 link.refused.fetch_add(1, Ordering::Relaxed);
+                if let rocky_core::net::Incoming::Request(request) = incoming {
+                    refuse_over_budget(request);
+                }
                 continue;
             };
             link.served.fetch_add(1, Ordering::Relaxed);
@@ -2229,12 +2232,7 @@ impl Node {
                 .map(|service| {
                     service.peer_admission[class as usize]
                         .try_acquire()
-                        .map_err(|_| -> Failure {
-                            ServiceError::Unreachable(crate::service::Cause::new(
-                                "peer RPC admission budget".into(),
-                            ))
-                            .into()
-                        })
+                        .map_err(|_| peer_admission_exhausted())
                 })
                 .transpose()?;
             let reply = self.answer_peer(frame.request).await?;
@@ -2242,15 +2240,7 @@ impl Node {
         }
         .await
         .map_err(|error| crate::peer::failure(&error));
-        request
-            .respond(
-                crate::peer::ReplyFrame {
-                    version: crate::peer::VERSION,
-                    result,
-                }
-                .to_bytes()?,
-            )
-            .await?;
+        request.respond(crate::peer::reply_bytes(result)?).await?;
         Ok(())
     }
 
@@ -2389,6 +2379,18 @@ fn renewal_cannot_repair(error: &Failure) -> bool {
             reason.starts_with("link ") || reason.ends_with(" timeout")
         }
         _ => false,
+    }
+}
+fn peer_admission_exhausted() -> Failure {
+    Box::new(ServiceError::Unreachable(crate::service::Cause::new(
+        "peer RPC admission budget".into(),
+    )))
+}
+fn refuse_over_budget(request: rocky_core::net::Request) {
+    let refused = crate::peer::reply_bytes(Err(crate::peer::failure(&peer_admission_exhausted())))
+        .and_then(|bytes| request.respond_without_awaiting_delivery(bytes));
+    if let Err(error) = refused {
+        tracing::debug!(%error, "an over-budget peer RPC was dropped unanswered");
     }
 }
 pub(crate) fn typed_error(error: &Failure) -> crate::Error {

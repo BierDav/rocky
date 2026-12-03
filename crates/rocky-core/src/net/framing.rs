@@ -34,17 +34,36 @@ pub async fn read_bounded(
 }
 
 pub async fn serve(
-    mut stream: super::Stream,
+    stream: &mut super::Stream,
     incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
 ) -> Result<(), Failure> {
-    let answered = answer(&mut stream, incoming).await;
-    let closed = stream.shutdown().await;
+    let answered = answer(stream, incoming).await;
+    let shut = stream.shutdown().await;
+    let _ = drain(stream).await;
     let delivered = answered?;
-    closed?;
-    let mut rest = [0; 1];
-    let _ = stream.read(&mut rest).await;
+    shut?;
     let _ = delivered.send(());
     Ok(())
+}
+
+pub async fn close(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
+    stream.shutdown().await?;
+    drain(stream).await
+}
+
+async fn drain(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
+    let mut drained = 0;
+    let mut rest = [0; 1024];
+    loop {
+        let read = stream.read(&mut rest).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        drained += read;
+        if drained > MAX_MESSAGE {
+            return Err("the peer kept writing after its request".into());
+        }
+    }
 }
 
 async fn answer(

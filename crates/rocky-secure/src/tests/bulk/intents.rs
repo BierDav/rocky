@@ -434,7 +434,7 @@ async fn a_revoked_writer_between_chunks_names_its_blocker_and_releases_nothing(
         .await
         .unwrap()
         .into_iter()
-        .find(|blocker| blocker.kind == crate::BlockerKind::LineNode)
+        .find(|blocker| blocker.kind == crate::BlockerKind::LineNode { failure: None })
         .unwrap();
     assert_eq!(line_node.clears_by, rocky_core::ClearsBy::Application);
     let refused = s

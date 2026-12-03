@@ -2162,6 +2162,43 @@ fn identity_fixture() -> Typed {
     Typed::with_schema(publisher, schema)
 }
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_id_reserved_without_a_line_node_names_the_blocker_and_why_minting_failed() {
+    let fixture = identity_fixture();
+    let directory = rocky_platform::fs::Scratch::new().await;
+    let replica = fixture
+        .open(
+            &directory.path().join("unminted.sqlite"),
+            &PrivateKey::new(),
+            fixture.full(),
+            &[fixture.items],
+        )
+        .await;
+    replica.lose_node_author().await;
+    replica
+        .record_line_node_failure(Some(rocky_core::LineNodeFailure::MembershipLimit))
+        .await;
+    let session = sql(&replica, &[fixture.items]).await;
+    session.run("BEGIN", vec![]).await.unwrap();
+    let blockers = super::blockers::refused(session.next_id("items").await);
+    super::blockers::assert_named(
+        &blockers,
+        &rocky_core::domain_label(&fixture.items.domain),
+        |kind| {
+            *kind
+                == rocky_core::BlockerKind::LineNode {
+                    failure: Some(rocky_core::LineNodeFailure::MembershipLimit),
+                }
+        },
+        rocky_core::ClearsBy::Application,
+    );
+    let reported = replica.blockers().await.unwrap();
+    assert!(
+        blockers.iter().all(|blocker| reported.contains(blocker)),
+        "the write names the blocker the status reports: {blockers:?} in {reported:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn ids_reserve_inside_a_transaction_and_continue_after_delete_checkpoint_and_reopen() {
     let fixture = identity_fixture();
     let directory = rocky_platform::fs::Scratch::new().await;

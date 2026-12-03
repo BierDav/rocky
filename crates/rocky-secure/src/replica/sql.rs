@@ -386,10 +386,7 @@ impl<A: RowApplication> SecureSql<A> {
                 table.table.sql_name
             )));
         }
-        let author = inner
-            .node_author
-            .as_ref()
-            .ok_or_else(|| denied("node author credential missing"))?;
+        let author = inner.signing_author()?;
         let own_id = typed
             .rows
             .schema()
@@ -1267,12 +1264,7 @@ impl<A: RowApplication> SecureSql<A> {
                 birth => birth?,
             };
             if let Some(identity) = birth {
-                let signer = inner
-                    .node_author
-                    .as_ref()
-                    .ok_or_else(|| denied("node author credential missing"))?
-                    .key
-                    .public_key();
+                let signer = inner.signing_author()?.key.public_key();
                 births
                     .entry(change.scope)
                     .or_default()
@@ -1302,7 +1294,7 @@ impl<A: RowApplication> SecureSql<A> {
         }
         for (scope, mut sequences) in allocated {
             sequences.sort_unstable();
-            let author = own.ok_or_else(|| denied("node author credential missing"))?;
+            let author = own.ok_or_else(|| inner.missing_line_node())?;
             let mut highest = inner.highest_identity(scope, author).await?;
             for sequence in sequences {
                 if Some(sequence) != highest.checked_add(1) {

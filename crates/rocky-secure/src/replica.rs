@@ -461,6 +461,7 @@ pub(super) struct Inner<A> {
     graph_cache: std::sync::Mutex<tips::GraphCache>,
     pub(super) workspace: workspace::Workspace,
     line_nodes: BTreeMap<TipId, identity::NodeAuthor>,
+    line_node_failure: Option<rocky_core::LineNodeFailure>,
     lanes: std::sync::Mutex<lanes::Lanes>,
     pub(super) definition: rocky_core::ApplicationManifest,
     pub(super) engine: rocky_core::EngineIdentity,
@@ -546,6 +547,7 @@ pub(super) struct Inner<A> {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    base_transition_incremental: BTreeMap<i64, compaction::IncrementalBaseTransition>,
     #[cfg(test)]
     base_prepare_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -1175,6 +1177,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             path_fields: Default::default(),
             graph_cache: Default::default(),
             line_nodes: BTreeMap::new(),
+            line_node_failure: None,
             lanes: Default::default(),
             tables: manifest.entities.iter().map(|item| item.id).collect(),
             fields: manifest.fields.iter().map(|item| item.id).collect(),
@@ -1242,6 +1245,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             migration_storage_pause: None,
             #[cfg(test)]
             held_token_pause: None,
+            base_transition_incremental: Default::default(),
             #[cfg(test)]
             base_prepare_pause: None,
             #[cfg(test)]

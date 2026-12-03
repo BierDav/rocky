@@ -217,10 +217,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<EncryptedFrame, Error> {
         self.ensure_tip_writable(scope.domain)?;
         let partition = self.authenticated_partition(scope)?.cloned();
-        let signer = self
-            .node_author
-            .as_ref()
-            .ok_or_else(|| denied("a replayed table's log needs a table author"))?;
+        let signer = self.signing_author()?;
         let signing_key = &signer.key;
         let verified = self.verified_chain(&signer.credentials, &self.config.revocations, time)?;
         match &partition {

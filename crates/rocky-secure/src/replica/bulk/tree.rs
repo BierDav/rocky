@@ -97,10 +97,7 @@ impl<A: RowApplication> Inner<A> {
         stage: &SchemaStage,
         frames: &[EncryptedFrame],
     ) -> Result<(), Error> {
-        let author = self
-            .node_author
-            .as_ref()
-            .ok_or_else(|| denied("migration writer missing"))?;
+        let author = self.signing_author()?;
         let opening = stage
             .statements
             .iter()

@@ -288,10 +288,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .table(name)
             .filter(|table| table.partition_by == ["id"])
             .ok_or_else(|| denied("table must be partitioned by its own id"))?;
-        let author = inner
-            .node_author
-            .as_ref()
-            .ok_or_else(|| denied("node author credential missing"))?;
+        let author = inner.signing_author()?;
         let identity = rocky_core::RowIdentity::next(
             author.writer,
             inner.highest_identity(table.scope, author.writer).await?,

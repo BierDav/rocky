@@ -227,9 +227,7 @@ impl<A: RowApplication> Inner<A> {
         let frames = self.publication_frames(&publication, total).await?;
         self.record_publication(publication, total, &frames, Some(stage))
             .await?;
-        if self.node_author.is_none() {
-            return Err(denied("node author credential missing"));
-        }
+        self.signing_author()?;
         let time = now()?;
         for position in 0..total {
             let handle = bundle_handle(&publication, position);

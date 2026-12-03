@@ -171,6 +171,12 @@ pub(in crate::replica) fn add_row(sets: &mut Sets, row: &Commitment, image: &[u8
         .add(ROW_LABEL, &[row.as_slice(), image].concat());
 }
 
+pub(in crate::replica) fn remove_row(sets: &mut Sets, row: &Commitment, image: &[u8]) {
+    sets.rows -= 1;
+    sets.digest
+        .remove(ROW_LABEL, &[row.as_slice(), image].concat());
+}
+
 const ROWS_PER_DIGEST_TASK: usize = 512;
 
 pub(in crate::replica) async fn add_rows(

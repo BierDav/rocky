@@ -99,10 +99,14 @@ impl NativeSession {
             let checkpoint = signed.id()?;
             let (after, complete) = match replica.rebootstrap_progress(scope).await? {
                 Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-                _ => {
-                    replica.begin_seal_pull(*signed).await?;
-                    staged_progress(replica, scope).await?
-                }
+                _ => match replica.begin_seal_pull(*signed).await {
+                    Ok(()) => staged_progress(replica, scope).await?,
+                    Err(Error::Rejected(_)) => {
+                        missing = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             if !self
                 .fetch_pages(
@@ -116,7 +120,11 @@ impl NativeSession {
             {
                 return Ok(SealPull::Exhausted);
             }
-            replica.finish_seal_pull(scope).await?;
+            match replica.finish_seal_pull(scope).await {
+                Ok(_) => {}
+                Err(Error::Rejected(_)) => missing = true,
+                Err(error) => return Err(error),
+            }
         }
         Ok(if missing {
             SealPull::Unavailable

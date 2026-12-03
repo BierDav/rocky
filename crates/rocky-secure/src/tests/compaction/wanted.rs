@@ -139,18 +139,43 @@ async fn a_pulled_checkpoint_behind_the_pruned_prefix_is_refused_and_dropped_acr
         .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
         .await
         .unwrap();
+    a.flush().await.unwrap();
+    a.maintain().await;
     a.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        a.wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .contains(&first),
+        "the seal stays wanted until an install refuses it"
+    );
     assert!(
         !a.install_pulled_for_test(scope).await.unwrap(),
         "installing refuses the stale pulled checkpoint instead of failing"
     );
     assert_eq!(pulled_scopes(&a).await, 0, "the refusal drops it");
     assert!(
-        a.seal_pull_scopes(lineage.domain, first)
+        !a.wanted_seals(lineage.domain)
             .await
             .unwrap()
-            .contains(&scope),
-        "a newer checkpoint can be pulled again"
+            .contains(&first),
+        "the refusal retires the seal it was pulled for"
+    );
+    pull_wanted(&lineage, &keys, &a, &b).await;
+    insert(&b, "c", "three").await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    let third = seal(&lineage, &a).await.id().unwrap();
+    sync(&lineage, &a, &b, &keys[1]).await;
+    assert_eq!(
+        b.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(third)
+    );
+    a.want_seal(lineage.domain, third).await.unwrap();
+    pull_wanted(&lineage, &keys, &a, &b).await;
+    assert_eq!(pulled_scopes(&a).await, 1, "a newer seal pulls");
+    assert!(
+        a.install_pulled_for_test(scope).await.unwrap(),
+        "a checkpoint at the pruned prefix or later installs"
     );
     a.audit(scope).await.unwrap();
     drop(a);
@@ -159,5 +184,9 @@ async fn a_pulled_checkpoint_behind_the_pruned_prefix_is_refused_and_dropped_acr
         .await
         .unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(titles(&a).await, vec![vec![text("b"), text("two")]]);
+    a.audit(scope).await.unwrap();
+    assert_eq!(
+        titles(&a).await,
+        vec![vec![text("b"), text("two")], vec![text("c"), text("three")]]
+    );
 }

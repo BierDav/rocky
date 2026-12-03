@@ -6,6 +6,7 @@ use rocky_storage::partition_sql::{TablePartitions, split_intent};
 mod base;
 mod bystanders;
 mod constraints;
+mod deferral;
 mod import_order;
 pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
@@ -19,6 +20,7 @@ pub(super) use constraints::{
     Written, cascades, check_member_order, checked, leaf_first, leaf_first_ranks, linked, note,
     with_referencing, written,
 };
+pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use restrictions::restricted;
 
 const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
@@ -1022,73 +1024,6 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(()),
         })
     }
-    pub(super) async fn is_deferring_foreign_keys(&self) -> Result<bool, Error> {
-        let deferring = rows(&self.conn, "PRAGMA defer_foreign_keys").await?;
-        Ok(matches!(
-            deferring.first().map(Vec::as_slice),
-            Some([SqlValue::Integer(1)])
-        ))
-    }
-    pub(super) async fn has_foreign_key_violation(&self) -> Result<bool, Error> {
-        Ok(
-            !rows(&self.conn, "SELECT 1 FROM pragma_foreign_key_check LIMIT 1")
-                .await?
-                .is_empty(),
-        )
-    }
-    async fn check_deferred_foreign_keys(&self) -> Result<(), Error> {
-        if let Some([SqlValue::Text(table), _, SqlValue::Text(parent), ..]) =
-            rows(&self.conn, "SELECT * FROM pragma_foreign_key_check LIMIT 1")
-                .await?
-                .first()
-                .map(Vec::as_slice)
-        {
-            return Err(Error::Corrupt(missing_parent(table, parent)));
-        }
-        Ok(())
-    }
-    pub(super) async fn deferring_foreign_keys<T>(
-        &self,
-        work: impl AsyncFnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        if self.is_deferring_foreign_keys().await? {
-            return Box::pin(work()).await;
-        }
-        self.conn
-            .execute("PRAGMA defer_foreign_keys=ON", ())
-            .await?;
-        let result = Box::pin(work()).await;
-        let checked = match &result {
-            Ok(_) => self.check_deferred_foreign_keys().await,
-            Err(_) => Ok(()),
-        };
-        let enforced = self.conn.execute("PRAGMA defer_foreign_keys=OFF", ()).await;
-        let value = result?;
-        checked?;
-        enforced?;
-        Ok(value)
-    }
-    pub(super) async fn deferring_foreign_keys_or_rollback<T, R>(
-        &self,
-        work: impl AsyncFnOnce() -> Result<Result<T, R>, Error>,
-    ) -> Result<Result<T, R>, Error> {
-        if self.is_deferring_foreign_keys().await? {
-            return Box::pin(work()).await;
-        }
-        self.conn
-            .execute("PRAGMA defer_foreign_keys=ON", ())
-            .await?;
-        let result = Box::pin(work()).await;
-        let checked = match &result {
-            Ok(Ok(_)) => self.check_deferred_foreign_keys().await,
-            Ok(Err(_)) | Err(_) => Ok(()),
-        };
-        let enforced = self.conn.execute("PRAGMA defer_foreign_keys=OFF", ()).await;
-        let value = result?;
-        checked?;
-        enforced?;
-        Ok(value)
-    }
     async fn orphan_in(
         &self,
         tables: &[&rocky_core::LogicalTable],
@@ -1767,7 +1702,7 @@ impl<A: RowApplication> Inner<A> {
             .map(|(_, order)| order.clone())
             .min()
             .ok_or_else(|| Error::Corrupt("an arriving transaction has no member".into()))?;
-        self.deferring_foreign_keys(async || {
+        self.deferring_foreign_keys_without_schema_changes(async || {
             let mut redo = self.rewind(starts).await?;
             let own = redo
                 .iter()
@@ -2418,93 +2353,4 @@ pub(super) fn replayed_change(
     };
     let image = anchor.clone();
     Ok(change.right().is_some().then_some((change, image)))
-}
-
-#[cfg(test)]
-mod deferral_tests {
-    use super::*;
-    use crate::tests::{Fixture, revocations};
-    use rocky_platform::fs::Scratch;
-
-    async fn deferring<A: RowApplication>(inner: &Inner<A>) -> bool {
-        matches!(
-            rows(&inner.conn, "PRAGMA defer_foreign_keys")
-                .await
-                .unwrap()
-                .first()
-                .map(Vec::as_slice),
-            Some([SqlValue::Integer(1)])
-        )
-    }
-
-    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-    async fn a_nested_deferral_keeps_the_outer_region_deferred_and_every_exit_enforces_keys_again()
-    {
-        let f = Fixture::new();
-        let dir = Scratch::new().await;
-        let replica = revocations::open(&f, &dir, "deferral.db", &PrivateKey::new()).await;
-        let inner = replica.inner.lock(Class::Background).await;
-        for sql in [
-            "BEGIN IMMEDIATE",
-            "CREATE TABLE deferral_parent(id INTEGER PRIMARY KEY)",
-            "CREATE TABLE deferral_child(parent INTEGER REFERENCES deferral_parent(id))",
-        ] {
-            inner.conn.execute(sql, ()).await.unwrap();
-        }
-        inner
-            .deferring_foreign_keys(async || {
-                inner.deferring_foreign_keys(async || Ok(())).await?;
-                inner
-                    .conn
-                    .execute("INSERT INTO deferral_child VALUES(1)", ())
-                    .await?;
-                inner
-                    .conn
-                    .execute("INSERT INTO deferral_parent VALUES(1)", ())
-                    .await?;
-                Ok(())
-            })
-            .await
-            .expect("a child written before its parent inside the outer region");
-        assert!(!deferring(&inner).await);
-        let failed: Result<(), Error> = inner
-            .deferring_foreign_keys(async || Err(Error::Corrupt("the work failed".into())))
-            .await;
-        assert!(
-            matches!(&failed, Err(Error::Corrupt(reason)) if reason == "the work failed"),
-            "{failed:?}"
-        );
-        assert!(!deferring(&inner).await);
-        inner.conn.execute("ROLLBACK", ()).await.unwrap();
-    }
-
-    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-    async fn an_unresolved_orphan_fails_when_leaving_deferral_and_leaves_foreign_keys_enforced() {
-        let f = Fixture::new();
-        let dir = Scratch::new().await;
-        let replica = revocations::open(&f, &dir, "deferral-orphan.db", &PrivateKey::new()).await;
-        let inner = replica.inner.lock(Class::Background).await;
-        for sql in [
-            "BEGIN IMMEDIATE",
-            "CREATE TABLE deferral_parent(id INTEGER PRIMARY KEY)",
-            "CREATE TABLE deferral_child(parent INTEGER REFERENCES deferral_parent(id))",
-        ] {
-            inner.conn.execute(sql, ()).await.unwrap();
-        }
-        let leaked = inner
-            .deferring_foreign_keys(async || {
-                inner
-                    .conn
-                    .execute("INSERT INTO deferral_child VALUES(99)", ())
-                    .await?;
-                Ok(())
-            })
-            .await;
-        assert!(
-            matches!(&leaked, Err(Error::Corrupt(reason)) if reason.contains("deferral_child") && reason.contains("deferral_parent")),
-            "{leaked:?}"
-        );
-        assert!(!deferring(&inner).await);
-        inner.conn.execute("ROLLBACK", ()).await.unwrap();
-    }
 }

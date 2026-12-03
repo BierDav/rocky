@@ -3,7 +3,8 @@
 
   run.py run [--out FILE] [--repeats N] [--scenarios a,b] [--quick]   this checkout
   run.py rev REV [same options]                                       any git revision
-  run.py compare BASE [HEAD] [same options]                           A/B, HEAD defaults to this checkout
+  run.py compare BASE [HEAD] [same options] [--require s/m,...]       A/B, HEAD defaults to this checkout
+  run.py screen BASE [HEAD] --scenarios a,b [same options]            exploratory 4-repeat ABBA screen
 
 Each side builds with `cargo build --release --locked`, runs the executable
 Cargo reports from a copy of its own, seeds a 10k and a 200k row fixture with
@@ -14,12 +15,21 @@ process on a copy of its fixture. `open_cold` drops the page cache with
 
 `rev` checks REV out in a worktree under ~/.cache/rocky-sdk-perf/worktrees/,
 copies this harness into it and builds it there against REV's crates, so base
-and branch run the same harness; sccache shares compiled dependencies. It
-refuses a cached worktree that is not a clean checkout of REV and records
-`cargo_lock: re-resolved` when the copied lockfile does not fit REV.
+and branch run the same harness; sccache shares compiled dependencies. Clean
+commits cache their built binary under ~/.cache/rocky-sdk-perf/bin/<key>/
+(pass --rebuild to bypass the cache). It refuses a cached worktree that is not
+a clean checkout of REV and records `cargo_lock: re-resolved` when the copied
+lockfile does not fit REV.
+
+`measure` holds an exclusive flock on ~/.cache/rocky-sdk-perf/bench.lock only
+during seeding and measurement (never during builds).
 
 `compare` builds both sides, runs them in ABBA order scenario by scenario with
-an even number of repeats (default 6) and prints `summarize.py compare`. That
+an even number of repeats (default 6, minimum 6) and prints `summarize.py compare`.
+`screen` is a cheaper exploratory ABBA run (default 4 repeats, requires
+--scenarios) that marks every verdict exploratory; full `compare` gates
+finalists. `--require scenario/metric,...` fails if a required metric or pair
+is missing from either side. That
 takes each side's median over runs and the paired per-run deltas, from one
 invocation per side with the same seed, settings, warm-up and resolved
 lockfile, and none for a process and fixture that failed on either side,
@@ -36,7 +46,9 @@ the 20 ms recheck found first; a dropped event shows as a longer delay there.
 `total` or the `per_change` p50, not its tail.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -45,6 +57,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -136,12 +149,82 @@ def features(arguments):
     return ['--features', 'probes'] if probed else []
 
 
-def build(harness, locked, arguments):
-    attempts = [['--locked']] if locked else [['--locked'], []]
+def file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def harness_source(harness):
+    digest = hashlib.sha256()
+    sources = [harness / 'Cargo.toml', *(path for path in (harness / 'src').rglob('*') if path.is_file())]
+    for path in sorted(sources):
+        digest.update(str(path.relative_to(harness)).encode() + b'\0')
+        digest.update(file_digest(path).encode())
+    return digest.hexdigest()
+
+
+def cargo_configs(harness):
+    home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
+    directories = [harness.resolve(), *harness.resolve().parents]
+    paths = [*(directory / '.cargo' for directory in directories), home]
+    return {str(path / name): file_digest(path / name) for path in paths
+            for name in ('config', 'config.toml') if (path / name).is_file()}
+
+
+def build_key(sha, harness, command):
+    toolchain = output('rustc', '-vV', cwd=harness), output('cargo', '-V', cwd=harness)
+    if not sha or not all(toolchain):
+        return None
+    inputs = {
+        'rev': sha,
+        'harness': harness_source(harness),
+        'toolchain': toolchain,
+        'command': command,
+        'lockfile': file_digest(harness / 'Cargo.lock'),
+        'environment': hashlib.sha256(json.dumps(sorted(
+            (name, value) for name, value in os.environ.items()
+            if name.startswith(('CARGO_', 'RUST')) and name != 'CARGO_TERM_COLOR')).encode()).hexdigest(),
+        'cargo_config': cargo_configs(harness),
+    }
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:32], inputs
+
+
+def cached(key, rev):
+    entry = CACHE / 'bin' / key
+    try:
+        record = json.loads((entry / 'build.json').read_text())
+        if file_digest(entry / 'rocky-sdk-perf') != record['binary']:
+            raise ValueError('binary does not match its record')
+    except (OSError, ValueError, KeyError) as error:
+        if entry.exists():
+            print(f'discarding cached build {key}: {error}', file=sys.stderr)
+            shutil.rmtree(entry, ignore_errors=True)
+        return None
+    print(f'reusing cached build {key} of {rev}, which took {record["seconds"]:.0f} s to build',
+          file=sys.stderr, flush=True)
+    return entry / 'rocky-sdk-perf', record['cargo_lock'], record['lockfile']
+
+
+def store(key, inputs, built, seconds):
+    executable, lock, lockfile = built
+    entries = CACHE / 'bin'
+    entries.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f'.{key}-', dir=entries))
+    shutil.copy2(executable, staging / 'rocky-sdk-perf')
+    (staging / 'build.json').write_text(json.dumps({
+        **inputs, 'cargo_lock': lock, 'lockfile': lockfile, 'seconds': round(seconds, 1),
+        'binary': file_digest(staging / 'rocky-sdk-perf'),
+        'date': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+    }, indent=1) + '\n')
+    shutil.rmtree(entries / key, ignore_errors=True)
+    try:
+        staging.rename(entries / key)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def compile_harness(harness, attempts, command):
     for flags in attempts:
-        finished = subprocess.run(['cargo', 'build', '--release', '--message-format=json-render-diagnostics',
-                                   *features(arguments), *flags], cwd=harness,
-                                  stdout=subprocess.PIPE, text=True)
+        finished = subprocess.run([*command, *flags], cwd=harness, stdout=subprocess.PIPE, text=True)
         if finished.returncode == 0:
             break
         if flags:
@@ -153,10 +236,28 @@ def build(harness, locked, arguments):
                    and message['target']['name'] == 'rocky-sdk-perf']
     if not executables:
         raise SystemExit(f'cargo reported no rocky-sdk-perf executable in {harness}')
+    return Path(executables[-1]), 'locked' if flags else 're-resolved', file_digest(harness / 'Cargo.lock')[:16]
+
+
+def build(harness, sha, rev, locked, arguments):
+    harness = Path(harness)
+    attempts = [['--locked']] if locked else [['--locked'], []]
+    command = ['cargo', 'build', '--release', '--message-format=json-render-diagnostics', *features(arguments)]
+    keyed = build_key(sha, harness, [*command, *map(' '.join, attempts)])
+    if keyed is None:
+        print(f'building {rev} without the binary cache', file=sys.stderr, flush=True)
+    found = keyed and not arguments.rebuild and cached(keyed[0], rev)
+    if not found:
+        started = time.monotonic()
+        found = compile_harness(harness, attempts, command)
+        seconds = time.monotonic() - started
+        print(f'built {rev} in {seconds:.0f} s', file=sys.stderr, flush=True)
+        if keyed:
+            store(*keyed, found, seconds)
+    executable, lock, lockfile = found
     binary = Path(tempfile.mkdtemp(prefix='rocky-sdk-perf-bin-')) / 'rocky-sdk-perf'
-    shutil.copy2(executables[-1], binary)
-    lockfile = hashlib.sha256((Path(harness) / 'Cargo.lock').read_bytes()).hexdigest()[:16]
-    return binary, 'locked' if flags else 're-resolved', lockfile
+    shutil.copy2(executable, binary)
+    return binary, lock, lockfile
 
 
 def checkout(revision, worktrees):
@@ -181,7 +282,7 @@ def checkout(revision, worktrees):
         if target.is_dir():
             shutil.rmtree(target)
         (shutil.copytree if source.is_dir() else shutil.copy2)(source, target)
-    return sha[:12], harness
+    return sha, harness
 
 
 class Side:
@@ -264,25 +365,66 @@ def selection(arguments):
     return [entry for entry in (*MATRIX, *PROBED) if entry[0] in requested]
 
 
+@contextlib.contextmanager
+def host_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), 'r+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = lock.read().strip() or 'another process'
+            print(f'== waiting for the host benchmark lock {path}, held by {holder}',
+                  file=sys.stderr, flush=True)
+            started = time.monotonic()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(f'== took the host benchmark lock after {time.monotonic() - started:.0f} s',
+                  file=sys.stderr, flush=True)
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f'pid {os.getpid()} since '
+                   f'{datetime.datetime.now().isoformat(timespec="seconds")}: {" ".join(sys.argv)}\n')
+        lock.flush()
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            lock.truncate()
+            lock.flush()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def measure(sides, arguments):
     selected = selection(arguments)
-    for side in sides:
-        side.seed(selected, arguments)
     failures = []
-    for repeat in range(0 if arguments.warmup else 1, arguments.repeats + 1):
-        for scenario, size in selected:
-            order = sides if repeat % 4 in (0, 1) else sides[::-1]
-            failures += [failure for side in order
-                         if (failure := side.execute(scenario, size, repeat, arguments))]
+    with host_lock(CACHE / 'bench.lock'):
+        for side in sides:
+            side.seed(selected, arguments)
+        for repeat in range(0 if arguments.warmup else 1, arguments.repeats + 1):
+            for scenario, size in selected:
+                order = sides if repeat % 4 in (0, 1) else sides[::-1]
+                failures += [failure for side in order
+                             if (failure := side.execute(scenario, size, repeat, arguments))]
+        for side in sides:
+            side.clean(arguments)
     for side in sides:
-        side.clean(arguments)
         print(f'results appended to {side.out}', file=sys.stderr)
     if failures:
         raise SystemExit('failed: ' + ', '.join(failures))
 
 
 def this_checkout(arguments):
-    return arguments.rev or describe(REPOSITORY), build(HERE, locked=not arguments.unlocked, arguments=arguments)
+    sha = output('git', 'rev-parse', 'HEAD', cwd=REPOSITORY)
+    if output('git', 'status', '--porcelain', '--', '.', ':!benchmarks/sdk-perf', cwd=REPOSITORY):
+        print('this checkout has uncommitted changes outside the harness; its build is not cached',
+              file=sys.stderr)
+        sha = ''
+    rev = arguments.rev or describe(REPOSITORY)
+    return rev, build(HERE, sha, rev, locked=not arguments.unlocked, arguments=arguments)
+
+
+def revision(name, arguments):
+    sha, harness = checkout(name, arguments.worktrees)
+    return sha[:12], build(harness, sha, sha[:12], locked=False, arguments=arguments)
 
 
 def run(arguments):
@@ -291,44 +433,51 @@ def run(arguments):
 
 
 def rev(arguments):
-    rev, harness = checkout(arguments.rev, arguments.worktrees)
-    measure([Side(rev, build(harness, locked=False, arguments=arguments), arguments.work, arguments.out, arguments)],
-            arguments)
+    rev, built = revision(arguments.rev, arguments)
+    measure([Side(rev, built, arguments.work, arguments.out, arguments)], arguments)
 
 
 def compare(arguments):
-    if arguments.repeats < 4 or arguments.repeats % 2:
-        raise SystemExit('compare needs an even --repeats of 4 or more for its ABBA order')
-    base_rev, base_harness = checkout(arguments.base, arguments.worktrees)
-    base_build = build(base_harness, locked=False, arguments=arguments)
-    if arguments.head:
-        head_rev, head_harness = checkout(arguments.head, arguments.worktrees)
-        head_build = build(head_harness, locked=False, arguments=arguments)
-    else:
-        head_rev, head_build = this_checkout(arguments)
+    least = 4 if arguments.command == 'screen' else 6
+    if arguments.repeats < least or arguments.repeats % 2:
+        raise SystemExit(f'{arguments.command} needs an even --repeats of {least} or more for its ABBA order')
+    if arguments.command == 'screen' and not arguments.scenarios:
+        raise SystemExit('screen needs --scenarios: it measures only the scenarios a change targets')
+    required = [spec for spec in arguments.require.split(',') if spec]
+    if any(len(spec.split('/')) not in (2, 3) or '' in spec.split('/') for spec in required):
+        raise SystemExit('--require takes scenario/metric or scenario/variant/metric, comma separated')
+    base_rev, base_build = revision(arguments.base, arguments)
+    head_rev, head_build = revision(arguments.head, arguments) if arguments.head else this_checkout(arguments)
     out = Path(arguments.out_dir)
     stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
+    prefix = f'{stamp}-screen' if arguments.command == 'screen' else stamp
     base = Side(base_rev, base_build, Path(arguments.work) / 'base',
-                out / f'{stamp}-base-{base_rev}.jsonl', arguments)
+                out / f'{prefix}-base-{base_rev}.jsonl', arguments)
     head = Side(head_rev, head_build, Path(arguments.work) / 'head',
-                out / f'{stamp}-head-{head_rev}.jsonl', arguments)
+                out / f'{prefix}-head-{head_rev}.jsonl', arguments)
     measure([base, head], arguments)
-    subprocess.run([sys.executable, HERE / 'summarize.py', 'compare', base.out, head.out],
-                   check=True)
+    summary = [sys.executable, HERE / 'summarize.py', 'compare', base.out, head.out]
+    if arguments.command == 'screen':
+        summary.append('--exploratory')
+    if required:
+        summary += ['--require', ','.join(required)]
+    return subprocess.run(summary).returncode
+
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('run', 'rev', 'compare'):
+    for name in ('run', 'rev', 'compare', 'screen'):
         command = commands.add_parser(name)
         if name == 'rev':
             command.add_argument('rev')
-        if name == 'compare':
+        if name in ('compare', 'screen'):
             command.add_argument('base')
             command.add_argument('head', nargs='?', default='')
             command.add_argument('--out-dir', default=str(HERE / 'results' / 'compare'))
+            command.add_argument('--require', default='')
             command.set_defaults(append=False)
         else:
             command.add_argument('--out', default=str(
@@ -336,7 +485,7 @@ def main():
             command.add_argument('--append', action='store_true')
         if name != 'run':
             command.add_argument('--worktrees', default=str(CACHE / 'worktrees'))
-        command.add_argument('--repeats', type=int, default=6 if name == 'compare' else 3)
+        command.add_argument('--repeats', type=int, default={'compare': 6, 'screen': 4}.get(name, 3))
         command.add_argument('--no-warmup', dest='warmup', action='store_false')
         command.add_argument('--scenarios', default='')
         command.add_argument('--seed', type=int, default=1)
@@ -345,12 +494,13 @@ def main():
         command.add_argument('--quick', action='store_true')
         command.add_argument('--no-drop-caches', action='store_true')
         command.add_argument('--keep-fixtures', action='store_true')
+        command.add_argument('--rebuild', action='store_true')
         if name != 'rev':
             command.add_argument('--rev', default='')
             command.add_argument('--unlocked', action='store_true')
-        command.set_defaults(handler=globals()[name])
+        command.set_defaults(handler=compare if name == 'screen' else globals()[name])
     arguments = parser.parse_args()
-    arguments.handler(arguments)
+    return arguments.handler(arguments)
 
 
 if __name__ == '__main__':

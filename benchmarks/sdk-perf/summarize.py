@@ -3,6 +3,10 @@
 
   summarize.py table RESULTS.jsonl...        median of runs per scenario
   summarize.py compare BASE.jsonl HEAD.jsonl  deltas, flagged against run-to-run noise
+
+compare --require scenario/metric,... (or scenario/variant/metric) exits nonzero when a
+named metric is missing from either file or any of its runs lacks a pair; --exploratory
+marks every verdict exploratory.
 """
 import argparse
 import json
@@ -191,14 +195,36 @@ def invocations(records):
     return len({record['invocation'] for record in records})
 
 
-def verdict(delta, noise, overlapping, pairs, better_when_higher):
+def verdict(delta, noise, overlapping, pairs, better_when_higher, exploratory):
     if len(pairs) < MIN_RUNS:
         return f'fewer than {MIN_RUNS} paired runs'
     consistent = all(pair > 0 for pair in pairs) or all(pair < 0 for pair in pairs)
     if noise is None or abs(delta) <= noise or overlapping or not consistent:
-        return 'within noise'
-    improved = delta > 0 if better_when_higher else delta < 0
-    return ('better' if improved else 'worse') + (' (exploratory)' if len(pairs) < 5 else '')
+        found = 'within noise'
+    else:
+        improved = delta > 0 if better_when_higher else delta < 0
+        found = 'better' if improved else 'worse'
+    return found + (' (exploratory)' if exploratory or len(pairs) < 5 else '')
+
+
+def requirement_gaps(required, base, head):
+    gaps = []
+    for spec in required:
+        parts = tuple(spec.split('/'))
+        if len(parts) not in (2, 3) or '' in parts:
+            raise SystemExit(f'--require {spec}: use scenario/metric or scenario/variant/metric')
+        keys = sorted(key for key in base.keys() | head.keys()
+                      if parts == ((key[0], key[3]) if len(parts) == 2 else (key[0], key[1], key[3])))
+        if not keys:
+            gaps.append(f'{spec} is on neither side')
+        for key in keys:
+            name = '/'.join(map(str, key))
+            runs = [sorted({record['run'] for record in side.get(key, [])}) for side in (base, head)]
+            if not runs[0] or not runs[1]:
+                gaps.append(f'{name} is missing from {"base" if not runs[0] else "head"}')
+            elif runs[0] != runs[1]:
+                gaps.append(f'{name} is unpaired: base runs {runs[0]}, head runs {runs[1]}')
+    return gaps
 
 
 def compare(arguments):
@@ -208,7 +234,11 @@ def compare(arguments):
         revs = {record['rev'] for records in side.values() for record in records}
         if len(revs) > 1:
             raise SystemExit(f'{name} mixes revisions {sorted(revs)}')
+    required = [spec for spec in arguments.require.split(',') if spec]
+    gaps = requirement_gaps(required, base, head)
     print(f'base: {arguments.base} · head: {arguments.head}')
+    if arguments.exploratory:
+        print('Screen: every verdict is exploratory; a full compare gates finalists.')
     for field in INVOCATION:
         values = [sorted({str(record.get(field)) for records in side.values() for record in records})
                   for side in (base, head)]
@@ -243,13 +273,15 @@ def compare(arguments):
                 percent(noise),
                 gate(key, base[key], head[key], failures)
                 or verdict(delta, noise, overlap(base[key], head[key], stat), pairs,
-                           stat in HIGHER_IS_BETTER),
+                           stat in HIGHER_IS_BETTER, arguments.exploratory),
             ]) + ' |')
     missing = sorted(base.keys() ^ head.keys())
     if missing:
         print()
         print('Only in one file: ' + ', '.join('/'.join(map(str, key)) for key in missing))
     print_failures(failures)
+    if gaps:
+        raise SystemExit('required metrics missing: ' + '; '.join(gaps))
 
 
 def main():
@@ -263,6 +295,8 @@ def main():
     compare_parser.add_argument('base')
     compare_parser.add_argument('head')
     compare_parser.add_argument('--stats', default='p50,p99,ops_per_s')
+    compare_parser.add_argument('--exploratory', action='store_true')
+    compare_parser.add_argument('--require', default='')
     compare_parser.set_defaults(handler=compare)
     arguments = parser.parse_args()
     arguments.handler(arguments)

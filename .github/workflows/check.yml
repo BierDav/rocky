@@ -213,6 +213,7 @@ jobs:
 
       - name: Show sccache statistics
         if: steps.passed.outputs.cache-hit != 'true'
+        continue-on-error: true
         run: sccache --show-stats
 
       - name: Record the passing tree
@@ -233,6 +234,8 @@ jobs:
     runs-on: ubuntu-latest
     # A cold four-core build can exceed an hour, including artifact/cache saves.
     timeout-minutes: 90
+    outputs:
+      voter-outcome: ${{ steps.voter.outcome }}
     steps:
       - name: Download the exact source revision
         id: source
@@ -313,7 +316,9 @@ jobs:
           cp "$(command -v cargo-nextest)" "$RUNNER_TEMP/build/cargo-nextest"
 
       - name: Check the packaged voter
+        id: voter
         if: steps.passed.outputs.cache-hit != 'true'
+        continue-on-error: true
         working-directory: source
         run: |
           ./scripts/clippy --locked -p rocky-voter --bin rocky-voter --tests -- -D warnings
@@ -321,6 +326,7 @@ jobs:
 
       - name: Show sccache statistics
         if: steps.passed.outputs.cache-hit != 'true'
+        continue-on-error: true
         run: sccache --show-stats
 
       # One artifact per consumer so a failure to finalize the large shared
@@ -396,6 +402,12 @@ jobs:
             # Rebuild the test binaries without repeating clippy.
             ./scripts/check --no-clippy
           fi
+
+      - name: Require the packaged voter check to have passed
+        if: steps.reuse.outputs.passed != 'true' && needs.build.outputs.voter-outcome != 'success'
+        run: |
+          echo "Packaged voter check failed in build (outcome: ${{ needs.build.outputs.voter-outcome }})" >&2
+          exit 1
 
       - uses: ./source/.github/actions/record-pass
         if: steps.reuse.outputs.passed != 'true'

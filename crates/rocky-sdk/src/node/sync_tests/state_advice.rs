@@ -286,7 +286,7 @@ fn tables(count: usize) -> Result<(Vec<String>, Schema), Failure> {
 }
 
 #[tokio::test]
-async fn bootstrap_asks_for_the_frontiers_of_all_scopes_without_an_offer_in_one_request()
+async fn bootstrap_asks_for_the_offers_and_frontiers_of_all_scopes_in_one_request_each()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -361,8 +361,8 @@ async fn bootstrap_asks_for_the_frontiers_of_all_scopes_without_an_offer_in_one_
             );
             assert_eq!(
                 sent("checkpoints") - offers,
-                scopes.len(),
-                "every scope was asked for a checkpoint and got no offer"
+                1,
+                "the checkpoint offers of all scopes share one request"
             );
             assert_eq!(
                 sent("frontiers") - frontiers,

@@ -205,39 +205,42 @@ pub(crate) async fn bootstrap(
     let mut totals = expected.totals().to_vec();
     let mut planned = Vec::new();
     let mut offerless = Vec::new();
-    let mut tips_synced = false;
-    for scope in scopes {
-        let offer = async {
-            let mut planning = match first.take() {
-                Some(session) => session,
-                None => session(replica, upstream).await?,
-            };
-            if !tips_synced {
-                if upstream.refresh_control {
-                    planning.sync_tip_graph(replica).await?;
-                }
-                tips_synced = true;
-            }
-            if !planning.follows_same_tip(replica).await {
-                return Ok::<_, Failure>(None);
-            }
-            let offer = planning
-                .offered_rows(replica, &[*scope])
-                .await?
-                .into_iter()
-                .next()
-                .flatten();
-            first = Some(planning);
-            Ok(Some(offer))
+    let offers = async {
+        if scopes.is_empty() {
+            return Ok(Some(Vec::new()));
         }
-        .await;
+        let mut planning = match first.take() {
+            Some(session) => session,
+            None => session(replica, upstream).await?,
+        };
+        if upstream.refresh_control {
+            planning.sync_tip_graph(replica).await?;
+        }
+        if !planning.follows_same_tip(replica).await {
+            return Ok::<_, Failure>(None);
+        }
+        let offers = planning.offered_rows(replica, scopes).await?;
+        first = Some(planning);
+        Ok(Some(offers))
+    }
+    .await;
+    let offers = match offers {
+        Err(error) => {
+            for scope in scopes {
+                transfer.request_failed(*scope, &error);
+            }
+            Vec::new()
+        }
+        Ok(None) => Vec::new(),
+        Ok(Some(offers)) => scopes.iter().zip(offers).collect(),
+    };
+    for (scope, offer) in offers {
         let offer = match offer {
             Err(error) => {
-                transfer.request_failed(*scope, &error);
+                transfer.request_failed(*scope, &Failure::from(error));
                 continue;
             }
-            Ok(None) => continue,
-            Ok(Some(offer)) => offer,
+            Ok(offer) => offer,
         };
         if deferred(
             replica,
@@ -506,11 +509,9 @@ async fn rows(
             .into_iter()
             .flat_map(|node| node.items)
             .collect();
-        for scope in ordered {
-            if planning.sync_held_changes(replica, scope, QUOTA).await? {
-                planning.close().await?;
-                return Err(Box::new(Unfinished));
-            }
+        if planning.sync_held_changes(replica, &ordered, QUOTA).await? {
+            planning.close().await?;
+            return Err(Box::new(Unfinished));
         }
     }
     let mut exchange = planning.changed_scopes(replica, scopes).await?;

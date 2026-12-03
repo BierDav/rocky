@@ -1271,14 +1271,18 @@ async fn native_sessions_exchange_original_held_frames_across_followed_tips() {
     let (served, exchanged) = tokio::join!(server.serve_to_end(&a), async {
         assert!(
             !client
-                .sync_held_changes(&b, f.public, MAX_SECURE_FRAME / 2)
+                .sync_held_changes(&b, &[f.public], MAX_SECURE_FRAME / 2)
                 .await
                 .unwrap()
         );
         let before = client.sent_counts.held_frames;
+        let (requests, scopes) = (
+            client.sent_counts.held_token_requests,
+            client.sent_counts.held_token_scopes,
+        );
         assert!(
             !client
-                .sync_held_changes(&b, f.public, MAX_SECURE_FRAME / 2)
+                .sync_held_changes(&b, &[f.public, f.private], MAX_SECURE_FRAME / 2)
                 .await
                 .unwrap()
         );
@@ -1286,6 +1290,12 @@ async fn native_sessions_exchange_original_held_frames_across_followed_tips() {
             client.sent_counts.held_frames, before,
             "unchanged held frames were resent"
         );
+        assert_eq!(
+            client.sent_counts.held_token_requests - requests,
+            1,
+            "the held-change tokens of all scopes share one request"
+        );
+        assert_eq!(client.sent_counts.held_token_scopes - scopes, 2);
         client.close().await.unwrap();
     });
     served.unwrap();

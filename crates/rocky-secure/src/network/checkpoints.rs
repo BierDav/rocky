@@ -1,9 +1,16 @@
 use super::*;
+use crate::replica::roles::MAX_FRONTIER_SCOPES;
 use rocky_core::Scope;
 use rows::{CatchUp, ScopeSync};
 
 const PAGES_PER_STAGING_TRANSACTION: usize = 16;
 pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - 8192;
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum CheckpointOfferReply {
+    Offered(Option<Box<SignedCheckpoint>>),
+    Refused(RequestRefusal),
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum CheckpointMessage {
@@ -14,8 +21,11 @@ pub(super) enum CheckpointMessage {
     PrunedLogs {
         page: PrunedPage,
     },
-    CheckpointOffer {
-        scope: ResourceScope,
+    CheckpointOffers {
+        scopes: Vec<ResourceScope>,
+    },
+    Offers {
+        offers: Vec<CheckpointOfferReply>,
     },
     SealOffer {
         scope: ResourceScope,
@@ -335,19 +345,24 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
-    ) -> Result<Vec<Option<(Commitment, u64)>>, Error> {
+    ) -> Result<Vec<Result<Option<(Commitment, u64)>, Error>>, Error> {
         self.ensure_holding(replica, scopes).await?;
         let mut offered = Vec::with_capacity(scopes.len());
-        for scope in scopes {
-            offered.push(match self.checkpoint_offer(*scope).await? {
-                Some(signed)
-                    if signed.statement.seal.is_some()
-                        || !replica.owns_checkpoint_signer(&signed).await =>
-                {
-                    Some((signed.id()?, signed.statement.rows.count))
-                }
-                _ => None,
-            });
+        for batch in scopes.chunks(MAX_FRONTIER_SCOPES) {
+            for signed in self.checkpoint_offers(batch).await? {
+                offered.push(match signed {
+                    Ok(Some(signed))
+                        if signed.statement.seal.is_some()
+                            || !replica.owns_checkpoint_signer(&signed).await =>
+                    {
+                        signed
+                            .id()
+                            .map(|id| Some((id, signed.statement.rows.count)))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
+                });
+            }
         }
         Ok(offered)
     }
@@ -355,9 +370,42 @@ impl NativeSession {
         &mut self,
         scope: ResourceScope,
     ) -> Result<Option<Box<SignedCheckpoint>>, Error> {
-        self.send(CheckpointMessage::CheckpointOffer { scope })
-            .await?;
-        self.offered(scope).await
+        self.checkpoint_offers(&[scope])
+            .await?
+            .pop()
+            .ok_or_else(|| denied("unexpected checkpoint offer response"))?
+    }
+    pub(super) async fn checkpoint_offers(
+        &mut self,
+        scopes: &[ResourceScope],
+    ) -> Result<Vec<Result<Option<Box<SignedCheckpoint>>, Error>>, Error> {
+        self.send(CheckpointMessage::CheckpointOffers {
+            scopes: scopes.to_vec(),
+        })
+        .await?;
+        let CheckpointMessage::Offers { offers } = self.reply::<CheckpointMessage>().await? else {
+            return Err(denied("unexpected checkpoint offer response"));
+        };
+        if offers.len() != scopes.len() {
+            return Err(denied("unexpected checkpoint offer response"));
+        }
+        scopes
+            .iter()
+            .zip(offers)
+            .map(|(scope, offer)| match offer {
+                CheckpointOfferReply::Offered(signed)
+                    if signed
+                        .as_ref()
+                        .is_some_and(|signed| signed.statement.scope != *scope) =>
+                {
+                    Err(denied("checkpoint outside subscription"))
+                }
+                CheckpointOfferReply::Offered(signed) => Ok(Ok(signed)),
+                CheckpointOfferReply::Refused(reason) => {
+                    Ok(Err(Error::Application(Box::new(reason))))
+                }
+            })
+            .collect()
     }
     async fn offered(
         &mut self,
@@ -603,7 +651,7 @@ impl NativeSession {
         let held_exhausted = if replica.tip_statements(None, 1).await?.is_empty() {
             false
         } else {
-            self.sync_held_changes(replica, scope, quota).await?
+            self.sync_held_changes(replica, &[scope], quota).await?
         };
         let mut catch_up = self.catch_up(replica, scope, quota).await?;
         catch_up.exhausted |= held_exhausted;
@@ -648,14 +696,26 @@ impl NativeSession {
                     .await?;
                 self.send(CheckpointMessage::PrunedLogs { page }).await
             }
-            CheckpointMessage::CheckpointOffer { scope } => {
-                let signed = replica
-                    .checkpoint_offer(self.peer, &self.credentials, scope)
-                    .await?;
-                self.send(CheckpointMessage::Checkpoint {
-                    signed: signed.map(Box::new),
-                })
-                .await
+            CheckpointMessage::CheckpointOffers { scopes } => {
+                if scopes.is_empty() || scopes.len() > MAX_FRONTIER_SCOPES {
+                    return Err(denied("checkpoint offer batch outside limits"));
+                }
+                let mut offers = Vec::with_capacity(scopes.len());
+                for scope in scopes {
+                    let offer = match self.require_holding(replica, scope).await {
+                        Ok(()) => {
+                            replica
+                                .checkpoint_offer(self.peer, &self.credentials, scope)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    offers.push(match offer {
+                        Ok(signed) => CheckpointOfferReply::Offered(signed.map(Box::new)),
+                        Err(error) => CheckpointOfferReply::Refused(RequestRefusal::of(&error)),
+                    });
+                }
+                self.send(CheckpointMessage::Offers { offers }).await
             }
             CheckpointMessage::SealOffer { scope, seal } => {
                 let signed = replica

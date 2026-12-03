@@ -298,6 +298,8 @@ pub(crate) struct SentCounts {
     pub checkpoint_requests: usize,
     pub checkpoint_pages: usize,
     pub held_frames: usize,
+    pub held_token_requests: usize,
+    pub held_token_scopes: usize,
 }
 pub struct NativeSession {
     #[cfg(test)]
@@ -490,6 +492,10 @@ impl NativeSession {
             Message::HeldChanges(
                 HeldMessage::Page { frames, .. } | HeldMessage::Push { frames, .. },
             ) => self.sent_counts.held_frames += frames.len(),
+            Message::HeldChanges(HeldMessage::Tokens { tokens }) => {
+                self.sent_counts.held_token_requests += 1;
+                self.sent_counts.held_token_scopes += tokens.len();
+            }
             _ => {}
         }
         let bytes = encode(&message)?;

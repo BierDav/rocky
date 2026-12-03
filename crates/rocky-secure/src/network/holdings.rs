@@ -185,6 +185,7 @@ impl NativeSession {
                 missing.push(*scope);
             }
         }
+        let mut complete = true;
         for batch in missing.chunks(64) {
             let allowed = if held {
                 for scope in batch {
@@ -221,14 +222,11 @@ impl NativeSession {
                 {
                     return Err(denied(HOLDING_DENIED));
                 }
-                let complete = accepted.len() == requested.len();
+                complete &= accepted.len() == requested.len();
                 self.offered.extend(accepted);
-                if !complete {
-                    return Ok(false);
-                }
             }
         }
-        Ok(true)
+        Ok(complete)
     }
 
     pub(super) async fn answer_holdings<A: RowApplication>(
@@ -284,7 +282,6 @@ impl NativeSession {
             ) => vec![*scope],
             Message::Checkpoints(
                 CheckpointMessage::Pruned { scope, .. }
-                | CheckpointMessage::CheckpointOffer { scope }
                 | CheckpointMessage::SealOffer { scope, .. }
                 | CheckpointMessage::CheckpointPull { scope, .. },
             ) => vec![*scope],

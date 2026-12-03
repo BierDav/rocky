@@ -57,9 +57,13 @@ async fn an_unshared_partition_does_not_end_held_recovery_of_other_scopes() {
     let (mut c, mut s) = pair(&client, &server).await;
     let ((), served) = tokio::join!(
         async {
-            assert!(!c.sync_held_changes(&client, private, 8192).await.unwrap());
+            assert!(
+                !c.sync_held_changes(&client, &[private], 8192)
+                    .await
+                    .unwrap()
+            );
             assert!(!c.offered.contains(&private));
-            assert!(!c.sync_held_changes(&client, shared, 8192).await.unwrap());
+            assert!(!c.sync_held_changes(&client, &[shared], 8192).await.unwrap());
             assert!(c.offered.contains(&shared));
             c.close().await.unwrap();
         },
@@ -112,7 +116,7 @@ async fn held_partition_proofs_cross_tips_without_admitting_current_rows() {
     );
     let ((), served) = tokio::join!(
         async {
-            assert!(!c.sync_held_changes(&client, scope, 8192).await.unwrap());
+            assert!(!c.sync_held_changes(&client, &[scope], 8192).await.unwrap());
             assert!(c.catch_up(&client, scope, 8192).await.is_err());
             c.close().await.unwrap();
         },
@@ -128,6 +132,30 @@ async fn refusal(client: &Replica, server: &Replica, message: Message) -> (Strin
     s.serve_once(server).await.unwrap();
     let messages = s.sent - before;
     let error = c.answered().await.err().expect("refusal").to_string();
+    let count = c.received;
+    let (left, right) = tokio::join!(s.close(), c.close());
+    left.unwrap();
+    right.unwrap();
+    (error, messages, count)
+}
+
+async fn offer_refusal(
+    client: &Replica,
+    server: &Replica,
+    scope: ResourceScope,
+) -> (String, u64, u64) {
+    let (mut c, mut s) = pair(client, server).await;
+    let before = s.sent;
+    let scopes = [scope];
+    let (offers, served) = tokio::join!(c.checkpoint_offers(&scopes), s.serve_once(server));
+    served.unwrap();
+    let messages = s.sent - before;
+    let error = offers
+        .unwrap()
+        .pop()
+        .expect("one offer per scope")
+        .expect_err("refusal")
+        .to_string();
     let count = c.received;
     let (left, right) = tokio::join!(s.close(), c.close());
     left.unwrap();
@@ -161,7 +189,6 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
         }
         .into(),
         CheckpointMessage::Pruned { scope, after: None }.into(),
-        CheckpointMessage::CheckpointOffer { scope }.into(),
         CheckpointMessage::SealOffer {
             scope,
             seal: [0; 32],
@@ -227,6 +254,10 @@ async fn transcript_case(custody: bool) {
         assert!(known.0.contains("request not permitted"));
         assert_eq!(known.1, 1);
     }
+    let known = offer_refusal(&member, &server, scope).await;
+    assert_eq!(known, offer_refusal(&member, &server, unknown).await);
+    assert!(known.0.contains("request not permitted"));
+    assert_eq!(known.1, 1);
     assert!(
         server
             .held_scopes(node.public_key(), &credentials, None)
@@ -603,33 +634,29 @@ async fn a_no_frames_partition_base_moves_by_its_tuple_and_stays_hidden() {
         encryption: [203; 32],
         ..scope
     };
-    for (known, missing) in [
-        (
-            CheckpointMessage::CheckpointOffer { scope }.into(),
-            CheckpointMessage::CheckpointOffer { scope: unknown }.into(),
-        ),
-        (
-            CheckpointMessage::SealOffer {
-                scope,
-                seal: sealed,
-            }
-            .into(),
-            CheckpointMessage::SealOffer {
-                scope: unknown,
-                seal: sealed,
-            }
-            .into(),
-        ),
-    ] {
-        let known = refusal(&member, &server, known).await;
-        let missing = refusal(&member, &server, missing).await;
-        assert_eq!(
-            known, missing,
-            "a reader that guesses the tuple learns nothing a missing scope hides"
-        );
-        assert!(known.0.contains("request not permitted"));
-        assert_eq!(known.1, 1);
-    }
+    let known = offer_refusal(&member, &server, scope).await;
+    assert_eq!(
+        known,
+        offer_refusal(&member, &server, unknown).await,
+        "a reader that guesses the tuple learns nothing a missing scope hides"
+    );
+    assert!(known.0.contains("request not permitted"));
+    assert_eq!(known.1, 1);
+    let sealed_offer = |scope| {
+        CheckpointMessage::SealOffer {
+            scope,
+            seal: sealed,
+        }
+        .into()
+    };
+    let known = refusal(&member, &server, sealed_offer(scope)).await;
+    assert_eq!(
+        known,
+        refusal(&member, &server, sealed_offer(unknown)).await,
+        "a reader that guesses the tuple learns nothing a missing scope hides"
+    );
+    assert!(known.0.contains("request not permitted"));
+    assert_eq!(known.1, 1);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

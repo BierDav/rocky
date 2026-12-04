@@ -202,6 +202,16 @@ async fn admission_acquisitions(shape: Shape) -> (usize, usize) {
         shape.tables,
         "every granted scope is linked"
     );
+    for (link, replica) in [(&dialed, &dialing), (&accepted, &accepting)] {
+        assert!(link.local_states.keys().eq(link.held.iter()));
+        for (scope, state) in &link.local_states {
+            assert_eq!(
+                state.frontier,
+                replica.frontier(*scope).await.unwrap(),
+                "a link carries the frontier its scope token was read with"
+            );
+        }
+    }
     assert_eq!(
         all_tip_statements(&accepting).await.len(),
         all_tip_statements(&dialing).await.len(),

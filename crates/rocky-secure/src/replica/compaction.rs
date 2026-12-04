@@ -1780,6 +1780,11 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(false);
         }
+        #[cfg(test)]
+        if let Some(keyed) = self.scope_compaction_hook.take() {
+            keyed();
+        }
+        self.require_device_credential(now()?)?;
         if self.scope_key(scope).is_err() {
             return self
                 .compact_no_frames(scope, id, (target.depth, target.seal), seal, bound)

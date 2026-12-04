@@ -831,9 +831,18 @@ impl<A: RowApplication> Inner<A> {
                             .any(|held| held.author == *author && held.sequence >= *sequence)
                     })
             {
-                return Err(Error::Corrupt(
-                    "identity ledger or summary differs from its history".into(),
-                ));
+                return Err(Error::Corrupt(format!(
+                    "identity ledger or summary differs from its history: {}",
+                    self.ledger_divergence(
+                        scope,
+                        *id,
+                        &permanent,
+                        &ledger,
+                        queued,
+                        recomputed.as_ref()
+                    )
+                    .await?
+                )));
             }
             let resumable = match recomputed {
                 Some(recomputed) if !self.ledger_waits(scope).await? => Some(recomputed),
@@ -851,6 +860,78 @@ impl<A: RowApplication> Inner<A> {
             );
         }
         Ok(audited)
+    }
+    async fn ledger_divergence(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        permanent: &[checkpoint::IdentityMark],
+        stored: &[checkpoint::IdentityMark],
+        queued: bool,
+        recomputed: Option<&IdentityLedger>,
+    ) -> Result<String, Error> {
+        let prefix = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .take(4)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let readable = self.ledger_readable(scope);
+        let pruned = self.has_pruned_prefix(scope).await?;
+        let base_seal = self.base_seal(id).await?.is_some();
+        let off_path = self.base_off_path(scope, id).await?;
+        let waits = self.ledger_waits(scope).await?;
+        let base_position = self
+            .checkpoint_record(id, true)
+            .await?
+            .map_or(-1, |record| record.position);
+        let condition = match (queued, recomputed) {
+            (true, _) => "queued scope holds a ledger",
+            (false, Some(_)) if waits => "waiting ledger holds more than its history",
+            (false, Some(_)) => "ledger differs from its recomputation",
+            (false, None) => "summary or ledger exceeds permanent marks",
+        };
+        let own = self.own_marks(scope).await?;
+        let summary = self.summary_marks(scope).await?;
+        let history: Vec<_> = recomputed
+            .map(|ledger| ledger.clone().into_marks())
+            .unwrap_or_default();
+        let mut authors: BTreeSet<WriterId> = BTreeSet::new();
+        authors.extend(stored.iter().map(|mark| mark.author));
+        authors.extend(history.iter().map(|mark| mark.author));
+        authors.extend(summary.keys().copied());
+        let find = |marks: &[checkpoint::IdentityMark], author: WriterId| {
+            marks
+                .iter()
+                .find(|mark| mark.author == author)
+                .map(|mark| (prefix(mark.signer.as_bytes()), mark.sequence))
+        };
+        let show = |mark: Option<(String, u64)>| {
+            mark.map_or("-".to_owned(), |(signer, sequence)| {
+                format!("{sequence}@{signer}")
+            })
+        };
+        let mut differing = Vec::new();
+        for author in authors {
+            let (held, computed) = (find(stored, author), find(&history, author));
+            if held == computed && !summary.contains_key(&author) {
+                continue;
+            }
+            differing.push(format!(
+                "author {} stored={} recomputed={} permanent={} own={} summary={}",
+                prefix(author.as_bytes()),
+                show(held),
+                show(computed),
+                show(find(permanent, author)),
+                own.get(&author).map_or("-".to_owned(), u64::to_string),
+                summary.get(&author).map_or("-".to_owned(), u64::to_string),
+            ));
+        }
+        Ok(format!(
+            "scope #{id} {condition} (queued={queued} readable={readable} pruned={pruned} base_seal={base_seal} base_off_path={off_path} waits={waits} base_position={base_position}); {}",
+            differing.join("; ")
+        ))
     }
     async fn verified_ledger(
         &self,

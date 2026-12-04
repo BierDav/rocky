@@ -1354,6 +1354,7 @@ async fn open_repairs_the_ledger_an_earlier_version_folded_while_the_base_waited
     }
 }
 
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn open_refuses_a_waiting_ledger_that_holds_more_than_its_history() {
     let (
@@ -1390,7 +1391,7 @@ async fn open_refuses_a_waiting_ledger_that_holds_more_than_its_history() {
     drop(a);
     let refused = lineage.reopen(&path, &keys[0], 3, 3).await.err();
     assert!(
-        matches!(&refused, Some(Error::Corrupt(reason)) if reason == "identity ledger or summary differs from its history"),
+        matches!(&refused, Some(Error::Corrupt(reason)) if reason.starts_with("identity ledger or summary differs from its history")),
         "a waiting ledger above its history is reported, not rebuilt: {refused:?}"
     );
 }

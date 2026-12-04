@@ -1,7 +1,7 @@
 use crate::Timestamp;
 pub use rocky_core::{
     BlockerKind, CheckpointId, ClearsBy, FrameReplay, InvalidCheckpointId, LineNodeFailure,
-    WaitReason,
+    SchemaFollowWait, WaitReason,
 };
 
 /// Data that cannot be read yet, and what clears it.
@@ -312,6 +312,8 @@ pub struct PendingGeneration {
     pub tip: String,
     /// Its manifest digest.
     pub manifest: String,
+    /// What the switch waits for; `Ready` means the next sync switches.
+    pub waiting_on: SchemaFollowWait,
 }
 /// Where the database's schema stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

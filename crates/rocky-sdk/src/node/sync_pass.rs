@@ -152,6 +152,7 @@ impl Node {
         let initial = self.initial_repair(&dialed, &settings).await?;
         let targets = self.select_targets(dialed, &initial, automatic, retry_only, report);
         if targets.is_empty() {
+            self.follow_schema().await?;
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
@@ -164,9 +165,10 @@ impl Node {
         };
         let imports = self.replica.observe_imports().await;
         let imports_at_start = *imports.borrow();
-        let progress = self.reconcile_targets(&pass, targets).await?;
-        let catalog_changed = self.acquire_schemas(transport).await?;
+        let progress = self.reconcile_targets(&pass, targets).await;
+        let catalog_changed = self.acquire_schemas(transport).await;
         let schema_changed = self.follow_schema().await?;
+        let (progress, catalog_changed) = (progress?, catalog_changed?);
         self.finalize_seals().await;
         self.close_migrations().await?;
         self.base_removal().await?;

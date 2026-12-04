@@ -1350,3 +1350,49 @@ async fn a_refused_schema_change_is_a_typed_schema_error() -> Result<(), Failure
     a.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_on_the_same_image_follows_two_schemas_its_admin_published_while_it_was_away()
+-> Result<(), Failure> {
+    let root = crate::support::small_directory()?;
+    let hub = Arc::new(Hub::default());
+    let network = |name: &str| Some(Network::Owned(hub.connector(name)));
+    let (a_dir, b_dir) = (root.path().join("a"), root.path().join("b"));
+    let a = Device::create(&a_dir, network("a")).await?;
+    let b = Device::join(
+        &b_dir,
+        &a.invite().await,
+        Network::Owned(hub.connector("b")),
+    )
+    .await?;
+    introduce(&a, &b).await;
+    b.add(1, "apples").await;
+    b.sync().await.expect("sync");
+    b.add(2, "written before both seals").await;
+    b.close().await;
+    a.close().await;
+    reopen(&a_dir, &second(), None).await?.close().await;
+    let a = reopen(&a_dir, &third(), network("a")).await?;
+    assert_eq!(generation(&a).await["current"]["schema"], 3);
+    let b = reopen(&b_dir, &third(), network("b")).await?;
+    let waiting = generation(&b).await;
+    assert_eq!(waiting["current"]["schema"], 1, "{waiting}");
+
+    b.sync().await.expect("sync");
+    b.sync().await.expect("sync");
+    let status = generation(&b).await;
+    assert_eq!(
+        status["current"],
+        json!({"schema": 3}),
+        "a member that already runs the admin's image follows both of its seals: {status}"
+    );
+    assert_eq!(status["pending"], Value::Null, "{status}");
+    assert_eq!(status["application"], "current");
+    assert_eq!(tip(&b).await, tip(&a).await);
+    b.sync().await.expect("sync");
+    a.sync().await.expect("sync");
+    assert_eq!(a.titles().await, ["apples", "written before both seals"]);
+    b.close().await;
+    a.close().await;
+    Ok(())
+}

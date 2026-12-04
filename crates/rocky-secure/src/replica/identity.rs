@@ -758,20 +758,17 @@ impl<A: RowApplication> Inner<A> {
             if self.ledger_suspended(scope).await? || !self.ledger_waits(scope).await? {
                 continue;
             }
-            let permanent = self.identity_marks(scope).await?;
+            let recomputed = self.recomputed_ledger(scope, *id).await?;
+            let history = recomputed.clone().into_marks();
             let stored = self.ledger_marks(scope).await?;
-            let within_permanent = stored.iter().all(|mark| {
-                permanent.iter().any(|held| {
+            let within_history = stored.iter().all(|mark| {
+                history.iter().any(|held| {
                     held.author == mark.author
                         && held.signer == mark.signer
                         && held.sequence >= mark.sequence
                 })
             });
-            if !within_permanent {
-                continue;
-            }
-            let recomputed = self.recomputed_ledger(scope, *id).await?;
-            if recomputed.clone().into_marks() != stored {
+            if within_history && history != stored {
                 self.replace_ledger(scope, recomputed.clone()).await?;
             }
             rebuilt.insert(*id, recomputed);

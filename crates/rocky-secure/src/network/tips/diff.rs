@@ -5,13 +5,13 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
         handshake: Option<bool>,
+        graph: &[(Commitment, TipStatement)],
     ) -> Result<(), Error> {
-        let graph = graph_statements(replica).await?;
         let mut ranges = vec![([0; 32], 0u16)];
         let mut learned = Vec::new();
         let mut pushed = false;
         while let Some((prefix, depth)) = ranges.pop() {
-            let ids = range_ids(&graph, prefix, depth)?;
+            let ids = range_ids(graph, prefix, depth)?;
             let digest = ids_digest(&ids)?;
             let response = match handshake {
                 Some(initiator) => {
@@ -174,23 +174,18 @@ impl NativeSession {
     }
 }
 
+pub(in crate::network) type GraphSnapshot = std::sync::Arc<Vec<(Commitment, TipStatement)>>;
+
 pub(super) async fn graph_statements<A: RowApplication>(
     replica: &EncryptedReplica<A>,
-) -> Result<Vec<(Commitment, TipStatement)>, Error> {
-    let mut graph = Vec::new();
-    let mut after = None;
-    loop {
-        let page = replica.tip_statements(after, PAGE).await?;
-        let last = page.len() < PAGE;
-        for statement in page {
-            let id = statement.id()?;
-            after = Some(id);
-            graph.push((id, statement));
-        }
-        if last {
-            return Ok(graph);
-        }
-    }
+) -> Result<GraphSnapshot, Error> {
+    let graph = replica
+        .tip_graph_snapshot()
+        .await?
+        .into_iter()
+        .map(|statement| Ok((statement.id()?, statement)))
+        .collect::<Result<_, Error>>()?;
+    Ok(std::sync::Arc::new(graph))
 }
 fn in_range(id: &Commitment, prefix: &Commitment, depth: u16) -> bool {
     let bytes = usize::from(depth / 8);

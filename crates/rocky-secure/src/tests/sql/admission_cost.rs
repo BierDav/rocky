@@ -111,12 +111,66 @@ impl Wide {
     }
 }
 
-async fn admission_acquisitions(tables: usize) -> (usize, usize) {
-    let wide = Wide::new(tables);
+#[derive(Clone, Copy)]
+struct Shape {
+    tables: usize,
+    shared_statements: usize,
+    dialer_only_statements: usize,
+}
+
+impl Shape {
+    const SMALL: Self = Self {
+        tables: 4,
+        shared_statements: 0,
+        dialer_only_statements: 0,
+    };
+}
+
+async fn publish_bookmarks(
+    replicas: &[&EncryptedReplica<TypedRows>],
+    wide: &Wide,
+    names: std::ops::Range<usize>,
+) {
+    use rocky_credentials::{BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, SignedBookmarkMove};
+    let tip = replicas[0].followed_tip().await;
+    let statements: Vec<_> = names
+        .map(|index| {
+            TipStatement::Bookmark(
+                SignedBookmarkMove::sign(
+                    BookmarkMoveStatement {
+                        format: BOOKMARK_MOVE_FORMAT,
+                        scope: wide.typed.domain,
+                        name: format!("b{index}"),
+                        from: None,
+                        to: Some(tip),
+                    },
+                    &wide.typed.publisher,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    for replica in replicas {
+        for page in statements.chunks(32) {
+            replica.receive_tip_statements(page).await.unwrap();
+        }
+    }
+}
+
+async fn admission_acquisitions(shape: Shape) -> (usize, usize) {
+    let wide = Wide::new(shape.tables);
     let dir = Scratch::new().await;
     let (dialer, acceptor) = (PrivateKey::new(), PrivateKey::new());
     let (dialing, dialer_chain) = wide.open(&dir.path().join("dialer.db"), &dialer).await;
     let (accepting, acceptor_chain) = wide.open(&dir.path().join("acceptor.db"), &acceptor).await;
+    let shared = shape.shared_statements;
+    publish_bookmarks(&[&dialing, &accepting], &wide, 0..shared).await;
+    publish_bookmarks(
+        &[&dialing],
+        &wide,
+        shared..shared + shape.dialer_only_statements,
+    )
+    .await;
     let measured = [dialing.lock_measurements(), accepting.lock_measurements()];
     for measurements in &measured {
         measurements.start();
@@ -138,21 +192,61 @@ async fn admission_acquisitions(tables: usize) -> (usize, usize) {
             .sum::<usize>()
     });
     let (dialed, accepted) = (dialed.unwrap(), accepted.unwrap());
-    assert_eq!(dialed.held.len(), tables, "every granted scope is linked");
-    assert_eq!(accepted.held.len(), tables, "every granted scope is linked");
+    assert_eq!(
+        dialed.held.len(),
+        shape.tables,
+        "every granted scope is linked"
+    );
+    assert_eq!(
+        accepted.held.len(),
+        shape.tables,
+        "every granted scope is linked"
+    );
+    assert_eq!(
+        all_tip_statements(&accepting).await.len(),
+        all_tip_statements(&dialing).await.len(),
+        "the handshake reconciled the tip graphs"
+    );
     (dialer_count, acceptor_count)
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test(flavor = "current_thread")]
 async fn link_admission_takes_the_replica_lock_independently_of_the_scope_count() {
-    let few = admission_acquisitions(4).await;
-    let many = admission_acquisitions(48).await;
+    let few = admission_acquisitions(Shape::SMALL).await;
+    let many = admission_acquisitions(Shape {
+        tables: 48,
+        ..Shape::SMALL
+    })
+    .await;
     eprintln!(
         "replica lock acquisitions per admission (dialer, acceptor): 4 scopes {few:?}, 48 scopes {many:?}"
     );
     assert_eq!(
         few, many,
         "admitting a link batches its per-scope reads under the replica lock"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn link_admission_reads_the_tip_graph_once_whatever_its_size() {
+    let small = admission_acquisitions(Shape {
+        dialer_only_statements: 1,
+        ..Shape::SMALL
+    })
+    .await;
+    let large = admission_acquisitions(Shape {
+        shared_statements: 160,
+        dialer_only_statements: 40,
+        ..Shape::SMALL
+    })
+    .await;
+    eprintln!(
+        "replica lock acquisitions per admission (dialer, acceptor): 1 differing statement {small:?}, 160 shared and 40 differing statements {large:?}"
+    );
+    assert_eq!(
+        small, large,
+        "a handshake reads its tip graph snapshot once and reconciles against it"
     );
 }

@@ -315,6 +315,7 @@ pub struct NativeSession {
     proved: std::collections::BTreeSet<ResourceScope>,
     offered: std::collections::BTreeSet<ResourceScope>,
     tip_incoming: Vec<crate::TipStatement>,
+    tip_graph: Option<tips::GraphSnapshot>,
     contact_requests: usize,
     contact_handed: usize,
     contact_received: usize,
@@ -402,6 +403,7 @@ impl NativeSession {
             proved: Default::default(),
             offered: Default::default(),
             tip_incoming: Vec::new(),
+            tip_graph: None,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
             contact_requests: 0,

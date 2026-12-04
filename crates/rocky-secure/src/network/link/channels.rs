@@ -827,6 +827,7 @@ impl Handle {
             proved: admission.proved.clone(),
             offered: admission.offered.clone(),
             tip_incoming: Vec::new(),
+            tip_graph: None,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
             contact_requests: 0,

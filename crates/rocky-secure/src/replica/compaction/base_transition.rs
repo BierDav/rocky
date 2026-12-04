@@ -57,6 +57,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .compaction_published_hook = Some(Box::new(hook));
     }
 
+    pub(crate) async fn after_seal_finalized(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+        self.inner.lock(Class::Background).await.seal_finalized_hook = Some(Box::new(hook));
+    }
+
     pub(crate) async fn retake_seal_rows(&self, scope: ResourceScope, seal: Commitment) {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await.unwrap().unwrap();

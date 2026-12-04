@@ -109,7 +109,7 @@ impl<A: RowApplication> Inner<A> {
         }
         if self.scope_key(scope).is_ok() && !self.importing(scope).await? {
             self.graph_for(scope.domain)?;
-            self.finalize_at_most(scope.domain, 1).await?;
+            self.finalize_at_most(scope.domain, 1, now()?).await?;
         }
         Ok(false)
     }

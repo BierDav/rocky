@@ -51,6 +51,9 @@ struct Finalized {
     compacted: bool,
 }
 
+pub(crate) const DEVICE_CREDENTIAL_EXPIRED: &str =
+    "the device credential expired; renew it to continue compaction";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactReport {
     pub finalized: Option<Commitment>,
@@ -1072,13 +1075,16 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn finalize_ready(
         &mut self,
         domain: Scope,
+        credential_time: u64,
     ) -> Result<(usize, Option<String>), Error> {
-        self.finalize_at_most(domain, usize::MAX).await
+        self.finalize_at_most(domain, usize::MAX, credential_time)
+            .await
     }
     pub(super) async fn finalize_at_most(
         &mut self,
         domain: Scope,
         limit: usize,
+        credential_time: u64,
     ) -> Result<(usize, Option<String>), Error> {
         let span = tracing::debug_span!(
             "finalize",
@@ -1087,9 +1093,11 @@ impl<A: RowApplication> Inner<A> {
             waiting = tracing::field::Empty,
             outcome = tracing::field::Empty
         );
-        let result =
-            tracing::Instrument::instrument(self.finalize_ready_inner(domain, limit), span.clone())
-                .await;
+        let result = tracing::Instrument::instrument(
+            self.finalize_ready_inner(domain, limit, credential_time),
+            span.clone(),
+        )
+        .await;
         if let Ok((count, waiting)) = &result {
             span.record("finalized", *count as u64);
             span.record("waiting", waiting.is_some());
@@ -1101,6 +1109,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
         limit: usize,
+        credential_time: u64,
     ) -> Result<(usize, Option<String>), Error> {
         let mut count = 0;
         if self.schema_switching().await? {
@@ -1132,7 +1141,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
-                let unverified = self.unverified_scopes(domain).await?;
+                let unverified = self.unverified_scopes_at(domain, credential_time).await?;
                 if !unverified.is_empty()
                     && let Some(known) = finalized.last()
                 {
@@ -1147,8 +1156,11 @@ impl<A: RowApplication> Inner<A> {
                     transaction!(self, |inner| inner
                         .finalize_seal(domain, &seal, &unverified)
                         .await)?;
-                    let verified_a_scope =
-                        self.unverified_scopes(domain).await?.len() < unverified.len();
+                    let verified_a_scope = self
+                        .unverified_scopes_at(domain, credential_time)
+                        .await?
+                        .len()
+                        < unverified.len();
                     if verified_a_scope {
                         count += 1;
                     }
@@ -1159,7 +1171,7 @@ impl<A: RowApplication> Inner<A> {
                 .checked_sub(1)
                 .and_then(|index| path.get(index))
                 .cloned();
-            let scopes = self.readiness_scopes(domain).await?;
+            let scopes = self.readiness_scopes_at(domain, credential_time).await?;
             if let Some(reason) = self
                 .seal_waits(domain, &seal, previous.as_ref(), &scopes)
                 .await?
@@ -1170,6 +1182,10 @@ impl<A: RowApplication> Inner<A> {
             transaction!(self, |inner| inner
                 .finalize_seal(domain, &seal, &scopes)
                 .await)?;
+            #[cfg(test)]
+            if let Some(finalized) = self.seal_finalized_hook.take() {
+                finalized();
+            }
             count += 1;
         }
     }
@@ -1405,12 +1421,13 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
         keep: usize,
+        credential_time: u64,
     ) -> Result<Option<(Finalized, SignedSeal)>, Error> {
         self.graph_for(domain)?;
         let path = self.path_seals(domain)?;
         let finalized = self.finalized(domain).await?;
         let mut replayed = false;
-        for (scope, _) in self.domain_scopes(domain).await? {
+        for (scope, _) in self.domain_scopes_at(domain, credential_time).await? {
             replayed |= self.replayed_scope(scope);
         }
         let released = match finalized.last() {
@@ -2197,12 +2214,30 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.graph_for(domain)?;
         let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
-        let (_, waiting) = inner.finalize_ready(domain).await?;
+        let (_, waiting) = inner.finalize_ready(domain, credential_time).await?;
+        if !inner.device_credential_valid(now()?) {
+            let finalized = inner.finalized(domain).await?;
+            inner = flush_guard(inner, &self.inner).await?;
+            inner.publish_revision().await?;
+            return Ok(CompactReport {
+                finalized: finalized.last().map(|known| known.seal),
+                compacted: finalized
+                    .iter()
+                    .rev()
+                    .find(|known| known.compacted)
+                    .map(|known| known.seal),
+                waiting: Some(DEVICE_CREDENTIAL_EXPIRED.into()),
+                ..CompactReport::default()
+            });
+        }
         let rederiving = inner
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
             && inner.retry_rederive(domain).await?.1.is_some();
-        let (target, recompacting) = match inner.compaction_target(domain, keep).await? {
+        let (target, recompacting) = match inner
+            .compaction_target(domain, keep, credential_time)
+            .await?
+        {
             Some(target) => (Some(target), false),
             None => (inner.compacted_target(domain).await?, true),
         };
@@ -2266,15 +2301,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn finalize_path(&self, domain: Scope) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
-        inner.finalize_ready(domain).await?;
+        let credential_time = now()?;
+        inner.require_device_credential(credential_time)?;
+        inner.finalize_ready(domain, credential_time).await?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await
     }
     pub async fn finalize_arrived(&self, domain: Scope) -> Result<usize, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
+        let credential_time = now()?;
+        inner.require_device_credential(credential_time)?;
         let (finalized, _) = inner
-            .finalize_at_most(domain, ARRIVED_SEALS_PER_PASS)
+            .finalize_at_most(domain, ARRIVED_SEALS_PER_PASS, credential_time)
             .await?;
         if finalized > 0 {
             inner = flush_guard(inner, &self.inner).await?;

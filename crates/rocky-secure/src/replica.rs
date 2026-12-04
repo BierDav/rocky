@@ -25,10 +25,10 @@ mod chains;
 pub(crate) mod checkpoint;
 mod compaction;
 mod crypto;
-pub(crate) use compaction::UnlistedRepair;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
+pub(crate) use compaction::{DEVICE_CREDENTIAL_EXPIRED, UnlistedRepair};
 #[cfg(any(test, feature = "qualification"))]
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
@@ -555,6 +555,8 @@ pub(super) struct Inner<A> {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    #[cfg(test)]
+    seal_finalized_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
     compaction_published_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -1255,6 +1257,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             base_transition_incremental: Default::default(),
             #[cfg(test)]
             base_prepare_pause: None,
+            #[cfg(test)]
+            seal_finalized_hook: None,
             #[cfg(test)]
             compaction_published_hook: None,
             #[cfg(test)]

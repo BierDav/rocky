@@ -545,3 +545,96 @@ async fn a_device_expiring_after_the_compaction_marker_commits_still_reports_suc
         ),
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_expiring_after_compaction_finalizes_a_seal_reports_it_and_waits_for_renewal() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (replica, _) = identity_replica(
+        &f,
+        &dir.path().join("expiring.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&f, &replica).await;
+    insert(&f, &replica, 1, "Sealed").await;
+    let excluding = seal(&f, &replica).await;
+    insert(&f, &replica, 2, "Excluded").await;
+    let sealed = excluding.id().unwrap();
+    replica
+        .receive_tip_statements(&moved_to(&f, &excluding))
+        .await
+        .unwrap();
+    let domain = f.public.domain;
+    let before = replica.compaction_status(domain).await.unwrap();
+    assert_eq!(before.finalized, None);
+
+    replica
+        .after_seal_finalized(|| {
+            crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
+        })
+        .await;
+    let compacted = replica.compact(domain, 0).await;
+    let expired_mid_run = crate::CLOCK_SKEW.with(|skew| skew.replace(0));
+
+    assert_eq!(
+        expired_mid_run, PAST_DEVICE_EXPIRY_SECONDS,
+        "the device expired after compaction finalized the seal"
+    );
+    let after = replica.compaction_status(domain).await.unwrap();
+    let report = compacted.unwrap_or_else(|error| {
+        panic!("compaction committed finalization ({after:?}) and must report it, not {error:?}")
+    });
+    assert_eq!(after.finalized, Some(sealed));
+    assert_eq!(report.finalized, Some(sealed));
+    assert_eq!(after.compacted, None, "compaction waits for the renewal");
+    assert_eq!(
+        report.waiting.as_deref(),
+        Some(crate::replica::DEVICE_CREDENTIAL_EXPIRED)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_path() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (replica, _) = identity_replica(
+        &f,
+        &dir.path().join("expiring.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&f, &replica).await;
+    insert(&f, &replica, 1, "First").await;
+    seal(&f, &replica).await;
+    insert(&f, &replica, 2, "Second").await;
+    let excluding = seal(&f, &replica).await;
+    insert(&f, &replica, 3, "Excluded").await;
+    let newest = excluding.id().unwrap();
+    replica
+        .receive_tip_statements(&moved_to(&f, &excluding))
+        .await
+        .unwrap();
+    let domain = f.public.domain;
+
+    replica
+        .after_seal_finalized(|| {
+            crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
+        })
+        .await;
+    let finalized = replica.finalize_path(domain).await;
+    let expired_mid_run = crate::CLOCK_SKEW.with(|skew| skew.replace(0));
+
+    assert_eq!(
+        expired_mid_run, PAST_DEVICE_EXPIRY_SECONDS,
+        "the device expired after the first seal finalized"
+    );
+    let after = replica.compaction_status(domain).await.unwrap();
+    assert!(
+        finalized.is_ok(),
+        "finalization committed a seal ({after:?}) and must report it, not {finalized:?}"
+    );
+    assert_eq!(after.finalized, Some(newest));
+}

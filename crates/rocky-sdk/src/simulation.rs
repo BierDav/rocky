@@ -1,3 +1,4 @@
+mod catch_up;
 mod clock;
 mod cluster;
 mod driver;

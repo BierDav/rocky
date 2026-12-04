@@ -684,7 +684,19 @@ impl Handle {
     }
 
     pub async fn drain(&self) -> Result<(), Error> {
+        let span = tracing::debug_span!(
+            "drain",
+            waits = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            error = tracing::field::Empty
+        );
+        let result = tracing::Instrument::instrument(self.drain_within(&span), span.clone()).await;
+        crate::network::trace::outcome(&span, &result);
+        result
+    }
+    async fn drain_within(&self, span: &tracing::Span) -> Result<(), Error> {
         let mut events = self.events.subscribe();
+        let mut waits = 0_u64;
         timeout(TIMEOUT, async {
             loop {
                 events.borrow_and_update();
@@ -695,6 +707,8 @@ impl Handle {
                 if drained {
                     return Ok(());
                 }
+                waits += 1;
+                span.record("waits", waits);
                 events.changed().await.map_err(|_| ended(LinkEnded::Link))?;
             }
         })

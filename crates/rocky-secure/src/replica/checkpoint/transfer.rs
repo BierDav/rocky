@@ -1194,6 +1194,30 @@ impl<A: RowApplication> EncryptedReplica<A> {
         after: Option<Commitment>,
         byte_quota: usize,
     ) -> Result<CheckpointPage, Error> {
+        let span = tracing::debug_span!(
+            "checkpoint_export",
+            scope = rocky_core::scope_label(&scope),
+            first = after.is_none(),
+            outcome = tracing::field::Empty,
+            error = tracing::field::Empty
+        );
+        let result = tracing::Instrument::instrument(
+            self.retained_checkpoint_page(peer, credentials, scope, checkpoint, after, byte_quota),
+            span.clone(),
+        )
+        .await;
+        crate::network::trace::outcome(&span, &result);
+        result
+    }
+    async fn retained_checkpoint_page(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        scope: ResourceScope,
+        checkpoint: Commitment,
+        after: Option<Commitment>,
+        byte_quota: usize,
+    ) -> Result<CheckpointPage, Error> {
         let request = ExportRequest {
             scope,
             peer,
@@ -1855,7 +1879,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             "checkpoint_pages",
             scope = rocky_core::scope_label(&scope),
             pages = pages.len(),
-            outcome = tracing::field::Empty
+            outcome = tracing::field::Empty,
+            error = tracing::field::Empty
         );
         let result =
             tracing::Instrument::instrument(self.stage_checkpoint_pages_inner(pages), span.clone())

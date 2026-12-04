@@ -938,6 +938,66 @@ async fn simultaneous_short_requests_use_the_admitted_link_before_remote_reconci
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_exchange_ends_while_the_peer_still_reconciles_and_its_short_link_waits_for_the_peer()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Read)),
+            )
+            .await?;
+            targets(&a, std::slice::from_ref(&b)).await?;
+            targets(&b, std::slice::from_ref(&a)).await?;
+            let ka = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let kb = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let a_service = a.current().ok_or("service")?;
+            let b_service = b.current().ok_or("service")?;
+            let a_contact = a.settings.lock().await.peers[&kb].clone();
+            let b_contact = b.settings.lock().await.peers[&ka].clone();
+            let link = b
+                .request_link(&*b_service.transport, ka, &b_contact, false)
+                .await?;
+            let peer_reconcile = link.begin_reconcile().await?;
+            until(|| a_service.live.contains(kb)).await;
+            let exchanged = a
+                .reconcile(&*a_service.transport, kb, &a_contact, false)
+                .await;
+            assert!(
+                exchanged.is_ok(),
+                "the peer's open reconcile failed finished local work: {}",
+                exchanged
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default()
+            );
+            assert!(
+                a_service.live.handle(kb).is_none(),
+                "a released short link takes new work"
+            );
+            let below_the_drain_timeout = Duration::from_secs(5);
+            tokio::time::advance(below_the_drain_timeout).await;
+            assert!(
+                !link.is_closed(),
+                "the released short link closed while the peer still reconciled"
+            );
+            drop(peer_reconcile);
+            tokio::time::timeout(below_the_drain_timeout, a_service.live.wait_empty())
+                .await
+                .map_err(|_| "the released short link stayed open after the peer drained it")?;
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_sync_whose_link_loses_a_crossed_dial_continues_on_the_winning_link()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()

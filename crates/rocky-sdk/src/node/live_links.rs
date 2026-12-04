@@ -29,6 +29,7 @@ struct Entry {
     handle: link::channels::Handle,
     authority: watch::Receiver<u64>,
     close: watch::Sender<Option<CloseReason>>,
+    released: watch::Sender<bool>,
     changed: watch::Sender<Option<ChangeHint>>,
     tokens: BTreeMap<ResourceScope, ScopeToken>,
     cursors: BTreeMap<ResourceScope, rocky_secure::ScopeFrontier>,
@@ -36,6 +37,7 @@ struct Entry {
 impl Entry {
     fn usable(&self) -> bool {
         self.close.borrow().is_none()
+            && !*self.released.borrow()
             && !self.handle.is_closed()
             && !self.authority.has_changed().unwrap_or(true)
     }
@@ -283,6 +285,7 @@ impl Registry {
                 (
                     entry.opened_at,
                     entry.close.borrow().is_some()
+                        || *entry.released.borrow()
                         || entry.handle.is_closed()
                         || entry.authority.has_changed().unwrap_or(true),
                 )
@@ -375,7 +378,7 @@ impl Registry {
         {
             entry.shorts = entry.shorts.saturating_sub(1);
             if entry.shorts == 0 && !entry.persistent {
-                entry.close.send_replace(Some(CloseReason::Detached));
+                entry.released.send_replace(true);
             }
         }
     }
@@ -694,6 +697,7 @@ impl Node {
         let preferred = own < peer;
         let id = service.live.next.fetch_add(1, Ordering::Relaxed);
         let close = watch::channel(None).0;
+        let released = watch::channel(false).0;
         let changed = watch::channel(None).0;
         let mut tokens = BTreeMap::new();
         let mut cursors = BTreeMap::new();
@@ -773,6 +777,7 @@ impl Node {
                         handle: opened.channels.handle.clone(),
                         authority: authority.clone(),
                         close: close.clone(),
+                        released: released.clone(),
                         changed: changed.clone(),
                         tokens,
                         cursors,
@@ -841,13 +846,21 @@ impl Node {
             });
         self.link_status_changed();
         let node = self.clone();
-        let close_rx = close.subscribe();
+        let closing = close.clone();
+        let released_rx = released.subscribe();
         let changed_tx = changed.clone();
         let running = self.signed(async move {
             let started = rocky_platform::time::Instant::now();
             let _permit = permit;
             let result = node
-                .run_link(&service, opened, close_rx, changed_tx, authority)
+                .run_link(
+                    &service,
+                    opened,
+                    closing,
+                    released_rx,
+                    changed_tx,
+                    authority,
+                )
                 .await;
             node.link_ended(peer);
             let still_open = *service.stage.borrow() == Stage::Open;

@@ -2,7 +2,10 @@ use super::*;
 use crate::{SchemaConfig, SchemaStage};
 use rocky_credentials::{SignedTipOpening, TipOpeningStatement};
 
-async fn candidate(lineage: &Lineage, replica: &super::super::compaction::Replica) -> SchemaStage {
+pub(super) async fn candidate(
+    lineage: &Lineage,
+    replica: &super::super::compaction::Replica,
+) -> SchemaStage {
     candidate_at(lineage, replica, 2, 3).await
 }
 

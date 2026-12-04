@@ -88,6 +88,9 @@ pub enum ErrorKind {
     /// This copy is older than what peers have seen from it, as after restoring a backup; it reads
     /// and syncs but refuses writes, so re-invite it as a new device.
     StoreSuperseded,
+    /// This device's copy contradicts its own history and this Rocky version cannot open it; keep
+    /// the directory, since a later release may open it and rejoining loses writes not yet synced.
+    ReplicaDiverged,
     /// A store-only configuration was asked for something it cannot do.
     StoreOnly(crate::StoreOnlyRefusal),
     /// The data was written in a format this version of Rocky does not read, newer or older; move
@@ -256,6 +259,7 @@ impl ErrorKind {
             Self::MigrationFailed { .. } => "migration_failed",
             Self::SchemaMismatch { .. } => "schema_mismatch",
             Self::StoreSuperseded => "store_superseded",
+            Self::ReplicaDiverged => "replica_diverged",
             Self::StoreOnly(_) => "store_only",
             Self::UnsupportedGeneration => "unsupported_generation",
             Self::RegistryFull => "registry_full",

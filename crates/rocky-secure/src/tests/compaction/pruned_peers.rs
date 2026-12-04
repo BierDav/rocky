@@ -1389,10 +1389,304 @@ async fn open_refuses_a_waiting_ledger_that_holds_more_than_its_history() {
     assert_ne!(ledger(&a, scope).await, canonical);
     drop(a);
     let refused = lineage.reopen(&path, &keys[0], 3, 3).await.err();
+    let reason = diverged(refused.as_ref());
     assert!(
-        matches!(&refused, Some(Error::Corrupt(reason)) if reason == "identity ledger or summary differs from its history"),
-        "a waiting ledger above its history is reported, not rebuilt: {refused:?}"
+        reason.starts_with(&format!(
+            "identity ledger or summary differs from its history: scope {}, author ",
+            crate::scope_label(&scope)
+        )),
+        "a waiting ledger above its history is reported, not rebuilt: {reason}"
     );
+    let [stored, recomputed] = [" stored ", " recomputed "].map(|label| {
+        reason
+            .split(label)
+            .nth(1)
+            .and_then(|rest| rest.split([',', ' ']).next())
+            .and_then(|mark| mark.split_once('@'))
+            .unwrap_or_else(|| panic!("{reason} names its {label} mark"))
+    });
+    assert_eq!(stored.1, recomputed.1, "{reason}");
+    assert_eq!(
+        stored.1.len(),
+        8,
+        "a signer is named by a short prefix: {reason}"
+    );
+    assert_eq!(
+        stored.0.parse::<u64>().unwrap(),
+        recomputed.0.parse::<u64>().unwrap() + 1,
+        "{reason}"
+    );
+}
+
+fn diverged(refused: Option<&Error>) -> String {
+    match refused {
+        Some(Error::Application(cause)) => cause
+            .downcast_ref::<crate::ReplicaDiverged>()
+            .unwrap_or_else(|| panic!("a diverged replica is typed: {cause}"))
+            .reason
+            .clone(),
+        other => panic!("a diverged replica is typed: {other:?}"),
+    }
+}
+
+async fn summary(replica: &Replica, scope: ResourceScope) -> Vec<Vec<SqlValue>> {
+    query(
+        replica,
+        "SELECT author,sequence FROM secure_identity_summary WHERE scope=? ORDER BY author",
+        scope,
+    )
+    .await
+}
+
+async fn edit(replica: &Replica, sql: &str, scope: ResourceScope, author: &[u8]) {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    inner
+        .conn
+        .execute(sql, [encode(&scope).unwrap(), author.to_vec()])
+        .await
+        .unwrap();
+}
+
+fn sequence_of(marks: &[Vec<SqlValue>], author: &[u8]) -> Option<i64> {
+    marks.iter().find_map(|mark| match mark.as_slice() {
+        [SqlValue::Blob(held), .., SqlValue::Integer(sequence)] if held == author => {
+            Some(*sequence)
+        }
+        _ => None,
+    })
+}
+
+fn summarized_author(ledger: &[Vec<SqlValue>], summary: &[Vec<SqlValue>]) -> Vec<u8> {
+    summary
+        .iter()
+        .find_map(|mark| match mark.as_slice() {
+            [SqlValue::Blob(author), SqlValue::Integer(_)]
+                if sequence_of(ledger, author).is_some_and(|held| held > 1) =>
+            {
+                Some(author.clone())
+            }
+            _ => None,
+        })
+        .expect("the restored base summarizes an author whose ledger mark exceeds 1")
+}
+
+enum Stale {
+    Lowered,
+    Missing,
+    SummaryBelowLedger,
+}
+
+async fn a_restored_scope_reopens_after(stale: Stale) {
+    let (
+        Rivals {
+            lineage,
+            _dir: dir,
+            keys,
+            a,
+            b,
+        },
+        _,
+    ) = births_while_the_base_waits().await;
+    let scope = lineage.scope("items");
+    let path = dir.path().join("a.db");
+    a.flush().await.unwrap();
+    a.maintain().await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
+            .await
+            .unwrap()
+    );
+    sync(&lineage, &b, &a, &keys[0]).await;
+    assert_eq!(
+        need(&a, &lineage, scope).await,
+        None,
+        "the scope no longer waits"
+    );
+    let canonical = ledger(&a, scope).await;
+    let summarized = summary(&a, scope).await;
+    let author = summarized_author(&canonical, &summarized);
+    match stale {
+        Stale::Lowered => {
+            edit(
+                &a,
+                "UPDATE secure_identity_ledger SET sequence=sequence-1 WHERE scope=? AND author=?",
+                scope,
+                &author,
+            )
+            .await;
+        }
+        Stale::Missing => {
+            edit(
+                &a,
+                "DELETE FROM secure_identity_ledger WHERE scope=? AND author=?",
+                scope,
+                &author,
+            )
+            .await;
+        }
+        Stale::SummaryBelowLedger => {
+            edit(
+                &a,
+                "UPDATE secure_identity_summary SET sequence=1 WHERE scope=? AND author=?",
+                scope,
+                &author,
+            )
+            .await;
+        }
+    }
+    let summarized = summary(&a, scope).await;
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    assert_eq!(
+        ledger(&a, scope).await,
+        canonical,
+        "open rebuilds a ledger below its history although the scope does not wait"
+    );
+    assert_eq!(
+        summary(&a, scope).await,
+        summarized,
+        "open leaves the summary as it was"
+    );
+    for mark in &summarized {
+        let [SqlValue::Blob(held), SqlValue::Integer(sequence)] = mark.as_slice() else {
+            panic!("{mark:?}");
+        };
+        assert!(
+            sequence_of(&canonical, held).is_some_and(|ledger| ledger >= *sequence),
+            "the repaired ledger covers every summarized author"
+        );
+    }
+    a.audit(scope).await.unwrap();
+    insert(&a, "after", "the repair").await;
+    drop(a);
+    let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    a.audit(scope).await.unwrap();
+    let held = titles(&a).await;
+    for row in [["n", "new"], ["m", "more"], ["after", "the repair"]] {
+        assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_repairs_a_lowered_ledger_mark_of_a_scope_that_no_longer_waits() {
+    a_restored_scope_reopens_after(Stale::Lowered).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_repairs_a_missing_ledger_mark_of_a_summarized_author() {
+    a_restored_scope_reopens_after(Stale::Missing).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_summary_below_its_ledger_mark_does_not_refuse_open() {
+    a_restored_scope_reopens_after(Stale::SummaryBelowLedger).await;
+}
+
+async fn ledger_rebuilds(replica: &Replica) -> Vec<Vec<SqlValue>> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::collect_rows(
+        inner
+            .conn
+            .query("SELECT scope FROM secure_rebuild_scopes", ())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_clears_the_ledger_of_a_queued_scope_without_a_key_and_reseeds_it_with_the_key() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &key).await;
+    follow_main(&lineage, &a).await;
+    tag(&a, "first").await;
+    tag(&a, "second").await;
+    let scope = lineage.scope("tags");
+    let canonical = ledger(&a, scope).await;
+    assert!(!canonical.is_empty());
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_rebuild_scopes VALUES(?)",
+                [encode(&scope).unwrap()],
+            )
+            .await
+            .unwrap();
+    }
+    drop(a);
+    let path = dir.path().join("a.db");
+    let a = lineage
+        .reopen_without_key(&path, &key, scope)
+        .await
+        .unwrap();
+    assert!(
+        ledger(&a, scope).await.is_empty(),
+        "a queued scope holds no ledger until its key returns"
+    );
+    assert_eq!(ledger_rebuilds(&a).await.len(), 1);
+    drop(a);
+    let a = lineage.reopen(&path, &key, 3, 3).await.unwrap();
+    assert!(ledger_rebuilds(&a).await.is_empty());
+    assert_eq!(
+        ledger(&a, scope).await,
+        canonical,
+        "the returned key reseeds the ledger from history"
+    );
+    a.audit(scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_without_a_key_keeps_the_ledger_of_a_scope_not_queued_for_a_rebuild() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &key).await;
+    follow_main(&lineage, &a).await;
+    tag(&a, "first").await;
+    tag(&a, "second").await;
+    let scope = lineage.scope("tags");
+    let canonical = ledger(&a, scope).await;
+    assert!(!canonical.is_empty());
+    drop(a);
+    let path = dir.path().join("a.db");
+    let a = lineage
+        .reopen_without_key(&path, &key, scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger(&a, scope).await,
+        canonical,
+        "nothing reseeds an unqueued scope when its key returns"
+    );
+    assert!(ledger_rebuilds(&a).await.is_empty());
+    drop(a);
+    let a = lineage.reopen(&path, &key, 3, 3).await.unwrap();
+    assert_eq!(ledger(&a, scope).await, canonical);
+    a.audit(scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn queuing_a_scope_for_a_rebuild_clears_its_ledger() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &key).await;
+    follow_main(&lineage, &a).await;
+    tag(&a, "first").await;
+    let scope = lineage.scope("tags");
+    assert!(!ledger(&a, scope).await.is_empty());
+    {
+        let mut inner = a.inner.lock(crate::replica::Class::Background).await;
+        transaction!(inner, |inner| inner.queue_ledger_rebuild(scope).await).unwrap();
+    }
+    assert!(ledger(&a, scope).await.is_empty());
+    assert_eq!(ledger_rebuilds(&a).await.len(), 1);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

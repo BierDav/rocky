@@ -50,9 +50,14 @@ fn record_exchange_outcome(
 }
 
 enum Bootstrap {
-    NotPending { first: Box<NativeSession> },
+    NotPending {
+        first: Box<NativeSession>,
+    },
     Finished,
-    Interrupted { importing: Vec<ResourceScope> },
+    Interrupted {
+        importing: Vec<ResourceScope>,
+        work: PeerWork,
+    },
 }
 
 impl Node {
@@ -148,7 +153,7 @@ impl Node {
         {
             Bootstrap::NotPending { first } => (Some(*first), Vec::new(), PeerWork::Done),
             Bootstrap::Finished => (None, Vec::new(), PeerWork::Done),
-            Bootstrap::Interrupted { importing } => (None, importing, PeerWork::Owed),
+            Bootstrap::Interrupted { importing, work } => (None, importing, work),
         };
         self.sync_state.send_replace(SyncActivityState::Syncing);
         self.follow_main_when_held().await?;
@@ -234,7 +239,7 @@ impl Node {
                 peer: (peer).to_owned(),
                 scopes: pending.len(),
             });
-        let completed = sync::bootstrap(
+        let result = sync::bootstrap(
             &self.replica,
             upstream,
             &pending,
@@ -243,19 +248,29 @@ impl Node {
             transfer,
             Some(first),
         )
-        .await
-        .ok()
-        .flatten();
-        match completed {
-            Some(completed) => {
+        .await;
+        match result {
+            Ok(Some(completed)) => {
                 self.finish_bootstrap(peer, &completed).await?;
                 Ok(Bootstrap::Finished)
             }
-            None => Ok(Bootstrap::Interrupted {
+            Ok(None) => Ok(Bootstrap::Interrupted {
                 importing: match file.load().await? {
                     Some(intent) => self.bootstrap_pending(&intent).await?,
                     None => Vec::new(),
                 },
+                work: if transfer.failed.is_empty() && !transfer.unfinished.is_empty() {
+                    PeerWork::Continues
+                } else {
+                    PeerWork::Owed
+                },
+            }),
+            Err(_) => Ok(Bootstrap::Interrupted {
+                importing: match file.load().await? {
+                    Some(intent) => self.bootstrap_pending(&intent).await?,
+                    None => Vec::new(),
+                },
+                work: PeerWork::Owed,
             }),
         }
     }

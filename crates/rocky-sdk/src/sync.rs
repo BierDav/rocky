@@ -97,6 +97,7 @@ pub(crate) struct Transfer {
     pub refused: Vec<ResourceScope>,
     pub held: Vec<ResourceScope>,
     pub waiting: Vec<ResourceScope>,
+    pub unfinished: Vec<ResourceScope>,
     pub failed: Vec<ResourceScope>,
     pub denied: Vec<ResourceScope>,
 }
@@ -104,6 +105,9 @@ impl Transfer {
     pub fn extend(&mut self, other: Self) {
         for scope in other.failed {
             self.fail(scope);
+        }
+        for scope in other.unfinished {
+            self.unfinished(scope);
         }
         for (scope, moved) in other.scopes {
             self.add(scope, moved);
@@ -139,6 +143,11 @@ impl Transfer {
     fn fail(&mut self, scope: ResourceScope) {
         if !self.failed.contains(&scope) {
             self.failed.push(scope);
+        }
+    }
+    fn unfinished(&mut self, scope: ResourceScope) {
+        if !self.unfinished.contains(&scope) {
+            self.unfinished.push(scope);
         }
     }
     fn refuse(&mut self, scopes: &[ResourceScope]) {
@@ -414,7 +423,11 @@ pub(crate) async fn bootstrap(
             transfer.extend(moved);
             settled?;
             if let Err(error) = imported {
-                transfer.request_failed(scope, &error);
+                if error.is::<Unfinished>() {
+                    transfer.unfinished(scope);
+                } else {
+                    transfer.request_failed(scope, &error);
+                }
             }
         }
         schedule.complete(index, ok);
@@ -616,6 +629,7 @@ async fn rows(
                     return Err(error);
                 }
                 if error.is::<Unfinished>() {
+                    transfer.unfinished(scope);
                     remaining = Remaining::SessionBudget;
                 } else {
                     transfer.request_failed(scope, &error);

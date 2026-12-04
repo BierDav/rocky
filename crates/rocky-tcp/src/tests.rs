@@ -789,6 +789,138 @@ mod websocket {
         Ok(())
     }
 
+    async fn trusting(ca: &PrivateCa) -> Result<Arc<dyn Transport>, Failure> {
+        Ok(Options::dialer()
+            .root_certificates([ca.root.clone()])
+            .start()
+            .await?
+            .transport())
+    }
+
+    #[tokio::test]
+    async fn a_link_stream_its_acceptor_drops_still_closes_the_websocket_with_a_handshake()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let port = attachment.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (client, upgraded) = tokio::io::duplex(1 << 16);
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let mut client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        framing::write(
+            &mut client,
+            &rocky_credentials::encode(&Hello {
+                version: VERSION,
+                protocol: Wire::Link,
+                scope: Some(scope(1)),
+            })?,
+        )
+        .await?;
+        let reply: Accepted = rocky_credentials::decode_bounded(
+            &framing::read_bounded(&mut client, MAX_HEADER).await?,
+            MAX_HEADER,
+        )?;
+        assert_eq!(reply.result, Ok(()));
+        admitted.await??;
+        let Some(Incoming::Stream(Protocol::Link, inbound)) = port.accept().await else {
+            return Err("expected a link stream".into());
+        };
+        drop(inbound);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.map_err(|error| {
+            format!("a dropped link stream closes with a handshake instead of a reset: {error}")
+        })?;
+        assert!(rest.is_empty());
+        attachment.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wss_session_its_dialer_drops_still_closes_with_a_handshake() -> Result<(), Failure> {
+        let ca = private_ca()?;
+        let server = Attachment::external("wss://localhost");
+        let port = server.transport();
+        port.listen(Some(scope(1)), true)?;
+        let route = serve_wss(&server, &ca).await?;
+        let session = trusting(&ca).await?.session(&[route], scope(1)).await?;
+        let Some(Incoming::Stream(Protocol::Link, mut inbound)) = port.accept().await else {
+            return Err("expected a link stream".into());
+        };
+        drop(session);
+        let mut rest = Vec::new();
+        inbound.read_to_end(&mut rest).await.map_err(|error| {
+            format!("a dropped session closes with a handshake instead of a reset: {error}")
+        })?;
+        assert!(rest.is_empty());
+        server.close().await;
+        Ok(())
+    }
+
+    async fn serve_one_recorded_wss(
+        attachment: &Attachment,
+        ca: &PrivateCa,
+    ) -> Result<
+        (
+            String,
+            Arc<std::sync::Mutex<Vec<u8>>>,
+            tokio::task::JoinHandle<Result<(), Failure>>,
+        ),
+        Failure,
+    > {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let route = format!("wss://localhost:{}", listener.local_addr()?.port());
+        let acceptor = tokio_rustls::TlsAcceptor::from(ca.server.clone());
+        let shared = attachment.0.clone();
+        let read = Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let recording = Arc::clone(&read);
+        let served = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let tls = Recorded {
+                inner: acceptor.accept(tcp).await?,
+                read: Arc::clone(&recording),
+            };
+            let socket = tokio_tungstenite::accept_async(tls).await?;
+            recording
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            platform::admit(shared, super::super::websocket::Io::new_for_tests(socket)).await
+        });
+        Ok((route, read, served))
+    }
+
+    #[tokio::test]
+    async fn a_wss_rpc_its_caller_abandons_still_closes_with_a_handshake() -> Result<(), Failure> {
+        let ca = private_ca()?;
+        let server = Attachment::external("wss://localhost");
+        let port = server.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (route, server_read, served) = serve_one_recorded_wss(&server, &ca).await?;
+        let caller = trusting(&ca).await?;
+        let calling =
+            tokio::spawn(async move { caller.request(&[route], scope(1), b"ping").await });
+        let Some(Incoming::Request(request)) = port.accept().await else {
+            return Err("expected a request".into());
+        };
+        calling.abort();
+        assert!(calling.await.is_err_and(|ended| ended.is_cancelled()));
+        let _ = request.respond(b"too late".to_vec()).await;
+        let _ = served.await?;
+        let read = server_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            client_opcodes(&read).last(),
+            Some(&0x8),
+            "a caller that gives up on its RPC sends a Close instead of resetting"
+        );
+        server.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_root_certificate_that_does_not_parse_fails_start() {
         let started = Options::dialer()

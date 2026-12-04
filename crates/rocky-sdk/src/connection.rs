@@ -445,6 +445,11 @@ async fn first_page(pending: Result<Pending, Failure>) -> Result<(Pending, Page)
     let page = pending.page().await?;
     Ok((pending, page))
 }
+fn lack_a_line_node(blockers: &[rocky_core::Blocker]) -> bool {
+    blockers
+        .iter()
+        .any(|blocker| matches!(blocker.kind, rocky_core::BlockerKind::LineNode { .. }))
+}
 fn preempted(error: &Failure) -> bool {
     matches!(
         error.downcast_ref::<Error>(),
@@ -629,13 +634,19 @@ impl State {
     }
     async fn begun(&mut self) -> Result<(), Failure> {
         if let Some(mode) = self.begin.take() {
-            self.sql()
-                .await?
-                .run(&format!("BEGIN {mode}"), Vec::new())
-                .await?;
+            let begin = format!("BEGIN {mode}");
+            self.sql().await?.run(&begin, Vec::new()).await?;
+            if self.sql().await?.holds_a_line_without_its_node().await {
+                self.sql().await?.run("ROLLBACK", Vec::new()).await?;
+                self.rebind_line_node().await;
+                self.sql().await?.run(&begin, Vec::new()).await?;
+            }
             self.open = true;
         }
         Ok(())
+    }
+    async fn rebind_line_node(&self) {
+        Box::pin(self.node.signed(self.node.try_ensure_tip_node())).await;
     }
 
     async fn next_id(&mut self, table: &str, values: &[SqlValue]) -> Result<Pending, Failure> {
@@ -686,6 +697,8 @@ impl State {
         }
         self.begun().await?;
         let ending = matches!(control, Control::Commit | Control::Rollback);
+        let autocommit = (!self.open && control == Control::Statement).then(|| params.clone());
+        let opens = !self.open && matches!(control, Control::Savepoint(_));
         if matches!(control, Control::Savepoint(_)) {
             self.open = true;
         }
@@ -693,6 +706,21 @@ impl State {
         let ran = match (&control, handle) {
             (Control::Commit, Some(handle)) => self.sql().await?.commit(handle).await,
             _ => self.sql().await?.run(sql, params).await,
+        };
+        let ran = match (ran, autocommit) {
+            (Err(Error::Blocked(blockers)), Some(params)) if lack_a_line_node(&blockers) => {
+                self.rebind_line_node().await;
+                self.sql().await?.run(sql, params).await
+            }
+            (ran, _) => ran,
+        };
+        let ran = match ran {
+            Ok(_) if opens && self.sql().await?.holds_a_line_without_its_node().await => {
+                self.sql().await?.run("ROLLBACK", Vec::new()).await?;
+                self.rebind_line_node().await;
+                self.sql().await?.run(sql, Vec::new()).await
+            }
+            ran => ran,
         };
         let session_may_have_ended =
             ending || ran.is_err() || matches!(control, Control::Release(_));

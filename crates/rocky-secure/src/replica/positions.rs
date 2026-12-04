@@ -557,6 +557,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn accounted_positions(
         &self,
         domain: Scope,
+        close: bool,
     ) -> Result<BTreeMap<WriterId, Runs>, Error> {
         let custody = self.custody_scopes(now()?)?;
         let scopes = self.readiness_scopes(domain).await?;
@@ -566,7 +567,7 @@ impl<A: RowApplication> Inner<A> {
         for range in self.position_ranges(domain).await?.iter() {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
-            if self.awaits_application(range, &ready) {
+            if !close && self.awaits_application(range, &ready) {
                 continue;
             }
             if range.kind == 2 && custody.contains(&scope) {

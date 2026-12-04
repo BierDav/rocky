@@ -1,6 +1,6 @@
 use super::*;
 use crate::tip_schemas::Record;
-use rocky_core::Commitment;
+use rocky_core::{Commitment, SchemaFollowWait};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -183,21 +183,45 @@ impl Node {
 }
 
 impl Node {
+    async fn followable(
+        &self,
+        pending: &rocky_secure::PendingSchema,
+    ) -> Result<Result<Record, SchemaFollowWait>, Failure> {
+        let missing = self.replica.missing_live_schemas().await?;
+        if !missing.is_empty() {
+            return Ok(Err(SchemaFollowWait::MissingSchemas {
+                manifests: missing
+                    .iter()
+                    .map(|manifest| HEXLOWER.encode(manifest))
+                    .collect(),
+            }));
+        }
+        let Some(bytes) = self.replica.tip_schema(pending.manifest).await? else {
+            return Ok(Err(SchemaFollowWait::MissingRecord));
+        };
+        let record = Record::parse(&bytes)?;
+        if record.engine != rocky_core::EngineIdentity::current() {
+            return Ok(Err(SchemaFollowWait::EngineUpgrade));
+        }
+        Ok(Ok(record))
+    }
+    pub(crate) async fn schema_follow_wait(
+        &self,
+        pending: &rocky_secure::PendingSchema,
+    ) -> Result<SchemaFollowWait, Failure> {
+        Ok(self
+            .followable(pending)
+            .await?
+            .err()
+            .unwrap_or(SchemaFollowWait::Ready))
+    }
     pub(super) async fn follow_schema(&self) -> Result<bool, Failure> {
         let Some(pending) = self.replica.pending_schema().await? else {
             return Ok(false);
         };
-        if !self.replica.missing_live_schemas().await?.is_empty() {
-            return Ok(false);
-        }
-        let Some(bytes) = self.replica.tip_schema(pending.manifest).await? else {
+        let Ok(record) = self.followable(&pending).await? else {
             return Ok(false);
         };
-        let record = Record::parse(&bytes)?;
-        let awaits_engine_upgrade = record.engine != rocky_core::EngineIdentity::current();
-        if awaits_engine_upgrade {
-            return Ok(false);
-        }
         let mut settings = self.settings.lock().await;
         let domain = record.domain(&settings, pending.manifest)?;
         let mut intent = (**settings).clone();

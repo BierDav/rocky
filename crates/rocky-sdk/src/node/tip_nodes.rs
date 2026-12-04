@@ -90,11 +90,23 @@ impl Node {
         let Some((scope, _)) = self.replica.followed_bookmark().await else {
             return Ok(());
         };
-        let lines: Vec<String> = self
+        let roots = match self
             .replica
             .tip_graph(scope)
             .await?
-            .author_line_roots(self.replica.followed_tip().await)?
+            .author_line_roots(self.replica.followed_tip().await)
+        {
+            Ok(roots) => roots,
+            Err(error) => {
+                return Err(match self.replica.pending_schema().await? {
+                    Some(pending) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow {
+                        wait: self.schema_follow_wait(&pending).await?,
+                    }),
+                    None => error.into(),
+                });
+            }
+        };
+        let lines: Vec<String> = roots
             .into_iter()
             .map(|root| HEXLOWER.encode(&root.0))
             .collect();

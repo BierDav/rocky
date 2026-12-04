@@ -129,12 +129,14 @@ pub enum BlockerKind {
 #[non_exhaustive]
 pub enum LineNodeFailure {
     MembershipLimit,
+    AwaitsSchemaFollow { wait: SchemaFollowWait },
     Failed { error: String },
 }
 impl LineNodeFailure {
     pub fn clears_by(&self) -> ClearsBy {
         match self {
             Self::MembershipLimit => ClearsBy::Application,
+            Self::AwaitsSchemaFollow { wait } => wait.clears_by(),
             Self::Failed { .. } => ClearsBy::LocalWork,
         }
     }
@@ -145,11 +147,47 @@ impl fmt::Display for LineNodeFailure {
             Self::MembershipLimit => f.write_str(
                 "identity membership limit reached; unlink a device of this identity to free a place",
             ),
+            Self::AwaitsSchemaFollow { wait } => {
+                write!(f, "the followed tip waits for a published schema switch: {wait}")
+            }
             Self::Failed { error } => f.write_str(error),
         }
     }
 }
 impl std::error::Error for LineNodeFailure {}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SchemaFollowWait {
+    MissingSchemas { manifests: Vec<String> },
+    MissingRecord,
+    EngineUpgrade,
+    Ready,
+}
+impl SchemaFollowWait {
+    pub fn clears_by(&self) -> ClearsBy {
+        match self {
+            Self::MissingSchemas { .. } | Self::MissingRecord => ClearsBy::AnyPeer,
+            Self::EngineUpgrade => ClearsBy::Application,
+            Self::Ready => ClearsBy::LocalWork,
+        }
+    }
+}
+impl fmt::Display for SchemaFollowWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingSchemas { manifests } => write!(
+                f,
+                "schemas {} on the way to it are not fetched from a peer yet",
+                manifests.join(", ")
+            ),
+            Self::MissingRecord => f.write_str("its schema record is not fetched from a peer yet"),
+            Self::EngineUpgrade => f.write_str("it needs a newer Rocky; upgrade the application"),
+            Self::Ready => f.write_str("its inputs are here; the next sync switches"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

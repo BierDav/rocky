@@ -88,8 +88,8 @@ pub enum ErrorKind {
     /// This copy is older than what peers have seen from it, as after restoring a backup; it reads
     /// and syncs but refuses writes, so re-invite it as a new device.
     StoreSuperseded,
-    /// This device's copy contradicts its own history and cannot open; a retry does not clear it,
-    /// so move the directory aside and join again as a new device.
+    /// This device's copy contradicts its own history and this Rocky version cannot open it; keep
+    /// the directory, since a later release may open it and rejoining loses writes not yet synced.
     ReplicaDiverged,
     /// A store-only configuration was asked for something it cannot do.
     StoreOnly(crate::StoreOnlyRefusal),

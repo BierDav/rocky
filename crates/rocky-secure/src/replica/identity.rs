@@ -769,7 +769,13 @@ impl<A: RowApplication> Inner<A> {
             let stored = self.ledger_marks(scope).await?;
             let recomputed = self.verified_ledger(scope, *id, &stored, marks).await?;
             let history = recomputed.clone().into_marks();
-            if differing_author(&stored, &history).is_some() && covered_by(&stored, &history) {
+            if stored != history && covered_by(&stored, &history) {
+                tracing::warn!(
+                    scope = id,
+                    stored = stored.len(),
+                    recomputed = history.len(),
+                    "open raised an identity ledger that fell behind its history"
+                );
                 self.replace_ledger(scope, recomputed.clone()).await?;
             }
             rebuilt.insert(*id, recomputed);

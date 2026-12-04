@@ -3,6 +3,7 @@ mod bootstrap_intent;
 mod line_nodes;
 mod linking;
 mod listing;
+mod registry_heads;
 mod retention;
 mod state_advice;
 mod status;

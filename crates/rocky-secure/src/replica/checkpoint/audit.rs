@@ -16,7 +16,7 @@ impl std::fmt::Display for ReplicaDiverged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "this device's copy contradicts its own history and cannot open ({}); move its directory aside and join again as a new device",
+            "this device's copy contradicts its own history and cannot open ({}); keep its directory for a later release, or join again as a new device and lose its unsynced writes",
             self.reason
         )
     }

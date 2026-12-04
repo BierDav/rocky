@@ -734,8 +734,9 @@ what clears it (`ClearsBy`); a read of such data fails with `ErrorKind::Blocked
 Copying a closed database directory is a valid backup. A restored copy that
 peers have moved past reads and syncs but refuses to write with
 `StoreSuperseded`; invite it again as a new device. A copy that contradicts its
-own history, such as a damaged or hand-edited file, refuses to open with
-`ReplicaDiverged`; move its directory aside and join again as a new device.
+own history refuses to open with `ReplicaDiverged`. Keep that directory: a later
+Rocky release may open it, while joining again as a new device loses the writes
+it had not synced yet.
 
 ## Errors
 
@@ -814,9 +815,10 @@ Other kinds an application meets:
   an admin device must publish it first, or this device sync with one that has;
   until then every read and write is refused before it runs, while `status` and
   sync keep working.
-- `ReplicaDiverged`: the device's copy contradicts its own history and does
-  not open; a retry does not clear it. Move the directory aside and join again
-  as a new device.
+- `ReplicaDiverged`: the device's copy contradicts its own history and this
+  version does not open it; a retry does not clear it. Keep the directory, since
+  a later release may open it, and join again as a new device only when its
+  unsynced writes can be lost.
 - `MigrationFailed { version, step }`: a migration step failed and its version
   was withdrawn; a retry does not clear it.
 - `Sql { code, message, unsupported }`: SQLite refused the statement, or

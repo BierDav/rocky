@@ -1908,3 +1908,31 @@ async fn restored_begin_survives_failures() -> Result<(), Failure> {
     })
     .await
 }
+
+#[tokio::test]
+async fn an_automatic_retry_pass_with_nothing_due_still_follows_a_ready_schema_switch()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(retry_only_follow())
+        .await
+}
+async fn retry_only_follow() -> Result<(), Failure> {
+    let PublishedSwitch { race, _publisher } = park_a_published_switch().await?;
+    race.loser.remove_peer(race.winner_peer).await?;
+    race.loser
+        .schema_acquisition
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retry
+        .failed();
+    assert!(race.loser.no_retry_is_due().await);
+    let transport = race.loser.current().ok_or("service")?.transport.clone();
+    race.loser
+        .reconciliation_pass(Some(&*transport), true, true)
+        .await?;
+    assert!(
+        race.loser.replica.pending_schema().await?.is_none(),
+        "an automatic retry pass with nothing due still follows a ready switch"
+    );
+    Ok(())
+}

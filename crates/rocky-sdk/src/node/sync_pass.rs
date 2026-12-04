@@ -130,6 +130,7 @@ impl Node {
             return Ok(outcome);
         }
         if automatic && retry_only && self.no_retry_is_due().await {
+            self.follow_and_settle().await?;
             return Ok(self.unchanged_outcome());
         }
         let _activity = SyncActivity(self.sync_state.clone());
@@ -152,9 +153,7 @@ impl Node {
         let initial = self.initial_repair(&dialed, &settings).await?;
         let targets = self.select_targets(dialed, &initial, automatic, retry_only, report);
         if targets.is_empty() {
-            if self.follow_schema().await? {
-                self.settle_tips().await?;
-            }
+            self.follow_and_settle().await?;
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
@@ -207,7 +206,7 @@ impl Node {
         }
         Ok(ControlFlow::Continue(()))
     }
-    async fn no_retry_is_due(&self) -> bool {
+    pub(super) async fn no_retry_is_due(&self) -> bool {
         let every_peer_waits = {
             let targets = self.dialed(&*self.settings.lock().await, true);
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -228,6 +227,12 @@ impl Node {
                 .unwrap_or_else(PoisonError::into_inner)
                 .retry
                 .ready()
+    }
+    async fn follow_and_settle(&self) -> Result<(), Failure> {
+        if self.follow_schema().await? {
+            self.settle_tips().await?;
+        }
+        Ok(())
     }
     async fn settle_tips(&self) -> Result<(), Failure> {
         self.check_fault(crate::database::fault::Stage::TipsSettled)?;

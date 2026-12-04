@@ -10,6 +10,21 @@ pub(super) struct Acquisition {
     pairs: BTreeMap<(Commitment, PublicKey), crate::scheduling::Retry>,
 }
 
+#[derive(Default)]
+pub(super) struct FollowWaits {
+    current: Option<(rocky_core::TipId, Commitment, SchemaFollowWait)>,
+    #[cfg(test)]
+    pub(super) computed: usize,
+}
+impl FollowWaits {
+    fn of(&self, pending: &rocky_secure::PendingSchema) -> Option<SchemaFollowWait> {
+        self.current
+            .as_ref()
+            .filter(|(tip, manifest, _)| *tip == pending.tip && *manifest == pending.manifest)
+            .map(|(_, _, wait)| wait.clone())
+    }
+}
+
 impl Node {
     pub(super) async fn acquire_schemas(&self, transport: &dyn Transport) -> Result<bool, Failure> {
         let Ok(_active) = self.schema_fetch.try_lock() else {
@@ -178,12 +193,46 @@ impl Node {
         } else {
             state.retry.failed();
         }
+        drop(state);
+        if learned {
+            self.forget_follow_wait();
+        }
         Ok(learned)
     }
 }
 
 impl Node {
     async fn followable(
+        &self,
+        pending: &rocky_secure::PendingSchema,
+    ) -> Result<Result<Record, SchemaFollowWait>, Failure> {
+        let followable = self.read_followable(pending).await?;
+        let mut waits = self
+            .follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        {
+            waits.computed += 1;
+        }
+        waits.current = Some((
+            pending.tip,
+            pending.manifest,
+            followable
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or(SchemaFollowWait::Ready),
+        ));
+        Ok(followable)
+    }
+    pub(super) fn forget_follow_wait(&self) {
+        self.follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current = None;
+    }
+    async fn read_followable(
         &self,
         pending: &rocky_secure::PendingSchema,
     ) -> Result<Result<Record, SchemaFollowWait>, Failure> {
@@ -216,6 +265,14 @@ impl Node {
         &self,
         pending: &rocky_secure::PendingSchema,
     ) -> Result<SchemaFollowWait, Failure> {
+        let remembered = self
+            .follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .of(pending);
+        if let Some(wait) = remembered {
+            return Ok(wait);
+        }
         Ok(self
             .followable(pending)
             .await?

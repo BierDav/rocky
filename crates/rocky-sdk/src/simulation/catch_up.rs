@@ -13,8 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tally::Tally;
-pub(super) use tally::{Counts, Exchanges, Phase, Tallied, Walls, error_kind};
+use tally::{Counts, Phase, Tallied, Tally, Walls, error_kind};
 use tracing_subscriber::layer::SubscriberExt;
 
 const STEP: Duration = Duration::from_millis(1);

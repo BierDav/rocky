@@ -180,6 +180,9 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn derive_readiness(&self, domain: Scope) -> Result<DomainReadiness, Error> {
         let mut readiness = DomainReadiness::default();
+        if !self.device_credential_valid(now()?) {
+            return Ok(readiness);
+        }
         if self.graphs.contains_key(&domain) {
             for (scope, id) in self.domain_scopes(domain).await? {
                 if let Some(staging) = self.staging(id).await?
@@ -398,7 +401,9 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let time = now()?;
         let device_valid = self.device_credential_valid(time);
+        let stage_has_another_writer = self.stage_has_another_writer().await?;
         if device_valid
+            && !stage_has_another_writer
             && let Some(author) = &self.node_author
             && self.valid_node_credential(&author.credentials, author.key.public_key(), time)
         {
@@ -406,6 +411,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let can_mint = (self.needs_line_node(time)
             || (device_valid && self.workspace.followed.is_none() && self.node_author.is_none()))
+            && !stage_has_another_writer
             && !self.publication_in_flight().await?;
         let (failure, clears_by) = if can_mint {
             let failure = self.line_node_failure.clone();
@@ -565,7 +571,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     async fn finalization_blocker(&self, domain: Scope) -> Result<Option<Blocker>, Error> {
-        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
+        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain)
+            || !self.device_credential_valid(now()?)
+        {
             return Ok(None);
         }
         Ok(self.finalization_waits(domain).await?.map(|reason| {

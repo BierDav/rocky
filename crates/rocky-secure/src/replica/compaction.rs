@@ -543,12 +543,7 @@ impl<A: RowApplication> Inner<A> {
                     .collect(),
             ),
         };
-        let time = now()?;
-        let held_scopes = if self.device_credential_valid(time) {
-            self.custody_scopes(time)?
-        } else {
-            BTreeSet::new()
-        };
+        let held_scopes = self.custody_scopes(now()?)?;
         let (held, last) = self.held_positions(domain, &open, &held_scopes).await?;
         for (scope, id) in &open {
             let previous = if unverified.contains(scope) {

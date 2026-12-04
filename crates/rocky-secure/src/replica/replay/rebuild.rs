@@ -1303,6 +1303,9 @@ impl<A: RowApplication> Inner<A> {
         }
         self.redo_recorded(redo, time, Some(&recorded), publish_outcomes)
             .await?;
+        for (id, scope) in &scopes {
+            self.reseed_ledger(*scope, *id).await?;
+        }
         for (id, bound) in bounds {
             self.seal_replayed(id, bound).await?;
         }

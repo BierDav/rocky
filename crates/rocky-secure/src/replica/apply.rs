@@ -448,18 +448,21 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         payload: &RowPayload,
     ) -> Result<(), Error> {
-        for birth in self.payload_birth_marks(frame, payload)? {
+        let births = self.payload_birth_marks(frame, payload)?;
+        for birth in &births {
             let raise = if birth.carried {
                 identity::Raise::Carried
             } else {
                 identity::Raise::Own
             };
             self.put_identity_mark(scope, &birth.mark, raise).await?;
-            if !birth.carried {
-                self.fold_ledger(scope, &birth.mark).await?;
-            }
         }
-        Ok(())
+        let own: Vec<_> = births
+            .into_iter()
+            .filter(|birth| !birth.carried)
+            .map(|birth| birth.mark)
+            .collect();
+        self.raise_ledger(scope, &own).await
     }
     pub(super) async fn write_materialized(
         &self,

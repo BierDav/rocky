@@ -254,6 +254,35 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("pulled seal".into())),
         }
     }
+    async fn retire_wanted_seal(&self, domain: Scope, behind: Commitment) -> Result<(), Error> {
+        let domain_blob = encode(&domain)?;
+        self.conn
+            .execute(
+                "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=?",
+                [domain_blob.clone(), behind.to_vec()],
+            )
+            .await?;
+        let followed = self
+            .workspace
+            .followed
+            .as_ref()
+            .is_some_and(|(followed, _)| *followed == domain);
+        if followed
+            && let Some(current) = crate::replica::held_seals::bookmark_seal(
+                self.graph_for(domain)?,
+                self.workspace.tip,
+            )?
+            && current != behind
+        {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?)",
+                    [domain_blob, current.to_vec()],
+                )
+                .await?;
+        }
+        Ok(())
+    }
     pub(in crate::replica) async fn drop_pulled(&self, id: i64) -> Result<(), Error> {
         for table in std::iter::once("secure_pulled").chain(KEPT.iter().map(|(_, kept)| *kept)) {
             self.conn
@@ -379,6 +408,17 @@ impl<A: RowApplication> Inner<A> {
             Ok(()) => {}
             Err(error) if refusal(&error) => {
                 self.drop_pulled(id).await?;
+                return Ok(PulledInstall::Refused);
+            }
+            Err(error) => return Err(error),
+        }
+        match self.check_frontier(id, &signed).await {
+            Ok(()) => {}
+            Err(error) if refusal(&error) => {
+                self.drop_pulled(id).await?;
+                if let Some(seal) = signed.statement.seal {
+                    self.retire_wanted_seal(scope.domain, seal).await?;
+                }
                 return Ok(PulledInstall::Refused);
             }
             Err(error) => return Err(error),

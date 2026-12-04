@@ -353,3 +353,122 @@ async fn a_signed_empty_base_carries_its_retired_marks() {
     assert!(titles(&j).await.is_empty());
     j.audit(scope).await.unwrap();
 }
+
+async fn reopened(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey) -> Replica {
+    lineage
+        .reopen(&dir.path().join(format!("{name}.db")), key, 3, 3)
+        .await
+        .unwrap()
+}
+
+async fn deliver_ignoring_failures(
+    lineage: &Lineage,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) {
+    target
+        .receive_tip_statements(&source.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    let credentials = lineage.credentials(3, key);
+    source
+        .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
+        .await
+        .unwrap();
+    let page = source
+        .range_page(
+            key.public_key(),
+            &credentials,
+            &target.frontier(scope).await.unwrap(),
+            None,
+            MAX_SECURE_FRAME,
+        )
+        .await
+        .unwrap();
+    assert!(page.next.is_none());
+    let _interrupted_receive_leaves_nothing_behind = target.receive_all(page.frames).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_replayed_scope_on_a_pruned_base_rewinds_and_rebuilds_into_a_ledger_that_reopens() {
+    let lineage = Lineage::pinned(231);
+    let dir = Scratch::new().await;
+    let keys = [232, 233].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let scope = lineage.scope("items");
+    follow_main(&lineage, &a).await;
+    sync(&lineage, &a, &b, &keys[1]).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    a.set_retention_policy(
+        scope,
+        crate::RetentionPolicy {
+            required: BTreeSet::from([rocky_credentials::PeerId::of(keys[1].public_key())]),
+            behind: BTreeSet::new(),
+            copies: 1,
+            window: 0,
+        },
+    )
+    .await
+    .unwrap();
+    insert(&a, "x", "kept").await;
+    churn(&a, RIVAL_CHURN, "c").await;
+    insert(&a, "w", "kept").await;
+    seal(&lineage, &a).await;
+    sync(&lineage, &a, &b, &keys[1]).await;
+    a.acknowledge_frontier(
+        keys[1].public_key(),
+        &lineage.credentials(3, &keys[1]),
+        &b.frontier(scope).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert!(report.pruned > 0);
+    assert!(
+        scalar(
+            &a,
+            "SELECT count(*) FROM secure_replayed r WHERE r.sealed=1 AND r.births IS NOT NULL AND NOT EXISTS(SELECT 1 FROM secure_applied p WHERE p.hash=r.hash AND p.position>(SELECT MAX(c.position) FROM secure_checkpoints c WHERE c.scope=r.scope))"
+        )
+        .await
+            > 0,
+        "a sealed birth below the base outlives the pruned operations"
+    );
+    insert(&b, "early", "from b").await;
+    insert(&a, "late", "from a").await;
+    churn(&a, 2, "d").await;
+    a.arm_crash(Some(crate::CrashPoint::Rewind)).await;
+    deliver_ignoring_failures(&lineage, &b, &a, &keys[0], scope).await;
+    assert_eq!(
+        a.crashed().await,
+        Some(crate::CrashPoint::Rewind),
+        "b's earlier birth rewinds a's later frames"
+    );
+    drop(a);
+    let a = reopened(&lineage, &dir, "a", &keys[0]).await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    a.audit(scope).await.unwrap();
+    drop(a);
+    let a = reopened(&lineage, &dir, "a", &keys[0]).await;
+    a.audit(scope).await.unwrap();
+    insert(&a, "y", "rivalled").await;
+    let sealed = rivalled_seal(&lineage, &a).await;
+    let (winner, statements) = rival(&lineage, &sealed);
+    a.receive_tip_statements(&statements).await.unwrap();
+    assert_eq!(a.followed_tip().await, winner.successor().unwrap().unwrap());
+    a.audit(scope).await.unwrap();
+    drop(a);
+    let a = reopened(&lineage, &dir, "a", &keys[0]).await;
+    a.audit(scope).await.unwrap();
+    let held = titles(&a).await;
+    for row in [
+        ["early", "from b"],
+        ["late", "from a"],
+        ["x", "kept"],
+        ["y", "rivalled"],
+    ] {
+        assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
+    }
+}

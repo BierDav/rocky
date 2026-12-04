@@ -1936,3 +1936,41 @@ async fn retry_only_follow() -> Result<(), Failure> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_failed_schema_fetch_outranks_a_failed_follow() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(acquire_error_before_follow())
+        .await
+}
+async fn acquire_error_before_follow() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemasAcquired)?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemaFollow)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("both injected stops fail the pass");
+    assert!(
+        error.to_string().contains("SchemasAcquired"),
+        "the pass reports the schema fetch error before the follow error: {error}"
+    );
+    assert!(stopped_at(
+        &race.loser,
+        crate::database::fault::Stage::SchemaFollow
+    )?);
+
+    stop_at(&race.loser, crate::database::fault::Stage::SyncReconciled)?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemasAcquired)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("both injected stops fail the pass");
+    assert!(
+        error.to_string().contains("SyncReconciled"),
+        "the pass reports the reconcile error before the schema fetch error: {error}"
+    );
+    assert!(stopped_at(
+        &race.loser,
+        crate::database::fault::Stage::SchemasAcquired
+    )?);
+    Ok(())
+}

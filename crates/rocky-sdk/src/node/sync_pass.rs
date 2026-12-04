@@ -173,7 +173,10 @@ impl Node {
                 self.check_fault(crate::database::fault::Stage::SyncReconciled)?;
                 Ok(progress)
             });
-        let catalog_changed = self.acquire_schemas(transport).await;
+        let catalog_changed = self.acquire_schemas(transport).await.and_then(|changed| {
+            self.check_fault(crate::database::fault::Stage::SchemasAcquired)?;
+            Ok(changed)
+        });
         let schema_changed = self.follow_schema().await;
         let settled = if matches!(schema_changed, Ok(true))
             || (progress.is_ok() && catalog_changed.is_ok() && schema_changed.is_ok())
@@ -235,10 +238,10 @@ impl Node {
         Ok(())
     }
     async fn settle_tips(&self) -> Result<(), Failure> {
-        self.check_fault(crate::database::fault::Stage::TipsSettled)?;
         self.finalize_seals().await;
         self.close_migrations().await?;
-        self.base_removal().await
+        self.base_removal().await?;
+        self.check_fault(crate::database::fault::Stage::TipsSettled)
     }
     fn unchanged_outcome(&self) -> PassOutcome {
         PassOutcome::new(

@@ -10,6 +10,7 @@ pub(crate) enum Stage {
     RevocationBegun,
     LineNodeRebound,
     SyncReconciled,
+    SchemasAcquired,
     SchemaFollow,
     TipsSettled,
     FollowWait,

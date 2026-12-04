@@ -1855,3 +1855,38 @@ async fn failed_wait_keeps_losing_seal() -> Result<(), Failure> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_restored_begin_survives_a_second_failed_begin() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(restored_begin_survives_failures())
+        .await
+}
+async fn restored_begin_survives_failures() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    stop_at(&race.loser, crate::database::fault::Stage::LineNodeRebound)?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.begin().await?;
+        writer
+            .insert("kept")
+            .await
+            .expect_err("the injected stop fails the BEGIN after the rebind");
+        stop_at(&race.loser, crate::database::fault::Stage::DeferredBegin)?;
+        writer
+            .insert("kept")
+            .await
+            .expect_err("the injected stop fails the next BEGIN too");
+        writer.insert("kept").await?;
+        writer
+            .execute("ROLLBACK", Vec::new())
+            .await
+            .map_err(|error| format!("the client's BEGIN survives every failed BEGIN: {error}"))?;
+        writer
+            .insert("kept")
+            .await
+            .map_err(|error| format!("the rolled back row is gone, so its key is free: {error}"))?;
+        Ok::<_, Failure>(())
+    })
+    .await
+}

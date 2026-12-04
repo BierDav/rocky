@@ -1074,7 +1074,10 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             self.line_nodes.insert(bound_root, author.clone());
         }
-        if selected.is_some() {
+        let time = now()?;
+        if selected.as_ref().is_some_and(|author| {
+            self.valid_node_credential(&author.credentials, author.key.public_key(), time)
+        }) {
             self.line_node_failure = None;
         }
         self.node_author = selected;
@@ -2029,6 +2032,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .followed
             .as_ref()
             .ok_or_else(|| denied("follow a bookmark first"))?;
+        if inner
+            .node_author
+            .as_ref()
+            .is_some_and(|author| author.key.public_key() != node.key.public_key())
+            && inner.publication_in_flight().await?
+        {
+            return Err(denied(
+                "a publication needs one writer across its bundles, so a replacement cannot finish it",
+            ));
+        }
         if !inner
             .node_continues(*scope, inner.workspace.tip, node.key.public_key())
             .await?

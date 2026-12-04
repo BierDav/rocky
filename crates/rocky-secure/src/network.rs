@@ -515,7 +515,7 @@ impl NativeSession {
             )));
         }
         let length = frame.len();
-        tracing::trace!(name: "sent", parent: &self.span, family, bytes = length, serving = self.serving);
+        tracing::trace!(name: "sent", family, bytes = length, serving = self.serving);
         if let SessionIo::Channel(io) = &self.stream
             && io.publication.is_some()
         {

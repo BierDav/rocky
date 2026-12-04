@@ -90,7 +90,12 @@ struct UnlockedWork {
 }
 
 impl<A: RowApplication> Inner<A> {
-    fn recompaction(&self, domain: Scope, seal: Commitment) -> Result<Recompaction, Error> {
+    fn recompaction(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+        credential_time: u64,
+    ) -> Result<Recompaction, Error> {
         Ok(Recompaction {
             domain,
             seal,
@@ -99,7 +104,7 @@ impl<A: RowApplication> Inner<A> {
             tip: self.workspace.tip,
             epoch: self.context_epoch.load(Ordering::Relaxed),
             keys: self.config.keys.len(),
-            custody: self.custody_scopes(now()?)?,
+            custody: self.custody_scopes(credential_time)?,
             revocations: self.revocation_digest()?,
         })
     }
@@ -2056,11 +2061,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
         domain: Scope,
         (target, seal): &(Finalized, SignedSeal),
+        credential_time: u64,
     ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, bool), Error> {
         let authority = inner.authority;
         let at = inner.path_index(domain, target.seal)?;
         let mut undisturbed = true;
-        for (scope, id) in inner.readiness_scopes(domain).await? {
+        for (scope, id) in inner.readiness_scopes_at(domain, credential_time).await? {
             if id.is_none()
                 && inner
                     .seal_waits(domain, seal, None, &[(scope, id)])
@@ -2073,7 +2079,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
         }
         let mut scopes = Vec::new();
-        let held = inner.domain_scopes(domain).await?;
+        let held = inner.domain_scopes_at(domain, credential_time).await?;
         for &(scope, id) in &held {
             if let Some(base) = inner.base_seal(id).await?
                 && inner.path_index(domain, base)? > at
@@ -2148,7 +2154,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 history.insert(id, work.finish());
             }
         }
-        if inner.domain_scopes(domain).await? != held {
+        if inner.domain_scopes_at(domain, credential_time).await? != held {
             return Err(Error::Conflict);
         }
         for &(_, id) in &scopes {
@@ -2169,7 +2175,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await?;
         #[cfg(any(test, feature = "qualification"))]
         inner.crash_at(|point| point == CrashPoint::BasePublished)?;
-        inner.prune_placements(domain).await?;
+        #[cfg(test)]
+        if let Some(published) = inner.compaction_published_hook.take() {
+            published();
+        }
+        inner.prune_placements(domain, credential_time).await?;
         while inner.base_cleanup_step().await? {
             let before = inner.changes_while_unlocked()?;
             drop(inner);
@@ -2185,6 +2195,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     async fn compact_inner(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
+        let credential_time = now()?;
+        inner.require_device_credential(credential_time)?;
         let (_, waiting) = inner.finalize_ready(domain).await?;
         let rederiving = inner
             .rederive_marked
@@ -2196,7 +2208,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         };
         let unchanged = match &target {
             Some((known, _)) if recompacting => {
-                inner.recompacted.as_ref() == Some(&inner.recompaction(domain, known.seal)?)
+                inner.recompacted.as_ref()
+                    == Some(&inner.recompaction(domain, known.seal, credential_time)?)
             }
             _ => false,
         };
@@ -2204,10 +2217,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.recompacted = None;
             let revocations = inner.revocation_digest()?;
             let undisturbed;
-            (inner, undisturbed) = self.compact_to(inner, domain, &target).await?;
+            (inner, undisturbed) = self
+                .compact_to(inner, domain, &target, credential_time)
+                .await?;
             #[cfg(test)]
             crate::replica::compacted_to();
-            let compacted = inner.recompaction(domain, target.0.seal)?;
+            let compacted = inner.recompaction(domain, target.0.seal, credential_time)?;
             if undisturbed && compacted.revocations == revocations {
                 inner.recompacted = Some(compacted);
             }
@@ -2217,7 +2232,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ..CompactReport::default()
         };
         inner = flush_guard(inner, &self.inner).await?;
-        for (scope, _) in inner.domain_scopes(domain).await? {
+        for (scope, _) in inner.domain_scopes_at(domain, credential_time).await? {
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
                 let step = inner.prune_step(scope).await?;

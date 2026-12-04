@@ -673,6 +673,9 @@ impl<A: RowApplication> Inner<A> {
             })
             .is_ok()
     }
+    pub(super) fn require_device_credential(&self, time: u64) -> Result<(), Error> {
+        self.local_grants(time).map(drop)
+    }
     pub(super) fn device_credential_valid(&self, time: u64) -> bool {
         self.valid_node_credential(
             &self.config.credentials,

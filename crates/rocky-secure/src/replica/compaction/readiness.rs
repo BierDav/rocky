@@ -137,8 +137,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
+        self.readiness_scopes_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn readiness_scopes_at(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
         let mut scopes = Vec::new();
-        for scope in self.custody_scopes(now()?)? {
+        for scope in self.custody_scopes(credential_time)? {
             if scope.domain == domain
                 && self.tables.contains(&scope.table)
                 && self.holds(scope).await?
@@ -158,8 +165,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<(ResourceScope, i64)>, Error> {
+        self.domain_scopes_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn domain_scopes_at(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<Vec<(ResourceScope, i64)>, Error> {
         let mut scopes: Vec<_> = self
-            .readiness_scopes(domain)
+            .readiness_scopes_at(domain, credential_time)
             .await?
             .into_iter()
             .filter_map(|(scope, id)| id.map(|id| (scope, id)))

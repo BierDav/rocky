@@ -493,3 +493,55 @@ async fn an_expired_device_neither_finalizes_nor_compacts_until_renewed() {
     assert_eq!(renewed.finalized, Some(sealed));
     assert_eq!(renewed.compacted, Some(sealed));
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_expiring_after_the_compaction_marker_commits_still_reports_success() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (replica, _) = identity_replica(
+        &f,
+        &dir.path().join("expiring.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&f, &replica).await;
+    insert(&f, &replica, 1, "Sealed").await;
+    let excluding = seal(&f, &replica).await;
+    insert(&f, &replica, 2, "Excluded").await;
+    let sealed = excluding.id().unwrap();
+    replica
+        .receive_tip_statements(&moved_to(&f, &excluding))
+        .await
+        .unwrap();
+    let domain = f.public.domain;
+    replica.finalize_path(domain).await.unwrap();
+    let before = replica.compaction_status(domain).await.unwrap();
+    assert_eq!(before.finalized, Some(sealed));
+    assert_eq!(before.compacted, None);
+
+    replica
+        .after_compaction_published(|| {
+            crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
+        })
+        .await;
+    let compacted = replica.compact(domain, 0).await;
+    let expired_mid_run = crate::CLOCK_SKEW.with(|skew| skew.replace(0));
+
+    assert_eq!(
+        expired_mid_run, PAST_DEVICE_EXPIRY_SECONDS,
+        "the device expired after the compaction marker committed"
+    );
+    let after = replica.compaction_status(domain).await.unwrap();
+    match compacted {
+        Ok(_) => assert_eq!(
+            after.compacted,
+            Some(sealed),
+            "a successful compaction committed its marker"
+        ),
+        Err(error) => assert_eq!(
+            after, before,
+            "a failed compaction ({error:?}) committed nothing"
+        ),
+    }
+}

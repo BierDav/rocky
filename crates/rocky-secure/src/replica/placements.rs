@@ -539,10 +539,14 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    pub(super) async fn prune_placements(&self, domain: Scope) -> Result<(), Error> {
+    pub(super) async fn prune_placements(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<(), Error> {
         let path = self.path_seals(domain)?;
         let mut oldest: Option<usize> = None;
-        for (_, id) in self.domain_scopes(domain).await? {
+        for (_, id) in self.domain_scopes_at(domain, credential_time).await? {
             let at = match self.base_seal(id).await? {
                 Some(base) => self.path_index(domain, base)?,
                 None => None,

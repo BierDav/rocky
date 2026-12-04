@@ -167,7 +167,13 @@ impl Node {
         };
         let imports = self.replica.observe_imports().await;
         let imports_at_start = *imports.borrow();
-        let progress = self.reconcile_targets(&pass, targets).await;
+        let progress = self
+            .reconcile_targets(&pass, targets)
+            .await
+            .and_then(|progress| {
+                self.check_fault(crate::database::fault::Stage::SyncReconciled)?;
+                Ok(progress)
+            });
         let catalog_changed = self.acquire_schemas(transport).await;
         let schema_changed = self.follow_schema().await;
         let settled = if matches!(schema_changed, Ok(true))
@@ -224,6 +230,7 @@ impl Node {
                 .ready()
     }
     async fn settle_tips(&self) -> Result<(), Failure> {
+        self.check_fault(crate::database::fault::Stage::TipsSettled)?;
         self.finalize_seals().await;
         self.close_migrations().await?;
         self.base_removal().await

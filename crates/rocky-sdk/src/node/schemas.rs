@@ -273,6 +273,7 @@ impl Node {
         if let Some(wait) = remembered {
             return Ok(wait);
         }
+        self.check_fault(crate::database::fault::Stage::FollowWait)?;
         Ok(self
             .followable(pending)
             .await?

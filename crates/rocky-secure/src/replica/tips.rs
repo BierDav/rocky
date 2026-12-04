@@ -1869,11 +1869,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .collect()
     }
     pub(crate) async fn tip_graph_snapshot(&self) -> Result<Vec<TipStatement>, Error> {
-        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = flushed(inner, &self.inner).await?;
         if inner.private_schema().await? {
             return Err(denied("schema publication is private"));
         }
-        inner = flush_guard(inner, &self.inner).await?;
         let records = collect_rows(
             inner
                 .conn

@@ -633,24 +633,26 @@ impl State {
         }
     }
     async fn begun(&mut self) -> Result<(), Failure> {
-        let Some(mode) = self.begin else {
+        let Some(mode) = self.begin.take() else {
             return Ok(());
         };
-        self.begin_with_line_node(mode).await?;
-        self.begin = None;
-        self.open = true;
-        Ok(())
-    }
-    async fn begin_with_line_node(&mut self, mode: &str) -> Result<(), Failure> {
         let begin = format!("BEGIN {mode}");
         self.sql().await?.run(&begin, Vec::new()).await?;
         if self.sql().await?.holds_a_line_without_its_node().await {
             self.sql().await?.run("ROLLBACK", Vec::new()).await?;
             self.rebind_line_node().await;
-            self.node
-                .check_fault(crate::database::fault::Stage::LineNodeRebound)?;
-            self.sql().await?.run(&begin, Vec::new()).await?;
+            if let Err(error) = self.begin_rebound(&begin).await {
+                self.begin = Some(mode);
+                return Err(error);
+            }
         }
+        self.open = true;
+        Ok(())
+    }
+    async fn begin_rebound(&mut self, begin: &str) -> Result<(), Failure> {
+        self.node
+            .check_fault(crate::database::fault::Stage::LineNodeRebound)?;
+        self.sql().await?.run(begin, Vec::new()).await?;
         Ok(())
     }
     async fn rebind_line_node(&self) {

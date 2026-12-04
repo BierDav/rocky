@@ -33,19 +33,37 @@ pub async fn read_bounded(
     Ok(bytes)
 }
 
+pub const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub async fn serve(
-    mut stream: super::Stream,
+    stream: &mut super::Stream,
     incoming: &tokio::sync::mpsc::Sender<super::Incoming>,
 ) -> Result<(), Failure> {
-    let bytes = read(&mut stream).await?;
+    let bytes = read(stream).await?;
     let (request, answer, delivered) = super::Request::channel(bytes);
     incoming
         .try_send(super::Incoming::Request(request))
         .map_err(|_| "RPC admission queue is closed or full")?;
-    write(&mut stream, &answer.await?).await?;
-    stream.shutdown().await?;
-    let mut rest = [0; 1];
-    let _ = stream.read(&mut rest).await;
+    let reply = answer
+        .await
+        .map_err(|_| "the RPC handler dropped the request without a reply")?;
+    write(stream, &reply).await?;
     let _ = delivered.send(());
     Ok(())
+}
+
+pub async fn close(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
+    stream.shutdown().await?;
+    let mut drained = 0;
+    let mut rest = [0; 1024];
+    loop {
+        let read = stream.read(&mut rest).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        drained += read;
+        if drained > MAX_MESSAGE {
+            return Err("the peer kept writing after its request".into());
+        }
+    }
 }

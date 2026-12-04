@@ -4,6 +4,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     Started,
+    LinkSaved,
     RightsChangeRecorded,
     RightsChangeCommitted,
     RevocationBegun,

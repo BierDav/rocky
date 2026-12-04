@@ -56,6 +56,55 @@ async fn migration_provenance_is_private_until_endorsed_and_survives_reopen() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_pending_stage_withholds_its_graph_by_id_until_release_serves_all_of_it() {
+    let (l, _dir, _, replica, signed) = candidate(3).await;
+    let ids = |graph: &rocky_credentials::TipGraph| -> Vec<Commitment> {
+        let seals = graph.seals().iter().map(|seal| seal.id());
+        let openings = graph.openings().iter().map(|opening| opening.id());
+        let moves = graph.moves().iter().map(|movement| movement.id());
+        let checkpoints = graph.checkpoints().iter().map(|record| record.id());
+        seals
+            .chain(openings)
+            .chain(moves)
+            .chain(checkpoints)
+            .map(Result::unwrap)
+            .collect()
+    };
+    let staged = replica.tip_graph(l.domain).await.unwrap();
+    assert!(
+        staged
+            .seals()
+            .iter()
+            .any(|seal| seal.statement.action == SealAction::Close),
+        "the stage's statements are in the graph an enrollment would list"
+    );
+    assert!(replica.private_schema().await.unwrap());
+    assert!(
+        replica
+            .tip_statements_by_id(&ids(&staged)[..1])
+            .await
+            .is_err(),
+        "a pending stage keeps the whole graph private, so no enrollment lists or serves it"
+    );
+    release(&replica, &signed).await;
+    let released = ids(&replica.tip_graph(l.domain).await.unwrap());
+    for page in released.chunks(32) {
+        let served: BTreeSet<Commitment> = replica
+            .tip_statements_by_id(page)
+            .await
+            .unwrap()
+            .iter()
+            .map(|statement| statement.id().unwrap())
+            .collect();
+        assert_eq!(
+            served,
+            page.iter().copied().collect(),
+            "every listed statement is served once the stage is released"
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn verified_membership_bypasses_only_ordinary_history_and_debits_atomically() {
     let (l, dir, _, source, signed) = candidate_tables(40, true).await;
     release(&source, &signed).await;

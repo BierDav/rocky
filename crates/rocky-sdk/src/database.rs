@@ -63,7 +63,7 @@ impl Install {
         matches!(self, Self::Identity { .. } | Self::Invited { .. })
     }
     fn unwinds_on_failure(&self) -> bool {
-        matches!(self, Self::Create { .. })
+        matches!(self, Self::Create { .. } | Self::Identity { .. })
     }
     fn unwinds_after(&self, error: &Failure) -> bool {
         match self {
@@ -944,6 +944,7 @@ async fn identity(
             if settings.logged_out {
                 return Err("this device logged out; join the domain again".into());
             }
+            remove_if_present(&crate::enrollment::Intent::path(path))?;
             let vault = settings.vault(secrets);
             let link = match network {
                 Some(network) => {
@@ -1418,6 +1419,9 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         }
         drain_migration_work(&replica, node.domain().scope).await?;
         fault::check(&directory, fault::Stage::Started)?;
+        if matches!(setup.install, Install::Identity { .. }) {
+            crate::enrollment::Intent::finish(&path)?;
+        }
         Ok::<_, Failure>(())
     }
     .await;

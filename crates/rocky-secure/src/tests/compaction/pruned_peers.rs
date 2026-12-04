@@ -1250,39 +1250,88 @@ async fn births_applied_while_an_off_path_pruned_base_waits_keep_admission_and_r
     assert!(!held.iter().any(|row| row[0] == text("z")), "{held:?}");
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn open_rebuilds_a_waiting_ledger_an_earlier_version_left_behind() {
-    let Rivals {
-        lineage,
-        _dir: dir,
-        keys,
-        a,
-        b,
-    } = off_path_base(true).await;
-    let scope = lineage.scope("items");
-    let path = dir.path().join("a.db");
-    insert(&b, "n", "new").await;
-    insert(&b, "m", "more").await;
-    sync(&lineage, &b, &a, &keys[0]).await;
-    let rebuilt = ledger(&a, scope).await;
-    assert!(!rebuilt.is_empty());
-    {
-        let inner = a.inner.lock(crate::replica::Class::Background).await;
+async fn identity_marks(replica: &Replica, scope: ResourceScope) -> Vec<Vec<SqlValue>> {
+    query(
+        replica,
+        "SELECT author,signer,sequence FROM secure_identity_marks WHERE scope=? ORDER BY author",
+        scope,
+    )
+    .await
+}
+
+async fn leave_the_ledger_beta25_folded(
+    replica: &Replica,
+    scope: ResourceScope,
+    when_the_wait_began: &[Vec<SqlValue>],
+) -> Vec<Vec<SqlValue>> {
+    let folded: Vec<_> = identity_marks(replica, scope)
+        .await
+        .into_iter()
+        .filter(|mark| !when_the_wait_began.contains(mark))
+        .collect();
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    inner
+        .conn
+        .execute(
+            "DELETE FROM secure_identity_ledger WHERE scope=?",
+            [encode(&scope).unwrap()],
+        )
+        .await
+        .unwrap();
+    for mark in &folded {
+        let mut row = vec![SqlValue::Blob(encode(&scope).unwrap())];
+        row.extend(mark.iter().cloned());
         inner
             .conn
             .execute(
-                "DELETE FROM secure_identity_ledger WHERE scope=?",
-                [encode(&scope).unwrap()],
+                "INSERT INTO secure_identity_ledger VALUES(?,?,?,?)",
+                crate::storage::bindings(row),
             )
             .await
             .unwrap();
     }
+    folded
+}
+
+async fn births_while_the_base_waits() -> (Rivals, Vec<Vec<SqlValue>>) {
+    let rivals = off_path_base(true).await;
+    let scope = rivals.lineage.scope("items");
+    let when_the_wait_began = identity_marks(&rivals.a, scope).await;
+    assert!(need(&rivals.a, &rivals.lineage, scope).await.is_some());
+    insert(&rivals.b, "n", "new").await;
+    insert(&rivals.b, "m", "more").await;
+    sync(&rivals.lineage, &rivals.b, &rivals.a, &rivals.keys[0]).await;
+    (rivals, when_the_wait_began)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_repairs_the_ledger_an_earlier_version_folded_while_the_base_waited() {
+    let (
+        Rivals {
+            lineage,
+            _dir: dir,
+            keys,
+            a,
+            b,
+        },
+        when_the_wait_began,
+    ) = births_while_the_base_waits().await;
+    let scope = lineage.scope("items");
+    let path = dir.path().join("a.db");
+    let canonical = ledger(&a, scope).await;
+    let folded = leave_the_ledger_beta25_folded(&a, scope, &when_the_wait_began).await;
+    assert!(!folded.is_empty(), "births arrived while the base waited");
+    assert_ne!(
+        ledger(&a, scope).await,
+        canonical,
+        "the earlier version cleared the ledger when the wait began and folded only later births, so it lacks the base's identities"
+    );
     drop(a);
     let a = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
     assert_eq!(
         ledger(&a, scope).await,
-        rebuilt,
-        "open rebuilds the waiting ledger from the retained history"
+        canonical,
+        "open rebuilds the waiting ledger from its history"
     );
     a.flush().await.unwrap();
     a.maintain().await;
@@ -1303,4 +1352,117 @@ async fn open_rebuilds_a_waiting_ledger_an_earlier_version_left_behind() {
     for row in [["n", "new"], ["m", "more"], ["after", "the restore"]] {
         assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
     }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn ending_the_wait_reseeds_the_ledger_an_earlier_version_folded() {
+    let (
+        Rivals {
+            lineage,
+            _dir: dir,
+            keys,
+            a,
+            b,
+        },
+        when_the_wait_began,
+    ) = births_while_the_base_waits().await;
+    let scope = lineage.scope("items");
+    leave_the_ledger_beta25_folded(&a, scope, &when_the_wait_began).await;
+    assert!(
+        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
+            .await
+            .unwrap()
+    );
+    assert_eq!(need(&a, &lineage, scope).await, None);
+    a.audit(scope).await.unwrap();
+    drop(a);
+    let a = lineage
+        .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
+        .await
+        .unwrap();
+    a.audit(scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewind_while_the_base_waits_leaves_a_ledger_that_matches_its_history() {
+    let Rivals {
+        lineage,
+        _dir: dir,
+        keys,
+        a,
+        b,
+    } = off_path_base(true).await;
+    let scope = lineage.scope("items");
+    let key = PrivateKey::new();
+    let c = open(&lineage, &dir, "c", &key).await;
+    c.receive_tip_statements(&b.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    c.follow_bookmark(lineage.domain, "main").await.unwrap();
+    sync(&lineage, &b, &c, &key).await;
+    insert(&b, "early", "from b").await;
+    insert(&c, "late", "from c").await;
+    sync(&lineage, &c, &a, &keys[0]).await;
+    a.arm_crash(Some(crate::CrashPoint::Rewind)).await;
+    deliver_once(&lineage, &b, &a, &keys[0], scope).await;
+    assert_eq!(
+        a.crashed().await,
+        Some(crate::CrashPoint::Rewind),
+        "b's earlier frame rewinds c's later one"
+    );
+    sync(&lineage, &b, &a, &keys[0]).await;
+    assert!(need(&a, &lineage, scope).await.is_some());
+    assert_eq!(
+        ledger(&a, scope).await,
+        identity_marks(&a, scope).await,
+        "the rewound ledger keeps the base's identities and every retained birth"
+    );
+    drop(a);
+    let a = lineage
+        .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(ledger(&a, scope).await, identity_marks(&a, scope).await);
+    assert!(
+        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
+            .await
+            .unwrap()
+    );
+    sync(&lineage, &c, &b, &keys[1]).await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    a.restored(scope).await.unwrap();
+    a.audit(scope).await.unwrap();
+    let held = titles(&a).await;
+    for row in [["early", "from b"], ["late", "from c"]] {
+        assert!(held.contains(&row.map(text).to_vec()), "{held:?}");
+    }
+}
+
+async fn deliver_once(
+    lineage: &Lineage,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) {
+    target
+        .receive_tip_statements(&source.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    let credentials = lineage.credentials(3, key);
+    source
+        .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
+        .await
+        .unwrap();
+    let page = source
+        .range_page(
+            key.public_key(),
+            &credentials,
+            &target.frontier(scope).await.unwrap(),
+            None,
+            MAX_SECURE_FRAME,
+        )
+        .await
+        .unwrap();
+    let _a_crashed_receive_rolls_back = target.receive_all(page.frames).await;
 }

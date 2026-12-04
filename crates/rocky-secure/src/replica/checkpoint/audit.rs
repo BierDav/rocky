@@ -87,7 +87,7 @@ impl<A: RowApplication> Inner<A> {
         self.audit_positions().await?;
         self.audit_migration_accounts().await?;
         self.verify_admission_head().await?;
-        transaction!(@without_wal_checkpoint self, |inner| {
+        let rebuilt = transaction!(@without_wal_checkpoint self, |inner| {
             inner.rebuild_waiting_ledgers().await
         })?;
         let mut marks = BTreeMap::new();
@@ -96,7 +96,7 @@ impl<A: RowApplication> Inner<A> {
                 marks.insert(id, mark);
             }
         }
-        let mut audited = self.verify_identity_ledgers_from(&marks).await?;
+        let mut audited = self.verify_identity_ledgers_from(&marks, rebuilt).await?;
         self.verify_no_frames_records().await?;
         let scopes: Vec<_> = self.config.keys.iter().map(|key| key.scope).collect();
         for scope in scopes {

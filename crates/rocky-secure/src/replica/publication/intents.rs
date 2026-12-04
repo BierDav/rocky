@@ -118,6 +118,24 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .is_empty())
     }
+    pub(in crate::replica) async fn staged_publication_writers(
+        &self,
+    ) -> Result<BTreeSet<PublicKey>, Error> {
+        rows(
+            &self.conn,
+            "SELECT DISTINCT operation.author FROM secure_publication_unsent unsent JOIN secure_operations operation ON operation.hash=unsent.hash",
+        )
+        .await?
+        .into_iter()
+        .map(|record| match record.as_slice() {
+            [SqlValue::Blob(author)] => <[u8; 32]>::try_from(author.as_slice())
+                .ok()
+                .and_then(|bytes| PublicKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| Error::Corrupt("staged publication writer".into())),
+            _ => Err(Error::Corrupt("staged publication writer".into())),
+        })
+        .collect()
+    }
     pub(in crate::replica) async fn publication_cursor(
         &self,
         publication: Commitment,

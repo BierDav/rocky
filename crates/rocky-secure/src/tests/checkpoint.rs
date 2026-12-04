@@ -2176,50 +2176,253 @@ async fn a_partial_page_resumes_with_smaller_pages_and_is_served_onward() {
     c.audit(f.public).await.unwrap();
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn checkpoint_export_validates_its_source_between_pages() {
-    let f = Fixture::new();
-    let dir = Scratch::new().await;
-    let source_key = PrivateKey::new();
-    let (a, _) = open(&f, &dir.path().join("export-a.db"), &source_key).await;
-    for index in 1..=12 {
-        a.author(handle(index), insert(&f, index, "export"), vec![])
-            .await
-            .unwrap();
-    }
-    let signed = compacted(&f, &a).await;
-    let peer = PrivateKey::new();
-    let (b, credentials) = open(&f, &dir.path().join("export-b.db"), &peer).await;
-    share_graph(&f, &a, (&b, &peer, &credentials)).await;
-    let (reached, waiting) = tokio::sync::oneshot::channel();
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    a.pause_checkpoint_export_for_test(reached, paused).await;
-    let export = a.checkpoint_page(
-        peer.public_key(),
-        &credentials,
-        f.public,
+async fn export_during(
+    source: &Replica,
+    peer: (&PrivateKey, &CredentialChain),
+    signed: &SignedCheckpoint,
+    change: impl std::future::Future<Output = ()>,
+) -> Result<CheckpointPage, Error> {
+    let export = source.checkpoint_page(
+        peer.0.public_key(),
+        peer.1,
+        signed.statement.scope,
         signed.id().unwrap(),
         None,
         MAX_SECURE_FRAME,
     );
-    let change = async {
-        waiting.await.unwrap();
-        let mut inner = a.inner.lock(crate::replica::Class::Background).await;
-        inner
-            .conn
-            .execute("UPDATE secure_checkpoints SET signed=signed", ())
+    change_during_checkpoint_export(source, export, change).await
+}
+
+async fn change_during_checkpoint_export<T: std::fmt::Debug>(
+    source: &Replica,
+    export: impl std::future::Future<Output = T>,
+    change: impl std::future::Future<Output = ()>,
+) -> T {
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    source
+        .pause_checkpoint_export_for_test(reached, paused)
+        .await;
+    tokio::pin!(export);
+    tokio::select! {
+        result = &mut export => panic!("export ended before the pause: {result:?}"),
+        reached = waiting => reached.unwrap(),
+    }
+    change.await;
+    resume.send(()).unwrap();
+    export.await
+}
+
+async fn checkpoint_for_export(f: &Fixture, source: &Replica, rows: u16) -> SignedCheckpoint {
+    for index in 1..=rows {
+        source
+            .author_buffered(handle(index), insert(f, index, "export"), vec![])
             .await
             .unwrap();
+    }
+    compacted(f, source).await
+}
+
+struct CheckpointRelay {
+    origin: Replica,
+    replica: Replica,
+    node: PrivateKey,
+    credentials: CredentialChain,
+    signed: SignedCheckpoint,
+}
+
+impl CheckpointRelay {
+    async fn open(f: &Fixture, dir: &Scratch, rows: u16) -> Self {
+        let (origin, _) = open(f, &dir.path().join("origin.db"), &PrivateKey::new()).await;
+        let node = PrivateKey::new();
+        let (replica, credentials) = open(f, &dir.path().join("relay.db"), &node).await;
+        let signed = checkpoint_for_export(f, &origin, rows).await;
+        let checkpoint = signed.id().unwrap();
+        share_graph(f, &origin, (&replica, &node, &credentials)).await;
+        replica.begin_rebootstrap(signed.clone()).await.unwrap();
+        let mut after = None;
+        loop {
+            let page = origin
+                .checkpoint_page(
+                    node.public_key(),
+                    &credentials,
+                    f.public,
+                    checkpoint,
+                    after,
+                    MAX_SECURE_FRAME,
+                )
+                .await
+                .unwrap();
+            after = page.next;
+            replica.stage_checkpoint_page(page).await.unwrap();
+            if after.is_none() {
+                break;
+            }
+        }
+        replica.finish_rebootstrap(f.public).await.unwrap();
+        Self {
+            origin,
+            replica,
+            node,
+            credentials,
+            signed,
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_export_finishes_the_first_window_during_an_unrelated_install() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let relay = CheckpointRelay::open(&f, &dir, ONE_PULL_ROWS).await;
+    let checkpoint = relay.signed.id().unwrap();
+    let peer = PrivateKey::new();
+    let (target, credentials) = open(&f, &dir.path().join("target.db"), &peer).await;
+    share_graph(&f, &relay.replica, (&target, &peer, &credentials)).await;
+    assert!(relay.replica.checkpoint(f.private).await.is_err());
+    let (mut client, server) = network::link::testing::sessions(
+        (&target, peer, credentials),
+        (
+            &relay.replica,
+            relay.node.clone(),
+            relay.credentials.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let serving = change_during_checkpoint_export(
+        &relay.replica,
+        server.serve_pulls(&relay.replica, 1),
+        async {
+            assert_eq!(
+                target.rebootstrap_progress(f.public).await.unwrap(),
+                Some((checkpoint, None, false))
+            );
+            import_no_frames(
+                &f,
+                &relay.origin,
+                (&relay.replica, &relay.node, &relay.credentials),
+            )
+            .await;
+            assert!(relay.replica.checkpoint(f.private).await.is_ok());
+        },
+    );
+    let (imported, served) = tokio::join!(
+        async {
+            let imported = client.bootstrap_scope(&target, f.public, 4096).await;
+            drop(client);
+            imported
+        },
+        serving
+    );
+    assert!(matches!(imported, Err(Error::Io(_))), "{imported:?}");
+    assert_eq!(served, 4, "every page of the first window is served");
+    assert_eq!(
+        count(&target, "SELECT count(*) FROM secure_rebootstrap_pages").await,
+        4
+    );
+    assert!(
+        matches!(target.rebootstrap_progress(f.public).await.unwrap(), Some((staged, Some(_), false)) if staged == checkpoint),
+        "the staging cursor advances across the first window"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_export_refuses_a_changed_stored_signer_page() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let relay = CheckpointRelay::open(&f, &dir, 24).await;
+    let peer = PrivateKey::new();
+    let (target, credentials) = open(&f, &dir.path().join("target.db"), &peer).await;
+    share_graph(&f, &relay.replica, (&target, &peer, &credentials)).await;
+
+    let exported = export_during(&relay.replica, (&peer, &credentials), &relay.signed, async {
+        let mut inner = relay.replica.inner.lock(crate::replica::Class::Background).await;
+        let removed = inner.conn.execute(
+            "DELETE FROM secure_checkpoint_pages WHERE after=X'' AND scope=(SELECT id FROM secure_scope_state WHERE scope=?)",
+            [encode(&f.public).unwrap()],
+        ).await.unwrap();
+        assert_eq!(removed, 1);
         inner.note_commit().await;
-        drop(inner);
-        resume.send(()).unwrap();
-    };
-    let (exported, ()) = tokio::join!(export, change);
+    })
+    .await;
+    assert!(
+        matches!(&exported, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>()),
+        "the export used a signer page that was removed during the export"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_export_refuses_a_replaced_checkpoint_for_its_scope() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let source_key = PrivateKey::new();
+    let (a, source_credentials) = open(&f, &dir.path().join("a.db"), &source_key).await;
+    let signed = checkpoint_for_export(&f, &a, 24).await;
+    let peer = PrivateKey::new();
+    let (b, credentials) = open(&f, &dir.path().join("b.db"), &peer).await;
+    share_graph(&f, &a, (&b, &peer, &credentials)).await;
+    let mut statement = signed.statement.clone();
+    statement.previous = Some(signed.id().unwrap());
+    statement.sequence += 1;
+    let replacement = SignedCheckpoint::sign(statement, &source_key, source_credentials).unwrap();
+
+    let exported = export_during(&a, (&peer, &credentials), &signed, async {
+        let mut inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner.conn.execute(
+            "UPDATE secure_checkpoints SET sequence=sequence+1,signed=?1 WHERE scope=(SELECT id FROM secure_scope_state WHERE scope=?2)",
+            [replacement.to_bytes().unwrap(), encode(&f.public).unwrap()],
+        ).await.unwrap();
+        inner.note_commit().await;
+    })
+    .await;
     assert!(
         matches!(&exported, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>()),
         "{exported:?}"
     );
-    a.audit(f.public).await.unwrap();
+    assert_eq!(
+        a.checkpoint(f.public).await.unwrap().id().unwrap(),
+        replacement.id().unwrap()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_export_refuses_a_peer_revoked_during_the_export() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (a, _) = open(&f, &dir.path().join("a.db"), &PrivateKey::new()).await;
+    let signed = checkpoint_for_export(&f, &a, 24).await;
+    let peer = PrivateKey::new();
+    let (b, credentials) = open(&f, &dir.path().join("b.db"), &peer).await;
+    share_graph(&f, &a, (&b, &peer, &credentials)).await;
+    let revocations = revoking(
+        &f.publisher,
+        f.public.domain.app,
+        &[credentials.principal().unwrap()],
+        &[],
+    );
+
+    let exported = export_during(&a, (&peer, &credentials), &signed, async {
+        assert_eq!(a.learn_revocations(&revocations).await.unwrap().len(), 1);
+    })
+    .await;
+    assert!(
+        matches!(&exported, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>()),
+        "{exported:?}"
+    );
+    assert!(
+        a.checkpoint_page(
+            peer.public_key(),
+            &credentials,
+            f.public,
+            signed.id().unwrap(),
+            None,
+            MAX_SECURE_FRAME
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

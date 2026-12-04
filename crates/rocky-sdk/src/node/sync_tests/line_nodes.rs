@@ -1409,3 +1409,62 @@ async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
     owner.detach().await;
     Ok(())
 }
+
+async fn write_through_a_connection(node: &Arc<Node>, key: &str) -> Result<(), Failure> {
+    let registry = crate::connection::Registry::default();
+    let id = registry
+        .connect(
+            node.clone(),
+            crate::connection::ConnectionOptions {
+                read_only: false,
+                transaction_timeout: None,
+            },
+        )
+        .await?;
+    let connection = registry.get(id)?;
+    crate::connection::serve(connection.clone(), crate::connection::Call::Begin).await?;
+    for (statement, sql, params) in [
+        (
+            1,
+            "INSERT INTO items(key,title) VALUES(?,'After the switch')",
+            vec![SqlValue::Text(key.into())],
+        ),
+        (2, "COMMIT", Vec::new()),
+    ] {
+        crate::connection::serve(
+            connection.clone(),
+            crate::connection::Call::Execute {
+                statement,
+                sql: sql.into(),
+                params,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_write_on_a_followed_line_without_a_node_of_this_identity_rebinds_and_commits()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(write_on_an_unbound_line())
+        .await
+}
+async fn write_on_an_unbound_line() -> Result<(), Failure> {
+    let race = lose_a_seal_race().await?;
+    race.hub.set_down("owner-a", "owner-b", false);
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    race.loser.replica.lose_node_author().await;
+    assert!(
+        race.loser.replica.line_node_needed().await,
+        "a session that switched lines left no node of this identity on the followed line"
+    );
+    crate::identities::supplying(
+        Some(race.identity.clone()),
+        write_through_a_connection(&race.loser, "after-switch"),
+    )
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}

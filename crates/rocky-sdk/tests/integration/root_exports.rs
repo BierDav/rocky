@@ -55,6 +55,7 @@ const VARIANTS: &[&str] = &[
     "Read",
     "Rebuild",
     "Removed",
+    "ReplicaDiverged",
     "Restrict",
     "SchemaMismatch",
     "SealRebootstrap",

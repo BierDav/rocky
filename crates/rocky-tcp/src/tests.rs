@@ -629,6 +629,52 @@ mod websocket {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_refused_peers_beyond_the_closing_cap_is_dropped_at_once()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let burst = 40;
+        let closing_cap = 32;
+        let mut silent_clients = Vec::new();
+        let mut admissions = Vec::new();
+        for _ in 0..burst {
+            let (client, upgraded) = tokio::io::duplex(1 << 16);
+            let admitting = attachment.clone();
+            admissions.push(tokio::spawn(async move {
+                admitting.admit_websocket(upgraded).await
+            }));
+            let mut client = super::super::websocket::Io::new_for_tests(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            );
+            framing::write(
+                &mut client,
+                &rocky_credentials::encode(&Hello {
+                    version: VERSION,
+                    protocol: Wire::Rpc,
+                    scope: Some(scope(9)),
+                })?,
+            )
+            .await?;
+            silent_clients.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let dropped_at_once = admissions
+            .iter()
+            .filter(|admission| admission.is_finished())
+            .count();
+        assert_eq!(
+            dropped_at_once,
+            burst - closing_cap,
+            "only the refusals beyond the closing cap skip the close grace"
+        );
+        drop(silent_clients);
+        for admission in admissions {
+            assert!(admission.await?.is_err());
+        }
+        attachment.close().await;
+        Ok(())
+    }
+
     async fn pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
         super::super::websocket::Io<tokio::io::DuplexStream>,

@@ -445,6 +445,7 @@ pub(crate) struct Enrollment {
     record: crate::tip_schemas::Record,
     genesis: String,
     bootstrap: crate::tip_schemas::Bootstrap,
+    listed_statements: crate::tip_schemas::ListedStatements,
     revocations: RevocationSet,
     capability: SignedCapability,
     access: Access,
@@ -461,19 +462,19 @@ pub(crate) struct Enrollment {
     issuers: Vec<String>,
 }
 impl Enrollment {
-    pub(crate) fn into_answer_bytes(mut self) -> Result<Vec<u8>, Failure> {
-        crate::tip_schemas::enrollment_bytes(&mut self, |enrollment| &mut enrollment.bootstrap)
+    pub(crate) fn into_answer_bytes(
+        mut self,
+    ) -> Result<(Vec<u8>, crate::tip_schemas::ListedStatements), Failure> {
+        crate::tip_schemas::enrollment_bytes(&mut self, |enrollment| {
+            (&mut enrollment.bootstrap, &mut enrollment.listed_statements)
+        })
     }
     pub(crate) async fn fetched(
         mut self,
-        transport: &dyn crate::transport::Transport,
-        addresses: &[String],
-        database: rocky_core::Scope,
+        source: &crate::tip_schemas::PageSource<'_>,
     ) -> Result<Self, Failure> {
-        self.bootstrap = self
-            .bootstrap
-            .fetched(transport, addresses, database)
-            .await?;
+        let listed = self.listed_statements.take();
+        self.bootstrap = self.bootstrap.fetched(listed, source).await?;
         Ok(self)
     }
     pub(crate) fn issuer(&self) -> PublicKey {
@@ -566,7 +567,7 @@ impl Intent {
         write_private(path, &serde_json::to_vec(&intent)?)?;
         Ok(Prepared { intent, vault })
     }
-    pub(crate) fn finish(&self, path: &Path) -> Result<(), Failure> {
+    pub(crate) fn finish(path: &Path) -> Result<(), Failure> {
         Ok(rocky_platform::fs::remove_file(Self::path(path))?)
     }
 }
@@ -1734,6 +1735,7 @@ impl Settings {
             record: crate::tip_schemas::Record::new(&self.schema, self.generation, self.engine),
             genesis: self.genesis.clone(),
             bootstrap: self.schema_bootstrap()?,
+            listed_statements: None,
             revocations: self.revocations.clone(),
             capability: issued,
             keys,

@@ -103,6 +103,11 @@ impl Node {
         }
         self.see(redeemed.device.identity, redeemed.device.node)
             .await?;
+        self.grant_listed_statements(
+            redeemed.device.node,
+            redeemed.device.identity,
+            redeemed.listed,
+        )?;
         if redeemed.first {
             self.activity
                 .record(crate::activity::ActivityKind::InvitationRedeemed {

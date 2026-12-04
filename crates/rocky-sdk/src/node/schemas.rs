@@ -240,28 +240,6 @@ impl Node {
         self.wake_sync();
         Ok(true)
     }
-    pub(super) async fn tip_statement_page(
-        &self,
-        after: Option<rocky_core::Commitment>,
-    ) -> Result<Vec<serde_bytes::ByteBuf>, Failure> {
-        let mut page = Vec::new();
-        let mut bytes = 0;
-        for statement in self
-            .replica
-            .tip_statements(after, rocky_credentials::TIP_STATEMENT_PAGE)
-            .await?
-        {
-            let encoded = rocky_credentials::encode(&statement)?;
-            bytes += encoded.len();
-            if !page.is_empty()
-                && bytes + PAGE_ENVELOPE_BYTES > rocky_credentials::MAX_PEER_RPC_MESSAGE
-            {
-                break;
-            }
-            page.push(serde_bytes::ByteBuf::from(encoded));
-        }
-        Ok(page)
-    }
     pub(super) async fn enrollment_bootstrap(
         &self,
     ) -> Result<crate::tip_schemas::Bootstrap, Failure> {
@@ -274,5 +252,3 @@ impl Node {
         })
     }
 }
-
-const PAGE_ENVELOPE_BYTES: usize = 64 * 1024;

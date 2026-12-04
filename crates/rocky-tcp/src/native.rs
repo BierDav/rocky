@@ -226,14 +226,14 @@ pub(super) async fn admit(
     .map_err(Failure::from)
     .and_then(|written| written);
     if let Err(error) = accepted {
-        close_within_grace(&mut stream).await;
+        close_refused(&shared, &mut stream).await;
         return Err(error);
     }
     let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => {
             shared.refused.fetch_add(1, Ordering::Relaxed);
-            close_within_grace(&mut stream).await;
+            close_refused(&shared, &mut stream).await;
             return Err(refusal.into());
         }
     };
@@ -264,4 +264,10 @@ pub(super) async fn admit(
 
 async fn close_within_grace(stream: &mut (impl SessionStream + ?Sized)) {
     let _ = rocky_platform::time::timeout(framing::CLOSE_GRACE, framing::close(stream)).await;
+}
+
+async fn close_refused(shared: &Shared, stream: &mut (impl SessionStream + ?Sized)) {
+    if let Ok(_closing) = shared.closing_refusals.clone().try_acquire_owned() {
+        close_within_grace(stream).await;
+    }
 }

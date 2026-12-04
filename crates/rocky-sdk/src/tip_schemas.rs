@@ -114,20 +114,42 @@ pub(crate) struct Bootstrap {
     pub followed: Option<String>,
 }
 const ENROLLMENT_ENVELOPE_BYTES: usize = 64 * 1024;
-const MAX_FETCHED_GRAPH_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) type ListedStatements = Option<Vec<Commitment>>;
 
 pub(crate) fn enrollment_bytes<T: Serialize>(
     enrollment: &mut T,
-    bootstrap: impl FnOnce(&mut T) -> &mut Bootstrap,
-) -> Result<Vec<u8>, Failure> {
+    carried: impl FnOnce(&mut T) -> (&mut Bootstrap, &mut ListedStatements),
+) -> Result<(Vec<u8>, ListedStatements), Failure> {
     let bytes = serde_json::to_vec(enrollment)?;
     if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= rocky_credentials::MAX_PEER_RPC_MESSAGE {
-        return Ok(bytes);
+        return Ok((bytes, None));
     }
-    let carried = bootstrap(enrollment);
-    carried.graph =
-        rocky_credentials::TipGraph::new(carried.graph.scope, carried.graph.genesis_schema);
-    Ok(serde_json::to_vec(enrollment)?)
+    let (bootstrap, listed) = carried(enrollment);
+    let ids = statement_ids(&bootstrap.graph)?;
+    bootstrap.graph =
+        rocky_credentials::TipGraph::new(bootstrap.graph.scope, bootstrap.graph.genesis_schema);
+    *listed = Some(ids.clone());
+    Ok((serde_json::to_vec(enrollment)?, Some(ids)))
+}
+
+pub(crate) fn statement_ids(
+    graph: &rocky_credentials::TipGraph,
+) -> Result<Vec<Commitment>, Failure> {
+    let mut ids = Vec::new();
+    for seal in graph.seals() {
+        ids.push(seal.id()?);
+    }
+    for opening in graph.openings() {
+        ids.push(opening.id()?);
+    }
+    for movement in graph.moves() {
+        ids.push(movement.id()?);
+    }
+    for checkpoint in graph.checkpoints() {
+        ids.push(checkpoint.id()?);
+    }
+    Ok(ids)
 }
 
 fn statement_free(graph: &rocky_credentials::TipGraph) -> bool {
@@ -137,54 +159,67 @@ fn statement_free(graph: &rocky_credentials::TipGraph) -> bool {
         && graph.checkpoints().is_empty()
 }
 
+pub(crate) struct PageSource<'a> {
+    pub transport: &'a dyn crate::transport::Transport,
+    pub addresses: &'a [String],
+    pub database: rocky_core::Scope,
+    pub node: &'a rocky_credentials::PrivateKey,
+}
+
 impl Bootstrap {
     pub(crate) async fn fetched(
         mut self,
-        transport: &dyn crate::transport::Transport,
-        addresses: &[String],
-        database: rocky_core::Scope,
+        listed: ListedStatements,
+        source: &PageSource<'_>,
     ) -> Result<Self, Failure> {
-        if self.followed.is_none() || !statement_free(&self.graph) {
+        let Some(listed) = listed else {
             return Ok(self);
+        };
+        if !statement_free(&self.graph) {
+            return Err("a bootstrap that lists its tip statements carries none inline".into());
         }
-        let mut after = None;
-        let mut fetched = 0;
-        loop {
+        if listed
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != listed.len()
+        {
+            return Err("a bootstrap lists a tip statement twice".into());
+        }
+        for ids in listed.chunks(rocky_credentials::TIP_STATEMENT_PAGE) {
+            let request =
+                rocky_credentials::TipStatementsRequest::sign(source.database, ids, source.node)?;
             let reply = crate::enrollment::exchange(
-                transport,
-                addresses,
-                database,
-                &crate::peer::PeerRequest::TipStatements { after },
+                source.transport,
+                source.addresses,
+                source.database,
+                &crate::peer::PeerRequest::TipStatements(Box::new(request)),
             )
             .await?;
             let crate::peer::PeerReply::TipStatements(page) = reply else {
                 return Err("tip statement reply kind".into());
             };
-            if page.is_empty() {
-                return Ok(self);
-            }
-            if page.len() > rocky_credentials::TIP_STATEMENT_PAGE {
-                return Err("tip statement page quota".into());
-            }
-            for bytes in &page {
-                fetched += bytes.len();
-                if fetched > MAX_FETCHED_GRAPH_BYTES {
-                    return Err("the tip graph exceeds what an enrollment fetches".into());
-                }
+            let mut wanted: std::collections::BTreeSet<Commitment> = ids.iter().copied().collect();
+            for bytes in page.items() {
                 let statement: rocky_secure::TipStatement = rocky_credentials::decode_bounded(
                     bytes,
                     rocky_credentials::MAX_PEER_RPC_MESSAGE,
                 )?;
-                let id = statement.id()?;
-                if after.is_some_and(|previous| id <= previous) {
-                    return Err("tip statements arrive out of order".into());
+                if !wanted.remove(&statement.id()?) {
+                    return Err(
+                        "a tip statement page carries a statement it was not asked for".into(),
+                    );
                 }
-                after = Some(id);
-                if statement.scope() == self.graph.scope {
-                    statement.append(&mut self.graph);
+                if statement.scope() != self.graph.scope {
+                    return Err("a listed tip statement names another domain".into());
                 }
+                statement.append(&mut self.graph);
+            }
+            if !wanted.is_empty() {
+                return Err("the answering node withheld listed tip statements".into());
             }
         }
+        Ok(self)
     }
     pub fn verify(&self, settings: &Settings) -> Result<(), Failure> {
         let genesis = settings.manifest()?;

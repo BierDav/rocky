@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const SKEW: u64 = 300;
-pub(crate) const BUNDLE_FORMAT: u32 = 9;
+pub(crate) const BUNDLE_FORMAT: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +26,7 @@ struct Bundle {
     record: crate::tip_schemas::Record,
     genesis: String,
     bootstrap: crate::tip_schemas::Bootstrap,
+    listed_statements: crate::tip_schemas::ListedStatements,
     revocations: RevocationSet,
     links: CredentialChain,
     access: crate::Access,
@@ -85,7 +86,7 @@ impl Settings {
         &self,
         vault: &Vault,
         request: &[u8],
-    ) -> Result<Vec<u8>, Failure> {
+    ) -> Result<(Vec<u8>, crate::tip_schemas::ListedStatements), Failure> {
         let request = IdentityRequest::from_bytes(request)?;
         let node = PrivateKey::from_bytes(&vault.get("node")?);
         request.verify(
@@ -121,6 +122,7 @@ impl Settings {
             record: crate::tip_schemas::Record::new(&self.schema, self.generation, self.engine),
             genesis: self.genesis.clone(),
             bootstrap: self.schema_bootstrap()?,
+            listed_statements: None,
             revocations: {
                 let mut known = self.revocations.clone();
                 if let Some(certificate) = self.credentials.certificate() {
@@ -141,9 +143,10 @@ impl Settings {
             },
             issuers: self.issuer_contacts(&[request.node])?,
         };
-        let bytes =
-            crate::tip_schemas::enrollment_bytes(&mut bundle, |bundle| &mut bundle.bootstrap)?;
-        Ok(request.answer(&node, &bytes)?.to_bytes()?)
+        let (bytes, listed) = crate::tip_schemas::enrollment_bytes(&mut bundle, |bundle| {
+            (&mut bundle.bootstrap, &mut bundle.listed_statements)
+        })?;
+        Ok((request.answer(&node, &bytes)?.to_bytes()?, listed))
     }
 
     pub(crate) fn prepare_identity(
@@ -267,10 +270,16 @@ impl Settings {
             bundle.ttl,
         );
         settings.generation = bundle.record.generation;
+        let source = crate::tip_schemas::PageSource {
+            transport,
+            addresses: &addresses,
+            database: record.database.scope,
+            node: &node,
+        };
         settings.bootstrap = Some(
             bundle
                 .bootstrap
-                .fetched(transport, &addresses, record.database.scope)
+                .fetched(bundle.listed_statements, &source)
                 .await?,
         );
         settings.learn_revocations(&bundle.revocations)?;
@@ -328,6 +337,7 @@ impl Settings {
             return Err("link reply kind".into());
         };
         settings.learn_revocations(&accepted)?;
+        settings.verify_schema()?;
         let linked = settings
             .credentials
             .certificate()
@@ -343,7 +353,6 @@ impl Settings {
             return Err("the membership link is void; retry to link a fresh node".into());
         }
         settings.save(path).await?;
-        intent.finish(path)?;
         Ok(settings)
     }
 }
@@ -367,7 +376,7 @@ mod tests {
         let audience = Settings::node_key(&vault)?.public_key();
         let (request, secret) =
             IdentityRequest::sign(&*person, &node, audience, now()?, a.database_context()?)?;
-        let bytes = a.answer_identity(&vault, &request.to_bytes()?)?;
+        let (bytes, _) = a.answer_identity(&vault, &request.to_bytes()?)?;
         let answer = IdentityAnswer::from_bytes(&bytes)?;
         let mut bundle: Bundle = serde_json::from_slice(&answer.open(&request, &secret)?)?;
         bundle.verify_database(a.database_context()?)?;

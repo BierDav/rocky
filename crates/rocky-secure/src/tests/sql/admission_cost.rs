@@ -260,3 +260,45 @@ async fn link_admission_reads_the_tip_graph_once_whatever_its_size() {
         "a handshake reads its tip graph snapshot once and reconciles against it"
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn an_authority_change_while_the_tip_graph_flushes_does_not_fail_admission() {
+    let wide = Wide::new(2);
+    let dir = Scratch::new().await;
+    let (dialer, acceptor) = (PrivateKey::new(), PrivateKey::new());
+    let (dialing, dialer_chain) = wide.open(&dir.path().join("dialer.db"), &dialer).await;
+    let (accepting, acceptor_chain) = wide.open(&dir.path().join("acceptor.db"), &acceptor).await;
+    let (_, items) = wide
+        .scopes
+        .iter()
+        .find(|(name, _)| name == "items")
+        .unwrap();
+    let sql = buffered(&dialing, *items).await;
+    insert(&sql, "INSERT INTO items VALUES('a','first',0)", vec![])
+        .await
+        .unwrap();
+    let (entered, resume) = dialing.pause_flush().await;
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let admission = testing::links(
+        near,
+        far,
+        (&dialing, dialer, dialer_chain),
+        (&accepting, acceptor, acceptor_chain),
+    );
+    tokio::pin!(admission);
+    tokio::select! {
+        biased;
+        _ = &mut admission => panic!("admission finished without waiting for the pending flush"),
+        result = entered => result.unwrap(),
+    }
+    dialing.bump_authority_for_test().await;
+    resume.send(()).unwrap();
+    let (dialed, accepted) = admission.await;
+    assert!(
+        dialed.is_ok() && accepted.is_ok(),
+        "the tip graph is read again under the new authority instead of failing the handshake: {:?} {:?}",
+        dialed.err(),
+        accepted.err()
+    );
+}

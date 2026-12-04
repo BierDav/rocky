@@ -29,6 +29,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             return Ok(None);
         }
+        if let Some(signed) = inner.retained_checkpoint_offer(peer, scope, Some(seal))? {
+            return Ok(Some(signed));
+        }
         let Some(id) = inner.find_scope_id(scope).await? else {
             return Ok(None);
         };

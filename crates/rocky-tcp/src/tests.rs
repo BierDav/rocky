@@ -556,6 +556,35 @@ mod websocket {
     }
 
     #[tokio::test]
+    async fn a_closed_attachment_still_closes_an_upgraded_websocket_with_a_handshake()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let port = attachment.transport();
+        attachment.close().await;
+        let (client, upgraded) = tokio::io::duplex(1 << 16);
+        let server_read = Arc::default();
+        let upgraded = Recorded {
+            inner: upgraded,
+            read: Arc::clone(&server_read),
+        };
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        let served = HeldRpc {
+            client,
+            server_read,
+            admitted,
+            port,
+        }
+        .closes_with_a_handshake()
+        .await?;
+        assert!(served.is_err(), "a closed attachment refuses the socket");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_unreadable_hello_still_closes_the_websocket_with_a_handshake() -> Result<(), Failure>
     {
         let attachment = Attachment::external("wss://prism.example/rocky");

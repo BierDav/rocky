@@ -167,9 +167,14 @@ async fn a_copy_that_contradicts_its_own_history_refuses_to_open_as_diverged() -
     a.add(1, "written").await;
     a.close().await;
     drop(a);
-    let miscounted = rusqlite::Connection::open(directory.join("rocky.sqlite"))?
-        .execute("UPDATE secure_scope_shapes SET records=records+1", [])?;
-    assert!(miscounted > 0, "the written row is counted in its scope");
+    let miscounted = rusqlite::Connection::open(directory.join("rocky.sqlite"))?.execute(
+        "INSERT INTO secure_scope_shapes(scope,shape,records) VALUES(1,x'00',1)",
+        [],
+    )?;
+    assert_eq!(
+        miscounted, 1,
+        "a shape count without stored rows is recorded"
+    );
 
     let refused = Device::open(&directory, None)
         .await

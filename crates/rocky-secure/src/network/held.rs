@@ -1,5 +1,5 @@
 use super::*;
-use crate::replica::roles::MAX_FRONTIER_SCOPES;
+use crate::replica::{HeldWalk, roles::MAX_FRONTIER_SCOPES};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HeldToken {
@@ -86,28 +86,33 @@ impl NativeSession {
                     .map(|(ours, _)| ours.scope),
             );
         }
+        for scope in proven.iter().filter(|scope| !differing.contains(scope)) {
+            replica.keep_held_walk(self.peer, *scope, None);
+        }
         for scope in differing {
-            let mut after = None;
+            let mut walk = replica.held_walk(self.peer, scope);
             loop {
                 if self.budget_low(MAX_SECURE_FRAME) {
                     return Ok(true);
                 }
-                let (_, next) = self.pull_held_page(replica, scope, after, quota).await?;
-                match next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
-            }
-            after = None;
-            loop {
-                if self.budget_low(MAX_SECURE_FRAME) {
-                    return Ok(true);
-                }
-                let (_, next) = self.push_held_page(replica, scope, after, quota).await?;
-                match next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
+                walk = match walk {
+                    HeldWalk::Pulling(after) => {
+                        match self.pull_held_page(replica, scope, after, quota).await?.1 {
+                            Some(next) => HeldWalk::Pulling(Some(next)),
+                            None => HeldWalk::Pushing(None),
+                        }
+                    }
+                    HeldWalk::Pushing(after) => {
+                        match self.push_held_page(replica, scope, after, quota).await?.1 {
+                            Some(next) => HeldWalk::Pushing(Some(next)),
+                            None => {
+                                replica.keep_held_walk(self.peer, scope, None);
+                                break;
+                            }
+                        }
+                    }
+                };
+                replica.keep_held_walk(self.peer, scope, Some(walk));
             }
         }
         Ok(false)

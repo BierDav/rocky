@@ -144,6 +144,7 @@ pub use checkpoint::{
     RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
+pub(crate) use held::HeldWalk;
 pub use held::{CurrentValue, HeldChange, HeldField, HeldIntent, HeldKind, HeldRow, SignedVoid};
 pub use migrate::ProjectionPlan;
 use p2panda_core::validate_backlink;
@@ -746,6 +747,7 @@ pub struct EncryptedReplica<A> {
     opened_sql: sql::Opened,
     observable: queries::Observable,
     sql_writing: Arc<AtomicBool>,
+    held_walks: Arc<std::sync::Mutex<held::HeldWalks>>,
 }
 impl<A> Clone for EncryptedReplica<A> {
     fn clone(&self) -> Self {
@@ -758,6 +760,7 @@ impl<A> Clone for EncryptedReplica<A> {
             opened_sql: self.opened_sql.clone(),
             observable: self.observable.clone(),
             sql_writing: self.sql_writing.clone(),
+            held_walks: self.held_walks.clone(),
         }
     }
 }
@@ -1485,6 +1488,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             opened_sql: sql::Opened::default(),
             observable,
             sql_writing: Arc::default(),
+            held_walks: Arc::default(),
         };
         if let Some(revocations) = opening_revocations {
             replica.learn_revocations(&revocations).await?;

@@ -3,16 +3,33 @@ use crate::network::holdings::{HoldingProof, key_proof};
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn holding_required(&self, scope: ResourceScope) -> bool {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .holding_required(scope)
+    }
+
+    pub(crate) async fn admissible_scopes(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        scopes: &[ResourceScope],
+        proved: &std::collections::BTreeSet<ResourceScope>,
+        held_readers: bool,
+    ) -> Vec<ResourceScope> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        if inner.partitioned(scope) {
-            return true;
-        }
-        if let Some(typed) = &inner.workspace.typed {
-            return !typed.declarations.iter().any(|table| table.scope == scope);
-        }
-        !inner.tables.contains(&scope.table)
-            || !inner.domains.contains(&scope.domain.domain)
-            || scope.domain.app != inner.definition.app
+        scopes
+            .iter()
+            .copied()
+            .filter(|scope| {
+                (!inner.holding_required(*scope) || proved.contains(scope))
+                    && (inner.authorize_peer(peer, credentials, *scope).is_ok()
+                        || (held_readers
+                            && inner
+                                .authorize_held_reader(peer, credentials, *scope)
+                                .is_ok()))
+            })
+            .collect()
     }
 
     pub(crate) async fn holding_proofs(
@@ -82,7 +99,47 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(offers)
     }
 
-    pub(crate) async fn verify_holding(
+    pub(crate) async fn verify_holdings(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        binding: Commitment,
+        candidates: &[HoldingCandidate<'_>],
+    ) -> Result<Vec<ResourceScope>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut held = Vec::new();
+        for (scope, proofs, offer) in candidates {
+            if inner.verify_holding(peer, credentials, binding, *scope, proofs, *offer)? {
+                held.push(*scope);
+            }
+        }
+        Ok(held)
+    }
+}
+
+pub(crate) type HoldingCandidate<'a> = (
+    ResourceScope,
+    &'a [HoldingProof],
+    Option<(
+        &'a rocky_core::PartitionTuple,
+        &'a rocky_core::PartitionName,
+    )>,
+);
+
+impl<A: RowApplication> Inner<A> {
+    fn holding_required(&self, scope: ResourceScope) -> bool {
+        if self.partitioned(scope) {
+            return true;
+        }
+        if let Some(typed) = &self.workspace.typed {
+            return !typed.declarations.iter().any(|table| table.scope == scope);
+        }
+        !self.tables.contains(&scope.table)
+            || !self.domains.contains(&scope.domain.domain)
+            || scope.domain.app != self.definition.app
+    }
+
+    fn verify_holding(
         &self,
         peer: PublicKey,
         credentials: &CredentialChain,
@@ -91,23 +148,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
         proofs: &[HoldingProof],
         offer: Option<(&rocky_core::PartitionTuple, &rocky_core::PartitionName)>,
     ) -> Result<bool, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        if !inner.partitioned(scope) {
+        if !self.partitioned(scope) {
             return Ok(false);
         }
         let known = match offer {
             Some((tuple, name)) => {
-                if inner.check_tuple(scope, tuple, name).is_err() {
+                if self.check_tuple(scope, tuple, name).is_err() {
                     return Ok(false);
                 }
                 tuple
             }
-            None => match inner.partitions.get(&scope) {
+            None => match self.partitions.get(&scope) {
                 Some(tuple) => tuple,
                 None => return Ok(false),
             },
         };
-        let grants = match inner.partition_grants(credentials, peer, scope, known) {
+        let grants = match self.partition_grants(credentials, peer, scope, known) {
             Ok(grants) => grants,
             Err(Error::Rejected(_)) => return Ok(false),
             Err(error) => return Err(error),
@@ -120,9 +176,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if !whole(Right::Read) && !whole(Right::Custody) {
             return Ok(false);
         }
-        let own = match inner.partition_grants(
-            &inner.config.credentials,
-            inner.config.node.public_key(),
+        let own = match self.partition_grants(
+            &self.config.credentials,
+            self.config.node.public_key(),
             scope,
             known,
         ) {
@@ -136,7 +192,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Ok(true);
         }
         for proof in proofs {
-            if let Some(key) = inner.opening_key(scope, proof.epoch)
+            if let Some(key) = self.opening_key(scope, proof.epoch)
                 && crate::network::holdings::verify_key_proof(key, binding, &proof.value)?
             {
                 return Ok(true);

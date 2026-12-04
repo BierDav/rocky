@@ -608,20 +608,21 @@ impl NativeSession {
                 }) => {
                     self.accept_link_proofs(replica, &scopes, &proofs, &partitions)
                         .await?;
-                    let mut accepted = Vec::new();
-                    for scope in scopes {
-                        if self.require_holding(replica, scope).await.is_ok()
-                            && replica
-                                .authorize_scope_peer(self.peer, &self.credentials, scope)
-                                .await
-                                .is_ok()
-                        {
-                            self.proved.insert(scope);
-                            accepted.push(scope);
-                        } else {
-                            self.proved.remove(&scope);
+                    let accepted = replica
+                        .admissible_scopes(
+                            self.peer,
+                            &self.credentials,
+                            &scopes,
+                            &self.proved,
+                            false,
+                        )
+                        .await;
+                    for scope in &scopes {
+                        if !accepted.contains(scope) {
+                            self.proved.remove(scope);
                         }
                     }
+                    self.proved.extend(accepted.iter().copied());
                     self.send(HoldingMessage::Proved { scopes: accepted })
                         .await?;
                 }

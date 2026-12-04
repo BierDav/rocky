@@ -504,8 +504,11 @@ impl<A: RowApplication> Inner<A> {
         }
         self.ledger_marks(scope).await
     }
+    async fn ledger_suspended(&self, scope: ResourceScope) -> Result<bool, Error> {
+        Ok(!self.ledger_readable(scope) || self.ledger_queued(scope).await?)
+    }
     pub(super) async fn ledger_waits(&self, scope: ResourceScope) -> Result<bool, Error> {
-        if !self.ledger_readable(scope) || self.ledger_queued(scope).await? {
+        if self.ledger_suspended(scope).await? {
             return Ok(true);
         }
         if !self.has_pruned_prefix(scope).await? {
@@ -529,7 +532,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         mark: Option<(i64, IdentityLedger)>,
     ) -> Result<IdentityLedger, Error> {
-        if self.ledger_waits(scope).await? {
+        if self.ledger_suspended(scope).await? {
             return Ok(IdentityLedger::default());
         }
         let (mut after, mut ledger) = match (self.checkpoint_record(id, true).await?, mark) {
@@ -587,12 +590,28 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+    pub(super) async fn raise_ledger(
+        &self,
+        scope: ResourceScope,
+        births: &[checkpoint::IdentityMark],
+    ) -> Result<(), Error> {
+        if births.is_empty() || self.ledger_suspended(scope).await? {
+            return Ok(());
+        }
+        for birth in births {
+            self.fold_ledger(scope, birth).await?;
+        }
+        Ok(())
+    }
     pub(super) async fn replace_ledger(
         &self,
         scope: ResourceScope,
         ledger: IdentityLedger,
     ) -> Result<(), Error> {
-        let marks = ledger.into_marks();
+        let marks = match self.ledger_suspended(scope).await? {
+            true => Vec::new(),
+            false => ledger.into_marks(),
+        };
         let ledger_unchanged = self.ledger_marks(scope).await? == marks;
         if ledger_unchanged {
             return Ok(());
@@ -727,14 +746,44 @@ impl<A: RowApplication> Inner<A> {
                 .map(|(table, updates)| (table.as_str(), *updates)),
         ))
     }
+    pub(super) async fn rebuild_waiting_ledgers(
+        &self,
+    ) -> Result<BTreeMap<i64, IdentityLedger>, Error> {
+        let mut rebuilt = BTreeMap::new();
+        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
+                return Err(Error::Corrupt("identity ledger scope".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if self.ledger_suspended(scope).await? || !self.ledger_waits(scope).await? {
+                continue;
+            }
+            let recomputed = self.recomputed_ledger(scope, *id).await?;
+            let history = recomputed.clone().into_marks();
+            let stored = self.ledger_marks(scope).await?;
+            let within_history = stored.iter().all(|mark| {
+                history.iter().any(|held| {
+                    held.author == mark.author
+                        && held.signer == mark.signer
+                        && held.sequence >= mark.sequence
+                })
+            });
+            if within_history && history != stored {
+                self.replace_ledger(scope, recomputed.clone()).await?;
+            }
+            rebuilt.insert(*id, recomputed);
+        }
+        Ok(rebuilt)
+    }
     pub(super) async fn verify_identity_ledgers(&self) -> Result<(), Error> {
-        self.verify_identity_ledgers_from(&BTreeMap::new())
+        self.verify_identity_ledgers_from(&BTreeMap::new(), BTreeMap::new())
             .await
             .map(drop)
     }
     pub(super) async fn verify_identity_ledgers_from(
         &self,
         marks: &BTreeMap<i64, checkpoint::AuditMark>,
+        mut rebuilt: BTreeMap<i64, IdentityLedger>,
     ) -> Result<BTreeMap<i64, (ResourceScope, checkpoint::Audited)>, Error> {
         let mut audited = BTreeMap::new();
         if !rows(&self.conn, "SELECT 1 FROM secure_identity_own o LEFT JOIN secure_identity_marks p ON p.scope=o.scope AND p.author=o.author WHERE p.author IS NULL OR o.sequence<0 OR o.sequence>p.sequence OR EXISTS(SELECT 1 FROM secure_identity_tables t JOIN secure_identity_partitions b ON b.allocation=t.id WHERE t.scope=o.scope AND b.scope<>o.scope) LIMIT 1").await?.is_empty() {
@@ -755,7 +804,10 @@ impl<A: RowApplication> Inner<A> {
             let ledger = self.ledger_marks(scope).await?;
             let queued = self.ledger_queued(scope).await?;
             let recomputed = match (queued, self.ledger_readable(scope)) {
-                (false, true) => Some(self.verified_ledger(scope, *id, &ledger, marks).await?),
+                (false, true) => Some(match rebuilt.remove(id) {
+                    Some(rebuilt) => rebuilt,
+                    None => self.verified_ledger(scope, *id, &ledger, marks).await?,
+                }),
                 _ => None,
             };
             if (queued && !ledger.is_empty())

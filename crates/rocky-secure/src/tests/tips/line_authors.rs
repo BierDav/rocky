@@ -638,3 +638,49 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
     );
     assert_eq!(after.finalized, Some(newest));
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_expiring_before_a_scope_compacts_does_not_skip_that_scope() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (replica, _) = identity_replica(
+        &f,
+        &dir.path().join("expiring.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&f, &replica).await;
+    insert(&f, &replica, 1, "Sealed").await;
+    let excluding = seal(&f, &replica).await;
+    insert(&f, &replica, 2, "Excluded").await;
+    let sealed = excluding.id().unwrap();
+    replica
+        .receive_tip_statements(&moved_to(&f, &excluding))
+        .await
+        .unwrap();
+    let domain = f.public.domain;
+    replica.finalize_path(domain).await.unwrap();
+    let before = replica.compaction_status(domain).await.unwrap();
+    assert_eq!(before.finalized, Some(sealed));
+    assert_eq!(before.compacted, None);
+
+    replica
+        .before_scope_compacts(|| {
+            crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
+        })
+        .await;
+    let compacted = replica.compact(domain, 0).await;
+    let expired_mid_run = crate::CLOCK_SKEW.with(|skew| skew.replace(0));
+
+    assert_eq!(
+        expired_mid_run, PAST_DEVICE_EXPIRY_SECONDS,
+        "the device expired before the held scope compacted"
+    );
+    let after = replica.compaction_status(domain).await.unwrap();
+    assert!(
+        compacted.is_err(),
+        "the marker must not pass a held scope without its checkpoint, got {compacted:?} with {after:?}"
+    );
+    assert_eq!(after, before, "a failed compaction committed nothing");
+}

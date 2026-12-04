@@ -558,6 +558,8 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     seal_finalized_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
+    scope_compaction_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
     compaction_published_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
     stage_fault: Option<(checkpoint::Stage, usize)>,
@@ -1259,6 +1261,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             base_prepare_pause: None,
             #[cfg(test)]
             seal_finalized_hook: None,
+            #[cfg(test)]
+            scope_compaction_hook: None,
             #[cfg(test)]
             compaction_published_hook: None,
             #[cfg(test)]

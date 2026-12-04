@@ -47,6 +47,7 @@ impl Extensions {
 }
 
 pub(crate) const ROW_FORMAT: u8 = 21;
+pub(crate) const MAX_PREVIOUS: usize = 64;
 pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chain is unknown";
 
 #[derive(Clone, Debug)]
@@ -321,7 +322,7 @@ fn check_header(header: &Header<Extensions>) -> Result<(), Error> {
             return Err(denied("unsupported row frame format"));
         }
         if header.extensions.births.len() > 32
-            || header.previous.len() > 64
+            || header.previous.len() > MAX_PREVIOUS
             || header.seq_num > i64::MAX as u64
             || header.timestamp > rocky_core::MAX_CLOCK
             || header.extensions.author_sequence > i64::MAX as u64

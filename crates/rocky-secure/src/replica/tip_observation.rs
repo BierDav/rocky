@@ -293,7 +293,10 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    fn inherited_marks(&self, graph: &TipGraph) -> Result<BTreeMap<WriterId, u64>, Error> {
+    pub(super) fn inherited_marks(
+        &self,
+        graph: &TipGraph,
+    ) -> Result<BTreeMap<WriterId, u64>, Error> {
         Ok(Self::tip_parent(graph, self.workspace.tip)?
             .map(|(_, inherited)| {
                 inherited

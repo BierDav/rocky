@@ -1130,3 +1130,168 @@ async fn zero_row_and_unchanged_dml_emit_no_frames_for_untouched_scopes() {
     assert_eq!(mixed.frames.len(), 1);
     assert_eq!(mixed.frames[0].scope().unwrap(), t.salaries);
 }
+
+const LINE_SIGNERS_PAST_THE_PREVIOUS_LIMIT: usize = crate::wire::MAX_PREVIOUS + 2;
+
+async fn append_as(
+    t: &Typed,
+    replica: &EncryptedReplica<TypedRows>,
+    signer: &crate::LineNode,
+    entry: &str,
+) -> EncryptedFrame {
+    replica
+        .select_line_node_unchecked(crate::LineNode {
+            key: signer.key.clone(),
+            credentials: signer.credentials.clone(),
+        })
+        .await
+        .unwrap();
+    let session = sql(replica, &[t.items]).await;
+    let written = session
+        .run(
+            "INSERT INTO items(key,title,done) VALUES('log',?1,0) ON CONFLICT(key) DO UPDATE SET title=title||?1",
+            vec![text(entry)],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{entry} must commit: {error}"));
+    let [frame] = written.committed.unwrap().frames.try_into().unwrap();
+    frame
+}
+
+async fn many_line_signers_wrote_items(
+    t: &Typed,
+    replica: &EncryptedReplica<TypedRows>,
+) -> (Vec<crate::LineNode>, Vec<EncryptedFrame>) {
+    let mut signers = Vec::new();
+    let mut frames = Vec::new();
+    for index in 0..LINE_SIGNERS_PAST_THE_PREVIOUS_LIMIT {
+        let key = PrivateKey::new();
+        let signer = crate::LineNode {
+            credentials: t.credentials(&key, t.full()),
+            key,
+        };
+        frames.push(append_as(t, replica, &signer, &format!("{index},")).await);
+        signers.push(signer);
+    }
+    (signers, frames)
+}
+
+fn header(frame: &EncryptedFrame) -> &p2panda_core::Header<crate::wire::Extensions> {
+    &frame.operation_ref().unwrap().header
+}
+
+fn hash(frame: &EncryptedFrame) -> p2panda_core::Hash {
+    frame.operation_ref().unwrap().hash
+}
+
+async fn log_title(replica: &EncryptedReplica<TypedRows>, t: &Typed) -> Vec<Vec<SqlValue>> {
+    select(
+        &sql(replica, &[t.items]).await,
+        "SELECT title FROM items WHERE key='log'",
+    )
+    .await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_intent_names_the_newest_heads_once_more_line_signers_wrote_its_scope_than_previous_holds()
+ {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let alice = t
+        .open(
+            &dir.path().join("a.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    let (signers, mut frames) = many_line_signers_wrote_items(&t, &alice).await;
+    let newest_signer = frames.last().unwrap();
+    assert_eq!(
+        header(newest_signer).previous.len(),
+        crate::wire::MAX_PREVIOUS
+    );
+    assert!(
+        !header(newest_signer).previous.contains(&hash(&frames[0])),
+        "a new signer drops the oldest head"
+    );
+    let returning = append_as(&t, &alice, &signers[0], "again").await;
+    assert_eq!(header(&returning).backlink, Some(hash(&frames[0])));
+    assert_eq!(header(&returning).previous.len(), crate::wire::MAX_PREVIOUS);
+    assert!(
+        !header(&returning).previous.contains(&hash(&frames[1])),
+        "an existing signer keeps its own log and drops the oldest other head"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| header(frame).timestamp < header(&returning).timestamp),
+        "the clock still follows every head, named or not"
+    );
+    frames.push(returning);
+    let mut expected: String = (0..LINE_SIGNERS_PAST_THE_PREVIOUS_LIMIT)
+        .map(|index| format!("{index},"))
+        .collect();
+    expected.push_str("again");
+    assert_eq!(log_title(&alice, &t).await, vec![vec![text(&expected)]]);
+
+    let bob = t
+        .open(
+            &dir.path().join("b.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    for frame in &frames {
+        assert_eq!(
+            bob.receive(frame.clone()).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+    }
+    assert_eq!(log_title(&bob, &t).await, vec![vec![text(&expected)]]);
+
+    let carol = t
+        .open(
+            &dir.path().join("c.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    for frame in frames.iter().rev() {
+        carol.receive(frame.clone()).await.unwrap();
+    }
+    for frame in &frames {
+        assert_eq!(
+            carol.receipt_status(hash(frame)).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+    }
+    assert_eq!(
+        log_title(&carol, &t).await,
+        vec![vec![text(&expected)]],
+        "capped intents arriving first still replay in stamp order"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_intent_after_a_seal_names_no_head_the_seal_covers() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let alice = t
+        .open(
+            &dir.path().join("a.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &[t.items],
+        )
+        .await;
+    let (signers, _) = many_line_signers_wrote_items(&t, &alice).await;
+    seal_and_compact(&alice, &t.publisher, t.domain).await;
+    let returning = append_as(&t, &alice, &signers[1], "sealed").await;
+    assert!(
+        header(&returning).previous.is_empty(),
+        "every head is final under the seal the tip continues"
+    );
+}

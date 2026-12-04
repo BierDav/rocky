@@ -2025,8 +2025,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) async fn select_line_node_unchecked(&self, node: LineNode) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn select_line_node_unchecked(&self, node: LineNode) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.node_author = Some(identity::NodeAuthor {
             writer: identity::node_writer(&node.credentials, &node.key.public_key())?,

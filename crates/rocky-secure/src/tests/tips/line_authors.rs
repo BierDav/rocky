@@ -533,17 +533,15 @@ async fn a_device_expiring_after_the_compaction_marker_commits_still_reports_suc
         "the device expired after the compaction marker committed"
     );
     let after = replica.compaction_status(domain).await.unwrap();
-    match compacted {
-        Ok(_) => assert_eq!(
-            after.compacted,
-            Some(sealed),
-            "a successful compaction committed its marker"
-        ),
-        Err(error) => assert_eq!(
-            after, before,
-            "a failed compaction ({error:?}) committed nothing"
-        ),
-    }
+    let report = compacted.unwrap_or_else(|error| {
+        panic!("the compaction marker committed ({after:?}), but the call returned {error:?}")
+    });
+    assert_eq!(after.compacted, Some(sealed));
+    assert_eq!(report.compacted, Some(sealed));
+    assert_eq!(
+        report.waiting.as_deref(),
+        Some(crate::replica::DEVICE_CREDENTIAL_EXPIRED)
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

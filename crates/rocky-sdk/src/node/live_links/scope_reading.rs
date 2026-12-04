@@ -28,6 +28,18 @@ pub(in crate::node) struct ScopeReading {
 }
 
 impl ScopeReading {
+    pub(in crate::node) async fn from_handshake(
+        live: &Registry,
+        scope: ResourceScope,
+        state: link::ScopeState,
+    ) -> Result<Self, Failure> {
+        live.between_scope_reads(ScopeReadSite::LinkOpen, scope)
+            .await?;
+        Ok(Self {
+            token: ScopeToken::from_handshake(state.token),
+            frontier: state.frontier,
+        })
+    }
     pub(in crate::node) async fn racing_commit_stays_dirty(
         node: &Node,
         live: &Registry,

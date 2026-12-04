@@ -97,26 +97,35 @@ impl NativeSession {
                 return Err(denied("the peer offers another seal's checkpoint"));
             }
             let checkpoint = signed.id()?;
-            let (after, complete) = match replica.rebootstrap_progress(scope).await? {
-                Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-                _ => {
-                    replica.begin_seal_pull(*signed).await?;
-                    staged_progress(replica, scope).await?
-                }
-            };
-            if !self
-                .fetch_pages(
-                    replica,
-                    scope,
-                    checkpoint,
-                    (after, complete),
-                    CHECKPOINT_PAGE,
-                )
-                .await?
-            {
+            let staged = replica.rebootstrap_progress(scope).await?;
+            let span = import_span(scope, checkpoint, staged.as_ref());
+            let pulled = tracing::Instrument::instrument(
+                async {
+                    let progress = match staged {
+                        Some((staged, cursor, complete)) if staged == checkpoint => {
+                            (cursor, complete)
+                        }
+                        _ => {
+                            replica.begin_seal_pull(*signed).await?;
+                            staged_progress(replica, scope).await?
+                        }
+                    };
+                    if !self
+                        .fetch_pages(replica, scope, checkpoint, progress, CHECKPOINT_PAGE)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    replica.finish_seal_pull(scope).await?;
+                    Ok(true)
+                },
+                span.clone(),
+            )
+            .await;
+            finish_import_span(&span, &pulled, |finished| *finished);
+            if !pulled? {
                 return Ok(SealPull::Exhausted);
             }
-            replica.finish_seal_pull(scope).await?;
         }
         Ok(if missing {
             SealPull::Unavailable
@@ -432,21 +441,30 @@ impl NativeSession {
     ) -> Result<Option<RebootstrapReport>, Error> {
         let scope = signed.statement.scope;
         let checkpoint = signed.id()?;
-        let progress = match replica.rebootstrap_progress(scope).await? {
-            Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-            _ => {
-                replica.begin_import(*signed, surface).await?;
-                staged_progress(replica, scope).await?
-            }
-        };
-        if !self
-            .fetch_pages(replica, scope, checkpoint, progress, quota)
-            .await?
-        {
-            return Ok(None);
-        }
-        let report = replica.finish_rebootstrap(scope).await?;
-        Ok(Some(report))
+        let staged = replica.rebootstrap_progress(scope).await?;
+        let span = import_span(scope, checkpoint, staged.as_ref());
+        let imported = tracing::Instrument::instrument(
+            async {
+                let progress = match staged {
+                    Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
+                    _ => {
+                        replica.begin_import(*signed, surface).await?;
+                        staged_progress(replica, scope).await?
+                    }
+                };
+                if !self
+                    .fetch_pages(replica, scope, checkpoint, progress, quota)
+                    .await?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(replica.finish_rebootstrap(scope).await?))
+            },
+            span.clone(),
+        )
+        .await;
+        finish_import_span(&span, &imported, Option::is_some);
+        imported
     }
     async fn fetch_pages<A: RowApplication>(
         &mut self,
@@ -770,6 +788,33 @@ impl NativeSession {
             _ => Err(denied("unexpected native request")),
         }
     }
+}
+
+fn import_span(
+    scope: ResourceScope,
+    checkpoint: Commitment,
+    staged: Option<&(Commitment, Option<Commitment>, bool)>,
+) -> tracing::Span {
+    let replaced = staged.filter(|(staged, _, _)| *staged != checkpoint);
+    tracing::debug_span!(
+        "checkpoint_import",
+        scope = rocky_core::scope_label(&scope),
+        resumed =
+            staged.is_some_and(|(staged, cursor, _)| *staged == checkpoint && cursor.is_some()),
+        replaced = replaced.is_some(),
+        cursor_lost = replaced.is_some_and(|(_, cursor, _)| cursor.is_some()),
+        finished = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        error = tracing::field::Empty
+    )
+}
+fn finish_import_span<T>(
+    span: &tracing::Span,
+    result: &Result<T, Error>,
+    finished: impl Fn(&T) -> bool,
+) {
+    span.record("finished", result.as_ref().is_ok_and(finished));
+    trace::outcome(span, result);
 }
 
 async fn staged_progress<A: RowApplication>(

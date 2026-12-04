@@ -11,16 +11,22 @@ pub(crate) fn session(channel: u16) -> Span {
     tracing::debug_span!("session", channel)
 }
 pub(crate) fn serve(session: &Span, channel: u16, family: &'static str) -> Span {
-    tracing::debug_span!(parent: session, "serve", channel, family, outcome = Empty)
+    tracing::debug_span!(
+        parent: session,
+        "serve",
+        channel,
+        family,
+        outcome = Empty,
+        error = Empty
+    )
 }
 pub(crate) fn outcome<T>(span: &Span, result: &Result<T, Error>) {
-    span.record(
-        "outcome",
-        match result {
-            Ok(_) => "ok",
-            Err(error) => error.category(),
-        },
-    );
+    match result {
+        Ok(_) => span.record("outcome", "ok"),
+        Err(error) => span
+            .record("outcome", error.category())
+            .record("error", tracing::field::display(error)),
+    };
 }
 pub(crate) struct Request {
     span: Span,

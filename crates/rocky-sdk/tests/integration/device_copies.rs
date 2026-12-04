@@ -157,3 +157,33 @@ async fn a_restored_copy_never_authors_and_rejoins_as_a_new_device() -> Result<(
     a.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_contradicts_its_own_history_refuses_to_open_as_diverged() -> Result<(), Failure>
+{
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("a");
+    let a = Device::create(&directory, None).await?;
+    a.add(1, "written").await;
+    a.close().await;
+    drop(a);
+    let miscounted = rusqlite::Connection::open(directory.join("rocky.sqlite"))?
+        .execute("UPDATE secure_scope_shapes SET records=records+1", [])?;
+    assert!(miscounted > 0, "the written row is counted in its scope");
+
+    let refused = Device::open(&directory, None)
+        .await
+        .err()
+        .ok_or("a diverged copy opened")?;
+    let refused = refused
+        .downcast_ref::<rocky_sdk::Error>()
+        .ok_or("open failed without a typed error")?;
+    assert_eq!(refused.kind(), &ErrorKind::ReplicaDiverged, "{refused:?}");
+    assert_eq!(refused.code(), "replica_diverged");
+    assert!(!refused.retryable());
+    assert!(
+        refused.to_string().contains("join again as a new device"),
+        "{refused}"
+    );
+    Ok(())
+}

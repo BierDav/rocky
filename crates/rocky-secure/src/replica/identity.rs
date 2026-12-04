@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod receipts;
 
 pub(super) const LEDGER_WAITS: &str = "the scope waits for its base before this frame reapplies";
+const LEDGER_DIVERGED: &str = "identity ledger or summary differs from its history";
 
 const LEDGER_SOURCES: [(&str, bool); 8] = [
     ("secure_applied", true),
@@ -629,18 +630,19 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn reseed_ledger(&self, scope: ResourceScope, id: i64) -> Result<(), Error> {
         if !self.ledger_readable(scope) {
-            self.replace_ledger(scope, IdentityLedger::default())
-                .await?;
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO secure_rebuild_scopes VALUES(?)",
-                    [encode(&scope)?],
-                )
-                .await?;
-            return Ok(());
+            return self.queue_ledger_rebuild(scope).await;
         }
         self.replace_ledger(scope, self.recomputed_ledger(scope, id).await?)
             .await
+    }
+    pub(crate) async fn queue_ledger_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO secure_rebuild_scopes VALUES(?)",
+                [encode(&scope)?],
+            )
+            .await?;
+        self.replace_ledger(scope, IdentityLedger::default()).await
     }
     fn ledger_readable(&self, scope: ResourceScope) -> bool {
         self.opening_keys().any(|key| key.scope == scope)
@@ -746,8 +748,9 @@ impl<A: RowApplication> Inner<A> {
                 .map(|(table, updates)| (table.as_str(), *updates)),
         ))
     }
-    pub(super) async fn rebuild_waiting_ledgers(
+    pub(super) async fn repair_ledgers(
         &self,
+        marks: &BTreeMap<i64, checkpoint::AuditMark>,
     ) -> Result<BTreeMap<i64, IdentityLedger>, Error> {
         let mut rebuilt = BTreeMap::new();
         for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
@@ -755,20 +758,18 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("identity ledger scope".into()));
             };
             let scope: ResourceScope = decode(scope)?;
-            if self.ledger_suspended(scope).await? || !self.ledger_waits(scope).await? {
+            if self.ledger_queued(scope).await? {
+                self.replace_ledger(scope, IdentityLedger::default())
+                    .await?;
                 continue;
             }
-            let recomputed = self.recomputed_ledger(scope, *id).await?;
-            let history = recomputed.clone().into_marks();
+            if !self.ledger_readable(scope) {
+                continue;
+            }
             let stored = self.ledger_marks(scope).await?;
-            let within_history = stored.iter().all(|mark| {
-                history.iter().any(|held| {
-                    held.author == mark.author
-                        && held.signer == mark.signer
-                        && held.sequence >= mark.sequence
-                })
-            });
-            if within_history && history != stored {
+            let recomputed = self.verified_ledger(scope, *id, &stored, marks).await?;
+            let history = recomputed.clone().into_marks();
+            if differing_author(&stored, &history).is_some() && covered_by(&stored, &history) {
                 self.replace_ledger(scope, recomputed.clone()).await?;
             }
             rebuilt.insert(*id, recomputed);
@@ -810,29 +811,48 @@ impl<A: RowApplication> Inner<A> {
                 }),
                 _ => None,
             };
-            if (queued && !ledger.is_empty())
-                || recomputed
-                    .as_ref()
-                    .is_some_and(|recomputed| ledger != recomputed.clone().into_marks())
-                || ledger.iter().any(|mark| {
-                    !permanent.iter().any(|held| {
-                        held.author == mark.author
-                            && held.signer == mark.signer
-                            && held.sequence >= mark.sequence
-                    })
-                })
-                || self
-                    .summary_marks(scope)
+            let expected = match (queued, &recomputed) {
+                (true, _) => Some(Vec::new()),
+                (false, Some(recomputed)) => Some(recomputed.clone().into_marks()),
+                (false, None) => None,
+            };
+            if let Some(expected) = expected
+                && let Some(author) = differing_author(&ledger, &expected)
+            {
+                return Err(diverged(
+                    scope,
+                    author,
+                    mark_label(held_mark(&ledger, author)),
+                    "recomputed",
+                    mark_label(held_mark(&expected, author)),
+                ));
+            }
+            if let Some(mark) = ledger
+                .iter()
+                .find(|mark| !covered_by(std::slice::from_ref(*mark), &permanent))
+            {
+                return Err(diverged(
+                    scope,
+                    mark.author,
+                    mark_label(Some(mark)),
+                    "permanent",
+                    mark_label(held_mark(&permanent, mark.author)),
+                ));
+            }
+            if let Some((author, sequence)) =
+                self.summary_marks(scope)
                     .await?
-                    .iter()
-                    .any(|(author, sequence)| {
-                        !permanent
-                            .iter()
-                            .any(|held| held.author == *author && held.sequence >= *sequence)
+                    .into_iter()
+                    .find(|(author, sequence)| {
+                        held_mark(&permanent, *author).is_none_or(|held| held.sequence < *sequence)
                     })
             {
-                return Err(Error::Corrupt(
-                    "identity ledger or summary differs from its history".into(),
+                return Err(diverged(
+                    scope,
+                    author,
+                    format!("summary {sequence}"),
+                    "permanent",
+                    mark_label(held_mark(&permanent, author)),
                 ));
             }
             let resumable = match recomputed {
@@ -1099,6 +1119,55 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+}
+fn held_mark(
+    marks: &[checkpoint::IdentityMark],
+    author: WriterId,
+) -> Option<&checkpoint::IdentityMark> {
+    marks.iter().find(|mark| mark.author == author)
+}
+fn covered_by(marks: &[checkpoint::IdentityMark], bound: &[checkpoint::IdentityMark]) -> bool {
+    marks.iter().all(|mark| {
+        held_mark(bound, mark.author)
+            .is_some_and(|held| held.signer == mark.signer && held.sequence >= mark.sequence)
+    })
+}
+fn differing_author(
+    stored: &[checkpoint::IdentityMark],
+    expected: &[checkpoint::IdentityMark],
+) -> Option<WriterId> {
+    stored
+        .iter()
+        .chain(expected)
+        .map(|mark| mark.author)
+        .filter(|author| held_mark(stored, *author) != held_mark(expected, *author))
+        .min()
+}
+fn diverged(
+    scope: ResourceScope,
+    author: WriterId,
+    stored: String,
+    against: &str,
+    expected: String,
+) -> Error {
+    Error::Corrupt(format!(
+        "{LEDGER_DIVERGED}: scope {}, author {}: stored {stored}, {against} {expected}",
+        rocky_core::scope_label(&scope),
+        short_hex(author.as_bytes()),
+    ))
+}
+fn mark_label(mark: Option<&checkpoint::IdentityMark>) -> String {
+    mark.map_or_else(
+        || "none".into(),
+        |mark| format!("{}@{}", mark.sequence, short_hex(mark.signer.as_bytes())),
+    )
+}
+fn short_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 pub(super) fn key_digest(key: &[u8]) -> Vec<u8> {
     key[..key.len().min(16)].to_vec()

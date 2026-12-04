@@ -140,8 +140,8 @@ pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
     CoveredMark, CustodySummary, LogPosition, MAX_CHECKPOINT_LOGS, MAX_SEALED_OUTCOMES, PruneBlock,
-    PruneReport, PrunedPage, RebootstrapReport, RetentionLimits, RetentionPolicy, RetentionUsage,
-    SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
+    PruneReport, PrunedPage, RebootstrapReport, ReplicaDiverged, RetentionLimits, RetentionPolicy,
+    RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
 pub use held::{CurrentValue, HeldChange, HeldField, HeldIntent, HeldKind, HeldRow, SignedVoid};
@@ -1465,7 +1465,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.adopt_keys().await?;
         inner.load_direct().await?;
         inner.rebuild_voided().await?;
-        inner.verify_open().await?;
+        inner.verify_open().await.map_err(|error| match error {
+            Error::Corrupt(reason) => Error::Application(Box::new(ReplicaDiverged { reason })),
+            error => error,
+        })?;
         let opening_revocations = inner.opening_revocations.take();
         let node = inner.config.node.public_key();
         let observable = inner.workspace.queries.observable.clone();

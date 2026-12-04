@@ -8,6 +8,21 @@ pub struct AuditReport {
     pub replayed: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaDiverged {
+    pub reason: String,
+}
+impl std::fmt::Display for ReplicaDiverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this device's copy contradicts its own history and cannot open ({}); move its directory aside and join again as a new device",
+            self.reason
+        )
+    }
+}
+impl std::error::Error for ReplicaDiverged {}
+
 fn mismatch() -> Error {
     denied("projection differs from signed encrypted history")
 }
@@ -87,15 +102,15 @@ impl<A: RowApplication> Inner<A> {
         self.audit_positions().await?;
         self.audit_migration_accounts().await?;
         self.verify_admission_head().await?;
-        let rebuilt = transaction!(@without_wal_checkpoint self, |inner| {
-            inner.rebuild_waiting_ledgers().await
-        })?;
         let mut marks = BTreeMap::new();
         for (scope, id) in self.scope_ids().await? {
             if let Some(mark) = self.audit_mark(scope, id).await? {
                 marks.insert(id, mark);
             }
         }
+        let rebuilt = transaction!(@without_wal_checkpoint self, |inner| {
+            inner.repair_ledgers(&marks).await
+        })?;
         let mut audited = self.verify_identity_ledgers_from(&marks, rebuilt).await?;
         self.verify_no_frames_records().await?;
         let scopes: Vec<_> = self.config.keys.iter().map(|key| key.scope).collect();

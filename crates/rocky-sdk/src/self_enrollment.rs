@@ -353,6 +353,10 @@ impl Settings {
             return Err("the membership link is void; retry to link a fresh node".into());
         }
         settings.save(path).await?;
+        crate::database::fault::check(
+            path.parent().unwrap_or_else(|| Path::new("")),
+            crate::database::fault::Stage::LinkSaved,
+        )?;
         Ok(settings)
     }
 }

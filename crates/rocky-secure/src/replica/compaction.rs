@@ -551,7 +551,7 @@ impl<A: RowApplication> Inner<A> {
             } else {
                 previous
             };
-            if let Some((author, _)) = blocking_gaps(
+            if let Some((author, first_missing)) = blocking_gaps(
                 seal,
                 &self
                     .seal_starts(*id, previous, introductions.frontier(scope.table, at))
@@ -573,7 +573,10 @@ impl<A: RowApplication> Inner<A> {
                     {
                         Self::unverified_reason(*scope)
                     } else {
-                        format!("missing frames of author {author} through the seal's frontier")
+                        format!(
+                            "missing frames of author {author} from sequence {first_missing} through the frontier of seal {}",
+                            blockers::hex(&seal.id().map_err(credential)?)
+                        )
                     },
                 ));
             }

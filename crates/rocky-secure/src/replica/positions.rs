@@ -560,11 +560,15 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<BTreeMap<WriterId, Runs>, Error> {
         let custody = self.custody_scopes(now()?)?;
         let scopes = self.readiness_scopes(domain).await?;
+        let ready: BTreeSet<_> = scopes.iter().map(|(scope, _)| *scope).collect();
         let based = self.base_frontiers(domain, &scopes, &custody).await?;
         let mut accounted = BTreeMap::<WriterId, Vec<(u64, u64)>>::new();
         for range in self.position_ranges(domain).await?.iter() {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
+            if self.awaits_application(range, &ready) {
+                continue;
+            }
             if range.kind == 2 && custody.contains(&scope) {
                 match based.get(&(scope, author)) {
                     Some(covered) if *covered >= start => end = end.min(*covered),
@@ -577,6 +581,9 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .map(|(author, intervals)| (author, Runs::union(intervals)))
             .collect())
+    }
+    fn awaits_application(&self, range: &PositionRange, ready: &BTreeSet<ResourceScope>) -> bool {
+        range.pending && ready.contains(&range.scope) && self.has_scope_key(range.scope)
     }
     pub(super) async fn held_positions(
         &self,
@@ -591,7 +598,7 @@ impl<A: RowApplication> Inner<A> {
         for range in self.position_ranges(domain).await?.iter() {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
-            if range.pending && ready.contains(&scope) && self.has_scope_key(scope) {
+            if self.awaits_application(range, &ready) {
                 continue;
             }
             if range.kind == 2 && held_scopes.contains(&scope) && ready.contains(&scope) {

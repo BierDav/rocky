@@ -234,14 +234,15 @@ async fn frontier_past_an_unopenable_middle_member(middle_key: Option<[u8; 32]>)
     {
         status.unwrap();
     }
+    let base_waits_to_open = middle_key.is_some() && base.scope().unwrap() == unopenable;
     let frontier = p.seal_frontier(lineage.domain, false).await.unwrap();
     assert_eq!(
         frontier
             .iter()
             .find(|mark| mark.author == author)
             .map(|mark| mark.sequence),
-        Some(sequence(base)),
-        "a seal through the unreadable middle member would split the transaction: {frontier:?}"
+        (!base_waits_to_open).then(|| sequence(base)),
+        "a seal through the unreadable middle member would split the transaction, and one through a base that waits to open would never finalize: {frontier:?}"
     );
 }
 

@@ -760,7 +760,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
-fn hex(bytes: &Commitment) -> String {
+pub(super) fn hex(bytes: &Commitment) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn blocker_domains<A: RowApplication>(inner: &Inner<A>) -> BTreeSet<Scope> {

@@ -337,7 +337,7 @@ mod tests {
         );
         assert_eq!(crate::enrollment::VERSION, 50);
         assert_eq!(crate::bootstrap_intent::BOOTSTRAP_INTENT_VERSION, 2);
-        assert_eq!(crate::self_enrollment::BUNDLE_FORMAT, 9);
+        assert_eq!(crate::self_enrollment::BUNDLE_FORMAT, 10);
         let mut reordered = schema.clone();
         reordered.tables.reverse();
         assert_eq!(

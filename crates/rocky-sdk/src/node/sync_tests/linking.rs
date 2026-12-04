@@ -49,8 +49,15 @@ impl Owner {
         root: &std::path::Path,
         hub: &Arc<Hub>,
     ) -> Result<crate::PendingLink, Failure> {
+        self.approved_link_over(configuration(&root.join("linked"), hub, "linked")?)
+            .await
+    }
+    async fn approved_link_over(
+        &self,
+        linked: Configuration,
+    ) -> Result<crate::PendingLink, Failure> {
         let contact = self.hosted.database.contact().await?.uri;
-        let pending = configuration(&root.join("linked"), hub, "linked")?
+        let pending = linked
             .identity(self.identity.clone())
             .link(&contact)
             .await?;
@@ -348,8 +355,8 @@ async fn a_link_whose_tip_pages_are_refused_installs_nothing_and_confirms_on_ret
                 .await
                 .clone()
                 .ok_or("the owner is offline")?;
-            let every_metadata_slot = link.peer_admission
-                [rocky_credentials::PeerAdmission::Metadata as usize]
+            let every_enrollment_slot = link.peer_admission
+                [rocky_credentials::PeerAdmission::Enrollment as usize]
                 .acquire_many(u32::try_from(INBOUND)?)
                 .await?;
             let error = pending
@@ -373,7 +380,7 @@ async fn a_link_whose_tip_pages_are_refused_installs_nothing_and_confirms_on_ret
                 "nothing is installed from a tip graph that was not fully fetched"
             );
             drop(file);
-            drop(every_metadata_slot);
+            drop(every_enrollment_slot);
             let linked = pending.confirm().await?;
             let owner_main = owner_node
                 .replica
@@ -387,6 +394,261 @@ async fn a_link_whose_tip_pages_are_refused_installs_nothing_and_confirms_on_ret
             );
             linked.close().await?;
             drop((link, owner_node));
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+type PageTamper = fn(Vec<serde_bytes::ByteBuf>) -> Vec<serde_bytes::ByteBuf>;
+
+struct TamperedPages {
+    inner: Arc<dyn rocky_core::net::Transport>,
+    tamper: PageTamper,
+}
+impl rocky_core::net::Transport for TamperedPages {
+    fn schemes(&self) -> &[&str] {
+        self.inner.schemes()
+    }
+    fn claims(&self, route: &str) -> bool {
+        self.inner.claims(route)
+    }
+    fn address(&self) -> rocky_core::net::BoxFuture<'_, Result<Option<String>, Failure>> {
+        self.inner.address()
+    }
+    fn connect<'a>(
+        &'a self,
+        address: &'a str,
+        protocol: rocky_core::net::Protocol,
+        scope: Option<rocky_core::Scope>,
+    ) -> rocky_core::net::BoxFuture<'a, Result<rocky_core::net::Stream, Failure>> {
+        self.inner.connect(address, protocol, scope)
+    }
+    fn accept(&self) -> rocky_core::net::BoxFuture<'_, Option<rocky_core::net::Incoming>> {
+        self.inner.accept()
+    }
+    fn listen(&self, scope: Option<rocky_core::Scope>, listening: bool) -> Result<(), Failure> {
+        self.inner.listen(scope, listening)
+    }
+    fn request<'a>(
+        &'a self,
+        addresses: &'a [String],
+        scope: rocky_core::Scope,
+        request: &'a [u8],
+    ) -> rocky_core::net::BoxFuture<'a, Result<Vec<u8>, Failure>> {
+        Box::pin(async move {
+            let reply = self.inner.request(addresses, scope, request).await?;
+            let asks_for_pages = matches!(
+                crate::peer::RequestFrame::from_bytes(request).map(|frame| frame.request),
+                Ok(PeerRequest::TipStatements(_))
+            );
+            if !asks_for_pages {
+                return Ok(reply);
+            }
+            let Ok(PeerReply::TipStatements(page)) =
+                crate::peer::ReplyFrame::from_bytes(&reply)?.result
+            else {
+                return Ok(reply);
+            };
+            Ok(crate::peer::ReplyFrame {
+                version: crate::peer::VERSION,
+                result: Ok(PeerReply::TipStatements(
+                    rocky_credentials::StatementPage::new((self.tamper)(page.items().to_vec()))?,
+                )),
+            }
+            .to_bytes()?)
+        })
+    }
+    fn session<'a>(
+        &'a self,
+        addresses: &'a [String],
+        scope: rocky_core::Scope,
+    ) -> rocky_core::net::BoxFuture<'a, Result<rocky_core::net::Stream, Failure>> {
+        self.inner.session(addresses, scope)
+    }
+    fn close(&self) -> rocky_core::net::BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
+async fn owner_with_listed_history(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+) -> Result<(Owner, Arc<Node>), Failure> {
+    let owner = Owner::create(root, hub).await?;
+    let owner_node = running(&owner.hosted)?;
+    let scope = owner_node.domain().scope;
+    grow_tip_history_past_the_peer_rpc_quota(&owner_node).await?;
+    write_items(&owner.hosted.database, 1..=3).await?;
+    owner_node.seal_followed(scope).await?;
+    owner_node.finalize_seals().await;
+    owner_node.compact_tips(0).await?;
+    assert!(
+        !owner_node
+            .replica
+            .tip_graph(scope)
+            .await?
+            .checkpoints()
+            .is_empty(),
+        "the owner's history ends on a checkpoint record no statement chains from"
+    );
+    Ok((owner, owner_node))
+}
+
+async fn a_tampering_responder_installs_nothing(tamper: PageTamper) -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, owner_node) = owner_with_listed_history(root.path(), &hub).await?;
+            let started = hub.connector("linked").start(false, [0; 32]).await?;
+            let tampered: Arc<dyn rocky_core::net::Transport> = Arc::new(TamperedPages {
+                inner: started.transport.clone(),
+                tamper,
+            });
+            let directory = root.path().join("linked");
+            let linked = Configuration::new(&directory, &Schema::parse(SCHEMA)?)?
+                .secrets(Arc::new(MemoryKeys::default()))
+                .network(Network::Borrowed(tampered))
+                .sync(SyncMode::Manual);
+            let outcome = owner.approved_link_over(linked).await?.confirm().await;
+            let file =
+                rocky_secure::ReplicaFile::check(&directory.join(crate::enrollment::REPLICA_FILE))
+                    .await?;
+            let installed = Settings::exists_in(&file)?;
+            drop(file);
+            if let Ok(linked) = outcome {
+                linked.close().await?;
+                return Err("a link installed a tip graph its responder tampered with".into());
+            }
+            assert!(!installed, "nothing is installed from a tampered tip graph");
+            started.close().await;
+            drop(owner_node);
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_responder_that_truncates_its_pages_leaves_nothing_installed() -> Result<(), Failure> {
+    a_tampering_responder_installs_nothing(|mut page| {
+        page.pop();
+        page
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_responder_that_withholds_a_checkpoint_record_leaves_nothing_installed()
+-> Result<(), Failure> {
+    a_tampering_responder_installs_nothing(|page| {
+        page.into_iter()
+            .filter(|bytes| {
+                !matches!(
+                    rocky_credentials::decode_bounded::<rocky_secure::TipStatement>(
+                        bytes,
+                        rocky_credentials::MAX_PEER_RPC_MESSAGE,
+                    ),
+                    Ok(rocky_secure::TipStatement::Checkpoint(_))
+                )
+            })
+            .collect()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_removed_member_cannot_fetch_tip_statements() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, owner_node) = owner_with_listed_history(root.path(), &hub).await?;
+            let scope = owner_node.domain().scope;
+            let listed =
+                crate::tip_schemas::statement_ids(&owner_node.replica.tip_graph(scope).await?)?;
+            let invitation = owner
+                .hosted
+                .database
+                .invite(crate::Invite::new(crate::Access::Full))
+                .await?;
+            let person: Arc<dyn crate::IdentityProvider> = Arc::new(crate::IdentityKey::generate());
+            let member = Database::host(
+                &configuration(&root.path().join("member"), &hub, "member")?.identity(person),
+                Install::Invited {
+                    code: invitation.code.clone(),
+                },
+                Arc::default(),
+            )
+            .await?;
+            let member_node = running(&member)?;
+            let member_key = PrivateKey::from_bytes(&member_node.vault.get("node")?);
+            let database = owner_node.settings.lock().await.database_context()?.scope;
+            let caller = hub.connector("revoked").start(false, [8; 32]).await?;
+            let first_page = &listed[..rocky_credentials::TIP_STATEMENT_PAGE];
+            let fetch = || async {
+                crate::enrollment::exchange(
+                    &*caller,
+                    &["memory:owner".to_owned()],
+                    database,
+                    &PeerRequest::TipStatements(Box::new(
+                        rocky_credentials::TipStatementsRequest::sign(
+                            database,
+                            first_page,
+                            &member_key,
+                        )?,
+                    )),
+                )
+                .await
+            };
+            let PeerReply::TipStatements(served) = fetch().await? else {
+                return Err("tip statement reply kind".into());
+            };
+            assert_eq!(
+                served.items().len(),
+                first_page.len(),
+                "an enrolled member fetches the statements its enrollment listed"
+            );
+            let person = member.database.me().await?.person;
+            owner.hosted.database.remove(person).await?;
+            let refused = fetch()
+                .await
+                .err()
+                .ok_or("a removed member fetched tip statements")?;
+            assert!(
+                refused.downcast_ref::<PeerError>().is_some(),
+                "the owner refuses with a typed error: {refused}"
+            );
+            caller.close().await;
+            drop((member_node, owner_node));
+            member.database.close().await?;
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_link_that_fails_after_install_rolls_back_so_a_retry_links() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let owner = Owner::create(root.path(), &hub).await?;
+            let pending = owner.approved_link(root.path(), &hub).await?;
+            crate::database::fault::STOPS
+                .lock()
+                .map_err(|_| "poisoned fault")?
+                .push((
+                    root.path().join("linked"),
+                    crate::database::fault::Stage::Started,
+                ));
+            let failed = pending.confirm().await;
+            assert!(failed.is_err(), "the injected stop fails the first open");
+            let linked = pending.confirm().await?;
+            assert!(linked.me().await?.admin);
+            linked.close().await?;
             owner.hosted.database.close().await?;
             Ok(())
         })

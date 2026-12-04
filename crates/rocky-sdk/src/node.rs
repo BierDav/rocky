@@ -298,6 +298,7 @@ pub(crate) struct Node {
     reached: std::sync::Mutex<BTreeMap<PublicKey, Reached>>,
     met: std::sync::Mutex<BTreeMap<PublicKey, u64>>,
     link_requests: std::sync::Mutex<BTreeMap<PublicKey, crate::self_enrollment::HeldLink>>,
+    listed_statements: std::sync::Mutex<BTreeMap<PublicKey, linking::ListedGrant>>,
     clocks: std::sync::Mutex<BTreeMap<PublicKey, crate::Alert>>,
     mesh: std::sync::Mutex<BTreeMap<PublicKey, health::Held>>,
     admin_watch: std::sync::Mutex<health::AdminWatch>,
@@ -377,6 +378,7 @@ impl Node {
             last_syncs: Default::default(),
             mesh: Default::default(),
             link_requests: Default::default(),
+            listed_statements: Default::default(),
             mesh_revision: watch::channel(0).0,
             admin_watch: Default::default(),
             admin_stale_after: crate::status::ADMIN_STALE_AFTER.as_secs(),
@@ -2337,8 +2339,8 @@ impl Node {
             PeerRequest::Resolve(request) => Ok(PeerReply::Resolve(
                 request.answer(&Settings::node_key(&self.vault)?)?,
             )),
-            PeerRequest::TipStatements { after } => Ok(PeerReply::TipStatements(
-                self.tip_statement_page(after).await?,
+            PeerRequest::TipStatements(request) => Ok(PeerReply::TipStatements(
+                self.listed_statement_page(&request).await?,
             )),
             PeerRequest::TipSchema { manifest } => Ok(PeerReply::TipSchema(
                 if self.replica.private_schema().await? {

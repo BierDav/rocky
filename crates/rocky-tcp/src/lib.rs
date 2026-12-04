@@ -27,6 +27,7 @@ use tokio::{
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING: usize = 32;
 const RPC_REQUESTS: usize = 32;
+const CLOSING_REFUSALS: usize = 32;
 const VERSION: u32 = 2;
 const MAX_HEADER: usize = 512;
 #[cfg(not(target_family = "wasm"))]
@@ -116,6 +117,11 @@ struct Shared {
         expect(dead_code, reason = "a browser attachment admits no connections")
     )]
     rpc: Arc<Semaphore>,
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "a browser attachment admits no connections")
+    )]
+    closing_refusals: Arc<Semaphore>,
     refused: AtomicU64,
     closed: watch::Sender<bool>,
 }
@@ -173,6 +179,7 @@ impl Attachment {
             dialer,
             inboxes: Default::default(),
             rpc: Arc::new(Semaphore::new(RPC_REQUESTS)),
+            closing_refusals: Arc::new(Semaphore::new(CLOSING_REFUSALS)),
             refused: AtomicU64::new(0),
             closed: watch::channel(false).0,
         }))

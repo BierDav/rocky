@@ -214,7 +214,7 @@ fn receipt_bytes(
     )
 }
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 pub const MAX_MESSAGE: usize = 3 * crate::MAX_REVOCATION_SET_BYTES;
 
 #[derive(Serialize, Deserialize)]
@@ -230,13 +230,106 @@ pub enum PeerRequest {
         #[serde(with = "rocky_core::byte_arrays::one")]
         manifest: Commitment,
     },
-    TipStatements {
-        #[serde(with = "rocky_core::byte_arrays::one")]
-        after: Option<Commitment>,
-    },
+    TipStatements(Box<TipStatementsRequest>),
 }
 
 pub const TIP_STATEMENT_PAGE: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementPage<T>(Vec<T>);
+impl<T> StatementPage<T> {
+    pub fn new(items: Vec<T>) -> Result<Self, Error> {
+        if items.len() > TIP_STATEMENT_PAGE {
+            return Err(denied("tip statement page quota"));
+        }
+        Ok(Self(items))
+    }
+    pub fn items(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T: Serialize> Serialize for StatementPage<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for StatementPage<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bounded<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Bounded<T> {
+            type Value = Vec<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    formatter,
+                    "at most {TIP_STATEMENT_PAGE} tip statement entries"
+                )
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Vec<T>, A::Error> {
+                let mut items =
+                    Vec::with_capacity(entries.size_hint().unwrap_or(0).min(TIP_STATEMENT_PAGE));
+                while let Some(item) = entries.next_element()? {
+                    if items.len() == TIP_STATEMENT_PAGE {
+                        return Err(serde::de::Error::invalid_length(items.len() + 1, &self));
+                    }
+                    items.push(item);
+                }
+                Ok(items)
+            }
+        }
+        Ok(Self(
+            deserializer.deserialize_seq(Bounded(std::marker::PhantomData))?,
+        ))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TipStatementsRequest {
+    pub node: PublicKey,
+    ids: StatementPage<serde_bytes::ByteArray<32>>,
+    signature: Signature,
+}
+impl TipStatementsRequest {
+    pub fn sign(
+        database: rocky_core::Scope,
+        ids: &[Commitment],
+        node: &PrivateKey,
+    ) -> Result<Self, Error> {
+        let ids = StatementPage::new(
+            ids.iter()
+                .copied()
+                .map(serde_bytes::ByteArray::new)
+                .collect(),
+        )?;
+        let signature = node.sign(&Self::body(database, node.public_key(), &ids)?);
+        Ok(Self {
+            node: node.public_key(),
+            ids,
+            signature,
+        })
+    }
+    pub fn verify(&self, database: rocky_core::Scope) -> Result<Vec<Commitment>, Error> {
+        if !self.node.verify(
+            &Self::body(database, self.node, &self.ids)?,
+            &self.signature,
+        ) {
+            return Err(denied(
+                "the tip statement request is not signed by its node",
+            ));
+        }
+        Ok(self.ids.items().iter().map(|id| id.into_array()).collect())
+    }
+    fn body(
+        database: rocky_core::Scope,
+        node: PublicKey,
+        ids: &StatementPage<serde_bytes::ByteArray<32>>,
+    ) -> Result<Vec<u8>, Error> {
+        signing_bytes("rocky.peer.tip-statements.v1", &(database, node, ids))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerTrust {
@@ -261,10 +354,10 @@ impl PeerRequest {
             Self::Identity(_) | Self::LinkEnroll(_) | Self::Unlink(_) => {
                 (PeerTrust::Identity, PeerAdmission::Membership)
             }
-            Self::Policy
-            | Self::Resolve(_)
-            | Self::TipSchema { .. }
-            | Self::TipStatements { .. } => (PeerTrust::Public, PeerAdmission::Metadata),
+            Self::TipStatements(_) => (PeerTrust::Invitation, PeerAdmission::Enrollment),
+            Self::Policy | Self::Resolve(_) | Self::TipSchema { .. } => {
+                (PeerTrust::Public, PeerAdmission::Metadata)
+            }
         }
     }
     pub fn accepts(&self, reply: &PeerReply) -> bool {
@@ -288,7 +381,7 @@ impl PeerRequest {
                 | (Self::Unlink(_), PeerReply::Unlink(_))
                 | (Self::Resolve(_), PeerReply::Resolve(_))
                 | (Self::TipSchema { .. }, PeerReply::TipSchema(_))
-                | (Self::TipStatements { .. }, PeerReply::TipStatements(_))
+                | (Self::TipStatements(_), PeerReply::TipStatements(_))
         )
     }
 }
@@ -308,7 +401,7 @@ pub enum PeerReply {
     Unlink(Box<UnlinkReply>),
     Resolve(PeerResolutionProof),
     TipSchema(#[serde(with = "rocky_core::byte_arrays::one")] Option<Vec<u8>>),
-    TipStatements(Vec<serde_bytes::ByteBuf>),
+    TipStatements(StatementPage<serde_bytes::ByteBuf>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -529,33 +622,66 @@ mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-    fn a_tip_statement_page_is_public_metadata_answered_only_by_a_page() {
-        let request = PeerRequest::TipStatements {
-            after: Some([3; 32]),
+    fn a_tip_statement_request_is_bound_to_its_node_database_and_listed_ids() {
+        let node = PrivateKey::from_bytes(&[5; 32]);
+        let database = rocky_core::Scope {
+            mesh: rocky_core::MeshId([1; 16]),
+            app: rocky_core::AppId([2; 16]),
+            domain: rocky_core::DomainId([3; 16]),
         };
+        let signed = TipStatementsRequest::sign(database, &[[3; 32], [4; 32]], &node).unwrap();
+        let request = PeerRequest::TipStatements(Box::new(signed));
         assert_eq!(
             request.requirements(),
-            (PeerTrust::Public, PeerAdmission::Metadata)
+            (PeerTrust::Invitation, PeerAdmission::Enrollment)
         );
-        assert!(request.accepts(&PeerReply::TipStatements(Vec::new())));
+        assert!(request.accepts(&PeerReply::TipStatements(
+            StatementPage::new(Vec::new()).unwrap()
+        )));
         assert!(!request.accepts(&PeerReply::TipSchema(None)));
         let frame = PeerRequestFrame::from_bytes(&request.to_bytes().unwrap()).unwrap();
-        assert!(matches!(
-            frame.request,
-            PeerRequest::TipStatements { after: Some(after) } if after == [3; 32]
-        ));
-        let reply = PeerReplyFrame {
-            version: VERSION,
-            result: Ok(PeerReply::TipStatements(vec![serde_bytes::ByteBuf::from(
-                vec![1, 2],
-            )])),
+        let PeerRequest::TipStatements(carried) = frame.request else {
+            panic!("the request changed kind on the wire");
         };
-        let decoded = PeerReplyFrame::from_bytes(&reply.to_bytes().unwrap()).unwrap();
-        let Ok(PeerReply::TipStatements(page)) = decoded.result else {
-            panic!("the page changed kind on the wire");
+        assert_eq!(carried.verify(database).unwrap(), vec![[3; 32], [4; 32]]);
+        let mut elsewhere = database;
+        elsewhere.domain = rocky_core::DomainId([4; 16]);
+        assert!(carried.verify(elsewhere).is_err());
+        let mut substituted = carried;
+        substituted.node = PrivateKey::from_bytes(&[6; 32]).public_key();
+        assert!(substituted.verify(database).is_err());
+        assert!(
+            TipStatementsRequest::sign(database, &[[7; 32]; TIP_STATEMENT_PAGE + 1], &node)
+                .is_err()
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_tip_statement_reply_past_its_page_quota_is_refused_while_decoding() {
+        #[derive(Serialize)]
+        enum PeerReply {
+            TipStatements(Vec<serde_bytes::ByteBuf>),
+        }
+        #[derive(Serialize)]
+        struct Frame {
+            version: u32,
+            result: Result<PeerReply, PeerError>,
+        }
+        let page = |entries: usize| {
+            encode(&Frame {
+                version: VERSION,
+                result: Ok(PeerReply::TipStatements(vec![
+                    serde_bytes::ByteBuf::new();
+                    entries
+                ])),
+            })
+            .unwrap()
         };
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].as_ref(), [1, 2]);
+        assert!(PeerReplyFrame::from_bytes(&page(TIP_STATEMENT_PAGE)).is_ok());
+        assert!(PeerReplyFrame::from_bytes(&page(TIP_STATEMENT_PAGE + 1)).is_err());
+        let tiny_entries_filling_the_quota = page(1_000_000);
+        assert!(tiny_entries_filling_the_quota.len() <= MAX_MESSAGE);
+        assert!(PeerReplyFrame::from_bytes(&tiny_entries_filling_the_quota).is_err());
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

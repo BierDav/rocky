@@ -556,6 +556,8 @@ pub(super) struct Inner<A> {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     #[cfg(test)]
+    compaction_published_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
     stage_fault: Option<(checkpoint::Stage, usize)>,
     #[cfg(any(test, feature = "qualification"))]
     crash: std::sync::Mutex<(Option<CrashPoint>, Option<CrashPoint>)>,
@@ -1253,6 +1255,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             base_transition_incremental: Default::default(),
             #[cfg(test)]
             base_prepare_pause: None,
+            #[cfg(test)]
+            compaction_published_hook: None,
             #[cfg(test)]
             stage_fault: None,
             #[cfg(any(test, feature = "qualification"))]

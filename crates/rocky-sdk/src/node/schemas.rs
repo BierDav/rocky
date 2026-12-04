@@ -199,7 +199,14 @@ impl Node {
         let Some(bytes) = self.replica.tip_schema(pending.manifest).await? else {
             return Ok(Err(SchemaFollowWait::MissingRecord));
         };
-        let record = Record::parse(&bytes)?;
+        let record = match Record::parse(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                return Ok(Err(SchemaFollowWait::UnreadableRecord {
+                    error: error.to_string(),
+                }));
+            }
+        };
         if record.engine != rocky_core::EngineIdentity::current() {
             return Ok(Err(SchemaFollowWait::EngineUpgrade));
         }

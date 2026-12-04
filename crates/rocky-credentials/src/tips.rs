@@ -1224,7 +1224,7 @@ impl TipGraph {
             }
             if let Some(seal) = self.continued(cursor)? {
                 if active && self.seal(seal.statement.tip)? != Some(seal) {
-                    return Err(denied("tip belongs to a losing seal"));
+                    return Err(Error::LosingSeal);
                 }
                 if let SealAction::Continue { schema } = seal.statement.action {
                     requested.get_or_insert(schema);

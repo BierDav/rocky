@@ -97,14 +97,15 @@ impl Node {
             .author_line_roots(self.replica.followed_tip().await)
         {
             Ok(roots) => roots,
-            Err(error) => {
+            Err(rocky_credentials::Error::LosingSeal) => {
                 return Err(match self.replica.pending_schema().await? {
                     Some(pending) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow {
                         wait: self.schema_follow_wait(&pending).await?,
                     }),
-                    None => error.into(),
+                    None => rocky_credentials::Error::LosingSeal.into(),
                 });
             }
+            Err(error) => return Err(error.into()),
         };
         let lines: Vec<String> = roots
             .into_iter()

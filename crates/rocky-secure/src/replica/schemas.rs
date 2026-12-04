@@ -616,6 +616,44 @@ impl<A: RowApplication> EncryptedReplica<A> {
             _ => Err(Error::Corrupt("tip schema record".into())),
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn park_pending_schema(
+        &self,
+        scope: Scope,
+        bookmark: &str,
+        manifest: Commitment,
+    ) -> Result<(), Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest",
+                bindings(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Text(bookmark.into()),
+                    SqlValue::Blob(encode(&inner.workspace.tip)?),
+                    SqlValue::Blob(manifest.to_vec()),
+                ]),
+            )
+            .await?;
+        Ok(())
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn put_tip_schema_record(
+        &self,
+        manifest: Commitment,
+        record: Vec<u8>,
+    ) -> Result<(), Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_tip_schemas VALUES(?,x'',?) ON CONFLICT(manifest) DO UPDATE SET record=excluded.record",
+                [manifest.to_vec(), record],
+            )
+            .await?;
+        Ok(())
+    }
     pub async fn pending_schema(&self) -> Result<Option<PendingSchema>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let records = rows(

@@ -162,14 +162,17 @@ impl std::error::Error for LineNodeFailure {}
 pub enum SchemaFollowWait {
     MissingSchemas { manifests: Vec<String> },
     MissingRecord,
+    UnreadableRecord { error: String },
     EngineUpgrade,
     Ready,
 }
+const SHOWN_MISSING_SCHEMAS: usize = 3;
+
 impl SchemaFollowWait {
     pub fn clears_by(&self) -> ClearsBy {
         match self {
             Self::MissingSchemas { .. } | Self::MissingRecord => ClearsBy::AnyPeer,
-            Self::EngineUpgrade => ClearsBy::Application,
+            Self::UnreadableRecord { .. } | Self::EngineUpgrade => ClearsBy::Application,
             Self::Ready => ClearsBy::LocalWork,
         }
     }
@@ -177,12 +180,29 @@ impl SchemaFollowWait {
 impl fmt::Display for SchemaFollowWait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingSchemas { manifests } => write!(
-                f,
-                "schemas {} on the way to it are not fetched from a peer yet",
-                manifests.join(", ")
-            ),
+            Self::MissingSchemas { manifests } => {
+                let shown = manifests
+                    .iter()
+                    .take(SHOWN_MISSING_SCHEMAS)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match manifests.len().saturating_sub(SHOWN_MISSING_SCHEMAS) {
+                    0 => write!(
+                        f,
+                        "schemas {shown} on the way to it are not fetched from a peer yet"
+                    ),
+                    more => write!(
+                        f,
+                        "schemas {shown} and {more} more on the way to it are not fetched from a peer yet"
+                    ),
+                }
+            }
             Self::MissingRecord => f.write_str("its schema record is not fetched from a peer yet"),
+            Self::UnreadableRecord { error } => write!(
+                f,
+                "its schema record is unreadable ({error}); upgrade the application"
+            ),
             Self::EngineUpgrade => f.write_str("it needs a newer Rocky; upgrade the application"),
             Self::Ready => f.write_str("its inputs are here; the next sync switches"),
         }
@@ -373,5 +393,40 @@ mod checkpoint_id_tests {
                 "{bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_follow_wait_tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_long_missing_schema_list_names_only_the_first_few() {
+        let wait = SchemaFollowWait::MissingSchemas {
+            manifests: (0..10).map(|index| format!("m{index}")).collect(),
+        };
+        assert_eq!(
+            wait.to_string(),
+            "schemas m0, m1, m2 and 7 more on the way to it are not fetched from a peer yet"
+        );
+        let short = SchemaFollowWait::MissingSchemas {
+            manifests: vec!["m0".to_owned()],
+        };
+        assert_eq!(
+            short.to_string(),
+            "schemas m0 on the way to it are not fetched from a peer yet"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn an_unreadable_schema_record_clears_by_an_application_upgrade() {
+        let wait = SchemaFollowWait::UnreadableRecord {
+            error: "bad".to_owned(),
+        };
+        assert_eq!(wait.clears_by(), ClearsBy::Application);
+        assert_eq!(
+            LineNodeFailure::AwaitsSchemaFollow { wait }.clears_by(),
+            ClearsBy::Application
+        );
     }
 }

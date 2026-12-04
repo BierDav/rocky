@@ -945,6 +945,117 @@ async fn an_issuer_whose_registry_waits_on_a_key_still_admits_the_link_that_brin
 }
 
 #[tokio::test]
+async fn a_joiner_resumes_a_replaced_replayed_checkpoint_on_a_new_session() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            a.follow_main().await?;
+            for handle in 1..=64 {
+                add(&a, handle).await?;
+            }
+            let domain = a.domain().scope;
+            let scope = a.app_scopes()[0];
+            a.seal_followed(domain).await?;
+            a.compact_tips(0).await?;
+            add(&a, 65).await?;
+            a.seal_followed(domain).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Full)),
+            )
+            .await?;
+            b.replica
+                .receive_tip_statements(&a.replica.tip_statements(None, 32).await?)
+                .await?;
+            b.replica.follow_bookmark(domain, "main").await?;
+            drop(link_sessions(&b, &a).await?);
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let credentials = b.settings.lock().await.credentials.clone();
+            let signed = a
+                .replica
+                .checkpoint_offer(peer, &credentials, scope)
+                .await?
+                .ok_or("the server offers the first checkpoint")?;
+            let checkpoint = signed.id()?;
+            b.replica.begin_rebootstrap(signed).await?;
+            let page = a
+                .replica
+                .checkpoint_page(peer, &credentials, scope, checkpoint, None, 4096)
+                .await?;
+            let cursor = page
+                .next
+                .ok_or("the replayed checkpoint has another page")?;
+            b.replica.stage_checkpoint_page(page).await?;
+
+            a.replica
+                .set_retention_policy(
+                    scope,
+                    rocky_secure::RetentionPolicy {
+                        copies: 0,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            a.compact_tips(0).await?;
+            let latest = a.replica.checkpoint(scope).await?.id()?;
+            assert_ne!(latest, checkpoint);
+            assert!(
+                !a.replica
+                    .checkpoint_status(scope)
+                    .await?
+                    .pruned_prefix
+                    .is_empty()
+            );
+            assert_eq!(
+                b.replica.rebootstrap_progress(scope).await?,
+                Some((checkpoint, Some(cursor), false))
+            );
+
+            let issuer = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let contact = b
+                .settings
+                .lock()
+                .await
+                .targets()
+                .into_iter()
+                .find(|(peer, _)| *peer == issuer)
+                .ok_or("owner contact")?
+                .1;
+            let transport = change_driven::transport(&b).await?;
+            let link = b.request_link(&*transport, issuer, &contact, false).await?;
+            let mut client = link.open().await?;
+            let report = client
+                .bootstrap_scope(&b.replica, scope, rocky_secure::MAX_SECURE_FRAME / 2)
+                .await?
+                .ok_or("the resumed checkpoint completed")?;
+            client.close().await?;
+            assert_eq!(
+                report
+                    .rebootstrap
+                    .ok_or("the checkpoint was installed")?
+                    .checkpoint,
+                checkpoint
+            );
+            assert!(report.catch_up.behind && report.catch_up.exhausted);
+            assert!(b.replica.rebootstrap_progress(scope).await?.is_none());
+            b.reconcile(&*transport, issuer, &contact, true).await?;
+            assert_eq!(b.replica.checkpoint(scope).await?.id()?, latest);
+            assert_eq!(
+                read_rows(&b, "SELECT count(*) FROM items").await?,
+                vec![vec![SqlValue::Integer(65)]]
+            );
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn a_checkpoint_page_whose_source_changes_while_served_leaves_the_import_owed()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()

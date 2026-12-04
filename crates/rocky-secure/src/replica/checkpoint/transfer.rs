@@ -1,5 +1,9 @@
 use super::*;
 
+mod exports;
+pub(in crate::replica) use exports::ExportLeases;
+use exports::{ExportRequest, ExportRow, PageCut};
+
 const UNJOURNALED_BIRTH: &str = "an applied birth has no admission evidence";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,8 +134,17 @@ struct OpenedPage {
 struct ExportSource {
     authority: u64,
     epoch: u64,
-    version: u64,
-    writes: Arc<crate::sqlite::RowWrites>,
+    live: Option<(Arc<crate::sqlite::RowWrites>, u64)>,
+}
+fn page_cut(next: &SqlValue, signature: &[u8]) -> Result<PageCut, Error> {
+    let next = match next {
+        SqlValue::Blob(next) => Some(row_of(next)?),
+        SqlValue::Null => None,
+        _ => return Err(Error::Corrupt("checkpoint page record".into())),
+    };
+    let signature = Signature::try_from(signature)
+        .map_err(|_| Error::Corrupt("checkpoint page signature".into()))?;
+    Ok((next, signature))
 }
 enum PageMetadata<'a> {
     Header(&'a Arc<crypto::CreationHeader>),
@@ -822,10 +835,17 @@ impl<A: RowApplication> Inner<A> {
         self.fault(Stage::Import)?;
         Ok(())
     }
-    fn check_export_source(&self, source: &ExportSource) -> Result<(), Error> {
+    fn check_export_source(
+        &self,
+        source: &ExportSource,
+        request: ExportRequest,
+    ) -> Result<(), Error> {
         if self.authority != source.authority
             || self.context_epoch.load(Ordering::Relaxed) != source.epoch
-            || source.writes.count() != source.version
+            || match &source.live {
+                Some((writes, version)) => writes.count() != *version,
+                None => self.checkpoint_exports.retained(request).is_none(),
+            }
         {
             return Err(Error::Application(Box::new(
                 crate::network::CheckpointSourceChanged,
@@ -947,16 +967,7 @@ impl<A: RowApplication> Inner<A> {
         .await?;
         match record.first().map(Vec::as_slice) {
             None => Ok(None),
-            Some([next, SqlValue::Blob(signature)]) => {
-                let next = match next {
-                    SqlValue::Blob(next) => Some(row_of(next)?),
-                    SqlValue::Null => None,
-                    _ => return Err(Error::Corrupt("checkpoint page record".into())),
-                };
-                let signature = Signature::try_from(signature.as_slice())
-                    .map_err(|_| Error::Corrupt("checkpoint page signature".into()))?;
-                Ok(Some((next, signature)))
-            }
+            Some([next, SqlValue::Blob(signature)]) => Ok(Some(page_cut(next, signature)?)),
             Some(_) => Err(Error::Corrupt("checkpoint page record".into())),
         }
     }
@@ -1012,6 +1023,9 @@ impl<A: RowApplication> Inner<A> {
         let Ok((key_epoch, _)) = self.scope_key(scope) else {
             return Ok(None);
         };
+        if let Some(signed) = self.retained_checkpoint_offer(peer, scope, None)? {
+            return Ok(Some(signed));
+        }
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(None);
         };
@@ -1180,6 +1194,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
         after: Option<Commitment>,
         byte_quota: usize,
     ) -> Result<CheckpointPage, Error> {
+        let request = ExportRequest {
+            scope,
+            peer,
+            checkpoint,
+        };
+        let exported = self
+            .export_checkpoint_page(request, credentials, after, byte_quota)
+            .await;
+        if matches!(&exported, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>())
+            && self
+                .inner
+                .lock(Class::Background)
+                .await
+                .checkpoint_exports
+                .retained(request)
+                .is_some()
+        {
+            return self
+                .export_checkpoint_page(request, credentials, after, byte_quota)
+                .await;
+        }
+        exported
+    }
+
+    async fn export_checkpoint_page(
+        &self,
+        request: ExportRequest,
+        credentials: &CredentialChain,
+        after: Option<Commitment>,
+        byte_quota: usize,
+    ) -> Result<CheckpointPage, Error> {
+        let ExportRequest {
+            scope,
+            peer,
+            checkpoint,
+        } = request;
         let page_rows = STEP_ROWS;
         #[cfg(test)]
         let page_rows = STORE_ROWS_FOR_TEST.with(|rows| {
@@ -1191,40 +1241,45 @@ impl<A: RowApplication> EncryptedReplica<A> {
         });
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner = flushed(inner, &self.inner).await?;
-        inner
-            .authorize_checkpoint_peer(peer, credentials, scope, checkpoint)
-            .await?;
         if !(4096..=MAX_SECURE_FRAME).contains(&byte_quota) {
             return Err(denied("sync quota"));
         }
-        let (generation, key) = inner.scope_key(scope)?;
-        let (id, signed) = match inner.served_checkpoint(scope).await? {
-            Some((id, signed)) if signed.id()? == checkpoint => (id, signed),
-            offered => match inner.served_seal_checkpoint(scope, checkpoint).await? {
-                Some(found) => found,
-                None if offered.is_some() => {
-                    return Err(Error::Application(Box::new(
-                        crate::network::CheckpointSuperseded(
-                            "checkpoint superseded; restart the rebootstrap",
-                        ),
-                    )));
-                }
-                None => {
-                    return Err(Error::Application(Box::new(
-                        crate::network::CheckpointSuperseded("no checkpoint to transfer"),
-                    )));
-                }
-            },
+        let (id, signed, live) = if let Some(snapshot) = inner.checkpoint_exports.retained(request)
+        {
+            inner.validate_retained_export(request, credentials, snapshot)?;
+            (None, snapshot.signed.clone(), None)
+        } else {
+            inner
+                .authorize_checkpoint_peer(peer, credentials, scope, checkpoint)
+                .await?;
+            let (id, signed) = match inner.served_checkpoint(scope).await? {
+                Some((id, signed)) if signed.id()? == checkpoint => (id, signed),
+                offered => match inner.served_seal_checkpoint(scope, checkpoint).await? {
+                    Some(found) => found,
+                    None => {
+                        let reason = match offered {
+                            Some(_) => "checkpoint superseded; restart the rebootstrap",
+                            None => "no checkpoint to transfer",
+                        };
+                        return Err(Error::Application(Box::new(
+                            crate::network::CheckpointSuperseded(reason),
+                        )));
+                    }
+                },
+            };
+            let names = inner.conn.names();
+            let rows = ["secure_checkpoints", "secure_checkpoint_pages"]
+                .map(|table| (names.physical(table).unwrap_or(table).to_owned(), 0, id));
+            let writes = inner.conn.connection().watch_integer_rows(rows)?;
+            let version = writes.count();
+            (Some(id), signed, Some((writes, version)))
         };
-        let names = inner.conn.names();
-        let rows = ["secure_checkpoints", "secure_checkpoint_pages"]
-            .map(|table| (names.physical(table).unwrap_or(table).to_owned(), 0, id));
-        let writes = inner.conn.connection().watch_integer_rows(rows)?;
+        let (generation, key) = inner.scope_key(scope)?;
+        inner.checkpoint_exports.requested(request);
         let source = ExportSource {
             authority: inner.authority,
             epoch: inner.context_epoch.load(Ordering::Relaxed),
-            version: writes.count(),
-            writes,
+            live,
         };
         if after.is_none() {
             for chunk in signed.statement.frontier.chunks(EXPORT_LOGS) {
@@ -1233,7 +1288,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 drop(inner);
                 rocky_platform::task::yield_now().await;
                 inner = self.inner.lock(Class::Background).await;
-                inner.check_export_source(&source)?;
+                inner.check_export_source(&source, request)?;
             }
         }
         const PAGE_FRAMING_BYTES: usize = 2048;
@@ -1243,16 +1298,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let signer = inner.checkpoint_key(&signed);
         let stored = match signer {
             Some(_) => None,
-            None => Some(inner.page_record(id, after).await?.ok_or_else(|| {
-                Error::Application(Box::new(crate::network::CheckpointPageUnavailable))
-            })?),
+            None => {
+                let cut = match id {
+                    Some(id) => inner.page_record(id, after).await?,
+                    None => inner
+                        .checkpoint_exports
+                        .retained(request)
+                        .and_then(|snapshot| snapshot.cuts.get(&after))
+                        .copied(),
+                };
+                Some(cut.ok_or_else(|| {
+                    Error::Application(Box::new(crate::network::CheckpointPageUnavailable))
+                })?)
+            }
         };
         let through = stored.as_ref().and_then(|(next, _)| *next);
         let replayed = inner.replayed_scope(scope);
-        let rows_sql = match replayed {
-            true => "SELECT row,image FROM secure_replayed_base",
-            false => "SELECT row,fields FROM secure_checkpoint_rows",
-        };
         let mut plain = PagePlain {
             checkpoint,
             after,
@@ -1279,13 +1340,25 @@ impl<A: RowApplication> EncryptedReplica<A> {
             drop(inner);
             rocky_platform::task::yield_now().await;
             inner = self.inner.lock(Class::Background).await;
-            inner.check_export_source(&source)?;
-            let records = collect_rows(inner.conn.query(
-                format!("{rows_sql} WHERE scope=? AND row>? AND (? IS NULL OR row<=?) ORDER BY row LIMIT ?"),
-                bindings(vec![SqlValue::Integer(id), SqlValue::Blob(scanned.map(|row| row.to_vec()).unwrap_or_default()), through.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec())), through.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec())), SqlValue::Integer(EXPORT_ROWS.min(page_rows + 1 - plain.rows.len()) as i64)]),
-            ).await?).await?;
+            inner.check_export_source(&source, request)?;
+            let limit = EXPORT_ROWS.min(page_rows + 1 - plain.rows.len());
+            let records = match id {
+                Some(id) => {
+                    inner
+                        .export_rows(id, replayed, scanned, through, limit)
+                        .await?
+                }
+                None => inner
+                    .checkpoint_exports
+                    .retained(request)
+                    .ok_or_else(|| {
+                        Error::Application(Box::new(crate::network::CheckpointSourceChanged))
+                    })?
+                    .rows(scanned, through, limit),
+            };
             #[cfg(feature = "qualification")]
             inner.units("served_checkpoint_row", records.len() as u64);
+            let retained = inner.checkpoint_exports.retained(request);
             if records.is_empty() {
                 break;
             }
@@ -1294,14 +1367,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 true => Some(inner.stored_field_ordinals().await?),
                 false => None,
             };
-            for record in &records {
-                let [SqlValue::Blob(row), SqlValue::Blob(fields)] = record.as_slice() else {
-                    return Err(Error::Corrupt("checkpoint row".into()));
-                };
+            for ExportRow { row, fields, clock } in records {
                 if replayed {
                     let fields = match &ordinals {
-                        Some(ordinals) => ordinals.unpack(fields)?,
-                        None => fields.clone(),
+                        Some(ordinals) => ordinals.unpack(&fields)?,
+                        None => fields,
                     };
                     let weight = ROW_OVERHEAD + fields.len();
                     if plain.rows.len() == page_rows || used + weight > budget {
@@ -1318,15 +1388,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         break 'records;
                     }
                     used += weight;
-                    scanned = Some(row_of(row)?);
+                    scanned = Some(row);
                     plain.rows.push(PageRow {
-                        row: row.clone(),
+                        row: row.to_vec(),
                         fields,
                         clock: 0,
                     });
                     continue;
                 }
-                let record = inner.decode_record(fields).await?;
+                let record = inner.decode_record(&fields).await?;
                 let set = match record.proof.as_ref().map(|proof| proof.bindings()) {
                     Some(digest) if !named.contains(&digest) => {
                         Some((digest, inner.stored_bindings(digest).await?))
@@ -1340,12 +1410,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         {
                             entry.insert(inner.stored_creation_header(digest).await?);
                         }
-                        if !named_headers.contains(&digest)
-                            && inner.page_header_needed(id, digest, after).await?
-                        {
-                            Some((digest, header_bytes[&digest].clone()))
-                        } else {
+                        if named_headers.contains(&digest) {
                             None
+                        } else {
+                            let first = match id {
+                                Some(id) => inner.page_header_first(id, digest).await?,
+                                None => retained
+                                    .and_then(|snapshot| snapshot.headers.get(&digest).copied())
+                                    .ok_or_else(|| {
+                                        Error::Corrupt(
+                                            "retained checkpoint header reference missing".into(),
+                                        )
+                                    })?,
+                            };
+                            (Some(first) > after).then(|| (digest, header_bytes[&digest].clone()))
                         }
                     }
                     None => None,
@@ -1434,19 +1512,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     named.insert(digest);
                     plain.bindings.push(serde_bytes::ByteBuf::from(set));
                 }
-                let clock = inner
-                    .creation_clock(record.creation)
-                    .await?
-                    .ok_or_else(|| Error::Corrupt("checkpoint row creation is unknown".into()))?;
-                scanned = Some(row_of(row)?);
+                let clock = match clock {
+                    Some(clock) => clock,
+                    None => inner
+                        .creation_clock(record.creation)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::Corrupt("checkpoint row creation is unknown".into())
+                        })?,
+                };
+                scanned = Some(row);
                 plain.rows.push(PageRow {
-                    row: row.clone(),
+                    row: row.to_vec(),
                     fields: encode(&record)?,
                     clock,
                 });
             }
             #[cfg(any(test, feature = "test-support"))]
-            if let Some(changed) = inner.checkpoint_export_change.take() {
+            if let Some(id) = id
+                && let Some(changed) = inner.checkpoint_export_change.take()
+            {
                 inner
                     .conn
                     .execute(
@@ -1456,7 +1541,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .await?;
                 inner.note_commit().await;
                 let _ = changed.send(());
-                inner.check_export_source(&source)?;
+                inner.check_export_source(&source, request)?;
             }
             #[cfg(test)]
             if let Some((reached, resume)) = inner.checkpoint_export_pause.take() {
@@ -1464,7 +1549,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let _ = reached.send(());
                 let _ = resume.await;
                 inner = self.inner.lock(Class::Background).await;
-                inner.check_export_source(&source)?;
+                inner.check_export_source(&source, request)?;
             }
         }
         drop(inner);
@@ -1559,19 +1644,31 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("checkpoint page exceeds the byte quota"));
         }
         inner = self.inner.lock(Class::Background).await;
-        inner.check_export_source(&source)?;
+        inner.check_export_source(&source, request)?;
         #[cfg(feature = "qualification")]
         inner.units("served_checkpoint_page", 1);
         inner = flush_guard(inner, &self.inner).await?;
-        inner.check_export_source(&source)?;
-        inner
-            .authorize_checkpoint_peer(peer, credentials, scope, checkpoint)
-            .await?;
+        inner.check_export_source(&source, request)?;
+        match inner
+            .checkpoint_exports
+            .retained(request)
+            .filter(|_| id.is_none())
+        {
+            Some(snapshot) => inner.validate_retained_export(request, credentials, snapshot)?,
+            None => {
+                inner
+                    .authorize_checkpoint_peer(peer, credentials, scope, checkpoint)
+                    .await?
+            }
+        }
         if inner.scope_key(scope)? != (generation, key) {
             return Err(Error::Application(Box::new(
                 crate::network::CheckpointSourceChanged,
             )));
         }
+        inner
+            .checkpoint_exports
+            .served(request, page.next.is_none());
         drop(inner);
         Ok(page)
     }
@@ -2364,6 +2461,14 @@ impl<A: RowApplication> Inner<A> {
         direct: bool,
         time: u64,
     ) -> Result<RebootstrapReport, Error> {
+        if !direct
+            && let Some(previous) = self
+                .checkpoint_record(id, true)
+                .await?
+                .and_then(|record| record.signed)
+        {
+            self.retain_checkpoint_exports(scope, id, &previous).await;
+        }
         let off_path = self.base_off_path(scope, id).await?;
         self.forget_import_failures(scope).await?;
         self.clear_seal_anchor(id).await?;

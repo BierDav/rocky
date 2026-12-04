@@ -39,6 +39,7 @@ use p2panda_core::Signature;
 pub use prune::{PruneBlock, PruneReport};
 use rocky_credentials::DAY;
 use std::borrow::Cow;
+pub(super) use transfer::ExportLeases;
 pub use transfer::{CheckpointPage, PrunedPage, RebootstrapReport};
 #[cfg(test)]
 pub(crate) use transfer::{forge_page, forge_page_clocks, forge_page_legend};

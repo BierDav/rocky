@@ -535,7 +535,6 @@ impl<A: RowApplication> Inner<A> {
         if self.ledger_suspended(scope).await? {
             return Ok(IdentityLedger::default());
         }
-        let retained_only = self.ledger_waits(scope).await?;
         let (mut after, mut ledger) = match (self.checkpoint_record(id, true).await?, mark) {
             (record, Some(mark)) => {
                 if let Some(record) = record {
@@ -545,11 +544,10 @@ impl<A: RowApplication> Inner<A> {
             }
             (Some(record), None) => {
                 let signed = self.verify_record(scope, &record)?;
-                let based = match retained_only {
-                    true => IdentityLedger::default(),
-                    false => IdentityLedger::based(&signed.statement.identities)?,
-                };
-                (record.position, based)
+                (
+                    record.position,
+                    IdentityLedger::based(&signed.statement.identities)?,
+                )
             }
             (None, None) => (0, IdentityLedger::default()),
         };
@@ -748,7 +746,10 @@ impl<A: RowApplication> Inner<A> {
                 .map(|(table, updates)| (table.as_str(), *updates)),
         ))
     }
-    pub(super) async fn rebuild_waiting_ledgers(&self) -> Result<(), Error> {
+    pub(super) async fn rebuild_waiting_ledgers(
+        &self,
+    ) -> Result<BTreeMap<i64, IdentityLedger>, Error> {
+        let mut rebuilt = BTreeMap::new();
         for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
             let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
                 return Err(Error::Corrupt("identity ledger scope".into()));
@@ -771,19 +772,21 @@ impl<A: RowApplication> Inner<A> {
             }
             let recomputed = self.recomputed_ledger(scope, *id).await?;
             if recomputed.clone().into_marks() != stored {
-                self.replace_ledger(scope, recomputed).await?;
+                self.replace_ledger(scope, recomputed.clone()).await?;
             }
+            rebuilt.insert(*id, recomputed);
         }
-        Ok(())
+        Ok(rebuilt)
     }
     pub(super) async fn verify_identity_ledgers(&self) -> Result<(), Error> {
-        self.verify_identity_ledgers_from(&BTreeMap::new())
+        self.verify_identity_ledgers_from(&BTreeMap::new(), BTreeMap::new())
             .await
             .map(drop)
     }
     pub(super) async fn verify_identity_ledgers_from(
         &self,
         marks: &BTreeMap<i64, checkpoint::AuditMark>,
+        mut rebuilt: BTreeMap<i64, IdentityLedger>,
     ) -> Result<BTreeMap<i64, (ResourceScope, checkpoint::Audited)>, Error> {
         let mut audited = BTreeMap::new();
         if !rows(&self.conn, "SELECT 1 FROM secure_identity_own o LEFT JOIN secure_identity_marks p ON p.scope=o.scope AND p.author=o.author WHERE p.author IS NULL OR o.sequence<0 OR o.sequence>p.sequence OR EXISTS(SELECT 1 FROM secure_identity_tables t JOIN secure_identity_partitions b ON b.allocation=t.id WHERE t.scope=o.scope AND b.scope<>o.scope) LIMIT 1").await?.is_empty() {
@@ -804,7 +807,10 @@ impl<A: RowApplication> Inner<A> {
             let ledger = self.ledger_marks(scope).await?;
             let queued = self.ledger_queued(scope).await?;
             let recomputed = match (queued, self.ledger_readable(scope)) {
-                (false, true) => Some(self.verified_ledger(scope, *id, &ledger, marks).await?),
+                (false, true) => Some(match rebuilt.remove(id) {
+                    Some(rebuilt) => rebuilt,
+                    None => self.verified_ledger(scope, *id, &ledger, marks).await?,
+                }),
                 _ => None,
             };
             if (queued && !ledger.is_empty())

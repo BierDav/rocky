@@ -879,7 +879,7 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn check_fault(
+    pub(crate) fn check_fault(
         &self,
         stage: crate::database::fault::Stage,
     ) -> Result<(), crate::Failure> {

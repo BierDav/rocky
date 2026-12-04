@@ -1411,37 +1411,69 @@ async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
 }
 
 async fn write_through_a_connection(node: &Arc<Node>, key: &str) -> Result<(), Failure> {
-    let registry = crate::connection::Registry::default();
-    let id = registry
-        .connect(
-            node.clone(),
-            crate::connection::ConnectionOptions {
-                read_only: false,
-                transaction_timeout: None,
-            },
-        )
-        .await?;
-    let connection = registry.get(id)?;
-    crate::connection::serve(connection.clone(), crate::connection::Call::Begin).await?;
-    for (statement, sql, params) in [
-        (
-            1,
+    let mut connection = Writer::open(node).await?;
+    connection.begin().await?;
+    connection.insert(key).await?;
+    connection.execute("COMMIT", Vec::new()).await
+}
+
+struct Writer {
+    connection: Arc<tokio::sync::Mutex<crate::connection::State>>,
+    statement: u64,
+}
+impl Writer {
+    async fn open(node: &Arc<Node>) -> Result<Self, Failure> {
+        let registry = crate::connection::Registry::default();
+        let id = registry
+            .connect(
+                node.clone(),
+                crate::connection::ConnectionOptions {
+                    read_only: false,
+                    transaction_timeout: None,
+                },
+            )
+            .await?;
+        Ok(Self {
+            connection: registry.get(id)?,
+            statement: 0,
+        })
+    }
+    async fn begin(&mut self) -> Result<(), Failure> {
+        crate::connection::serve(self.connection.clone(), crate::connection::Call::Begin).await?;
+        Ok(())
+    }
+    async fn insert(&mut self, key: &str) -> Result<(), Failure> {
+        self.execute(
             "INSERT INTO items(key,title) VALUES(?,'After the switch')",
             vec![SqlValue::Text(key.into())],
-        ),
-        (2, "COMMIT", Vec::new()),
-    ] {
+        )
+        .await
+    }
+    async fn execute(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<(), Failure> {
+        self.statement += 1;
         crate::connection::serve(
-            connection.clone(),
+            self.connection.clone(),
             crate::connection::Call::Execute {
-                statement,
+                statement: self.statement,
                 sql: sql.into(),
                 params,
             },
         )
         .await?;
+        Ok(())
     }
-    Ok(())
+}
+
+async fn unbound_line() -> Result<LostSealRace, Failure> {
+    let race = lose_a_seal_race().await?;
+    race.hub.set_down("owner-a", "owner-b", false);
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    race.loser.replica.lose_node_author().await;
+    assert!(
+        race.loser.replica.line_node_needed().await,
+        "a session that switched lines left no node of this identity on the followed line"
+    );
+    Ok(race)
 }
 
 #[tokio::test]
@@ -1452,19 +1484,86 @@ async fn a_write_on_a_followed_line_without_a_node_of_this_identity_rebinds_and_
         .await
 }
 async fn write_on_an_unbound_line() -> Result<(), Failure> {
-    let race = lose_a_seal_race().await?;
-    race.hub.set_down("owner-a", "owner-b", false);
-    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
-    race.loser.replica.lose_node_author().await;
-    assert!(
-        race.loser.replica.line_node_needed().await,
-        "a session that switched lines left no node of this identity on the followed line"
-    );
+    let race = unbound_line().await?;
     crate::identities::supplying(
         Some(race.identity.clone()),
         write_through_a_connection(&race.loser, "after-switch"),
     )
     .await?;
     assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_autocommit_write_on_a_line_without_a_node_rebinds_and_commits() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(autocommit_on_an_unbound_line())
+        .await
+}
+async fn autocommit_on_an_unbound_line() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        Writer::open(&race.loser).await?.insert("autocommit").await
+    })
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_savepoint_opening_a_write_on_a_line_without_a_node_rebinds_and_commits()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(savepoint_on_an_unbound_line())
+        .await
+}
+async fn savepoint_on_an_unbound_line() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.execute("SAVEPOINT opening", Vec::new()).await?;
+        writer.insert("savepoint").await?;
+        writer.execute("RELEASE opening", Vec::new()).await
+    })
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_begin_after_a_rebind_keeps_the_transaction_deferred() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(failed_begin_after_a_rebind())
+        .await
+}
+async fn failed_begin_after_a_rebind() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    let directory = race
+        .loser
+        .path
+        .parent()
+        .ok_or("node path has no parent")?
+        .to_path_buf();
+    crate::database::fault::STOPS
+        .lock()
+        .map_err(|_| "poisoned fault")?
+        .push((directory, crate::database::fault::Stage::LineNodeRebound));
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.begin().await?;
+        writer
+            .insert("refused")
+            .await
+            .expect_err("the injected stop fails the BEGIN after the rebind");
+        writer.insert("deferred").await?;
+        writer
+            .execute("COMMIT", Vec::new())
+            .await
+            .map_err(|error| {
+                format!("the client's BEGIN still holds after a failed re-BEGIN: {error}")
+            })?;
+        Ok::<_, Failure>(())
+    })
+    .await?;
     Ok(())
 }

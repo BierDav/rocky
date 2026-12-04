@@ -528,8 +528,8 @@ mod websocket {
     }
 
     #[tokio::test]
-    async fn an_unreadable_hello_still_closes_the_websocket_with_a_handshake()
-    -> Result<(), Failure> {
+    async fn an_unreadable_hello_still_closes_the_websocket_with_a_handshake() -> Result<(), Failure>
+    {
         let attachment = Attachment::external("wss://prism.example/rocky");
         let port = attachment.transport();
         port.listen(Some(scope(1)), true)?;
@@ -553,7 +553,10 @@ mod websocket {
         }
         .closes_with_a_handshake()
         .await?;
-        assert!(served.is_err(), "the attachment refuses the unreadable Hello");
+        assert!(
+            served.is_err(),
+            "the attachment refuses the unreadable Hello"
+        );
         attachment.close().await;
         Ok(())
     }

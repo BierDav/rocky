@@ -90,11 +90,33 @@ impl Node {
         let Some((scope, _)) = self.replica.followed_bookmark().await else {
             return Ok(());
         };
-        let lines: Vec<String> = self
+        let roots = match self
             .replica
             .tip_graph(scope)
             .await?
-            .author_line_roots(self.replica.followed_tip().await)?
+            .author_line_roots(self.replica.followed_tip().await)
+        {
+            Ok(roots) => roots,
+            Err(rocky_credentials::Error::LosingSeal) => {
+                let Some(pending) = self.replica.pending_schema().await? else {
+                    return Err(rocky_credentials::Error::LosingSeal.into());
+                };
+                return Err(match self.schema_follow_wait(&pending).await {
+                    Ok(wait) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow { wait }),
+                    Err(error) => {
+                        self.activity
+                            .record(crate::activity::ActivityKind::LineNodeFailed {
+                                error: format!(
+                                    "the pending schema switch's wait is unknown: {error}"
+                                ),
+                            });
+                        rocky_credentials::Error::LosingSeal.into()
+                    }
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let lines: Vec<String> = roots
             .into_iter()
             .map(|root| HEXLOWER.encode(&root.0))
             .collect();

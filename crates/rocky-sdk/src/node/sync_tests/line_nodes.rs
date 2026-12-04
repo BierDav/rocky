@@ -624,6 +624,9 @@ struct LostSealRace {
     loser_dir: std::path::PathBuf,
     loser_secrets: Arc<dyn crate::SecretStore>,
     loser_name: &'static str,
+    winner_dir: std::path::PathBuf,
+    winner_secrets: Arc<dyn crate::SecretStore>,
+    winner_name: &'static str,
     winner_peer: PublicKey,
     winner_target: Contact,
     line_root: String,
@@ -758,13 +761,30 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
     let (loser, winner, loser_dir, loser_secrets, loser_name, winner_peer, winner_target) =
         if winning == tip_b {
             (
-                node_a, node_b, dir_a, secrets_a, "owner-a", peer_b, target_b,
+                node_a,
+                node_b,
+                dir_a.clone(),
+                secrets_a.clone(),
+                "owner-a",
+                peer_b,
+                target_b,
             )
         } else {
             (
-                node_b, node_a, dir_b, secrets_b, "owner-b", peer_a, target_a,
+                node_b,
+                node_a,
+                dir_b.clone(),
+                secrets_b.clone(),
+                "owner-b",
+                peer_a,
+                target_a,
             )
         };
+    let (winner_dir, winner_secrets, winner_name) = if winning == tip_b {
+        (dir_b, secrets_b, "owner-b")
+    } else {
+        (dir_a, secrets_a, "owner-a")
+    };
     let line_root = HEXLOWER.encode(
         &loser
             .replica
@@ -783,6 +803,9 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
         loser_dir,
         loser_secrets,
         loser_name,
+        winner_dir,
+        winner_secrets,
+        winner_name,
         winner_peer,
         winner_target,
         line_root,
@@ -1407,5 +1430,547 @@ async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
     );
     member.detach().await;
     owner.detach().await;
+    Ok(())
+}
+
+async fn write_through_a_connection(node: &Arc<Node>, key: &str) -> Result<(), Failure> {
+    let mut connection = Writer::open(node).await?;
+    connection.begin().await?;
+    connection.insert(key).await?;
+    connection.execute("COMMIT", Vec::new()).await
+}
+
+struct Writer {
+    connection: Arc<tokio::sync::Mutex<crate::connection::State>>,
+    statement: u64,
+}
+impl Writer {
+    async fn open(node: &Arc<Node>) -> Result<Self, Failure> {
+        let registry = crate::connection::Registry::default();
+        let id = registry
+            .connect(
+                node.clone(),
+                crate::connection::ConnectionOptions {
+                    read_only: false,
+                    transaction_timeout: None,
+                },
+            )
+            .await?;
+        Ok(Self {
+            connection: registry.get(id)?,
+            statement: 0,
+        })
+    }
+    async fn begin(&mut self) -> Result<(), Failure> {
+        crate::connection::serve(self.connection.clone(), crate::connection::Call::Begin).await?;
+        Ok(())
+    }
+    async fn insert(&mut self, key: &str) -> Result<(), Failure> {
+        self.execute(
+            "INSERT INTO items(key,title) VALUES(?,'After the switch')",
+            vec![SqlValue::Text(key.into())],
+        )
+        .await
+    }
+    async fn execute(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<(), Failure> {
+        self.statement += 1;
+        crate::connection::serve(
+            self.connection.clone(),
+            crate::connection::Call::Execute {
+                statement: self.statement,
+                sql: sql.into(),
+                params,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+async fn unbound_line() -> Result<LostSealRace, Failure> {
+    let race = lose_a_seal_race().await?;
+    race.hub.set_down("owner-a", "owner-b", false);
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    race.loser.replica.lose_node_author().await;
+    assert!(
+        race.loser.replica.line_node_needed().await,
+        "a session that switched lines left no node of this identity on the followed line"
+    );
+    Ok(race)
+}
+
+#[tokio::test]
+async fn a_write_on_a_followed_line_without_a_node_of_this_identity_rebinds_and_commits()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(write_on_an_unbound_line())
+        .await
+}
+async fn write_on_an_unbound_line() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    crate::identities::supplying(
+        Some(race.identity.clone()),
+        write_through_a_connection(&race.loser, "after-switch"),
+    )
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_autocommit_write_on_a_line_without_a_node_rebinds_and_commits() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(autocommit_on_an_unbound_line())
+        .await
+}
+async fn autocommit_on_an_unbound_line() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        Writer::open(&race.loser).await?.insert("autocommit").await
+    })
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_savepoint_opening_a_write_on_a_line_without_a_node_rebinds_and_commits()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(savepoint_on_an_unbound_line())
+        .await
+}
+async fn savepoint_on_an_unbound_line() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.execute("SAVEPOINT opening", Vec::new()).await?;
+        writer.insert("savepoint").await?;
+        writer.execute("RELEASE opening", Vec::new()).await
+    })
+    .await?;
+    assert!(!race.loser.replica.line_node_needed().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_begin_after_a_rebind_keeps_the_transaction_deferred() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(failed_begin_after_a_rebind())
+        .await
+}
+async fn failed_begin_after_a_rebind() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    let directory = race
+        .loser
+        .path
+        .parent()
+        .ok_or("node path has no parent")?
+        .to_path_buf();
+    crate::database::fault::STOPS
+        .lock()
+        .map_err(|_| "poisoned fault")?
+        .push((directory, crate::database::fault::Stage::LineNodeRebound));
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.begin().await?;
+        writer
+            .insert("refused")
+            .await
+            .expect_err("the injected stop fails the BEGIN after the rebind");
+        writer.insert("deferred").await?;
+        writer
+            .execute("COMMIT", Vec::new())
+            .await
+            .map_err(|error| {
+                format!("the client's BEGIN still holds after a failed re-BEGIN: {error}")
+            })?;
+        Ok::<_, Failure>(())
+    })
+    .await?;
+    Ok(())
+}
+
+struct ParkedSwitch {
+    race: LostSealRace,
+    manifest: [u8; 32],
+}
+async fn park_a_switch_on_a_losing_seal() -> Result<ParkedSwitch, Failure> {
+    let race = lose_a_seal_race().await?;
+    race.hub.set_down("owner-a", "owner-b", false);
+    let manifest = race.loser.replica.generations().await?.manifest;
+    race.loser.replica.hide_tip_schema(manifest).await;
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    assert!(
+        race.loser.replica.pending_schema().await?.is_some(),
+        "a winning seal whose schema is not here parks the switch"
+    );
+    Ok(ParkedSwitch { race, manifest })
+}
+const SCHEMA_V2: &str = r#"{"application":"sync","version":2,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true},{"name":"title","type":"text","not_null":true},{"name":"note","type":"text"}],"primary_key":["key"]}]}"#;
+
+struct PublishedSwitch {
+    race: LostSealRace,
+    _publisher: crate::Database,
+}
+async fn park_a_published_switch() -> Result<PublishedSwitch, Failure> {
+    let mut race = lose_a_seal_race().await?;
+    race.winner.detach().await;
+    let winner = std::mem::replace(&mut race.winner, race.loser.clone());
+    drop(winner);
+    let publisher = crate::Configuration::new(&race.winner_dir, &Schema::parse(SCHEMA_V2)?)?
+        .secrets(race.winner_secrets.clone())
+        .identity(race.identity.clone())
+        .sync(crate::SyncMode::Manual)
+        .network(Network::Owned(race.hub.connector(race.winner_name)))
+        .open()
+        .await?;
+    race.hub.set_down("owner-a", "owner-b", false);
+    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
+    assert!(
+        race.loser.replica.pending_schema().await?.is_some(),
+        "the published schema parks the switch"
+    );
+    let transport = race.loser.current().ok_or("service")?.transport.clone();
+    race.loser.acquire_schemas(&*transport).await?;
+    assert_eq!(
+        race.loser
+            .observed_status()
+            .await?
+            .data
+            .generation
+            .pending
+            .ok_or("the switch stays parked until a pass follows it")?
+            .waiting_on,
+        None,
+        "nothing checked the wait since the schema arrived"
+    );
+    Ok(PublishedSwitch {
+        race,
+        _publisher: publisher,
+    })
+}
+fn stop_at(node: &Node, stage: crate::database::fault::Stage) -> Result<(), Failure> {
+    crate::database::fault::STOPS
+        .lock()
+        .map_err(|_| "poisoned fault")?
+        .push((
+            node.path
+                .parent()
+                .ok_or("node path has no parent")?
+                .to_path_buf(),
+            stage,
+        ));
+    Ok(())
+}
+fn stopped_at(node: &Node, stage: crate::database::fault::Stage) -> Result<bool, Failure> {
+    let directory = node.path.parent().ok_or("node path has no parent")?;
+    Ok(!crate::database::fault::STOPS
+        .lock()
+        .map_err(|_| "poisoned fault")?
+        .iter()
+        .any(|(at, stop)| at == directory && *stop == stage))
+}
+async fn pass(node: &Node) -> Result<(), Failure> {
+    let transport = node.current().ok_or("service")?.transport.clone();
+    node.reconciliation_pass(Some(&*transport), false, false)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_line_node_on_a_losing_seal_waits_for_the_parked_schema_switch() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(line_node_on_a_losing_seal())
+        .await
+}
+async fn line_node_on_a_losing_seal() -> Result<(), Failure> {
+    let ParkedSwitch { race, manifest } = park_a_switch_on_a_losing_seal().await?;
+    let missing = rocky_core::SchemaFollowWait::MissingSchemas {
+        manifests: vec![HEXLOWER.encode(&manifest)],
+    };
+    race.loser.replica.lose_node_author().await;
+    crate::identities::supplying(Some(race.identity.clone()), race.loser.ensure_tip_node())
+        .await
+        .expect_err("the followed tip sits on a losing seal until the switch");
+    assert_eq!(
+        race.loser
+            .observed_status()
+            .await?
+            .data
+            .generation
+            .pending
+            .ok_or("a parked switch is a pending generation")?
+            .waiting_on,
+        Some(missing.clone()),
+        "status shows the wait the bind checked"
+    );
+    let blockers = race.loser.blockers().await?;
+    let blocker = line_node(&blockers).ok_or("no line node blocker")?;
+    assert_eq!(
+        blocker.kind,
+        BlockerKind::LineNode {
+            failure: Some(LineNodeFailure::AwaitsSchemaFollow { wait: missing })
+        }
+    );
+    assert_eq!(blocker.clears_by, ClearsBy::AnyPeer);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pass_with_no_peer_to_reach_still_follows_a_ready_schema_switch() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(follow_without_a_peer())
+        .await
+}
+async fn follow_without_a_peer() -> Result<(), Failure> {
+    let PublishedSwitch { race, _publisher } = park_a_published_switch().await?;
+    race.loser.remove_peer(race.winner_peer).await?;
+    pass(&race.loser).await?;
+    assert!(
+        race.loser.replica.pending_schema().await?.is_none(),
+        "a pass without targets still follows a ready switch"
+    );
+    assert_eq!(
+        race.loser.settings.lock().await.schema.version,
+        2,
+        "the follow installs the published schema"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_reconcile_outranks_a_failed_follow_that_still_ran() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(reconcile_error_first())
+        .await
+}
+async fn reconcile_error_first() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    stop_at(&race.loser, crate::database::fault::Stage::SyncReconciled)?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemaFollow)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("both injected stops fail the pass");
+    assert!(
+        error.to_string().contains("SyncReconciled"),
+        "the pass reports the reconcile error first: {error}"
+    );
+    assert!(
+        stopped_at(&race.loser, crate::database::fault::Stage::SchemaFollow)?,
+        "the follow still runs after a failed reconcile"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_switch_after_a_failed_reconcile_still_settles_tips() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(switch_settles_after_failed_reconcile())
+        .await
+}
+async fn switch_settles_after_failed_reconcile() -> Result<(), Failure> {
+    let PublishedSwitch { race, _publisher } = park_a_published_switch().await?;
+    race.hub.set_down("owner-a", "owner-b", true);
+    stop_at(&race.loser, crate::database::fault::Stage::SyncReconciled)?;
+    stop_at(&race.loser, crate::database::fault::Stage::TipsSettled)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("the injected reconcile stop fails the pass");
+    assert!(error.to_string().contains("SyncReconciled"), "{error}");
+    assert!(
+        race.loser.replica.pending_schema().await?.is_none(),
+        "the follow switches while the publisher is unreachable"
+    );
+    assert!(
+        stopped_at(&race.loser, crate::database::fault::Stage::TipsSettled)?,
+        "seals, migrations and bases settle after the switch"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_reads_a_parked_switch_wait_without_scanning_again() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(status_reads_the_remembered_wait())
+        .await
+}
+async fn status_reads_the_remembered_wait() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    let computed = || {
+        race.loser
+            .follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .computed
+    };
+    let waiting_on = async || -> Result<Option<rocky_core::SchemaFollowWait>, Failure> {
+        Ok(race
+            .loser
+            .observed_status()
+            .await?
+            .data
+            .generation
+            .pending
+            .ok_or("a parked switch is a pending generation")?
+            .waiting_on)
+    };
+    race.loser.forget_follow_wait();
+    let scans = computed();
+    for _ in 0..3 {
+        assert_eq!(waiting_on().await?, None);
+    }
+    assert_eq!(
+        computed(),
+        scans,
+        "status never scans the domain for the wait"
+    );
+    let pending = race
+        .loser
+        .replica
+        .pending_schema()
+        .await?
+        .ok_or("a parked switch")?;
+    race.loser.schema_follow_wait(&pending).await?;
+    assert_eq!(computed(), scans + 1, "a sync or bind checks the wait");
+    let checked = waiting_on().await?;
+    assert!(
+        matches!(
+            checked,
+            Some(rocky_core::SchemaFollowWait::MissingSchemas { .. })
+        ),
+        "{checked:?}"
+    );
+    for _ in 0..3 {
+        assert_eq!(waiting_on().await?, checked);
+    }
+    assert_eq!(computed(), scans + 1, "status reads the stored wait");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_wait_keeps_the_losing_seal_error_of_a_line_node_bind() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(failed_wait_keeps_losing_seal())
+        .await
+}
+async fn failed_wait_keeps_losing_seal() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    race.loser.replica.lose_node_author().await;
+    race.loser.forget_follow_wait();
+    stop_at(&race.loser, crate::database::fault::Stage::FollowWait)?;
+    let error =
+        crate::identities::supplying(Some(race.identity.clone()), race.loser.ensure_tip_node())
+            .await
+            .expect_err("the followed tip sits on a losing seal until the switch");
+    assert!(
+        stopped_at(&race.loser, crate::database::fault::Stage::FollowWait)?,
+        "the bind tried to name the wait"
+    );
+    assert!(
+        error.to_string().contains("losing seal"),
+        "a failed wait keeps the losing-seal error: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restored_begin_survives_a_second_failed_begin() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(restored_begin_survives_failures())
+        .await
+}
+async fn restored_begin_survives_failures() -> Result<(), Failure> {
+    let race = unbound_line().await?;
+    stop_at(&race.loser, crate::database::fault::Stage::LineNodeRebound)?;
+    crate::identities::supplying(Some(race.identity.clone()), async {
+        let mut writer = Writer::open(&race.loser).await?;
+        writer.begin().await?;
+        writer
+            .insert("kept")
+            .await
+            .expect_err("the injected stop fails the BEGIN after the rebind");
+        stop_at(&race.loser, crate::database::fault::Stage::DeferredBegin)?;
+        writer
+            .insert("kept")
+            .await
+            .expect_err("the injected stop fails the next BEGIN too");
+        writer.insert("kept").await?;
+        writer
+            .execute("ROLLBACK", Vec::new())
+            .await
+            .map_err(|error| format!("the client's BEGIN survives every failed BEGIN: {error}"))?;
+        writer
+            .insert("kept")
+            .await
+            .map_err(|error| format!("the rolled back row is gone, so its key is free: {error}"))?;
+        Ok::<_, Failure>(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_automatic_retry_pass_with_nothing_due_still_follows_a_ready_schema_switch()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(retry_only_follow())
+        .await
+}
+async fn retry_only_follow() -> Result<(), Failure> {
+    let PublishedSwitch { race, _publisher } = park_a_published_switch().await?;
+    race.loser.remove_peer(race.winner_peer).await?;
+    race.loser
+        .schema_acquisition
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retry
+        .failed();
+    assert!(race.loser.no_retry_is_due().await);
+    let transport = race.loser.current().ok_or("service")?.transport.clone();
+    race.loser
+        .reconciliation_pass(Some(&*transport), true, true)
+        .await?;
+    assert!(
+        race.loser.replica.pending_schema().await?.is_none(),
+        "an automatic retry pass with nothing due still follows a ready switch"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_schema_fetch_outranks_a_failed_follow() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(acquire_error_before_follow())
+        .await
+}
+async fn acquire_error_before_follow() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemasAcquired)?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemaFollow)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("both injected stops fail the pass");
+    assert!(
+        error.to_string().contains("SchemasAcquired"),
+        "the pass reports the schema fetch error before the follow error: {error}"
+    );
+    assert!(stopped_at(
+        &race.loser,
+        crate::database::fault::Stage::SchemaFollow
+    )?);
+
+    stop_at(&race.loser, crate::database::fault::Stage::SyncReconciled)?;
+    stop_at(&race.loser, crate::database::fault::Stage::SchemasAcquired)?;
+    let error = pass(&race.loser)
+        .await
+        .expect_err("both injected stops fail the pass");
+    assert!(
+        error.to_string().contains("SyncReconciled"),
+        "the pass reports the reconcile error before the schema fetch error: {error}"
+    );
+    assert!(stopped_at(
+        &race.loser,
+        crate::database::fault::Stage::SchemasAcquired
+    )?);
     Ok(())
 }

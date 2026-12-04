@@ -267,12 +267,14 @@ impl Node {
                     current: crate::Generation {
                         schema: generation.current.schema,
                     },
-                    pending: self.replica.pending_schema().await?.map(|pending| {
-                        PendingGeneration {
+                    pending: match self.replica.pending_schema().await? {
+                        Some(pending) => Some(PendingGeneration {
                             tip: HEXLOWER.encode(&pending.tip.0),
                             manifest: HEXLOWER.encode(&pending.manifest),
-                        }
-                    }),
+                            waiting_on: self.remembered_follow_wait(&pending),
+                        }),
+                        None => None,
+                    },
                     application,
                     migration: self.migration(&settings, application).await?,
                     waiting_for_issuer: !settings.issuer()

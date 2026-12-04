@@ -55,6 +55,34 @@ async fn a_request_reaches_the_listening_scope_and_returns_its_answer() -> Resul
 }
 
 #[tokio::test]
+async fn a_successful_request_closes_inline_without_a_lingering_slot() -> Result<(), Failure> {
+    let (server, port, address) = served().await?;
+    port.listen(Some(scope(1)), true)?;
+    let answering = port.clone();
+    let answer = tokio::spawn(async move {
+        match answering.accept().await {
+            Some(Incoming::Request(request)) => request.respond(b"pong".to_vec()).await,
+            _ => Err("expected a request".into()),
+        }
+    });
+    let caller = Options::dialer().start().await?;
+    let reply = caller
+        .transport()
+        .request(&[address], scope(1), b"ping")
+        .await?;
+    assert_eq!(reply, b"pong");
+    assert_eq!(
+        caller.0.lingering.available_permits(),
+        LINGERING,
+        "a successful request reads the peer's close itself instead of leaving it to the drop guard"
+    );
+    answer.await??;
+    caller.close().await;
+    server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_request_tries_the_next_address_when_one_fails() -> Result<(), Failure> {
     let (server, port, address) = served().await?;
     port.listen(Some(scope(1)), true)?;

@@ -503,6 +503,71 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn an_author_rejoins_only_where_receivers_anchor_its_losing_continuation() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let owner = PrivateKey::new();
+    let continue_at = |tip: TipId, sequence: u64, schema: Commitment| {
+        SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip,
+                frontier: vec![crate::AuthorMark {
+                    author: rocky_core::WriterId::from_bytes([1; 32]),
+                    sequence,
+                }],
+                action: SealAction::Continue { schema },
+            },
+            &owner,
+        )
+        .unwrap()
+    };
+    let genesis = graph.genesis();
+    let schema = graph.genesis_schema;
+    graph.push_seal(continue_at(genesis, 0, schema));
+    graph.push_seal(continue_at(genesis, 1, schema));
+    let winning = graph.seal(genesis).unwrap().unwrap().clone();
+    let won = winning.successor().unwrap().unwrap();
+    let losing = graph
+        .seals()
+        .iter()
+        .find(|seal| seal.id().unwrap() != winning.id().unwrap())
+        .unwrap()
+        .clone();
+    let lost = losing.successor().unwrap().unwrap();
+    assert!(graph.rejoins_after_a_lost_continue_race(lost, won).unwrap());
+    assert!(!graph.rejoins_after_a_lost_continue_race(won, lost).unwrap());
+    assert!(
+        !graph
+            .rejoins_after_a_lost_continue_race(lost, genesis)
+            .unwrap(),
+        "the sealed tip both seals continue is no target"
+    );
+    let mut revoked = graph.clone();
+    revoked.revoked.insert(losing.id().unwrap());
+    assert_eq!(revoked.late_anchor(lost).unwrap(), lost);
+    assert!(
+        !revoked
+            .rejoins_after_a_lost_continue_race(lost, won)
+            .unwrap(),
+        "receivers keep a revoked losing seal's frames on its own tip, so its author does not rejoin"
+    );
+    let mut sealed = graph.clone();
+    sealed.push_seal(continue_at(lost, 2, schema));
+    assert!(
+        !sealed
+            .rejoins_after_a_lost_continue_race(lost, won)
+            .unwrap(),
+        "a losing tip that was sealed again is a nested race"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
     let scope = Scope {
         mesh: MeshId([1; 16]),

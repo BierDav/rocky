@@ -141,13 +141,14 @@ impl Readiness {
 
 impl<A: RowApplication> Inner<A> {
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
-        let custody = match self.custody_scopes(now()?) {
-            Ok(scopes) => scopes
+        let time = now()?;
+        let custody = if self.device_credential_valid(time) {
+            self.custody_scopes(time)?
                 .into_iter()
                 .filter(|scope| scope.domain == domain)
-                .collect(),
-            Err(Error::Rejected(_)) => Vec::new(),
-            Err(error) => return Err(error),
+                .collect()
+        } else {
+            Vec::new()
         };
         let graph_sizes = self.graphs.get(&domain).map(|graph| {
             [
@@ -396,11 +397,7 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let time = now()?;
-        let device_valid = self.valid_node_credential(
-            &self.config.credentials,
-            self.config.node.public_key(),
-            time,
-        );
+        let device_valid = self.device_credential_valid(time);
         if device_valid
             && let Some(author) = &self.node_author
             && self.valid_node_credential(&author.credentials, author.key.public_key(), time)

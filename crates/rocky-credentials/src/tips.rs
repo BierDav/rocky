@@ -1283,6 +1283,9 @@ impl TipGraph {
             return Ok(false);
         };
         let parent = losing.statement.tip;
+        if self.late_anchor(lost)? != parent {
+            return Ok(false);
+        }
         let (Ok(schema), Some(winning)) = (self.schema(parent), self.seal(parent)?) else {
             return Ok(false);
         };
@@ -1291,8 +1294,6 @@ impl TipGraph {
         if losing_id == winning_id
             || !plain(&losing.statement.action)
             || !plain(&winning.statement.action)
-            || self.revoked.contains(&losing_id)
-            || self.revoked.contains(&lost.0)
             || self.seal(lost)?.is_some()
             || self.schema(target).is_err()
         {

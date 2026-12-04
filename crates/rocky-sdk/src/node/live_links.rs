@@ -57,6 +57,8 @@ pub(super) struct Registry {
     scope_read_gate: std::sync::Mutex<Option<Arc<ScopeReadGate>>>,
     #[cfg(test)]
     pub(super) dropped_pushes: AtomicU64,
+    #[cfg(test)]
+    pub(super) session_bytes: std::sync::Mutex<Option<usize>>,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -77,6 +79,8 @@ impl Default for Registry {
             scope_read_gate: Default::default(),
             #[cfg(test)]
             dropped_pushes: AtomicU64::new(0),
+            #[cfg(test)]
+            session_bytes: Default::default(),
         }
     }
 }

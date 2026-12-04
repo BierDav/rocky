@@ -2,6 +2,52 @@ use super::*;
 use crate::self_enrollment::{HeldLink, LinkRequest};
 const SKEW: u64 = 300;
 impl Node {
+    pub(super) fn grant_listed_statements(
+        &self,
+        node: PublicKey,
+        identity: PublicKey,
+        listed: crate::tip_schemas::ListedStatements,
+    ) {
+        if let Some(listed) = listed {
+            self.listed_statements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .grant(
+                    (node, identity),
+                    listed,
+                    rocky_platform::time::Instant::now(),
+                );
+        }
+    }
+    pub(super) async fn listed_statement_page(
+        &self,
+        request: &rocky_credentials::TipStatementsRequest,
+    ) -> Result<rocky_credentials::StatementPage<serde_bytes::ByteBuf>, Failure> {
+        let mut settings = self.settings.lock().await.clone();
+        settings.learn_revocations(&self.replica.revocations().await)?;
+        let ids = request.verify(settings.database_context()?.scope)?;
+        let identity = self
+            .listed_statements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .identity_listing(&request.node, &ids, rocky_platform::time::Instant::now())
+            .map_err(|ungranted| refused(ungranted.reason()))?;
+        if settings
+            .revocations
+            .ends_node_of(identity, request.node, false)
+            || settings.tombstoned(&identity)
+            || settings.tombstoned(&request.node)
+        {
+            return Err(refused("the enrolling node or its identity was revoked"));
+        }
+        let mut page = Vec::new();
+        for statement in self.replica.tip_statements_by_id(&ids).await? {
+            page.push(serde_bytes::ByteBuf::from(rocky_credentials::encode(
+                &statement,
+            )?));
+        }
+        Ok(rocky_credentials::StatementPage::new(page)?)
+    }
     pub(super) fn answer_link(
         &self,
         settings: &Settings,
@@ -40,9 +86,9 @@ impl Node {
                 return Err(Box::new(crate::LinkError::NotApproved));
             }
             drop(requests);
-            return Ok(rocky_credentials::IdentityReply::Enrolled(
-                settings.answer_identity(&self.vault, &request_bytes)?,
-            ));
+            let (answer, listed) = settings.answer_identity(&self.vault, &request_bytes)?;
+            self.grant_listed_statements(request.node, settings.identity, listed);
+            return Ok(rocky_credentials::IdentityReply::Enrolled(answer));
         }
         if !requests
             .get(&request.node)

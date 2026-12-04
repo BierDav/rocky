@@ -11,6 +11,25 @@ pub(crate) fn failure(error: &crate::Failure) -> PeerError {
         retryable: failure.retryable(),
     }
 }
+pub(crate) fn reply_bytes(result: Result<PeerReply, PeerError>) -> Result<Vec<u8>, crate::Failure> {
+    match (ReplyFrame {
+        version: VERSION,
+        result,
+    })
+    .to_bytes()
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => {
+            tracing::warn!(%error, "peer RPC reply encoding failed");
+            let error: crate::Failure = Box::new(error);
+            Ok(ReplyFrame {
+                version: VERSION,
+                result: Err(failure(&error)),
+            }
+            .to_bytes()?)
+        }
+    }
+}
 pub(crate) fn remote(peer: &PeerError) -> crate::Error {
     if peer.code == REMOVED {
         return crate::Error::removed();

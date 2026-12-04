@@ -212,19 +212,28 @@ pub(super) async fn admit(
     })
     .await??;
     let admitted = inbox_for(&shared, &hello);
-    framing::write(
-        &mut stream,
-        &rocky_credentials::encode(&Accepted {
-            version: VERSION,
-            result: admitted.as_ref().map(|_| ()).map_err(Clone::clone),
-        })?,
+    let accepted = rocky_platform::time::timeout(
+        TIMEOUT,
+        framing::write(
+            &mut stream,
+            &rocky_credentials::encode(&Accepted {
+                version: VERSION,
+                result: admitted.as_ref().map(|_| ()).map_err(Clone::clone),
+            })?,
+        ),
     )
-    .await?;
+    .await
+    .map_err(Failure::from)
+    .and_then(|written| written);
+    if let Err(error) = accepted {
+        close_refused(&shared, &mut stream).await;
+        return Err(error);
+    }
     let admitted = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => {
             shared.refused.fetch_add(1, Ordering::Relaxed);
-            stream.shutdown().await?;
+            close_refused(&shared, &mut stream).await;
             return Err(refusal.into());
         }
     };
@@ -232,10 +241,13 @@ pub(super) async fn admit(
         Admitted::Rpc(inbox, permit) => {
             let _permit = permit;
             let mut closed = inbox.closed.subscribe();
-            tokio::select! {
-                served = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(Stream::new(stream), &inbox.sender)) => served??,
-                _ = closed.wait_for(|closed| *closed) => {},
-            }
+            let mut stream = Stream::new(stream);
+            let served = tokio::select! {
+                served = rocky_platform::time::timeout(2 * TIMEOUT, framing::serve(&mut stream, &inbox.sender)) => served.map_err(Failure::from).and_then(|served| served),
+                _ = closed.wait_for(|closed| *closed) => Ok(()),
+            };
+            close_within_grace(&mut stream).await;
+            served?;
         }
         Admitted::Stream(inbox, protocol) => {
             if inbox
@@ -248,4 +260,14 @@ pub(super) async fn admit(
         }
     }
     Ok(())
+}
+
+async fn close_within_grace(stream: &mut (impl SessionStream + ?Sized)) {
+    let _ = rocky_platform::time::timeout(framing::CLOSE_GRACE, framing::close(stream)).await;
+}
+
+async fn close_refused(shared: &Shared, stream: &mut (impl SessionStream + ?Sized)) {
+    if let Ok(_closing) = shared.closing_refusals.clone().try_acquire_owned() {
+        close_within_grace(stream).await;
+    }
 }

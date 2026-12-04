@@ -389,6 +389,292 @@ mod websocket {
         Ok(())
     }
 
+    struct Recorded<S> {
+        inner: S,
+        read: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Recorded<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let std::task::Poll::Ready(Ok(())) = polled {
+                self.read
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&buf.filled()[before..]);
+            }
+            polled
+        }
+    }
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Recorded<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn client_opcodes(mut frames: &[u8]) -> Vec<u8> {
+        let mut opcodes = Vec::new();
+        while let [first, second, rest @ ..] = frames {
+            let (length, rest) = match second & 0x7f {
+                126 if rest.len() >= 2 => (
+                    usize::from(u16::from_be_bytes([rest[0], rest[1]])),
+                    &rest[2..],
+                ),
+                127 if rest.len() >= 8 => (
+                    usize::try_from(u64::from_be_bytes(rest[..8].try_into().unwrap_or_default()))
+                        .unwrap_or(usize::MAX),
+                    &rest[8..],
+                ),
+                short => (usize::from(short), rest),
+            };
+            let mask = if second & 0x80 == 0 { 0 } else { 4 };
+            opcodes.push(first & 0x0f);
+            frames = rest.get(mask + length..).unwrap_or_default();
+        }
+        opcodes
+    }
+
+    struct HeldRpc {
+        client: super::super::websocket::Io<tokio::io::DuplexStream>,
+        server_read: Arc<std::sync::Mutex<Vec<u8>>>,
+        admitted: tokio::task::JoinHandle<Result<(), Failure>>,
+        port: Arc<dyn Transport>,
+    }
+    async fn held_rpc(
+        attachment: &Attachment,
+    ) -> Result<(HeldRpc, rocky_core::net::Request), Failure> {
+        let port = attachment.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (client, upgraded) = tokio::io::duplex(1 << 16);
+        let server_read = Arc::default();
+        let upgraded = Recorded {
+            inner: upgraded,
+            read: Arc::clone(&server_read),
+        };
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let mut client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        framing::write(
+            &mut client,
+            &rocky_credentials::encode(&Hello {
+                version: VERSION,
+                protocol: Wire::Rpc,
+                scope: Some(scope(1)),
+            })?,
+        )
+        .await?;
+        let reply: Accepted = rocky_credentials::decode_bounded(
+            &framing::read_bounded(&mut client, MAX_HEADER).await?,
+            MAX_HEADER,
+        )?;
+        assert_eq!(reply.result, Ok(()));
+        framing::write(&mut client, b"confirm").await?;
+        let Some(Incoming::Request(request)) = port.accept().await else {
+            return Err("expected a request".into());
+        };
+        assert_eq!(request.bytes, b"confirm");
+        Ok((
+            HeldRpc {
+                client,
+                server_read,
+                admitted,
+                port,
+            },
+            request,
+        ))
+    }
+    impl HeldRpc {
+        async fn closes_with_a_handshake(mut self) -> Result<Result<(), Failure>, Failure> {
+            let mut rest = Vec::new();
+            self.client.read_to_end(&mut rest).await.map_err(|error| {
+                format!("the server closes with a handshake instead of a reset: {error}")
+            })?;
+            assert!(rest.is_empty());
+            let served = self.admitted.await?;
+            let read = self
+                .server_read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            assert_eq!(
+                client_opcodes(&read).last(),
+                Some(&0x8),
+                "the server reads the client's Close acknowledgement before it lets go"
+            );
+            Ok(served)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rpc_dropped_unanswered_still_closes_the_websocket_with_a_handshake()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let (held, request) = held_rpc(&attachment).await?;
+        drop(request);
+        let served = held.closes_with_a_handshake().await?;
+        assert!(
+            served.is_err(),
+            "the attachment reports the unanswered request"
+        );
+        attachment.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closing_inbox_ends_a_held_rpc_with_a_websocket_handshake() -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let (held, _request) = held_rpc(&attachment).await?;
+        held.port.close().await;
+        let served = held.closes_with_a_handshake().await?;
+        served?;
+        attachment.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_rpc_past_its_deadline_ends_with_a_websocket_handshake() -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let (held, _request) = held_rpc(&attachment).await?;
+        let served = held.closes_with_a_handshake().await?;
+        assert!(
+            served.is_err_and(|error| error.is::<rocky_platform::time::error::Elapsed>()),
+            "the attachment reports the deadline"
+        );
+        attachment.close().await;
+        Ok(())
+    }
+
+    const HANG_GUARD: Duration = Duration::from_secs(3600);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_acknowledges_close_still_gets_its_reply_and_frees_the_slot()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let (mut held, request) = held_rpc(&attachment).await?;
+        tokio::time::timeout(HANG_GUARD, request.respond(b"linked".to_vec()))
+            .await
+            .map_err(|_| "the reply waited on the Close acknowledgement")??;
+        tokio::time::timeout(HANG_GUARD, &mut held.admitted)
+            .await
+            .map_err(|_| "a peer that never acknowledges Close held the RPC slot")???;
+        assert_eq!(attachment.0.rpc.available_permits(), RPC_REQUESTS);
+        assert_eq!(framing::read(&mut held.client).await?, b"linked");
+        attachment.close().await;
+        Ok(())
+    }
+
+    async fn admission_with_a_peer_that_stops_reading(
+        hello_scope: Scope,
+    ) -> Result<Result<(), Failure>, Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let port = attachment.transport();
+        port.listen(Some(scope(1)), true)?;
+        let (client, upgraded) = tokio::io::duplex(16);
+        let admitting = attachment.clone();
+        let admitted = tokio::spawn(async move { admitting.admit_websocket(upgraded).await });
+        let mut client = super::super::websocket::Io::new_for_tests(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        );
+        framing::write(
+            &mut client,
+            &rocky_credentials::encode(&Hello {
+                version: VERSION,
+                protocol: Wire::Rpc,
+                scope: Some(hello_scope),
+            })?,
+        )
+        .await?;
+        let admitted = tokio::time::timeout(HANG_GUARD, admitted)
+            .await
+            .map_err(|_| "a peer that stopped reading held its admission")??;
+        assert_eq!(attachment.0.rpc.available_permits(), RPC_REQUESTS);
+        drop(client);
+        attachment.close().await;
+        Ok(admitted)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_cannot_hold_an_rpc_admission() -> Result<(), Failure> {
+        let admitted = admission_with_a_peer_that_stops_reading(scope(1)).await?;
+        assert!(admitted.is_err_and(|error| error.is::<rocky_platform::time::error::Elapsed>()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_peer_that_stops_reading_cannot_hold_its_connection() -> Result<(), Failure> {
+        let admitted = admission_with_a_peer_that_stops_reading(scope(9)).await?;
+        assert!(admitted.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_refused_peers_beyond_the_closing_cap_is_dropped_at_once()
+    -> Result<(), Failure> {
+        let attachment = Attachment::external("wss://prism.example/rocky");
+        let burst = 40;
+        let closing_cap = 32;
+        let mut silent_clients = Vec::new();
+        let mut admissions = Vec::new();
+        for _ in 0..burst {
+            let (client, upgraded) = tokio::io::duplex(1 << 16);
+            let admitting = attachment.clone();
+            admissions.push(tokio::spawn(async move {
+                admitting.admit_websocket(upgraded).await
+            }));
+            let mut client = super::super::websocket::Io::new_for_tests(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            );
+            framing::write(
+                &mut client,
+                &rocky_credentials::encode(&Hello {
+                    version: VERSION,
+                    protocol: Wire::Rpc,
+                    scope: Some(scope(9)),
+                })?,
+            )
+            .await?;
+            silent_clients.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let dropped_at_once = admissions
+            .iter()
+            .filter(|admission| admission.is_finished())
+            .count();
+        assert_eq!(
+            dropped_at_once,
+            burst - closing_cap,
+            "only the refusals beyond the closing cap skip the close grace"
+        );
+        drop(silent_clients);
+        for admission in admissions {
+            assert!(admission.await?.is_err());
+        }
+        attachment.close().await;
+        Ok(())
+    }
+
     async fn pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
         super::super::websocket::Io<tokio::io::DuplexStream>,

@@ -698,6 +698,7 @@ struct Redemption {
 
 pub(crate) struct Redeemed {
     pub(crate) answer: Vec<u8>,
+    pub(crate) listed: crate::tip_schemas::ListedStatements,
     pub(crate) changes: Changes,
     pub(crate) id: InvitationId,
     pub(crate) device: NodeKeys,
@@ -814,11 +815,10 @@ impl Settings {
             Some(id),
             registry,
         )?;
+        let (bytes, listed) = enrollment.into_answer_bytes()?;
         Ok(Redeemed {
-            answer: wire
-                .request
-                .answer(&answering, &serde_json::to_vec(&enrollment)?)?
-                .to_bytes()?,
+            answer: wire.request.answer(&answering, &bytes)?.to_bytes()?,
+            listed,
             changes,
             id,
             device,
@@ -880,6 +880,14 @@ impl Settings {
         };
         let enrollment: Enrollment =
             serde_json::from_slice(&IdentityAnswer::from_bytes(&sealed)?.open(&request, &secret)?)?;
+        let enrollment = enrollment
+            .fetched(&crate::tip_schemas::PageSource {
+                transport,
+                addresses: &addresses,
+                database: invite.database.scope,
+                node: &node,
+            })
+            .await?;
         if enrollment.issuer() != invite.issuer {
             return Err("the answer comes from another admin than the invitation names".into());
         }
@@ -898,7 +906,7 @@ impl Settings {
             provider,
         )?;
         settings.save(path).await?;
-        intent.finish(path)?;
+        Intent::finish(path)?;
         Ok(settings)
     }
 }

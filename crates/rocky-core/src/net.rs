@@ -52,6 +52,11 @@ impl Request {
             .await
             .map_err(|_| "RPC response was not delivered".into())
     }
+    pub fn respond_without_awaiting_delivery(self, bytes: Vec<u8>) -> Result<(), Failure> {
+        self.response
+            .send(bytes)
+            .map_err(|_| "RPC caller closed".into())
+    }
 }
 
 pub trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}

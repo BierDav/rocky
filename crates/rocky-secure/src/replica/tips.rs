@@ -1861,6 +1861,41 @@ impl<A: RowApplication> EncryptedReplica<A> {
             })
             .collect()
     }
+    pub async fn tip_statements_by_id(
+        &self,
+        ids: &[Commitment],
+    ) -> Result<Vec<TipStatement>, Error> {
+        if ids.len() > 32 {
+            return Err(denied("tip graph page quota"));
+        }
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        if inner.private_schema().await? {
+            return Err(denied("schema publication is private"));
+        }
+        inner = flush_guard(inner, &self.inner).await?;
+        let mut statements = Vec::with_capacity(ids.len());
+        for id in ids {
+            let records = collect_rows(
+                inner
+                    .conn
+                    .query(
+                        "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest=?",
+                        bindings(vec![SqlValue::Blob(id.to_vec())]),
+                    )
+                    .await?,
+            )
+            .await?;
+            for record in records {
+                match record.as_slice() {
+                    [SqlValue::Blob(bytes)] => {
+                        statements.push(decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)?)
+                    }
+                    _ => return Err(Error::Corrupt("tip statement".into())),
+                }
+            }
+        }
+        Ok(statements)
+    }
     pub async fn missing_bookmark_start(
         &self,
         scope: Scope,

@@ -245,6 +245,23 @@ mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn failure_kind_labels_match_their_serialized_names() {
+        for kind in [
+            FailureKind::Timeout,
+            FailureKind::Transport,
+            FailureKind::RemoteRefusal,
+            FailureKind::LocalAuthorization,
+            FailureKind::Protocol,
+            FailureKind::Other,
+        ] {
+            assert_eq!(
+                serde_json::to_value(&kind).ok(),
+                Some(serde_json::Value::from(kind.label()))
+            );
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn completed_diagnostics_are_bounded_without_displacing_an_active_attempt() {
         let observations = Observations::default();
         let active = observations.begin(

@@ -12,6 +12,12 @@ pub(super) struct Exchanged {
     pub(super) transfer: sync::Transfer,
 }
 
+const SPAN_ERROR_BYTES: usize = 256;
+
+fn bounded_span_text(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SPAN_ERROR_BYTES)]
+}
+
 enum Bootstrap {
     NotPending { first: Box<NativeSession> },
     Finished,
@@ -29,13 +35,29 @@ impl Node {
     ) -> Result<Exchanged, Failure> {
         let mut node = peer.to_hex();
         node.truncate(12);
-        let span = tracing::info_span!("exchange", peer = node, outcome = tracing::field::Empty);
+        let span = tracing::info_span!(
+            "exchange",
+            peer = node,
+            outcome = tracing::field::Empty,
+            error_kind = tracing::field::Empty,
+            error = tracing::field::Empty,
+        );
         let result = tracing::Instrument::instrument(
             self.exchange_inner(transport, peer, contact, automatic, attempt),
             span.clone(),
         )
         .await;
-        span.record("outcome", if result.is_ok() { "ok" } else { "error" });
+        match &result {
+            Ok(_) => {
+                span.record("outcome", "ok");
+            }
+            Err(error) => {
+                let failure = crate::status::failure(error, &attempt.current_stage());
+                span.record("outcome", "error");
+                span.record("error_kind", failure.kind.label());
+                span.record("error", bounded_span_text(&failure.detail));
+            }
+        }
         result
     }
     async fn exchange_inner(
@@ -265,4 +287,21 @@ impl Node {
 async fn abandon(reconcile: Reconcile, upstream: &Upstream<'_>) {
     let _ = reconcile.close().await;
     let _ = upstream.link.drain().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_error_text_stays_within_its_bound_on_a_character_boundary() {
+        let long = "é".repeat(SPAN_ERROR_BYTES);
+        let bounded = bounded_span_text(&long);
+        assert!(bounded.len() <= SPAN_ERROR_BYTES);
+        assert!(bounded.len() > SPAN_ERROR_BYTES - 2);
+        assert_eq!(
+            bounded_span_text("link drain timeout"),
+            "link drain timeout"
+        );
+    }
 }

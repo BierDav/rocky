@@ -1642,7 +1642,8 @@ async fn park_a_published_switch() -> Result<PublishedSwitch, Failure> {
             .pending
             .ok_or("the switch stays parked until a pass follows it")?
             .waiting_on,
-        rocky_core::SchemaFollowWait::Ready
+        None,
+        "nothing checked the wait since the schema arrived"
     );
     Ok(PublishedSwitch {
         race,
@@ -1688,6 +1689,10 @@ async fn line_node_on_a_losing_seal() -> Result<(), Failure> {
     let missing = rocky_core::SchemaFollowWait::MissingSchemas {
         manifests: vec![HEXLOWER.encode(&manifest)],
     };
+    race.loser.replica.lose_node_author().await;
+    crate::identities::supplying(Some(race.identity.clone()), race.loser.ensure_tip_node())
+        .await
+        .expect_err("the followed tip sits on a losing seal until the switch");
     assert_eq!(
         race.loser
             .observed_status()
@@ -1697,13 +1702,9 @@ async fn line_node_on_a_losing_seal() -> Result<(), Failure> {
             .pending
             .ok_or("a parked switch is a pending generation")?
             .waiting_on,
-        missing
+        Some(missing.clone()),
+        "status shows the wait the bind checked"
     );
-
-    race.loser.replica.lose_node_author().await;
-    crate::identities::supplying(Some(race.identity.clone()), race.loser.ensure_tip_node())
-        .await
-        .expect_err("the followed tip sits on a losing seal until the switch");
     let blockers = race.loser.blockers().await?;
     let blocker = line_node(&blockers).ok_or("no line node blocker")?;
     assert_eq!(
@@ -1803,7 +1804,7 @@ async fn status_reads_the_remembered_wait() -> Result<(), Failure> {
             .unwrap_or_else(PoisonError::into_inner)
             .computed
     };
-    let waiting_on = async || -> Result<rocky_core::SchemaFollowWait, Failure> {
+    let waiting_on = async || -> Result<Option<rocky_core::SchemaFollowWait>, Failure> {
         Ok(race
             .loser
             .observed_status()
@@ -1814,19 +1815,36 @@ async fn status_reads_the_remembered_wait() -> Result<(), Failure> {
             .ok_or("a parked switch is a pending generation")?
             .waiting_on)
     };
-    let first = waiting_on().await?;
+    race.loser.forget_follow_wait();
     let scans = computed();
-    assert!(scans >= 1);
     for _ in 0..3 {
-        assert_eq!(waiting_on().await?, first);
+        assert_eq!(waiting_on().await?, None);
     }
     assert_eq!(
         computed(),
         scans,
-        "status reads the remembered wait instead of scanning the domain again"
+        "status never scans the domain for the wait"
     );
-    pass(&race.loser).await?;
-    assert_eq!(computed(), scans + 1, "the sync pass refreshes the wait");
+    let pending = race
+        .loser
+        .replica
+        .pending_schema()
+        .await?
+        .ok_or("a parked switch")?;
+    race.loser.schema_follow_wait(&pending).await?;
+    assert_eq!(computed(), scans + 1, "a sync or bind checks the wait");
+    let checked = waiting_on().await?;
+    assert!(
+        matches!(
+            checked,
+            Some(rocky_core::SchemaFollowWait::MissingSchemas { .. })
+        ),
+        "{checked:?}"
+    );
+    for _ in 0..3 {
+        assert_eq!(waiting_on().await?, checked);
+    }
+    assert_eq!(computed(), scans + 1, "status reads the stored wait");
     Ok(())
 }
 

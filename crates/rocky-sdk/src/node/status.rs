@@ -500,7 +500,7 @@ impl Node {
         };
         let transfer = match result {
             Ok(super::Exchanged { work, transfer }) => {
-                report.retry_pending = *work == super::PeerWork::Owed;
+                report.retry_pending = *work != super::PeerWork::Done;
                 Some(transfer)
             }
             Err(_) => partial.as_ref(),

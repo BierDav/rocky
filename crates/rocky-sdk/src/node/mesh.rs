@@ -116,7 +116,6 @@ impl Node {
                     .exchange_contacts(ContactRequest::Request { node: id })
                     .await?;
                 session.close().await?;
-                link.drain().await?;
                 Ok::<_, Failure>(response)
             }
             .await;

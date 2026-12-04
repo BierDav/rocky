@@ -460,7 +460,7 @@ impl NativeSession {
         }
         served
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn with_budget(mut self, bytes: usize) -> Self {
         self.remaining = self.remaining.min(bytes);
         self

@@ -137,6 +137,18 @@ pub enum FailureKind {
     /// Any other failure.
     Other,
 }
+impl FailureKind {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::RemoteRefusal => "remote_refusal",
+            Self::LocalAuthorization => "local_authorization",
+            Self::Protocol => "protocol",
+            Self::Other => "other",
+        }
+    }
+}
 /// Why a sync pass skipped a peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

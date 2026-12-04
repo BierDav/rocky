@@ -90,30 +90,23 @@ impl NativeSession {
         {
             return Err(denied(HOLDING_DENIED));
         }
-        let mut accepted = Vec::new();
-        for scope in scopes {
-            let values = proofs
-                .iter()
-                .find(|(s, _)| s == scope)
-                .map_or(&[][..], |(_, p)| p.as_slice());
-            let tuple = partitions
-                .iter()
-                .find(|(s, ..)| s == scope)
-                .map(|(_, tuple, name)| (tuple, name));
-            if replica
-                .verify_holding(
-                    self.peer,
-                    &self.credentials,
-                    self.binding,
-                    *scope,
-                    values,
-                    tuple,
-                )
-                .await?
-            {
-                accepted.push(*scope);
-            }
-        }
+        let candidates: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                let values = proofs
+                    .iter()
+                    .find(|(s, _)| s == scope)
+                    .map_or(&[][..], |(_, p)| p.as_slice());
+                let tuple = partitions
+                    .iter()
+                    .find(|(s, ..)| s == scope)
+                    .map(|(_, tuple, name)| (tuple, name));
+                (*scope, values, tuple)
+            })
+            .collect();
+        let accepted = replica
+            .verify_holdings(self.peer, &self.credentials, self.binding, &candidates)
+            .await?;
         let verified_offers: Vec<_> = partitions
             .iter()
             .filter(|(scope, ..)| accepted.contains(scope))
@@ -244,21 +237,9 @@ impl NativeSession {
         };
         self.accept_proofs(replica, &scopes, &proofs, &partitions)
             .await?;
-        let mut accepted = Vec::new();
-        for scope in scopes {
-            if self.require_holding(replica, scope).await.is_ok()
-                && (replica
-                    .authorize_scope_peer(self.peer, &self.credentials, scope)
-                    .await
-                    .is_ok()
-                    || replica
-                        .authorize_held_reader(self.peer, &self.credentials, scope)
-                        .await
-                        .is_ok())
-            {
-                accepted.push(scope);
-            }
-        }
+        let accepted = replica
+            .admissible_scopes(self.peer, &self.credentials, &scopes, &self.proved, true)
+            .await;
         self.send(HoldingMessage::Proved { scopes: accepted }).await
     }
 

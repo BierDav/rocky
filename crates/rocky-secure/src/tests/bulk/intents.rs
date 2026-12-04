@@ -438,9 +438,10 @@ async fn a_revoked_writer_between_chunks_names_its_blocker_and_releases_nothing(
         .unwrap();
     assert_eq!(
         line_node.clears_by,
-        rocky_core::ClearsBy::LocalWork,
-        "the still valid device replaces its revoked line writer"
+        rocky_core::ClearsBy::Application,
+        "a publication needs one writer across its bundles, so a replacement cannot finish it"
     );
+    assert!(!s.replica.line_node_needed().await);
     let refused = s
         .replica
         .author_staged_publication(s.publication)

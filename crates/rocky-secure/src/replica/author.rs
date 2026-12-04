@@ -67,7 +67,7 @@ impl<A: RowApplication> Inner<A> {
             .scope;
         self.ensure_tip_writable(scope.domain)?;
         let mut blocked = self.scope_blockers(scope).await?;
-        blocked.extend(self.line_node_blockers()?);
+        blocked.extend(self.line_node_blockers().await?);
         blockers::refuse(blocked)?;
         let partition = self
             .app

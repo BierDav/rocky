@@ -394,7 +394,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(blockers)
     }
-    pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
+    pub(super) async fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let time = now()?;
         let device_valid = self.valid_node_credential(
             &self.config.credentials,
@@ -407,8 +407,9 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(Vec::new());
         }
-        let can_mint = self.needs_line_node(time)
-            || (device_valid && self.workspace.followed.is_none() && self.node_author.is_none());
+        let can_mint = (self.needs_line_node(time)
+            || (device_valid && self.workspace.followed.is_none() && self.node_author.is_none()))
+            && !self.publication_in_flight().await?;
         let (failure, clears_by) = if can_mint {
             let failure = self.line_node_failure.clone();
             let clears_by = failure
@@ -429,14 +430,14 @@ impl<A: RowApplication> Inner<A> {
             clears_by,
         )])
     }
-    pub(super) fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
+    pub(super) async fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
         match &self.node_author {
             Some(author) => Ok(author),
-            None => Err(self.missing_line_node()),
+            None => Err(self.missing_line_node().await),
         }
     }
-    pub(super) fn missing_line_node(&self) -> Error {
-        match self.line_node_blockers() {
+    pub(super) async fn missing_line_node(&self) -> Error {
+        match self.line_node_blockers().await {
             Ok(blockers) if blockers.is_empty() => denied("this device follows no tip to write on"),
             Ok(blockers) => Error::Blocked(blockers),
             Err(error) => error,
@@ -779,7 +780,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     async fn state_listing(&self) -> Result<Vec<Blocker>, Error> {
-        let mut blockers = self.line_node_blockers()?;
+        let mut blockers = self.line_node_blockers().await?;
         blockers.extend(self.scope_state_blockers().await?);
         blockers.extend(self.lane_blockers().await?);
         Ok(blockers)

@@ -181,7 +181,7 @@ impl<A: RowApplication> Inner<A> {
         }
         for (table, mut ids) in births {
             ids.sort();
-            let author = self.signing_author()?;
+            let author = self.signing_author().await?;
             let scope = writes
                 .iter()
                 .find(|write| write.change.scope.table == table)
@@ -244,7 +244,7 @@ impl<A: RowApplication> Inner<A> {
                 .validate_changes(&apply::exact(&writes))
                 .map_err(|message| denied(&message))?;
         }
-        let node = self.signing_author()?.key.public_key();
+        let node = self.signing_author().await?.key.public_key();
         let transaction = transaction_id(self.config.node.public_key(), &handle);
         let mut plan = Vec::with_capacity(frames.len());
         let mut next = BTreeMap::new();

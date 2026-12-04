@@ -1137,11 +1137,12 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    pub(super) async fn node_tip(
+    pub(super) async fn node_continues(
         &self,
         scope: Scope,
+        target: TipId,
         node: PublicKey,
-    ) -> Result<Option<TipId>, Error> {
+    ) -> Result<bool, Error> {
         let records = collect_rows(
             self.conn
                 .query(
@@ -1152,24 +1153,17 @@ impl<A: RowApplication> Inner<A> {
         )
         .await?;
         match records.first().map(Vec::as_slice) {
-            None => Ok(None),
-            Some([SqlValue::Blob(bytes)]) => Ok(Some(decode(bytes)?)),
-            _ => Err(Error::Corrupt("node tip".into())),
-        }
-    }
-    pub(super) async fn node_continues(
-        &self,
-        scope: Scope,
-        target: TipId,
-        node: PublicKey,
-    ) -> Result<bool, Error> {
-        match self.node_tip(scope, node).await? {
             None => Ok(true),
-            Some(previous) => Ok(previous == target
-                || self
-                    .graph_for(scope)?
-                    .succeeds(previous, target)
-                    .unwrap_or(false)),
+            Some([SqlValue::Blob(bytes)]) => {
+                let previous: TipId = decode(bytes)?;
+                let graph = self.graph_for(scope)?;
+                Ok(previous == target
+                    || graph.succeeds(previous, target).unwrap_or(false)
+                    || graph
+                        .rejoins_after_a_lost_continue_race(previous, target)
+                        .map_err(credential)?)
+            }
+            _ => Err(Error::Corrupt("node tip".into())),
         }
     }
 

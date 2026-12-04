@@ -737,15 +737,9 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
     })
 }
 
-const DEAD_LINE: [u8; 32] = [0xee; 32];
-
 impl LostSealRace {
-    async fn fill_membership_with_line_signers(
-        &self,
-        place: impl Fn(u8) -> (bool, String),
-    ) -> Result<Vec<PublicKey>, Failure> {
+    async fn fill_membership_with_used_line_signers(&self) -> Result<(), Failure> {
         let loser = &self.loser;
-        let mut used_signers = Vec::new();
         let mut saved_entries: Vec<serde_json::Value> = Vec::new();
         let mut handle = 10_u8;
         loop {
@@ -777,20 +771,16 @@ impl LostSealRace {
             loser.replica.learn_revocations(&known).await?;
             drop(settings);
 
-            let (used, line) = place(handle);
-            if used {
-                loser
-                    .replica
-                    .register_line_node(rocky_secure::LineNode {
-                        key: key.clone(),
-                        credentials: credentials.clone(),
-                    })
-                    .await?;
-                add(loser, handle).await?;
-                used_signers.push(key.public_key());
-            }
+            loser
+                .replica
+                .register_line_node(rocky_secure::LineNode {
+                    key: key.clone(),
+                    credentials: credentials.clone(),
+                })
+                .await?;
+            add(loser, handle).await?;
             saved_entries.push(json!({
-                "line": line,
+                "line": self.line_root,
                 "key": key.as_bytes().to_vec(),
                 "credentials": credentials,
             }));
@@ -808,7 +798,7 @@ impl LostSealRace {
                 "nodes": saved_entries,
             }))?,
         )?;
-        Ok(used_signers)
+        Ok(())
     }
 
     async fn follow_the_winner_at_full_membership(&self) -> Result<(), Failure> {
@@ -827,11 +817,6 @@ impl LostSealRace {
                 .membership()?
                 .can_link(owner_id, |node| known.identity_unlinks(owner_id, node)),
             "loser must be at 32/32 membership places before reopen"
-        );
-        assert!(self.loser.replica.line_node_needed().await);
-        assert!(
-            line_node(&self.loser.blockers().await?).is_some(),
-            "loser must show LineNode blocker before reopen"
         );
         Ok(())
     }
@@ -864,7 +849,7 @@ impl LostSealRace {
         let blockers = reopened.status().await?.blockers();
         assert!(
             blockers.is_empty(),
-            "reopen with owner identity must automatically retire stranded signers and clear blockers: {blockers:?}"
+            "a replica at full membership writes again after reopening: {blockers:?}"
         );
         reopened
             .write(async |tx| {
@@ -891,67 +876,14 @@ impl LostSealRace {
 }
 
 #[tokio::test]
-async fn exhausted_owner_retires_checkpointed_signers_on_reopen_despite_a_shared_root_bookmark()
--> Result<(), Failure> {
+async fn an_owner_already_at_full_membership_writes_again_after_reopening() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(exhausted_owner_reopens_and_recovers())
         .await
 }
 async fn exhausted_owner_reopens_and_recovers() -> Result<(), Failure> {
     let race = lose_a_seal_race().await?;
-    let line_root = race.line_root.clone();
-    let used = race
-        .fill_membership_with_line_signers(|_| (true, line_root.clone()))
-        .await?;
-    race.follow_the_winner_at_full_membership().await?;
-    let scope = race.winner.domain().scope;
-    race.winner.create_bookmark(scope, "shared-root").await?;
-    sync_with(&race.loser, (race.winner_peer, &race.winner_target)).await?;
-    let graph = race.loser.replica.tip_graph(scope).await?;
-    let shared = graph
-        .bookmark("shared-root")?
-        .ok_or("the second bookmark did not arrive")?;
-    assert!(
-        graph
-            .author_line_roots(shared)?
-            .iter()
-            .any(|root| HEXLOWER.encode(&root.0) == line_root),
-        "the second bookmark shares the used signers' saved root"
-    );
-    let candidates = || used.iter().map(|node| (*node, None)).collect::<Vec<_>>();
-    assert!(
-        race.loser
-            .replica
-            .retirable_line_nodes(candidates())
-            .await?
-            .is_empty(),
-        "used signers stay until a checkpoint covers their writes"
-    );
-    race.loser.compact_for_members(scope).await?;
-    assert_eq!(
-        race.loser
-            .replica
-            .retirable_line_nodes(candidates())
-            .await?
-            .len(),
-        used.len(),
-        "a checkpoint covering their writes makes the used signers retirable"
-    );
-    race.reopen_the_loser_and_write().await
-}
-
-#[tokio::test]
-async fn unused_line_signers_saved_for_a_dead_line_are_retired_on_reopen_at_full_membership()
--> Result<(), Failure> {
-    tokio::task::LocalSet::new()
-        .run_until(unused_dead_line_signers_retire_on_reopen())
-        .await
-}
-async fn unused_dead_line_signers_retire_on_reopen() -> Result<(), Failure> {
-    let race = lose_a_seal_race().await?;
-    add(&race.loser, 9).await?;
-    race.fill_membership_with_line_signers(|_| (false, HEXLOWER.encode(&DEAD_LINE)))
-        .await?;
+    race.fill_membership_with_used_line_signers().await?;
     race.follow_the_winner_at_full_membership().await?;
     race.reopen_the_loser_and_write().await
 }
@@ -1020,14 +952,21 @@ fn node_key(node: &Node) -> Result<PublicKey, Failure> {
     Ok(PrivateKey::from_bytes(&node.vault.get("node")?).public_key())
 }
 
+const SETTLE_YIELDS: usize = 100_000;
+
 async fn live_with_each_other(a: &Node, b: &Node) -> Result<(), Failure> {
     let (key_a, key_b) = (node_key(a)?, node_key(b)?);
-    while !a.current().is_some_and(|link| link.live.contains(key_b))
-        || !b.current().is_some_and(|link| link.live.contains(key_a))
-    {
+    let linked = || {
+        a.current().is_some_and(|link| link.live.contains(key_b))
+            && b.current().is_some_and(|link| link.live.contains(key_a))
+    };
+    for _ in 0..SETTLE_YIELDS {
+        if linked() {
+            return Ok(());
+        }
         tokio::task::yield_now().await;
     }
-    Ok(())
+    Err("the two nodes never formed a live link".into())
 }
 
 async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result<(), Failure> {
@@ -1058,12 +997,21 @@ async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result
     );
 
     lower.detach().await;
-    while higher
-        .current()
-        .is_some_and(|link| link.live.contains(lower_key))
-    {
+    for _ in 0..SETTLE_YIELDS {
+        if !higher
+            .current()
+            .is_some_and(|link| link.live.contains(lower_key))
+        {
+            break;
+        }
         tokio::task::yield_now().await;
     }
+    assert!(
+        !higher
+            .current()
+            .is_some_and(|link| link.live.contains(lower_key)),
+        "the detached lower admin leaves the live set"
+    );
     assert!(higher.seal_routinely().await.is_none());
     assert_ne!(
         higher.replica.followed_tip().await,
@@ -1161,19 +1109,24 @@ async fn promoted_contacts_stagger() -> Result<(), Failure> {
     live_with_each_other(&first, &second).await?;
     for (admin, other) in [(&first, &second), (&second, &first)] {
         let other_identity = other.settings.lock().await.identity;
-        while !admin
-            .registry(&*admin.settings_snapshot().await)
-            .await?
-            .admin_identities(
-                admin.settings.lock().await.database_context()?,
-                &admin.replica.revocations().await,
-                now()?,
-            )?
-            .contains(&other_identity)
-        {
+        let mut known = false;
+        for _ in 0..SETTLE_YIELDS {
+            known = admin
+                .registry(&*admin.settings_snapshot().await)
+                .await?
+                .admin_identities(
+                    admin.settings.lock().await.database_context()?,
+                    &admin.replica.revocations().await,
+                    now()?,
+                )?
+                .contains(&other_identity);
+            if known {
+                break;
+            }
             admin.wake_sync();
             tokio::task::yield_now().await;
         }
+        assert!(known, "each admin learns the other's verified admin grant");
     }
     for (admin, other) in [(&first, &second), (&second, &first)] {
         assert!(
@@ -1188,4 +1141,168 @@ async fn promoted_contacts_stagger() -> Result<(), Failure> {
     }
     owner.detach().await;
     higher_admin_waits_for_the_live_lower_one(&first, &second).await
+}
+
+type Identity = Arc<dyn crate::IdentityProvider>;
+
+struct Admins {
+    _root: tempfile::TempDir,
+    hub: Arc<Hub>,
+    nodes: Vec<(&'static str, Arc<Node>, Identity)>,
+}
+
+async fn enrolled_person(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    name: &str,
+    issuer: &Node,
+) -> Result<(Arc<Node>, Identity), Failure> {
+    std::fs::create_dir_all(root)?;
+    let store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
+    let path = root.join("rocky.sqlite");
+    let invitation = issuer
+        .invite(&crate::Invite::new(crate::Access::Full))
+        .await?;
+    let person: Identity = Arc::new(crate::IdentityKey::generate());
+    let prepared = Settings::prepare_invited(&path, &store, &person, &invitation.code)?;
+    let vault = prepared.vault.clone();
+    let transport = hub
+        .connector(name)
+        .start(false, Settings::route_secret(&vault)?)
+        .await?;
+    let settings = Settings::enroll_invited(
+        (&path, Some(&Schema::parse(SCHEMA)?)),
+        (prepared.intent, prepared.vault),
+        person.clone(),
+        &invitation.code,
+        &*transport,
+    )
+    .await?;
+    Ok((node(root, settings, vault, transport).await?, person))
+}
+
+async fn five_meshed_admins() -> Result<Admins, Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let (owner, root_key) = owner_with_root(root.path(), &hub).await?;
+    let owner_identity: Identity = Arc::new(root_key.identity());
+    let mut nodes = vec![("owner", owner.clone(), owner_identity)];
+    for name in ["admin-1", "admin-2", "admin-3", "admin-4"] {
+        let (admin, person) = enrolled_person(&root.path().join(name), &hub, name, &owner).await?;
+        promote(&owner, &root_key, &admin).await?;
+        nodes.push((name, admin, person));
+    }
+    for (_, node, _) in &nodes {
+        for (_, other, _) in &nodes {
+            if !Arc::ptr_eq(node, other) {
+                let contact = contact_of(other).await?;
+                node.configure(|settings| settings.add_peer(&node.vault, &contact))
+                    .await?;
+            }
+        }
+    }
+    let admins = Admins {
+        _root: root,
+        hub,
+        nodes,
+    };
+    admins.sync_all().await?;
+    Ok(admins)
+}
+
+impl Admins {
+    fn partition(&self, down: bool) {
+        for (name, _, _) in &self.nodes {
+            for (other, _, _) in &self.nodes {
+                if name < other {
+                    self.hub.set_down(name, other, down);
+                }
+            }
+        }
+    }
+    async fn sync_all(&self) -> Result<(), Failure> {
+        for _ in 0..2 {
+            for (_, node, _) in &self.nodes {
+                let targets = node.settings.lock().await.targets();
+                for (peer, target) in targets {
+                    let mut synced = sync_with(node, (peer, &target)).await;
+                    for _ in 0..4 {
+                        match synced {
+                            Err(error) if error.is::<crate::sync::Learned>() => {
+                                synced = sync_with(node, (peer, &target)).await;
+                            }
+                            _ => break,
+                        }
+                    }
+                    synced?;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn ensure_line_nodes(&self) -> Result<(), Failure> {
+        for (_, node, identity) in &self.nodes {
+            crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+        }
+        Ok(())
+    }
+    async fn places(&self) -> Result<Vec<usize>, Failure> {
+        let mut places = Vec::new();
+        for (_, node, _) in &self.nodes {
+            let identity = node.settings.lock().await.identity;
+            places.push(
+                node.replica
+                    .revocations()
+                    .await
+                    .membership()?
+                    .links(identity)
+                    .count(),
+            );
+        }
+        Ok(places)
+    }
+}
+
+#[tokio::test]
+async fn five_admins_racing_routine_seals_stop_using_up_membership_places() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(racing_admins_keep_their_places())
+        .await
+}
+async fn racing_admins_keep_their_places() -> Result<(), Failure> {
+    let admins = five_meshed_admins().await?;
+    let scope = admins.nodes[0].1.domain().scope;
+    admins.ensure_line_nodes().await?;
+    let before = admins.places().await?;
+    for round in 0..4_u8 {
+        admins.partition(true);
+        for (index, (_, node, _)) in admins.nodes.iter().enumerate() {
+            node.seal_followed(scope).await?;
+            add(node, 10 * round + index as u8).await?;
+        }
+        admins.partition(false);
+        admins.sync_all().await?;
+        admins.ensure_line_nodes().await?;
+        admins.sync_all().await?;
+    }
+    let tips: std::collections::BTreeSet<_> = {
+        let mut tips = std::collections::BTreeSet::new();
+        for (_, node, _) in &admins.nodes {
+            tips.insert(node.replica.followed_tip().await);
+        }
+        tips
+    };
+    assert_eq!(tips.len(), 1, "the admins converge on one tip");
+    assert_eq!(
+        admins.places().await?,
+        before,
+        "losing a plain continue race costs no membership place"
+    );
+    for (_, node, _) in &admins.nodes {
+        assert_eq!(read_rows(node, "SELECT key FROM items").await?.len(), 20);
+    }
+    for (_, node, _) in &admins.nodes {
+        node.detach().await;
+    }
+    Ok(())
 }

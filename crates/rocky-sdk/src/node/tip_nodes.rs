@@ -169,9 +169,8 @@ impl Node {
             return Ok(());
         }
         let identity = settings.identity()?;
-        let _ = self
-            .retire_stranded_line_signers(settings, &*identity, &mut known, &mut saved)
-            .await;
+        self.retire_stranded_line_signers(settings, &*identity, &mut known, &mut saved, &lines)
+            .await?;
         let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
         let links = settings.identity_links();
         let membership = known.membership()?;
@@ -211,18 +210,13 @@ impl Node {
         identity: &dyn rocky_credentials::IdentityProvider,
         known: &mut RevocationSet,
         saved: &mut SavedNodes,
+        lines: &[String],
     ) -> Result<(), Failure> {
-        let candidates: Vec<(PublicKey, Option<rocky_core::TipId>)> = saved
+        let candidates: Vec<PublicKey> = saved
             .nodes
             .iter()
-            .map(|node| {
-                let root = HEXLOWER
-                    .decode(node.line.as_bytes())
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .map(rocky_core::TipId);
-                (PrivateKey::from_bytes(&node.key).public_key(), root)
-            })
+            .filter(|node| lines.contains(&node.line))
+            .map(|node| PrivateKey::from_bytes(&node.key).public_key())
             .collect();
         let retirable = self.replica.retirable_line_nodes(candidates).await?;
         if retirable.is_empty() {
@@ -234,25 +228,21 @@ impl Node {
         for node in retirable {
             let peer = rocky_credentials::PeerId::of(node);
             if !known.identity_unlinks(settings.identity, peer) {
-                let Some(certificate) = known
+                let certificate = known
                     .certificates()
                     .find(|certificate| {
                         certificate.issuer == settings.identity
                             && certificate.capability.subject == node
                     })
-                    .cloned()
-                else {
-                    continue;
-                };
-                let Ok(heads) = graph.heads(&settings.identity, &node) else {
-                    continue;
-                };
+                    .ok_or("a stranded line signer has no certificate of this identity")?
+                    .clone();
+                let heads = graph.heads(&settings.identity, &node)?;
                 let cut = if heads.statements.is_empty() {
                     Vec::new()
                 } else {
                     vec![heads]
                 };
-                let Ok(signed) = rocky_credentials::SignedRevocation::sign(
+                let signed = rocky_credentials::SignedRevocation::sign(
                     rocky_credentials::Revocation {
                         app: self.domain().manifest().app,
                         issuer: settings.identity,
@@ -265,20 +255,10 @@ impl Node {
                     },
                     identity,
                     &settings.identity_links().with_certificate(certificate),
-                ) else {
-                    continue;
-                };
-                let Ok(update) = RevocationSet::try_from(vec![signed]) else {
-                    continue;
-                };
-                if known.merge_in(&update, database, now()?).is_err() {
-                    continue;
-                }
+                )?;
+                known.merge_in(&RevocationSet::try_from(vec![signed])?, database, now()?)?;
             }
             retired.push(node);
-        }
-        if retired.is_empty() {
-            return Ok(());
         }
         settings.learn_revocations(known)?;
         settings.save(&self.replica).await?;

@@ -110,6 +110,14 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(true)
     }
+    pub(in crate::replica) async fn publication_in_flight(&self) -> Result<bool, Error> {
+        Ok(!rows(
+            &self.conn,
+            "SELECT 1 FROM secure_publication_cursors WHERE next>0 LIMIT 1",
+        )
+        .await?
+        .is_empty())
+    }
     pub(in crate::replica) async fn publication_cursor(
         &self,
         publication: Commitment,
@@ -227,7 +235,7 @@ impl<A: RowApplication> Inner<A> {
         let frames = self.publication_frames(&publication, total).await?;
         self.record_publication(publication, total, &frames, Some(stage))
             .await?;
-        self.signing_author()?;
+        self.signing_author().await?;
         let time = now()?;
         for position in 0..total {
             let handle = bundle_handle(&publication, position);

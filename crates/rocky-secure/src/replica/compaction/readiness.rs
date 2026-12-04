@@ -217,7 +217,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
-        let scopes = self.readiness_scopes(domain).await?;
+        self.unverified_scopes_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn unverified_scopes_at(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
+        let scopes = self.readiness_scopes_at(domain, credential_time).await?;
         let last = self.finalized(domain).await?.last().cloned();
         let last_at = match &last {
             Some(last) => self.path_index(domain, last.seal)?,

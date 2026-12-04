@@ -283,6 +283,7 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
                 rocky_core::SchemaFollowWait::MissingRecord
             );
 
+            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, b"not a record".to_vec())
                 .await?;
@@ -296,6 +297,7 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
 
             let schema = a.settings.lock().await.schema.clone();
             let record = |engine| crate::tip_schemas::Record::new(&schema, 2, engine).bytes();
+            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::of("0", 0))?)
                 .await?;
@@ -304,6 +306,7 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
                 rocky_core::SchemaFollowWait::EngineUpgrade
             );
 
+            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::current())?)
                 .await?;

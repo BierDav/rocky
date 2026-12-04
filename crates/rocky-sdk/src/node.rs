@@ -263,6 +263,7 @@ pub(crate) struct Node {
     revocation_notice: crate::enrollment::RevocationNotice,
     schema_fetch: Mutex<()>,
     schema_acquisition: std::sync::Mutex<schemas::Acquisition>,
+    follow_waits: std::sync::Mutex<schemas::FollowWaits>,
     pub path: PathBuf,
     pub online: AtomicBool,
     pub lifecycle: Mutex<Lifecycle>,
@@ -452,6 +453,7 @@ impl Node {
             signer: None,
             schema_fetch: Mutex::new(()),
             schema_acquisition: Default::default(),
+            follow_waits: Default::default(),
             widened: Default::default(),
         }
     }

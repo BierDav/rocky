@@ -1787,3 +1787,45 @@ async fn switch_settles_after_failed_reconcile() -> Result<(), Failure> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn status_reads_a_parked_switch_wait_without_scanning_again() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(status_reads_the_remembered_wait())
+        .await
+}
+async fn status_reads_the_remembered_wait() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    let computed = || {
+        race.loser
+            .follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .computed
+    };
+    let waiting_on = async || -> Result<rocky_core::SchemaFollowWait, Failure> {
+        Ok(race
+            .loser
+            .observed_status()
+            .await?
+            .data
+            .generation
+            .pending
+            .ok_or("a parked switch is a pending generation")?
+            .waiting_on)
+    };
+    let first = waiting_on().await?;
+    let scans = computed();
+    assert!(scans >= 1);
+    for _ in 0..3 {
+        assert_eq!(waiting_on().await?, first);
+    }
+    assert_eq!(
+        computed(),
+        scans,
+        "status reads the remembered wait instead of scanning the domain again"
+    );
+    pass(&race.loser).await?;
+    assert_eq!(computed(), scans + 1, "the sync pass refreshes the wait");
+    Ok(())
+}

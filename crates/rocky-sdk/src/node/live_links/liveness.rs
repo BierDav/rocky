@@ -11,11 +11,14 @@ impl Node {
         &self,
         service: &Link,
         opened: link::Link,
-        mut close: watch::Receiver<Option<CloseReason>>,
+        closing: watch::Sender<Option<CloseReason>>,
+        mut released: watch::Receiver<bool>,
         changed: watch::Sender<Option<ChangeHint>>,
         mut authority: watch::Receiver<u64>,
     ) -> Result<CloseReason, Failure> {
         let peer = opened.peer;
+        let channels = opened.channels.handle.clone();
+        let mut close = closing.subscribe();
         let direction = opened.direction;
         let expires = opened.expires;
         let offered = opened.offered.clone();
@@ -192,13 +195,25 @@ impl Node {
                 health.await;
                 std::future::pending::<()>().await
             };
-            tokio::pin!(receive, send, health);
+            let close_once_drained = async {
+                if released.wait_for(|released| *released).await.is_ok() {
+                    if let Err(error) = channels.drain().await {
+                        tracing::debug!(%error, "a released short link closes before the peer drained it");
+                    }
+                    closing.send_if_modified(|reason| {
+                        reason.is_none() && reason.replace(CloseReason::Detached).is_none()
+                    });
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::pin!(receive, send, health, close_once_drained);
             tokio::select! {
                 biased;
                 _ = authority.changed() => Exit::Close(CloseReason::Authority),
                 () = &mut health => Exit::Close(CloseReason::Detached),
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => Exit::Close(CloseReason::Detached),
                 reason = close.wait_for(|reason| reason.is_some()) => Exit::Close((*reason?).ok_or("link close reason")?),
+                () = &mut close_once_drained => Exit::Close(CloseReason::Detached),
                 result = &mut receive => Exit::Finished(result),
                 result = &mut send => Exit::Finished(result),
             }

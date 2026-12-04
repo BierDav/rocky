@@ -121,7 +121,7 @@ impl Node {
         let first = match self.deliver(&upstream).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                abandon(reconcile, &upstream).await;
+                abandon(reconcile).await;
                 return Err(error);
             }
         };
@@ -159,17 +159,13 @@ impl Node {
         let (remaining, rows) = match reconciled {
             Err(error) => {
                 self.observations.record_partial(peer.to_hex(), transfer);
-                abandon(reconcile, &upstream).await;
+                abandon(reconcile).await;
                 return Err(error);
             }
             Ok(reconciled) => reconciled,
         };
         transfer.extend(rows);
-        let closed = match reconcile.close().await {
-            Ok(()) => upstream.link.drain().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = closed {
+        if let Err(error) = reconcile.close().await {
             self.observations.record_partial(peer.to_hex(), transfer);
             return Err(error.into());
         }
@@ -293,9 +289,10 @@ impl Node {
     }
 }
 
-async fn abandon(reconcile: Reconcile, upstream: &Upstream<'_>) {
-    let _ = reconcile.close().await;
-    let _ = upstream.link.drain().await;
+async fn abandon(reconcile: Reconcile) {
+    if let Err(error) = reconcile.close().await {
+        tracing::debug!(%error, "an abandoned reconcile did not flush its finish marker");
+    }
 }
 
 #[cfg(test)]

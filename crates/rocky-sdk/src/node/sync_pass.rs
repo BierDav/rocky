@@ -130,6 +130,7 @@ impl Node {
             return Ok(outcome);
         }
         if automatic && retry_only && self.no_retry_is_due().await {
+            self.follow_and_settle().await?;
             return Ok(self.unchanged_outcome());
         }
         let _activity = SyncActivity(self.sync_state.clone());
@@ -152,6 +153,7 @@ impl Node {
         let initial = self.initial_repair(&dialed, &settings).await?;
         let targets = self.select_targets(dialed, &initial, automatic, retry_only, report);
         if targets.is_empty() {
+            self.follow_and_settle().await?;
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
@@ -164,12 +166,28 @@ impl Node {
         };
         let imports = self.replica.observe_imports().await;
         let imports_at_start = *imports.borrow();
-        let progress = self.reconcile_targets(&pass, targets).await?;
-        let catalog_changed = self.acquire_schemas(transport).await?;
-        let schema_changed = self.follow_schema().await?;
-        self.finalize_seals().await;
-        self.close_migrations().await?;
-        self.base_removal().await?;
+        let progress = self
+            .reconcile_targets(&pass, targets)
+            .await
+            .and_then(|progress| {
+                self.check_fault(crate::database::fault::Stage::SyncReconciled)?;
+                Ok(progress)
+            });
+        let catalog_changed = self.acquire_schemas(transport).await.and_then(|changed| {
+            self.check_fault(crate::database::fault::Stage::SchemasAcquired)?;
+            Ok(changed)
+        });
+        let schema_changed = self.follow_schema().await;
+        let settled = if matches!(schema_changed, Ok(true))
+            || (progress.is_ok() && catalog_changed.is_ok() && schema_changed.is_ok())
+        {
+            self.settle_tips().await
+        } else {
+            Ok(())
+        };
+        let (progress, catalog_changed, schema_changed) =
+            (progress?, catalog_changed?, schema_changed?);
+        settled?;
         Ok(self.settle_attempts(
             progress.attempts,
             || *imports.borrow() != imports_at_start,
@@ -191,7 +209,7 @@ impl Node {
         }
         Ok(ControlFlow::Continue(()))
     }
-    async fn no_retry_is_due(&self) -> bool {
+    pub(super) async fn no_retry_is_due(&self) -> bool {
         let every_peer_waits = {
             let targets = self.dialed(&*self.settings.lock().await, true);
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,6 +230,18 @@ impl Node {
                 .unwrap_or_else(PoisonError::into_inner)
                 .retry
                 .ready()
+    }
+    async fn follow_and_settle(&self) -> Result<(), Failure> {
+        if self.follow_schema().await? {
+            self.settle_tips().await?;
+        }
+        Ok(())
+    }
+    async fn settle_tips(&self) -> Result<(), Failure> {
+        self.finalize_seals().await;
+        self.close_migrations().await?;
+        self.base_removal().await?;
+        self.check_fault(crate::database::fault::Stage::TipsSettled)
     }
     fn unchanged_outcome(&self) -> PassOutcome {
         PassOutcome::new(

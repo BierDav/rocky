@@ -19,15 +19,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{Mutex, Semaphore, mpsc, watch},
-};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING: usize = 32;
 const RPC_REQUESTS: usize = 32;
 const CLOSING_REFUSALS: usize = 32;
+const LINGERING: usize = 128;
 const VERSION: u32 = 2;
 const MAX_HEADER: usize = 512;
 #[cfg(not(target_family = "wasm"))]
@@ -122,6 +120,11 @@ struct Shared {
         expect(dead_code, reason = "a browser attachment admits no connections")
     )]
     closing_refusals: Arc<Semaphore>,
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "a browser's WebSocket closes itself when dropped")
+    )]
+    lingering: Arc<Semaphore>,
     refused: AtomicU64,
     closed: watch::Sender<bool>,
 }
@@ -180,6 +183,7 @@ impl Attachment {
             inboxes: Default::default(),
             rpc: Arc::new(Semaphore::new(RPC_REQUESTS)),
             closing_refusals: Arc::new(Semaphore::new(CLOSING_REFUSALS)),
+            lingering: Arc::new(Semaphore::new(LINGERING)),
             refused: AtomicU64::new(0),
             closed: watch::channel(false).0,
         }))
@@ -234,8 +238,8 @@ impl Attachment {
             Protocol::Coordinate => None,
             Protocol::Rpc | Protocol::Link => Some(scope.ok_or(ScopeRefusal::UnknownScope)?),
         };
-        let mut stream =
-            rocky_platform::time::timeout(TIMEOUT, self.0.dialer.open(address)).await??;
+        let opened = rocky_platform::time::timeout(TIMEOUT, self.0.dialer.open(address)).await??;
+        let mut stream = platform::lingering(&self.0, opened);
         rocky_platform::time::timeout(TIMEOUT, async {
             framing::write(
                 &mut stream,
@@ -256,7 +260,7 @@ impl Attachment {
             reply.result.map_err(Into::into)
         })
         .await??;
-        Ok(Stream::new(stream))
+        Ok(stream)
     }
 }
 
@@ -307,7 +311,11 @@ impl Transport for Port {
                         .await?;
                     framing::write(&mut stream, request).await?;
                     let reply = framing::read(&mut stream).await?;
-                    let _ = stream.shutdown().await;
+                    let _ = rocky_platform::time::timeout(
+                        framing::CLOSE_GRACE,
+                        framing::close(&mut stream),
+                    )
+                    .await;
                     Ok::<_, Failure>(reply)
                 })
                 .await;

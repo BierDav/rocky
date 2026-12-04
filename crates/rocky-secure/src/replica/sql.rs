@@ -534,6 +534,13 @@ impl<A: RowApplication> SecureSql<A> {
         let lease = self.lease.lock().await;
         lease.held.is_some() || lease.aborted.is_some()
     }
+    pub async fn holds_a_line_without_its_node(&self) -> bool {
+        let lease = self.lease.lock().await;
+        lease
+            .held
+            .as_ref()
+            .is_some_and(|held| now().is_ok_and(|time| held.inner.needs_line_node(time)))
+    }
     pub async fn state(&self) -> SqlState {
         if self.lease.lock().await.held.is_some() {
             SqlState::Active

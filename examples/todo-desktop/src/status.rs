@@ -105,7 +105,7 @@ pub(crate) fn Sync(todos: Shared, members: Vec<Member>) -> Element {
                     }
                 }
             }
-            if let Some(message) = error() { p { role: "alert", "{message}" } }
+            if let Some(message) = error() { p { role: "alert", {message} } }
         }
     }
 }

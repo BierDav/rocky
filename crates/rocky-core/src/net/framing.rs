@@ -54,6 +54,10 @@ pub async fn serve(
 
 pub async fn close(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
     stream.shutdown().await?;
+    drain(stream).await
+}
+
+pub async fn drain(stream: &mut (impl SessionStream + ?Sized)) -> Result<(), Failure> {
     let mut drained = 0;
     let mut rest = [0; 1024];
     loop {

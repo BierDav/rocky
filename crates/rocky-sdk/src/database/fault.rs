@@ -8,6 +8,13 @@ pub(crate) enum Stage {
     RightsChangeRecorded,
     RightsChangeCommitted,
     RevocationBegun,
+    LineNodeRebound,
+    SyncReconciled,
+    SchemasAcquired,
+    SchemaFollow,
+    TipsSettled,
+    FollowWait,
+    DeferredBegin,
 }
 #[cfg(test)]
 pub(crate) static STOPS: std::sync::Mutex<Vec<(std::path::PathBuf, Stage)>> =

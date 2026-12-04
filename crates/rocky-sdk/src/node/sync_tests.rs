@@ -1007,6 +1007,79 @@ async fn a_checkpoint_page_whose_source_changes_while_served_leaves_the_import_o
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_scope_that_exhausts_its_session_budget_continues_without_failure_or_backoff()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Full)),
+            )
+            .await?;
+            let issuer = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let transport = change_driven::transport(&b).await?;
+            b.sync(&*transport).await?;
+            for handle in 1..=4 {
+                add(&a, handle).await?;
+            }
+            let below_one_row_page = 64 * 1024;
+            let service = b.current().ok_or("service")?;
+            *service
+                .live
+                .session_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(below_one_row_page);
+            for _ in 0..2 {
+                let (report, retry) = b.sync(&*transport).await?;
+                assert!(
+                    retry,
+                    "an unfinished scope schedules no follow-up: {report}"
+                );
+                assert_eq!(completed_peers(&report), 1, "{report}");
+                assert_eq!(report["peers"][0]["retry_pending"], true, "{report}");
+                assert!(
+                    b.sync_failures
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty(),
+                    "an exhausted session budget counts as a failed scope"
+                );
+                let due = b
+                    .retries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&issuer)
+                    .and_then(|state| state.retry.deadline());
+                assert!(
+                    due.is_none_or(|due| {
+                        due <= rocky_platform::time::Instant::now() + Duration::from_secs(1)
+                    }),
+                    "an exhausted session budget grows the failure backoff"
+                );
+            }
+            *service
+                .live
+                .session_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            b.sync(&*transport).await?;
+            assert_eq!(
+                read_rows(&b, "SELECT count(*) FROM items").await?,
+                vec![vec![SqlValue::Integer(4)]]
+            );
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 fn completed_peers(report: &Value) -> usize {
     serde_json::from_value::<crate::SyncReport>(report.clone())
         .expect("a native sync report")

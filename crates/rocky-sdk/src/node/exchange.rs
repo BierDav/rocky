@@ -5,6 +5,7 @@ use rocky_secure::network::{NativeSession, link::channels::Reconcile};
 pub(super) enum PeerWork {
     Done,
     Owed,
+    Continues,
 }
 
 pub(super) struct Exchanged {
@@ -77,6 +78,14 @@ impl Node {
         let link = self
             .request_link(transport, peer, contact, automatic)
             .await?;
+        #[cfg(test)]
+        link.limit_session_bytes(
+            *service
+                .live
+                .session_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let repair_generation = self
             .retries
             .lock()
@@ -147,7 +156,7 @@ impl Node {
         )
         .await;
         drop(import_slot);
-        let (retry, rows) = match reconciled {
+        let (remaining, rows) = match reconciled {
             Err(error) => {
                 self.observations.record_partial(peer.to_hex(), transfer);
                 abandon(reconcile, &upstream).await;
@@ -164,10 +173,10 @@ impl Node {
             self.observations.record_partial(peer.to_hex(), transfer);
             return Err(error.into());
         }
-        let work = if retry {
-            PeerWork::Owed
-        } else {
-            bootstrap_work
+        let work = match (remaining, bootstrap_work) {
+            (sync::Remaining::FailedScopes, _) | (_, PeerWork::Owed) => PeerWork::Owed,
+            (sync::Remaining::SessionBudget, _) => PeerWork::Continues,
+            (sync::Remaining::Nothing, work) => work,
         };
         if work == PeerWork::Done {
             service

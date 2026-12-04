@@ -944,6 +944,7 @@ async fn identity(
             if settings.logged_out {
                 return Err("this device logged out; join the domain again".into());
             }
+            remove_if_present(&crate::enrollment::Intent::path(path))?;
             let vault = settings.vault(secrets);
             let link = match network {
                 Some(network) => {

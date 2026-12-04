@@ -10,6 +10,7 @@ mod health;
 mod held;
 mod invitations;
 mod linking;
+mod listed_grants;
 mod live_links;
 mod membership;
 mod mesh;
@@ -298,7 +299,7 @@ pub(crate) struct Node {
     reached: std::sync::Mutex<BTreeMap<PublicKey, Reached>>,
     met: std::sync::Mutex<BTreeMap<PublicKey, u64>>,
     link_requests: std::sync::Mutex<BTreeMap<PublicKey, crate::self_enrollment::HeldLink>>,
-    listed_statements: std::sync::Mutex<BTreeMap<PublicKey, linking::ListedGrant>>,
+    listed_statements: std::sync::Mutex<listed_grants::ListedGrants>,
     clocks: std::sync::Mutex<BTreeMap<PublicKey, crate::Alert>>,
     mesh: std::sync::Mutex<BTreeMap<PublicKey, health::Held>>,
     admin_watch: std::sync::Mutex<health::AdminWatch>,

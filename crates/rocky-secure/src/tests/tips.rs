@@ -1300,6 +1300,84 @@ async fn offline_across_close_is_held_and_relayed_unchanged_by_every_holder() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_held_difference_beyond_one_session_budget_advances_every_session_until_it_converges() {
+    const HELD: u8 = 12;
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&f, &dir.path().join("held-server.db"), &a_key).await;
+    let b = open(&f, &dir.path().join("held-client.db"), &b_key).await;
+    main(&f, &a).await;
+    let genesis = a.followed_tip().await;
+    a.receive_tip_statements(&[bookmark(&f, "closed", None, Some(genesis))])
+        .await
+        .unwrap();
+    for row in 1..=HELD {
+        insert(&f, &b, row, &format!("Offline {row}")).await;
+    }
+    let mut statement = seal(&f, &a).await.statement;
+    statement.action = SealAction::Close;
+    let closed = SignedSeal::sign(statement, &f.publisher).unwrap();
+    let (_, mut records) = branch(&f, &closed);
+    let TipStatement::Opening(opening) = &records[0] else {
+        panic!("opening");
+    };
+    let live = opening.tip().unwrap();
+    records.push(TipStatement::Seal(closed));
+    records.push(bookmark(&f, "main", Some(genesis), Some(live)));
+    a.receive_tip_statements(&records).await.unwrap();
+    let ends = || {
+        (
+            (&b, b_key.clone(), f.credentials(&b_key, f.full())),
+            (&a, a_key.clone(), f.credentials(&a_key, f.full())),
+        )
+    };
+    let (learning, mut teaching) = {
+        let (client, server) = ends();
+        crate::network::link::testing::sessions(client, server)
+            .await
+            .unwrap()
+    };
+    let (taught, closed) = tokio::join!(teaching.serve_to_end(&a), learning.close());
+    taught.unwrap();
+    closed.unwrap();
+    b.follow_bookmark(f.public.domain, "closed").await.unwrap();
+    let one_frame_page = 2048;
+    let few_pages_beyond_the_budget_floor = 2 * MAX_SECURE_FRAME + 64 * 1024 + 3 * one_frame_page;
+    let mut held_by_a = 0;
+    for session in 1..=usize::from(HELD) {
+        let (client, mut server) = {
+            let (client, server) = ends();
+            crate::network::link::testing::sessions(client, server)
+                .await
+                .unwrap()
+        };
+        let mut client = client.with_budget(few_pages_beyond_the_budget_floor);
+        let (served, unfinished) = tokio::join!(server.serve_to_end(&a), async {
+            let unfinished = client
+                .sync_held_changes(&b, &[f.public], one_frame_page)
+                .await
+                .unwrap();
+            client.close().await.unwrap();
+            unfinished
+        });
+        served.unwrap();
+        let now_held = a.held_changes().await.unwrap().len();
+        if !unfinished {
+            assert_eq!(now_held, usize::from(HELD));
+            assert!(session > 1, "the held difference fit one session budget");
+            return;
+        }
+        assert!(
+            now_held > held_by_a,
+            "session {session} re-walked the held prefix without progress"
+        );
+        held_by_a = now_held;
+    }
+    panic!("the held difference did not converge within {HELD} sessions");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn native_sessions_exchange_original_held_frames_across_followed_tips() {
     let f = Fixture::new();
     let dir = Scratch::new().await;

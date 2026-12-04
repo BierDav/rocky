@@ -217,7 +217,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<EncryptedFrame, Error> {
         self.ensure_tip_writable(scope.domain)?;
         let partition = self.authenticated_partition(scope)?.cloned();
-        let signer = self.signing_author()?;
+        let signer = self.signing_author().await?;
         let signing_key = &signer.key;
         let verified = self.verified_chain(&signer.credentials, &self.config.revocations, time)?;
         match &partition {
@@ -380,7 +380,7 @@ impl<A: RowApplication> Inner<A> {
 
     pub(super) async fn refuse_intent_blockers(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut blocked = self.scope_blockers(scope).await?;
-        blocked.extend(self.line_node_blockers()?);
+        blocked.extend(self.line_node_blockers().await?);
         blockers::refuse(blocked)
     }
 

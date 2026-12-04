@@ -610,6 +610,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         now().is_ok_and(|time| inner.needs_line_node(time))
+            && inner
+                .publication_in_flight()
+                .await
+                .is_ok_and(|in_flight| !in_flight)
     }
     pub async fn record_line_node_failure(
         &self,
@@ -629,48 +633,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn retirable_line_nodes(
         &self,
-        nodes: impl IntoIterator<Item = (PublicKey, Option<TipId>)>,
+        nodes: impl IntoIterator<Item = PublicKey>,
     ) -> Result<Vec<PublicKey>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let Some((scope, _)) = inner.workspace.followed else {
             return Ok(Vec::new());
         };
-        let graph = inner.graph_for(scope)?;
-        let mut live_tips = BTreeSet::from([inner.workspace.tip]);
-        let names: BTreeSet<&str> = graph
-            .moves()
-            .iter()
-            .filter(|movement| movement.statement.scope == scope)
-            .map(|movement| movement.statement.name.as_str())
-            .collect();
-        for name in names {
-            if let Some(tip) = graph.bookmark(name).map_err(credential)? {
-                live_tips.insert(tip);
-            }
-        }
-        let mut live_roots = BTreeSet::new();
-        for tip in &live_tips {
-            live_roots.extend(graph.author_line_roots(*tip).map_err(credential)?);
-        }
-        let device = inner.config.node.public_key();
+        let target = inner.workspace.tip;
         let mut retirable = Vec::new();
-        for (node, saved_root) in nodes {
-            if node == device {
-                continue;
-            }
-            let live = match inner.node_tip(scope, node).await? {
-                None => saved_root.is_none_or(|root| live_roots.contains(&root)),
-                Some(previous) => live_tips
-                    .iter()
-                    .any(|tip| previous == *tip || graph.succeeds(previous, *tip).unwrap_or(false)),
-            };
-            if !live && !inner.authored_beyond_checkpoints(node).await? {
+        for node in nodes {
+            if !inner.node_continues(scope, target, node).await?
+                && !inner.authored_unsealed_on_line(node).await?
+            {
                 retirable.push(node);
             }
         }
         Ok(retirable)
     }
 }
+
+const RETIREMENT_PAGE: i64 = 64;
 
 impl<A: RowApplication> Inner<A> {
     pub(super) fn valid_node_credential(
@@ -706,35 +688,63 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
     }
-    async fn authored_beyond_checkpoints(&self, node: PublicKey) -> Result<bool, Error> {
+    async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
+        let author = node.as_bytes().to_vec();
         let logs = collect_rows(
             self.conn
                 .query(
-                    "SELECT scope,max(sequence) FROM secure_operations WHERE author=? AND status NOT IN ('rejected','abandoned') GROUP BY scope",
-                    [node.as_bytes().to_vec()],
+                    "SELECT DISTINCT scope FROM secure_operations WHERE author=?",
+                    [author.clone()],
                 )
                 .await?,
         )
         .await?;
         for log in logs {
-            let [SqlValue::Blob(scope), SqlValue::Integer(last)] = log.as_slice() else {
+            let [SqlValue::Blob(log)] = log.as_slice() else {
                 return Err(Error::Corrupt("operation log".into()));
             };
-            let Some(id) = self.find_scope_id(decode(scope)?).await? else {
-                return Ok(true);
-            };
-            let covered = self
-                .checkpoint_record(id, true)
-                .await?
-                .and_then(|record| record.signed)
-                .is_some_and(|signed| {
-                    signed.statement.seal.is_some()
-                        && signed.statement.frontier.iter().any(|position| {
-                            position.author == node && position.sequence >= *last as u64
-                        })
-                });
-            if !covered {
-                return Ok(true);
+            let mut below = i64::MAX;
+            'log: loop {
+                let page = collect_rows(
+                    self.conn
+                        .query(
+                            "SELECT sequence,header FROM secure_operations WHERE author=? AND scope=? AND sequence<? AND status NOT IN ('rejected','abandoned') ORDER BY sequence DESC LIMIT ?",
+                            bindings(vec![
+                                SqlValue::Blob(author.clone()),
+                                SqlValue::Blob(log.clone()),
+                                SqlValue::Integer(below),
+                                SqlValue::Integer(RETIREMENT_PAGE),
+                            ]),
+                        )
+                        .await?,
+                )
+                .await?;
+                if page.is_empty() {
+                    break;
+                }
+                for record in page {
+                    let [SqlValue::Integer(sequence), SqlValue::Blob(header)] = record.as_slice()
+                    else {
+                        return Err(Error::Corrupt("operation header".into()));
+                    };
+                    below = *sequence;
+                    let header: p2panda_core::Header<Extensions> = decode(header)?;
+                    let extensions = &header.extensions;
+                    let Some(writer) = extensions.author(&header.public_key) else {
+                        return Ok(true);
+                    };
+                    match self.frame_reach_at(
+                        extensions.scope.domain,
+                        extensions.tip,
+                        writer,
+                        extensions.author_sequence,
+                        header.timestamp,
+                    ) {
+                        Ok(tips::FrameReach::Sealed) => break 'log,
+                        Ok(tips::FrameReach::Live) | Err(_) => return Ok(true),
+                        Ok(tips::FrameReach::Held | tips::FrameReach::Unfollowed) => {}
+                    }
+                }
             }
         }
         Ok(false)

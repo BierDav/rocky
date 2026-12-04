@@ -6,6 +6,17 @@ const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
 const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
 
+fn routine_seal_thresholds(rank: u64, hard_bytes: u64) -> (u64, u64) {
+    let transactions = rocky_secure::ROUTINE_SEAL_TRANSACTIONS
+        .saturating_add(rank.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS));
+    let base_bytes = hard_bytes / 4;
+    let bytes = base_bytes.saturating_add(
+        u64::try_from(u128::from(base_bytes) * u128::from(rank) / (u128::from(rank) + 1))
+            .unwrap_or(base_bytes),
+    );
+    (transactions, bytes)
+}
+
 fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
     watch.borrow_and_update();
 }
@@ -99,14 +110,10 @@ impl Node {
         let sealed = async {
             let own = Settings::node_key(&self.vault)?.public_key();
             let live_lower_admins = self.live_lower_admins(own).await?;
-            let tx_threshold = rocky_secure::ROUTINE_SEAL_TRANSACTIONS.saturating_add(
-                live_lower_admins.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS),
+            let (tx_threshold, byte_threshold) = routine_seal_thresholds(
+                live_lower_admins,
+                self.replica.retention_limits().await.hard_bytes as u64,
             );
-            let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
-            let base_bytes = hard_bytes / 4;
-            let byte_threshold = base_bytes
-                .saturating_add((base_bytes / 4).saturating_mul(live_lower_admins))
-                .min(hard_bytes / 2);
             let routine_due = self.replica.unsealed_replayed_transactions().await? >= tx_threshold
                 || (byte_threshold > 0
                     && self.replica.retained_bytes().await? >= byte_threshold
@@ -237,5 +244,31 @@ impl Node {
             }
             rocky_platform::time::sleep(SPACING).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::routine_seal_thresholds;
+
+    #[test]
+    fn every_live_admin_rank_seals_at_its_own_transaction_and_byte_threshold() {
+        let hard_bytes = rocky_secure::RetentionLimits::default().hard_bytes as u64;
+        let thresholds: Vec<_> = (0..1024)
+            .map(|rank| routine_seal_thresholds(rank, hard_bytes))
+            .collect();
+        for pair in thresholds.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "transaction thresholds tie: {pair:?}"
+            );
+            assert!(pair[0].1 < pair[1].1, "byte thresholds tie: {pair:?}");
+        }
+        assert!(
+            thresholds
+                .iter()
+                .all(|(_, bytes)| *bytes >= hard_bytes / 4 && *bytes < hard_bytes / 2),
+            "every rank seals between a quarter and half of the hard limit"
+        );
     }
 }

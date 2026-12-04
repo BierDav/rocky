@@ -2033,10 +2033,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .as_ref()
             .ok_or_else(|| denied("follow a bookmark first"))?;
         if inner
-            .node_author
-            .as_ref()
-            .is_some_and(|author| author.key.public_key() != node.key.public_key())
-            && inner.publication_in_flight().await?
+            .staged_publication_writers()
+            .await?
+            .iter()
+            .any(|writer| *writer != node.key.public_key())
         {
             return Err(denied(
                 "a publication needs one writer across its bundles, so a replacement cannot finish it",

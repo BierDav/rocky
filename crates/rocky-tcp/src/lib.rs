@@ -19,7 +19,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex, Semaphore, mpsc, watch},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING: usize = 32;
@@ -310,7 +313,9 @@ impl Transport for Port {
                         .dial(address, Protocol::Rpc, Some(scope))
                         .await?;
                     framing::write(&mut stream, request).await?;
-                    framing::read(&mut stream).await
+                    let reply = framing::read(&mut stream).await?;
+                    let _ = stream.shutdown().await;
+                    Ok::<_, Failure>(reply)
                 })
                 .await;
                 match result {

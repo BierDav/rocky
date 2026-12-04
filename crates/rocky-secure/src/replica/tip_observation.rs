@@ -99,15 +99,16 @@ impl<A: RowApplication> Inner<A> {
             .domain_headers_from(scope, self.engine_matches())
             .await?;
         self.fold_marks(&graph, &mut marks, headers)?;
-        self.gap_free_marks(scope, marks, &inherited).await
+        self.gap_free_marks(scope, marks, &inherited, close).await
     }
     async fn gap_free_marks(
         &self,
         scope: Scope,
         marks: BTreeMap<WriterId, u64>,
         inherited: &BTreeMap<WriterId, u64>,
+        close: bool,
     ) -> Result<Vec<AuthorMark>, Error> {
-        let accounted = self.accounted_positions(scope).await?;
+        let accounted = self.accounted_positions(scope, close).await?;
         let open = OpenMembers {
             replayed: self.continued_transactions().await?,
             pending_scopes: self.pending_scopes(scope).await?,
@@ -446,7 +447,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }
-                inner.gap_free_marks(scope, marks, &inherited).await
+                inner.gap_free_marks(scope, marks, &inherited, close).await
             },
         )
         .await

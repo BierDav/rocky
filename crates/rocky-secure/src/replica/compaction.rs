@@ -513,7 +513,8 @@ impl<A: RowApplication> Inner<A> {
         scopes: &[(ResourceScope, Option<i64>)],
         known_unverified: Option<&BTreeSet<ResourceScope>>,
     ) -> Result<Option<String>, Error> {
-        let at = self.path_index(domain, seal.id().map_err(credential)?)?;
+        let seal_id = seal.id().map_err(credential)?;
+        let at = self.path_index(domain, seal_id)?;
         let introductions = self.table_introductions(domain)?;
         let mut open = Vec::new();
         for (scope, id) in scopes {
@@ -551,7 +552,7 @@ impl<A: RowApplication> Inner<A> {
             } else {
                 previous
             };
-            if let Some((author, _)) = blocking_gaps(
+            if let Some((author, first_missing)) = blocking_gaps(
                 seal,
                 &self
                     .seal_starts(*id, previous, introductions.frontier(scope.table, at))
@@ -573,7 +574,10 @@ impl<A: RowApplication> Inner<A> {
                     {
                         Self::unverified_reason(*scope)
                     } else {
-                        format!("missing frames of author {author} through the seal's frontier")
+                        format!(
+                            "missing frames of author {author} from sequence {first_missing} through the frontier of seal {}",
+                            blockers::hex(&seal_id)
+                        )
                     },
                 ));
             }

@@ -2340,6 +2340,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .map(|known| known.seal);
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await?;
+        if !inner.device_credential_valid(now()?) {
+            report.waiting = Some(DEVICE_CREDENTIAL_EXPIRED.into());
+        }
         Ok(report)
     }
     pub async fn finalize_path(&self, domain: Scope) -> Result<(), Error> {

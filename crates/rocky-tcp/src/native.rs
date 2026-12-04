@@ -108,10 +108,12 @@ impl Attachment {
         &self,
         upgraded: impl SessionStream + 'static,
     ) -> Result<(), Failure> {
+        let mut stream = websocket::stream(upgraded).await;
         if *self.0.closed.borrow() {
+            close_refused(&self.0, &mut stream).await;
             return Err("the TCP attachment is closed".into());
         }
-        admit(self.0.clone(), websocket::stream(upgraded).await).await
+        admit(self.0.clone(), stream).await
     }
 }
 

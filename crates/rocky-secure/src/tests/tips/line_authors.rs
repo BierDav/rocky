@@ -640,7 +640,7 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_device_expiring_before_a_scope_compacts_does_not_skip_that_scope() {
+async fn a_device_expiring_before_the_last_scope_compacts_does_not_advance_the_marker_past_it() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (replica, _) = identity_replica(
@@ -666,7 +666,7 @@ async fn a_device_expiring_before_a_scope_compacts_does_not_skip_that_scope() {
     assert_eq!(before.compacted, None);
 
     replica
-        .before_scope_compacts(|| {
+        .before_scope_compacts(1, || {
             crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
         })
         .await;
@@ -678,9 +678,17 @@ async fn a_device_expiring_before_a_scope_compacts_does_not_skip_that_scope() {
         "the device expired before the held scope compacted"
     );
     let after = replica.compaction_status(domain).await.unwrap();
-    assert!(
-        compacted.is_err(),
-        "the marker must not pass a held scope without its checkpoint, got {compacted:?} with {after:?}"
+    let report = compacted.unwrap_or_else(|error| {
+        panic!("compaction committed the first scope ({after:?}) and must report it, not {error:?}")
+    });
+    assert_eq!(
+        after.compacted, None,
+        "the marker must not pass the held scope that still needs its checkpoint"
     );
-    assert_eq!(after, before, "a failed compaction committed nothing");
+    assert_eq!(after.finalized, Some(sealed));
+    assert_eq!(report.compacted, None);
+    assert_eq!(
+        report.waiting.as_deref(),
+        Some(crate::replica::DEVICE_CREDENTIAL_EXPIRED)
+    );
 }

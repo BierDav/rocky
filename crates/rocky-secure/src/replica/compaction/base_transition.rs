@@ -57,11 +57,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .compaction_published_hook = Some(Box::new(hook));
     }
 
-    pub(crate) async fn before_scope_compacts(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+    pub(crate) async fn before_scope_compacts(
+        &self,
+        skipped_scopes: usize,
+        hook: impl FnOnce() + Send + Sync + 'static,
+    ) {
         self.inner
             .lock(Class::Background)
             .await
-            .scope_compaction_hook = Some(Box::new(hook));
+            .scope_compaction_hook = Some((skipped_scopes, Box::new(hook)));
     }
 
     pub(crate) async fn after_seal_finalized(&self, hook: impl FnOnce() + Send + Sync + 'static) {

@@ -1868,6 +1868,30 @@ impl<A: RowApplication> EncryptedReplica<A> {
             })
             .collect()
     }
+    pub(crate) async fn tip_graph_snapshot(&self) -> Result<Vec<TipStatement>, Error> {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        if inner.private_schema().await? {
+            return Err(denied("schema publication is private"));
+        }
+        inner = flush_guard(inner, &self.inner).await?;
+        let records = collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT statement FROM secure_tip_statements WHERE staged=0 ORDER BY digest",
+                    (),
+                )
+                .await?,
+        )
+        .await?;
+        records
+            .into_iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
+                _ => Err(Error::Corrupt("tip statement".into())),
+            })
+            .collect()
+    }
     pub async fn tip_statements_by_id(
         &self,
         ids: &[Commitment],

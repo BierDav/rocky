@@ -180,8 +180,21 @@ async fn an_item_and_two_tag_partitions(replica: &Replica, labels: &[&str]) {
     sql.run("COMMIT", vec![]).await.unwrap();
 }
 
-async fn frontier_past_an_unopenable_middle_member(middle_key: Option<[u8; 32]>) {
-    let mut lineage = Lineage::new();
+const MIDDLE_IN_A_TAG_PARTITION: u8 = 1;
+const MIDDLE_BESIDE_THE_BASE_ROW: u8 = 2;
+
+struct UnopenableMiddle {
+    shares_the_base_scope: bool,
+    base: u64,
+    routine: Option<u64>,
+    close: Option<u64>,
+}
+
+async fn frontier_past_an_unopenable_middle_member(
+    layout: u8,
+    middle_key: Option<[u8; 32]>,
+) -> UnopenableMiddle {
+    let mut lineage = Lineage::pinned(layout);
     lineage.partitioned = true;
     let dir = Scratch::new().await;
     let keys: [PrivateKey; 2] = std::array::from_fn(|_| PrivateKey::new());
@@ -234,25 +247,58 @@ async fn frontier_past_an_unopenable_middle_member(middle_key: Option<[u8; 32]>)
     {
         status.unwrap();
     }
-    let frontier = p.seal_frontier(lineage.domain, false).await.unwrap();
-    assert_eq!(
-        frontier
+    let reach = async |close| {
+        p.seal_frontier(lineage.domain, close)
+            .await
+            .unwrap()
             .iter()
             .find(|mark| mark.author == author)
-            .map(|mark| mark.sequence),
-        Some(sequence(base)),
-        "a seal through the unreadable middle member would split the transaction: {frontier:?}"
-    );
+            .map(|mark| mark.sequence)
+    };
+    UnopenableMiddle {
+        shares_the_base_scope: base.scope().unwrap() == unopenable,
+        base: sequence(base),
+        routine: reach(false).await,
+        close: reach(true).await,
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_seal_frontier_looks_past_a_keyless_middle_member_to_the_transactions_first() {
-    frontier_past_an_unopenable_middle_member(None).await;
+    let middle = frontier_past_an_unopenable_middle_member(MIDDLE_IN_A_TAG_PARTITION, None).await;
+    assert!(!middle.shares_the_base_scope);
+    assert_eq!(
+        (middle.routine, middle.close),
+        (Some(middle.base), Some(middle.base))
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_seal_frontier_treats_a_pending_member_that_fails_to_open_as_unreadable() {
-    frontier_past_an_unopenable_middle_member(Some([99; 32])).await;
+    let middle =
+        frontier_past_an_unopenable_middle_member(MIDDLE_IN_A_TAG_PARTITION, Some([99; 32])).await;
+    assert!(!middle.shares_the_base_scope);
+    assert_eq!(
+        (middle.routine, middle.close),
+        (Some(middle.base), Some(middle.base)),
+        "a seal through the unreadable middle member would split the transaction"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_routine_seal_ends_before_a_base_row_that_fails_to_open_but_a_close_keeps_it() {
+    let middle =
+        frontier_past_an_unopenable_middle_member(MIDDLE_BESIDE_THE_BASE_ROW, Some([99; 32])).await;
+    assert!(middle.shares_the_base_scope);
+    assert_eq!(
+        middle.routine, None,
+        "a routine seal through a base row that waits to open would never finalize"
+    );
+    assert_eq!(
+        middle.close,
+        Some(middle.base),
+        "a close still covers it and stops before the transaction"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

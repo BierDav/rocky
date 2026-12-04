@@ -47,16 +47,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         (reached, resume)
     }
 
-    pub(crate) async fn after_compaction_published(
-        &self,
-        hook: impl FnOnce() + Send + Sync + 'static,
-    ) {
-        self.inner
-            .lock(Class::Background)
-            .await
-            .compaction_published_hook = Some(Box::new(hook));
-    }
-
     pub(crate) async fn before_scope_compacts(
         &self,
         skipped_scopes: usize,

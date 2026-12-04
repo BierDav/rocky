@@ -236,6 +236,7 @@ impl<A: RowApplication> Inner<A> {
                         None,
                         &[(scope, id)],
                         Some(&plan.unverified),
+                        now()?,
                     )
                     .await?
                     .is_some(),
@@ -548,7 +549,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let graph = inner.graph_for(domain)?;
         let mut records = Vec::new();
-        for (scope, id) in inner.domain_scopes(domain).await? {
+        let credential_time = now()?;
+        if !inner.device_credential_valid(credential_time) {
+            return Ok(records);
+        }
+        for (scope, id) in inner.domain_scopes_at(domain, credential_time).await? {
             let Some(signed) = inner
                 .checkpoint_record(id, true)
                 .await?

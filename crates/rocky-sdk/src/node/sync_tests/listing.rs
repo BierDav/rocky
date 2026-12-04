@@ -452,3 +452,76 @@ async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bou
         })
         .await
 }
+
+#[tokio::test]
+async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = Schema::parse(SCHEMA)?;
+            let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+            a.follow_main().await?;
+            let full = || Some((&a, crate::Access::Full));
+            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+            promote(&a, &key, &admin).await?;
+            joined(&admin, &a).await?;
+            let domain = a.domain().scope;
+            for handle in 1..=rocky_secure::ROUTINE_SEAL_TRANSACTIONS as i64 {
+                add_numbered(&admin, handle).await?;
+            }
+            let (peer, contact) = contact_of(&admin, &a).await?;
+            exchange(&admin, (peer, &contact)).await?;
+            assert!(admin.seal_routinely().await.is_none());
+            admin.finalize_seals().await;
+            let before = admin.replica.compaction_status(domain).await?;
+            assert!(
+                !before.uncompacted.is_empty(),
+                "a finalized seal waits for member compaction: {before:?}"
+            );
+            let activity = admin.activity.after(0).token;
+            let expiry_skew = admin.settings.lock().await.expires().saturating_sub(now()?);
+
+            admin
+                .replica
+                .after_compaction_published(move || {
+                    rocky_secure::skew_clock(expiry_skew);
+                })
+                .await;
+            let skipped = admin.publish_for_members().await;
+            let expired_mid_run = rocky_secure::skew_clock(0);
+
+            assert_eq!(
+                expired_mid_run, expiry_skew,
+                "the device expired after the member compaction committed"
+            );
+            assert!(skipped.is_none(), "{skipped:?}");
+            let after = admin.replica.compaction_status(domain).await?;
+            assert_eq!(after.compacted, before.finalized);
+            let failures: Vec<_> = admin
+                .activity
+                .after(activity)
+                .events
+                .into_iter()
+                .filter(|event| {
+                    matches!(
+                        event.detail,
+                        crate::activity::ActivityKind::MemberSealFailed { .. }
+                    )
+                })
+                .collect();
+            assert!(
+                failures.is_empty(),
+                "member maintenance reported a failure after compaction committed: {failures:?}"
+            );
+            assert!(!admin.replica.unlisted_checkpoints(domain).await?.is_empty());
+            admin.list_checkpoints(domain).await?;
+            assert!(admin.replica.unlisted_checkpoints(domain).await?.is_empty());
+            for node in [&a, &admin] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

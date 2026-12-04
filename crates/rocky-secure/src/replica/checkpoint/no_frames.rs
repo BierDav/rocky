@@ -98,7 +98,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         scope: ResourceScope,
         id: i64,
-        (depth, sealed): (i64, Commitment),
+        (depth, sealed, credential_time): (i64, Commitment, u64),
         seal: &rocky_credentials::SignedSeal,
         bound: Option<i64>,
     ) -> Result<bool, Error> {
@@ -155,7 +155,7 @@ impl<A: RowApplication> Inner<A> {
             outcomes: SealedOutcomes::default(),
         };
         let signed = self.sign_checkpoint(statement)?;
-        let states_others_bases = signed.verify_authority(self, now()?).is_ok();
+        let states_others_bases = signed.verify_authority(self, credential_time).is_ok();
         if !states_others_bases {
             return Ok(false);
         }

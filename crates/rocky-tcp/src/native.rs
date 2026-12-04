@@ -208,14 +208,23 @@ pub(super) async fn admit(
     shared: Arc<Shared>,
     mut stream: impl SessionStream + 'static,
 ) -> Result<(), Failure> {
-    let hello: Hello = rocky_platform::time::timeout(TIMEOUT, async {
-        rocky_credentials::decode_bounded(
+    let hello = rocky_platform::time::timeout(TIMEOUT, async {
+        rocky_credentials::decode_bounded::<Hello>(
             &framing::read_bounded(&mut stream, MAX_HEADER).await?,
             MAX_HEADER,
         )
         .map_err(Failure::from)
     })
-    .await??;
+    .await
+    .map_err(Failure::from)
+    .and_then(|read| read);
+    let hello = match hello {
+        Ok(hello) => hello,
+        Err(error) => {
+            close_refused(&shared, &mut stream).await;
+            return Err(error);
+        }
+    };
     let admitted = inbox_for(&shared, &hello);
     let accepted = rocky_platform::time::timeout(
         TIMEOUT,

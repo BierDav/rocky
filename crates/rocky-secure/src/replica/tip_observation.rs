@@ -669,13 +669,16 @@ impl<A: RowApplication> Inner<A> {
             })
             .is_ok()
     }
+    pub(super) fn device_credential_valid(&self, time: u64) -> bool {
+        self.valid_node_credential(
+            &self.config.credentials,
+            self.config.node.public_key(),
+            time,
+        )
+    }
     pub(super) fn needs_line_node(&self, time: u64) -> bool {
         self.workspace.followed.is_some()
-            && self.valid_node_credential(
-                &self.config.credentials,
-                self.config.node.public_key(),
-                time,
-            )
+            && self.device_credential_valid(time)
             && match &self.node_author {
                 None => true,
                 Some(author) => {

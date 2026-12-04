@@ -490,6 +490,8 @@ async fn revoking_a_node_certified_as_device_and_line_signer_still_rotates_expos
         .run_until(doubly_certified_node_revocation_rotates())
         .await
 }
+const KEY_ATTEMPTS_FOR_A_LOWER_LINE_SIGNER_ID: usize = 64;
+
 async fn doubly_certified_node_revocation_rotates() -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let (node, identity) = owner(root.path()).await?;
@@ -500,7 +502,8 @@ async fn doubly_certified_node_revocation_rotates() -> Result<(), Failure> {
     let membership = known.membership()?;
     let sequence = membership.next_sequence(owner_id)?;
     let head = membership.head(owner_id).map(|head| head.certificate);
-    let (key, device, line_signer) = loop {
+    let mut ordered = None;
+    for _ in 0..KEY_ATTEMPTS_FOR_A_LOWER_LINE_SIGNER_ID {
         let key = PrivateKey::new();
         let device = settings
             .identity_links()
@@ -515,9 +518,12 @@ async fn doubly_certified_node_revocation_rotates() -> Result<(), Failure> {
             .pop()
             .ok_or("missing line signer certificate")?;
         if line_signer.id()? < device.id()? {
-            break (key, device, line_signer);
+            ordered = Some((key, device, line_signer));
+            break;
         }
-    };
+    }
+    let (key, device, line_signer) =
+        ordered.ok_or("no key gave the line signer the lower certificate id")?;
     known.link(device.clone())?;
     known.link(line_signer)?;
     assert!(
@@ -1304,5 +1310,56 @@ async fn racing_admins_keep_their_places() -> Result<(), Failure> {
     for (_, node, _) in &admins.nodes {
         node.detach().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_registry_does_not_stop_routine_seals() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(seal_while_the_registry_waits_on_a_key())
+        .await
+}
+async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let (owner, _root_key) = owner_with_root(root.path(), &hub).await?;
+    let member = enrolled(
+        &root.path().join("member"),
+        &hub,
+        "member",
+        Some((&owner, crate::Access::Full)),
+    )
+    .await?;
+    let contact = contact_of(&member).await?;
+    owner
+        .configure(|settings| settings.add_peer(&owner.vault, &contact))
+        .await?;
+    enable(&owner).await?;
+    enable(&member).await?;
+    live_with_each_other(&owner, &member).await?;
+    owner.automatic.store(false, Ordering::SeqCst);
+    member.automatic.store(false, Ordering::SeqCst);
+    assert!(
+        owner.current().is_some(),
+        "the rank is read only while the node has a link"
+    );
+    let start_tip = owner.replica.followed_tip().await;
+    for handle in 0..rocky_secure::ROUTINE_SEAL_TRANSACTIONS as u8 {
+        add(&owner, handle).await?;
+    }
+    owner.registry_awaits_key.store(true, Ordering::SeqCst);
+    let snapshot = owner.settings_snapshot().await;
+    let unreadable = owner.registry(&snapshot).await;
+    let skipped = owner.seal_routinely().await;
+    owner.registry_awaits_key.store(false, Ordering::SeqCst);
+    assert!(unreadable.is_err(), "the registry must wait on its key");
+    assert_eq!(skipped, None);
+    assert_ne!(
+        owner.replica.followed_tip().await,
+        start_tip,
+        "a registry waiting on a key must not stop the routine seal"
+    );
+    member.detach().await;
+    owner.detach().await;
     Ok(())
 }

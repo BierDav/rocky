@@ -137,11 +137,11 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
-        let custody = match self.custody_scopes(now()?) {
-            Ok(scopes) => scopes,
-            Err(Error::Rejected(_)) => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
+        let time = now()?;
+        if !self.device_credential_valid(time) {
+            return Ok(Vec::new());
+        }
+        let custody = self.custody_scopes(time)?;
         let mut scopes = Vec::new();
         for scope in custody {
             if scope.domain == domain

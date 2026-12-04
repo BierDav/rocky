@@ -19,10 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{Mutex, Semaphore, mpsc, watch},
-};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING: usize = 32;
@@ -314,7 +311,11 @@ impl Transport for Port {
                         .await?;
                     framing::write(&mut stream, request).await?;
                     let reply = framing::read(&mut stream).await?;
-                    let _ = stream.shutdown().await;
+                    let _ = rocky_platform::time::timeout(
+                        framing::CLOSE_GRACE,
+                        framing::close(&mut stream),
+                    )
+                    .await;
                     Ok::<_, Failure>(reply)
                 })
                 .await;

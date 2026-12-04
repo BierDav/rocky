@@ -98,11 +98,19 @@ impl Node {
         {
             Ok(roots) => roots,
             Err(rocky_credentials::Error::LosingSeal) => {
-                let Some(pending) = self.replica.pending_schema().await? else {
-                    return Err(rocky_credentials::Error::LosingSeal.into());
-                };
-                return Err(match self.schema_follow_wait(&pending).await {
-                    Ok(wait) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow { wait }),
+                let wait = async {
+                    let pending = self.replica.pending_schema().await?;
+                    match pending {
+                        Some(pending) => self.schema_follow_wait(&pending).await.map(Some),
+                        None => Ok(None),
+                    }
+                }
+                .await;
+                return Err(match wait {
+                    Ok(Some(wait)) => {
+                        Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow { wait })
+                    }
+                    Ok(None) => rocky_credentials::Error::LosingSeal.into(),
                     Err(error) => {
                         self.activity
                             .record(crate::activity::ActivityKind::LineNodeFailed {

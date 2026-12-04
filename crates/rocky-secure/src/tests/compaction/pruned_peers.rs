@@ -1355,32 +1355,44 @@ async fn open_repairs_the_ledger_an_earlier_version_folded_while_the_base_waited
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn ending_the_wait_reseeds_the_ledger_an_earlier_version_folded() {
+async fn open_refuses_a_waiting_ledger_that_holds_more_than_its_history() {
     let (
         Rivals {
             lineage,
             _dir: dir,
             keys,
             a,
-            b,
+            b: _b,
         },
-        when_the_wait_began,
+        _,
     ) = births_while_the_base_waits().await;
     let scope = lineage.scope("items");
-    leave_the_ledger_beta25_folded(&a, scope, &when_the_wait_began).await;
-    assert!(
-        rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
-            .await
-            .unwrap()
-    );
-    assert_eq!(need(&a, &lineage, scope).await, None);
-    a.audit(scope).await.unwrap();
+    let path = dir.path().join("a.db");
+    let canonical = ledger(&a, scope).await;
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        for table in [
+            "secure_identity_ledger",
+            "secure_identity_marks",
+            "secure_identity_own",
+        ] {
+            inner
+                .conn
+                .execute(
+                    &format!("UPDATE {table} SET sequence=sequence+1 WHERE scope=?"),
+                    [encode(&scope).unwrap()],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_ne!(ledger(&a, scope).await, canonical);
     drop(a);
-    let a = lineage
-        .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
-        .await
-        .unwrap();
-    a.audit(scope).await.unwrap();
+    let refused = lineage.reopen(&path, &keys[0], 3, 3).await.err();
+    assert!(
+        matches!(&refused, Some(Error::Corrupt(reason)) if reason == "identity ledger or summary differs from its history"),
+        "a waiting ledger above its history is reported, not rebuilt: {refused:?}"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

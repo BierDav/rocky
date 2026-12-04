@@ -312,8 +312,9 @@ pub struct PendingGeneration {
     pub tip: String,
     /// Its manifest digest.
     pub manifest: String,
-    /// What the switch waits for; `Ready` means the next sync switches.
-    pub waiting_on: SchemaFollowWait,
+    /// What the switch waits for, as of the last sync or line node bind; `None` until one of them
+    /// checks, and `Ready` means the next sync switches.
+    pub waiting_on: Option<SchemaFollowWait>,
 }
 /// Where the database's schema stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

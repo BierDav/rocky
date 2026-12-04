@@ -226,6 +226,15 @@ impl Node {
         ));
         Ok(followable)
     }
+    pub(super) fn remembered_follow_wait(
+        &self,
+        pending: &rocky_secure::PendingSchema,
+    ) -> Option<SchemaFollowWait> {
+        self.follow_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .of(pending)
+    }
     pub(super) fn forget_follow_wait(&self) {
         self.follow_waits
             .lock()
@@ -265,12 +274,7 @@ impl Node {
         &self,
         pending: &rocky_secure::PendingSchema,
     ) -> Result<SchemaFollowWait, Failure> {
-        let remembered = self
-            .follow_waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .of(pending);
-        if let Some(wait) = remembered {
+        if let Some(wait) = self.remembered_follow_wait(pending) {
             return Ok(wait);
         }
         self.check_fault(crate::database::fault::Stage::FollowWait)?;

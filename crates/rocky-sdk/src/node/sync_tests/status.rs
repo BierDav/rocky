@@ -269,7 +269,7 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
             a.replica
                 .park_pending_schema(a.domain().scope, "main", manifest)
                 .await?;
-            let waiting_on = async || -> Result<rocky_core::SchemaFollowWait, Failure> {
+            let in_status = async || -> Result<Option<rocky_core::SchemaFollowWait>, Failure> {
                 Ok(a.observed_status()
                     .await?
                     .data
@@ -279,11 +279,21 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
                     .waiting_on)
             };
             assert_eq!(
+                in_status().await?,
+                None,
+                "status does not compute the wait itself"
+            );
+            let waiting_on = async || -> Result<rocky_core::SchemaFollowWait, Failure> {
+                a.forget_follow_wait();
+                let pending = a.replica.pending_schema().await?.ok_or("parked")?;
+                a.schema_follow_wait(&pending).await?;
+                Ok(in_status().await?.ok_or("status shows the checked wait")?)
+            };
+            assert_eq!(
                 waiting_on().await?,
                 rocky_core::SchemaFollowWait::MissingRecord
             );
 
-            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, b"not a record".to_vec())
                 .await?;
@@ -297,7 +307,6 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
 
             let schema = a.settings.lock().await.schema.clone();
             let record = |engine| crate::tip_schemas::Record::new(&schema, 2, engine).bytes();
-            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::of("0", 0))?)
                 .await?;
@@ -306,7 +315,6 @@ async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Res
                 rocky_core::SchemaFollowWait::EngineUpgrade
             );
 
-            a.forget_follow_wait();
             a.replica
                 .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::current())?)
                 .await?;

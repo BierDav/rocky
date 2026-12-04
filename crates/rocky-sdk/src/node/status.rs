@@ -271,7 +271,7 @@ impl Node {
                         Some(pending) => Some(PendingGeneration {
                             tip: HEXLOWER.encode(&pending.tip.0),
                             manifest: HEXLOWER.encode(&pending.manifest),
-                            waiting_on: self.schema_follow_wait(&pending).await?,
+                            waiting_on: self.remembered_follow_wait(&pending),
                         }),
                         None => None,
                     },

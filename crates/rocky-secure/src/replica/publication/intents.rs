@@ -123,7 +123,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<BTreeSet<PublicKey>, Error> {
         rows(
             &self.conn,
-            "SELECT DISTINCT operation.author FROM secure_publication_unsent unsent JOIN secure_operations operation ON operation.hash=unsent.hash",
+            "SELECT DISTINCT operation.author FROM secure_publication_unsent unsent CROSS JOIN secure_operations operation ON operation.hash=unsent.hash",
         )
         .await?
         .into_iter()

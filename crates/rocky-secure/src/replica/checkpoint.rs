@@ -34,7 +34,7 @@ pub(super) struct ReplayRequest {
     pub limit: usize,
     pub mode: ReplayMode,
 }
-pub use audit::AuditReport;
+pub use audit::{AuditReport, ReplicaDiverged};
 use p2panda_core::Signature;
 pub use prune::{PruneBlock, PruneReport};
 use rocky_credentials::DAY;

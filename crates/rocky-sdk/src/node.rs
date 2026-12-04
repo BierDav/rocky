@@ -2485,6 +2485,9 @@ fn storage_error(error: &Error, detail: String) -> crate::Error {
         Error::Application(cause) if cause.is::<rocky_secure::StoreSuperseded>() => {
             Kind::StoreSuperseded
         }
+        Error::Application(cause) if cause.is::<rocky_secure::ReplicaDiverged>() => {
+            Kind::ReplicaDiverged
+        }
         Error::Application(cause)
             if cause.is::<LinkEnded>() || cause.is::<rocky_secure::network::MissingOperation>() =>
         {
@@ -2605,6 +2608,25 @@ mod error_tests {
         assert_eq!(typed.kind(), &crate::ErrorKind::StoreSuperseded);
         assert!(typed.to_string().contains("re-invite it as a new device"));
         assert_eq!(code(superseded), ("store_superseded".into(), false));
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_diverged_replica_is_typed_and_final() {
+        let diverged: Failure = Box::new(Error::Application(Box::new(
+            rocky_secure::ReplicaDiverged {
+                reason: "identity ledger or summary differs from its history".into(),
+            },
+        )));
+        let typed = crate::Error::from_failure(&diverged);
+        assert_eq!(typed.kind(), &crate::ErrorKind::ReplicaDiverged);
+        assert_eq!(code(diverged), ("replica_diverged".into(), false));
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn other_corruption_stays_a_storage_error() {
+        let corrupt: Failure = Box::new(Error::Corrupt("damaged page".into()));
+        assert_eq!(
+            crate::Error::from_failure(&corrupt).kind(),
+            &crate::ErrorKind::Storage
+        );
     }
 }
 #[cfg(all(test, not(target_family = "wasm")))]

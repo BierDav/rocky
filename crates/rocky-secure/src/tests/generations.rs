@@ -230,6 +230,17 @@ impl Lineage {
         config.manifest = self.manifest(root);
         EncryptedReplica::open(path, self.app(version), config).await
     }
+    pub(super) async fn reopen_without_key(
+        &self,
+        path: &std::path::Path,
+        node: &PrivateKey,
+        unread: ResourceScope,
+    ) -> Result<EncryptedReplica<TypedRows>, Error> {
+        let mut config = self.config(3, node);
+        config.manifest = self.manifest(3);
+        config.keys.retain(|key| key.scope != unread);
+        EncryptedReplica::open(path, self.app(3), config).await
+    }
     pub(super) async fn reopen_listing(
         &self,
         path: &std::path::Path,

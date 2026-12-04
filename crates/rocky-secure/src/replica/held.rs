@@ -481,12 +481,7 @@ impl<A: RowApplication> Inner<A> {
         self.sign_voids().await?;
         for scope in scopes {
             if self.tables.contains(&scope.table) {
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_rebuild_scopes VALUES(?)",
-                        [encode(&scope)?],
-                    )
-                    .await?;
+                self.queue_ledger_rebuild(scope).await?;
             }
         }
         Ok(recorded)

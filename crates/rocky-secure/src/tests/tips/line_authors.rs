@@ -606,7 +606,15 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
     .await;
     main(&f, &replica).await;
     insert(&f, &replica, 1, "First").await;
-    seal(&f, &replica).await;
+    let first = seal(&f, &replica).await;
+    replica
+        .receive_tip_statements(&moved_to(&f, &first))
+        .await
+        .unwrap();
+    assert_eq!(
+        Some(replica.followed_tip().await),
+        first.successor().unwrap()
+    );
     insert(&f, &replica, 2, "Second").await;
     let excluding = seal(&f, &replica).await;
     insert(&f, &replica, 3, "Excluded").await;
@@ -616,6 +624,10 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
         .await
         .unwrap();
     let domain = f.public.domain;
+    assert_eq!(
+        replica.compaction_status(domain).await.unwrap().finalized,
+        None
+    );
 
     replica
         .after_seal_finalized(|| {

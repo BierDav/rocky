@@ -115,20 +115,31 @@ impl Node {
         let scope = self.domain().scope;
         let sealed = async {
             let own = Settings::node_key(&self.vault)?.public_key();
-            let live_lower_admins = self.live_lower_admins(own).await;
-            let (tx_threshold, byte_threshold) = routine_seal_thresholds(
-                live_lower_admins,
-                self.replica.retention_limits().await.hard_bytes as u64,
-            );
-            let routine_due = self.replica.unsealed_replayed_transactions().await? >= tx_threshold
-                || (byte_threshold > 0
-                    && self.replica.retained_bytes().await? >= byte_threshold
-                    && self
-                        .replica
-                        .tip_observation(scope)
-                        .await?
-                        .operations_since_seal
-                        > 0);
+            let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
+            let transactions = self.replica.unsealed_replayed_transactions().await?;
+            let retained = self.replica.retained_bytes().await?;
+            let crosses = |rank| {
+                let (tx_threshold, byte_threshold) = routine_seal_thresholds(rank, hard_bytes);
+                (
+                    transactions >= tx_threshold,
+                    byte_threshold > 0 && retained >= byte_threshold,
+                )
+            };
+            let routine_due = match crosses(0) {
+                (false, false) => false,
+                _ => match crosses(self.live_lower_admins(own).await) {
+                    (true, _) => true,
+                    (false, bytes) => {
+                        bytes
+                            && self
+                                .replica
+                                .tip_observation(scope)
+                                .await?
+                                .operations_since_seal
+                                > 0
+                    }
+                },
+            };
             let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
                 return Ok(due.then_some(crate::SealSkip::NoFollowedBookmark));

@@ -497,6 +497,62 @@ async fn a_revoked_writer_between_chunks_names_its_blocker_and_releases_nothing(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_replacement_writer_cannot_join_a_staged_publication() {
+    let s = staged_tags(3, LABELS).await;
+    assert!(
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    );
+    let first = authored(&s.replica, s.publication).await;
+    assert_eq!(first.len(), 8);
+    let writers_own_capability = s.writer.0.last().unwrap().id().unwrap();
+    let revoked = crate::tests::revoking(
+        s.l.publisher(),
+        s.l.definition(3).app,
+        &[],
+        &[writers_own_capability],
+    );
+    s.replica.learn_revocations(&revoked).await.unwrap();
+    let replacement = PrivateKey::new();
+    let credentials = s.l.certified(3, s.l.publisher(), &replacement);
+    let refused = s
+        .replica
+        .register_line_node(LineNode {
+            key: replacement,
+            credentials,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("needs one writer across its bundles"),
+        "{refused}"
+    );
+    assert!(
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authored(&s.replica, s.publication).await,
+        first,
+        "no chunk commits under a second writer"
+    );
+    let line_node = s
+        .replica
+        .blockers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|blocker| blocker.kind == crate::BlockerKind::LineNode { failure: None })
+        .unwrap();
+    assert_eq!(line_node.clears_by, rocky_core::ClearsBy::Application);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn each_authoring_transaction_writes_at_most_one_chunk() {
     let s = staged_tags(3, LABELS).await;
     let mut bundles = Vec::new();

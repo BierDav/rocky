@@ -215,6 +215,38 @@ async fn a_valid_device_replaces_its_line_signer_once_that_signer_is_unlinked()
         .run_until(unlinked_line_signer_is_replaced())
         .await
 }
+async fn unlink_line_signer(
+    node: &Node,
+    identity: &Arc<dyn rocky_credentials::IdentityProvider>,
+) -> Result<(), Failure> {
+    let mut settings = node.settings.lock().await;
+    let mut known = node.replica.revocations().await;
+    known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+    let line_signer = known
+        .certificates()
+        .find(|certificate| certificate.is_line_signer().unwrap_or(false))
+        .ok_or("missing line signer certificate")?
+        .clone();
+    let unlink = settings
+        .identity_links()
+        .with_certificate(line_signer.clone())
+        .unlink(
+            &**identity,
+            node.domain().manifest().app,
+            now()?,
+            line_signer.capability.subject,
+        )?;
+    known.merge_in(
+        &RevocationSet::try_from(vec![unlink])?,
+        settings.database_context()?,
+        now()?,
+    )?;
+    settings.learn_revocations(&known)?;
+    settings.save(&node.replica).await?;
+    node.replica.learn_revocations(&known).await?;
+    Ok(())
+}
+
 async fn unlinked_line_signer_is_replaced() -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let (node, identity) = owner(root.path()).await?;
@@ -222,33 +254,7 @@ async fn unlinked_line_signer_is_replaced() -> Result<(), Failure> {
     crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
     add(&node, 1).await?;
     let tip = node.replica.followed_tip().await;
-    {
-        let mut settings = node.settings.lock().await;
-        let mut known = node.replica.revocations().await;
-        known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
-        let line_signer = known
-            .certificates()
-            .find(|certificate| certificate.is_line_signer().unwrap_or(false))
-            .ok_or("missing line signer certificate")?
-            .clone();
-        let unlink = settings
-            .identity_links()
-            .with_certificate(line_signer.clone())
-            .unlink(
-                &*identity,
-                node.domain().manifest().app,
-                now()?,
-                line_signer.capability.subject,
-            )?;
-        known.merge_in(
-            &RevocationSet::try_from(vec![unlink])?,
-            settings.database_context()?,
-            now()?,
-        )?;
-        settings.learn_revocations(&known)?;
-        settings.save(&node.replica).await?;
-        node.replica.learn_revocations(&known).await?;
-    }
+    unlink_line_signer(&node, &identity).await?;
     assert_eq!(
         node.replica.followed_tip().await,
         tip,
@@ -263,6 +269,46 @@ async fn unlinked_line_signer_is_replaced() -> Result<(), Failure> {
     assert!(!node.replica.line_node_needed().await);
     assert!(line_node(&node.blockers().await?).is_none());
     add(&node, 2).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn following_again_keeps_a_membership_limit_while_the_line_signer_stays_unlinked()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(refollowed_unlinked_signer_keeps_its_failure())
+        .await
+}
+async fn refollowed_unlinked_signer_keeps_its_failure() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let (node, identity) = owner(root.path()).await?;
+    node.replica.lose_node_author().await;
+    crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node()).await?;
+    add(&node, 1).await?;
+    unlink_line_signer(&node, &identity).await?;
+    fill_membership(&node, &identity).await?;
+    let limit = crate::identities::supplying(Some(identity.clone()), node.ensure_tip_node())
+        .await
+        .expect_err("every membership place is taken");
+    assert_eq!(
+        limit.downcast_ref::<LineNodeFailure>(),
+        Some(&LineNodeFailure::MembershipLimit)
+    );
+    node.replica
+        .follow_bookmark(node.domain().scope, "main")
+        .await?;
+    let blockers = node.blockers().await?;
+    let blocker = line_node(&blockers).ok_or("no line node blocker")?;
+    assert_eq!(
+        (blocker.kind.clone(), blocker.clears_by.clone()),
+        (
+            BlockerKind::LineNode {
+                failure: Some(LineNodeFailure::MembershipLimit)
+            },
+            ClearsBy::Application
+        ),
+        "selecting the same unlinked signer again must not erase the limit"
+    );
     Ok(())
 }
 

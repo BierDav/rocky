@@ -3,6 +3,15 @@ use super::*;
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_stale_mint_failure_does_not_hide_that_only_the_application_can_renew_an_expired_device()
 {
+    an_expired_device_names_the_application(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_unfinalized_seal_does_not_hide_that_only_the_application_can_renew_an_expired_device() {
+    an_expired_device_names_the_application(true).await;
+}
+
+async fn an_expired_device_names_the_application(pending_seal: bool) {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (replica, _) = identity_replica(
@@ -13,6 +22,10 @@ async fn a_stale_mint_failure_does_not_hide_that_only_the_application_can_renew_
     )
     .await;
     main(&f, &replica).await;
+    if pending_seal {
+        insert(&f, &replica, 1, "Sealed").await;
+        advance(&f, &replica).await;
+    }
     replica.lose_node_author().await;
     let failed = rocky_core::LineNodeFailure::Failed {
         error: "the vault refused the line signer".into(),

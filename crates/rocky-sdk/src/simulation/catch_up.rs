@@ -13,14 +13,15 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-pub(super) use tally::{Counts, Exchanges, Phase, Tallied, Walls, error_kind};
 use tally::Tally;
+pub(super) use tally::{Counts, Exchanges, Phase, Tallied, Walls, error_kind};
 use tracing_subscriber::layer::SubscriberExt;
 
 const STEP: Duration = Duration::from_millis(1);
 const STALLED_AFTER: Duration = Duration::from_secs(24 * 3600);
 const CHURN_YIELDS: usize = 4;
 const SETTLE_ROUNDS: usize = 4;
+const NESTED_SEALS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Arrival {
@@ -45,8 +46,8 @@ impl Shape {
         arrival: Arrival::Invited,
         scopes: 49,
         servers: 3,
-        eras: 10,
-        races: 8,
+        eras: 12,
+        races: 10,
         rows: 1,
         spread: 8,
         churn: 6,
@@ -184,10 +185,9 @@ async fn run(seed: u64, shape: Shape, tally: Tally) -> Result<Measured, Failure>
         passes += 1;
         rocky_platform::entropy::simulation::pass(STEP);
         let database = cluster.newcomer.database()?.clone();
-        let (synced, churn) = stalling(async {
-            tokio::join!(database.sync_now(), cluster.churn(shape.churn))
-        })
-        .await?;
+        let (synced, churn) =
+            stalling(async { tokio::join!(database.sync_now(), cluster.churn(shape.churn)) })
+                .await?;
         churned += churn?;
         if let Err(error) = synced
             && !matches!(
@@ -199,9 +199,7 @@ async fn run(seed: u64, shape: Shape, tally: Tally) -> Result<Measured, Failure>
         }
         caught_up = cluster.caught_up(&held).await;
         if !caught_up {
-            tally
-                .paused(stalling(cluster.sync_servers(true)))
-                .await??;
+            tally.paused(stalling(cluster.sync_servers(true))).await??;
         }
     }
     let (tallied, walls) = tally.take();
@@ -320,10 +318,7 @@ impl Cluster {
             if self.servers[other].running.is_none() {
                 continue;
             }
-            self.servers[other]
-                .database()?
-                .add_peer(&contact)
-                .await?;
+            self.servers[other].database()?.add_peer(&contact).await?;
             self.servers[server]
                 .database()?
                 .add_peer(&self.servers[other].contact().await?)
@@ -417,16 +412,16 @@ impl Cluster {
     async fn race(&mut self) -> Result<(), Failure> {
         self.servers_down(true);
         for server in 0..self.servers.len() {
-            self.seal(server).await;
+            for _ in 0..NESTED_SEALS {
+                self.seal(server).await;
+                let list = self.draws.below(self.lists.len().max(1) as u64) as usize;
+                let touched: Vec<String> = self.lists.iter().skip(list).take(1).cloned().collect();
+                self.write(server, &touched).await?;
+            }
         }
         self.servers_down(false);
         self.sync_servers(false).await?;
-        let hub = self.hub.clone();
-        for server in &mut self.servers {
-            server.close().await?;
-            server.open(&hub).await?;
-        }
-        self.sync_servers(false).await
+        Ok(())
     }
     async fn sync_servers(&self, isolated: bool) -> Result<(), Failure> {
         let newcomer = &self.newcomer.name;

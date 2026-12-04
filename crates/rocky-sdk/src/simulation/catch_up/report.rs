@@ -153,7 +153,7 @@ pub(in crate::simulation) fn json_lines(measured: &Measured) -> Vec<serde_json::
     let counted = &measured.counted;
     let shape = &measured.shape;
     let mut lines = vec![serde_json::json!({
-        "type": "catch_up",
+        "kind": "catch_up",
         "seed": measured.seed,
         "shape": {
             "arrival": format!("{:?}", shape.arrival),
@@ -190,7 +190,7 @@ pub(in crate::simulation) fn json_lines(measured: &Measured) -> Vec<serde_json::
     ] {
         let exchanges = &stage.tallied.exchanges;
         lines.push(serde_json::json!({
-            "type": "stage",
+            "kind": "stage",
             "stage": name,
             "simulated_s": stage.simulated.as_secs_f64(),
             "wall_ms": clock.wall.as_secs_f64() * 1000.0,
@@ -208,7 +208,7 @@ pub(in crate::simulation) fn json_lines(measured: &Measured) -> Vec<serde_json::
         for phase in Phase::ALL {
             let counts = stage.tallied.phase(phase);
             lines.push(serde_json::json!({
-                "type": "phase",
+                "kind": "phase",
                 "stage": name,
                 "phase": phase.name(),
                 "exchanges": counts.exchanges,

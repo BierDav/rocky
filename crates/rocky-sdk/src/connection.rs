@@ -480,12 +480,18 @@ struct Reading {
     implicit: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DeferredBegin {
+    mode: &'static str,
+    survives_failure: bool,
+}
+
 pub(crate) struct State {
     options: ConnectionOptions,
     read_only: bool,
     node: Arc<Node>,
     opened: Option<SecureSql<TypedRows>>,
-    begin: Option<&'static str>,
+    begin: Option<DeferredBegin>,
     open: bool,
     reading: Option<Reading>,
     results: BTreeMap<u64, Pending>,
@@ -633,27 +639,40 @@ impl State {
         }
     }
     async fn begun(&mut self) -> Result<(), Failure> {
-        let Some(mode) = self.begin.take() else {
+        let Some(deferred) = self.begin.take() else {
             return Ok(());
         };
-        let begin = format!("BEGIN {mode}");
-        self.sql().await?.run(&begin, Vec::new()).await?;
+        let begin = format!("BEGIN {}", deferred.mode);
+        if let Err(error) = self.run_begin(&begin).await {
+            if deferred.survives_failure {
+                self.begin = Some(deferred);
+            }
+            return Err(error);
+        }
         if self.sql().await?.holds_a_line_without_its_node().await {
             self.sql().await?.run("ROLLBACK", Vec::new()).await?;
             self.rebind_line_node().await;
             if let Err(error) = self.begin_rebound(&begin).await {
-                self.begin = Some(mode);
+                self.begin = Some(DeferredBegin {
+                    survives_failure: true,
+                    ..deferred
+                });
                 return Err(error);
             }
         }
         self.open = true;
         Ok(())
     }
+    async fn run_begin(&mut self, begin: &str) -> Result<(), Failure> {
+        self.node
+            .check_fault(crate::database::fault::Stage::DeferredBegin)?;
+        self.sql().await?.run(begin, Vec::new()).await?;
+        Ok(())
+    }
     async fn begin_rebound(&mut self, begin: &str) -> Result<(), Failure> {
         self.node
             .check_fault(crate::database::fault::Stage::LineNodeRebound)?;
-        self.sql().await?.run(begin, Vec::new()).await?;
-        Ok(())
+        self.run_begin(begin).await
     }
     async fn rebind_line_node(&self) {
         Box::pin(self.node.signed(self.node.try_ensure_tip_node())).await;
@@ -694,7 +713,10 @@ impl State {
                     )
                     .into());
                 }
-                self.begin = Some(mode);
+                self.begin = Some(DeferredBegin {
+                    mode,
+                    survives_failure: false,
+                });
                 self.writes.clear();
                 return Ok(Pending::rows(Vec::new(), Vec::new()));
             }

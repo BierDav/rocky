@@ -13,6 +13,7 @@ pub(crate) enum Stage {
     SchemaFollow,
     TipsSettled,
     FollowWait,
+    DeferredBegin,
 }
 #[cfg(test)]
 pub(crate) static STOPS: std::sync::Mutex<Vec<(std::path::PathBuf, Stage)>> =

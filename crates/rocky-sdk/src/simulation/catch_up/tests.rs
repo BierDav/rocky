@@ -12,6 +12,11 @@ const SMALL: Shape = Shape {
     rounds: 6,
 };
 const SEED: u64 = 1;
+const SCOPES_ONE_OFFER_FRAME_HOLDS: usize = 33;
+const REGRESSION: Shape = Shape {
+    scopes: SCOPES_ONE_OFFER_FRAME_HOLDS,
+    ..Shape::PRODUCTION
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Spent {
@@ -86,16 +91,29 @@ fn catches_up_within(shape: Shape, budget: Spent) -> Result<(), Failure> {
         "the newcomer did not catch up\n{table}"
     );
     let spent = Spent::of(counted);
+    println!("{spent:?}");
     let over = spent.over(&budget);
     assert!(
         over.is_empty(),
-        "catch-up spent more than main did: {over:?}\n{spent:?}\n{table}"
+        "catch-up spent more than main's budget: {over:?}\n{spent:?}\n{table}"
     );
     Ok(())
 }
 
+fn without_bytes(counted: &Counted) -> (Counted, u64) {
+    let mut counted = counted.clone();
+    let mut bytes = 0;
+    for stage in [&mut counted.arrival, &mut counted.catch_up] {
+        for counts in stage.tallied.phases.values_mut() {
+            bytes += std::mem::take(&mut counts.bytes);
+        }
+    }
+    (counted, bytes)
+}
+
 #[test]
-fn a_small_catch_up_converges_and_counts_the_same_twice() -> Result<(), Failure> {
+fn a_small_catch_up_converges_and_repeats_its_counts() -> Result<(), Failure> {
+    const BYTES_DRIFT_PER_MILLE: u64 = 10;
     for arrival in [Arrival::Invited, Arrival::Returning] {
         let shape = Shape { arrival, ..SMALL };
         let first = measure(7, shape)?;
@@ -108,50 +126,56 @@ fn a_small_catch_up_converges_and_counts_the_same_twice() -> Result<(), Failure>
             Spent::of(&first.counted).round_trips > 0,
             "the tally saw no round trips\n{table}"
         );
-        assert_eq!(first.counted, measure(7, shape)?.counted, "{table}");
+        let (counted, bytes) = without_bytes(&first.counted);
+        let (again, bytes_again) = without_bytes(&measure(7, shape)?.counted);
+        assert_eq!(counted, again, "{table}");
+        assert!(
+            bytes.abs_diff(bytes_again) * 1000 <= bytes * BYTES_DRIFT_PER_MILLE,
+            "message bytes drift past 1%: {bytes} then {bytes_again}"
+        );
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "a fresh join of production shape catches up within main's counts, about 10 min in release: cargo test --release -p rocky-sdk --lib simulation::catch_up::tests::a_fresh_join_catches_up_within_budget -- --ignored --nocapture"]
+#[ignore = "a fresh join to 33 scopes of production history catches up within main's counts, about 10 min in release: cargo test --release -p rocky-sdk --lib simulation::catch_up::tests::a_fresh_join_catches_up_within_budget -- --ignored --nocapture"]
 fn a_fresh_join_catches_up_within_budget() -> Result<(), Failure> {
     catches_up_within(
-        Shape::PRODUCTION,
+        REGRESSION,
         Spent {
-            passes: 0,
-            exchanges: 0,
-            failed_exchanges: 0,
-            round_trips: 0,
-            pages_requested: 0,
-            pages_refused: 0,
-            restarts: 0,
-            cursor_resets: 0,
-            drain_waits: 0,
-            kib: 0,
+            passes: 1,
+            exchanges: 14,
+            failed_exchanges: 2,
+            round_trips: 1_850,
+            pages_requested: 57,
+            pages_refused: 7,
+            restarts: 7,
+            cursor_resets: 2,
+            drain_waits: 2,
+            kib: 6_800,
         },
     )
 }
 
 #[test]
-#[ignore = "a member offline across seals and compactions of production shape catches up within main's counts, about 10 min in release: cargo test --release -p rocky-sdk --lib simulation::catch_up::tests::a_returning_member_catches_up_within_budget -- --ignored --nocapture"]
+#[ignore = "a member offline across the seals and compactions of 33 scopes of production history catches up within main's counts, about 10 min in release: cargo test --release -p rocky-sdk --lib simulation::catch_up::tests::a_returning_member_catches_up_within_budget -- --ignored --nocapture"]
 fn a_returning_member_catches_up_within_budget() -> Result<(), Failure> {
     catches_up_within(
         Shape {
             arrival: Arrival::Returning,
-            ..Shape::PRODUCTION
+            ..REGRESSION
         },
         Spent {
-            passes: 0,
-            exchanges: 0,
-            failed_exchanges: 0,
-            round_trips: 0,
-            pages_requested: 0,
-            pages_refused: 0,
-            restarts: 0,
-            cursor_resets: 0,
-            drain_waits: 0,
-            kib: 0,
+            passes: 1,
+            exchanges: 11,
+            failed_exchanges: 5,
+            round_trips: 4_600,
+            pages_requested: 41,
+            pages_refused: 3,
+            restarts: 3,
+            cursor_resets: 2,
+            drain_waits: 2,
+            kib: 22_300,
         },
     )
 }

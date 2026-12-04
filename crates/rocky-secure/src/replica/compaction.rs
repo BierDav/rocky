@@ -1781,8 +1781,10 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         #[cfg(test)]
-        if let Some(keyed) = self.scope_compaction_hook.take() {
-            keyed();
+        match self.scope_compaction_hook.take() {
+            Some((0, keyed)) => keyed(),
+            Some((skip, keyed)) => self.scope_compaction_hook = Some((skip - 1, keyed)),
+            None => {}
         }
         self.require_device_credential(now()?)?;
         if self.scope_key(scope).is_err() {
@@ -2214,6 +2216,25 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((inner, undisturbed))
     }
+    async fn deferred_until_renewal<'a>(
+        &'a self,
+        mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
+        domain: Scope,
+    ) -> Result<CompactReport, Error> {
+        let finalized = inner.finalized(domain).await?;
+        inner = flush_guard(inner, &self.inner).await?;
+        inner.publish_revision().await?;
+        Ok(CompactReport {
+            finalized: finalized.last().map(|known| known.seal),
+            compacted: finalized
+                .iter()
+                .rev()
+                .find(|known| known.compacted)
+                .map(|known| known.seal),
+            waiting: Some(DEVICE_CREDENTIAL_EXPIRED.into()),
+            ..CompactReport::default()
+        })
+    }
     async fn compact_inner(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
@@ -2221,19 +2242,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.require_device_credential(credential_time)?;
         let (_, waiting) = inner.finalize_ready(domain, credential_time).await?;
         if !inner.device_credential_valid(now()?) {
-            let finalized = inner.finalized(domain).await?;
-            inner = flush_guard(inner, &self.inner).await?;
-            inner.publish_revision().await?;
-            return Ok(CompactReport {
-                finalized: finalized.last().map(|known| known.seal),
-                compacted: finalized
-                    .iter()
-                    .rev()
-                    .find(|known| known.compacted)
-                    .map(|known| known.seal),
-                waiting: Some(DEVICE_CREDENTIAL_EXPIRED.into()),
-                ..CompactReport::default()
-            });
+            return self.deferred_until_renewal(inner, domain).await;
         }
         let rederiving = inner
             .rederive_marked
@@ -2257,9 +2266,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.recompacted = None;
             let revocations = inner.revocation_digest()?;
             let undisturbed;
-            (inner, undisturbed) = self
+            (inner, undisturbed) = match self
                 .compact_to(inner, domain, &target, credential_time)
-                .await?;
+                .await
+            {
+                Ok(compacted) => compacted,
+                Err(error) => {
+                    let inner = self.inner.lock(crate::replica::Class::Background).await;
+                    if inner.device_credential_valid(now()?) {
+                        return Err(error);
+                    }
+                    return self.deferred_until_renewal(inner, domain).await;
+                }
+            };
             #[cfg(test)]
             crate::replica::compacted_to();
             let compacted = inner.recompaction(domain, target.0.seal, credential_time)?;

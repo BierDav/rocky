@@ -558,7 +558,7 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     seal_finalized_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
-    scope_compaction_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    scope_compaction_hook: Option<(usize, Box<dyn FnOnce() + Send + Sync>)>,
     #[cfg(test)]
     compaction_published_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]

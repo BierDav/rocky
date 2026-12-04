@@ -226,6 +226,7 @@ impl Node {
         let Some(pending) = self.replica.pending_schema().await? else {
             return Ok(false);
         };
+        self.check_fault(crate::database::fault::Stage::SchemaFollow)?;
         let Ok(record) = self.followable(&pending).await? else {
             return Ok(false);
         };

@@ -639,6 +639,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
     #[cfg(any(test, feature = "test-support"))]
+    pub async fn hide_tip_schema(&self, manifest: Commitment) {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.catalog.remove(&manifest);
+        inner.invalidate_context();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn reload_tip_schemas(&self) -> Result<(), Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .load_schemas()
+            .await
+    }
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn put_tip_schema_record(
         &self,
         manifest: Commitment,

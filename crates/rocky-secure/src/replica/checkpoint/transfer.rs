@@ -131,8 +131,7 @@ struct ExportSource {
     authority: u64,
     epoch: u64,
     version: u64,
-    writes: Arc<crate::sqlite::Writes>,
-    table: String,
+    writes: Arc<crate::sqlite::RowWrites>,
 }
 enum PageMetadata<'a> {
     Header(&'a Arc<crypto::CreationHeader>),
@@ -826,7 +825,7 @@ impl<A: RowApplication> Inner<A> {
     fn check_export_source(&self, source: &ExportSource) -> Result<(), Error> {
         if self.authority != source.authority
             || self.context_epoch.load(Ordering::Relaxed) != source.epoch
-            || source.writes.table_count(&source.table) != source.version
+            || source.writes.count() != source.version
         {
             return Err(Error::Application(Box::new(
                 crate::network::CheckpointSourceChanged,
@@ -1217,23 +1216,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             },
         };
-        let table = "secure_checkpoints";
-        let table = inner
-            .conn
-            .names()
-            .physical(table)
-            .unwrap_or(table)
-            .to_owned();
-        let writes = inner
-            .conn
-            .connection()
-            .watch_writes([(table.clone(), true)])?;
+        let names = inner.conn.names();
+        let rows = ["secure_checkpoints", "secure_checkpoint_pages"]
+            .map(|table| (names.physical(table).unwrap_or(table).to_owned(), 0, id));
+        let writes = inner.conn.connection().watch_integer_rows(rows)?;
         let source = ExportSource {
             authority: inner.authority,
             epoch: inner.context_epoch.load(Ordering::Relaxed),
-            version: writes.table_count(&table),
+            version: writes.count(),
             writes,
-            table,
         };
         if after.is_none() {
             for chunk in signed.statement.frontier.chunks(EXPORT_LOGS) {
@@ -1458,7 +1449,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if let Some(changed) = inner.checkpoint_export_change.take() {
                 inner
                     .conn
-                    .execute("UPDATE secure_checkpoints SET signed=signed", ())
+                    .execute(
+                        "UPDATE secure_checkpoints SET signed=signed WHERE scope=?",
+                        [id],
+                    )
                     .await?;
                 inner.note_commit().await;
                 let _ = changed.send(());
@@ -1573,6 +1567,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner
             .authorize_checkpoint_peer(peer, credentials, scope, checkpoint)
             .await?;
+        if inner.scope_key(scope)? != (generation, key) {
+            return Err(Error::Application(Box::new(
+                crate::network::CheckpointSourceChanged,
+            )));
+        }
         drop(inner);
         Ok(page)
     }

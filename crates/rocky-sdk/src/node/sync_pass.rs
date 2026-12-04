@@ -152,7 +152,9 @@ impl Node {
         let initial = self.initial_repair(&dialed, &settings).await?;
         let targets = self.select_targets(dialed, &initial, automatic, retry_only, report);
         if targets.is_empty() {
-            self.follow_schema().await?;
+            if self.follow_schema().await? {
+                self.settle_tips().await?;
+            }
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
@@ -167,11 +169,17 @@ impl Node {
         let imports_at_start = *imports.borrow();
         let progress = self.reconcile_targets(&pass, targets).await;
         let catalog_changed = self.acquire_schemas(transport).await;
-        let schema_changed = self.follow_schema().await?;
-        let (progress, catalog_changed) = (progress?, catalog_changed?);
-        self.finalize_seals().await;
-        self.close_migrations().await?;
-        self.base_removal().await?;
+        let schema_changed = self.follow_schema().await;
+        let settled = if matches!(schema_changed, Ok(true))
+            || (progress.is_ok() && catalog_changed.is_ok() && schema_changed.is_ok())
+        {
+            self.settle_tips().await
+        } else {
+            Ok(())
+        };
+        let (progress, catalog_changed, schema_changed) =
+            (progress?, catalog_changed?, schema_changed?);
+        settled?;
         Ok(self.settle_attempts(
             progress.attempts,
             || *imports.borrow() != imports_at_start,
@@ -214,6 +222,11 @@ impl Node {
                 .unwrap_or_else(PoisonError::into_inner)
                 .retry
                 .ready()
+    }
+    async fn settle_tips(&self) -> Result<(), Failure> {
+        self.finalize_seals().await;
+        self.close_migrations().await?;
+        self.base_removal().await
     }
     fn unchanged_outcome(&self) -> PassOutcome {
         PassOutcome::new(

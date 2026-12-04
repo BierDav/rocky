@@ -746,7 +746,15 @@ impl NativeSession {
                             after,
                             quota,
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|error| {
+                            tracing::debug!(
+                                scope = %rocky_core::scope_label(&scope),
+                                checkpoint = %rocky_core::CheckpointId::from(checkpoint),
+                                reason = %error,
+                                "checkpoint page refused"
+                            );
+                        })?;
                     after = page.next;
                     let last = after.is_none() || index + 1 == window || self.budget_low(quota);
                     self.send(CheckpointMessage::CheckpointRows {

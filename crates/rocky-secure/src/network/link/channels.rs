@@ -130,6 +130,8 @@ struct State {
     flushed_reconcile: Option<u64>,
     slots: BTreeMap<(bool, u16), Slot>,
     deferred: Vec<Frame>,
+    #[cfg(any(test, feature = "qualification"))]
+    session_bytes: Option<usize>,
     #[cfg(test)]
     after_end_queued: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -611,6 +613,13 @@ impl Handle {
             let _ = released.await;
         }
     }
+    #[cfg(any(test, feature = "qualification"))]
+    pub fn limit_session_bytes(&self, bytes: Option<usize>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_bytes = bytes;
+    }
     pub fn retired_frames(&self) -> u64 {
         self.state
             .lock()
@@ -768,6 +777,16 @@ impl Handle {
         .await
         .map_err(|_| timed_out("link channel quota timeout"))??;
         let session = self.session(key, generation, receive, incoming)?;
+        #[cfg(any(test, feature = "qualification"))]
+        let session = match self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_bytes
+        {
+            Some(bytes) => session.with_budget(bytes),
+            None => session,
+        };
         let packet = match publication {
             Some(bytes) => Packet::Publication { generation, bytes },
             None => Packet::Open { generation },

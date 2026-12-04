@@ -36,10 +36,17 @@ impl std::error::Error for Learned {}
 struct Unfinished;
 impl std::fmt::Display for Unfinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("bootstrap exceeded its session budget; it continues on the next sync")
+        f.write_str("sync exceeded its session budget; it continues on the next sync")
     }
 }
 impl std::error::Error for Unfinished {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Remaining {
+    Nothing,
+    FailedScopes,
+    SessionBudget,
+}
 
 fn counts_against_import(error: &Failure) -> bool {
     if error.is::<Unfinished>() || error.is::<Learned>() {
@@ -165,7 +172,7 @@ pub(crate) async fn reconcile(
     scopes: &[ResourceScope],
     progress: impl Fn(bool),
     first: Option<NativeSession>,
-) -> Result<(bool, Transfer), Failure> {
+) -> Result<(Remaining, Transfer), Failure> {
     let mut transfer = Transfer::default();
     let rows_result = Box::pin(rows(
         replica,
@@ -176,13 +183,17 @@ pub(crate) async fn reconcile(
         first,
     ))
     .await;
-    if let Err(error) = rows_result {
-        upstream
-            .observations
-            .record_partial(upstream.peer.to_hex(), transfer);
-        return Err(error);
-    }
-    Ok((!transfer.failed.is_empty(), transfer))
+    let remaining = match rows_result {
+        Err(error) => {
+            upstream
+                .observations
+                .record_partial(upstream.peer.to_hex(), transfer);
+            return Err(error);
+        }
+        Ok(_) if !transfer.failed.is_empty() => Remaining::FailedScopes,
+        Ok(remaining) => remaining,
+    };
+    Ok((remaining, transfer))
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -482,7 +493,7 @@ async fn rows(
     progress: impl Fn(bool),
     transfer: &mut Transfer,
     mut first: Option<NativeSession>,
-) -> Result<(), Failure> {
+) -> Result<Remaining, Failure> {
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut planning = match first.take() {
         Some(session) => session,
@@ -499,7 +510,7 @@ async fn rows(
             .await?
     {
         planning.close().await?;
-        return Err(Box::new(Unfinished));
+        return Ok(Remaining::SessionBudget);
     }
     let awaiting = awaiting_listed_checkpoint(replica, scopes).await?;
     if !replica.tip_statements(None, 1).await?.is_empty() {
@@ -511,7 +522,7 @@ async fn rows(
             .collect();
         if planning.sync_held_changes(replica, &ordered, QUOTA).await? {
             planning.close().await?;
-            return Err(Box::new(Unfinished));
+            return Ok(Remaining::SessionBudget);
         }
     }
     let mut exchange = planning.changed_scopes(replica, scopes).await?;
@@ -590,6 +601,7 @@ async fn rows(
         };
         pending.push(run_node(index, node_scopes));
     }
+    let mut remaining = Remaining::Nothing;
     while let Some((index, ok, done)) = pending.next().await {
         for (scope, moved, result) in done {
             transfer.extend(moved);
@@ -597,7 +609,11 @@ async fn rows(
                 if error.is::<Learned>() {
                     return Err(error);
                 }
-                transfer.request_failed(scope, &error);
+                if error.is::<Unfinished>() {
+                    remaining = Remaining::SessionBudget;
+                } else {
+                    transfer.request_failed(scope, &error);
+                }
                 progress(false);
             }
         }
@@ -619,7 +635,7 @@ async fn rows(
         };
         if !linked.rebootstrap_scopes_at_seals(replica, scopes).await? {
             linked.close().await?;
-            return Err(Box::new(Unfinished));
+            return Ok(Remaining::SessionBudget);
         }
         planning = Some(linked);
     }
@@ -633,7 +649,7 @@ async fn rows(
     } else if let Some(planning) = planning {
         planning.close().await?;
     }
-    Ok(())
+    Ok(remaining)
 }
 async fn awaiting_listed_checkpoint(
     replica: &EncryptedReplica<TypedRows>,
@@ -796,7 +812,7 @@ async fn rows_scope(
         }
         session.close().await?;
     }
-    Err("sync exceeded its session budget; it continues on the next sync".into())
+    Err(Box::new(Unfinished))
 }
 
 struct DependencySchedule<T> {

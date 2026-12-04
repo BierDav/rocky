@@ -647,7 +647,7 @@ impl Node {
             match result {
                 Ok(exchanged) => {
                     connected += 1;
-                    retry |= exchanged.work == PeerWork::Owed;
+                    retry |= exchanged.work != PeerWork::Done;
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -702,6 +702,15 @@ impl Node {
                     state.repair_all();
                 }
                 state.retry.failed();
+            }
+            Ok(Exchanged {
+                work: PeerWork::Continues,
+                ..
+            }) => {
+                if !state.pending.pending() {
+                    state.repair_all();
+                }
+                state.retry.soon();
             }
             Err(_) if imported_since_start => {
                 state.repair_all();

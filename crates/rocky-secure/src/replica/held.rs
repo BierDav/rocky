@@ -16,6 +16,48 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_held_resolved(id BLOB PRIMARY KEY,authority BLOB NOT NULL) WITHOUT ROWID",
 ];
 const MAX_VOID_HEADERS: usize = 64;
+const HELD_WALKS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldWalk {
+    Pulling(Option<Hash>),
+    Pushing(Option<Hash>),
+}
+#[derive(Default)]
+pub(crate) struct HeldWalks(BTreeMap<(PublicKey, ResourceScope), HeldWalk>);
+impl<A> EncryptedReplica<A> {
+    pub(crate) fn held_walk(&self, peer: PublicKey, scope: ResourceScope) -> HeldWalk {
+        self.held_walks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .get(&(peer, scope))
+            .copied()
+            .unwrap_or(HeldWalk::Pulling(None))
+    }
+    pub(crate) fn keep_held_walk(
+        &self,
+        peer: PublicKey,
+        scope: ResourceScope,
+        walk: Option<HeldWalk>,
+    ) {
+        let mut walks = self
+            .held_walks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match walk {
+            Some(walk) => {
+                walks.0.insert((peer, scope), walk);
+                while walks.0.len() > HELD_WALKS {
+                    walks.0.pop_first();
+                }
+            }
+            None => {
+                walks.0.remove(&(peer, scope));
+            }
+        }
+    }
+}
 const VOID_LABEL: &str = "rocky.void.v1";
 type VoidedHeader = (Hash, Header<Extensions>, Vec<u8>);
 type UnsignedLogs = BTreeMap<(Vec<u8>, Vec<u8>), Vec<(i64, Vec<u8>)>>;

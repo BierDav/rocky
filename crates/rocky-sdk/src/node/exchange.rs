@@ -5,11 +5,48 @@ use rocky_secure::network::{NativeSession, link::channels::Reconcile};
 pub(super) enum PeerWork {
     Done,
     Owed,
+    Continues,
 }
 
 pub(super) struct Exchanged {
     pub(super) work: PeerWork,
     pub(super) transfer: sync::Transfer,
+}
+
+const SPAN_ERROR_BYTES: usize = 256;
+
+fn bounded_span_text(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SPAN_ERROR_BYTES)]
+}
+
+fn exchange_span(peer: PublicKey) -> tracing::Span {
+    let mut node = peer.to_hex();
+    node.truncate(12);
+    tracing::info_span!(
+        "exchange",
+        peer = node,
+        outcome = tracing::field::Empty,
+        error_kind = tracing::field::Empty,
+        error = tracing::field::Empty,
+    )
+}
+
+fn record_exchange_outcome(
+    span: &tracing::Span,
+    result: &Result<Exchanged, Failure>,
+    stage: &crate::AttemptStage,
+) {
+    match result {
+        Ok(_) => {
+            span.record("outcome", "ok");
+        }
+        Err(error) => {
+            let failure = crate::status::failure(error, stage);
+            span.record("outcome", "error");
+            span.record("error_kind", failure.kind.label());
+            span.record("error", bounded_span_text(&failure.detail));
+        }
+    }
 }
 
 enum Bootstrap {
@@ -27,15 +64,13 @@ impl Node {
         automatic: bool,
         attempt: &mut crate::status::Attempt,
     ) -> Result<Exchanged, Failure> {
-        let mut node = peer.to_hex();
-        node.truncate(12);
-        let span = tracing::info_span!("exchange", peer = node, outcome = tracing::field::Empty);
+        let span = exchange_span(peer);
         let result = tracing::Instrument::instrument(
             self.exchange_inner(transport, peer, contact, automatic, attempt),
             span.clone(),
         )
         .await;
-        span.record("outcome", if result.is_ok() { "ok" } else { "error" });
+        record_exchange_outcome(&span, &result, &attempt.current_stage());
         result
     }
     async fn exchange_inner(
@@ -55,6 +90,14 @@ impl Node {
         let link = self
             .request_link(transport, peer, contact, automatic)
             .await?;
+        #[cfg(test)]
+        link.limit_session_bytes(
+            *service
+                .live
+                .session_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let repair_generation = self
             .retries
             .lock()
@@ -90,7 +133,7 @@ impl Node {
         let first = match self.deliver(&upstream).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                abandon(reconcile, &upstream).await;
+                abandon(reconcile).await;
                 return Err(error);
             }
         };
@@ -125,27 +168,23 @@ impl Node {
         )
         .await;
         drop(import_slot);
-        let (retry, rows) = match reconciled {
+        let (remaining, rows) = match reconciled {
             Err(error) => {
                 self.observations.record_partial(peer.to_hex(), transfer);
-                abandon(reconcile, &upstream).await;
+                abandon(reconcile).await;
                 return Err(error);
             }
             Ok(reconciled) => reconciled,
         };
         transfer.extend(rows);
-        let closed = match reconcile.close().await {
-            Ok(()) => upstream.link.drain().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = closed {
+        if let Err(error) = reconcile.close().await {
             self.observations.record_partial(peer.to_hex(), transfer);
             return Err(error.into());
         }
-        let work = if retry {
-            PeerWork::Owed
-        } else {
-            bootstrap_work
+        let work = match (remaining, bootstrap_work) {
+            (sync::Remaining::FailedScopes, _) | (_, PeerWork::Owed) => PeerWork::Owed,
+            (sync::Remaining::SessionBudget, _) => PeerWork::Continues,
+            (sync::Remaining::Nothing, work) => work,
         };
         if work == PeerWork::Done {
             service
@@ -262,7 +301,88 @@ impl Node {
     }
 }
 
-async fn abandon(reconcile: Reconcile, upstream: &Upstream<'_>) {
-    let _ = reconcile.close().await;
-    let _ = upstream.link.drain().await;
+async fn abandon(reconcile: Reconcile) {
+    if let Err(error) = reconcile.close().await {
+        tracing::debug!(%error, "an abandoned reconcile did not flush its finish marker");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Recorded(Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>);
+    struct Fields<'a>(&'a mut BTreeMap<String, String>);
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().into(), value.into());
+        }
+    }
+    impl<S> tracing_subscriber::Layer<S> for Recorded
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BTreeMap::new();
+            fields.insert("name".into(), attributes.metadata().name().into());
+            attributes.record(&mut Fields(&mut fields));
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(fields);
+        }
+        fn on_record(
+            &self,
+            _: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(fields) = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_mut()
+            {
+                values.record(&mut Fields(fields));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_exchange_span_names_the_error_kind_and_its_bounded_text() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let recorded = Recorded::default();
+        let unreachable = format!("peer unreachable: {}", "é".repeat(SPAN_ERROR_BYTES));
+        let failed: Result<Exchanged, Failure> = Err(ServiceError::dial_failed(unreachable.into()));
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(recorded.clone()),
+            || {
+                let span = exchange_span(PrivateKey::new().public_key());
+                record_exchange_outcome(&span, &failed, &crate::AttemptStage::Dial);
+            },
+        );
+        let spans = recorded.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let [span] = spans.as_slice() else {
+            panic!("one exchange span: {spans:?}");
+        };
+        assert_eq!(span.get("name").map(String::as_str), Some("exchange"));
+        assert_eq!(span.get("outcome").map(String::as_str), Some("error"));
+        assert_eq!(
+            span.get("error_kind").map(String::as_str),
+            Some("transport"),
+            "{span:?}"
+        );
+        let error = span.get("error").map(String::as_str).unwrap_or_default();
+        assert!(error.starts_with("peer unreachable"), "{span:?}");
+        assert!(error.len() <= SPAN_ERROR_BYTES, "{span:?}");
+    }
 }

@@ -17,6 +17,10 @@ impl Options {
     }
 }
 
+pub(super) fn lingering(_shared: &Shared, io: Box<dyn SessionStream>) -> Stream {
+    Stream::new(io)
+}
+
 pub(super) struct Dialer;
 impl Dialer {
     pub(super) async fn open(&self, address: &str) -> Result<Box<dyn SessionStream>, Failure> {

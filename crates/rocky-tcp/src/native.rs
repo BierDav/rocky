@@ -1,6 +1,11 @@
 use super::*;
 use rocky_core::net::{SessionStream, scheme};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::OwnedSemaphorePermit,
 };
@@ -252,7 +257,10 @@ pub(super) async fn admit(
         Admitted::Stream(inbox, protocol) => {
             if inbox
                 .sender
-                .try_send(Incoming::Stream(protocol, Stream::new(stream)))
+                .try_send(Incoming::Stream(
+                    protocol,
+                    lingering(&shared, Box::new(stream)),
+                ))
                 .is_err()
             {
                 shared.refused.fetch_add(1, Ordering::Relaxed);
@@ -269,5 +277,96 @@ async fn close_within_grace(stream: &mut (impl SessionStream + ?Sized)) {
 async fn close_refused(shared: &Shared, stream: &mut (impl SessionStream + ?Sized)) {
     if let Ok(_closing) = shared.closing_refusals.clone().try_acquire_owned() {
         close_within_grace(stream).await;
+    }
+}
+
+pub(super) fn lingering(shared: &Shared, io: Box<dyn SessionStream>) -> Stream {
+    Stream::new(Lingering {
+        io,
+        shut: false,
+        settled: false,
+        budget: shared.lingering.clone(),
+    })
+}
+
+struct Lingering {
+    io: Box<dyn SessionStream>,
+    shut: bool,
+    settled: bool,
+    budget: Arc<Semaphore>,
+}
+impl Lingering {
+    fn settle_on_failure<T>(&mut self, polled: &Poll<std::io::Result<T>>) {
+        if matches!(polled, Poll::Ready(Err(_))) {
+            self.settled = true;
+        }
+    }
+}
+impl AsyncRead for Lingering {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.io).poll_read(cx, buf);
+        let peer_ended = buf.remaining() > 0 && buf.filled().len() == before;
+        if matches!(polled, Poll::Ready(Ok(()))) && peer_ended {
+            self.settled = true;
+        }
+        self.settle_on_failure(&polled);
+        polled
+    }
+}
+impl AsyncWrite for Lingering {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.settle_on_failure(&polled);
+        polled
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut self.io).poll_flush(cx);
+        self.settle_on_failure(&polled);
+        polled
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut self.io).poll_shutdown(cx);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            self.shut = true;
+        }
+        self.settle_on_failure(&polled);
+        polled
+    }
+}
+impl Drop for Lingering {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let (Some(home), Ok(permit)) = (
+            rocky_platform::task::Home::current(),
+            self.budget.clone().try_acquire_owned(),
+        ) else {
+            return;
+        };
+        let mut io = std::mem::replace(
+            &mut self.io,
+            Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink())),
+        );
+        let shut = self.shut;
+        home.spawn(async move {
+            let _permit = permit;
+            let _ = rocky_platform::time::timeout(framing::CLOSE_GRACE, async {
+                if !shut {
+                    io.shutdown().await?;
+                }
+                framing::drain(&mut io).await
+            })
+            .await;
+        });
     }
 }

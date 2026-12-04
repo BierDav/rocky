@@ -97,7 +97,7 @@ impl<A: RowApplication> Inner<A> {
         stage: &SchemaStage,
         frames: &[EncryptedFrame],
     ) -> Result<(), Error> {
-        let author = self.signing_author()?;
+        let author = self.signing_author().await?;
         let opening = stage
             .statements
             .iter()

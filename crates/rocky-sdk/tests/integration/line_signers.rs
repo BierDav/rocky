@@ -168,3 +168,125 @@ async fn siblings_that_lose_more_seal_races_than_membership_places_keep_writing(
     }
     Ok(())
 }
+
+fn versioned_schema(version: u32) -> rocky_sdk::Schema {
+    let mut items = common::items();
+    if version > 1 {
+        items = items.column(rocky_sdk::Column::new("note", rocky_sdk::Affinity::Text));
+    }
+    common::build(common::shopping(version).table(items))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_admin_seals_and_publishes_new_schema_without_costing_the_owner_its_node_author()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let hub = Arc::new(Hub::default());
+    let root_key = Arc::new(rocky_sdk::RootKey::generate());
+    let owner_identity: Arc<dyn IdentityProvider> = Arc::new(root_key.identity());
+    let admin_identity: Arc<dyn IdentityProvider> = Arc::new(IdentityKey::generate());
+    let owner_dir = path.join("owner");
+    let admin_dir = path.join("admin");
+    let v1 = versioned_schema(1);
+    let v2 = versioned_schema(2);
+
+    let owner = Device::new(
+        common::configuration(
+            &owner_dir,
+            &v1,
+            None,
+            Some(owner_identity.clone()),
+            Some(Network::Owned(hub.connector("owner"))),
+        )
+        .create_with_root(root_key.clone(), owner_identity.clone())
+        .await?,
+    )?;
+    let admin = Device::new(
+        common::configuration(
+            &admin_dir,
+            &v1,
+            None,
+            Some(admin_identity.clone()),
+            Some(Network::Owned(hub.connector("admin"))),
+        )
+        .fixture_person()
+        .join(&owner.invite_as(rocky_sdk::Access::Full).await)
+        .await?,
+    )?;
+    introduce(&owner, &admin).await;
+    owner
+        .database
+        .make_admin(
+            rocky_sdk::PersonId::new(admin_identity.public_key()?),
+            root_key,
+        )
+        .await?;
+    admin.database.renew().await?;
+    for device in [&admin, &owner, &admin] {
+        device.sync().await.expect("initial sync");
+    }
+
+    owner.add(1, "owner v1").await;
+    admin.add(2, "admin v1").await;
+    for device in [&owner, &admin, &owner] {
+        device.sync().await.expect("v1 sync");
+    }
+
+    snap::ok(admin.database.seal()).await;
+    for device in [&admin, &owner] {
+        device.sync().await.expect("post-seal sync");
+    }
+
+    admin.close().await;
+    let admin = Device::new(
+        common::configuration(
+            &admin_dir,
+            &v2,
+            None,
+            Some(admin_identity.clone()),
+            Some(Network::Owned(hub.connector("admin"))),
+        )
+        .open()
+        .await?,
+    )?;
+    for device in [&admin, &owner, &admin] {
+        device.sync().await.expect("v2 sync while owner on v1");
+    }
+
+    owner.close().await;
+    let owner = Device::new(
+        common::configuration(
+            &owner_dir,
+            &v2,
+            None,
+            Some(owner_identity.clone()),
+            Some(Network::Owned(hub.connector("owner"))),
+        )
+        .open()
+        .await?,
+    )?;
+    for device in [&owner, &admin, &owner] {
+        device.sync().await.expect("v2 sync after owner reopen");
+    }
+
+    let owner_blockers = owner.database.status().await?.blockers();
+    assert!(
+        line_node(&owner_blockers).is_none(),
+        "owner lost its node author after second admin sealed and published v2: {owner_blockers:?}"
+    );
+    owner.add(3, "owner v2").await;
+    admin.add(4, "admin v2").await;
+    for device in [&owner, &admin, &owner] {
+        device.sync().await.expect("final v2 sync");
+    }
+
+    for device in [&owner, &admin] {
+        let mut titles = device.titles().await;
+        titles.sort();
+        assert_eq!(titles, vec!["admin v1", "admin v2", "owner v1", "owner v2"]);
+    }
+    owner.close().await;
+    admin.close().await;
+    Ok(())
+}

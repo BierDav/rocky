@@ -2984,18 +2984,29 @@ impl Settings {
                 .identities
                 .iter()
                 .map(|identity| ReadBound::of(registry, &domain, Some(identity)))
-                .chain(signed.statement.nodes.iter().map(|node| {
-                    ReadBound::of(
-                        registry,
-                        &domain,
-                        self.revocations
-                            .certificates()
-                            .find(|certificate| {
-                                rocky_credentials::PeerId::of(certificate.capability.subject)
-                                    == *node
-                            })
-                            .map(|certificate| &certificate.issuer),
-                    )
+                .chain(signed.statement.nodes.iter().flat_map(|node| {
+                    let matching: Vec<_> = self
+                        .revocations
+                        .certificates()
+                        .filter(|certificate| {
+                            rocky_credentials::PeerId::of(certificate.capability.subject) == *node
+                                && (!signed.is_identity_unlink()
+                                    || certificate.issuer == signed.statement.issuer)
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        return vec![ReadBound::of(registry, &domain, None)];
+                    }
+                    matching
+                        .into_iter()
+                        .filter(|certificate| {
+                            !(signed.statement.mode == rocky_credentials::RevocationMode::Lost
+                                && certificate.is_line_signer().unwrap_or(false))
+                        })
+                        .map(|certificate| {
+                            ReadBound::of(registry, &domain, Some(&certificate.issuer))
+                        })
+                        .collect()
                 }))
                 .collect();
             for (name, epochs) in &self.keys {

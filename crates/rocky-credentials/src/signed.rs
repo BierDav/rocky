@@ -544,6 +544,9 @@ impl SignedCapability {
             .sequence
             .map(|sequence| (sequence, extended.previous)))
     }
+    pub fn is_line_signer(&self) -> Result<bool, Error> {
+        Ok(self.capability.extended()?.line_signer)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

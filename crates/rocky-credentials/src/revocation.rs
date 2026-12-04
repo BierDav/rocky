@@ -188,6 +188,9 @@ impl SignedRevocation {
     fn identity_unlink(&self) -> bool {
         self.attestation.certificate().is_none() && Self::unlink_shape(&self.statement, &self.chain)
     }
+    pub fn is_identity_unlink(&self) -> bool {
+        self.identity_unlink()
+    }
     pub fn verify_historic(&self, publisher: PublicKey, app: AppId) -> Result<Commitment, Error> {
         let statement = &self.statement;
         if let Some(database) = self.database {

@@ -141,11 +141,15 @@ impl Readiness {
 
 impl<A: RowApplication> Inner<A> {
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
-        let custody = self
-            .custody_scopes(now()?)?
-            .into_iter()
-            .filter(|scope| scope.domain == domain)
-            .collect();
+        let time = now()?;
+        let custody = if self.device_credential_valid(time) {
+            self.custody_scopes(time)?
+                .into_iter()
+                .filter(|scope| scope.domain == domain)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let graph_sizes = self.graphs.get(&domain).map(|graph| {
             [
                 graph.seals().len(),
@@ -176,6 +180,9 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn derive_readiness(&self, domain: Scope) -> Result<DomainReadiness, Error> {
         let mut readiness = DomainReadiness::default();
+        if !self.device_credential_valid(now()?) {
+            return Ok(readiness);
+        }
         if self.graphs.contains_key(&domain) {
             for (scope, id) in self.domain_scopes(domain).await? {
                 if let Some(staging) = self.staging(id).await?
@@ -391,22 +398,30 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(blockers)
     }
-    pub(super) fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
-        let unrecorded = match &self.node_author {
-            None => ClearsBy::LocalWork,
-            Some(author)
-                if self
-                    .verified_chain(&author.credentials, &self.config.revocations, now()?)
-                    .is_ok() =>
-            {
-                return Ok(Vec::new());
-            }
-            Some(_) => ClearsBy::Application,
+    pub(super) async fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
+        let time = now()?;
+        let device_valid = self.device_credential_valid(time);
+        let stage_has_another_writer = self.stage_has_another_writer().await?;
+        if device_valid
+            && !stage_has_another_writer
+            && let Some(author) = &self.node_author
+            && self.valid_node_credential(&author.credentials, author.key.public_key(), time)
+        {
+            return Ok(Vec::new());
+        }
+        let can_mint = (self.needs_line_node(time)
+            || (device_valid && self.workspace.followed.is_none() && self.node_author.is_none()))
+            && !stage_has_another_writer
+            && !self.publication_in_flight().await?;
+        let (failure, clears_by) = if can_mint {
+            let failure = self.line_node_failure.clone();
+            let clears_by = failure
+                .as_ref()
+                .map_or(ClearsBy::LocalWork, LineNodeFailure::clears_by);
+            (failure, clears_by)
+        } else {
+            (None, ClearsBy::Application)
         };
-        let failure = self.line_node_failure.clone();
-        let clears_by = failure
-            .as_ref()
-            .map_or(unrecorded, LineNodeFailure::clears_by);
         let domain = match (&self.workspace.followed, &self.workspace.typed) {
             (Some((domain, _)), _) => *domain,
             (None, Some(typed)) => typed.domain,
@@ -418,14 +433,14 @@ impl<A: RowApplication> Inner<A> {
             clears_by,
         )])
     }
-    pub(super) fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
+    pub(super) async fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
         match &self.node_author {
             Some(author) => Ok(author),
-            None => Err(self.missing_line_node()),
+            None => Err(self.missing_line_node().await),
         }
     }
-    pub(super) fn missing_line_node(&self) -> Error {
-        match self.line_node_blockers() {
+    pub(super) async fn missing_line_node(&self) -> Error {
+        match self.line_node_blockers().await {
             Ok(blockers) if blockers.is_empty() => denied("this device follows no tip to write on"),
             Ok(blockers) => Error::Blocked(blockers),
             Err(error) => error,
@@ -556,7 +571,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     async fn finalization_blocker(&self, domain: Scope) -> Result<Option<Blocker>, Error> {
-        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
+        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain)
+            || !self.device_credential_valid(now()?)
+        {
             return Ok(None);
         }
         Ok(self.finalization_waits(domain).await?.map(|reason| {
@@ -768,7 +785,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
     async fn state_listing(&self) -> Result<Vec<Blocker>, Error> {
-        let mut blockers = self.line_node_blockers()?;
+        let mut blockers = self.line_node_blockers().await?;
         blockers.extend(self.scope_state_blockers().await?);
         blockers.extend(self.lane_blockers().await?);
         Ok(blockers)

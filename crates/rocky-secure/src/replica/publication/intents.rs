@@ -110,6 +110,43 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(true)
     }
+    pub(in crate::replica) async fn publication_in_flight(&self) -> Result<bool, Error> {
+        Ok(!rows(
+            &self.conn,
+            "SELECT 1 FROM secure_publication_cursors WHERE next>0 LIMIT 1",
+        )
+        .await?
+        .is_empty())
+    }
+    pub(in crate::replica) async fn staged_publication_writers(
+        &self,
+    ) -> Result<BTreeSet<PublicKey>, Error> {
+        rows(
+            &self.conn,
+            "SELECT DISTINCT operation.author FROM secure_publication_unsent unsent CROSS JOIN secure_operations operation ON operation.hash=unsent.hash",
+        )
+        .await?
+        .into_iter()
+        .map(|record| match record.as_slice() {
+            [SqlValue::Blob(author)] => <[u8; 32]>::try_from(author.as_slice())
+                .ok()
+                .and_then(|bytes| PublicKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| Error::Corrupt("staged publication writer".into())),
+            _ => Err(Error::Corrupt("staged publication writer".into())),
+        })
+        .collect()
+    }
+    pub(in crate::replica) async fn stage_has_another_writer(&self) -> Result<bool, Error> {
+        let Some(author) = &self.node_author else {
+            return Ok(false);
+        };
+        let signer = author.key.public_key();
+        Ok(self
+            .staged_publication_writers()
+            .await?
+            .iter()
+            .any(|writer| *writer != signer))
+    }
     pub(in crate::replica) async fn publication_cursor(
         &self,
         publication: Commitment,
@@ -139,6 +176,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         let time = now()?;
         self.local_grants(time)?;
+        if self.stage_has_another_writer().await? {
+            return Err(self.missing_line_node().await);
+        }
         for position in start..end {
             let records = collect_rows(
                 self.conn
@@ -227,7 +267,7 @@ impl<A: RowApplication> Inner<A> {
         let frames = self.publication_frames(&publication, total).await?;
         self.record_publication(publication, total, &frames, Some(stage))
             .await?;
-        self.signing_author()?;
+        self.signing_author().await?;
         let time = now()?;
         for position in 0..total {
             let handle = bundle_handle(&publication, position);

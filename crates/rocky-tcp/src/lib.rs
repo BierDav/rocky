@@ -311,16 +311,18 @@ impl Transport for Port {
                         .await?;
                     framing::write(&mut stream, request).await?;
                     let reply = framing::read(&mut stream).await?;
-                    let _ = rocky_platform::time::timeout(
-                        framing::CLOSE_GRACE,
-                        framing::close(&mut stream),
-                    )
-                    .await;
-                    Ok::<_, Failure>(reply)
+                    Ok::<_, Failure>((stream, reply))
                 })
                 .await;
                 match result {
-                    Ok(Ok(reply)) => return Ok(reply),
+                    Ok(Ok((mut stream, reply))) => {
+                        let _ = rocky_platform::time::timeout(
+                            framing::CLOSE_GRACE,
+                            framing::close(&mut stream),
+                        )
+                        .await;
+                        return Ok(reply);
+                    }
                     Ok(Err(error)) => failure = error,
                     Err(error) => failure = error.into(),
                 }

@@ -94,7 +94,6 @@ struct LostRace {
     common: EncryptedFrame,
     winner_write: EncryptedFrame,
     loser_write: EncryptedFrame,
-    lost: TipId,
     won: TipId,
 }
 
@@ -152,7 +151,6 @@ async fn lose_a_plain_continue_race() -> LostRace {
         common,
         winner_write,
         loser_write,
-        lost,
         won,
     }
 }

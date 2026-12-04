@@ -1074,6 +1074,12 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             self.line_nodes.insert(bound_root, author.clone());
         }
+        let time = now()?;
+        if selected.as_ref().is_some_and(|author| {
+            self.valid_node_credential(&author.credentials, author.key.public_key(), time)
+        }) {
+            self.line_node_failure = None;
+        }
         self.node_author = selected;
         Ok(())
     }
@@ -1153,11 +1159,12 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(true),
             Some([SqlValue::Blob(bytes)]) => {
                 let previous: TipId = decode(bytes)?;
+                let graph = self.graph_for(scope)?;
                 Ok(previous == target
-                    || self
-                        .graph_for(scope)?
-                        .succeeds(previous, target)
-                        .unwrap_or(false))
+                    || graph.succeeds(previous, target).unwrap_or(false)
+                    || graph
+                        .rejoins_after_a_lost_continue_race(previous, target)
+                        .map_err(credential)?)
             }
             _ => Err(Error::Corrupt("node tip".into())),
         }
@@ -2018,6 +2025,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) async fn select_line_node_unchecked(&self, node: LineNode) -> Result<(), Error> {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.node_author = Some(identity::NodeAuthor {
+            writer: identity::node_writer(&node.credentials, &node.key.public_key())?,
+            chain: Chain::new(node.credentials.clone())?,
+            credentials: node.credentials,
+            key: node.key,
+        });
+        Ok(())
+    }
     pub async fn register_line_node(&self, node: LineNode) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let (scope, _) = inner
@@ -2025,6 +2043,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .followed
             .as_ref()
             .ok_or_else(|| denied("follow a bookmark first"))?;
+        if inner
+            .staged_publication_writers()
+            .await?
+            .iter()
+            .any(|writer| *writer != node.key.public_key())
+        {
+            return Err(denied(
+                "a publication needs one writer across its bundles, so a replacement cannot finish it",
+            ));
+        }
         if !inner
             .node_continues(*scope, inner.workspace.tip, node.key.public_key())
             .await?
@@ -2109,6 +2137,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         })?;
         inner.line_nodes.insert(bound_root, selected.clone());
         inner.node_author = Some(selected);
+        inner.line_node_failure = None;
         flush_guard(inner, &self.inner).await.map(|_| ())
     }
     pub async fn own_chain(

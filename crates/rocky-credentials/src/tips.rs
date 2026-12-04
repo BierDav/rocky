@@ -1274,6 +1274,34 @@ impl TipGraph {
         }
         Err(denied("cyclic tip graph"))
     }
+    pub fn rejoins_after_a_lost_continue_race(
+        &self,
+        lost: TipId,
+        target: TipId,
+    ) -> Result<bool, Error> {
+        let Some(losing) = self.continued(lost)? else {
+            return Ok(false);
+        };
+        let parent = losing.statement.tip;
+        if self.late_anchor(lost)? != parent {
+            return Ok(false);
+        }
+        let (Ok(schema), Some(winning)) = (self.schema(parent), self.seal(parent)?) else {
+            return Ok(false);
+        };
+        let (losing_id, winning_id) = (losing.id()?, winning.id()?);
+        let plain = |action: &SealAction| *action == SealAction::Continue { schema };
+        if losing_id == winning_id
+            || !plain(&losing.statement.action)
+            || !plain(&winning.statement.action)
+            || self.seal(lost)?.is_some()
+            || self.schema(target).is_err()
+        {
+            return Ok(false);
+        }
+        let won = TipId(winning_id);
+        Ok(won == target || self.succeeds_inner(won, target)?)
+    }
     pub fn continues(&self, from: TipId, to: TipId) -> Result<bool, Error> {
         self.schema(from)?;
         self.schema(to)?;

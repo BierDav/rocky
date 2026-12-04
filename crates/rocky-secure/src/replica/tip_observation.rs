@@ -609,22 +609,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.workspace.followed.is_some()
-            && match &inner.node_author {
-                None => true,
-                Some(author) => {
-                    author.key.public_key() != inner.config.node.public_key()
-                        && now().is_ok_and(|time| {
-                            inner
-                                .verified_chain(
-                                    &author.credentials,
-                                    &inner.config.revocations,
-                                    time,
-                                )
-                                .is_err()
-                        })
-                }
-            }
+        now().is_ok_and(|time| inner.needs_line_node(time))
+            && inner
+                .publication_in_flight()
+                .await
+                .is_ok_and(|in_flight| !in_flight)
     }
     pub async fn record_line_node_failure(
         &self,
@@ -666,6 +655,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
 const RETIREMENT_PAGE: i64 = 64;
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn valid_node_credential(
+        &self,
+        chain: &CredentialChain,
+        node: PublicKey,
+        time: u64,
+    ) -> bool {
+        self.verified_chain(chain, &self.config.revocations, time)
+            .and_then(|verified| {
+                verified
+                    .selectors(node, &self.config.revocations, time)
+                    .map_err(credential)
+            })
+            .is_ok()
+    }
+    pub(super) fn device_credential_valid(&self, time: u64) -> bool {
+        self.valid_node_credential(
+            &self.config.credentials,
+            self.config.node.public_key(),
+            time,
+        )
+    }
+    pub(super) fn needs_line_node(&self, time: u64) -> bool {
+        self.workspace.followed.is_some()
+            && self.device_credential_valid(time)
+            && match &self.node_author {
+                None => true,
+                Some(author) => {
+                    author.key.public_key() != self.config.node.public_key()
+                        && !self.valid_node_credential(
+                            &author.credentials,
+                            author.key.public_key(),
+                            time,
+                        )
+                }
+            }
+    }
     async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
         let author = node.as_bytes().to_vec();
         let logs = collect_rows(

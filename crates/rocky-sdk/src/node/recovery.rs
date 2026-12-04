@@ -4,6 +4,18 @@ use rocky_secure::EarlierEpochWrites;
 
 const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
+const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
+
+fn routine_seal_thresholds(rank: u64, hard_bytes: u64) -> (u64, u64) {
+    let transactions = rocky_secure::ROUTINE_SEAL_TRANSACTIONS
+        .saturating_add(rank.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS));
+    let base_bytes = hard_bytes / 4;
+    let bytes = base_bytes.saturating_add(
+        u64::try_from(u128::from(base_bytes) * u128::from(rank) / (u128::from(rank) + 1))
+            .unwrap_or(base_bytes),
+    );
+    (transactions, bytes)
+}
 
 fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
     watch.borrow_and_update();
@@ -67,21 +79,67 @@ impl Node {
         }
         None
     }
+    async fn live_lower_admins(&self, own: PublicKey) -> u64 {
+        let Some(link) = self.current() else {
+            return 0;
+        };
+        let settings = self.settings_snapshot().await;
+        let admin_devices = self.admin_devices(&settings).await.unwrap_or_else(|error| {
+            tracing::debug!(%error, "routine seal ranks by issuers alone");
+            Vec::new()
+        });
+        let lower: std::collections::BTreeSet<PublicKey> = settings
+            .issuers
+            .iter()
+            .copied()
+            .chain(admin_devices)
+            .filter(|peer| *peer < own && link.live.contains(*peer))
+            .collect();
+        lower.len() as u64
+    }
+    async fn admin_devices(&self, settings: &Settings) -> Result<Vec<PublicKey>, Failure> {
+        let registry = self.registry(settings).await?;
+        let membership = self.membership().await?;
+        let database = settings.database_context()?;
+        let mut known = self.replica.revocations().await;
+        known.merge_in(&settings.revocations, database, now()?)?;
+        let admins = registry.admin_identities(database, &known, now()?)?;
+        Ok(admins
+            .iter()
+            .chain([&settings.identity])
+            .flat_map(|identity| membership.devices(identity).map(|linked| linked.node))
+            .collect())
+    }
     pub(super) async fn seal_routinely(&self) -> Option<crate::SealSkip> {
         self.settings.lock().await.admin_links()?;
         let scope = self.domain().scope;
         let sealed = async {
-            let byte_threshold = (self.replica.retention_limits().await.hard_bytes / 4) as u64;
-            let routine_due = self.replica.unsealed_replayed_transactions().await?
-                >= rocky_secure::ROUTINE_SEAL_TRANSACTIONS
-                || (byte_threshold > 0
-                    && self.replica.retained_bytes().await? >= byte_threshold
-                    && self
-                        .replica
-                        .tip_observation(scope)
-                        .await?
-                        .operations_since_seal
-                        > 0);
+            let own = Settings::node_key(&self.vault)?.public_key();
+            let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
+            let transactions = self.replica.unsealed_replayed_transactions().await?;
+            let retained = self.replica.retained_bytes().await?;
+            let crosses = |rank| {
+                let (tx_threshold, byte_threshold) = routine_seal_thresholds(rank, hard_bytes);
+                (
+                    transactions >= tx_threshold,
+                    byte_threshold > 0 && retained >= byte_threshold,
+                )
+            };
+            let routine_due = match crosses(0) {
+                (false, false) => false,
+                _ => match crosses(self.live_lower_admins(own).await) {
+                    (true, _) => true,
+                    (false, bytes) => {
+                        bytes
+                            && self
+                                .replica
+                                .tip_observation(scope)
+                                .await?
+                                .operations_since_seal
+                                > 0
+                    }
+                },
+            };
             let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
                 return Ok(due.then_some(crate::SealSkip::NoFollowedBookmark));
@@ -203,5 +261,31 @@ impl Node {
             }
             rocky_platform::time::sleep(SPACING).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::routine_seal_thresholds;
+
+    #[test]
+    fn every_live_admin_rank_seals_at_its_own_transaction_and_byte_threshold() {
+        let hard_bytes = rocky_secure::RetentionLimits::default().hard_bytes as u64;
+        let thresholds: Vec<_> = (0..1024)
+            .map(|rank| routine_seal_thresholds(rank, hard_bytes))
+            .collect();
+        for pair in thresholds.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "transaction thresholds tie: {pair:?}"
+            );
+            assert!(pair[0].1 < pair[1].1, "byte thresholds tie: {pair:?}");
+        }
+        assert!(
+            thresholds
+                .iter()
+                .all(|(_, bytes)| *bytes >= hard_bytes / 4 && *bytes < hard_bytes / 2),
+            "every rank seals between a quarter and half of the hard limit"
+        );
     }
 }

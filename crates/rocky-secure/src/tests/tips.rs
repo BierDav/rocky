@@ -1,5 +1,6 @@
 use super::*;
 mod frontiers;
+mod line_authors;
 mod refresh;
 use crate::storage::rows;
 use rocky_core::TipId;
@@ -720,16 +721,8 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
         } else {
             (&b, &a)
         };
-    assert!(
-        losing_replica
-            .author(
-                [4; 32],
-                vec![change(f.public, 4, None, Some(f.app().name("Must enroll")))],
-                vec![]
-            )
-            .await
-            .is_err()
-    );
+    let continued = insert(&f, losing_replica, 5, "Loser continues").await;
+    winning_replica.receive(continued).await.unwrap();
     let next = insert(&f, winning_replica, 4, "Canonical next").await;
     losing_replica.receive(next).await.unwrap();
     assert_eq!(

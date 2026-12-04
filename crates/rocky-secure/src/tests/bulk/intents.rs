@@ -618,6 +618,47 @@ async fn a_replacement_writer_cannot_join_a_staged_publication_after_reopen() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_chunk_is_never_signed_by_another_writer_than_the_stages() {
+    let s = staged_tags(3, LABELS).await;
+    assert!(
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    );
+    let first = authored(&s.replica, s.publication).await;
+    let replacement = PrivateKey::new();
+    let credentials = s.l.certified(3, s.l.publisher(), &replacement);
+    s.replica
+        .select_line_node_unchecked(LineNode {
+            key: replacement,
+            credentials,
+        })
+        .await
+        .unwrap();
+    let refused = s
+        .replica
+        .author_publication_step(s.publication)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(authored(&s.replica, s.publication).await, first);
+    let listed = s
+        .replica
+        .blockers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|blocker| blocker.kind == crate::BlockerKind::LineNode { failure: None })
+        .unwrap();
+    assert_eq!(listed.clears_by, rocky_core::ClearsBy::Application);
+    assert!(
+        refused.contains(&format!("blockers: [{listed}]")),
+        "a second writer must not sign the next chunk: {refused}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn each_authoring_transaction_writes_at_most_one_chunk() {
     let s = staged_tags(3, LABELS).await;
     let mut bundles = Vec::new();

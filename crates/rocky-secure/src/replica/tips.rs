@@ -2025,6 +2025,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) async fn select_line_node_unchecked(&self, node: LineNode) -> Result<(), Error> {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.node_author = Some(identity::NodeAuthor {
+            writer: identity::node_writer(&node.credentials, &node.key.public_key())?,
+            chain: Chain::new(node.credentials.clone())?,
+            credentials: node.credentials,
+            key: node.key,
+        });
+        Ok(())
+    }
     pub async fn register_line_node(&self, node: LineNode) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let (scope, _) = inner

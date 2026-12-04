@@ -136,6 +136,17 @@ impl<A: RowApplication> Inner<A> {
         })
         .collect()
     }
+    pub(in crate::replica) async fn stage_has_another_writer(&self) -> Result<bool, Error> {
+        let Some(author) = &self.node_author else {
+            return Ok(false);
+        };
+        let signer = author.key.public_key();
+        Ok(self
+            .staged_publication_writers()
+            .await?
+            .iter()
+            .any(|writer| *writer != signer))
+    }
     pub(in crate::replica) async fn publication_cursor(
         &self,
         publication: Commitment,
@@ -165,6 +176,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         let time = now()?;
         self.local_grants(time)?;
+        if self.stage_has_another_writer().await? {
+            return Err(self.missing_line_node().await);
+        }
         for position in start..end {
             let records = collect_rows(
                 self.conn

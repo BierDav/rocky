@@ -439,3 +439,57 @@ async fn a_close_racing_a_continue_does_not_let_either_line_rejoin() {
         }
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_expired_device_neither_finalizes_nor_compacts_until_renewed() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (replica, _) = identity_replica(
+        &f,
+        &dir.path().join("expiring.db"),
+        &PrivateKey::new(),
+        &PrivateKey::new(),
+    )
+    .await;
+    main(&f, &replica).await;
+    insert(&f, &replica, 1, "Sealed").await;
+    let excluding = seal(&f, &replica).await;
+    insert(&f, &replica, 2, "Excluded").await;
+    let sealed = excluding.id().unwrap();
+    replica
+        .receive_tip_statements(&moved_to(&f, &excluding))
+        .await
+        .unwrap();
+    let domain = f.public.domain;
+    let operations = "SELECT header,body FROM secure_operations";
+    let status = replica.compaction_status(domain).await.unwrap();
+    let frames = stored_frames(&replica, operations).await.len();
+    assert_eq!(status.finalized, None);
+
+    crate::CLOCK_SKEW.with(|skew| skew.set(PAST_DEVICE_EXPIRY_SECONDS));
+    let finalized = replica.finalize_path(domain).await;
+    let compacted = replica.compact(domain, 0).await;
+    let listed = replica.blockers().await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+
+    assert!(finalized.is_err(), "{finalized:?}");
+    assert!(compacted.is_err(), "{compacted:?}");
+    assert_eq!(
+        replica.compaction_status(domain).await.unwrap(),
+        status,
+        "an expired device commits no finalization or compaction"
+    );
+    assert_eq!(stored_frames(&replica, operations).await.len(), frames);
+    super::super::blockers::assert_named(
+        &listed.unwrap(),
+        &crate::domain_label(&domain),
+        |kind| *kind == crate::BlockerKind::LineNode { failure: None },
+        crate::ClearsBy::Application,
+    );
+
+    replica.finalize_path(domain).await.unwrap();
+    replica.compact(domain, 0).await.unwrap();
+    let renewed = replica.compaction_status(domain).await.unwrap();
+    assert_eq!(renewed.finalized, Some(sealed));
+    assert_eq!(renewed.compacted, Some(sealed));
+}

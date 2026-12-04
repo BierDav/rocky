@@ -567,8 +567,9 @@ async fn rows(
         planning.close().await?;
         None
     };
+    let changed = exchange.changed;
     let nodes = replica
-        .dependency_graph(exchange.changed, |scope| *scope)
+        .dependency_graph(changed.clone(), |scope| *scope)
         .await?;
     let mut schedule = DependencySchedule::new(nodes);
     let mut pending = FuturesUnordered::new();
@@ -621,20 +622,26 @@ async fn rows(
         pending.push(run_node(index, node_scopes));
     }
     let mut remaining = Remaining::Nothing;
+    let mut completed = std::collections::BTreeSet::new();
     while let Some((index, ok, done)) = pending.next().await {
         for (scope, moved, result) in done {
             transfer.extend(moved);
-            if let Err(error) = result {
-                if error.is::<Learned>() {
-                    return Err(error);
+            match result {
+                Ok(()) => {
+                    completed.insert(scope);
                 }
-                if error.is::<Unfinished>() {
-                    transfer.unfinished(scope);
-                    remaining = Remaining::SessionBudget;
-                } else {
-                    transfer.request_failed(scope, &error);
+                Err(error) => {
+                    if error.is::<Learned>() {
+                        return Err(error);
+                    }
+                    if error.is::<Unfinished>() {
+                        transfer.unfinished(scope);
+                        remaining = Remaining::SessionBudget;
+                    } else {
+                        transfer.request_failed(scope, &error);
+                    }
+                    progress(false);
                 }
-                progress(false);
             }
         }
         schedule.complete(index, ok);
@@ -643,6 +650,11 @@ async fn rows(
                 break;
             };
             pending.push(run_node(index, node_scopes));
+        }
+    }
+    for scope in changed {
+        if !completed.contains(&scope) && !transfer.failed.contains(&scope) {
+            transfer.unfinished(scope);
         }
     }
     if !awaiting_listed_checkpoint(replica, scopes)

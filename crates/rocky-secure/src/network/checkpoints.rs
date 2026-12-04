@@ -673,7 +673,7 @@ impl NativeSession {
                 });
             }
             catch_up = self.catch_up(replica, scope, quota).await?;
-            catch_up.exhausted |= catch_up.behind;
+            catch_up.exhausted |= held_exhausted || catch_up.behind;
         }
         Ok(ScopeSync {
             rebootstrap,

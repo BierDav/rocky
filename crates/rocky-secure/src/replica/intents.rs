@@ -257,9 +257,10 @@ impl<A: RowApplication> Inner<A> {
             ),
             None => (0, None, 0),
         };
-        if heads.len() > 64 {
-            return Err(denied("dependency quota"));
+        for (_, header) in &heads {
+            clock = clock.max(header.timestamp);
         }
+        let heads = self.named_heads(scope.domain, heads, backlink)?;
         let mut base = Vec::with_capacity(heads.len());
         let mut previous = BTreeSet::new();
         for (hash, header) in &heads {
@@ -270,7 +271,6 @@ impl<A: RowApplication> Inner<A> {
                     .ok_or_else(|| Error::Corrupt("intent base author".into()))?,
                 sequence: header.extensions.author_sequence,
             });
-            clock = clock.max(header.timestamp);
             if Some(*hash) != backlink {
                 previous.insert(*hash);
             }
@@ -376,6 +376,37 @@ impl<A: RowApplication> Inner<A> {
         self.conn.execute("INSERT INTO secure_node_tips VALUES(?,?,?) ON CONFLICT(scope,node) DO UPDATE SET tip=excluded.tip", [encode(&scope.domain)?, signing_key.public_key().as_bytes().to_vec(), encode(&self.workspace.tip)?]).await?;
         self.record_key(key).await?;
         Ok(frame)
+    }
+
+    fn named_heads(
+        &self,
+        domain: rocky_core::Scope,
+        mut heads: Vec<(Hash, p2panda_core::Header<Extensions>)>,
+        backlink: Option<Hash>,
+    ) -> Result<Vec<(Hash, p2panda_core::Header<Extensions>)>, Error> {
+        let sealed = self.inherited_marks(self.graph_for(domain)?)?;
+        heads.retain(|(hash, header)| {
+            Some(*hash) == backlink
+                || !header
+                    .extensions
+                    .author(&header.public_key)
+                    .and_then(|author| sealed.get(&author))
+                    .is_some_and(|through| header.extensions.author_sequence <= *through)
+        });
+        heads.sort_by_key(|(hash, header)| {
+            (
+                Some(*hash) != backlink,
+                std::cmp::Reverse(header.timestamp),
+                *hash,
+            )
+        });
+        let own = usize::from(
+            heads
+                .first()
+                .is_some_and(|(hash, _)| Some(*hash) == backlink),
+        );
+        heads.truncate(crate::wire::MAX_PREVIOUS + own);
+        Ok(heads)
     }
 
     pub(super) async fn refuse_intent_blockers(&self, scope: ResourceScope) -> Result<(), Error> {

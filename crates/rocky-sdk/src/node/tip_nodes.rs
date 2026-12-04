@@ -98,11 +98,20 @@ impl Node {
         {
             Ok(roots) => roots,
             Err(rocky_credentials::Error::LosingSeal) => {
-                return Err(match self.replica.pending_schema().await? {
-                    Some(pending) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow {
-                        wait: self.schema_follow_wait(&pending).await?,
-                    }),
-                    None => rocky_credentials::Error::LosingSeal.into(),
+                let Some(pending) = self.replica.pending_schema().await? else {
+                    return Err(rocky_credentials::Error::LosingSeal.into());
+                };
+                return Err(match self.schema_follow_wait(&pending).await {
+                    Ok(wait) => Box::new(rocky_core::LineNodeFailure::AwaitsSchemaFollow { wait }),
+                    Err(error) => {
+                        self.activity
+                            .record(crate::activity::ActivityKind::LineNodeFailed {
+                                error: format!(
+                                    "the pending schema switch's wait is unknown: {error}"
+                                ),
+                            });
+                        rocky_credentials::Error::LosingSeal.into()
+                    }
                 });
             }
             Err(error) => return Err(error.into()),

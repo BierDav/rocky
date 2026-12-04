@@ -1829,3 +1829,29 @@ async fn status_reads_the_remembered_wait() -> Result<(), Failure> {
     assert_eq!(computed(), scans + 1, "the sync pass refreshes the wait");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_failed_wait_keeps_the_losing_seal_error_of_a_line_node_bind() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(failed_wait_keeps_losing_seal())
+        .await
+}
+async fn failed_wait_keeps_losing_seal() -> Result<(), Failure> {
+    let ParkedSwitch { race, .. } = park_a_switch_on_a_losing_seal().await?;
+    race.loser.replica.lose_node_author().await;
+    race.loser.forget_follow_wait();
+    stop_at(&race.loser, crate::database::fault::Stage::FollowWait)?;
+    let error =
+        crate::identities::supplying(Some(race.identity.clone()), race.loser.ensure_tip_node())
+            .await
+            .expect_err("the followed tip sits on a losing seal until the switch");
+    assert!(
+        stopped_at(&race.loser, crate::database::fault::Stage::FollowWait)?,
+        "the bind tried to name the wait"
+    );
+    assert!(
+        error.to_string().contains("losing seal"),
+        "a failed wait keeps the losing-seal error: {error}"
+    );
+    Ok(())
+}

@@ -257,3 +257,59 @@ async fn an_incomplete_read_names_the_blocker_status_reports_until_the_data_arri
         }))
         .await
 }
+
+#[tokio::test]
+async fn a_pending_generation_names_the_follow_precondition_it_waits_on() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(root.path(), &hub, "a", None).await?;
+            let manifest = [7; 32];
+            a.replica
+                .park_pending_schema(a.domain().scope, "main", manifest)
+                .await?;
+            let waiting_on = async || -> Result<rocky_core::SchemaFollowWait, Failure> {
+                Ok(a.observed_status()
+                    .await?
+                    .data
+                    .generation
+                    .pending
+                    .ok_or("a parked switch is a pending generation")?
+                    .waiting_on)
+            };
+            assert_eq!(
+                waiting_on().await?,
+                rocky_core::SchemaFollowWait::MissingRecord
+            );
+
+            a.replica
+                .put_tip_schema_record(manifest, b"not a record".to_vec())
+                .await?;
+            assert!(
+                matches!(
+                    waiting_on().await?,
+                    rocky_core::SchemaFollowWait::UnreadableRecord { .. }
+                ),
+                "status reports an unreadable record instead of failing"
+            );
+
+            let schema = a.settings.lock().await.schema.clone();
+            let record = |engine| crate::tip_schemas::Record::new(&schema, 2, engine).bytes();
+            a.replica
+                .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::of("0", 0))?)
+                .await?;
+            assert_eq!(
+                waiting_on().await?,
+                rocky_core::SchemaFollowWait::EngineUpgrade
+            );
+
+            a.replica
+                .put_tip_schema_record(manifest, record(rocky_core::EngineIdentity::current())?)
+                .await?;
+            assert_eq!(waiting_on().await?, rocky_core::SchemaFollowWait::Ready);
+            a.detach().await;
+            Ok(())
+        })
+        .await
+}

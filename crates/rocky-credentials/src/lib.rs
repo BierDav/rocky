@@ -96,6 +96,7 @@ pub const MAX_CREDENTIAL_BYTES: usize = 256 * 1024;
 #[derive(Debug)]
 pub enum Error {
     Denied(String),
+    LosingSeal,
     Protocol(rocky_core::ProtocolError),
     Provider(ProviderError),
     UnsupportedFormat {
@@ -108,6 +109,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Denied(message) => f.write_str(message),
+            Self::LosingSeal => f.write_str("tip belongs to a losing seal"),
             Self::Protocol(error) => write!(f, "{error}"),
             Self::Provider(error) => write!(f, "{error}"),
             Self::UnsupportedFormat {

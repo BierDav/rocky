@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header FROM (SELECT author,min(sequence) AS sequence FROM secure_operations WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence";
+pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM (SELECT author,min(sequence) AS sequence FROM secure_operations WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn snapshot(&self, scope: ResourceScope) -> Result<SecureSnapshot, Error> {
@@ -218,26 +218,30 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
     ) -> Result<bool, Error> {
         let heads = self.due_pending_heads(scope).await?;
-        if heads.is_empty() {
-            return Ok(false);
-        }
-        let stalled = heads.iter().any(|head| {
-            !awaits_delivery(
+        let mut pending = false;
+        for (head, quarantined) in heads {
+            if quarantined {
+                continue;
+            }
+            pending = true;
+            if !awaits_delivery(
                 self.waits
-                    .get(head)
+                    .get(&head)
                     .copied()
                     .unwrap_or(WaitReason::Unexamined),
-            )
-        });
-        if stalled {
-            return Ok(true);
+            ) {
+                return Ok(true);
+            }
+        }
+        if !pending {
+            return Ok(false);
         }
         match self.find_scope_id(scope).await? {
             Some(id) => Ok(!self.holds_anything(scope, id).await?),
             None => Ok(true),
         }
     }
-    async fn due_pending_heads(&self, scope: ResourceScope) -> Result<Vec<Hash>, Error> {
+    async fn due_pending_heads(&self, scope: ResourceScope) -> Result<Vec<(Hash, bool)>, Error> {
         let heads = collect_rows(
             self.conn
                 .query(EARLIEST_PENDING_PER_AUTHOR, [encode(&scope)?])
@@ -246,16 +250,17 @@ impl<A: RowApplication> Inner<A> {
         .await?;
         let mut due = Vec::new();
         for head in heads {
-            let [SqlValue::Blob(hash), SqlValue::Blob(header)] = head.as_slice() else {
+            let [
+                SqlValue::Blob(hash),
+                SqlValue::Blob(header),
+                SqlValue::Integer(quarantined),
+            ] = head.as_slice()
+            else {
                 return Err(Error::Corrupt("pending operation".into()));
             };
             let header: p2panda_core::Header<Extensions> = decode(header)?;
             if self.clock_ahead(&header)?.is_none() {
-                due.push(Hash::from_bytes(
-                    hash.as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Corrupt("pending operation".into()))?,
-                ));
+                due.push((checkpoint::hash_of(hash)?, *quarantined != 0));
             }
         }
         Ok(due)

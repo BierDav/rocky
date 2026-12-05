@@ -1037,10 +1037,7 @@ async fn invited_redemptions_run_one_at_a_time_and_neither_a_retry_nor_a_failed_
     );
     assert_eq!(redemptions(), 0);
 
-    let gate = Arc::new(super::invitations::RedemptionGate {
-        reached: tokio::sync::Notify::new(),
-        open: tokio::sync::Semaphore::new(0),
-    });
+    let gate = Pause::new();
     *node
         .redemption_hook
         .lock()

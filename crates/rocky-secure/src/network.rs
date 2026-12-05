@@ -308,6 +308,7 @@ pub struct NativeSession {
     local: PrivateKey,
     peer: PublicKey,
     credentials: CredentialChain,
+    presented: CredentialChain,
     peer_chain: crate::wire::Chain,
     chains: ChainTable,
     signing: Commitment,
@@ -326,6 +327,26 @@ pub struct NativeSession {
     span: tracing::Span,
     request: Option<trace::Request>,
     serving: bool,
+}
+pub(crate) fn refuse_revoked(
+    held: &RevocationSet,
+    presented: &CredentialChain,
+    peer: &CredentialChain,
+) -> Result<(), Error> {
+    if let Some(statement) = held.revoking_holder(presented).map_err(credential)? {
+        return Err(Error::Application(Box::new(Revoked(Box::new(
+            statement.clone(),
+        )))));
+    }
+    if held.revoking(peer).map_err(credential)?.is_some() {
+        return Err(denied(PEER_REVOKED));
+    }
+    if held.ends_chain(presented).map_err(credential)?
+        || held.ends_chain(peer).map_err(credential)?
+    {
+        return Err(denied("membership certificate is void"));
+    }
+    Ok(())
 }
 impl NativeSession {
     async fn handshake<A: RowApplication>(
@@ -398,6 +419,7 @@ impl NativeSession {
             peer_chain: crate::wire::Chain::new(peer.credentials.clone())?,
             chains: Default::default(),
             credentials: peer.credentials,
+            presented: hello.credentials.clone(),
             signing: frame_binding(&binding),
             binding: rocky_core::commitment("rocky.holding-session.v1", &binding),
             proved: Default::default(),
@@ -420,29 +442,14 @@ impl NativeSession {
         let sent = session
             .exchange_revocations(replica, &hello.credentials, side == Side::Initiator)
             .await?;
-        let held = replica.revocations().await;
-        let own = match sent {
-            Some(statement) => Some(statement),
-            None => held
-                .revoking_holder(&hello.credentials)
-                .map_err(credential)?
-                .cloned(),
-        };
-        if let Some(statement) = own {
+        if let Some(statement) = sent {
             return Err(Error::Application(Box::new(Revoked(Box::new(statement)))));
         }
-        if held
-            .revoking(&session.credentials)
-            .map_err(credential)?
-            .is_some()
-        {
-            return Err(denied(PEER_REVOKED));
-        }
-        if held.ends_chain(&hello.credentials).map_err(credential)?
-            || held.ends_chain(&session.credentials).map_err(credential)?
-        {
-            return Err(denied("membership certificate is void"));
-        }
+        refuse_revoked(
+            &replica.revocations().await,
+            &session.presented,
+            &session.credentials,
+        )?;
         session
             .exchange_tips(replica, side == Side::Initiator)
             .await?;

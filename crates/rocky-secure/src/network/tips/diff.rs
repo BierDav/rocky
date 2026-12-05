@@ -178,15 +178,18 @@ pub(in crate::network) type GraphSnapshot = std::sync::Arc<Vec<(Commitment, TipS
 
 pub(super) async fn graph_statements<A: RowApplication>(
     replica: &EncryptedReplica<A>,
+    presented: &CredentialChain,
+    peer: &CredentialChain,
 ) -> Result<GraphSnapshot, Error> {
     let graph = replica
-        .tip_graph_snapshot()
+        .tip_graph_snapshot(presented, peer)
         .await?
         .into_iter()
         .map(|statement| Ok((statement.id()?, statement)))
         .collect::<Result<_, Error>>()?;
     Ok(std::sync::Arc::new(graph))
 }
+
 fn in_range(id: &Commitment, prefix: &Commitment, depth: u16) -> bool {
     let bytes = usize::from(depth / 8);
     id[..bytes] == prefix[..bytes]

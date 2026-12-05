@@ -302,3 +302,83 @@ async fn an_authority_change_while_the_tip_graph_flushes_does_not_fail_admission
         accepted.err()
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+fn revoking(wide: &Wide, node: PublicKey) -> RevocationSet {
+    let publisher = wide.typed.publisher.public_key();
+    let statement = rocky_credentials::Revocation {
+        app: wide.typed.domain.app,
+        issuer: publisher,
+        time: now().unwrap(),
+        nodes: [rocky_credentials::PeerId::of(node)].into(),
+        identities: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        cut: Default::default(),
+        mode: rocky_credentials::RevocationMode::Lost,
+    };
+    let signed = SignedRevocation::sign_in(
+        statement,
+        &wide.typed.publisher,
+        &CredentialChain::default(),
+        rocky_credentials::DatabaseContext {
+            publisher,
+            scope: wide.typed.domain,
+        },
+    )
+    .unwrap();
+    RevocationSet::try_from(vec![signed]).unwrap()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_revoked_while_the_tip_graph_flushes_receives_no_tip_metadata() {
+    let wide = Wide::new(2);
+    let dir = Scratch::new().await;
+    let (dialer, acceptor) = (PrivateKey::new(), PrivateKey::new());
+    let (dialing, dialer_chain) = wide.open(&dir.path().join("dialer.db"), &dialer).await;
+    let (accepting, acceptor_chain) = wide.open(&dir.path().join("acceptor.db"), &acceptor).await;
+    publish_bookmarks(&[&dialing], &wide, 0..4).await;
+    let known_to_the_acceptor = all_tip_statements(&accepting).await.len();
+    let (_, items) = wide
+        .scopes
+        .iter()
+        .find(|(name, _)| name == "items")
+        .unwrap();
+    let sql = buffered(&dialing, *items).await;
+    insert(&sql, "INSERT INTO items VALUES('a','first',0)", vec![])
+        .await
+        .unwrap();
+    let (entered, resume) = dialing.pause_flush().await;
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let admission = testing::links(
+        near,
+        far,
+        (&dialing, dialer, dialer_chain),
+        (&accepting, acceptor.clone(), acceptor_chain),
+    );
+    tokio::pin!(admission);
+    tokio::select! {
+        biased;
+        _ = &mut admission => panic!("admission finished without waiting for the pending flush"),
+        result = entered => result.unwrap(),
+    }
+    resume.send(()).unwrap();
+    dialing
+        .learn_revocations(&revoking(&wide, acceptor.public_key()))
+        .await
+        .unwrap();
+    let (dialed, accepted) = admission.await;
+    assert_eq!(
+        all_tip_statements(&accepting).await.len(),
+        known_to_the_acceptor,
+        "a peer revoked while the tip graph flushed learns none of it"
+    );
+    match dialed {
+        Err(Error::Rejected(message)) => assert_eq!(message, crate::network::PEER_REVOKED),
+        other => panic!(
+            "expected the revoked peer to be refused, got {:?}",
+            other.err()
+        ),
+    }
+    assert!(accepted.is_err());
+}

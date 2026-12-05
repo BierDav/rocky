@@ -2110,11 +2110,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         domain: Scope,
         alone_since: MembershipRevision,
     ) -> Result<CompactReport, Error> {
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .history_relief
-            .send_if_modified(std::mem::take);
         self.compact_for(domain, 0, Replicas::OnlyThisSince(alone_since))
             .await
     }
@@ -2375,6 +2370,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
                 break;
             }
+        }
+        if replicas.alone_at(inner.membership_revision) {
+            inner.history_relief.send_if_modified(std::mem::take);
         }
         if report.pruned > 0 {
             inner.reclaim_free_pages().await;

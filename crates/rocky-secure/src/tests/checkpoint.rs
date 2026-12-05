@@ -1225,7 +1225,8 @@ async fn an_only_replica_prunes_its_sole_copies_so_a_full_history_takes_writes_a
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn an_only_replica_keeps_its_sole_copies_once_membership_changes_after_its_claim() {
+async fn an_only_replica_keeps_its_sole_copies_and_relief_request_once_membership_changes_after_its_claim()
+ {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (only, _) = open(&f, &dir.path().join("only.db"), &PrivateKey::new()).await;
@@ -1238,6 +1239,19 @@ async fn an_only_replica_keeps_its_sole_copies_once_membership_changes_after_its
             .unwrap();
     }
     seal_main(&only, &f.publisher, f.public.domain).await;
+    let full = only.retention_usage().await.unwrap().budgeted_bytes;
+    only.set_retention_limits(RetentionLimits {
+        hard_bytes: usize::try_from(full).unwrap(),
+        ..RetentionLimits::default()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        only.author_buffered(handle(40), insert(&f, 40, "row"), vec![])
+            .await,
+        Err(Error::HistoryFull)
+    ));
+    assert!(only.retention_usage().await.unwrap().relief_requested);
     let claimed = only.membership_revision().await;
     only.put_authority_state("joined", b"another device", 0)
         .await
@@ -1252,6 +1266,10 @@ async fn an_only_replica_keeps_its_sole_copies_once_membership_changes_after_its
         matches!(public_block(&f, &lapsed), Some(PruneBlock::SoleCopy { .. })),
         "an authority change after the claim restores the copies rule: {lapsed:?}"
     );
+    assert!(
+        only.retention_usage().await.unwrap().relief_requested,
+        "a compaction whose claim lapsed leaves the refused write's relief request for the next pass"
+    );
     let current = only
         .compact_as_only_replica(f.public.domain, only.membership_revision().await)
         .await
@@ -1260,6 +1278,49 @@ async fn an_only_replica_keeps_its_sole_copies_once_membership_changes_after_its
         current.pruned > 0 && public_block(&f, &current).is_none(),
         "{current:?}"
     );
+    assert!(!only.retention_usage().await.unwrap().relief_requested);
+    only.author_buffered(handle(40), insert(&f, 40, "row"), vec![])
+        .await
+        .unwrap();
+    only.audit(f.public).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_only_replica_prunes_operations_inside_its_retention_window() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (only, _) = open(&f, &dir.path().join("only.db"), &PrivateKey::new()).await;
+    let written: u16 = 40;
+    let wider_than_written = RetentionPolicy {
+        copies: 0,
+        window: 4 * usize::from(written),
+        ..RetentionPolicy::default()
+    };
+    only.set_retention_policy(f.public, wider_than_written)
+        .await
+        .unwrap();
+    for index in 0..written {
+        only.author_buffered(handle(index), insert(&f, index, "row"), vec![])
+            .await
+            .unwrap();
+    }
+    seal_main(&only, &f.publisher, f.public.domain).await;
+    let shared = only.compact(f.public.domain, 0).await.unwrap();
+    assert_eq!(
+        shared.pruned, 0,
+        "a replica that may have peers keeps its window: {shared:?}"
+    );
+    let retained = only.retained_bytes().await.unwrap();
+    let alone = only
+        .compact_as_only_replica(f.public.domain, only.membership_revision().await)
+        .await
+        .unwrap();
+    assert!(
+        alone.pruned >= u64::from(written) && public_block(&f, &alone).is_none(),
+        "the only replica prunes everything its checkpoint covers: {alone:?}"
+    );
+    assert!(only.retained_bytes().await.unwrap() < retained);
+    assert_eq!(all_rows(&f, &only).await.len(), usize::from(written));
     only.audit(f.public).await.unwrap();
 }
 

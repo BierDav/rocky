@@ -123,6 +123,10 @@ async fn write_then_cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Re
     for key in 0..FIRST_WRITES {
         add_numbered(node, key).await?;
     }
+    cap_history(node, cap).await
+}
+
+async fn cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Result<u64, Failure> {
     let hard_bytes = cap(node.replica.retention_usage().await?.budgeted_bytes);
     let limits = node.replica.retention_limits().await;
     node.replica
@@ -132,6 +136,24 @@ async fn write_then_cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Re
         })
         .await?;
     Ok(hard_bytes)
+}
+
+async fn write_more_than_the_limit_recovering_after_each(
+    node: &Node,
+    first: i64,
+    hard_bytes: u64,
+) -> Result<i64, Failure> {
+    let mut key = first;
+    let mut written_bytes = 0;
+    while written_bytes <= hard_bytes {
+        let before = node.replica.retention_usage().await?.budgeted_bytes;
+        add_numbered(node, key).await?;
+        let after = node.replica.retention_usage().await?.budgeted_bytes;
+        written_bytes += after.saturating_sub(before);
+        node.recover_locally().await?;
+        key += 1;
+    }
+    Ok(key)
 }
 
 #[tokio::test]
@@ -145,20 +167,61 @@ async fn the_only_device_of_a_database_keeps_writing_past_its_history_limit() ->
             only.follow_main().await?;
             assert!(only.only_device().await?.is_some());
             let hard_bytes = write_then_cap_history(&only, |budgeted| budgeted * 2).await?;
-            let mut key = FIRST_WRITES;
-            let mut written_bytes = 0;
-            while written_bytes <= hard_bytes {
-                let before = only.replica.retention_usage().await?.budgeted_bytes;
-                add_numbered(&only, key).await?;
-                let after = only.replica.retention_usage().await?.budgeted_bytes;
-                written_bytes += after.saturating_sub(before);
-                only.recover_locally().await?;
-                key += 1;
-            }
+            let key =
+                write_more_than_the_limit_recovering_after_each(&only, FIRST_WRITES, hard_bytes)
+                    .await?;
             let usage = only.replica.retention_usage().await?;
             assert!(
                 usage.budgeted_bytes * 2 <= usage.hard_bytes,
                 "relief keeps the history below half its limit: {usage:?}"
+            );
+            assert_eq!(
+                read_rows(&only, "SELECT count(*) FROM items").await?,
+                [[SqlValue::Integer(key)]]
+            );
+            only.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn the_only_device_relieves_a_full_history_of_fewer_operations_than_its_retention_window()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            only.follow_main().await?;
+            let settings = only.settings_snapshot().await;
+            crate::database::retain(&only.replica, &settings, &only.domain()).await?;
+            drop(settings);
+            let mut window = usize::MAX;
+            for scope in only.app_scopes() {
+                let policy = only
+                    .replica
+                    .retention_policy(scope)
+                    .await?
+                    .ok_or("every table has the default retention policy")?;
+                window = window.min(policy.window);
+            }
+            let first_writes = FIRST_WRITES / 2;
+            for key in 0..first_writes {
+                add_numbered(&only, key).await?;
+            }
+            let hard_bytes = cap_history(&only, |budgeted| budgeted * 2).await?;
+            let key =
+                write_more_than_the_limit_recovering_after_each(&only, first_writes, hard_bytes)
+                    .await?;
+            assert!(
+                usize::try_from(key)? < window,
+                "the history filled before the table held a window of {window} operations"
+            );
+            let usage = only.replica.retention_usage().await?;
+            assert!(
+                usage.budgeted_bytes * 2 <= usage.hard_bytes,
+                "relief prunes inside the window: {usage:?}"
             );
             assert_eq!(
                 read_rows(&only, "SELECT count(*) FROM items").await?,
@@ -264,6 +327,38 @@ async fn an_invitation_redeemed_before_the_joiner_syncs_keeps_the_copies_rule()
             );
             admin.detach().await;
             joiner.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn revoking_the_only_invitee_lets_the_admin_relieve_its_history_alone_again()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            admin.follow_main().await?;
+            let invitee = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&admin, crate::Access::Full)),
+            )
+            .await?;
+            assert!(admin.only_device().await?.is_none());
+            let identity = invitee.settings.lock().await.identity;
+            invitee.detach().await;
+            admin
+                .revoke(crate::enrollment::Revoke::Identity(identity))
+                .await?;
+            assert!(
+                admin.only_device().await?.is_some(),
+                "a revoked invitee's redemption holds no copy the admin waits for"
+            );
+            admin.detach().await;
             Ok(())
         })
         .await

@@ -97,6 +97,7 @@ pub(crate) struct Transfer {
     pub refused: Vec<ResourceScope>,
     pub held: Vec<ResourceScope>,
     pub waiting: Vec<ResourceScope>,
+    pub unfinished: Vec<ResourceScope>,
     pub failed: Vec<ResourceScope>,
     pub denied: Vec<ResourceScope>,
 }
@@ -104,6 +105,9 @@ impl Transfer {
     pub fn extend(&mut self, other: Self) {
         for scope in other.failed {
             self.fail(scope);
+        }
+        for scope in other.unfinished {
+            self.unfinished(scope);
         }
         for (scope, moved) in other.scopes {
             self.add(scope, moved);
@@ -139,6 +143,11 @@ impl Transfer {
     fn fail(&mut self, scope: ResourceScope) {
         if !self.failed.contains(&scope) {
             self.failed.push(scope);
+        }
+    }
+    fn unfinished(&mut self, scope: ResourceScope) {
+        if !self.unfinished.contains(&scope) {
+            self.unfinished.push(scope);
         }
     }
     fn refuse(&mut self, scopes: &[ResourceScope]) {
@@ -414,7 +423,11 @@ pub(crate) async fn bootstrap(
             transfer.extend(moved);
             settled?;
             if let Err(error) = imported {
-                transfer.request_failed(scope, &error);
+                if error.is::<Unfinished>() {
+                    transfer.unfinished(scope);
+                } else {
+                    transfer.request_failed(scope, &error);
+                }
             }
         }
         schedule.complete(index, ok);
@@ -554,8 +567,9 @@ async fn rows(
         planning.close().await?;
         None
     };
+    let changed = exchange.changed;
     let nodes = replica
-        .dependency_graph(exchange.changed, |scope| *scope)
+        .dependency_graph(changed.clone(), |scope| *scope)
         .await?;
     let mut schedule = DependencySchedule::new(nodes);
     let mut pending = FuturesUnordered::new();
@@ -608,19 +622,26 @@ async fn rows(
         pending.push(run_node(index, node_scopes));
     }
     let mut remaining = Remaining::Nothing;
+    let mut completed = std::collections::BTreeSet::new();
     while let Some((index, ok, done)) = pending.next().await {
         for (scope, moved, result) in done {
             transfer.extend(moved);
-            if let Err(error) = result {
-                if error.is::<Learned>() {
-                    return Err(error);
+            match result {
+                Ok(()) => {
+                    completed.insert(scope);
                 }
-                if error.is::<Unfinished>() {
-                    remaining = Remaining::SessionBudget;
-                } else {
-                    transfer.request_failed(scope, &error);
+                Err(error) => {
+                    if error.is::<Learned>() {
+                        return Err(error);
+                    }
+                    if error.is::<Unfinished>() {
+                        transfer.unfinished(scope);
+                        remaining = Remaining::SessionBudget;
+                    } else {
+                        transfer.request_failed(scope, &error);
+                    }
+                    progress(false);
                 }
-                progress(false);
             }
         }
         schedule.complete(index, ok);
@@ -629,6 +650,11 @@ async fn rows(
                 break;
             };
             pending.push(run_node(index, node_scopes));
+        }
+    }
+    for scope in changed {
+        if !completed.contains(&scope) && !transfer.failed.contains(&scope) {
+            transfer.unfinished(scope);
         }
     }
     if !awaiting_listed_checkpoint(replica, scopes)

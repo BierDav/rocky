@@ -402,12 +402,10 @@ where
                     .entry(Phase::CheckpointPages)
                     .or_default();
                 counts.pages_requested += 1;
-                match fields.failed() {
-                    true => {
-                        counts.pages_refused += 1;
-                        counts.error(format!("page export: {}", fields.kind()));
-                    }
-                    false => counts.pages_served += 1,
+                counts.pages_served += u64::from(fields.succeeded());
+                counts.pages_refused += u64::from(fields.failed());
+                if !fields.succeeded() {
+                    counts.error(format!("page export: {}", fields.kind()));
                 }
             }),
             "checkpoint_import" => {
@@ -559,5 +557,28 @@ mod tests {
         assert_eq!(pages.pages_staged, 4);
         assert_eq!(pages.errors.get("staging: storage"), Some(&1));
         assert_eq!(pages.errors.get("staging: unfinished"), Some(&1));
+    }
+
+    #[test]
+    fn a_canceled_page_export_is_neither_served_nor_refused() {
+        let tallied = tallied(|| {
+            drop(tracing::debug_span!("checkpoint_export", outcome = "ok"));
+            drop(tracing::debug_span!(
+                "checkpoint_export",
+                outcome = "application",
+                reason = "checkpoint_source_changed"
+            ));
+            drop(tracing::debug_span!("checkpoint_export", outcome = Empty));
+        });
+        let pages = tallied.phase(Phase::CheckpointPages);
+        assert_eq!(
+            (
+                pages.pages_requested,
+                pages.pages_served,
+                pages.pages_refused
+            ),
+            (3, 1, 1)
+        );
+        assert_eq!(pages.errors.get("page export: unfinished"), Some(&1));
     }
 }

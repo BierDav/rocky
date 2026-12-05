@@ -91,7 +91,7 @@ must converge to the owner's rows.
 | `exch`, `failed` | exchanges that touched the phase; those that ended in an error while in it |
 | `trips` | native requests and one-way messages begun by either side, answered, failed or unanswered (link admission and ready count under admission) |
 | `served`, `refused` | request handlers that closed on the servers, including canceled ones; those that ended in an error |
-| `pages req`, `served`, `refused` | checkpoint pages the servers were asked to export, exported, refused |
+| `pages req`, `served`, `refused` | checkpoint pages the servers were asked to export, exported, refused; a canceled export is neither and shows as `page export: unfinished` |
 | `staged` | pages in staging calls that succeeded; a failing call may already have committed earlier pages, which are not counted, and a canceled one is listed as `staging: unfinished` |
 | `imports`, `restarts`, `resets` | checkpoint imports begun or resumed; those whose new import replaced another staged checkpoint, read from the staging state as the new import began; of those, the ones whose replaced checkpoint had a cursor |
 | `KiB` | native message bytes dispatched both ways: written, or queued as fragments on a multiplexed link (handshake hellos excluded) |

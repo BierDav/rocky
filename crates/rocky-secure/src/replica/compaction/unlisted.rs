@@ -210,11 +210,11 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(false),
         }
     }
-    pub(in crate::replica) async fn repairs_seal_need(
+    async fn repairs_seal_need_at(
         &self,
         signed: &SignedCheckpoint,
+        time: u64,
     ) -> Result<bool, Error> {
-        let time = now()?;
         Ok(self
             .seal_need_at(signed.statement.scope, time)
             .await?
@@ -338,7 +338,7 @@ impl<A: RowApplication> Inner<A> {
             }
             for (checkpoint, held) in held {
                 let applies = match held.repair {
-                    true => self.repairs_seal_need(&held.signed).await?,
+                    true => self.repairs_seal_need_at(&held.signed, time).await?,
                     false => {
                         self.unlisted.lists
                             && !self.listed_checkpoint(&held.signed)?

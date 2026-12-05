@@ -196,6 +196,7 @@ impl<A: RowApplication> Inner<A> {
             path,
             unverified,
             scopes: self.readiness_scopes_at(domain, time).await?,
+            credential_time: time,
         }))
     }
     pub(in crate::replica) async fn seal_rebootstrap_of(
@@ -250,7 +251,7 @@ impl<A: RowApplication> Inner<A> {
                         None,
                         &[(scope, id)],
                         Some(&plan.unverified),
-                        now()?,
+                        plan.credential_time,
                     )
                     .await?
                     .is_some(),
@@ -368,8 +369,15 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
     ) -> Result<bool, Error> {
+        self.install_needed_pulled_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn install_needed_pulled_at(
+        &mut self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<bool, Error> {
         let mut installed = false;
-        let mut needs = self.seal_rebootstraps(domain).await?;
+        let mut needs = self.seal_rebootstraps_at(domain, time).await?;
         if let Some(typed) = self.workspace.typed.as_ref() {
             let ranks = super::super::replay::leaf_first_ranks(typed.rows.schema());
             needs.sort_by_key(|need| {
@@ -391,7 +399,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(seal) = self.pulled_seal(id).await?
                 && self.path_index(domain, seal)?.is_some()
             {
-                installed |= self.install_pulled(need.scope, id).await?
+                installed |= self.install_pulled_at(need.scope, id, time).await?
                     == checkpoint::pulled::PulledInstall::Installed;
             }
         }
@@ -466,6 +474,7 @@ pub(in crate::replica) struct RebootstrapPlan {
     removing: Option<usize>,
     unverified: BTreeSet<ResourceScope>,
     scopes: Vec<(ResourceScope, Option<i64>)>,
+    credential_time: u64,
 }
 
 impl<A: RowApplication> Inner<A> {

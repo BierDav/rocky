@@ -850,6 +850,7 @@ mod tests {
         let at = |budgeted_bytes| rocky_secure::RetentionUsage {
             budgeted_bytes,
             hard_bytes: 64 << 20,
+            relief_requested: false,
         };
         assert!(!history_near_limit(at((48 << 20) - 1), false));
         assert!(history_near_limit(at(48 << 20), false));

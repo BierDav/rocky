@@ -36,6 +36,7 @@ pub(super) struct ReplayRequest {
 }
 pub use audit::{AuditReport, ReplicaDiverged};
 use p2panda_core::Signature;
+pub(super) use prune::Replicas;
 pub use prune::{PruneBlock, PruneReport};
 use rocky_credentials::DAY;
 use std::borrow::Cow;
@@ -588,6 +589,7 @@ impl Default for RetentionLimits {
 pub struct RetentionUsage {
     pub budgeted_bytes: u64,
     pub hard_bytes: u64,
+    pub relief_requested: bool,
 }
 #[derive(Clone, Debug)]
 pub struct CheckpointStatus {
@@ -1926,6 +1928,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(RetentionUsage {
             budgeted_bytes: inner.budgeted_bytes().await?,
             hard_bytes: inner.limits.hard_bytes as u64,
+            relief_requested: *inner.history_relief.borrow(),
         })
     }
     pub async fn checkpoint_status(&self, scope: ResourceScope) -> Result<CheckpointStatus, Error> {

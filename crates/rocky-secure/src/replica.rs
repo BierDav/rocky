@@ -5,6 +5,7 @@ mod live_publication;
 pub(crate) mod lock;
 mod maintenance;
 mod membership;
+pub use membership::MembershipRevision;
 mod wal;
 #[cfg(any(test, feature = "qualification"))]
 pub use lock::LockMeasurements;
@@ -478,6 +479,8 @@ pub(super) struct Inner<A> {
     membership_events: watch::Sender<()>,
     pub(super) authority_events: watch::Sender<u64>,
     recovery_events: watch::Sender<i64>,
+    membership_revision: MembershipRevision,
+    history_relief: watch::Sender<bool>,
     rebuilding_tip: bool,
     opening_revocations: Option<RevocationSet>,
     tip_base: bool,
@@ -1208,6 +1211,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             membership_events: watch::channel(()).0,
             authority_events: watch::channel(1).0,
             recovery_events: watch::channel(0).0,
+            membership_revision: MembershipRevision::default(),
+            history_relief: watch::channel(false).0,
             rebuilding_tip: false,
             engine: rocky_core::EngineIdentity::current(),
             opening_revocations: None,
@@ -1580,6 +1585,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock(crate::replica::Class::Background)
             .await
             .recovery_events
+            .subscribe()
+    }
+    pub async fn observe_history_relief(&self) -> watch::Receiver<bool> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .history_relief
             .subscribe()
     }
     pub async fn clock_wait(&self) -> Result<Option<std::time::Duration>, Error> {
@@ -2496,12 +2508,17 @@ impl<A: RowApplication> Inner<A> {
         if self.publishing {
             return Ok(());
         }
+        let (incoming, hard_bytes) = (incoming as u64, self.limits.hard_bytes as u64);
         if self
             .budgeted_bytes()
             .await?
-            .checked_add(incoming as u64)
-            .is_none_or(|total| total > self.limits.hard_bytes as u64)
+            .checked_add(incoming)
+            .is_none_or(|total| total > hard_bytes)
         {
+            if incoming <= hard_bytes {
+                self.history_relief
+                    .send_if_modified(|requested| !std::mem::replace(requested, true));
+            }
             return Err(Error::HistoryFull);
         }
         Ok(())
@@ -2686,6 +2703,7 @@ impl<A: RowApplication> Inner<A> {
         if merged == self.config.revocations {
             return Ok(added);
         }
+        self.revise_membership();
         let authority_changed = !added.is_empty()
             || self.config.revocations.certificates().any(|certificate| {
                 let node = certificate.capability.subject;

@@ -1122,6 +1122,97 @@ async fn compaction_at_seals_keeps_retained_bytes_bounded_then_backpressure() {
     b.audit(f.public).await.unwrap();
 }
 
+fn public_block<'a>(f: &Fixture, report: &'a crate::CompactReport) -> Option<&'a PruneBlock> {
+    report
+        .blocked
+        .iter()
+        .find(|(scope, _)| *scope == f.public)
+        .map(|(_, block)| block)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_only_replica_prunes_its_sole_copies_so_a_full_history_takes_writes_again() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("only.db");
+    let key = PrivateKey::new();
+    let (only, _) = open(&f, &path, &key).await;
+    let frame = only
+        .author(handle(0), insert(&f, 0, "first"), vec![])
+        .await
+        .unwrap();
+    let size = frame.operation().unwrap().header.to_bytes().len() + frame.body_bytes().len();
+    let hard_bytes = 20 * size;
+    only.set_retention_limits(RetentionLimits {
+        hard_bytes,
+        ..RetentionLimits::default()
+    })
+    .await
+    .unwrap();
+    only.set_retention_policy(f.public, RetentionPolicy::default())
+        .await
+        .unwrap();
+    let mut written: u16 = 1;
+    for _ in 0..3 {
+        let refused = loop {
+            match only
+                .author_buffered(handle(written), insert(&f, written, "row"), vec![])
+                .await
+            {
+                Ok(_) => written += 1,
+                Err(error) => break error,
+            }
+            assert!(written < 100, "the hard bound never refused a write");
+        };
+        assert!(matches!(refused, Error::HistoryFull), "{refused:?}");
+        seal_main(&only, &f.publisher, f.public.domain).await;
+        let shared = only.compact(f.public.domain, 0).await.unwrap();
+        assert_eq!(shared.pruned, 0);
+        assert!(
+            matches!(public_block(&f, &shared), Some(PruneBlock::SoleCopy { .. })),
+            "a replica that may have peers keeps operations no other copy holds: {shared:?}"
+        );
+        assert!(matches!(
+            only.author_buffered(handle(written), insert(&f, written, "row"), vec![])
+                .await,
+            Err(Error::HistoryFull)
+        ));
+        let alone = only.compact_as_only_replica(f.public.domain).await.unwrap();
+        assert!(
+            alone.pruned > 0 && public_block(&f, &alone).is_none(),
+            "{alone:?}"
+        );
+        assert!(only.retained_bytes().await.unwrap() * 2 < hard_bytes as u64);
+    }
+    assert!(
+        u64::from(written) * size as u64 > 2 * hard_bytes as u64,
+        "the only replica wrote more history than its hard bound"
+    );
+    assert_eq!(all_rows(&f, &only).await.len(), usize::from(written));
+    only.audit(f.public).await.unwrap();
+
+    let other = PrivateKey::new();
+    only.set_retention_policy(f.public, policy(&[&other], &[]))
+        .await
+        .unwrap();
+    only.author_buffered(handle(written), insert(&f, written, "row"), vec![])
+        .await
+        .unwrap();
+    seal_main(&only, &f.publisher, f.public.domain).await;
+    let required = only.compact_as_only_replica(f.public.domain).await.unwrap();
+    assert!(
+        matches!(
+            public_block(&f, &required),
+            Some(PruneBlock::Unacknowledged { peer, .. }) if *peer == rocky_credentials::PeerId::of(other.public_key())
+        ),
+        "an explicitly required peer still holds back pruning: {required:?}"
+    );
+    drop(only);
+    let only = open(&f, &path, &key).await.0;
+    only.audit(f.public).await.unwrap();
+    assert_eq!(all_rows(&f, &only).await.len(), usize::from(written) + 1);
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn late_copy_of_a_pruned_dependency_releases_a_waiting_frame() {
     let f = Fixture::new();

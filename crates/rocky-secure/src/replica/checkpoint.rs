@@ -36,6 +36,7 @@ pub(super) struct ReplayRequest {
 }
 pub use audit::{AuditReport, ReplicaDiverged};
 use p2panda_core::Signature;
+pub(super) use prune::Replicas;
 pub use prune::{PruneBlock, PruneReport};
 use rocky_credentials::DAY;
 use std::borrow::Cow;

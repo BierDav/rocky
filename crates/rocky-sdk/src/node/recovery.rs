@@ -29,7 +29,47 @@ impl Node {
         }
         recovered?;
         self.follow_main_when_held().await?;
+        self.relieve_history_alone().await?;
         self.blockers().await
+    }
+    async fn relieve_history_alone(&self) -> Result<(), Failure> {
+        if !self.history_relief_due().await? {
+            return Ok(());
+        }
+        let scope = self.domain().scope;
+        if self
+            .replica
+            .tip_observation(scope)
+            .await?
+            .operations_since_seal
+            > 0
+        {
+            self.seal_followed(scope).await?;
+        }
+        match self.replica.compact_as_only_replica(scope).await {
+            Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    async fn history_relief_due(&self) -> Result<bool, Failure> {
+        let usage = self.replica.retention_usage().await?;
+        if usage.budgeted_bytes < usage.hard_bytes / 2 {
+            return Ok(false);
+        }
+        self.only_device().await
+    }
+    pub(super) async fn only_device(&self) -> Result<bool, Failure> {
+        let settings = self.settings_snapshot().await;
+        if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {
+            return Ok(false);
+        }
+        drop(settings);
+        let own = Settings::node_key(&self.vault)?.public_key();
+        Ok(self
+            .membership()
+            .await?
+            .all()
+            .all(|(_, linked)| linked.node == own || linked.line_signer))
     }
     pub(super) async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
         match self.replica.compact(scope, 0).await {
@@ -267,7 +307,9 @@ impl Node {
                     () = &mut tick, if local => break,
                     () = &mut due, if clock.is_some() => break,
                 }
-                if !self.blockers().await.unwrap_or_default().is_empty() {
+                if self.history_relief_due().await.unwrap_or(false)
+                    || !self.blockers().await.unwrap_or_default().is_empty()
+                {
                     break;
                 }
             }

@@ -198,6 +198,19 @@ async fn add(node: &Node, handle: u8) -> Result<(), Failure> {
     Ok(())
 }
 
+async fn add_numbered(node: &Node, handle: i64) -> Result<(), Failure> {
+    let sql = node.sql_session(SqlOptions::default()).await?;
+    sql.run("BEGIN", Vec::new()).await?;
+    sql.run(
+        "INSERT INTO items(key,title) VALUES(?,'Milk')",
+        vec![SqlValue::Text(handle.to_string())],
+    )
+    .await?;
+    sql.commit(commitment("rocky.sdk.mutation.v1", &handle.to_le_bytes()))
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn idle_has_no_poll_and_a_commit_reaches_the_peer_without_time_advancing()
 -> Result<(), Failure> {

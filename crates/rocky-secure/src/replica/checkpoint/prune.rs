@@ -13,6 +13,11 @@ pub enum PruneBlock {
         operation: Hash,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::replica) enum Replicas {
+    Others,
+    OnlyThis,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneReport {
     pub pruned: u64,
@@ -45,7 +50,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 &self.inner,
             )
             .await?;
-            let step = inner.prune_step(scope).await?;
+            let step = inner.prune_step(scope, Replicas::Others).await?;
             report.pruned += step.pruned;
             report.blocked = step.blocked;
             if !step.more {
@@ -90,6 +95,7 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn prune_step(
         &mut self,
         scope: ResourceScope,
+        replicas: Replicas,
     ) -> Result<PruneStep, Error> {
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoCheckpoint));
@@ -139,7 +145,11 @@ impl<A: RowApplication> Inner<A> {
             .map(|signed| signed.statement.outcomes.clone());
         transaction!(self, |inner| {
             let mut step = match bound {
-                Some(bound) => inner.prune_applied(scope, id, bound, &policy).await?,
+                Some(bound) => {
+                    inner
+                        .prune_applied(scope, id, bound, &policy, replicas)
+                        .await?
+                }
                 None => PruneStep {
                     pruned: 0,
                     blocked: None,
@@ -161,6 +171,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         policy: &RetentionPolicy,
+        replicas: Replicas,
     ) -> Result<PruneStep, Error> {
         let blob = encode(&scope)?;
         let candidates = collect_rows(
@@ -220,7 +231,8 @@ impl<A: RowApplication> Inner<A> {
                     operation,
                 })
                 .or_else(|| {
-                    (peers.len() < policy.copies).then_some(PruneBlock::SoleCopy { operation })
+                    (replicas == Replicas::Others && peers.len() < policy.copies)
+                        .then_some(PruneBlock::SoleCopy { operation })
                 });
             if step.blocked.is_some() {
                 step.more = false;

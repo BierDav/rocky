@@ -1,6 +1,6 @@
 use super::checkpoint::{
-    CHECKPOINT_FORMAT, CheckpointStatement, LogPosition, Overlay, PruneBlock, STEP_OPERATIONS,
-    STEP_ROWS, SetSummary, Sets,
+    CHECKPOINT_FORMAT, CheckpointStatement, LogPosition, Overlay, PruneBlock, Replicas,
+    STEP_OPERATIONS, STEP_ROWS, SetSummary, Sets,
 };
 use super::*;
 use rocky_core::Scope;
@@ -2103,14 +2103,28 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
     }
     pub async fn compact(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
+        self.compact_for(domain, keep, Replicas::Others).await
+    }
+    pub async fn compact_as_only_replica(&self, domain: Scope) -> Result<CompactReport, Error> {
+        self.compact_for(domain, 0, Replicas::OnlyThis).await
+    }
+    async fn compact_for(
+        &self,
+        domain: Scope,
+        keep: usize,
+        replicas: Replicas,
+    ) -> Result<CompactReport, Error> {
         let span = tracing::debug_span!(
             "compact",
             domain = rocky_core::domain_label(&domain),
             pruned = tracing::field::Empty,
             outcome = tracing::field::Empty
         );
-        let result =
-            tracing::Instrument::instrument(self.compact_inner(domain, keep), span.clone()).await;
+        let result = tracing::Instrument::instrument(
+            self.compact_inner(domain, keep, replicas),
+            span.clone(),
+        )
+        .await;
         if let Ok(report) = &result {
             span.record("pruned", report.pruned);
         }
@@ -2272,7 +2286,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ..CompactReport::default()
         })
     }
-    async fn compact_inner(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
+    async fn compact_inner(
+        &self,
+        domain: Scope,
+        keep: usize,
+        replicas: Replicas,
+    ) -> Result<CompactReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let credential_time = now()?;
@@ -2333,7 +2352,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         for (scope, _) in inner.domain_scopes_at(domain, credential_time).await? {
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
-                let step = inner.prune_step(scope).await?;
+                let step = inner.prune_step(scope, replicas).await?;
                 report.pruned += step.pruned;
                 if step.more {
                     continue;

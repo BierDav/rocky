@@ -188,7 +188,10 @@ impl Fields {
             .unwrap_or(0)
     }
     fn failed(&self) -> bool {
-        self.get("outcome") != Some("ok")
+        self.get("outcome").is_some_and(|outcome| outcome != "ok")
+    }
+    fn succeeded(&self) -> bool {
+        self.get("outcome") == Some("ok")
     }
     fn kind(&self) -> String {
         match (self.get("outcome"), self.get("reason"), self.get("error")) {
@@ -429,9 +432,9 @@ where
                     .phases
                     .entry(Phase::CheckpointPages)
                     .or_default();
-                match fields.failed() {
-                    true => counts.error(format!("staging: {}", fields.kind())),
-                    false => counts.pages_staged += fields.number("pages"),
+                match fields.succeeded() {
+                    true => counts.pages_staged += fields.number("pages"),
+                    false => counts.error(format!("staging: {}", fields.kind())),
                 }
             }),
             "page_apply" => self.update(|state| {
@@ -481,6 +484,9 @@ mod tests {
                 drop(
                     tracing::debug_span!(parent: &session, "request", family = "checkpoints", outcome = "refused"),
                 );
+                drop(
+                    tracing::debug_span!(parent: &session, "request", family = "acknowledgment", outcome = Empty),
+                );
                 drop(tracing::debug_span!(
                     "checkpoint_import",
                     replaced = true,
@@ -521,6 +527,12 @@ mod tests {
         assert_eq!(
             tallied.exchanges.errors.get("link drain timeout after # s"),
             Some(&1)
+        );
+        let replies = tallied.phase(Phase::Replies);
+        assert_eq!(
+            (replies.round_trips, replies.errors.len()),
+            (1, 0),
+            "a one-way message expects no reply, so its request never records an outcome"
         );
     }
 

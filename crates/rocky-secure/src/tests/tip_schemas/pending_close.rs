@@ -194,3 +194,28 @@ async fn a_close_over_a_frame_waiting_on_a_dependency_still_switches_and_finaliz
     a.recover_locally().await.unwrap();
     finalizes_without_waiting(&lineage, &a).await;
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_close_without_parent_reads_still_stages_over_a_pending_frame() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, c_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    insert(&a, "base", "sealed").await;
+    insert(&c, "late", "waits at the close").await;
+    let frames = frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    {
+        let mut inner = a.inner.lock(crate::replica::Class::Background).await;
+        for frame in &frames {
+            inner.poisoned.insert(frame.id().unwrap());
+        }
+    }
+    for status in a.receive_all(frames).await {
+        status.unwrap();
+    }
+
+    let mut stage = super::staging::candidate(&lineage, &a).await;
+    stage.parents.clear();
+    a.stage_schema(stage).await.unwrap();
+}

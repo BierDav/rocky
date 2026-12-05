@@ -555,6 +555,104 @@ async fn frontier_acknowledgments_require_proved_custody() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_planning_recovers_all_offers_from_an_oversized_batch() {
+    use crate::replica::{CoveredMark, LogPosition};
+    use crate::storage::bindings;
+    use rocky_core::SqlValue;
+
+    let root = rocky_platform::fs::Scratch::new().await;
+    let f = Fixture::new(1);
+    let server = open(&f, root.path(), "server.db", &[Right::Read, Right::Insert]).await;
+    let client = open(&f, root.path(), "client.db", &[Right::Read]).await;
+    server.install_key(f.key("products", 0)).await.unwrap();
+    let mut scopes = Vec::new();
+    for partition in 1..=49 {
+        f.keys(&server, partition, &["customers"]).await;
+        f.keys(&client, partition, &["customers"]).await;
+        f.insert(&server, partition, &["customers"], [partition as u8; 32])
+            .await;
+        scopes.push(f.scope("customers", partition));
+    }
+    crate::tests::seal_and_compact(&server, &f.publisher, f.domain).await;
+    crate::tests::exchange_graphs(&server, &client, f.domain).await;
+
+    let mut frontier = (1..=23)
+        .map(|seed| LogPosition {
+            author: PrivateKey::from_bytes(&[seed; 32]).public_key(),
+            sequence: 10_000,
+            hash: Hash::from_bytes([seed; 32]),
+            clock: 10_000,
+        })
+        .collect::<Vec<_>>();
+    frontier.sort_by_key(|head| head.author);
+    let mut identities = frontier
+        .iter()
+        .map(|head| CoveredMark {
+            author: crate::writer::writer(&head.author),
+            signer: head.author,
+            sequence: head.sequence,
+            own: head.sequence,
+        })
+        .collect::<Vec<_>>();
+    identities.sort_by_key(|mark| mark.author);
+
+    let mut expected = Vec::new();
+    let mut offers = Vec::new();
+    for scope in &scopes {
+        let mut statement = server.checkpoint(*scope).await.unwrap().statement;
+        statement.frontier.clone_from(&frontier);
+        statement.identities.clone_from(&identities);
+        let inner = server.inner.lock(crate::replica::Class::Background).await;
+        let signed = SignedCheckpoint::sign(
+            statement,
+            &inner.config.node,
+            inner.config.credentials.clone(),
+        )
+        .unwrap();
+        inner
+            .conn
+            .execute(
+                "UPDATE secure_checkpoints SET signed=? WHERE scope=(SELECT id FROM secure_scope_state WHERE scope=?)",
+                bindings(vec![SqlValue::Blob(signed.to_bytes().unwrap()), SqlValue::Blob(encode(scope).unwrap())]),
+            )
+            .await
+            .unwrap();
+        expected.push(Some((signed.id().unwrap(), signed.statement.rows.count)));
+        offers.push(checkpoints::CheckpointOfferReply::Offered(Some(Box::new(
+            signed,
+        ))));
+    }
+
+    let (mut c, mut s) = pair(&client, &server).await;
+    let oversized = s
+        .send(CheckpointMessage::Offers { offers })
+        .await
+        .unwrap_err();
+    assert!(
+        oversized
+            .to_string()
+            .contains("native checkpoints frame quota")
+    );
+    let (planned, served) = tokio::join!(
+        async {
+            let planned = c.offered_rows(&client, &scopes).await;
+            c.close().await.unwrap();
+            planned
+        },
+        s.serve_to_end(&server)
+    );
+    served.unwrap();
+    assert_eq!(
+        planned
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        expected
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_no_frames_partition_base_moves_by_its_tuple_and_stays_hidden() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::new(1);

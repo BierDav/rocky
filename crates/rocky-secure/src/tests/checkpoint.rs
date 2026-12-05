@@ -1041,23 +1041,6 @@ async fn rebootstrap_refuses_unverifiable_checkpoints() {
     assert!(c.finish_rebootstrap(f.public).await.is_err());
     assert_eq!(all_rows(&f, &c).await, before);
     c.audit(f.public).await.unwrap();
-    a.author(handle(60), insert(&f, 60, "newer"), vec![])
-        .await
-        .unwrap();
-    compacted(&f, &a).await;
-    assert!(
-        a.checkpoint_page(
-            c_key.public_key(),
-            &c_credentials,
-            f.public,
-            checkpoint,
-            None,
-            4096
-        )
-        .await
-        .is_err(),
-        "a superseded checkpoint is not served any more"
-    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -2354,7 +2337,107 @@ async fn checkpoint_export_refuses_a_changed_stored_signer_page() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn checkpoint_export_refuses_a_replaced_checkpoint_for_its_scope() {
+async fn checkpoint_import_finishes_after_the_serving_scope_compacts_again() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (a, _) = open(&f, &dir.path().join("a.db"), &PrivateKey::new()).await;
+    let signed = checkpoint_for_export(&f, &a, 40).await;
+    let checkpoint = signed.id().unwrap();
+    let expected = all_rows(&f, &a).await;
+    a.author(handle(41), insert(&f, 41, "later"), vec![])
+        .await
+        .unwrap();
+    seal_main(&a, &f.publisher, f.public.domain).await;
+    let peer = PrivateKey::new();
+    let (b, credentials) = open(&f, &dir.path().join("b.db"), &peer).await;
+    share_graph(&f, &a, (&b, &peer, &credentials)).await;
+    b.begin_rebootstrap(signed).await.unwrap();
+    let first = a
+        .checkpoint_page(
+            peer.public_key(),
+            &credentials,
+            f.public,
+            checkpoint,
+            None,
+            MAX_SECURE_FRAME,
+        )
+        .await
+        .unwrap();
+    let mut after = Some(first.next.expect("the first page leaves rows to pull"));
+    b.stage_checkpoint_page(first).await.unwrap();
+
+    let export = a.checkpoint_page(
+        peer.public_key(),
+        &credentials,
+        f.public,
+        checkpoint,
+        after,
+        MAX_SECURE_FRAME,
+    );
+    let second = change_during_checkpoint_export(&a, export, async {
+        a.compact(f.public.domain, 0).await.unwrap();
+    })
+    .await
+    .unwrap();
+    after = Some(
+        second
+            .next
+            .expect("another page follows the interrupted page"),
+    );
+    b.stage_checkpoint_page(second).await.unwrap();
+    let replaced = a.checkpoint(f.public).await.unwrap().id().unwrap();
+    assert_ne!(replaced, checkpoint);
+    let offered = a
+        .checkpoint_offer(peer.public_key(), &credentials, f.public)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered.id().unwrap(), checkpoint);
+
+    let newcomer = PrivateKey::new();
+    let (c, fresh) = open(&f, &dir.path().join("c.db"), &newcomer).await;
+    share_graph(&f, &a, (&c, &newcomer, &fresh)).await;
+    let offered = a
+        .checkpoint_offer(newcomer.public_key(), &fresh, f.public)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered.id().unwrap(), replaced);
+    assert!(matches!(
+        a.checkpoint_page(newcomer.public_key(), &fresh, f.public, checkpoint, after, MAX_SECURE_FRAME).await,
+        Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSuperseded>()
+    ));
+
+    while after.is_some() {
+        let page = a
+            .checkpoint_page(
+                peer.public_key(),
+                &credentials,
+                f.public,
+                checkpoint,
+                after,
+                MAX_SECURE_FRAME,
+            )
+            .await
+            .unwrap();
+        after = page.next;
+        b.stage_checkpoint_page(page).await.unwrap();
+    }
+    assert_eq!(
+        b.finish_rebootstrap(f.public).await.unwrap().checkpoint,
+        checkpoint
+    );
+    assert_eq!(all_rows(&f, &b).await, expected);
+    let offered = a
+        .checkpoint_offer(peer.public_key(), &credentials, f.public)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered.id().unwrap(), replaced);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn checkpoint_export_refuses_an_untracked_source_change_for_its_scope() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let source_key = PrivateKey::new();

@@ -1765,6 +1765,9 @@ impl<A: RowApplication> Inner<A> {
         }
         let through = bound.unwrap_or(cursor);
         if self.replayed_scope(scope) {
+            if let Some((_, signed)) = &previous {
+                self.retain_checkpoint_exports(scope, id, signed).await;
+            }
             return self
                 .compact_replayed(
                     scope,
@@ -1802,6 +1805,9 @@ impl<A: RowApplication> Inner<A> {
                     .await?;
                 return Ok(false);
             }
+        }
+        if let Some((_, signed)) = &previous {
+            self.retain_checkpoint_exports(scope, id, signed).await;
         }
         let mut sets = match self.checkpoint_record(id, true).await? {
             Some(record) if base.is_some() => record.sets,

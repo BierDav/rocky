@@ -624,7 +624,7 @@ impl NativeSession {
                     .await?
             }
         };
-        let catch_up = if already_installed || rebootstrap.is_some() {
+        let mut catch_up = if already_installed || rebootstrap.is_some() {
             self.catch_up(replica, scope, quota).await?
         } else {
             CatchUp {
@@ -633,9 +633,12 @@ impl NativeSession {
             }
         };
         if catch_up.behind {
-            return Err(denied(
-                "still behind the peer's pruned_prefix after bootstrap",
-            ));
+            if rebootstrap.is_none() {
+                return Err(denied(
+                    "still behind the peer's pruned_prefix after bootstrap",
+                ));
+            }
+            catch_up.exhausted = true;
         }
         Ok(Some(ScopeSync {
             rebootstrap,
@@ -670,11 +673,7 @@ impl NativeSession {
                 });
             }
             catch_up = self.catch_up(replica, scope, quota).await?;
-            if catch_up.behind {
-                return Err(denied(
-                    "still behind the peer's pruned_prefix after rebootstrap",
-                ));
-            }
+            catch_up.exhausted |= catch_up.behind;
         }
         Ok(ScopeSync {
             rebootstrap,

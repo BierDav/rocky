@@ -51,12 +51,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(creations)
     }
-    pub(super) async fn page_header_needed(
+    pub(super) async fn page_header_first(
         &self,
         id: i64,
         header: Commitment,
-        after: Option<Commitment>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Commitment, Error> {
         let mut rows = self
             .conn
             .query(
@@ -69,6 +68,6 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .ok_or_else(|| Error::Corrupt("checkpoint header reference missing".into()))?
             .get(0)?;
-        Ok(after.is_none_or(|after| first.as_slice() > after.as_slice()))
+        row_of(&first)
     }
 }

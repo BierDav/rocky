@@ -51,7 +51,7 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
     ) -> Result<(), Error> {
-        let graph = graph_statements(replica).await?;
+        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
         self.reconcile_graph(replica, None, &graph).await?;
         self.send(TipMessage::Followed(replica.followed_tip().await))
             .await?;
@@ -126,6 +126,7 @@ impl NativeSession {
                 self.send(TipMessage::Stored).await
             }
             TipMessage::Followed(tip) => {
+                self.tip_graph = None;
                 if !self.tip_incoming.is_empty() {
                     return Err(denied("tip graph push is incomplete"));
                 }
@@ -144,7 +145,7 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         initiator: bool,
     ) -> Result<(), Error> {
-        let graph = graph_statements(replica).await?;
+        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
         let ids: Vec<_> = graph.iter().map(|(id, _)| *id).collect();
         let digest = ids_digest(&ids)?;
         let TipMessage::Digest(theirs) = self
@@ -173,10 +174,17 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
     ) -> Result<GraphSnapshot, Error> {
-        if let Some(graph) = &self.tip_graph {
-            return Ok(graph.clone());
+        if let Some(graph) = self.tip_graph.clone() {
+            if let Err(refused) = replica
+                .tip_graph_allowed(&self.presented, &self.credentials)
+                .await
+            {
+                self.tip_graph = None;
+                return Err(refused);
+            }
+            return Ok(graph);
         }
-        let graph = graph_statements(replica).await?;
+        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
         self.tip_graph = Some(graph.clone());
         Ok(graph)
     }

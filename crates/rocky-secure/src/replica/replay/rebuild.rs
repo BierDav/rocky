@@ -675,7 +675,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let domain = typed.domain;
             let waiting: BTreeSet<ResourceScope> = self
-                .seal_rebootstraps(domain)
+                .seal_rebootstraps_at(domain, time)
                 .await?
                 .into_iter()
                 .map(|need| need.scope)
@@ -818,6 +818,13 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: rocky_core::Scope,
     ) -> Result<(bool, Option<String>), Error> {
+        self.retry_rederive_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn retry_rederive_at(
+        &mut self,
+        domain: rocky_core::Scope,
+        time: u64,
+    ) -> Result<(bool, Option<String>), Error> {
         if !self
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -829,7 +836,6 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok((false, None));
         }
-        let time = now()?;
         let result = transaction!(self, |inner| {
             let result = inner.rederive_replayed(None, time).await?;
             if result == Rederived::Done {

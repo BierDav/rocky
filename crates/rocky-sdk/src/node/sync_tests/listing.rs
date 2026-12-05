@@ -490,6 +490,7 @@ async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
                 })
                 .await;
             let skipped = admin.publish_for_members().await;
+            let repeated = admin.publish_for_members().await;
             let expired_mid_run = rocky_secure::skew_clock(0);
 
             assert_eq!(
@@ -497,6 +498,7 @@ async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
                 "the device expired after the member compaction committed"
             );
             assert!(skipped.is_none(), "{skipped:?}");
+            assert!(repeated.is_none(), "{repeated:?}");
             let after = admin.replica.compaction_status(domain).await?;
             assert_eq!(after.compacted, before.finalized);
             let failures: Vec<_> = admin

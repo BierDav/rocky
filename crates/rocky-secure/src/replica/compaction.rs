@@ -497,8 +497,15 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Some("a scope is being imported".into()));
             }
         }
-        let awaiting = self.awaiting_listed_checkpoint(domain).await?;
-        if scopes.iter().any(|(scope, _)| awaiting.contains(scope)) {
+        if self
+            .seal_rebootstraps_at(domain, credential_time)
+            .await?
+            .into_iter()
+            .any(|need| {
+                need.replay == FrameReplay::Never
+                    && scopes.iter().any(|(scope, _)| *scope == need.scope)
+            })
+        {
             return Ok(Some("a scope waits for a listed checkpoint".into()));
         }
         self.seal_coverage_waits_with_unverified(
@@ -2070,7 +2077,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn unserved_bases(&self, domain: Scope) -> Result<bool, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
-        for (scope, _) in inner.readiness_scopes(domain).await? {
+        let credential_time = now()?;
+        if !inner.device_credential_valid(credential_time) {
+            return Ok(false);
+        }
+        for (scope, _) in inner.readiness_scopes_at(domain, credential_time).await? {
             if inner.served_checkpoint(scope).await?.is_none() {
                 return Ok(true);
             }
@@ -2269,7 +2280,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let rederiving = inner
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
-            && inner.retry_rederive(domain).await?.1.is_some();
+            && inner
+                .retry_rederive_at(domain, credential_time)
+                .await?
+                .1
+                .is_some();
         let (target, recompacting) = match inner
             .compaction_target(domain, keep, credential_time)
             .await?

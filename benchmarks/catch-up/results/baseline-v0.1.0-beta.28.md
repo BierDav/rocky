@@ -29,10 +29,17 @@ the history length.
 The tip graph phase is the costliest part of each pass: about 400 round trips
 and 440 to 580 KiB per exchange, with no row or checkpoint transfer behind it.
 
+Main at 4486aec4 (after v0.1.0-beta.29, with #138, #149 and #151) stalls the
+same way ([main-4486aec4.jsonl](main-4486aec4.jsonl)): 141 of 141 offer
+requests refused for each arrival, 0 readable rows, and 57,992 tip graph round
+trips (81 MiB) over 144 exchanges for the returning member.
+
 ## Largest shape main completes: 33 scopes, full history
 
 Same history at 33 scopes (35 with system scopes, 23 signers, 1416 rows). Both
-arrivals catch up in one pass and converge. Catch-up stage, seed 1:
+arrivals catch up in one pass and converge, on beta.28 and on 4486aec4, where
+the fresh join spent 12 exchanges, 1,562 round trips and 5 refused pages, and
+the returning member 3,550 round trips. Catch-up stage on beta.28, seed 1:
 
 | phase | invited trips | invited KiB | returning trips | returning KiB |
 | --- | ---: | ---: | ---: | ---: |

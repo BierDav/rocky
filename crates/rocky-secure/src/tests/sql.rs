@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(not(target_family = "wasm"))]
 mod admission_cost;
 #[cfg(not(target_family = "wasm"))]
 mod catch_up;

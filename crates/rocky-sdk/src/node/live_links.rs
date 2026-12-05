@@ -710,21 +710,10 @@ impl Node {
         let changed = watch::channel(None).0;
         let mut tokens = BTreeMap::new();
         let mut cursors = BTreeMap::new();
-        for scope in &opened.held {
-            let token = match opened.local_states.get(scope) {
-                Some(token) => ScopeToken::from_handshake(*token),
-                None => ScopeToken::read(self, *scope).await?,
-            };
-            let reading = ScopeReading::racing_commit_stays_dirty(
-                self,
-                &service.live,
-                ScopeReadSite::LinkOpen,
-                *scope,
-                token,
-            )
-            .await?;
-            tokens.insert(*scope, reading.token());
-            cursors.insert(*scope, reading.into_frontier());
+        for (scope, state) in std::mem::take(&mut opened.local_states) {
+            let reading = ScopeReading::from_handshake(&service.live, scope, state).await?;
+            tokens.insert(scope, reading.token());
+            cursors.insert(scope, reading.into_frontier());
         }
         let peer_tokens: BTreeMap<_, _> = opened
             .states

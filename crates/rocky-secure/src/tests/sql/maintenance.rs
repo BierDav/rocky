@@ -1,21 +1,5 @@
 use super::*;
 
-async fn buffered(
-    replica: &EncryptedReplica<TypedRows>,
-    scope: ResourceScope,
-) -> SecureSql<TypedRows> {
-    replica
-        .session([scope].into())
-        .await
-        .unwrap()
-        .sql(SqlOptions {
-            acknowledge: crate::CommitClass::Buffered,
-            ..SqlOptions::default()
-        })
-        .await
-        .unwrap()
-}
-
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn failed_flush_keeps_sql_maintenance_queued_until_retry() {
     let t = Typed::new();

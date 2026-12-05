@@ -47,6 +47,18 @@ impl TokenSource {
     }
 }
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) fn authorize_held_reader(
+        &self,
+        peer: PublicKey,
+        chain: &CredentialChain,
+        scope: ResourceScope,
+    ) -> Result<(), Error> {
+        let grants = self.verify_chain_scopes(chain, peer, now()?, &[scope])?;
+        if !self.can_read_key(scope, &grants) {
+            return Err(denied("held changes require whole-scope read authority"));
+        }
+        Ok(())
+    }
     pub(in crate::replica) async fn hold_members(
         &self,
         frames: &[(EncryptedFrame, RowPayload)],
@@ -693,12 +705,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         chain: &CredentialChain,
         scope: ResourceScope,
     ) -> Result<(), Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let grants = inner.verify_chain_scopes(chain, peer, now()?, &[scope])?;
-        if !inner.can_read_key(scope, &grants) {
-            return Err(denied("held changes require whole-scope read authority"));
-        }
-        Ok(())
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .authorize_held_reader(peer, chain, scope)
     }
     pub(crate) async fn held_exchange_allowed(
         &self,

@@ -1,5 +1,7 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
+mod admission_cost;
+#[cfg(not(target_family = "wasm"))]
 mod catch_up;
 mod commit_path;
 mod intents;
@@ -300,6 +302,22 @@ async fn sql(
         .await
         .unwrap()
 }
+async fn buffered(
+    replica: &EncryptedReplica<TypedRows>,
+    scope: ResourceScope,
+) -> SecureSql<TypedRows> {
+    replica
+        .session([scope].into())
+        .await
+        .unwrap()
+        .sql(SqlOptions {
+            acknowledge: crate::CommitClass::Buffered,
+            ..SqlOptions::default()
+        })
+        .await
+        .unwrap()
+}
+
 async fn select(session: &SecureSql<TypedRows>, sql: &str) -> Vec<Vec<SqlValue>> {
     session.run(sql, vec![]).await.unwrap().rows
 }

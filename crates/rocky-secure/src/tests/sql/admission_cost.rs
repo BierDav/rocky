@@ -377,3 +377,83 @@ async fn a_peer_revoked_while_the_tip_graph_flushes_receives_no_tip_metadata() {
     }
     assert!(accepted.is_err());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_revoked_during_the_digest_exchange_receives_no_tip_differences() {
+    let wide = Wide::new(2);
+    let dir = Scratch::new().await;
+    let (dialer, acceptor) = (PrivateKey::new(), PrivateKey::new());
+    let (dialing, dialer_chain) = wide.open(&dir.path().join("dialer.db"), &dialer).await;
+    let (accepting, acceptor_chain) = wide.open(&dir.path().join("acceptor.db"), &acceptor).await;
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let (met, met_back) = testing::links(
+        near,
+        far,
+        (&dialing, dialer.clone(), dialer_chain.clone()),
+        (&accepting, acceptor.clone(), acceptor_chain.clone()),
+    )
+    .await;
+    drop((met.unwrap(), met_back.unwrap()));
+    publish_bookmarks(&[&dialing], &wide, 0..4).await;
+    let known_to_the_acceptor = all_tip_statements(&accepting).await.len();
+    let (_, items) = wide
+        .scopes
+        .iter()
+        .find(|(name, _)| name == "items")
+        .unwrap();
+    let sql = buffered(&accepting, *items).await;
+    insert(&sql, "INSERT INTO items VALUES('a','first',0)", vec![])
+        .await
+        .unwrap();
+    dialing.flush().await.unwrap();
+    let (entered, resume) = accepting.pause_flush().await;
+    let dialer_locks = dialing.lock_measurements();
+    dialer_locks.start();
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let admission = testing::links(
+        near,
+        far,
+        (&dialing, dialer, dialer_chain),
+        (&accepting, acceptor.clone(), acceptor_chain),
+    );
+    tokio::pin!(admission);
+    tokio::select! {
+        biased;
+        _ = &mut admission => panic!("admission finished without waiting for the acceptor's flush"),
+        result = entered => result.unwrap(),
+    }
+    let mut dialer_snapshot_taken = false;
+    while !dialer_snapshot_taken {
+        tokio::select! {
+            biased;
+            _ = &mut admission => panic!("admission finished while the acceptor's flush was paused"),
+            () = tokio::task::yield_now() => {
+                dialer_snapshot_taken = dialer_locks
+                    .take()
+                    .holders
+                    .keys()
+                    .any(|(site, _)| site.contains("replica/tips.rs"));
+            }
+        }
+    }
+    dialer_locks.stop();
+    dialing
+        .learn_revocations(&revoking(&wide, acceptor.public_key()))
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    let (dialed, accepted) = admission.await;
+    assert_eq!(
+        all_tip_statements(&accepting).await.len(),
+        known_to_the_acceptor,
+        "a peer revoked after the dialer's snapshot learns none of its differences"
+    );
+    match dialed {
+        Err(Error::Rejected(message)) => assert_eq!(message, crate::network::PEER_REVOKED),
+        other => panic!(
+            "expected the revoked peer to be refused, got {:?}",
+            other.err()
+        ),
+    }
+    assert!(accepted.is_err());
+}

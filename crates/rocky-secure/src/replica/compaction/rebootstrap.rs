@@ -153,7 +153,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<SealRebootstrap>, Error> {
-        let Some(plan) = self.rebootstrap_plan(domain).await? else {
+        self.seal_rebootstraps_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn seal_rebootstraps_at(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Vec<SealRebootstrap>, Error> {
+        let Some(plan) = self.rebootstrap_plan_at(domain, time).await? else {
             return Ok(Vec::new());
         };
         let mut needs = Vec::new();
@@ -166,12 +173,19 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Option<RebootstrapPlan>, Error> {
+        self.rebootstrap_plan_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn rebootstrap_plan_at(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Option<RebootstrapPlan>, Error> {
         if !self.graphs.contains_key(&domain) {
             return Ok(None);
         }
         let path = self.path_ids(domain)?;
         let unverified = self
-            .unverified_scopes(domain)
+            .unverified_scopes_at(domain, time)
             .await?
             .into_iter()
             .map(|(scope, _)| scope)
@@ -181,7 +195,8 @@ impl<A: RowApplication> Inner<A> {
             removing: self.last_removing_seal(domain)?,
             path,
             unverified,
-            scopes: self.readiness_scopes(domain).await?,
+            scopes: self.readiness_scopes_at(domain, time).await?,
+            credential_time: time,
         }))
     }
     pub(in crate::replica) async fn seal_rebootstrap_of(
@@ -228,7 +243,10 @@ impl<A: RowApplication> Inner<A> {
         };
         let missing = if unknown || anchored {
             match (id, self.path_seals(domain)?.last()) {
-                (Some(id), Some(seal)) => self.replay_has_gaps(scope, id, seal).await?,
+                (Some(id), Some(seal)) => {
+                    self.replay_has_gaps(scope, id, seal, plan.credential_time)
+                        .await?
+                }
                 (None, Some(seal)) => self
                     .seal_coverage_waits_with_unverified(
                         domain,
@@ -236,6 +254,7 @@ impl<A: RowApplication> Inner<A> {
                         None,
                         &[(scope, id)],
                         Some(&plan.unverified),
+                        plan.credential_time,
                     )
                     .await?
                     .is_some(),
@@ -272,7 +291,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<Option<SealRebootstrap>, Error> {
-        let Some(plan) = self.rebootstrap_plan(scope.domain).await? else {
+        self.seal_need_at(scope, now()?).await
+    }
+    pub(in crate::replica) async fn seal_need_at(
+        &self,
+        scope: ResourceScope,
+        time: u64,
+    ) -> Result<Option<SealRebootstrap>, Error> {
+        let Some(plan) = self.rebootstrap_plan_at(scope.domain, time).await? else {
             return Ok(None);
         };
         let Some((_, id)) = plan.scopes.iter().find(|(held, _)| *held == scope) else {
@@ -353,8 +379,15 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
     ) -> Result<bool, Error> {
+        self.install_needed_pulled_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn install_needed_pulled_at(
+        &mut self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<bool, Error> {
         let mut installed = false;
-        let mut needs = self.seal_rebootstraps(domain).await?;
+        let mut needs = self.seal_rebootstraps_at(domain, time).await?;
         if let Some(typed) = self.workspace.typed.as_ref() {
             let ranks = super::super::replay::leaf_first_ranks(typed.rows.schema());
             needs.sort_by_key(|need| {
@@ -376,7 +409,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(seal) = self.pulled_seal(id).await?
                 && self.path_index(domain, seal)?.is_some()
             {
-                installed |= self.install_pulled(need.scope, id).await?
+                installed |= self.install_pulled_at(need.scope, id, time).await?
                     == checkpoint::pulled::PulledInstall::Installed;
             }
         }
@@ -451,6 +484,7 @@ pub(in crate::replica) struct RebootstrapPlan {
     removing: Option<usize>,
     unverified: BTreeSet<ResourceScope>,
     scopes: Vec<(ResourceScope, Option<i64>)>,
+    credential_time: u64,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -548,7 +582,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let graph = inner.graph_for(domain)?;
         let mut records = Vec::new();
-        for (scope, id) in inner.domain_scopes(domain).await? {
+        let credential_time = now()?;
+        if !inner.device_credential_valid(credential_time) {
+            return Ok(records);
+        }
+        for (scope, id) in inner.domain_scopes_at(domain, credential_time).await? {
             let Some(signed) = inner
                 .checkpoint_record(id, true)
                 .await?

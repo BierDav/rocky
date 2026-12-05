@@ -69,6 +69,17 @@ impl Node {
         }
         .await;
         if let Err(error) = published {
+            if matches!(
+                error.downcast_ref::<rocky_secure::Error>(),
+                Some(rocky_secure::Error::Rejected(reason))
+                    if matches!(
+                        reason.as_str(),
+                        "invalid or expired node credential" | "invalid or revoked credential"
+                    )
+            ) && !self.replica.device_credential_valid().await
+            {
+                return None;
+            }
             self.activity
                 .record_changed(crate::activity::ActivityKind::MemberSealFailed {
                     error: (error.to_string()).to_owned(),
@@ -209,6 +220,7 @@ impl Node {
     }
     async fn signs_for_members(&self) -> bool {
         self.replica.followed_bookmark().await.is_some()
+            && self.replica.device_credential_valid().await
             && self.tip_signer(self.domain().scope).await.is_ok()
     }
     pub(crate) async fn drive_recovery(self: Arc<Self>) {

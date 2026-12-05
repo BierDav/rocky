@@ -102,6 +102,12 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeState {
+    pub token: Commitment,
+    pub frontier: ScopeFrontier,
+}
+
 pub struct Link {
     pub peer: PublicKey,
     #[cfg(test)]
@@ -114,7 +120,7 @@ pub struct Link {
     pub expires: u64,
     pub clock_offset: i64,
     pub credentials: CredentialChain,
-    pub local_states: std::collections::BTreeMap<ResourceScope, Commitment>,
+    pub local_states: std::collections::BTreeMap<ResourceScope, ScopeState>,
     pub states: std::collections::BTreeMap<ResourceScope, Commitment>,
     pub channels: channels::Channels,
     pub reader: Reader,
@@ -444,10 +450,21 @@ pub(crate) async fn scope_tokens<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scopes: &[ResourceScope],
 ) -> Result<Vec<(ResourceScope, Commitment)>, Error> {
+    Ok(scope_states(replica, scopes)
+        .await?
+        .into_iter()
+        .map(|(scope, state)| (scope, state.token))
+        .collect())
+}
+
+async fn scope_states<A: RowApplication>(
+    replica: &EncryptedReplica<A>,
+    scopes: &[ResourceScope],
+) -> Result<Vec<(ResourceScope, ScopeState)>, Error> {
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
-    let (encoded, flusher, commit) = {
+    let (read, flusher, commit) = {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         let revocations = inner
             .config
@@ -456,12 +473,12 @@ pub(crate) async fn scope_tokens<A: RowApplication>(
             .map_err(credential)?;
         let mut metadata_by_domain =
             std::collections::HashMap::<rocky_core::Scope, Vec<Commitment>>::new();
-        let mut encoded = Vec::with_capacity(scopes.len());
+        let mut read = Vec::with_capacity(scopes.len());
         for &scope in scopes {
             let frontier = inner.frontier(scope).await?;
             let logs: Vec<_> = frontier
                 .logs
-                .into_iter()
+                .iter()
                 .map(|log| (log.author, log.held))
                 .collect();
             let metadata = match metadata_by_domain.entry(scope.domain) {
@@ -488,29 +505,39 @@ pub(crate) async fn scope_tokens<A: RowApplication>(
                 }
             };
             let bytes = encode(&(logs, metadata.as_slice(), revocations))?;
-            encoded.push((scope, bytes));
+            read.push((scope, bytes, frontier));
         }
-        (encoded, inner.flusher.clone(), inner.locked_commit())
+        (read, inner.flusher.clone(), inner.locked_commit())
     };
     flusher.run(commit).await?;
-    Ok(encoded
+    Ok(read
         .into_iter()
-        .map(|(scope, bytes)| (scope, rocky_core::commitment("rocky.link-scope.v2", &bytes)))
+        .map(|(scope, bytes, frontier)| {
+            (
+                scope,
+                ScopeState {
+                    token: rocky_core::commitment("rocky.link-scope.v2", &bytes),
+                    frontier,
+                },
+            )
+        })
         .collect())
 }
 impl NativeSession {
     async fn offer_link_states<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        local_states: &mut std::collections::BTreeMap<ResourceScope, Commitment>,
+        local_states: &mut std::collections::BTreeMap<ResourceScope, ScopeState>,
     ) -> Result<(), Error> {
         let scopes: Vec<_> = self.proved.iter().copied().collect();
         for batch in scopes.chunks(SIGNAL_SCOPES) {
-            let states = scope_tokens(replica, batch).await?;
-            for &(scope, token) in &states {
-                local_states.insert(scope, token);
-            }
-            self.send(super::Message::LinkState(states)).await?;
+            let states = scope_states(replica, batch).await?;
+            let tokens = states
+                .iter()
+                .map(|(scope, state)| (*scope, state.token))
+                .collect();
+            local_states.extend(states);
+            self.send(super::Message::LinkState(tokens)).await?;
             self.acknowledged("link state acknowledgement").await?;
         }
         self.send(super::Message::Acknowledged).await
@@ -610,20 +637,21 @@ impl NativeSession {
                 }) => {
                     self.accept_link_proofs(replica, &scopes, &proofs, &partitions)
                         .await?;
-                    let mut accepted = Vec::new();
-                    for scope in scopes {
-                        if self.require_holding(replica, scope).await.is_ok()
-                            && replica
-                                .authorize_scope_peer(self.peer, &self.credentials, scope)
-                                .await
-                                .is_ok()
-                        {
-                            self.proved.insert(scope);
-                            accepted.push(scope);
-                        } else {
-                            self.proved.remove(&scope);
+                    let accepted = replica
+                        .admissible_scopes(
+                            self.peer,
+                            &self.credentials,
+                            &scopes,
+                            &self.proved,
+                            false,
+                        )
+                        .await;
+                    for scope in &scopes {
+                        if !accepted.contains(scope) {
+                            self.proved.remove(scope);
                         }
                     }
+                    self.proved.extend(accepted.iter().copied());
                     self.send(HoldingMessage::Proved { scopes: accepted })
                         .await?;
                 }

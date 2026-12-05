@@ -184,6 +184,16 @@ impl<A: RowApplication> Inner<A> {
         self.graph_for(header.extensions.scope.domain)?;
         Ok(!self.private_schema().await?)
     }
+    async fn allow_tip_graph(
+        &self,
+        presented: &CredentialChain,
+        peer: &CredentialChain,
+    ) -> Result<(), Error> {
+        if self.private_schema().await? {
+            return Err(denied("schema publication is private"));
+        }
+        crate::network::refuse_revoked(&self.config.revocations, presented, peer)
+    }
     pub(crate) fn same_tip_peer(&self, peer: PublicKey) -> Result<(), Error> {
         if self.peer_tip(peer) != Some(self.workspace.tip) {
             return Err(denied("peer follows another tip"));
@@ -1867,6 +1877,53 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 _ => Err(Error::Corrupt("tip statement".into())),
             })
             .collect()
+    }
+    pub(crate) async fn tip_graph_snapshot(
+        &self,
+        presented: &CredentialChain,
+        peer: &CredentialChain,
+    ) -> Result<Vec<TipStatement>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = flushed(inner, &self.inner).await?;
+        inner.allow_tip_graph(presented, peer).await?;
+        let records = collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT statement FROM secure_tip_statements WHERE staged=0 ORDER BY digest",
+                    (),
+                )
+                .await?,
+        )
+        .await?;
+        drop(inner);
+        records
+            .into_iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
+                _ => Err(Error::Corrupt("tip statement".into())),
+            })
+            .collect()
+    }
+    pub(crate) async fn allowed_followed_tip(
+        &self,
+        presented: &CredentialChain,
+        peer: &CredentialChain,
+    ) -> Result<TipId, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.allow_tip_graph(presented, peer).await?;
+        Ok(inner.workspace.tip)
+    }
+    pub(crate) async fn tip_graph_allowed(
+        &self,
+        presented: &CredentialChain,
+        peer: &CredentialChain,
+    ) -> Result<(), Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .allow_tip_graph(presented, peer)
+            .await
     }
     pub async fn tip_statements_by_id(
         &self,

@@ -515,7 +515,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if let Some(wait) = self
-            .checkpoint_rebootstrap_wait(domain, seal, scopes, credential_time)
+            .checkpoint_finalization_wait(domain, seal, scopes, credential_time)
             .await?
         {
             return Ok(Some(wait));
@@ -1216,56 +1216,6 @@ impl<A: RowApplication> Inner<A> {
             }
             count += 1;
         }
-    }
-    pub(super) async fn listed_replacements(
-        &self,
-        scope: ResourceScope,
-    ) -> Result<Vec<Commitment>, Error> {
-        let domain = scope.domain;
-        let none = Vec::new();
-        if self
-            .workspace
-            .followed
-            .as_ref()
-            .map(|(followed, _)| *followed)
-            != Some(domain)
-        {
-            return Ok(none);
-        }
-        let (Some(graph), Some(id)) = (self.graphs.get(&domain), self.find_scope_id(scope).await?)
-        else {
-            return Ok(none);
-        };
-        let path = self.path_seals(domain)?;
-        let finalized = self.finalized(domain).await?;
-        let Some(next) = offset(&path, &finalized).map(|start| start + finalized.len()) else {
-            return Ok(none);
-        };
-        let Some(seal) = path.get(next) else {
-            return Ok(none);
-        };
-        let previous = next.checked_sub(1).and_then(|index| path.get(index));
-        if !self.waits_for_key(scope).await?
-            && self
-                .seal_coverage_waits_with_unverified(
-                    domain,
-                    seal,
-                    previous,
-                    &[(scope, Some(id))],
-                    None,
-                    now()?,
-                )
-                .await?
-                .is_none()
-        {
-            return Ok(none);
-        }
-        let seals = path[next..]
-            .iter()
-            .rev()
-            .map(|seal| seal.id().map_err(credential))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.listed_at(graph, scope, &seals)
     }
     async fn waits_for_key(&self, scope: ResourceScope) -> Result<bool, Error> {
         let blob = encode(&scope)?;
@@ -2121,6 +2071,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock(crate::replica::Class::Background)
             .await
             .listed_replacements(scope)
+            .await
+    }
+    pub(crate) async fn quarantine_replacement_allowed(
+        &self,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .quarantine_replacement_allowed(signed, now()?)
             .await
     }
     pub async fn compact(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {

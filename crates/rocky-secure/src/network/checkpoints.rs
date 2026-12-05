@@ -264,6 +264,7 @@ impl NativeSession {
             && shared
             && let Some(signed) = self.checkpoint_offer(scope).await?
             && need.listed.contains(&signed.id()?)
+            && replica.quarantine_replacement_allowed(&signed).await?
         {
             return Ok(self
                 .import_within(replica, signed, CHECKPOINT_PAGE, false)
@@ -326,13 +327,19 @@ impl NativeSession {
         let Some(signed) = self.checkpoint_offer(scope).await? else {
             return Ok(true);
         };
-        if !listed.contains(&signed.id()?) {
+        if !listed.contains(&signed.id()?)
+            || !replica.quarantine_replacement_allowed(&signed).await?
+        {
             return Ok(true);
         }
-        Ok(self
+        match self
             .import_within(replica, signed, CHECKPOINT_PAGE, false)
-            .await?
-            .is_some())
+            .await
+        {
+            Ok(imported) => Ok(imported.is_some()),
+            Err(error) if super::refuses_candidate(&error) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
     async fn retains_history<A: RowApplication>(
         &mut self,

@@ -641,7 +641,6 @@ impl PendingCounts {
 const PENDING_HEADS: usize = if cfg!(test) { 1 } else { 64 };
 const BLOCKER_PASSES: usize = 4;
 const LISTING_TABLES: &[&str] = &[
-    "secure_quarantine",
     "secure_scope_state",
     "secure_position_ranges",
     "secure_logs",

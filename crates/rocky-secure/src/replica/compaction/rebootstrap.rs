@@ -10,16 +10,14 @@ pub struct SealRebootstrap {
     pub replay: FrameReplay,
 }
 
+const QUARANTINE_CHECKPOINT_MISSES: usize = 64;
+
 struct QuarantinedFrame {
+    hash: Hash,
     author: WriterId,
     sequence: u64,
     signer: PublicKey,
     log_sequence: u64,
-}
-
-struct QuarantinedSeal {
-    index: usize,
-    frames: BTreeMap<ResourceScope, Vec<QuarantinedFrame>>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -198,46 +196,30 @@ impl<A: RowApplication> Inner<A> {
         let path = self.path_ids(domain)?;
         let scopes = self.readiness_scopes_at(domain, time).await?;
         let unverified = self.unverified_scopes_at(domain, time).await?;
-        let mut quarantined = None;
-        if !path.is_empty() {
-            let pending = self.quarantined_headers().await?;
-            if !pending.is_empty() {
-                let seals = self.path_seals(domain)?;
-                let finalized = self.finalized(domain).await?;
-                let candidate = offset(&seals, &finalized).and_then(|start| {
-                    let next = start + finalized.len();
-                    match seals.get(next) {
-                        Some(seal) => Some((next, seal, scopes.as_slice())),
-                        None if !unverified.is_empty() => next.checked_sub(1).and_then(|last| {
-                            seals
-                                .get(last)
-                                .map(|seal| (last, seal, unverified.as_slice()))
-                        }),
-                        None => None,
-                    }
-                });
-                if let Some((index, seal, scopes)) = candidate {
-                    let frames = self.quarantined_at_seal(seal, scopes, &pending).await?;
-                    if !frames.is_empty() {
-                        quarantined = Some(QuarantinedSeal { index, frames });
-                    }
-                }
-            }
-        }
         Ok(Some(RebootstrapPlan {
             domain,
             removing: self.last_removing_seal(domain)?,
             path,
             unverified: unverified.into_iter().map(|(scope, _)| scope).collect(),
             scopes,
-            quarantined,
             credential_time: time,
         }))
     }
-    async fn quarantined_headers(&self) -> Result<Vec<p2panda_core::Header<Extensions>>, Error> {
-        rows(
-            &self.conn,
-            "SELECT o.header FROM secure_quarantine q CROSS JOIN secure_operations o ON o.hash=q.hash WHERE o.status='pending'",
+    async fn quarantined_headers(
+        &self,
+        scope: Option<ResourceScope>,
+    ) -> Result<Vec<p2panda_core::Header<Extensions>>, Error> {
+        let scope = scope
+            .map(|scope| encode(&scope).map(SqlValue::Blob))
+            .transpose()?
+            .unwrap_or(SqlValue::Null);
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT o.header FROM secure_quarantine q CROSS JOIN secure_operations o ON o.hash=q.hash WHERE o.status='pending' AND (?1 IS NULL OR o.scope=?1)",
+                    bindings(vec![scope]),
+                )
+                .await?,
         )
         .await?
         .iter()
@@ -279,6 +261,7 @@ impl<A: RowApplication> Inner<A> {
                 && Self::covers_exact(graph, frame.tip, author, frame.author_sequence, seal)?
             {
                 frames.entry(scope).or_default().push(QuarantinedFrame {
+                    hash: header.hash(),
                     author,
                     sequence: frame.author_sequence,
                     signer: header.public_key,
@@ -288,51 +271,56 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(frames)
     }
-    pub(super) async fn checkpoint_rebootstrap_wait(
+    pub(super) async fn checkpoint_finalization_wait(
         &self,
         domain: Scope,
         seal: &SignedSeal,
         scopes: &[(ResourceScope, Option<i64>)],
         time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
+        let seal_id = seal.id().map_err(credential)?;
+        if let Some(index) = self.path_index(domain, seal_id)? {
+            let pending = self.quarantined_headers(None).await?;
+            let frames = if pending.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.quarantined_at_seal(seal, scopes, &pending).await?
+            };
+            if let Some((held, waiting, frame)) = scopes.iter().find_map(|held| {
+                let waiting = frames.get(&held.0)?;
+                Some((*held, waiting, waiting.first()?))
+            }) {
+                let path = self.path_seals(domain)?;
+                let listed = self
+                    .quarantine_listed_replacements(held, &path[index..], waiting, &pending)
+                    .await?;
+                let recovery = if listed.is_empty() {
+                    "No admin-listed checkpoint at or after this seal qualifies for quarantine recovery."
+                } else {
+                    "Waiting for an admin-listed checkpoint at or after this seal that covers the quarantined frames."
+                };
+                return Ok(Some(FinalizationWait {
+                    reason: format!(
+                        "seal {} covers quarantined frame of author {} at sequence {} in scope {}. {recovery}",
+                        blockers::hex(&seal_id),
+                        frame.author,
+                        frame.sequence,
+                        rocky_core::scope_label(&held.0)
+                    ),
+                    clears_by: ClearsBy::Admin,
+                }));
+            }
+        }
         let Some(plan) = self.rebootstrap_plan_at(domain, time).await? else {
             return Ok(None);
         };
-        let seal = seal.id().map_err(credential)?;
-        if let Some(cut) = &plan.quarantined
-            && plan.path[cut.index] == seal
-            && let Some((scope, frame)) = scopes
-                .iter()
-                .find_map(|(scope, _)| cut.frames.get(scope)?.first().map(|frame| (scope, frame)))
-        {
-            let listed = self.listed_at(
-                self.graph_for(domain)?,
-                *scope,
-                plan.path[cut.index..].iter().rev(),
-            )?;
-            let recovery = if listed.is_empty() {
-                "No admin-listed checkpoint at or after this seal is available."
-            } else {
-                "Waiting to install an admin-listed checkpoint at or after this seal."
-            };
-            return Ok(Some(FinalizationWait {
-                reason: format!(
-                    "seal {} covers quarantined frame of author {} at sequence {} in scope {}. {recovery}",
-                    blockers::hex(&seal),
-                    frame.author,
-                    frame.sequence,
-                    rocky_core::scope_label(scope)
-                ),
-                clears_by: ClearsBy::Admin,
-            }));
-        }
         for (scope, id) in plan
             .scopes
             .iter()
             .filter(|(scope, _)| scopes.iter().any(|(required, _)| scope == required))
         {
             if self
-                .other_seal_rebootstrap_of(&plan, *scope, *id)
+                .seal_rebootstrap_of(&plan, *scope, *id)
                 .await?
                 .is_some_and(|need| need.replay == FrameReplay::Never)
             {
@@ -344,27 +332,6 @@ impl<A: RowApplication> Inner<A> {
         Ok(None)
     }
     pub(in crate::replica) async fn seal_rebootstrap_of(
-        &self,
-        plan: &RebootstrapPlan,
-        scope: ResourceScope,
-        id: Option<i64>,
-    ) -> Result<Option<SealRebootstrap>, Error> {
-        if let Some(cut) = &plan.quarantined
-            && cut.frames.contains_key(&scope)
-        {
-            return Ok(Some(SealRebootstrap {
-                scope,
-                listed: self.listed_at(
-                    self.graph_for(plan.domain)?,
-                    scope,
-                    plan.path[cut.index..].iter().rev(),
-                )?,
-                replay: FrameReplay::Never,
-            }));
-        }
-        self.other_seal_rebootstrap_of(plan, scope, id).await
-    }
-    async fn other_seal_rebootstrap_of(
         &self,
         plan: &RebootstrapPlan,
         scope: ResourceScope,
@@ -471,46 +438,192 @@ impl<A: RowApplication> Inner<A> {
         };
         self.seal_rebootstrap_of(&plan, scope, id).await
     }
-    pub(super) async fn quarantine_replacement_allowed(
+    async fn quarantine_replacement_start(
         &self,
-        plan: &RebootstrapPlan,
-        id: Option<i64>,
+        scope: ResourceScope,
+        path: &[SignedSeal],
+        next: usize,
+        time: u64,
+    ) -> Result<Option<usize>, Error> {
+        if next < path.len() {
+            return Ok(Some(next));
+        }
+        if !path.is_empty()
+            && self
+                .unverified_scopes_at(scope.domain, time)
+                .await?
+                .iter()
+                .any(|(held, _)| *held == scope)
+        {
+            return Ok(Some(path.len() - 1));
+        }
+        Ok(None)
+    }
+    pub(super) async fn listed_replacements(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<Commitment>, Error> {
+        let domain = scope.domain;
+        if self.workspace.followed.as_ref().map(|(held, _)| *held) != Some(domain) {
+            return Ok(Vec::new());
+        }
+        let Some(graph) = self.graphs.get(&domain) else {
+            return Ok(Vec::new());
+        };
+        let path = self.path_seals(domain)?;
+        let finalized = self.finalized(domain).await?;
+        let Some(next) = offset(&path, &finalized).map(|start| start + finalized.len()) else {
+            return Ok(Vec::new());
+        };
+        let time = now()?;
+        let pending = self.quarantined_headers(Some(scope)).await?;
+        let id = self.find_scope_id(scope).await?;
+        if id.is_none() && (pending.is_empty() || !self.holds(scope).await?) {
+            return Ok(Vec::new());
+        }
+        let held = (scope, id);
+        if !pending.is_empty()
+            && let Some(start) = self
+                .quarantine_replacement_start(scope, &path, next, time)
+                .await?
+        {
+            let mut frames = self
+                .quarantined_at_seal(&path[start], &[held], &pending)
+                .await?;
+            if let Some(waiting) = frames.remove(&scope) {
+                return self
+                    .quarantine_listed_replacements(held, &path[start..], &waiting, &pending)
+                    .await;
+            }
+        }
+        let Some(seal) = path.get(next) else {
+            return Ok(Vec::new());
+        };
+        let previous = next.checked_sub(1).and_then(|index| path.get(index));
+        if !self.waits_for_key(scope).await?
+            && self
+                .seal_coverage_waits_with_unverified(domain, seal, previous, &[held], None, time)
+                .await?
+                .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        if !pending.is_empty() {
+            return self
+                .quarantine_listed_replacements(held, &path[next..], &[], &pending)
+                .await;
+        }
+        let seals = self.path_ids(domain)?;
+        self.listed_at(graph, scope, seals[next..].iter().rev())
+    }
+    async fn quarantine_listed_replacements(
+        &self,
+        held: (ResourceScope, Option<i64>),
+        seals: &[SignedSeal],
+        waiting: &[QuarantinedFrame],
+        pending: &[p2panda_core::Header<Extensions>],
+    ) -> Result<Vec<Commitment>, Error> {
+        let scope = held.0;
+        let graph = self.graph_for(scope.domain)?;
+        let mut listed = Vec::new();
+        for seal in seals.iter().rev() {
+            let seal_id = seal.id().map_err(credential)?;
+            let candidates = self.listed_at(graph, scope, [&seal_id])?;
+            let misses = &self.quarantine_checkpoint_misses;
+            if candidates
+                .iter()
+                .any(|id| misses.iter().any(|(miss, _)| miss == id))
+            {
+                let covered = self.quarantined_at_seal(seal, &[held], pending).await?;
+                listed.extend(candidates.into_iter().filter(|id| {
+                    !misses.iter().any(|(miss, hash)| {
+                        miss == id
+                            && waiting
+                                .iter()
+                                .chain(covered.get(&scope).into_iter().flatten())
+                                .any(|frame| frame.hash == *hash)
+                    })
+                }));
+            } else {
+                listed.extend(candidates);
+            }
+        }
+        Ok(listed)
+    }
+    pub(super) async fn quarantine_replacement_allowed(
+        &mut self,
         signed: &SignedCheckpoint,
+        time: u64,
     ) -> Result<bool, Error> {
-        let scope = signed.statement.scope;
-        let Some((cut, waiting)) = plan
-            .quarantined
-            .as_ref()
-            .and_then(|cut| cut.frames.get(&scope).map(|frames| (cut, frames)))
-        else {
+        let statement = &signed.statement;
+        let scope = statement.scope;
+        let domain = scope.domain;
+        if !self.graphs.contains_key(&domain) {
+            return Ok(true);
+        }
+        let pending = self.quarantined_headers(Some(scope)).await?;
+        if pending.is_empty() {
+            return Ok(true);
+        }
+        let path = self.path_seals(domain)?;
+        let finalized = self.finalized(domain).await?;
+        let start = match offset(&path, &finalized) {
+            Some(offset) => {
+                self.quarantine_replacement_start(scope, &path, offset + finalized.len(), time)
+                    .await?
+            }
+            None => None,
+        };
+        let held = [(scope, self.find_scope_id(scope).await?)];
+        let mut waiting = match start {
+            Some(start) => {
+                self.quarantined_at_seal(&path[start], &held, &pending)
+                    .await?
+            }
+            None => BTreeMap::new(),
+        };
+        let waiting = waiting.remove(&scope).unwrap_or_default();
+        let at = match statement.seal {
+            Some(seal) => self.path_index(domain, seal)?,
+            None => None,
+        };
+        if !waiting.is_empty() {
+            let (Some(seal), Some(at)) = (statement.seal, at) else {
+                return Ok(false);
+            };
+            if start.is_some_and(|start| at < start)
+                || !self.sealed_on_path(statement)?
+                || !self
+                    .listed_at(self.graph_for(domain)?, scope, [&seal])?
+                    .contains(&signed.id()?)
+            {
+                return Ok(false);
+            }
+        }
+        let Some(at) = at else {
             return Ok(true);
         };
-        let Some(seal) = signed.statement.seal else {
-            return Ok(false);
-        };
-        let graph = self.graph_for(plan.domain)?;
-        if !plan.path[cut.index..].contains(&seal)
-            || !self.sealed_on_path(&signed.statement)?
-            || !self
-                .listed_at(graph, scope, [&seal])?
-                .contains(&signed.id()?)
-        {
-            return Ok(false);
-        }
-        let seal = graph.seal_by_id(seal).map_err(credential)?;
-        let covered = self
-            .quarantined_at_seal(seal, &[(scope, id)], &self.quarantined_headers().await?)
-            .await?;
-        Ok(waiting
+        let covered = self.quarantined_at_seal(&path[at], &held, &pending).await?;
+        if let Some(missing) = waiting
             .iter()
             .chain(covered.get(&scope).into_iter().flatten())
-            .all(|frame| {
-                signed
-                    .statement
+            .find(|frame| {
+                !statement
                     .frontier
                     .iter()
                     .any(|log| log.author == frame.signer && log.sequence >= frame.log_sequence)
-            }))
+            })
+        {
+            let id = signed.id()?;
+            let misses = &mut self.quarantine_checkpoint_misses;
+            misses.retain(|(checkpoint, _)| *checkpoint != id);
+            if misses.len() == QUARANTINE_CHECKPOINT_MISSES {
+                misses.pop_front();
+            }
+            misses.push_back((id, missing.hash));
+            return Ok(false);
+        }
+        Ok(true)
     }
     async fn linked_cut(
         &self,
@@ -690,7 +803,6 @@ pub(in crate::replica) struct RebootstrapPlan {
     removing: Option<usize>,
     unverified: BTreeSet<ResourceScope>,
     scopes: Vec<(ResourceScope, Option<i64>)>,
-    quarantined: Option<QuarantinedSeal>,
     credential_time: u64,
 }
 

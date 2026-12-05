@@ -349,7 +349,7 @@ impl SignedCheckpoint {
         let Some(seal) = self.statement.seal else {
             return Ok(Vec::new());
         };
-        if graph.revoked.contains(&seal) {
+        if graph.revoked().contains(&seal) {
             return Ok(Vec::new());
         }
         let id = self.id()?;

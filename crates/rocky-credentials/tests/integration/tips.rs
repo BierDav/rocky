@@ -701,15 +701,15 @@ fn seals_resolve_by_authority_before_digest_and_revocation_resolves_again() {
     assert!(!graph.exclude_revoked(&revocations).unwrap());
     let next = issuers
         .iter()
-        .filter(|seal| !graph.revoked.contains(&seal.id().unwrap()))
+        .filter(|seal| !graph.revoked().contains(&seal.id().unwrap()))
         .min_by_key(|seal| seal.id().unwrap())
         .unwrap();
     assert_ne!(next, &lowest);
     assert_eq!(graph.seal(tip).unwrap(), Some(next));
-    assert_eq!(graph.revoked.len(), 4);
+    assert_eq!(graph.revoked().len(), 4);
     graph.push_seal(owner_seal.clone());
     assert!(!graph.exclude_revoked(&revocations).unwrap());
-    assert!(!graph.revoked.contains(&owner_seal.id().unwrap()));
+    assert!(!graph.revoked().contains(&owner_seal.id().unwrap()));
     assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
 }
 
@@ -720,7 +720,7 @@ fn rescanned(graph: &TipGraph, tip: TipId) -> Option<&SignedSeal> {
         .filter(|seal| {
             seal.statement.tip == tip
                 && seal.statement.scope == graph.scope
-                && !graph.revoked.contains(&seal.id().unwrap())
+                && !graph.revoked().contains(&seal.id().unwrap())
         })
         .min_by_key(|seal| {
             (
@@ -768,7 +768,7 @@ fn a_ranked_seal_lookup_matches_a_full_rescan_after_every_push_and_revocation() 
     let other_tip = trusted_seal.successor().unwrap().unwrap();
     assert_eq!(graph.seal(other_tip).unwrap(), None);
     for revoked in [&owner_seal, &trusted_seal] {
-        graph.revoked.insert(revoked.id().unwrap());
+        graph.revoked_mut().insert(revoked.id().unwrap());
         assert_eq!(
             graph.seal(tip).unwrap(),
             rescanned(&graph, tip),
@@ -780,7 +780,7 @@ fn a_ranked_seal_lookup_matches_a_full_rescan_after_every_push_and_revocation() 
         graph.authority(graph.seal(tip).unwrap().unwrap().endorsement()),
         rocky_credentials::TipAuthority::Issuer
     );
-    graph.revoked.clear();
+    graph.revoked_mut().clear();
     graph.seals_mut().reverse();
     assert_eq!(graph.seal(tip).unwrap(), Some(&owner_seal));
     assert_eq!(graph.seal(tip).unwrap(), rescanned(&graph, tip));
@@ -1157,7 +1157,7 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
     graph.push_move(after.clone());
     graph.exclude_revoked(&RevocationSet::new()).unwrap();
     assert!(
-        graph.revoked.is_empty(),
+        graph.revoked().is_empty(),
         "two statements naming the same predecessor are a fork, not a revocation"
     );
     assert_eq!(
@@ -1172,8 +1172,8 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
     let revocations = cutting(&owner, trusted.public_key(), Some(&kept));
     graph.exclude_revoked(&revocations).unwrap();
     assert_eq!(
-        graph.revoked,
-        ids(&[&other, &after]),
+        graph.revoked(),
+        &ids(&[&other, &after]),
         "a cut at kept leaves the other branch and what follows it past the cut"
     );
     assert_eq!(
@@ -1195,8 +1195,8 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
         .exclude_revoked(&cutting(&owner, trusted.public_key(), None))
         .unwrap();
     assert_eq!(
-        graph.revoked,
-        ids(&[&base, &kept, &other, &after]),
+        graph.revoked(),
+        &ids(&[&base, &kept, &other, &after]),
         "without a cut, the revocation leaves out the whole chain"
     );
     assert!(graph.past_cut.is_empty());
@@ -1339,12 +1339,12 @@ fn a_cut_binds_its_chain_to_the_identity_it_names() {
     graph.push_move(forged.clone());
     graph.exclude_revoked(&revocations).unwrap();
     assert!(
-        graph.revoked.contains(&forged.id().unwrap()),
+        graph.revoked().contains(&forged.id().unwrap()),
         "were it held, it is the impostor's revoked chain, not past the cut"
     );
     assert!(graph.past_cut.is_empty());
     assert!(graph.equivocations.is_empty());
-    assert!(!graph.revoked.contains(&head.id().unwrap()));
+    assert!(!graph.revoked().contains(&head.id().unwrap()));
     let unrevoked = rocky_credentials::Revocation {
         app: graph.scope.app,
         issuer: owner.public_key(),
@@ -1528,7 +1528,7 @@ fn a_stage_branches_off_the_live_chain_and_a_cut_keeps_the_branches_it_names() {
         .unwrap()
     };
     graph.exclude_revoked(&keep(heads.clone())).unwrap();
-    assert!(graph.revoked.is_empty());
+    assert!(graph.revoked().is_empty());
     let live_only = rocky_credentials::Cut {
         statements: vec![rocky_credentials::Head {
             sequence: 1,
@@ -1540,7 +1540,8 @@ fn a_stage_branches_off_the_live_chain_and_a_cut_keeps_the_branches_it_names() {
     let mut left_out = ids(&[&staged]);
     left_out.insert(stage_seal.id().unwrap());
     assert_eq!(
-        graph.revoked, left_out,
+        graph.revoked(),
+        &left_out,
         "naming only the live head leaves the stage branch out"
     );
 }

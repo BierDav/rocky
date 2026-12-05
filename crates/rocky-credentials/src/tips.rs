@@ -11,6 +11,9 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+mod schema;
+use schema::Schemas;
+
 pub const SEAL_FORMAT: u32 = 5;
 pub const TIP_OPENING_FORMAT: u32 = 5;
 pub const BOOKMARK_MOVE_FORMAT: u32 = 3;
@@ -525,11 +528,17 @@ struct Places {
     refs: BTreeMap<Commitment, Vec<Commitment>>,
     referrers: BTreeMap<Commitment, BTreeSet<Commitment>>,
     seals: BTreeMap<Commitment, usize>,
-    sealing: BTreeMap<TipId, Vec<SealRank>>,
+    sealing: BTreeMap<TipId, BTreeSet<SealRank>>,
+    winning: BTreeMap<TipId, Option<SealRank>>,
     continuations: BTreeMap<TipId, usize>,
     openings: BTreeMap<TipId, (usize, TipAuthority)>,
+    schemas: Schemas,
 }
 impl Places {
+    fn reset_active(&mut self) {
+        self.winning.clear();
+        self.schemas.clear_active();
+    }
     fn refer(&mut self, id: Commitment, refs: Vec<Commitment>) {
         for target in &refs {
             self.referrers.entry(*target).or_default().insert(id);
@@ -615,15 +624,33 @@ impl Indexed for SignedSeal {
         places: &mut Places,
     ) -> Result<(), Error> {
         places.seals.entry(id).or_insert(position);
-        let rank = (
-            Reverse(TipAuthority::of(self.endorsement(), scope)),
-            id,
-            position,
-        );
-        let ranked = places.sealing.entry(self.statement.tip).or_default();
-        ranked.insert(ranked.partition_point(|known| *known < rank), rank);
+        if self.statement.scope == scope {
+            let tip = self.statement.tip;
+            let rank = (
+                Reverse(TipAuthority::of(self.endorsement(), scope)),
+                id,
+                position,
+            );
+            places.sealing.entry(tip).or_default().insert(rank);
+            if places
+                .winning
+                .get(&tip)
+                .is_some_and(|known| known.is_none_or(|winner| rank < winner))
+            {
+                places.winning.remove(&tip);
+                places.schemas.clear_active();
+            }
+        }
         if let SealAction::Continue { .. } = self.statement.action {
-            places.continuations.entry(TipId(id)).or_insert(position);
+            let tip = TipId(id);
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                places.continuations.entry(tip)
+            {
+                slot.insert(position);
+                if places.openings.contains_key(&tip) {
+                    places.schemas.clear();
+                }
+            }
         }
         places.chain(
             id,
@@ -692,7 +719,7 @@ pub struct TipGraph {
     moves: Vec<SignedBookmarkMove>,
     checkpoints: Vec<SignedCheckpointRecord>,
     #[serde(skip)]
-    pub revoked: BTreeSet<Commitment>,
+    revoked: BTreeSet<Commitment>,
     #[serde(skip)]
     pub past_cut: BTreeSet<PastCut>,
     #[serde(skip)]
@@ -737,6 +764,13 @@ impl TipGraph {
     }
     pub fn checkpoints(&self) -> &[SignedCheckpointRecord] {
         &self.checkpoints
+    }
+    pub fn revoked(&self) -> &BTreeSet<Commitment> {
+        &self.revoked
+    }
+    pub fn revoked_mut(&mut self) -> &mut BTreeSet<Commitment> {
+        self.index.places().reset_active();
+        &mut self.revoked
     }
     pub fn push_seal(&mut self, seal: SignedSeal) {
         self.seals.push(seal);
@@ -814,6 +848,8 @@ impl TipGraph {
                 $(
                     let from = index.prefix.$list;
                     for (position, signed) in self.$list.iter().enumerate().skip(from) {
+                        #[cfg(test)]
+                        tests::count_index_step();
                         let id = signed.id()?;
                         signed.index(id, position, self.scope, &mut index)?;
                         index.prefix.$list = position + 1;
@@ -918,7 +954,9 @@ impl TipGraph {
             }
         }
         let changed = revoked != self.revoked;
-        self.revoked = revoked;
+        if changed {
+            *self.revoked_mut() = revoked;
+        }
         self.past_cut = past_cut;
         self.equivocations = equivocations;
         Ok(changed)
@@ -1158,29 +1196,33 @@ impl TipGraph {
         Ok(())
     }
     pub fn seal(&self, tip: TipId) -> Result<Option<&SignedSeal>, Error> {
-        let index = self.indexed()?;
-        let ranked = index.sealing.get(&tip).map_or(&[][..], Vec::as_slice);
-        Ok(ranked.iter().find_map(|(_, id, position)| {
-            self.seals
-                .get(*position)
-                .filter(|seal| seal.statement.scope == self.scope && !self.revoked.contains(id))
-        }))
+        let mut index = self.indexed()?;
+        Ok(self.indexed_winner(&mut index, tip))
+    }
+    fn indexed_winner(&self, index: &mut Places, tip: TipId) -> Option<&SignedSeal> {
+        let ranked = index.sealing.get(&tip)?;
+        let winner = index.winning.entry(tip).or_insert_with(|| {
+            ranked
+                .iter()
+                .find(|(_, id, _)| !self.revoked.contains(id))
+                .copied()
+        });
+        winner.and_then(|(_, _, position)| self.seals.get(position))
     }
     pub fn authority(&self, endorsement: &Endorsement) -> TipAuthority {
         TipAuthority::of(endorsement, self.scope)
     }
     pub fn seal_by_id(&self, id: Commitment) -> Result<&SignedSeal, Error> {
-        let position = self.indexed()?.seals.get(&id).copied();
-        position
-            .and_then(|position| self.seals.get(position))
-            .filter(|seal| seal.statement.scope == self.scope)
+        let index = self.indexed()?;
+        self.indexed_seal(&index, id)
             .ok_or_else(|| denied("unknown seal"))
     }
-    pub fn schema(&self, tip: TipId) -> Result<Commitment, Error> {
-        self.schema_inner(tip, true)
-    }
-    pub fn schema_any(&self, tip: TipId) -> Result<Commitment, Error> {
-        self.schema_inner(tip, false)
+    fn indexed_seal(&self, index: &Places, id: Commitment) -> Option<&SignedSeal> {
+        index
+            .seals
+            .get(&id)
+            .and_then(|position| self.seals.get(*position))
+            .filter(|seal| seal.statement.scope == self.scope)
     }
     pub fn continuing(&self, successor: TipId) -> Result<Option<&SignedSeal>, Error> {
         let position = self.indexed()?.continuations.get(&successor).copied();
@@ -1191,65 +1233,32 @@ impl TipGraph {
         Ok(place.and_then(|(position, _)| self.openings.get(position)))
     }
     fn continued(&self, successor: TipId) -> Result<Option<&SignedSeal>, Error> {
-        Ok(self
-            .continuing(successor)?
-            .filter(|seal| seal.statement.scope == self.scope))
+        let index = self.indexed()?;
+        Ok(self.indexed_continuation(&index, successor))
+    }
+    fn indexed_continuation(&self, index: &Places, tip: TipId) -> Option<&SignedSeal> {
+        index
+            .continuations
+            .get(&tip)
+            .and_then(|position| self.seals.get(*position))
+            .filter(|seal| seal.statement.scope == self.scope)
     }
     fn opened(&self, tip: TipId) -> Result<Option<&SignedTipOpening>, Error> {
-        Ok(self.opened_with_authority(tip)?.map(|(opening, _)| opening))
+        let index = self.indexed()?;
+        Ok(self
+            .indexed_opening(&index, tip)
+            .map(|(opening, _)| opening))
     }
-    fn opened_with_authority(
+    fn indexed_opening(
         &self,
+        index: &Places,
         tip: TipId,
-    ) -> Result<Option<(&SignedTipOpening, TipAuthority)>, Error> {
-        let place = self.indexed()?.openings.get(&tip).copied();
-        Ok(place.and_then(|(position, authority)| {
-            self.openings
-                .get(position)
-                .filter(|opening| opening.statement.scope == self.scope)
-                .map(|opening| (opening, authority))
-        }))
-    }
-    fn schema_inner(&self, tip: TipId, active: bool) -> Result<Commitment, Error> {
-        let genesis = self.genesis();
-        let mut cursor = tip;
-        let mut requested = None;
-        let mut visited = std::collections::BTreeSet::new();
-        loop {
-            if !visited.insert(cursor) {
-                return Err(denied("cyclic tip graph"));
-            }
-            if cursor == genesis {
-                return Ok(requested.unwrap_or(self.genesis_schema));
-            }
-            if let Some(seal) = self.continued(cursor)? {
-                if active && self.seal(seal.statement.tip)? != Some(seal) {
-                    return Err(Error::LosingSeal);
-                }
-                if let SealAction::Continue { schema } = seal.statement.action {
-                    requested.get_or_insert(schema);
-                }
-                cursor = seal.statement.tip;
-                continue;
-            }
-            let (opening, authority) = self
-                .opened_with_authority(cursor)?
-                .ok_or_else(|| denied("unknown tip"))?;
-            let seal = self.seal_by_id(opening.statement.seal)?;
-            if active {
-                if self.revoked.contains(&cursor.0) {
-                    return Err(denied("tip opening is revoked"));
-                }
-                if self.seal(seal.statement.tip)? != Some(seal) {
-                    return Err(denied("tip opens on a losing seal"));
-                }
-                if authority == TipAuthority::Issuer && !self.migration_opening(opening)? {
-                    return Err(denied("an issuer only opens migration successors"));
-                }
-            }
-            requested.get_or_insert(opening.statement.schema);
-            cursor = seal.statement.tip;
-        }
+    ) -> Option<(&SignedTipOpening, TipAuthority)> {
+        let &(position, authority) = index.openings.get(&tip)?;
+        self.openings
+            .get(position)
+            .filter(|opening| opening.statement.scope == self.scope)
+            .map(|opening| (opening, authority))
     }
     pub fn late_anchor(&self, tip: TipId) -> Result<TipId, Error> {
         if self.schema(tip).is_ok() {

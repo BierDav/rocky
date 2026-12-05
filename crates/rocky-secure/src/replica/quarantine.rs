@@ -55,7 +55,7 @@ impl<A: RowApplication> Inner<A> {
                 graph.openings().len(),
                 graph.moves().len(),
                 graph.checkpoints().len(),
-                graph.revoked.len(),
+                graph.revoked().len(),
             ] {
                 bytes.extend_from_slice(&(count as u64).to_le_bytes());
             }

@@ -156,7 +156,7 @@ impl<A: RowApplication> Inner<A> {
                 graph.openings().len(),
                 graph.moves().len(),
                 graph.checkpoints().len(),
-                graph.revoked.len(),
+                graph.revoked().len(),
             ]
         });
         Ok(ReadinessContext {

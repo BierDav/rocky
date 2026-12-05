@@ -8,7 +8,8 @@
 Each run appends one `environment` line and the simulation's `catch_up`,
 `stage` and `phase` lines to --out (default results/<rev>.jsonl), and prints
 the per-phase tables. Options left out keep the production shape of
-`Shape::PRODUCTION` in crates/rocky-sdk/src/simulation/catch_up.rs.
+`Shape::PRODUCTION` in crates/rocky-sdk/src/simulation/catch_up.rs; inherited
+ROCKY_CATCH_UP_* variables are ignored.
 """
 
 import argparse
@@ -22,7 +23,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-SHAPE = ('seed', 'scopes', 'servers', 'eras', 'races', 'rows', 'spread', 'churn', 'rounds')
+SHAPE = {'seed': 0, 'scopes': 1, 'servers': 1, 'eras': 1, 'races': 0, 'rows': 1, 'spread': 1,
+         'churn': 0, 'rounds': 1}
 TEST = 'simulation::catch_up::tests::catch_up_bench'
 
 
@@ -62,20 +64,33 @@ def environment(rev):
     }
 
 
+def at_least(least):
+    def parse(text):
+        value = int(text)
+        if value < least:
+            raise argparse.ArgumentTypeError(f'{value} is below {least}')
+        return value
+    return parse
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--arrival', choices=('invited', 'returning', 'both'), default='both')
-    for name in SHAPE:
-        parser.add_argument(f'--{name}', type=int)
+    for name, least in SHAPE.items():
+        parser.add_argument(f'--{name}', type=at_least(least))
     args = parser.parse_args()
+    if args.races is not None and args.eras is not None and args.races > args.eras:
+        parser.error('--races exceeds --eras')
     rev = output('git', 'rev-parse', '--short=12', 'HEAD')
     if output('git', 'status', '--porcelain', '--', 'crates', 'Cargo.toml', 'Cargo.lock'):
         rev += '-dirty'
     out = (args.out or HERE / 'results' / f'{rev}.jsonl').resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, ROCKY_CATCH_UP_OUT=str(out), ROCKY_CATCH_UP_ARRIVAL=args.arrival)
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith('ROCKY_CATCH_UP_')}
+    env.update(ROCKY_CATCH_UP_OUT=str(out), ROCKY_CATCH_UP_ARRIVAL=args.arrival)
     for name in SHAPE:
         if getattr(args, name) is not None:
             env[f'ROCKY_CATCH_UP_{name.upper()}'] = str(getattr(args, name))

@@ -179,7 +179,7 @@ impl Link {
             peer = crate::network::trace::peer(&self.peer),
             persistent,
             outcome = tracing::field::Empty,
-            error = tracing::field::Empty
+            reason = tracing::field::Empty
         );
         let result =
             tracing::Instrument::instrument(self.ready_inner(persistent), span.clone()).await;
@@ -255,7 +255,7 @@ impl Link {
             peer = tracing::field::Empty,
             scopes = tracing::field::Empty,
             outcome = tracing::field::Empty,
-            error = tracing::field::Empty
+            reason = tracing::field::Empty
         );
         let result = tracing::Instrument::instrument(
             async {

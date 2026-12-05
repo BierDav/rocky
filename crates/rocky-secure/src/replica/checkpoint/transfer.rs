@@ -1199,7 +1199,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             scope = rocky_core::scope_label(&scope),
             first = after.is_none(),
             outcome = tracing::field::Empty,
-            error = tracing::field::Empty
+            reason = tracing::field::Empty
         );
         let result = tracing::Instrument::instrument(
             self.retained_checkpoint_page(peer, credentials, scope, checkpoint, after, byte_quota),
@@ -1880,7 +1880,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             scope = rocky_core::scope_label(&scope),
             pages = pages.len(),
             outcome = tracing::field::Empty,
-            error = tracing::field::Empty
+            reason = tracing::field::Empty
         );
         let result =
             tracing::Instrument::instrument(self.stage_checkpoint_pages_inner(pages), span.clone())

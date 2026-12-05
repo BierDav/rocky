@@ -677,6 +677,7 @@ impl<A: RowApplication> Inner<A> {
                     .await?,
             )
             .await?;
+                let mut behind = HashSet::new();
                 for record in records {
                     let [
                         SqlValue::Integer(position),
@@ -694,15 +695,18 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if self.visible_frame(
-                        graph,
-                        e.tip,
-                        author,
-                        e.author_sequence,
-                        seal.statement.tip,
-                    )? {
+                    if !depends_on_any(&header, &behind)
+                        && self.visible_frame(
+                            graph,
+                            e.tip,
+                            author,
+                            e.author_sequence,
+                            seal.statement.tip,
+                        )?
+                    {
                         change.through = *position;
                     } else {
+                        behind.insert(checkpoint::hash_of(hash)?);
                         change.excluded.push((*position, hash.clone()));
                     }
                 }
@@ -728,6 +732,14 @@ struct SealChange {
     excluded: Vec<(i64, Vec<u8>)>,
     changed: bool,
     replayed: bool,
+}
+
+fn depends_on_any(header: &p2panda_core::Header<Extensions>, behind: &HashSet<Hash>) -> bool {
+    header
+        .previous
+        .iter()
+        .chain(header.backlink.iter())
+        .any(|dependency| behind.contains(dependency))
 }
 
 fn offset(path: &[SignedSeal], finalized: &[Finalized]) -> Option<usize> {

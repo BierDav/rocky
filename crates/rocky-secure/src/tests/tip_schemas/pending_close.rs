@@ -49,24 +49,46 @@ fn writer_of(key: &PrivateKey) -> rocky_core::WriterId {
     crate::writer::writer(&key.public_key())
 }
 
-async fn close_covering(lineage: &Lineage, issuer: &Replica, waiting: &PrivateKey) -> SchemaStage {
+async fn receive(
+    lineage: &Lineage,
+    author: (&Replica, &PrivateKey),
+    target: (&Replica, &PrivateKey),
+) -> Vec<ReceiveStatus> {
+    let frames = frames_by(lineage, author, target).await;
+    assert!(!frames.is_empty(), "the author has frames the target lacks");
+    target
+        .0
+        .receive_all(frames)
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+async fn close_covering(
+    lineage: &Lineage,
+    issuer: &Replica,
+    waiting: &[&PrivateKey],
+) -> SchemaStage {
     let routine = issuer.seal_frontier(lineage.domain, false).await.unwrap();
-    assert!(
-        routine.iter().all(|mark| mark.author != writer_of(waiting)),
-        "a routine seal ends before a frame that waits to apply"
-    );
     let stage = super::staging::candidate(lineage, issuer).await;
     let TipStatement::Seal(close) = &stage.statements[0] else {
         unreachable!("a stage opens with its close")
     };
-    assert!(
-        close
-            .statement
-            .frontier
-            .iter()
-            .any(|mark| mark.author == writer_of(waiting) && mark.sequence == 0),
-        "a close covers the frame so its successor waits for it instead of switching without it"
-    );
+    for key in waiting {
+        assert!(
+            routine.iter().all(|mark| mark.author != writer_of(key)),
+            "a routine seal ends before a frame that waits to apply"
+        );
+        assert!(
+            close
+                .statement
+                .frontier
+                .iter()
+                .any(|mark| mark.author == writer_of(key) && mark.sequence == 0),
+            "a close covers the frame so its successor waits for it instead of switching without it"
+        );
+    }
     issuer.stage_schema(stage.clone()).await.unwrap();
     stage
 }
@@ -99,6 +121,26 @@ async fn items(replica: &Replica) -> Vec<Vec<SqlValue>> {
     crate::storage::rows(&inner.conn, "SELECT key,title FROM items ORDER BY key")
         .await
         .unwrap()
+}
+
+async fn edit_of_a_peer_insert(lineage: &Lineage, dir: &Scratch) -> [(Replica, PrivateKey); 3] {
+    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = open(lineage, dir, "a", &a_key).await;
+    let b = open(lineage, dir, "b", &b_key).await;
+    let c = open(lineage, dir, "c", &c_key).await;
+    insert(&a, "base", "sealed").await;
+    insert(&b, "shared", "from b").await;
+    receive(lineage, (&b, &b_key), (&c, &c_key)).await;
+    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='shared'")
+        .await;
+    [(a, a_key), (b, b_key), (c, c_key)]
+}
+
+fn shared(title: &str) -> Vec<Vec<SqlValue>> {
+    vec![
+        vec![text("base"), text("sealed")],
+        vec![text("shared"), text(title)],
+    ]
 }
 
 async fn finalizes_without_waiting(lineage: &Lineage, issuer: &Replica) {
@@ -141,7 +183,7 @@ async fn a_frame_waiting_to_apply_at_a_close_lands_in_the_successor_once_it_appl
         status.unwrap();
     }
 
-    let stage = close_covering(&lineage, &a, &c_key).await;
+    let stage = close_covering(&lineage, &a, &[&c_key]).await;
     a.inner
         .lock(crate::replica::Class::Background)
         .await
@@ -164,35 +206,94 @@ async fn a_frame_waiting_to_apply_at_a_close_lands_in_the_successor_once_it_appl
 async fn a_close_over_a_frame_waiting_on_a_dependency_still_switches_and_finalizes() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
-    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
-    let a = open(&lineage, &dir, "a", &a_key).await;
-    let b = open(&lineage, &dir, "b", &b_key).await;
-    let c = open(&lineage, &dir, "c", &c_key).await;
-    insert(&a, "base", "sealed").await;
-    insert(&b, "shared", "from b").await;
-    for status in c
-        .receive_all(frames_by(&lineage, (&b, &b_key), (&c, &c_key)).await)
-        .await
-    {
-        status.unwrap();
-    }
-    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='shared'")
-        .await;
+    let [(a, a_key), (b, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
     let dependency = frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await;
-    for status in a
-        .receive_all(frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await)
-        .await
-    {
-        assert_eq!(status.unwrap(), ReceiveStatus::PendingDependencies);
-    }
+    assert!(
+        receive(&lineage, (&c, &c_key), (&a, &a_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::PendingDependencies)
+    );
 
-    let stage = close_covering(&lineage, &a, &c_key).await;
+    let stage = close_covering(&lineage, &a, &[&c_key]).await;
     switch_to(&lineage, &a, &a_key, &stage).await;
     for status in a.receive_all(dependency).await {
         status.unwrap();
     }
     a.recover_locally().await.unwrap();
     finalizes_without_waiting(&lineage, &a).await;
+    assert_eq!(
+        items(&a).await,
+        shared("edited"),
+        "the edit waiting on its insert at the close lands in the successor once both apply"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_edit() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), _, (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    assert!(
+        receive(&lineage, (&c, &c_key), (&a, &a_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::PendingDependencies)
+    );
+    assert!(
+        receive(&lineage, (&a, &a_key), (&c, &c_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::Applied)
+    );
+
+    let stage = close_covering(&lineage, &a, &[&c_key]).await;
+    c.receive_tip_statements(&stage.statements).await.unwrap();
+    switch_to(&lineage, &c, &c_key, &stage).await;
+    finalizes_without_waiting(&lineage, &c).await;
+    assert_eq!(
+        items(&c).await,
+        shared("edited"),
+        "a seal that covers the edit but not its insert finalizes the edit after the insert"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_edit_built_on_a_waiting_edit_follows_it_into_the_successor() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), (b, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    let d_key = PrivateKey::new();
+    let d = open(&lineage, &dir, "d", &d_key).await;
+    receive(&lineage, (&b, &b_key), (&d, &d_key)).await;
+    receive(&lineage, (&c, &c_key), (&d, &d_key)).await;
+    super::super::generations::write(
+        &d,
+        "UPDATE items SET title='edited again' WHERE key='shared'",
+    )
+    .await;
+    let dependency = frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    for author in [(&c, &c_key), (&d, &d_key)] {
+        assert!(
+            receive(&lineage, author, (&a, &a_key))
+                .await
+                .into_iter()
+                .all(|status| status == ReceiveStatus::PendingDependencies)
+        );
+    }
+
+    let stage = close_covering(&lineage, &a, &[&c_key, &d_key]).await;
+    switch_to(&lineage, &a, &a_key, &stage).await;
+    for status in a.receive_all(dependency).await {
+        status.unwrap();
+    }
+    a.recover_locally().await.unwrap();
+    finalizes_without_waiting(&lineage, &a).await;
+    assert_eq!(
+        items(&a).await,
+        shared("edited again"),
+        "a covered frame that depends on one ordered after the seal is ordered after it too"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

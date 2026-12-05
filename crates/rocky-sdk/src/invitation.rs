@@ -541,8 +541,17 @@ impl Book {
     fn forget_expired(&mut self, time: u64) {
         self.open.retain(|_, pending| time <= pending.expires);
     }
-    pub(crate) fn redeemed(&self) -> bool {
-        self.open.values().any(|pending| pending.redeemed.is_some())
+    pub(crate) fn redeemed_by_a_live_device(
+        &self,
+        time: u64,
+        revoked: impl Fn(&NodeKeys) -> bool,
+    ) -> bool {
+        self.open.values().any(|pending| {
+            time <= pending.expires
+                && pending
+                    .redeemed
+                    .is_some_and(|(identity, node)| !revoked(&NodeKeys { identity, node }))
+        })
     }
     fn open(
         &mut self,
@@ -1089,6 +1098,28 @@ mod tests {
             redeemed(&mut book, &request, NOW + OPEN_FOR + 1),
             Err(JoinError::Cancelled),
             "an expired invitation is forgotten once the book is next written"
+        );
+    }
+
+    #[test]
+    fn only_an_unexpired_redemption_by_an_unrevoked_device_counts_as_a_live_one() {
+        let mut book = Book::empty();
+        opened(&mut book, [1; 32], None);
+        let used = opened(&mut book, [2; 32], None);
+        let unrevoked = |_: &NodeKeys| false;
+        assert!(
+            !book.redeemed_by_a_live_device(NOW, unrevoked),
+            "an unused invitation admits no device"
+        );
+        assert!(redeemed(&mut book, &wire(used, 2, 20, Some(&[2; 32])), NOW).is_ok());
+        assert!(book.redeemed_by_a_live_device(NOW + OPEN_FOR, unrevoked));
+        assert!(
+            !book.redeemed_by_a_live_device(NOW, |redeemer| *redeemer == device(2, 20)),
+            "a revoked redeemer admits no device"
+        );
+        assert!(
+            !book.redeemed_by_a_live_device(NOW + OPEN_FOR + 1, unrevoked),
+            "an expired redemption admits no device"
         );
     }
 

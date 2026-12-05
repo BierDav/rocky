@@ -85,13 +85,18 @@ impl Node {
         if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {
             return Ok(None);
         }
-        let admitted_another = self
+        let Some(registry) = self
             .readable_registry(&settings)
             .await?
-            .is_none_or(|registry| registry.admits_another_than(&settings.identity));
-        drop(settings);
+            .filter(|registry| !registry.admits_another_than(&settings.identity))
+        else {
+            return Ok(None);
+        };
         let invitations = crate::invitation::Book::read(&self.replica).await?;
-        if admitted_another || invitations.redeemed() {
+        let invited = invitations
+            .redeemed_by_a_live_device(now()?, |device| settings.revoked_node(device, &registry));
+        drop(settings);
+        if invited {
             return Ok(None);
         }
         let own = Settings::node_key(&self.vault)?.public_key();

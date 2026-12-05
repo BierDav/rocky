@@ -19,7 +19,7 @@ pub(in crate::replica) enum Replicas {
     OnlyThisSince(MembershipRevision),
 }
 impl Replicas {
-    fn waive_copies_at(self, current: MembershipRevision) -> bool {
+    pub(in crate::replica) fn alone_at(self, current: MembershipRevision) -> bool {
         self == Self::OnlyThisSince(current)
     }
 }
@@ -119,6 +119,8 @@ impl<A: RowApplication> Inner<A> {
         let Some(policy) = self.retention_policy(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoPolicy));
         };
+        let alone = replicas.alone_at(self.membership_revision);
+        let window = if alone { 0 } else { policy.window };
         let checkpoint_survives_power_loss = self
             .verified_at
             .get(&id)
@@ -133,7 +135,7 @@ impl<A: RowApplication> Inner<A> {
             self.conn
                 .query(
                     "SELECT position FROM secure_applied WHERE scope=? AND position<=? ORDER BY position DESC LIMIT 1 OFFSET ?",
-                    [id, record.position, policy.window as i64],
+                    [id, record.position, window as i64],
                 )
                 .await?,
         )
@@ -149,11 +151,10 @@ impl<A: RowApplication> Inner<A> {
             .filter(|signed| signed.statement.seal.is_some())
             .map(|signed| signed.statement.outcomes.clone());
         transaction!(self, |inner| {
-            let waive_copies = replicas.waive_copies_at(inner.membership_revision);
             let mut step = match bound {
                 Some(bound) => {
                     inner
-                        .prune_applied(scope, id, bound, &policy, waive_copies)
+                        .prune_applied(scope, id, bound, &policy, alone)
                         .await?
                 }
                 None => PruneStep {
@@ -177,7 +178,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         policy: &RetentionPolicy,
-        waive_copies: bool,
+        alone: bool,
     ) -> Result<PruneStep, Error> {
         let blob = encode(&scope)?;
         let candidates = collect_rows(
@@ -237,7 +238,7 @@ impl<A: RowApplication> Inner<A> {
                     operation,
                 })
                 .or_else(|| {
-                    (!waive_copies && peers.len() < policy.copies)
+                    (!alone && peers.len() < policy.copies)
                         .then_some(PruneBlock::SoleCopy { operation })
                 });
             if step.blocked.is_some() {

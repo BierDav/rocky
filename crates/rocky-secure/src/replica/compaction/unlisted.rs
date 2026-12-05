@@ -174,11 +174,11 @@ impl<A: RowApplication> Inner<A> {
             .filter(|need| need.replay == FrameReplay::Peers);
         if need.is_some()
             && !self.listed_checkpoint(signed)?
-            && !self.repair_clears(signed, false).await?
+            && !self.repair_clears(signed, false, time).await?
         {
             return Ok(InstallGate::NoLongerRepairs);
         }
-        if !self.waits_for_approval(signed, holds).await? {
+        if !self.waits_for_approval(signed, holds, time).await? {
             return Ok(InstallGate::Allowed);
         }
         if need.is_some() || surface {
@@ -190,14 +190,16 @@ impl<A: RowApplication> Inner<A> {
         &self,
         signed: &SignedCheckpoint,
         holds: bool,
+        time: u64,
     ) -> Result<bool, Error> {
         Ok(holds
             && self.unlisted.lists
             && !self.listed_checkpoint(signed)?
-            && !self.approved(signed).await?)
+            && !self.approved(signed, time).await?)
     }
-    async fn approved(&self, signed: &SignedCheckpoint) -> Result<bool, Error> {
-        Ok(self.unlisted.approved.contains(&signed.id()?) && self.usable(signed, true).await?)
+    async fn approved(&self, signed: &SignedCheckpoint, time: u64) -> Result<bool, Error> {
+        Ok(self.unlisted.approved.contains(&signed.id()?)
+            && self.usable(signed, true, time).await?)
     }
     pub(in crate::replica) async fn holds_scope(
         &self,
@@ -212,13 +214,19 @@ impl<A: RowApplication> Inner<A> {
         &self,
         signed: &SignedCheckpoint,
     ) -> Result<bool, Error> {
+        let time = now()?;
         Ok(self
-            .seal_need(signed.statement.scope)
+            .seal_need_at(signed.statement.scope, time)
             .await?
             .is_some_and(|need| need.replay == FrameReplay::Peers)
-            && self.repair_clears(signed, true).await?)
+            && self.repair_clears(signed, true, time).await?)
     }
-    async fn repair_clears(&self, signed: &SignedCheckpoint, newer: bool) -> Result<bool, Error> {
+    async fn repair_clears(
+        &self,
+        signed: &SignedCheckpoint,
+        newer: bool,
+        time: u64,
+    ) -> Result<bool, Error> {
         let statement = &signed.statement;
         let domain = statement.scope.domain;
         let Some(seal) = statement.seal else {
@@ -240,9 +248,14 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(false);
         }
-        self.usable(signed, newer).await
+        self.usable(signed, newer, time).await
     }
-    async fn usable(&self, signed: &SignedCheckpoint, newer: bool) -> Result<bool, Error> {
+    async fn usable(
+        &self,
+        signed: &SignedCheckpoint,
+        newer: bool,
+        time: u64,
+    ) -> Result<bool, Error> {
         let statement = &signed.statement;
         let (scope, domain) = (statement.scope, statement.scope.domain);
         let id = self.find_scope_id(scope).await?;
@@ -258,7 +271,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let usable = async {
-            self.verify_import_statement(signed).await?;
+            self.verify_import_statement_at(signed, time).await?;
             if !statement.no_frames() {
                 super::super::identity::check_node_chain(signed.credentials())?;
             }
@@ -298,15 +311,16 @@ impl<A: RowApplication> Inner<A> {
         signed: &SignedCheckpoint,
     ) -> Result<UnlistedRepair, Error> {
         let scope = signed.statement.scope;
+        let time = now()?;
         let peers = self
-            .seal_need(scope)
+            .seal_need_at(scope, time)
             .await?
             .is_some_and(|need| need.replay == FrameReplay::Peers);
-        if !peers || !self.repair_clears(signed, true).await? {
+        if !peers || !self.repair_clears(signed, true, time).await? {
             return Ok(UnlistedRepair::Refused);
         }
         let holds = self.holds_scope(scope).await?;
-        if self.waits_for_approval(signed, holds).await? {
+        if self.waits_for_approval(signed, holds, time).await? {
             self.hold_unlisted(signed, true)?;
             return Ok(UnlistedRepair::AwaitsApproval);
         }
@@ -316,6 +330,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<UnlistedCandidate>, Error> {
+        let time = now()?;
         let mut candidates = Vec::new();
         for (scope, held) in &self.unlisted.held {
             if scope.domain != domain {
@@ -327,7 +342,7 @@ impl<A: RowApplication> Inner<A> {
                     false => {
                         self.unlisted.lists
                             && !self.listed_checkpoint(&held.signed)?
-                            && self.usable(&held.signed, true).await?
+                            && self.usable(&held.signed, true, time).await?
                     }
                 };
                 if applies {

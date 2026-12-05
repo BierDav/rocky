@@ -71,7 +71,8 @@ impl Node {
         if let Err(error) = published {
             if matches!(
                 error.downcast_ref::<rocky_secure::Error>(),
-                Some(rocky_secure::Error::Rejected(_))
+                Some(rocky_secure::Error::Rejected(reason))
+                    if reason == "invalid or expired node credential"
             ) && !self.replica.device_credential_valid().await
             {
                 return None;

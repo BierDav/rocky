@@ -26,6 +26,7 @@ pub(super) struct Pass {
 }
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn forget_stale_step(&mut self) -> Result<bool, Error> {
+        self.checkpoint_exports.expire(web_time::Instant::now());
         let mut pass = std::mem::take(&mut self.maintenance);
         let result = self.cleanup_step(&mut pass).await;
         if matches!(result, Ok(true)) {

@@ -324,7 +324,13 @@ pub(crate) async fn bootstrap(
                             session.close().await?;
                             return Ok::<_, Failure>(());
                         }
-                        report => (report?.catch_up, None),
+                        report => {
+                            let report = report?;
+                            (
+                                report.catch_up,
+                                report.rebootstrap.map(|r| (r.checkpoint, r.superseded)),
+                            )
+                        }
                     }
                 } else {
                     let report = match session.bootstrap_scope(replica, scope, QUOTA).await {

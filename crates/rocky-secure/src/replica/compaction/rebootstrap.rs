@@ -153,7 +153,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Vec<SealRebootstrap>, Error> {
-        let Some(plan) = self.rebootstrap_plan(domain).await? else {
+        self.seal_rebootstraps_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn seal_rebootstraps_at(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Vec<SealRebootstrap>, Error> {
+        let Some(plan) = self.rebootstrap_plan_at(domain, time).await? else {
             return Ok(Vec::new());
         };
         let mut needs = Vec::new();
@@ -166,12 +173,19 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Option<RebootstrapPlan>, Error> {
+        self.rebootstrap_plan_at(domain, now()?).await
+    }
+    pub(in crate::replica) async fn rebootstrap_plan_at(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Option<RebootstrapPlan>, Error> {
         if !self.graphs.contains_key(&domain) {
             return Ok(None);
         }
         let path = self.path_ids(domain)?;
         let unverified = self
-            .unverified_scopes(domain)
+            .unverified_scopes_at(domain, time)
             .await?
             .into_iter()
             .map(|(scope, _)| scope)
@@ -181,7 +195,7 @@ impl<A: RowApplication> Inner<A> {
             removing: self.last_removing_seal(domain)?,
             path,
             unverified,
-            scopes: self.readiness_scopes(domain).await?,
+            scopes: self.readiness_scopes_at(domain, time).await?,
         }))
     }
     pub(in crate::replica) async fn seal_rebootstrap_of(

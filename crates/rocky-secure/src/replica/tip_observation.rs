@@ -492,6 +492,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .earlier_epoch_due()
     }
+    pub async fn device_credential_valid(&self) -> bool {
+        let Ok(time) = now() else {
+            return false;
+        };
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .device_credential_valid(time)
+    }
 }
 
 impl<A: RowApplication> Inner<A> {

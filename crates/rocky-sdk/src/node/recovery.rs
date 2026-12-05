@@ -209,6 +209,7 @@ impl Node {
     }
     async fn signs_for_members(&self) -> bool {
         self.replica.followed_bookmark().await.is_some()
+            && self.replica.device_credential_valid().await
             && self.tip_signer(self.domain().scope).await.is_ok()
     }
     pub(crate) async fn drive_recovery(self: Arc<Self>) {

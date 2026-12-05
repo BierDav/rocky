@@ -164,11 +164,11 @@ const SPANS: [&str; 11] = [
     "drain",
     "page_apply",
 ];
-const SENT: &str = "sent";
+const DISPATCHED: &str = "dispatched";
 
 fn watched(metadata: &Metadata<'_>) -> bool {
     match metadata.is_event() {
-        true => metadata.name() == SENT,
+        true => metadata.name() == DISPATCHED,
         false => SPANS.contains(&metadata.name()),
     }
 }
@@ -188,7 +188,7 @@ impl Fields {
             .unwrap_or(0)
     }
     fn failed(&self) -> bool {
-        self.get("outcome").is_some_and(|outcome| outcome != "ok")
+        self.get("outcome") != Some("ok")
     }
     fn kind(&self) -> String {
         match (self.get("outcome"), self.get("reason"), self.get("error")) {
@@ -450,5 +450,102 @@ where
             }),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::field::Empty;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    fn tallied(spans: impl FnOnce()) -> Tallied {
+        let tally = Tally::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(tally.clone()),
+            spans,
+        );
+        tally.take().0
+    }
+
+    #[test]
+    fn the_tally_attributes_round_trips_refusals_and_restarts_to_their_phase() {
+        let tallied = tallied(|| {
+            let exchange = tracing::info_span!("exchange", outcome = Empty, error = Empty);
+            {
+                let _entered = exchange.enter();
+                let session = tracing::debug_span!("session", channel = 1);
+                drop(
+                    tracing::debug_span!(parent: &session, "request", family = "tips", outcome = "ok"),
+                );
+                drop(
+                    tracing::debug_span!(parent: &session, "request", family = "checkpoints", outcome = "refused"),
+                );
+                drop(tracing::debug_span!(
+                    "checkpoint_import",
+                    replaced = true,
+                    cursor_lost = true,
+                    outcome = "ok"
+                ));
+                tracing::trace!(name: "dispatched", family = "tips", bytes = 100_u64, serving = false);
+            }
+            exchange
+                .record("outcome", "error")
+                .record("error", "link drain timeout after 123 s");
+            drop(tracing::debug_span!(
+                "serve",
+                family = "checkpoints",
+                outcome = "application",
+                reason = "checkpoint_source_changed"
+            ));
+        });
+        let tips = tallied.phase(Phase::TipGraph);
+        assert_eq!((tips.exchanges, tips.round_trips, tips.bytes), (1, 1, 100));
+        assert_eq!(
+            tips.failed_exchanges, 0,
+            "the exchange failed after leaving the tip graph"
+        );
+        let pages = tallied.phase(Phase::CheckpointPages);
+        assert_eq!((pages.round_trips, pages.served, pages.refused), (1, 1, 1));
+        assert_eq!(
+            (pages.imports, pages.restarts, pages.cursor_resets),
+            (1, 1, 1)
+        );
+        assert_eq!(pages.failed_exchanges, 1);
+        assert_eq!(
+            pages
+                .errors
+                .get("refused: application checkpoint_source_changed"),
+            Some(&1)
+        );
+        assert_eq!(
+            tallied.exchanges.errors.get("link drain timeout after # s"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn pages_count_as_staged_only_when_their_staging_call_succeeded() {
+        let tallied = tallied(|| {
+            drop(tracing::debug_span!(
+                "checkpoint_pages",
+                pages = 4,
+                outcome = "ok"
+            ));
+            drop(tracing::debug_span!(
+                "checkpoint_pages",
+                pages = 3,
+                outcome = "storage"
+            ));
+            drop(tracing::debug_span!(
+                "checkpoint_pages",
+                pages = 2,
+                outcome = Empty
+            ));
+        });
+        let pages = tallied.phase(Phase::CheckpointPages);
+        assert_eq!(pages.pages_staged, 4);
+        assert_eq!(pages.errors.get("staging: storage"), Some(&1));
+        assert_eq!(pages.errors.get("staging: unfinished"), Some(&1));
     }
 }

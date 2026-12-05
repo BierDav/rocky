@@ -1,4 +1,4 @@
-use super::super::compaction::{Replica, scalar};
+use super::super::compaction::{Replica, scalar, seal};
 use super::super::generations::text;
 use super::*;
 use crate::{SchemaConfig, SchemaStage};
@@ -288,7 +288,7 @@ async fn a_close_over_a_frame_waiting_on_a_dependency_still_switches_and_finaliz
 async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_edit() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
-    let [(a, a_key), _, (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    let [(a, a_key), (_, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
     assert!(
         receive(&lineage, (&c, &c_key), (&a, &a_key))
             .await
@@ -311,6 +311,36 @@ async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_e
         &c,
         "edited",
         "a seal that covers the edit but not its insert finalizes the edit after the insert",
+    )
+    .await;
+
+    let compacted = c.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(compacted.waiting, None);
+    let TipStatement::Seal(close) = &stage.statements[0] else {
+        unreachable!("a stage opens with its close")
+    };
+    assert_eq!(
+        compacted.compacted,
+        Some(close.id().unwrap()),
+        "compaction installs the close's checkpoint and drops its seal bound"
+    );
+    let later = seal(&lineage, &c).await;
+    for key in [&b_key, &c_key] {
+        assert!(
+            later
+                .statement
+                .frontier
+                .iter()
+                .any(|mark| mark.author == writer_of(key)),
+            "the later seal covers both the insert and the edit"
+        );
+    }
+    finalizes_without_waiting(&lineage, &c).await;
+    holds_shared(
+        &lineage,
+        &c,
+        "edited",
+        "a later seal over the insert and the edit keeps their order after compaction drops the close's bound",
     )
     .await;
 }

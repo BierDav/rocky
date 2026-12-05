@@ -442,7 +442,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(PulledInstall::Deferred);
         }
         let holds = self.holds_anything(scope, id).await?;
-        match self.install_gate(&signed, holds, false).await? {
+        match self.install_gate_at(&signed, holds, false, time).await? {
             crate::replica::compaction::InstallGate::Allowed => {}
             crate::replica::compaction::InstallGate::HeldBack => {
                 return Ok(PulledInstall::Deferred);
@@ -470,7 +470,7 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        self.switch_to_staged(scope, id, &signed, &sets, false, now()?)
+        self.switch_to_staged(scope, id, &signed, &sets, false, time)
             .await?;
         self.drop_pulled(id).await?;
         self.verified_at.remove(&id);

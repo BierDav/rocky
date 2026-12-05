@@ -156,11 +156,20 @@ impl<A: RowApplication> Inner<A> {
         holds: bool,
         surface: bool,
     ) -> Result<InstallGate, Error> {
+        self.install_gate_at(signed, holds, surface, now()?).await
+    }
+    pub(in crate::replica) async fn install_gate_at(
+        &mut self,
+        signed: &SignedCheckpoint,
+        holds: bool,
+        surface: bool,
+        time: u64,
+    ) -> Result<InstallGate, Error> {
         if self.owns_key(signed.signer()) {
             return Ok(InstallGate::Allowed);
         }
         let need = self
-            .seal_need(signed.statement.scope)
+            .seal_need_at(signed.statement.scope, time)
             .await?
             .filter(|need| need.replay == FrameReplay::Peers);
         if need.is_some()

@@ -243,7 +243,10 @@ impl<A: RowApplication> Inner<A> {
         };
         let missing = if unknown || anchored {
             match (id, self.path_seals(domain)?.last()) {
-                (Some(id), Some(seal)) => self.replay_has_gaps(scope, id, seal).await?,
+                (Some(id), Some(seal)) => {
+                    self.replay_has_gaps(scope, id, seal, plan.credential_time)
+                        .await?
+                }
                 (None, Some(seal)) => self
                     .seal_coverage_waits_with_unverified(
                         domain,
@@ -288,7 +291,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<Option<SealRebootstrap>, Error> {
-        let Some(plan) = self.rebootstrap_plan(scope.domain).await? else {
+        self.seal_need_at(scope, now()?).await
+    }
+    pub(in crate::replica) async fn seal_need_at(
+        &self,
+        scope: ResourceScope,
+        time: u64,
+    ) -> Result<Option<SealRebootstrap>, Error> {
+        let Some(plan) = self.rebootstrap_plan_at(scope.domain, time).await? else {
             return Ok(None);
         };
         let Some((_, id)) = plan.scopes.iter().find(|(held, _)| *held == scope) else {

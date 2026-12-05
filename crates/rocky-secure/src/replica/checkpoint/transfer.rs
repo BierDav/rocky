@@ -2518,7 +2518,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let key = match statement.no_frames() {
             true => None,
-            false => Some(self.scope_key(scope)?),
+            false => Some(self.scope_key_at(scope, time)?),
         };
         if key.is_some() {
             identity::check_node_chain(&signed.credentials)?;

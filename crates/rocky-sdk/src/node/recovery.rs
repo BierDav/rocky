@@ -69,7 +69,11 @@ impl Node {
         }
         .await;
         if let Err(error) = published {
-            if !self.replica.device_credential_valid().await {
+            if matches!(
+                error.downcast_ref::<rocky_secure::Error>(),
+                Some(rocky_secure::Error::Rejected(_))
+            ) && !self.replica.device_credential_valid().await
+            {
                 return None;
             }
             self.activity

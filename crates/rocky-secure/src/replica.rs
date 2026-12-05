@@ -2294,7 +2294,7 @@ impl<A: RowApplication> Inner<A> {
         seal: Commitment,
         departed_at: u64,
     ) -> Result<bool, Error> {
-        let revoked = &self.graph_for(header.extensions.scope.domain)?.revoked;
+        let revoked = self.graph_for(header.extensions.scope.domain)?.revoked();
         Ok(header.timestamp / 1_000_000 <= departed_at
             && !revoked.contains(&seal)
             && !revoked.contains(&header.extensions.tip.0))

@@ -50,7 +50,7 @@ fn graph_shape(graph: Option<&TipGraph>) -> [usize; 5] {
             graph.openings().len(),
             graph.moves().len(),
             graph.checkpoints().len(),
-            graph.revoked.len(),
+            graph.revoked().len(),
         ]
     })
 }

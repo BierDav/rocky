@@ -631,7 +631,7 @@ async fn a_departed_authors_placement_under_a_seal_past_the_revocation_cut_is_re
             .await
             .graph_for(pair.lineage.domain)
             .unwrap()
-            .revoked
+            .revoked()
             .contains(&pair.seal),
         "a revocation without a cut puts every statement of its sealer past the cut"
     );

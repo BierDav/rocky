@@ -354,7 +354,7 @@ impl<A: RowApplication> Inner<A> {
             .seal
             .ok_or_else(|| denied("a pulled checkpoint sits at a seal"))?;
         let graph = self.graph_for(statement.scope.domain)?;
-        if graph.revoked.contains(&sealed) {
+        if graph.revoked().contains(&sealed) {
             return Err(denied("a pulled checkpoint's seal was revoked"));
         }
         let seal = graph.seal_by_id(sealed).map_err(credential)?;

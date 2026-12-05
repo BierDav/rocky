@@ -41,6 +41,12 @@ impl Entry {
             && !self.handle.is_closed()
             && !self.authority.has_changed().unwrap_or(true)
     }
+    fn draining_short(&self) -> bool {
+        !self.persistent
+            && *self.released.borrow()
+            && self.close.borrow().is_none()
+            && !self.handle.is_closed()
+    }
 }
 pub(super) struct Registry {
     #[cfg(test)]
@@ -325,7 +331,10 @@ impl Registry {
                     let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
                     match entries.get(&peer) {
                         Some(entry) if entry.usable() => return Ok(Some(entry.handle.clone())),
-                        Some(entry) if automatic || (!entry.persistent && !entry.dialed) => {}
+                        Some(entry)
+                            if automatic
+                                || (!entry.persistent && !entry.dialed)
+                                || entry.draining_short() => {}
                         _ => return Ok(None),
                     }
                 }
@@ -756,7 +765,7 @@ impl Node {
                     true => old.dialed == preferred,
                     false => !restarted_peer_relinks,
                 };
-                old_direction_kept && old.usable()
+                old_direction_kept && (old.usable() || old.draining_short())
             });
             if existing_link_wins {
                 false

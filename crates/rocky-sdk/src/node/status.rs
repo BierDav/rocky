@@ -698,6 +698,9 @@ fn scope_outcomes(
     {
         set(*scope, reached.clone());
     }
+    for scope in &transfer.unfinished {
+        set(*scope, ScopeSyncOutcome::Interrupted);
+    }
     for scope in &transfer.refused {
         set(*scope, ScopeSyncOutcome::Refused);
     }
@@ -778,5 +781,23 @@ mod tests {
             assert_eq!(outcome(interrupted, 3), Some(ScopeSyncOutcome::Refused));
             assert_eq!(outcome(interrupted, 4), Some(ScopeSyncOutcome::Failed));
         }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_budget_exhausted_scope_is_reported_as_interrupted() {
+        let transfer = crate::sync::Transfer {
+            held: vec![scope(1), scope(2)],
+            unfinished: vec![scope(2)],
+            ..Default::default()
+        };
+        let outcomes = scope_outcomes(&transfer, false);
+        let outcome = |n| {
+            outcomes
+                .iter()
+                .find(|(known, _)| *known == scope(n))
+                .map(|(_, outcome)| outcome.clone())
+        };
+        assert_eq!(outcome(1), Some(ScopeSyncOutcome::Synced));
+        assert_eq!(outcome(2), Some(ScopeSyncOutcome::Interrupted));
     }
 }

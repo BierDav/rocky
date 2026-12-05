@@ -607,22 +607,25 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
     main(&f, &replica).await;
     insert(&f, &replica, 1, "First").await;
     let first = seal(&f, &replica).await;
-    replica
-        .receive_tip_statements(&moved_to(&f, &first))
-        .await
-        .unwrap();
-    assert_eq!(
-        Some(replica.followed_tip().await),
-        first.successor().unwrap()
-    );
-    insert(&f, &replica, 2, "Second").await;
-    let excluding = seal(&f, &replica).await;
-    insert(&f, &replica, 3, "Excluded").await;
+    insert(&f, &replica, 2, "Excluded first").await;
+    let tip_1 = first.successor().unwrap().unwrap();
+    let excluding = SignedSeal::sign(
+        SealStatement {
+            format: SEAL_FORMAT,
+            scope: f.public.domain,
+            tip: tip_1,
+            frontier: Vec::new(),
+            action: SealAction::Continue {
+                schema: f.app().definition().hash(),
+            },
+        },
+        &f.publisher,
+    )
+    .unwrap();
     let newest = excluding.id().unwrap();
-    replica
-        .receive_tip_statements(&moved_to(&f, &excluding))
-        .await
-        .unwrap();
+    let mut statements = moved_to(&f, &first);
+    statements.extend(moved_to(&f, &excluding));
+    replica.receive_tip_statements(&statements).await.unwrap();
     let domain = f.public.domain;
     assert_eq!(
         replica.compaction_status(domain).await.unwrap().finalized,

@@ -80,19 +80,13 @@ async fn a_device_seals_none_of_its_own_frames_that_still_wait_to_apply() {
     a.finalize_path(lineage.domain).await.unwrap();
     let status = a.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, Some(own.id().unwrap()));
-    assert_eq!(
-        status.waiting,
-        Some(format!(
-            "missing frames of author {} from sequence {} through the frontier of seal {}",
+    assert!(
+        status.waiting.unwrap().contains(&format!(
+            "seal {} covers quarantined frame of author {} at sequence {}",
+            Hash::from_bytes(through_waiting.id().unwrap()),
             waiting.author,
             waiting.sequence,
-            through_waiting
-                .id()
-                .unwrap()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
         )),
-        "a seal over an unapplied frame still waits, naming the seal and the first missing sequence"
+        "a seal over an unapplied frame still waits, naming the seal and quarantined frame"
     );
 }

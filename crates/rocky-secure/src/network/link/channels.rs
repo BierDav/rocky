@@ -688,7 +688,7 @@ impl Handle {
             "drain",
             waits = tracing::field::Empty,
             outcome = tracing::field::Empty,
-            error = tracing::field::Empty
+            reason = tracing::field::Empty
         );
         let result = tracing::Instrument::instrument(self.drain_within(&span), span.clone()).await;
         crate::network::trace::outcome(&span, &result);

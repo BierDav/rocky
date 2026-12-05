@@ -191,10 +191,11 @@ impl Fields {
         self.get("outcome").is_some_and(|outcome| outcome != "ok")
     }
     fn kind(&self) -> String {
-        match (self.get("error"), self.get("outcome")) {
-            (Some(error), _) => error_kind(error),
-            (None, Some(outcome)) => outcome.to_owned(),
-            (None, None) => "unfinished".into(),
+        match (self.get("outcome"), self.get("reason"), self.get("error")) {
+            (Some(outcome), Some(reason), _) => format!("{outcome} {reason}"),
+            (_, None, Some(error)) => error_kind(error),
+            (Some(outcome), None, None) => outcome.to_owned(),
+            (None, _, _) => "unfinished".into(),
         }
     }
 }
@@ -428,9 +429,9 @@ where
                     .phases
                     .entry(Phase::CheckpointPages)
                     .or_default();
-                counts.pages_staged += fields.number("pages");
-                if fields.failed() {
-                    counts.error(format!("staging: {}", fields.kind()));
+                match fields.failed() {
+                    true => counts.error(format!("staging: {}", fields.kind())),
+                    false => counts.pages_staged += fields.number("pages"),
                 }
             }),
             "page_apply" => self.update(|state| {

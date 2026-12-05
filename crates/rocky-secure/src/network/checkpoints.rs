@@ -107,6 +107,7 @@ impl NativeSession {
                         }
                         _ => {
                             replica.begin_seal_pull(*signed).await?;
+                            replaced(&span, checkpoint, staged.as_ref());
                             staged_progress(replica, scope).await?
                         }
                     };
@@ -449,6 +450,7 @@ impl NativeSession {
                     Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
                     _ => {
                         replica.begin_import(*signed, surface).await?;
+                        replaced(&span, checkpoint, staged.as_ref());
                         staged_progress(replica, scope).await?
                     }
                 };
@@ -795,18 +797,27 @@ fn import_span(
     checkpoint: Commitment,
     staged: Option<&(Commitment, Option<Commitment>, bool)>,
 ) -> tracing::Span {
-    let replaced = staged.filter(|(staged, _, _)| *staged != checkpoint);
     tracing::debug_span!(
         "checkpoint_import",
         scope = rocky_core::scope_label(&scope),
         resumed =
             staged.is_some_and(|(staged, cursor, _)| *staged == checkpoint && cursor.is_some()),
-        replaced = replaced.is_some(),
-        cursor_lost = replaced.is_some_and(|(_, cursor, _)| cursor.is_some()),
+        replaced = false,
+        cursor_lost = false,
         finished = tracing::field::Empty,
         outcome = tracing::field::Empty,
-        error = tracing::field::Empty
+        reason = tracing::field::Empty
     )
+}
+fn replaced(
+    span: &tracing::Span,
+    checkpoint: Commitment,
+    staged: Option<&(Commitment, Option<Commitment>, bool)>,
+) {
+    if let Some((_, cursor, _)) = staged.filter(|(staged, _, _)| *staged != checkpoint) {
+        span.record("replaced", true)
+            .record("cursor_lost", cursor.is_some());
+    }
 }
 fn finish_import_span<T>(
     span: &tracing::Span,

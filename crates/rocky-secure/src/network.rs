@@ -179,6 +179,15 @@ impl std::fmt::Display for RequestRefusal {
 }
 impl std::error::Error for RequestRefusal {}
 impl RequestRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::NotPermitted => "not_permitted",
+            Self::Unavailable => "unavailable",
+            Self::OverBudget => "over_budget",
+            Self::Malformed => "malformed",
+            Self::WrongTip => "wrong_tip",
+        }
+    }
     pub(crate) fn of(error: &Error) -> Self {
         match error {
             Error::Application(cause) => {
@@ -515,7 +524,6 @@ impl NativeSession {
             )));
         }
         let length = frame.len();
-        tracing::trace!(name: "sent", family, bytes = length, serving = self.serving);
         if let SessionIo::Channel(io) = &self.stream
             && io.publication.is_some()
         {
@@ -552,6 +560,7 @@ impl NativeSession {
                 return Err(link::timed_out("request lifetime timeout"));
             }
         }
+        tracing::trace!(name: "sent", family, bytes = length, serving = self.serving);
         #[cfg(any(test, feature = "qualification"))]
         if let SessionIo::Channel(io) = &self.stream {
             let part = io.publication.map(|_| match &message {

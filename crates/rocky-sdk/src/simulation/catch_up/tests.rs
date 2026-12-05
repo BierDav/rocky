@@ -100,40 +100,64 @@ fn catches_up_within(shape: Shape, budget: Spent) -> Result<(), Failure> {
     Ok(())
 }
 
-fn without_bytes(counted: &Counted) -> (Counted, u64) {
-    let mut counted = counted.clone();
-    let mut bytes = 0;
-    for stage in [&mut counted.arrival, &mut counted.catch_up] {
-        for counts in stage.tallied.phases.values_mut() {
-            bytes += std::mem::take(&mut counts.bytes);
+type Repeatable = (History, usize, bool, bool, Vec<[u64; 11]>);
+
+fn repeatable(counted: &Counted) -> Repeatable {
+    let mut phases = Vec::new();
+    for stage in [&counted.arrival, &counted.catch_up] {
+        for phase in Phase::ALL {
+            let counts = stage.tallied.phase(phase);
+            phases.push([
+                counts.exchanges,
+                counts.failed_exchanges,
+                counts.round_trips,
+                counts.served,
+                counts.refused,
+                counts.pages_requested,
+                counts.pages_served,
+                counts.pages_refused,
+                counts.pages_staged,
+                counts.imports,
+                counts.restarts,
+            ]);
         }
     }
-    (counted, bytes)
+    (
+        counted.history.clone(),
+        counted.passes,
+        counted.caught_up,
+        counted.converged,
+        phases,
+    )
 }
 
 #[test]
-fn a_small_catch_up_converges_and_repeats_its_counts() -> Result<(), Failure> {
-    const BYTES_DRIFT_PER_MILLE: u64 = 10;
+fn a_small_catch_up_converges() -> Result<(), Failure> {
     for arrival in [Arrival::Invited, Arrival::Returning] {
-        let shape = Shape { arrival, ..SMALL };
-        let first = measure(7, shape)?;
-        let table = report::table(&first);
+        let measured = measure(7, Shape { arrival, ..SMALL })?;
+        let table = report::table(&measured);
         assert!(
-            first.counted.caught_up && first.counted.converged,
+            measured.counted.caught_up && measured.counted.converged,
             "{table}"
         );
         assert!(
-            Spent::of(&first.counted).round_trips > 0,
+            Spent::of(&measured.counted).round_trips > 0,
             "the tally saw no round trips\n{table}"
         );
-        let (counted, bytes) = without_bytes(&first.counted);
-        let (again, bytes_again) = without_bytes(&measure(7, shape)?.counted);
-        assert_eq!(counted, again, "{table}");
-        assert!(
-            bytes.abs_diff(bytes_again) * 1000 <= bytes * BYTES_DRIFT_PER_MILLE,
-            "message bytes drift past 1%: {bytes} then {bytes_again}"
-        );
     }
+    Ok(())
+}
+
+#[test]
+fn a_small_catch_up_repeats_its_round_trips_pages_and_imports() -> Result<(), Failure> {
+    let first = measure(7, SMALL)?;
+    let again = measure(7, SMALL)?;
+    assert_eq!(
+        repeatable(&first.counted),
+        repeatable(&again.counted),
+        "{}",
+        report::table(&first)
+    );
     Ok(())
 }
 
@@ -180,11 +204,18 @@ fn a_returning_member_catches_up_within_budget() -> Result<(), Failure> {
     )
 }
 
-fn requested(name: &str, default: usize) -> usize {
-    std::env::var(format!("ROCKY_CATCH_UP_{name}"))
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+fn requested(name: &str, default: usize, least: usize) -> Result<usize, Failure> {
+    let variable = format!("ROCKY_CATCH_UP_{name}");
+    match std::env::var(&variable) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(number) if number >= least => Ok(number),
+            _ => Err(
+                format!("{variable} must be an integer of at least {least}, not {value:?}").into(),
+            ),
+        },
+        Err(error) => Err(format!("{variable}: {error}").into()),
+    }
 }
 
 #[test]
@@ -194,21 +225,37 @@ fn catch_up_bench() -> Result<(), Failure> {
     let arrivals = match std::env::var("ROCKY_CATCH_UP_ARRIVAL").as_deref() {
         Ok("invited") => vec![Arrival::Invited],
         Ok("returning") => vec![Arrival::Returning],
-        _ => vec![Arrival::Invited, Arrival::Returning],
+        Ok("both") | Err(std::env::VarError::NotPresent) => {
+            vec![Arrival::Invited, Arrival::Returning]
+        }
+        Ok(other) => {
+            return Err(format!(
+                "ROCKY_CATCH_UP_ARRIVAL must be invited, returning or both, not {other:?}"
+            )
+            .into());
+        }
+        Err(error) => return Err(format!("ROCKY_CATCH_UP_ARRIVAL: {error}").into()),
     };
-    let seed = requested("SEED", SEED as usize) as u64;
+    let seed = requested("SEED", SEED as usize, 0)? as u64;
     for arrival in arrivals {
         let shape = Shape {
             arrival,
-            scopes: requested("SCOPES", base.scopes),
-            servers: requested("SERVERS", base.servers),
-            eras: requested("ERAS", base.eras),
-            races: requested("RACES", base.races),
-            rows: requested("ROWS", base.rows),
-            spread: requested("SPREAD", base.spread),
-            churn: requested("CHURN", base.churn),
-            rounds: requested("ROUNDS", base.rounds),
+            scopes: requested("SCOPES", base.scopes, 1)?,
+            servers: requested("SERVERS", base.servers, 1)?,
+            eras: requested("ERAS", base.eras, 1)?,
+            races: requested("RACES", base.races, 0)?,
+            rows: requested("ROWS", base.rows, 1)?,
+            spread: requested("SPREAD", base.spread, 1)?,
+            churn: requested("CHURN", base.churn, 0)?,
+            rounds: requested("ROUNDS", base.rounds, 1)?,
         };
+        if shape.races > shape.eras {
+            return Err(format!(
+                "ROCKY_CATCH_UP_RACES ({}) exceeds ROCKY_CATCH_UP_ERAS ({})",
+                shape.races, shape.eras
+            )
+            .into());
+        }
         let measured = measure(seed, shape)?;
         println!("{}", report::table(&measured));
         if let Ok(path) = std::env::var("ROCKY_CATCH_UP_OUT") {

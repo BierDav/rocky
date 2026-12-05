@@ -1123,7 +1123,7 @@ impl<A: RowApplication> Inner<A> {
         if self.schema_switching().await? {
             return Ok((0, Some("the schema switch is unfinished".into())));
         }
-        let (rederived, waits) = self.retry_rederive(domain).await?;
+        let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
         if let Some(reason) = waits {
             return Ok((usize::from(rederived), Some(reason)));
         }
@@ -1133,7 +1133,11 @@ impl<A: RowApplication> Inner<A> {
             .is_empty()
             && self.compaction_lost(domain).await?.is_none()
         {
-            transaction!(self, |inner| inner.install_needed_pulled(domain).await)?;
+            transaction!(self, |inner| {
+                inner
+                    .install_needed_pulled_at(domain, credential_time)
+                    .await
+            })?;
         }
         loop {
             if count >= limit {

@@ -341,7 +341,14 @@ impl<A: RowApplication> Inner<A> {
         Ok(Some(PulledRecord { signed, sets }))
     }
     async fn verify_pulled_statement(&self, signed: &SignedCheckpoint) -> Result<(), Error> {
-        self.verify_import_statement(signed).await?;
+        self.verify_pulled_statement_at(signed, now()?).await
+    }
+    async fn verify_pulled_statement_at(
+        &self,
+        signed: &SignedCheckpoint,
+        time: u64,
+    ) -> Result<(), Error> {
+        self.verify_import_statement_at(signed, time).await?;
         let statement = &signed.statement;
         let sealed = statement
             .seal
@@ -400,11 +407,19 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         id: i64,
     ) -> Result<PulledInstall, Error> {
+        self.install_pulled_at(scope, id, now()?).await
+    }
+    pub(in crate::replica) async fn install_pulled_at(
+        &mut self,
+        scope: ResourceScope,
+        id: i64,
+        time: u64,
+    ) -> Result<PulledInstall, Error> {
         let PulledRecord { signed, sets } = self
             .pulled_record(id)
             .await?
             .ok_or_else(|| denied("no state was pulled for this scope"))?;
-        match self.verify_pulled_statement(&signed).await {
+        match self.verify_pulled_statement_at(&signed, time).await {
             Ok(()) => {}
             Err(error) if refusal(&error) => {
                 self.drop_pulled(id).await?;

@@ -69,6 +69,9 @@ impl Node {
         }
         .await;
         if let Err(error) = published {
+            if !self.replica.device_credential_valid().await {
+                return None;
+            }
             self.activity
                 .record_changed(crate::activity::ActivityKind::MemberSealFailed {
                     error: (error.to_string()).to_owned(),

@@ -514,7 +514,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         signed: &SignedCheckpoint,
     ) -> Result<(), Error> {
-        signed.verify_authority(self, now()?)?;
+        self.verify_import_statement_at(signed, now()?).await
+    }
+    pub(in crate::replica) async fn verify_import_statement_at(
+        &self,
+        signed: &SignedCheckpoint,
+        time: u64,
+    ) -> Result<(), Error> {
+        signed.verify_authority(self, time)?;
         let statement = &signed.statement;
         let scope = statement.scope;
         if self.graphs.contains_key(&scope.domain) && statement.seal.is_none() {
@@ -524,7 +531,8 @@ impl<A: RowApplication> Inner<A> {
         }
         let generation = self.generation_of(self.manifest_of_tip(statement.tip)?, true)?;
         if statement.schema != generation.schema
-            || (!statement.no_frames() && Some(self.scope_key(scope)?.0) != statement.key_epoch())
+            || (!statement.no_frames()
+                && Some(self.scope_key_at(scope, time)?.0) != statement.key_epoch())
         {
             return Err(denied(
                 "checkpoint definition/generation/key epoch mismatch",

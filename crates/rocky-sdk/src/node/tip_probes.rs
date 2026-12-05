@@ -156,7 +156,7 @@ impl Node {
                     },
                     canonical: graph.seal(statement.tip)? == Some(seal),
                     authority: graph.authority(seal.endorsement()),
-                    revoked: graph.revoked.contains(&seal.id()?),
+                    revoked: graph.revoked().contains(&seal.id()?),
                     checkpoints: graph
                         .checkpoints_at(seal.id()?)?
                         .into_iter()
@@ -206,7 +206,7 @@ impl Node {
                                 from: movement.statement.from.map(|tip| hex(&tip.0)),
                                 to: movement.statement.to.map(|tip| hex(&tip.0)),
                                 authority: graph.authority(movement.endorsement()),
-                                revoked: graph.revoked.contains(&movement.id()?),
+                                revoked: graph.revoked().contains(&movement.id()?),
                             })
                         })
                         .collect::<Result<_, Failure>>()?,

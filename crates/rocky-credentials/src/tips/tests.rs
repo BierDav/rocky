@@ -5,12 +5,20 @@ use std::cell::Cell;
 
 thread_local! {
     static IDS: Cell<usize> = const { Cell::new(0) };
+    static INDEX_STEPS: Cell<usize> = const { Cell::new(0) };
+    static SCHEMA_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 pub(crate) fn count_id() {
     IDS.with(|ids| ids.set(ids.get() + 1));
 }
 fn ids_computed() -> usize {
     IDS.with(Cell::get)
+}
+pub(super) fn count_index_step() {
+    INDEX_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+pub(super) fn count_schema_step() {
+    SCHEMA_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
 fn chain(
@@ -276,8 +284,8 @@ fn a_trusted_identity_keeps_both_lanes_through_unlink_and_root_cuts() {
         [after_unlink, after_root].into()
     );
     graph.exclude_revoked(&revocations).unwrap();
-    assert!(kept.iter().all(|id| !graph.revoked.contains(id)));
-    assert!(!graph.revoked.contains(&survivor));
+    assert!(kept.iter().all(|id| !graph.revoked().contains(id)));
+    assert!(!graph.revoked().contains(&survivor));
     assert_eq!(revocations.pruned(u64::MAX).cut_lanes().count(), 2);
 }
 
@@ -494,7 +502,7 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
         "a losing line under another schema keeps its own tip"
     );
     let mut revoked = graph.clone();
-    revoked.revoked.insert(losing.id().unwrap());
+    revoked.revoked_mut().insert(losing.id().unwrap());
     assert_eq!(
         revoked.late_anchor(lost).unwrap(),
         lost,
@@ -549,7 +557,7 @@ fn an_author_rejoins_only_where_receivers_anchor_its_losing_continuation() {
         "the sealed tip both seals continue is no target"
     );
     let mut revoked = graph.clone();
-    revoked.revoked.insert(losing.id().unwrap());
+    revoked.revoked_mut().insert(losing.id().unwrap());
     assert_eq!(revoked.late_anchor(lost).unwrap(), lost);
     assert!(
         !revoked
@@ -675,4 +683,146 @@ fn replacing_an_earlier_seal_under_an_unchanged_tail_reindexes_it() {
         [6; 32],
         "the replacement seal's tip is found under its own schema"
     );
+}
+
+fn replica_seals(scope: Scope, schema: Commitment, owner: &PrivateKey) -> Vec<SignedSeal> {
+    let identity = PrivateKey::from_bytes(&[2; 32]);
+    let grant = CredentialChain(vec![
+        Authority::owner(owner)
+            .issue_trusted(identity.public_key(), scope, 100)
+            .unwrap(),
+    ]);
+    let mut lanes: Vec<_> = (0..64)
+        .map(|lane| {
+            let node = PrivateKey::from_bytes(&[lane + 3; 32]);
+            let credentials = grant.clone().certify(&identity, &node).unwrap();
+            let link = ChainLink::first(node.public_key());
+            (node, credentials, link)
+        })
+        .collect();
+    let mut tip = genesis_tip(schema);
+    let mut seals = Vec::new();
+    let (races, _) = lanes.as_chunks_mut::<4>();
+    for depth in 0..1024 {
+        let race = depth % races.len();
+        let race = races[race]
+            .iter_mut()
+            .map(|(node, credentials, link)| {
+                let seal = SignedSeal::endorse_linked(
+                    SealStatement {
+                        format: SEAL_FORMAT,
+                        scope,
+                        tip,
+                        frontier: Vec::new(),
+                        action: SealAction::Continue { schema },
+                    },
+                    crate::Signer::node(node, credentials).unwrap(),
+                    &grant,
+                    Some(*link),
+                )
+                .unwrap();
+                let id = seal.id().unwrap();
+                *link = link.next(id);
+                (id, seal)
+            })
+            .collect::<Vec<_>>();
+        tip = TipId(race.iter().map(|(id, _)| *id).min().unwrap());
+        seals.extend(race);
+    }
+    seals.sort_unstable_by_key(|(id, _)| *id);
+    seals.into_iter().map(|(_, seal)| seal).collect()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn loading_seal_races_indexes_each_statement_and_resolves_each_tip_once_per_mode() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let schema = [4; 32];
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let seals = replica_seals(scope, schema, &owner);
+    let mut graph = TipGraph::new(scope, schema);
+    let index_before = INDEX_STEPS.with(Cell::get);
+    let schema_before = SCHEMA_STEPS.with(Cell::get);
+    for seal in seals {
+        graph.push_seal(seal);
+    }
+    for seal in graph.seals() {
+        seal.verify_historic(owner.public_key(), &graph).unwrap();
+    }
+    assert_eq!(SCHEMA_STEPS.with(Cell::get) - schema_before, 1023);
+
+    let mut parents = BTreeSet::new();
+    for seal in graph.seals() {
+        let tip = seal.successor().unwrap().unwrap();
+        assert_eq!(graph.schema_any(tip).unwrap(), schema);
+        if parents.insert(seal.statement.tip) {
+            assert_eq!(graph.schema(tip).unwrap(), schema);
+        } else {
+            assert!(matches!(graph.schema(tip), Err(Error::LosingSeal)));
+        }
+    }
+    assert_eq!(parents.len(), 1024);
+    assert_eq!(
+        INDEX_STEPS.with(Cell::get) - index_before,
+        graph.seals().len()
+    );
+    assert_eq!(
+        SCHEMA_STEPS.with(Cell::get) - schema_before,
+        2 * graph.seals().len()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn cached_schemas_follow_seal_precedence_revocations_and_genesis_changes() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let schema = [4; 32];
+    let mut graph = TipGraph::new(scope, schema);
+    let child = |tip, author| {
+        SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip,
+                frontier: vec![AuthorMark {
+                    author: rocky_core::WriterId::from_bytes([author; 32]),
+                    sequence: 0,
+                }],
+                action: SealAction::Continue { schema },
+            },
+            &PrivateKey::from_bytes(&[1; 32]),
+        )
+        .unwrap()
+    };
+    let mut race = [child(graph.genesis(), 1), child(graph.genesis(), 2)];
+    race.sort_by_key(|seal| seal.id().unwrap());
+    let [winning, losing] = race;
+    let lost = losing.successor().unwrap().unwrap();
+    let descendant = child(lost, 3);
+    let head = descendant.successor().unwrap().unwrap();
+    graph.push_seal(descendant);
+    assert!(graph.schema_any(head).is_err());
+    graph.push_seal(losing);
+    assert_eq!(graph.schema(head).unwrap(), schema);
+    assert_eq!(graph.schema_any(head).unwrap(), schema);
+
+    let winner = winning.id().unwrap();
+    graph.push_seal(winning);
+    assert!(matches!(graph.schema(head), Err(Error::LosingSeal)));
+    assert_eq!(graph.schema_any(head).unwrap(), schema);
+    graph.revoked_mut().insert(winner);
+    assert_eq!(graph.schema(head).unwrap(), schema);
+    graph.revoked_mut().clear();
+    assert!(matches!(graph.schema(head), Err(Error::LosingSeal)));
+
+    graph.genesis_schema = [5; 32];
+    assert!(graph.schema_any(head).is_err());
+    graph.genesis_schema = schema;
+    assert_eq!(graph.schema_any(head).unwrap(), schema);
 }

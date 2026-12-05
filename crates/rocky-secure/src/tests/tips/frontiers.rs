@@ -146,7 +146,7 @@ async fn equal_size_revocation_replacements_and_graph_reload_invalidate_without_
         assert!(inner.frontier_cache_stats().0 > before.0);
         assert_eq!(inner.frontier_cache_stats().1, 0);
         let graph = &inner.graphs[&f.public.domain];
-        assert_eq!(graph.revoked.len(), 1);
+        assert_eq!(graph.revoked().len(), 1);
         assert_eq!(
             graph.seal(source).unwrap(),
             Some(&seals[1 - index]),

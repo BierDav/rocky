@@ -1573,7 +1573,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
             "revoking the winning issuer leaves its seal and move out of resolution"
         );
         let graph = replica.tip_graph(f.public.domain).await.unwrap();
-        assert!(graph.revoked.contains(&variants[winner].0.id().unwrap()));
+        assert!(graph.revoked().contains(&variants[winner].0.id().unwrap()));
         assert_eq!(graph.seal(tip).unwrap(), Some(&variants[1 - winner].0));
         assert_eq!(replica.snapshot(f.public).await.unwrap().rows.len(), 1);
         assert_eq!(
@@ -1651,7 +1651,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
         a.tip_graph(f.public.domain)
             .await
             .unwrap()
-            .revoked
+            .revoked()
             .contains(&variants[winner].0.id().unwrap())
     );
 }

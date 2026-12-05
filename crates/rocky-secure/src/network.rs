@@ -560,7 +560,7 @@ impl NativeSession {
                 return Err(link::timed_out("request lifetime timeout"));
             }
         }
-        tracing::trace!(name: "sent", family, bytes = length, serving = self.serving);
+        tracing::trace!(name: "dispatched", family, bytes = length, serving = self.serving);
         #[cfg(any(test, feature = "qualification"))]
         if let SessionIo::Channel(io) = &self.stream {
             let part = io.publication.map(|_| match &message {

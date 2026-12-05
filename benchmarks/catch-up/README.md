@@ -3,8 +3,8 @@
 The yardstick for how fast a device catches up (issue #148). It runs
 rocky-sdk's deterministic simulation (`crates/rocky-sdk/src/simulation/catch_up.rs`)
 in a release build: in-process transport, one thread, paused Tokio time and
-seeded entropy. Counts repeat exactly for a seed and shape, so a change that
-saves round trips shows up as a smaller number, not as noise.
+seeded entropy. Counts repeat for a seed and shape while the host keeps up
+(see Output), so a change that saves round trips shows up as a smaller number.
 
 ## Run
 
@@ -17,16 +17,47 @@ saves round trips shows up as a smaller number, not as noise.
 Each run appends an `environment` line and the simulation's lines to
 `--out` (default `results/<rev>.jsonl`), and prints one table per stage.
 The budgeted regression tests run the same scenario at 33 scopes, the most
-main completes (see the baseline), about 11 min for both:
+main completes (see the baseline), 11 to 25 min for both depending on load:
 
 ```sh
 cargo test --release -p rocky-sdk --lib simulation::catch_up::tests::a_ -- --ignored --nocapture
 ```
 
 Their budgets cap passes, exchanges, failed exchanges, round trips, pages
-requested and refused, import restarts, cursor resets, drain waits and bytes
-at about 20% over the highest of main's runs (see the baseline). Lower a
-budget when a change saves work.
+requested and refused, import restarts, cursor resets, drain waits and bytes.
+Lower a budget when a change saves work.
+
+A small shape runs with the other simulation tests in the integration tier
+(`./scripts/check --integration`) and checks that both arrivals converge with
+consistent counts. The tally's own tests feed it synthetic spans and run in the
+unit tier.
+
+### Budget basis
+
+Seed 1 at 33 scopes, catch-up and arrival stages summed. Each budget is the
+highest run on main plus about 20%, rounded, with one or two to spare for
+counts under 10.
+
+| arrival | run | exch | failed | trips | pages req | refused | restarts | resets | drain waits | KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| invited | beta.28, run 1 | 9 | 0 | 1,307 | 43 | 0 | 0 | 0 | 0 | 4,441 |
+| invited | beta.28, run 2 | 12 | 1 | 1,542 | 47 | 5 | 5 | 0 | 0 | 5,656 |
+| invited | 4486aec4 | 12 | 1 | 1,562 | 47 | 5 | 5 | 0 | 0 | 5,660 |
+| invited | e27cc9d2 | 12 | 1 | 1,517 | 47 | 5 | 5 | 0 | 0 | 5,639 |
+| invited | e27cc9d2, harness 23ff5ada, test | 9 | 0 | 1,329 | 43 | 0 | 0 | 0 | 0 | 4,449 |
+| invited | e27cc9d2, harness 23ff5ada, [run.py](results/main-e27cc9d2-33-scopes.jsonl) | 12 | 1 | 1,490 | 46 | 2 | 2 | 0 | 0 | 5,652 |
+| invited | **budget** | 14 | 2 | 1,850 | 57 | 7 | 7 | 2 | 2 | 6,800 |
+| returning | beta.28, run 1 | 9 | 3 | 3,640 | 34 | 1 | 1 | 0 | 0 | 18,469 |
+| returning | beta.28, run 2 | 9 | 3 | 3,832 | 34 | 1 | 1 | 0 | 0 | 18,553 |
+| returning | 4486aec4 | 9 | 3 | 3,550 | 34 | 1 | 1 | 0 | 0 | 18,362 |
+| returning | e27cc9d2 | 9 | 3 | 3,734 | 34 | 1 | 1 | 0 | 0 | 18,767 |
+| returning | e27cc9d2, harness 23ff5ada, test | 9 | 3 | 3,764 | 34 | 1 | 1 | 0 | 0 | 18,776 |
+| returning | e27cc9d2, harness 23ff5ada, [run.py](results/main-e27cc9d2-33-scopes.jsonl) | 9 | 3 | 3,638 | 34 | 1 | 1 | 0 | 0 | 18,548 |
+| returning | **budget** | 11 | 5 | 4,600 | 41 | 3 | 3 | 2 | 2 | 22,300 |
+
+Every run caught up in one pass and converged. The runs other than run.py's
+are the budget tests' own `Spent` output; run.py's JSON lines hold the
+per-phase detail.
 
 ## Scenario
 
@@ -61,17 +92,19 @@ must converge to the owner's rows.
 | `trips` | native requests begun by either side, answered or failed (link admission and ready count under admission) |
 | `served`, `refused` | requests the servers answered, and refused |
 | `pages req`, `served`, `refused` | checkpoint pages the servers were asked to export, exported, refused |
-| `staged` | pages the newcomer staged |
-| `imports`, `restarts`, `resets` | checkpoint imports begun or resumed; those that replaced another staged checkpoint; of those, the ones that had a cursor |
-| `KiB` | native message bytes sent both ways (handshake hellos excluded) |
+| `staged` | pages in staging calls that succeeded; a failing call may already have committed earlier pages, which are not counted |
+| `imports`, `restarts`, `resets` | checkpoint imports begun or resumed; those whose new import replaced another staged checkpoint, read from the staging state as the new import began; of those, the ones whose replaced checkpoint had a cursor |
+| `KiB` | native message bytes dispatched both ways: written, or queued as fragments on a multiplexed link (handshake hellos excluded) |
 | `sim s`, `wall ms` | simulated and wall time inside requests of the phase |
 
 Phases group message families: admission (revocations, holdings, chains, link
 state, contacts), tip graph (tips, placements), checkpoint pages, row
 reconciliation (rows, frontiers), held changes, publication, and replies
-(acknowledgments and refusals). Below each table, errors are listed by kind,
-with numbers and identifiers masked. The stage line adds links, refused
-links and link drains, with how many waited and failed.
+(acknowledgments and refusals). Below each table, failures are listed by
+error category and reason code, a fixed set that never carries error text;
+exchanges that ended in an error show the SDK's bounded error detail with
+numbers and identifiers masked. The stage line adds links, refused links and
+link drains, with how many waited and failed.
 
 Only the counts and simulated time are deterministic, and only while the host
 keeps up: storage still enforces SQLite busy waits and cursor and lease

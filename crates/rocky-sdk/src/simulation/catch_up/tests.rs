@@ -100,64 +100,33 @@ fn catches_up_within(shape: Shape, budget: Spent) -> Result<(), Failure> {
     Ok(())
 }
 
-type Repeatable = (History, usize, bool, bool, Vec<[u64; 11]>);
-
-fn repeatable(counted: &Counted) -> Repeatable {
-    let mut phases = Vec::new();
-    for stage in [&counted.arrival, &counted.catch_up] {
-        for phase in Phase::ALL {
-            let counts = stage.tallied.phase(phase);
-            phases.push([
-                counts.exchanges,
-                counts.failed_exchanges,
-                counts.round_trips,
-                counts.served,
-                counts.refused,
-                counts.pages_requested,
-                counts.pages_served,
-                counts.pages_refused,
-                counts.pages_staged,
-                counts.imports,
-                counts.restarts,
-            ]);
-        }
-    }
-    (
-        counted.history.clone(),
-        counted.passes,
-        counted.caught_up,
-        counted.converged,
-        phases,
-    )
-}
-
 #[test]
-fn a_small_catch_up_converges() -> Result<(), Failure> {
+fn a_small_catch_up_converges_and_its_counts_stay_consistent() -> Result<(), Failure> {
     for arrival in [Arrival::Invited, Arrival::Returning] {
         let measured = measure(7, Shape { arrival, ..SMALL })?;
         let table = report::table(&measured);
+        let counted = &measured.counted;
+        assert!(counted.caught_up && counted.converged, "{table}");
         assert!(
-            measured.counted.caught_up && measured.counted.converged,
-            "{table}"
-        );
-        assert!(
-            Spent::of(&measured.counted).round_trips > 0,
+            Spent::of(counted).round_trips > 0,
             "the tally saw no round trips\n{table}"
         );
+        for stage in [&counted.arrival, &counted.catch_up] {
+            let exchanges = &stage.tallied.exchanges;
+            assert!(exchanges.failed <= exchanges.started, "{table}");
+            for phase in Phase::ALL {
+                let counts = stage.tallied.phase(phase);
+                assert!(counts.failed_exchanges <= counts.exchanges, "{table}");
+                assert!(counts.exchanges <= exchanges.started, "{table}");
+                assert!(
+                    counts.pages_staged <= counts.pages_served,
+                    "staged pages the servers never exported\n{table}"
+                );
+                assert!(counts.cursor_resets <= counts.restarts, "{table}");
+                assert!(counts.restarts <= counts.imports, "{table}");
+            }
+        }
     }
-    Ok(())
-}
-
-#[test]
-fn a_small_catch_up_repeats_its_round_trips_pages_and_imports() -> Result<(), Failure> {
-    let first = measure(7, SMALL)?;
-    let again = measure(7, SMALL)?;
-    assert_eq!(
-        repeatable(&first.counted),
-        repeatable(&again.counted),
-        "{}",
-        report::table(&first)
-    );
     Ok(())
 }
 
@@ -237,13 +206,14 @@ fn catch_up_bench() -> Result<(), Failure> {
         Err(error) => return Err(format!("ROCKY_CATCH_UP_ARRIVAL: {error}").into()),
     };
     let seed = requested("SEED", SEED as usize, 0)? as u64;
+    let eras = requested("ERAS", base.eras, 1)?;
     for arrival in arrivals {
         let shape = Shape {
             arrival,
             scopes: requested("SCOPES", base.scopes, 1)?,
             servers: requested("SERVERS", base.servers, 1)?,
-            eras: requested("ERAS", base.eras, 1)?,
-            races: requested("RACES", base.races, 0)?,
+            eras,
+            races: requested("RACES", base.races.min(eras), 0)?,
             rows: requested("ROWS", base.rows, 1)?,
             spread: requested("SPREAD", base.spread, 1)?,
             churn: requested("CHURN", base.churn, 0)?,

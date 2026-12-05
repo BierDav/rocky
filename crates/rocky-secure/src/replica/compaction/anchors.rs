@@ -101,6 +101,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         id: i64,
         seal: &SignedSeal,
+        credential_time: u64,
     ) -> Result<bool, Error> {
         let at = self.path_index(scope.domain, seal.id().map_err(credential)?)?;
         let introductions = self.table_introductions(scope.domain)?;
@@ -127,7 +128,7 @@ impl<A: RowApplication> Inner<A> {
             .held_positions(
                 scope.domain,
                 &[(scope, Some(id))],
-                &self.custody_scopes(now()?)?,
+                &self.custody_scopes(credential_time)?,
             )
             .await?;
         Ok(!blocking_gaps(seal, &starts, &[(scope, Some(id))], &held, &last, 1).is_empty())

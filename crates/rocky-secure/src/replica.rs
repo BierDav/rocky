@@ -25,6 +25,8 @@ mod chains;
 pub(crate) mod checkpoint;
 mod compaction;
 mod crypto;
+#[cfg(test)]
+pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 pub(crate) use compaction::UnlistedRepair;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
@@ -556,6 +558,12 @@ pub(super) struct Inner<A> {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     #[cfg(test)]
+    seal_finalized_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
+    scope_compaction_hook: Option<(usize, Box<dyn FnOnce() + Send + Sync>)>,
+    #[cfg(any(test, feature = "qualification"))]
+    compaction_published_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
     stage_fault: Option<(checkpoint::Stage, usize)>,
     #[cfg(any(test, feature = "qualification"))]
     crash: std::sync::Mutex<(Option<CrashPoint>, Option<CrashPoint>)>,
@@ -771,6 +779,13 @@ impl<A> EncryptedReplica<A> {
     }
     pub fn sql_write_open(&self) -> bool {
         self.sql_writing.load(Ordering::Acquire)
+    }
+    #[cfg(any(test, feature = "qualification"))]
+    pub async fn after_compaction_published(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .compaction_published_hook = Some(Box::new(hook));
     }
     #[cfg(any(test, feature = "qualification"))]
     pub fn lock_measurements(&self) -> LockMeasurements {
@@ -1253,6 +1268,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             base_transition_incremental: Default::default(),
             #[cfg(test)]
             base_prepare_pause: None,
+            #[cfg(test)]
+            seal_finalized_hook: None,
+            #[cfg(test)]
+            scope_compaction_hook: None,
+            #[cfg(any(test, feature = "qualification"))]
+            compaction_published_hook: None,
             #[cfg(test)]
             stage_fault: None,
             #[cfg(any(test, feature = "qualification"))]

@@ -6,6 +6,7 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: &SignedSeal,
         scopes: &[(ResourceScope, Option<i64>)],
+        credential_time: u64,
     ) -> Result<(), Error> {
         #[cfg(test)]
         let expected = if self.compare_finalization {
@@ -15,7 +16,8 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             let state = self.take_oracle_state();
             let result = async {
-                self.finalize_seal_impl(domain, seal, scopes, false).await?;
+                self.finalize_seal_impl(domain, seal, scopes, false, credential_time)
+                    .await?;
                 self.finalization_snapshot().await
             }
             .await;
@@ -32,7 +34,8 @@ impl<A: RowApplication> Inner<A> {
         };
         #[cfg(test)]
         let started = web_time::Instant::now();
-        self.finalize_seal_impl(domain, seal, scopes, true).await?;
+        self.finalize_seal_impl(domain, seal, scopes, true, credential_time)
+            .await?;
         #[cfg(test)]
         if self.fail_before_commit > 0 {
             self.fail_before_commit -= 1;

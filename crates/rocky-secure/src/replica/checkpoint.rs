@@ -1403,7 +1403,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<(rocky_core::KeyEpoch, [u8; 32]), Error> {
-        if !self.can_read_key(scope, &self.local_grants(now()?)?) {
+        self.scope_key_at(scope, now()?)
+    }
+    pub(super) fn scope_key_at(
+        &self,
+        scope: ResourceScope,
+        credential_time: u64,
+    ) -> Result<(rocky_core::KeyEpoch, [u8; 32]), Error> {
+        if !self.can_read_key(scope, &self.local_grants(credential_time)?) {
             return Err(denied("checkpoint needs whole-scope read authority"));
         }
         self.config

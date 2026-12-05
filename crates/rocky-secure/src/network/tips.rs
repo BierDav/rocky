@@ -158,6 +158,9 @@ impl NativeSession {
             self.reconcile_graph(replica, Some(initiator), &graph)
                 .await?;
         }
+        replica
+            .tip_graph_allowed(&self.presented, &self.credentials)
+            .await?;
         let TipMessage::Followed(tip) = self
             .swap_tips(
                 initiator,

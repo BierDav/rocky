@@ -10,6 +10,9 @@ impl NativeSession {
         let mut ranges = vec![([0; 32], 0u16)];
         let mut learned = Vec::new();
         let mut pushed = false;
+        replica
+            .tip_graph_allowed(&self.presented, &self.credentials)
+            .await?;
         while let Some((prefix, depth)) = ranges.pop() {
             let ids = range_ids(graph, prefix, depth)?;
             let digest = ids_digest(&ids)?;

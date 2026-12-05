@@ -72,6 +72,20 @@ pub struct CompactionStatus {
     pub rebootstrap: Option<Commitment>,
 }
 
+pub(super) struct FinalizationWait {
+    pub(super) reason: String,
+    pub(super) clears_by: rocky_core::ClearsBy,
+}
+
+impl FinalizationWait {
+    fn peer(reason: String) -> Self {
+        Self {
+            reason,
+            clears_by: rocky_core::ClearsBy::AnyPeer,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Recompaction {
     domain: Scope,
@@ -483,6 +497,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<String>, Error> {
         self.seal_waits(seal.statement.scope, seal, None, scopes, now()?)
             .await
+            .map(|wait| wait.map(|wait| wait.reason))
     }
     pub(in crate::replica) async fn seal_waits(
         &self,
@@ -491,22 +506,19 @@ impl<A: RowApplication> Inner<A> {
         previous: Option<&SignedSeal>,
         scopes: &[(ResourceScope, Option<i64>)],
         credential_time: u64,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<FinalizationWait>, Error> {
         for (scope, _) in scopes {
             if self.direct.contains(scope) || self.importing(*scope).await? {
-                return Ok(Some("a scope is being imported".into()));
+                return Ok(Some(FinalizationWait::peer(
+                    "a scope is being imported".into(),
+                )));
             }
         }
-        if self
-            .seal_rebootstraps_at(domain, credential_time)
+        if let Some(wait) = self
+            .checkpoint_rebootstrap_wait(domain, seal, scopes, credential_time)
             .await?
-            .into_iter()
-            .any(|need| {
-                need.replay == FrameReplay::Never
-                    && scopes.iter().any(|(scope, _)| *scope == need.scope)
-            })
         {
-            return Ok(Some("a scope waits for a listed checkpoint".into()));
+            return Ok(Some(wait));
         }
         self.seal_coverage_waits_with_unverified(
             domain,
@@ -517,6 +529,7 @@ impl<A: RowApplication> Inner<A> {
             credential_time,
         )
         .await
+        .map(|wait| wait.map(FinalizationWait::peer))
     }
     pub(in crate::replica) async fn seal_coverage_waits_with_unverified(
         &self,
@@ -1162,11 +1175,11 @@ impl<A: RowApplication> Inner<A> {
                         .seal_by_id(known.seal)
                         .map_err(credential)?
                         .clone();
-                    if let Some(reason) = self
+                    if let Some(wait) = self
                         .seal_waits(domain, &seal, None, &unverified, credential_time)
                         .await?
                     {
-                        return Ok((count, Some(reason)));
+                        return Ok((count, Some(wait.reason)));
                     }
                     transaction!(self, |inner| inner
                         .finalize_seal(domain, &seal, &unverified, credential_time)
@@ -1187,11 +1200,11 @@ impl<A: RowApplication> Inner<A> {
                 .and_then(|index| path.get(index))
                 .cloned();
             let scopes = self.readiness_scopes_at(domain, credential_time).await?;
-            if let Some(reason) = self
+            if let Some(wait) = self
                 .seal_waits(domain, &seal, previous.as_ref(), &scopes, credential_time)
                 .await?
             {
-                return Ok((count, Some(reason)));
+                return Ok((count, Some(wait.reason)));
             }
             self.cut_wal().await;
             transaction!(self, |inner| inner
@@ -1274,9 +1287,17 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(false)
     }
-    pub(super) async fn finalization_waits(&self, domain: Scope) -> Result<Option<String>, Error> {
-        if let Some(waits) = self.rederive_waits(domain).await? {
-            return Ok(Some(waits));
+    pub(super) async fn finalization_waits(
+        &self,
+        domain: Scope,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        if let Some(reason) = self.rederive_waits(domain).await? {
+            let clears_by = if reason.contains("schema switch") {
+                rocky_core::ClearsBy::LocalWork
+            } else {
+                rocky_core::ClearsBy::AnyPeer
+            };
+            return Ok(Some(FinalizationWait { reason, clears_by }));
         }
         let finalized = self.finalized(domain).await?;
         let path = self.path_seals(domain)?;
@@ -2401,7 +2422,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let finalized = inner.finalized(domain).await?;
-        let waiting = inner.finalization_waits(domain).await?;
+        let waiting = inner
+            .finalization_waits(domain)
+            .await?
+            .map(|wait| wait.reason);
         let rebootstrap = inner.compaction_lost(domain).await?;
         Ok(CompactionStatus {
             finalized: finalized.last().map(|known| known.seal),

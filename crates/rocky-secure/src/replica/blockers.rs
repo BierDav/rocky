@@ -32,6 +32,7 @@ const STATE_TABLES: &[&str] = &[
     "secure_followed_tip",
     "secure_replayed_rederive",
     "secure_replayed_stuck",
+    "secure_quarantine",
 ];
 
 #[derive(Default)]
@@ -576,16 +577,13 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(None);
         }
-        Ok(self.finalization_waits(domain).await?.map(|reason| {
-            let clears_by = if reason.contains("schema switch") {
-                ClearsBy::LocalWork
-            } else {
-                ClearsBy::AnyPeer
-            };
+        Ok(self.finalization_waits(domain).await?.map(|wait| {
             blocker(
                 domain_label(&domain),
-                BlockerKind::FinalizationWaiting { reason },
-                clears_by,
+                BlockerKind::FinalizationWaiting {
+                    reason: wait.reason,
+                },
+                wait.clears_by,
             )
         }))
     }

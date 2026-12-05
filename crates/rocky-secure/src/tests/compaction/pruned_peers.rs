@@ -95,6 +95,204 @@ async fn need(
         .find(|need| need.scope == scope)
 }
 
+async fn quarantine_latest(source: &Replica, target: &Replica) -> Hash {
+    let frame = crate::tests::stored_frames(
+        source,
+        "SELECT header,body FROM secure_operations ORDER BY rowid DESC LIMIT 1",
+    )
+    .await
+    .pop()
+    .unwrap();
+    let hash = frame.id().unwrap();
+    target
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .poisoned
+        .insert(hash);
+    for result in target.receive_all(vec![frame]).await {
+        result.unwrap();
+    }
+    hash
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_over_a_quarantined_frame_waits_for_an_admin_listed_checkpoint() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "source", &a_key).await;
+    let b = open(&lineage, &dir, "target", &b_key).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "stuck", "quarantined").await;
+    let seal = seal(&lineage, &a).await.id().unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+
+    let scope = lineage.scope("items");
+    let missing = b.compaction_status(lineage.domain).await.unwrap();
+    assert!(
+        missing
+            .waiting
+            .unwrap()
+            .contains("missing frames of author")
+    );
+    let hash = quarantine_latest(&a, &b).await;
+    b.recover_locally().await.unwrap();
+
+    let reason = format!(
+        "seal {} covers quarantined frame of author {} at sequence 0 in scope {}. No admin-listed checkpoint at or after this seal is available.",
+        Hash::from_bytes(seal),
+        crate::writer::writer(&a_key.public_key()),
+        rocky_core::scope_label(&scope),
+    );
+    let report = b.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.finalized, None);
+    assert_eq!(report.compacted, None);
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.waiting.as_deref(), Some(reason.as_str()));
+    assert!(b.blockers().await.unwrap().iter().any(|blocker| {
+        blocker.clears_by == crate::ClearsBy::Admin
+            && blocker.kind
+                == crate::BlockerKind::FinalizationWaiting {
+                    reason: reason.clone(),
+                }
+    }));
+    assert_eq!(
+        need(&b, &lineage, scope).await,
+        Some(SealRebootstrap {
+            scope,
+            listed: vec![],
+            replay: crate::FrameReplay::Never
+        }),
+    );
+    assert!(b.listed_replacements(scope).await.unwrap().is_empty());
+    assert!(b.replay_at_seals(scope, true).await.is_err());
+    assert_ne!(
+        b.receipt_status(hash).await.unwrap(),
+        ReceiveStatus::Applied
+    );
+    assert_eq!(scalar(&b, "SELECT count(*) FROM items").await, 0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_later_admin_listed_checkpoint_recovers_a_seal_over_a_quarantined_frame() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "source", &a_key).await;
+    let b = open(&lineage, &dir, "target", &b_key).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "initial", "first seal").await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    sync(&lineage, &a, &b, &b_key).await;
+    let first = seal(&lineage, &a).await.id().unwrap();
+    assert_eq!(
+        a.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(first)
+    );
+    list_checkpoints(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let scope = lineage.scope("items");
+    let older = offered(&a, &lineage, &b_key, scope).await;
+    assert_eq!(older.statement.seal, Some(first));
+
+    insert(&a, "stuck", "second seal").await;
+    let hash = quarantine_latest(&a, &b).await;
+    assert!(need(&b, &lineage, scope).await.is_none());
+    b.finalize_path(lineage.domain).await.unwrap();
+    seal(&lineage, &a).await;
+    insert(&a, "later", "third seal").await;
+    let later = seal(&lineage, &a).await.id().unwrap();
+    sync(&lineage, &a, &b, &b_key).await;
+    assert_eq!(
+        a.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(later)
+    );
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let current = offered(&a, &lineage, &b_key, scope).await;
+    assert_eq!(current.statement.seal, Some(later));
+    assert!(b.begin_rebootstrap(older).await.is_err());
+    assert!(b.begin_rebootstrap(current.clone()).await.is_err());
+    assert_eq!(
+        b.compact(lineage.domain, 0).await.unwrap().finalized,
+        Some(first)
+    );
+
+    list_checkpoints(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let checkpoint = current.id().unwrap();
+    assert_eq!(
+        b.listed_replacements(scope).await.unwrap(),
+        vec![checkpoint]
+    );
+    assert_eq!(
+        need(&b, &lineage, scope).await,
+        Some(SealRebootstrap {
+            scope,
+            listed: vec![checkpoint],
+            replay: crate::FrameReplay::Never
+        }),
+    );
+    let mut statement = current.statement.clone();
+    statement.frontier.clear();
+    let incomplete =
+        crate::SignedCheckpoint::sign(statement, &a_key, lineage.credentials(3, &a_key)).unwrap();
+    let listed_incomplete = SignedCheckpointRecord::sign(
+        rocky_credentials::CheckpointRecordStatement {
+            format: rocky_credentials::CHECKPOINT_RECORD_FORMAT,
+            scope: lineage.domain,
+            seal: later,
+            table: scope,
+            checkpoint: incomplete.id().unwrap(),
+            signer: incomplete.signer(),
+            rows: incomplete.statement.rows.count,
+        },
+        lineage.publisher(),
+    )
+    .unwrap();
+    a.publish_tip_statements(&[TipStatement::Checkpoint(Box::new(listed_incomplete))])
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    assert!(network::refuses_candidate(
+        &b.begin_rebootstrap(incomplete).await.unwrap_err()
+    ));
+
+    assert_ne!(
+        b.receipt_status(hash).await.unwrap(),
+        ReceiveStatus::Applied
+    );
+    assert!(
+        rebootstrap(&lineage, (&b, &b_key), (&a, &a_key))
+            .await
+            .unwrap()
+    );
+    assert_eq!(base(&b, scope).await, Some(checkpoint));
+    assert_eq!(
+        scalar(
+            &b,
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        titles(&b).await,
+        vec![
+            vec![text("initial"), text("first seal")],
+            vec![text("later"), text("third seal")],
+            vec![text("stuck"), text("second seal")],
+        ],
+    );
+    assert!(need(&b, &lineage, scope).await.is_none());
+    let report = b.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.waiting, None);
+    assert_eq!(report.finalized, Some(later));
+    assert_eq!(report.compacted, Some(later));
+}
+
 async fn base(replica: &Replica, scope: ResourceScope) -> Option<Commitment> {
     replica
         .checkpoint_status(scope)

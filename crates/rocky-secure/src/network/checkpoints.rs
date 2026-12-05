@@ -347,9 +347,27 @@ impl NativeSession {
         scopes: &[ResourceScope],
     ) -> Result<Vec<Result<Option<(Commitment, u64)>, Error>>, Error> {
         self.ensure_holding(replica, scopes).await?;
+        let mut remaining = scopes;
+        let mut batch_size = MAX_FRONTIER_SCOPES;
         let mut offered = Vec::with_capacity(scopes.len());
-        for batch in scopes.chunks(MAX_FRONTIER_SCOPES) {
-            for signed in self.checkpoint_offers(batch).await? {
+        while !remaining.is_empty() {
+            let count = batch_size.min(remaining.len());
+            let (batch, rest) = remaining.split_at(count);
+            let replies = match self.checkpoint_offers(batch).await {
+                Ok(replies) => replies,
+                Err(Error::Application(cause))
+                    if cause.downcast_ref::<RequestRefusal>()
+                        == Some(&RequestRefusal::OverBudget) =>
+                {
+                    if count > 1 {
+                        batch_size = count.div_ceil(2);
+                        continue;
+                    }
+                    vec![Err(Error::Application(cause))]
+                }
+                Err(error) => return Err(error),
+            };
+            for signed in replies {
                 offered.push(match signed {
                     Ok(Some(signed))
                         if signed.statement.seal.is_some()
@@ -363,6 +381,7 @@ impl NativeSession {
                     Err(error) => Err(error),
                 });
             }
+            remaining = rest;
         }
         Ok(offered)
     }
@@ -714,7 +733,14 @@ impl NativeSession {
                         Err(error) => CheckpointOfferReply::Refused(RequestRefusal::of(&error)),
                     });
                 }
-                self.send(CheckpointMessage::Offers { offers }).await
+                let response = Message::from(CheckpointMessage::Offers { offers });
+                if encode(&response)?.len() > SECURE_MESSAGE_BYTES {
+                    return Err(Error::Quota {
+                        resource: "checkpoint offers",
+                        limit: SECURE_MESSAGE_BYTES,
+                    });
+                }
+                self.send(response).await
             }
             CheckpointMessage::SealOffer { scope, seal } => {
                 let signed = replica

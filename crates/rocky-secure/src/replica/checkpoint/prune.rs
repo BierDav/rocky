@@ -16,7 +16,12 @@ pub enum PruneBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Replicas {
     Others,
-    OnlyThis,
+    OnlyThisSince(MembershipRevision),
+}
+impl Replicas {
+    fn waive_copies_at(self, current: MembershipRevision) -> bool {
+        self == Self::OnlyThisSince(current)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneReport {
@@ -144,10 +149,11 @@ impl<A: RowApplication> Inner<A> {
             .filter(|signed| signed.statement.seal.is_some())
             .map(|signed| signed.statement.outcomes.clone());
         transaction!(self, |inner| {
+            let waive_copies = replicas.waive_copies_at(inner.membership_revision);
             let mut step = match bound {
                 Some(bound) => {
                     inner
-                        .prune_applied(scope, id, bound, &policy, replicas)
+                        .prune_applied(scope, id, bound, &policy, waive_copies)
                         .await?
                 }
                 None => PruneStep {
@@ -171,7 +177,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         policy: &RetentionPolicy,
-        replicas: Replicas,
+        waive_copies: bool,
     ) -> Result<PruneStep, Error> {
         let blob = encode(&scope)?;
         let candidates = collect_rows(
@@ -231,7 +237,7 @@ impl<A: RowApplication> Inner<A> {
                     operation,
                 })
                 .or_else(|| {
-                    (replicas == Replicas::Others && peers.len() < policy.copies)
+                    (!waive_copies && peers.len() < policy.copies)
                         .then_some(PruneBlock::SoleCopy { operation })
                 });
             if step.blocked.is_some() {

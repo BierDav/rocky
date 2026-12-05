@@ -118,6 +118,11 @@ impl Registry {
         self.get(identity)
             .is_some_and(|record| record.admitted.is_some())
     }
+    pub(crate) fn admits_another_than(&self, identity: &PublicKey) -> bool {
+        self.records
+            .iter()
+            .any(|(held, record)| held != identity && record.admitted.is_some() && !record.revoked)
+    }
     pub(crate) fn full_for(&self, identity: &PublicKey) -> bool {
         !self.admitted(identity) && self.identities() >= MAX_IDENTITIES
     }

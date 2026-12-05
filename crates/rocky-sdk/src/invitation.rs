@@ -541,6 +541,9 @@ impl Book {
     fn forget_expired(&mut self, time: u64) {
         self.open.retain(|_, pending| time <= pending.expires);
     }
+    pub(crate) fn redeemed(&self) -> bool {
+        self.open.values().any(|pending| pending.redeemed.is_some())
+    }
     fn open(
         &mut self,
         opening: Opening,

@@ -2105,8 +2105,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn compact(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
         self.compact_for(domain, keep, Replicas::Others).await
     }
-    pub async fn compact_as_only_replica(&self, domain: Scope) -> Result<CompactReport, Error> {
-        self.compact_for(domain, 0, Replicas::OnlyThis).await
+    pub async fn compact_as_only_replica(
+        &self,
+        domain: Scope,
+        alone_since: MembershipRevision,
+    ) -> Result<CompactReport, Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .history_relief
+            .send_if_modified(std::mem::take);
+        self.compact_for(domain, 0, Replicas::OnlyThisSince(alone_since))
+            .await
     }
     async fn compact_for(
         &self,

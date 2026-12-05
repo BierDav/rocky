@@ -160,6 +160,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         revocations: Option<&RevocationSet>,
     ) -> Result<Vec<SignedRevocation>, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.revise_membership();
         let (added, should_settle) = inner
             .commit_authority_entries(entries, updated_at, revocations)
             .await?;

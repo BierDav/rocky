@@ -581,11 +581,15 @@ half. The device tracks this only while the database stays open; a reopen
 starts over and raises the alert again at three quarters. A write past the cap
 fails with `ErrorKind::HistoryFull`, which is not retryable.
 
-A database's only device, an admin with no issuer, saved contact or other
-certified device, seals and compacts on its own once its history reaches half
-the limit. With no other device to hold a copy, it prunes past the retention
-policy's `window` without waiting for `copies`, so a local-only database keeps
-accepting writes. Once another device joins, pruning waits for copies again.
+A database's only device, an admin with no issuer, saved contact, redeemed
+invitation, other admitted person or other certified device, seals and
+compacts on its own once its history reaches half the limit, or once it
+refuses a write that would fit within the limit by itself. With no other device
+to hold a copy, it prunes past the retention policy's `window` without waiting
+for `copies`, so a local-only database keeps accepting writes, and a refused
+write succeeds when retried after that compaction. Once another device is
+admitted, even one that has not synced yet, pruning waits for copies again,
+including in a compaction already under way.
 
 Members do not yet compact on their own to recover. An admin device must seal
 and publish a newer checkpoint, and a member frees space only once it installs

@@ -4,13 +4,7 @@ use crate::invitation::{AUTHORITY_INVITATIONS_KEY, Book};
 #[cfg(test)]
 pub(super) enum RedemptionHook {
     Fail,
-    Pause(Arc<RedemptionGate>),
-}
-
-#[cfg(test)]
-pub(super) struct RedemptionGate {
-    pub(super) reached: tokio::sync::Notify,
-    pub(super) open: tokio::sync::Semaphore,
+    Pause(Arc<Pause>),
 }
 
 impl Node {
@@ -139,11 +133,7 @@ impl Node {
         match hook {
             None => Ok(()),
             Some(RedemptionHook::Fail) => Err("injected registry failure".into()),
-            Some(RedemptionHook::Pause(gate)) => {
-                gate.reached.notify_one();
-                gate.open.acquire().await?.forget();
-                Ok(())
-            }
+            Some(RedemptionHook::Pause(pause)) => pause.hold().await,
         }
     }
 

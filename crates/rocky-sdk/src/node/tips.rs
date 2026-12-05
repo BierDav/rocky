@@ -369,21 +369,29 @@ impl Node {
     }
 
     pub(super) async fn seal_followed(&self, scope: Scope) -> Result<(), Failure> {
+        let tip = self.replica.followed_tip().await;
+        self.seal_observed(scope, tip).await
+    }
+
+    pub(super) async fn seal_observed(&self, scope: Scope, tip: TipId) -> Result<(), Failure> {
         let (followed, name) = self
             .replica
             .followed_bookmark()
             .await
             .filter(|(followed, _)| *followed == scope)
             .ok_or_else(|| refused("this device follows no tip yet"))?;
-        let tip = self.replica.followed_tip().await;
-        if self.replica.tip_graph(followed).await?.bookmark(&name)? != Some(tip) {
-            return Err(refused(
-                "the followed bookmark no longer points to the followed tip",
-            ));
-        }
         let signer = self
             .hold_chain(self.tip_signer(scope).await?, scope)
             .await?;
+        let graph = self.replica.tip_graph(followed).await?;
+        if graph.seal(tip)?.is_some() {
+            return Ok(());
+        }
+        if graph.bookmark(&name)? != Some(tip) {
+            return Err(refused(
+                "the followed bookmark no longer points to the observed tip",
+            ));
+        }
         self.replica.publish_missing_outcomes().await?;
         let seal = self.seal_statement(&signer, scope, tip).await?;
         let mut statements = vec![TipStatement::Seal(seal.clone())];

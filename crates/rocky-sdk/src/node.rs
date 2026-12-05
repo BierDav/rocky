@@ -252,6 +252,26 @@ impl PublicationPace {
     }
 }
 
+#[cfg(test)]
+struct Pause {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Semaphore,
+}
+#[cfg(test)]
+impl Pause {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reached: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+        })
+    }
+    async fn hold(&self) -> Result<(), Failure> {
+        self.reached.notify_one();
+        self.open.acquire().await?.forget();
+        Ok(())
+    }
+}
+
 pub(crate) struct Node {
     owner: std::sync::OnceLock<std::sync::Weak<Node>>,
     pub(crate) background: crate::reactor::Background,
@@ -277,6 +297,8 @@ pub(crate) struct Node {
     redeeming: Mutex<()>,
     #[cfg(test)]
     redemption_hook: std::sync::Mutex<Option<invitations::RedemptionHook>>,
+    #[cfg(test)]
+    relief_pause: std::sync::Mutex<Option<Arc<Pause>>>,
     #[cfg(test)]
     registry_awaits_key: AtomicBool,
     pub(crate) bootstrap_intent: BootstrapIntentFile,
@@ -414,6 +436,8 @@ impl Node {
             redeeming: Mutex::new(()),
             #[cfg(test)]
             redemption_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            relief_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             registry_awaits_key: AtomicBool::new(false),
             bootstrap_intent,

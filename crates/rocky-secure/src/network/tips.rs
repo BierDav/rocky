@@ -158,16 +158,21 @@ impl NativeSession {
             self.reconcile_graph(replica, Some(initiator), &graph)
                 .await?;
         }
-        replica
-            .tip_graph_allowed(&self.presented, &self.credentials)
-            .await?;
-        let TipMessage::Followed(tip) = self
-            .swap_tips(
-                initiator,
-                TipMessage::Followed(replica.followed_tip().await),
-            )
-            .await?
-        else {
+        let reply = if initiator {
+            let ours = replica
+                .allowed_followed_tip(&self.presented, &self.credentials)
+                .await?;
+            self.send(TipMessage::Followed(ours)).await?;
+            self.reply::<TipMessage>().await?
+        } else {
+            let theirs = self.reply::<TipMessage>().await?;
+            let ours = replica
+                .allowed_followed_tip(&self.presented, &self.credentials)
+                .await?;
+            self.send(TipMessage::Followed(ours)).await?;
+            theirs
+        };
+        let TipMessage::Followed(tip) = reply else {
             return Err(denied("unexpected followed tip"));
         };
         replica.admit_peer(self.peer, &self.credentials, tip).await

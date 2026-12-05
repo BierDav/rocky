@@ -1905,6 +1905,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             })
             .collect()
     }
+    pub(crate) async fn allowed_followed_tip(
+        &self,
+        presented: &CredentialChain,
+        peer: &CredentialChain,
+    ) -> Result<TipId, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.allow_tip_graph(presented, peer).await?;
+        Ok(inner.workspace.tip)
+    }
     pub(crate) async fn tip_graph_allowed(
         &self,
         presented: &CredentialChain,

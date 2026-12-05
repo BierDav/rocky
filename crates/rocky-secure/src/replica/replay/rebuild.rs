@@ -1442,7 +1442,7 @@ impl<A: RowApplication> Inner<A> {
             for behind in plans.values().filter(|plan| plan.start.end < base) {
                 let stale_cascade = !behind.start.empty()
                     && self.cascades_by_reusable_key(behind.inputs.scope, ahead.inputs.scope);
-                if stale_cascade || self.covers_any(&behind.scanned.members, seal).await? {
+                if stale_cascade || self.covers_any(behind, seal).await? {
                     return Ok(None);
                 }
             }
@@ -1494,7 +1494,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let mut lowered = cut;
             for plan in plans.iter().filter(|plan| plan.start.end < cut) {
-                if self.covers_any(&plan.scanned.members, seal).await? {
+                if self.covers_any(plan, seal).await? {
                     lowered = lowered.min(plan.start.end);
                 }
             }
@@ -1505,9 +1505,15 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    async fn covers_any(&self, members: &[Member], seal: &SignedSeal) -> Result<bool, Error> {
+    async fn covers_any(&self, plan: &Planned, seal: &SignedSeal) -> Result<bool, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
-        for (_, _, _, (hash, _)) in members {
+        let cut = self
+            .finalized_cut(&plan.inputs, seal.id().map_err(credential)?)
+            .await?;
+        for ((era, _), _, _, (hash, _)) in &plan.scanned.members {
+            if cut.is_some_and(|(depth, _)| *era >= depth) {
+                continue;
+            }
             let frame = self
                 .frame(*hash)
                 .await?
@@ -1544,11 +1550,7 @@ impl<A: RowApplication> Inner<A> {
                 Some((tip, rows)) => self.images_serve(inputs.scope, *tip, rows)?,
                 None => true,
             };
-            if serves
-                && let Some(scanned) = self
-                    .scan_members(id, &start, &inputs.covered, &inputs.recorded, open)
-                    .await?
-            {
+            if serves && let Some(scanned) = self.scan_members(id, &start, inputs, open).await? {
                 return Ok((start, scanned));
             }
             start = self.older_start(id, path, &start).await?;
@@ -1664,15 +1666,33 @@ impl<A: RowApplication> Inner<A> {
         };
         self.replace_ledger(scope, ledger).await
     }
+    async fn finalized_cut(
+        &self,
+        inputs: &ScanInputs,
+        seal: Commitment,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        let Some((depth, _)) = self
+            .finalized_seals(inputs.scope.domain)
+            .await?
+            .into_iter()
+            .find(|(_, known)| *known == seal)
+        else {
+            return Ok(None);
+        };
+        Ok(inputs.covered.iter().find(|(at, _)| *at == depth).copied())
+    }
     async fn scan_members(
         &self,
         id: i64,
         start: &Start,
-        covered: &[(i64, i64)],
-        recorded: &BTreeSet<Hash>,
+        inputs: &ScanInputs,
         open: i64,
     ) -> Result<Option<ScannedMembers>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
+        let snapshot = match &start.seal {
+            Some((seal_id, seal)) => Some((seal, self.finalized_cut(inputs, *seal_id).await?)),
+            None => None,
+        };
         let mut members = Vec::new();
         let mut kept = BTreeSet::new();
         for record in collect_rows(
@@ -1708,24 +1728,26 @@ impl<A: RowApplication> Inner<A> {
             let (Some(_), Some(membership)) = (payload.intent(), payload.membership()) else {
                 continue;
             };
-            if let Some((_, seal)) = &start.seal {
-                let extension = &operation.header.extensions;
-                let author = extension.author(&operation.header.public_key).ok_or_else(corrupt)?;
-                if Self::covers_exact(
+            if let Some((seal, cut)) = snapshot
+                && cut.is_none_or(|(_, bound)| *position <= bound)
+                && Self::covers_exact(
                     self.graph_for(extension.scope.domain)?,
                     extension.tip,
-                    author,
+                    extension
+                        .author(&operation.header.public_key)
+                        .ok_or_else(corrupt)?,
                     extension.author_sequence,
                     seal,
-                )? {
-                    if !recorded.contains(&hash) {
-                        return Ok(None);
-                    }
-                    kept.insert(hash);
-                    continue;
+                )?
+            {
+                if !inputs.recorded.contains(&hash) {
+                    return Ok(None);
                 }
+                kept.insert(hash);
+                continue;
             }
-            let era = covered
+            let era = inputs
+                .covered
                 .iter()
                 .find(|(_, bound)| *position <= *bound)
                 .map_or(open, |(depth, _)| depth - 1);

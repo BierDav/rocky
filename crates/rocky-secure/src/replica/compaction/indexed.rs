@@ -50,7 +50,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         seal: &SignedSeal,
-    ) -> Result<(i64, Vec<(i64, Vec<u8>)>), Error> {
+    ) -> Result<(i64, BTreeMap<i64, Vec<u8>>), Error> {
         let last = collect_rows(
             self.conn
                 .query(
@@ -64,7 +64,7 @@ impl<A: RowApplication> Inner<A> {
             return Err(Error::Corrupt("applied scope positions".into()));
         };
         if *last <= bound {
-            return Ok((bound, Vec::new()));
+            return Ok((bound, BTreeMap::new()));
         }
         let graph = self.graph_for(scope.domain)?;
         let blob = encode(&scope)?;
@@ -124,70 +124,7 @@ impl<A: RowApplication> Inner<A> {
         if self.exclude_dependents(id, through, &mut excluded).await? {
             through = self.last_included(id, bound, &excluded).await?;
         }
-        Ok((through, excluded.into_iter().collect()))
-    }
-    async fn last_included(
-        &self,
-        id: i64,
-        bound: i64,
-        excluded: &BTreeMap<i64, Vec<u8>>,
-    ) -> Result<i64, Error> {
-        let latest = collect_rows(self.conn.query("SELECT position FROM secure_applied WHERE scope=? AND position>? ORDER BY position DESC LIMIT ?", [id, bound, i64::try_from(excluded.len()).map_err(|_| Error::Corrupt("excluded position count".into()))?.saturating_add(1)]).await?).await?;
-        for row in latest {
-            let [SqlValue::Integer(position)] = row.as_slice() else {
-                return Err(Error::Corrupt("seal included position".into()));
-            };
-            if !excluded.contains_key(position) {
-                return Ok(*position);
-            }
-        }
-        Ok(bound)
-    }
-    async fn exclude_dependents(
-        &self,
-        id: i64,
-        through: i64,
-        excluded: &mut BTreeMap<i64, Vec<u8>>,
-    ) -> Result<bool, Error> {
-        let Some(mut after) = excluded
-            .keys()
-            .next()
-            .copied()
-            .filter(|first| *first < through)
-        else {
-            return Ok(false);
-        };
-        let mut behind = excluded
-            .range(..through)
-            .map(|(_, hash)| checkpoint::hash_of(hash))
-            .collect::<Result<HashSet<_>, _>>()?;
-        let mut grew = false;
-        loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
-            for row in &rows {
-                let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
-                else {
-                    return Err(Error::Corrupt("seal dependent position".into()));
-                };
-                after = *position;
-                if excluded.contains_key(position) {
-                    continue;
-                }
-                let SqlValue::Blob(header) = header else {
-                    return Err(Error::Corrupt(
-                        "an applied operation after the last finalized seal is not retained".into(),
-                    ));
-                };
-                if depends_on_any(&decode(header)?, &behind) {
-                    behind.insert(checkpoint::hash_of(hash)?);
-                    excluded.insert(*position, hash.clone());
-                    grew = true;
-                }
-            }
-            if rows.len() < STEP_OPERATIONS {
-                return Ok(grew);
-            }
-        }
+        Ok((through, excluded))
     }
 }
 

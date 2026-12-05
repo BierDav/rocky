@@ -13,13 +13,11 @@ async fn open(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey) ->
     replica
 }
 
-async fn frames_by(
+async fn frames_of(
     lineage: &Lineage,
-    author: (&Replica, &PrivateKey),
-    target: (&Replica, &PrivateKey),
+    source: &Replica,
+    (target, target_key): (&Replica, &PrivateKey),
 ) -> Vec<EncryptedFrame> {
-    let (source, author_key) = author;
-    let (target, target_key) = target;
     let credentials = lineage.credentials(2, target_key);
     source
         .admit_peer(
@@ -29,17 +27,38 @@ async fn frames_by(
         )
         .await
         .unwrap();
-    source
-        .range_page(
-            target_key.public_key(),
-            &credentials,
-            &target.frontier(lineage.scope("items")).await.unwrap(),
-            None,
-            MAX_SECURE_FRAME,
-        )
+    let mut frames = Vec::new();
+    for table in ["items", "tags"] {
+        let frontier = target.frontier(lineage.scope(table)).await.unwrap();
+        let mut after = None;
+        loop {
+            let page = source
+                .range_page(
+                    target_key.public_key(),
+                    &credentials,
+                    &frontier,
+                    after,
+                    MAX_SECURE_FRAME,
+                )
+                .await
+                .unwrap();
+            frames.extend(page.frames);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+    frames
+}
+
+async fn frames_by(
+    lineage: &Lineage,
+    (source, author_key): (&Replica, &PrivateKey),
+    target: (&Replica, &PrivateKey),
+) -> Vec<EncryptedFrame> {
+    frames_of(lineage, source, target)
         .await
-        .unwrap()
-        .frames
         .into_iter()
         .filter(|frame| frame.operation_ref().unwrap().header.public_key == author_key.public_key())
         .collect()
@@ -123,7 +142,7 @@ async fn items(replica: &Replica) -> Vec<Vec<SqlValue>> {
         .unwrap()
 }
 
-async fn edit_of_a_peer_insert(lineage: &Lineage, dir: &Scratch) -> [(Replica, PrivateKey); 3] {
+async fn a_peer_insert(lineage: &Lineage, dir: &Scratch) -> [(Replica, PrivateKey); 3] {
     let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
     let a = open(lineage, dir, "a", &a_key).await;
     let b = open(lineage, dir, "b", &b_key).await;
@@ -131,16 +150,50 @@ async fn edit_of_a_peer_insert(lineage: &Lineage, dir: &Scratch) -> [(Replica, P
     insert(&a, "base", "sealed").await;
     insert(&b, "shared", "from b").await;
     receive(lineage, (&b, &b_key), (&c, &c_key)).await;
-    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='shared'")
-        .await;
     [(a, a_key), (b, b_key), (c, c_key)]
 }
 
-fn shared(title: &str) -> Vec<Vec<SqlValue>> {
-    vec![
+async fn edit_of_a_peer_insert(lineage: &Lineage, dir: &Scratch) -> [(Replica, PrivateKey); 3] {
+    let replicas = a_peer_insert(lineage, dir).await;
+    super::super::generations::write(
+        &replicas[2].0,
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    replicas
+}
+
+async fn edit_and_tag(replica: &Replica) {
+    let sql = super::super::generations::session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run("UPDATE items SET title='edited' WHERE key='shared'", vec![])
+        .await
+        .unwrap();
+    super::super::generations::identity_insert(
+        &sql,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![text("tag"), text("beside the edit")],
+    )
+    .await
+    .unwrap();
+    sql.run("COMMIT", vec![]).await.unwrap();
+}
+
+async fn holds_shared(lineage: &Lineage, replica: &Replica, title: &str, rule: &str) {
+    let shared = vec![
         vec![text("base"), text("sealed")],
         vec![text("shared"), text(title)],
-    ]
+    ];
+    assert_eq!(items(replica).await, shared, "{rule}");
+    replica
+        .rebuild_projection(lineage.scope("items"))
+        .await
+        .unwrap();
+    assert_eq!(
+        items(replica).await,
+        shared,
+        "a projection rebuild replays a frame its seal moved after the seal: {rule}"
+    );
 }
 
 async fn finalizes_without_waiting(lineage: &Lineage, issuer: &Replica) {
@@ -222,11 +275,13 @@ async fn a_close_over_a_frame_waiting_on_a_dependency_still_switches_and_finaliz
     }
     a.recover_locally().await.unwrap();
     finalizes_without_waiting(&lineage, &a).await;
-    assert_eq!(
-        items(&a).await,
-        shared("edited"),
-        "the edit waiting on its insert at the close lands in the successor once both apply"
-    );
+    holds_shared(
+        &lineage,
+        &a,
+        "edited",
+        "the edit waiting on its insert at the close lands in the successor once both apply",
+    )
+    .await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -251,11 +306,56 @@ async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_e
     c.receive_tip_statements(&stage.statements).await.unwrap();
     switch_to(&lineage, &c, &c_key, &stage).await;
     finalizes_without_waiting(&lineage, &c).await;
-    assert_eq!(
-        items(&c).await,
-        shared("edited"),
-        "a seal that covers the edit but not its insert finalizes the edit after the insert"
-    );
+    holds_shared(
+        &lineage,
+        &c,
+        "edited",
+        "a seal that covers the edit but not its insert finalizes the edit after the insert",
+    )
+    .await;
+}
+
+async fn crowd_out_older_heads(lineage: &Lineage, replica: &Replica, own: &PrivateKey) {
+    for index in 0..crate::wire::MAX_PREVIOUS - 1 {
+        let key = PrivateKey::new();
+        replica
+            .select_line_node_unchecked(crate::LineNode {
+                credentials: lineage.credentials(2, &key),
+                key,
+            })
+            .await
+            .unwrap();
+        let row = format!("newer head {index}");
+        insert(replica, &row, "crowds out older heads").await;
+        super::super::compaction::delete(replica, &row).await;
+    }
+    replica
+        .select_line_node_unchecked(crate::LineNode {
+            credentials: lineage.credentials(2, own),
+            key: own.clone(),
+        })
+        .await
+        .unwrap();
+}
+
+fn only(frames: Vec<EncryptedFrame>) -> EncryptedFrame {
+    let [frame] = frames.try_into().unwrap();
+    frame
+}
+
+fn hash(frame: &EncryptedFrame) -> p2panda_core::Hash {
+    frame.operation_ref().unwrap().hash
+}
+
+async fn position(replica: &Replica, frame: &EncryptedFrame) -> i64 {
+    scalar(
+        replica,
+        &format!(
+            "SELECT position FROM secure_applied WHERE hash=x'{}'",
+            hash(frame).to_hex()
+        ),
+    )
+    .await
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -263,36 +363,118 @@ async fn an_edit_built_on_a_waiting_edit_follows_it_into_the_successor() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let [(a, a_key), (b, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    crowd_out_older_heads(&lineage, &a, &a_key).await;
     let d_key = PrivateKey::new();
     let d = open(&lineage, &dir, "d", &d_key).await;
-    receive(&lineage, (&b, &b_key), (&d, &d_key)).await;
-    receive(&lineage, (&c, &c_key), (&d, &d_key)).await;
+    let insert = only(frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await);
+    let edit = only(frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await);
+    for frames in [
+        vec![insert.clone()],
+        vec![edit.clone()],
+        frames_of(&lineage, &a, (&d, &d_key)).await,
+    ] {
+        for status in d.receive_all(frames).await {
+            status.unwrap();
+        }
+    }
+    assert_eq!(
+        scalar(
+            &d,
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        0
+    );
     super::super::generations::write(
         &d,
         "UPDATE items SET title='edited again' WHERE key='shared'",
     )
     .await;
-    let dependency = frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await;
-    for author in [(&c, &c_key), (&d, &d_key)] {
-        assert!(
-            receive(&lineage, author, (&a, &a_key))
-                .await
-                .into_iter()
-                .all(|status| status == ReceiveStatus::PendingDependencies)
-        );
+    let edit_again = only(frames_by(&lineage, (&d, &d_key), (&a, &a_key)).await);
+    let previous = &edit_again.operation_ref().unwrap().header.previous;
+    assert!(
+        previous.contains(&hash(&edit)) && !previous.contains(&hash(&insert)),
+        "the last edit reaches the insert only through the edit it builds on"
+    );
+    assert!(
+        position(&d, &edit_again).await - position(&d, &edit).await
+            > crate::replica::checkpoint::STEP_OPERATIONS as i64,
+        "the edge from the last edit to the one it builds on crosses a page of the seal cut"
+    );
+    for status in a.receive_all(vec![edit, edit_again]).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::PendingDependencies);
     }
 
     let stage = close_covering(&lineage, &a, &[&c_key, &d_key]).await;
+    d.receive_tip_statements(&stage.statements).await.unwrap();
+    switch_to(&lineage, &d, &d_key, &stage).await;
+    finalizes_without_waiting(&lineage, &d).await;
+    holds_shared(
+        &lineage,
+        &d,
+        "edited again",
+        "a covered frame that depends on a moved frame across a page of the cut moves too",
+    )
+    .await;
+
     switch_to(&lineage, &a, &a_key, &stage).await;
-    for status in a.receive_all(dependency).await {
+    for status in a.receive_all(vec![insert]).await {
         status.unwrap();
     }
     a.recover_locally().await.unwrap();
     finalizes_without_waiting(&lineage, &a).await;
+    holds_shared(
+        &lineage,
+        &a,
+        "edited again",
+        "a covered frame that depends on one ordered after the seal is ordered after it too",
+    )
+    .await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_moves_a_whole_transaction_when_one_member_waits_on_a_left_out_insert() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), _, (c, c_key)] = a_peer_insert(&lineage, &dir).await;
+    edit_and_tag(&c).await;
+    assert!(
+        receive(&lineage, (&c, &c_key), (&a, &a_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::PendingDependencies),
+        "both members wait on the edit's insert"
+    );
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+
+    let stage = super::staging::candidate(&lineage, &a).await;
+    a.stage_schema(stage.clone()).await.unwrap();
+    c.receive_tip_statements(&stage.statements).await.unwrap();
+    switch_to(&lineage, &c, &c_key, &stage).await;
+    finalizes_without_waiting(&lineage, &c).await;
     assert_eq!(
-        items(&a).await,
-        shared("edited again"),
-        "a covered frame that depends on one ordered after the seal is ordered after it too"
+        scalar(
+            &c,
+            "SELECT count(*) FROM (SELECT txn FROM secure_replayed GROUP BY txn HAVING MIN(sealed)<MAX(sealed))"
+        )
+        .await,
+        0,
+        "a seal never seals one member of a transaction and orders another after it"
+    );
+    holds_shared(
+        &lineage,
+        &c,
+        "edited",
+        "a transaction whose edit follows its insert after the seal keeps the edit",
+    )
+    .await;
+    let inner = c.inner.lock(crate::replica::Class::Background).await;
+    assert_eq!(
+        crate::storage::rows(&inner.conn, "SELECT key,label FROM tags")
+            .await
+            .unwrap(),
+        vec![vec![text("tag"), text("beside the edit")]],
+        "the member beside the edit lands with it"
     );
 }
 

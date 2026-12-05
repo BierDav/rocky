@@ -220,7 +220,6 @@ async fn admission_acquisitions(shape: Shape) -> (usize, usize) {
     (dialer_count, acceptor_count)
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[tokio::test(flavor = "current_thread")]
 async fn link_admission_takes_the_replica_lock_independently_of_the_scope_count() {
     let few = admission_acquisitions(Shape::SMALL).await;
@@ -238,7 +237,6 @@ async fn link_admission_takes_the_replica_lock_independently_of_the_scope_count(
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[tokio::test(flavor = "current_thread")]
 async fn link_admission_reads_the_tip_graph_once_whatever_its_size() {
     let small = admission_acquisitions(Shape {
@@ -261,7 +259,6 @@ async fn link_admission_reads_the_tip_graph_once_whatever_its_size() {
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[tokio::test(flavor = "current_thread")]
 async fn an_authority_change_while_the_tip_graph_flushes_does_not_fail_admission() {
     let wide = Wide::new(2);
@@ -303,7 +300,6 @@ async fn an_authority_change_while_the_tip_graph_flushes_does_not_fail_admission
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn revoking(wide: &Wide, node: PublicKey) -> RevocationSet {
     let publisher = wide.typed.publisher.public_key();
     let statement = rocky_credentials::Revocation {
@@ -329,7 +325,6 @@ fn revoking(wide: &Wide, node: PublicKey) -> RevocationSet {
     RevocationSet::try_from(vec![signed]).unwrap()
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_peer_revoked_while_the_tip_graph_flushes_receives_no_tip_metadata() {
     let wide = Wide::new(2);

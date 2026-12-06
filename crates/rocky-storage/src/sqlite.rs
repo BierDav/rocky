@@ -14,7 +14,7 @@ pub enum Error {
     Type(String),
 }
 pub const SQLITE_SOURCE_ID: &str =
-    "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24";
+    "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
 fn check_build(raw: &rusqlite::Connection) -> Result<()> {
     static CHECKED: std::sync::OnceLock<std::result::Result<(), String>> =
         std::sync::OnceLock::new();
@@ -648,7 +648,7 @@ impl Connection {
             gate: self.3.clone(),
             observed: Default::default(),
         };
-        let raw = self.raw()?;
+        let mut raw = self.raw()?;
         let gate = session.gate.clone();
         raw.authorizer(Some(move |context: AuthContext<'_>| {
             use crate::capture::Access;
@@ -722,11 +722,7 @@ impl Connection {
         let raw = self.raw()?;
         let statement = self.compile(&raw, sql)?;
         Ok(Described {
-            columns: statement
-                .column_names()
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            columns: statement.column_names().map(String::from).collect(),
             parameters: statement.parameter_count(),
             read_only: statement.readonly(),
         })
@@ -744,11 +740,7 @@ impl Connection {
         if !read_only && !write {
             return Ok(Run::Writes);
         }
-        let names: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let names: Vec<String> = statement.column_names().map(String::from).collect();
         let before = raw.total_changes();
         let mut result = Vec::new();
         let mut bytes = 0usize;
@@ -826,7 +818,7 @@ impl Connection {
             .map_err(|_| Error::Type("connection poisoned".into()))
     }
     pub fn set_deadline(&self, deadline: Option<Instant>) -> Result<()> {
-        let raw = self.raw()?;
+        let mut raw = self.raw()?;
         match deadline {
             Some(deadline) => {
                 raw.progress_handler(1000, Some(move || Instant::now() >= deadline))?
@@ -841,7 +833,7 @@ impl Connection {
     }
     #[cfg(feature = "qualification")]
     pub fn qualification_exit_in_commit(&self) -> Result<()> {
-        let raw = self.raw()?;
+        let mut raw = self.raw()?;
         raw.commit_hook(Some(|| std::process::exit(87)))?;
         let result = raw.execute_batch("COMMIT");
         raw.commit_hook(None::<fn() -> bool>)?;
@@ -1019,12 +1011,12 @@ mod tests {
             DEFAULT_RECURSIVE_TRIGGERS DEFAULT_SECTOR_SIZE=4096 DEFAULT_SYNCHRONOUS=2 \
             DEFAULT_WAL_AUTOCHECKPOINT=1000 DEFAULT_WAL_SYNCHRONOUS=2 DIRECT_OVERFLOW_READ \
             ENABLE_API_ARMOR ENABLE_COLUMN_METADATA ENABLE_DBSTAT_VTAB ENABLE_FTS3 \
-            ENABLE_FTS3_PARENTHESIS ENABLE_FTS5 ENABLE_MEMORY_MANAGEMENT \
+            ENABLE_FTS3_PARENTHESIS ENABLE_FTS5 \
             ENABLE_PREUPDATE_HOOK ENABLE_RTREE ENABLE_STAT4 HAVE_ISNAN \
             MALLOC_SOFT_LIMIT=1024 MAX_ATTACHED=10 MAX_COLUMN=2000 \
             MAX_COMPOUND_SELECT=500 MAX_DEFAULT_PAGE_SIZE=8192 MAX_EXPR_DEPTH=1000 \
             MAX_FUNCTION_ARG=1000 MAX_LENGTH=1000000000 MAX_LIKE_PATTERN_LENGTH=50000 \
-            MAX_PAGE_COUNT=0xfffffffe MAX_PAGE_SIZE=65536 MAX_SQL_LENGTH=1000000000 \
+            MAX_PAGE_COUNT=0xfffffffe MAX_PAGE_SIZE=65536 MAX_SCHEMA=10000000 MAX_SQL_LENGTH=1000000000 \
             MAX_TRIGGER_DEPTH=1000 MAX_VARIABLE_NUMBER=32766 MAX_VDBE_OP=250000000 \
             SOUNDEX USE_URI";
         let connection = Connection::open_in_memory().unwrap();

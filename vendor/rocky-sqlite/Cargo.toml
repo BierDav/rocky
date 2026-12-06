@@ -1,6 +1,6 @@
 [package]
 name = "rocky-sqlite"
-description = "Rocky's SQLite: native's 3.53.2 build for wasm32 browsers, and a preupdate hook without bindgen"
+description = "Rocky's SQLite: native's 3.54.1 build for wasm32 browsers, and a preupdate hook without bindgen"
 version.workspace = true
 # Upstream sqlite-wasm-rs's edition and license; Rocky's changes are under the same license.
 edition = "2021"
@@ -42,7 +42,7 @@ wasm-bindgen = { version = "0.2.130", default-features = false }
 # Natively libsqlite3-sys compiles the same amalgamation; the preupdate hook
 # is a compile option there too.
 rusqlite = { workspace = true, features = ["bundled"] }
-libsqlite3-sys = { version = "=0.38.2", features = ["bundled", "preupdate_hook"] }
+libsqlite3-sys = { version = "=0.40.0", features = ["bundled", "preupdate_hook"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"

@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["net"] }
 async-dnssd = "0.5.1"
 
 [target.'cfg(not(any(target_vendor = "apple", target_family = "wasm")))'.dependencies]
-mdns-sd = { version = "0.21.4", default-features = false, features = ["async"] }
+mdns-sd = { version = "0.22.1", default-features = false, features = ["async"] }
 
 [dev-dependencies]
 # Each pure test also runs in a browser on wasm32 (`wasm_bindgen_test(unsupported = ...)`).

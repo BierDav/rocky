@@ -364,6 +364,76 @@ async fn revoking_the_only_invitee_lets_the_admin_relieve_its_history_alone_agai
         .await
 }
 
+async fn edit_open_invitations(
+    node: &Node,
+    edit: impl Fn(&mut serde_json::Value) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let key = crate::invitation::AUTHORITY_INVITATIONS_KEY;
+    let (bytes, _) = node
+        .replica
+        .get_authority_state(key)
+        .await?
+        .ok_or("no invitation book")?;
+    let mut book: serde_json::Value = serde_json::from_slice(&bytes)?;
+    for pending in book["open"]
+        .as_object_mut()
+        .ok_or("open invitations")?
+        .values_mut()
+    {
+        edit(pending)?;
+    }
+    node.replica
+        .put_authority_state(key, &serde_json::to_vec(&book)?, crate::enrollment::now()?)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invitation_expiring_before_its_redemption_records_the_joiner_leaves_the_admin_unclaimed()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            admin.follow_main().await?;
+            let pause = Pause::new();
+            *admin
+                .redemption_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(super::invitations::RedemptionHook::Pause(pause.clone()));
+            let joiner_root = root.path().join("b");
+            let (joiner, claimed) = tokio::join!(
+                enrolled(&joiner_root, &hub, "b", Some((&admin, crate::Access::Full))),
+                async {
+                    pause.reached.notified().await;
+                    let claimed = async {
+                        edit_open_invitations(&admin, |pending| {
+                            pending["expires"] = 0.into();
+                            Ok(())
+                        })
+                        .await?;
+                        admin.only_device().await
+                    }
+                    .await;
+                    pause.open.add_permits(1);
+                    claimed
+                }
+            );
+            let joiner = joiner?;
+            assert!(
+                claimed?.is_none(),
+                "a redemption still recording its joiner keeps the admin from claiming to be alone"
+            );
+            assert!(admin.only_device().await?.is_none());
+            admin.detach().await;
+            joiner.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 async fn link_another_device(
     node: &Node,
     identity: &dyn crate::IdentityProvider,

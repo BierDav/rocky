@@ -30,7 +30,7 @@ web-time = "1"
 data-encoding = "2"
 futures-core = "0.3"
 futures-util = "0.3"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # A database's own thread, its network workers and the peer binary's signals.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

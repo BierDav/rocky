@@ -1,9 +1,9 @@
 # Pinned Darwin network declarations
 
-`netdev` 0.46.3 and `netwatch` 0.19.3 are exact copies of their published
-crates, including their licenses. Only their libc dependency entries change:
-they resolve `rocky-apple-libc` instead of `libc`. Both workspace manifests
-patch those exact crates; other netdev/netwatch versions remain upstream.
+The workspace patches `netdev` 0.48.1 to build the locked iroh 1.6.0 path on
+iOS. It copies the upstream sources and license and points the libc dependency
+at `rocky-apple-libc`. `netwatch` 0.20.3 supplies its own Darwin routing
+constants and uses the upstream crate directly.
 
 `apple-libc` reexports pinned upstream libc 0.2.190. On iOS it additionally
 exports the Darwin routing constants and IPv6 ioctl types that libc declares
@@ -16,10 +16,6 @@ No network implementation, route watcher, interface enumeration, endpoint
 admission or feature changes. The overlay has no authored
 unsafe code. Vendored upstream dependency implementations retain their
 original unsafe code and licenses, just as registry dependencies do.
-
-This narrow arrangement resolves the missing `in6_ifreq` used by netdev and
-the route constants used by netwatch, while preserving the locked iroh 1.3.0
-path.
 
 # The browser's SQLite
 

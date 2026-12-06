@@ -1358,9 +1358,6 @@ async fn iroh_reverse_gate() -> Result<(), Failure> {
     real_reverse_gate().await
 }
 
-fn freeze_idle_interval() {
-    tokio::time::pause();
-}
 struct ReportsWorkersOnPanic<'a>([(&'static str, &'a Node); 2]);
 impl Drop for ReportsWorkersOnPanic<'_> {
     fn drop(&mut self) {
@@ -1399,7 +1396,7 @@ async fn real_liveness_gate() -> Result<(), Failure> {
             let unsettled = ReportsWorkersOnPanic([("a", &a), ("b", &b)]);
             until(|| !*a.worker_running.borrow() && !*b.worker_running.borrow()).await;
             drop(unsettled);
-            freeze_idle_interval();
+            tokio::time::pause();
             let before = hub.counts();
             assert!(
                 a.retry_deadline().is_none(),
@@ -1432,6 +1429,7 @@ async fn real_liveness_gate() -> Result<(), Failure> {
                 1,
                 "nothing redials an idle link"
             );
+            tokio::time::resume();
             detach_real_pair(&a, &b).await?;
             Ok(())
         }))

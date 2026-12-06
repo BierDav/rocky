@@ -1094,3 +1094,172 @@ async fn a_close_without_parent_reads_still_stages_over_a_pending_frame() {
     stage.parents.clear();
     a.stage_schema(stage).await.unwrap();
 }
+
+struct SplitTransaction {
+    lineage: Lineage,
+    _dir: Scratch,
+    replica: Replica,
+    key: PrivateKey,
+    seal: SignedSeal,
+}
+
+async fn a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key()
+-> SplitTransaction {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let mut reader = lineage.config(2, &c_key);
+    reader.credentials = lineage.credentials_writing(2, &c_key, &[]);
+    let c = lineage
+        .open_with(&dir.path().join("c.db"), reader, 2, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &c).await;
+    insert(&b, "row", "from b").await;
+    let from_b = frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    for status in a.receive_all(from_b.clone()).await {
+        status.unwrap();
+    }
+    insert_with_tag(&a, "shared").await;
+    let from_a = frames_by(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    for status in c
+        .receive_all(from_b.iter().chain(&from_a).cloned().collect())
+        .await
+    {
+        status.unwrap();
+    }
+    let frontier = c
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    let seal = publish_seal(
+        &lineage,
+        &c,
+        sign_seal(&lineage, c.followed_tip().await, frontier),
+    )
+    .await;
+    c.logout().await;
+    c.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    finalizes_without_waiting(&lineage, &c).await;
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT count(*) FROM secure_replayed WHERE members=2 AND sealed=1"
+        )
+        .await,
+        1,
+        "the seal seals the tags member while the keyless items scope defers its sibling"
+    );
+    c.logout().await;
+    c.install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
+        .await
+        .unwrap();
+    SplitTransaction {
+        lineage,
+        _dir: dir,
+        replica: c,
+        key: c_key,
+        seal,
+    }
+}
+
+async fn finalizes_the_deferred_member_after_the_seal(split: &SplitTransaction) {
+    let SplitTransaction {
+        lineage,
+        replica,
+        seal,
+        ..
+    } = split;
+    assert_eq!(
+        replica
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .waiting,
+        None,
+        "status reports the seal ready, so finalizing it must not fail"
+    );
+    finalizes_without_waiting(lineage, replica).await;
+    assert_eq!(
+        replica
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(seal.id().unwrap())
+    );
+    assert_eq!(
+        scalar(
+            replica,
+            "SELECT count(*) FROM secure_replayed WHERE members=2 AND sealed=0"
+        )
+        .await,
+        1,
+        "the items member follows b's left-out insert after the seal"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewound_outcome_skips_the_log_of_a_scope_without_its_current_key() {
+    let split =
+        a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key().await;
+    let SplitTransaction {
+        lineage,
+        replica,
+        key,
+        seal,
+        ..
+    } = &split;
+    let successor = seal.successor().unwrap().unwrap();
+    replica
+        .install_tip_schema(successor, lineage.definition(3), b"verified".to_vec())
+        .await
+        .unwrap();
+    let mut writer = lineage.config(3, key);
+    writer.manifest = lineage.config(2, key).manifest;
+    writer.credentials = lineage.credentials_writing(3, key, &["tags"]);
+    assert!(
+        replica
+            .switch_schema(
+                successor,
+                lineage.app(3),
+                SchemaConfig {
+                    security: writer,
+                    tables: Some(lineage.projection(3)),
+                },
+            )
+            .await
+            .unwrap(),
+        "the reader gains write access to tags by switching to the successor"
+    );
+    replica.logout().await;
+    replica
+        .install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
+        .await
+        .unwrap();
+    finalizes_the_deferred_member_after_the_seal(&split).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rewound_outcome_skips_its_logs_while_the_replica_follows_a_sealed_tip() {
+    let split =
+        a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key().await;
+    split
+        .replica
+        .install_key(KeyMaterial::new(split.lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    split
+        .replica
+        .renew_credentials(split.lineage.credentials(2, &split.key))
+        .await
+        .unwrap();
+    finalizes_the_deferred_member_after_the_seal(&split).await;
+}

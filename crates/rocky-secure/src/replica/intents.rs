@@ -208,6 +208,14 @@ impl<A: RowApplication> Inner<A> {
         .await
     }
 
+    pub(in crate::replica) fn can_author_log(&self, scope: ResourceScope) -> bool {
+        self.ensure_tip_writable(scope.domain).is_ok() && self.authoring_key(scope).is_some()
+    }
+
+    fn authoring_key(&self, scope: ResourceScope) -> Option<&KeyMaterial> {
+        self.config.keys.iter().find(|key| key.scope == scope)
+    }
+
     async fn author_log_frame(
         &self,
         (scope, tip): (ResourceScope, Option<checkpoint::Log>),
@@ -240,10 +248,7 @@ impl<A: RowApplication> Inner<A> {
                 .map_err(credential)?,
         };
         let key = self
-            .config
-            .keys
-            .iter()
-            .find(|key| key.scope == scope)
+            .authoring_key(scope)
             .ok_or_else(|| denied("author needs an authorized row key"))?;
         self.admit_author(scope, signing_key.public_key()).await?;
         let (sequence, backlink, mut clock) = match tip {

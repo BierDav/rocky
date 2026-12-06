@@ -34,9 +34,9 @@ rusqlite = { workspace = true, features = ["modern_sqlite"] }
 # Not `ffi-sqlite-wasm-rs`: libsqlite3-sys without `bundled` links
 # `-lsqlite3`, this crate's archive.
 rusqlite = { workspace = true, features = ["libsqlite3-sys"] }
-js-sys = { version = "0.3.81", default-features = false }
+js-sys = { version = "0.3.107", default-features = false }
 rsqlite-vfs = "0.1"
-wasm-bindgen = { version = "0.2.104", default-features = false }
+wasm-bindgen = { version = "0.2.130", default-features = false }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 # Natively libsqlite3-sys compiles the same amalgamation; the preupdate hook

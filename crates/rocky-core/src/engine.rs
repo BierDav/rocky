@@ -1,7 +1,7 @@
 use crate::{Commitment, DETERMINISTIC_COLLATIONS, DETERMINISTIC_FUNCTIONS, commitment};
 use serde::{Deserialize, Serialize};
 
-pub const BUNDLED_SQLITE_VERSION: &str = "3.53.2";
+pub const BUNDLED_SQLITE_VERSION: &str = "3.54.1";
 
 pub const REPLAY_SEMANTICS: u32 = 1;
 

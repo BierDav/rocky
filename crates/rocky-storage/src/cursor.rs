@@ -606,7 +606,7 @@ impl Reader {
         let connection = sqlite::Connection::open_read_only(path)?;
         let readable = SharedReadable::default();
         {
-            let raw = connection.hold()?;
+            let mut raw = connection.hold()?;
             raw.pragma_update(None, "query_only", 1).map_err(engine)?;
             raw.authorizer(Some(snapshot_authorizer(readable.clone())))
                 .map_err(engine)?;
@@ -743,11 +743,11 @@ async fn serve(job: Job, connection: &mut Option<Reader>) {
         let Some(reader) = connection else {
             return (End::Failed, false);
         };
-        let Ok(raw) = reader.connection.hold() else {
+        let Ok(mut raw) = reader.connection.hold() else {
             return (End::Failed, false);
         };
         let end = run(
-            &raw,
+            &mut raw,
             &reader.readable,
             &plan,
             &mut requests,
@@ -755,7 +755,7 @@ async fn serve(job: Job, connection: &mut Option<Reader>) {
             &control,
         )
         .await;
-        (end, clean(&raw, &reader.readable).is_ok())
+        (end, clean(&mut raw, &reader.readable).is_ok())
     }
     .await;
     if !reusable {
@@ -763,7 +763,7 @@ async fn serve(job: Job, connection: &mut Option<Reader>) {
     }
     control.end(end);
 }
-fn clean(raw: &rusqlite::Connection, readable: &SharedReadable) -> Result<(), Error> {
+fn clean(raw: &mut rusqlite::Connection, readable: &SharedReadable) -> Result<(), Error> {
     relax(readable)?;
     raw.progress_handler(0, None::<fn() -> bool>)
         .map_err(engine)?;
@@ -780,7 +780,7 @@ fn end_snapshot(raw: &rusqlite::Connection, readable: &SharedReadable) -> Result
 }
 
 async fn run(
-    raw: &rusqlite::Connection,
+    raw: &mut rusqlite::Connection,
     readable: &SharedReadable,
     plan: &CursorPlan,
     requests: &mut mpsc::UnboundedReceiver<Request>,
@@ -789,8 +789,7 @@ async fn run(
 ) -> End {
     let started = Instant::now();
     let expires = started + plan.limits.lifetime;
-    let cancelled = control.cancelled.clone();
-    let prepared = (|| {
+    let revision = (|| {
         prepare_unconfined(raw, readable, "BEGIN")?
             .execute([])
             .map_err(engine)?;
@@ -805,12 +804,16 @@ async fn run(
             }
         }
         enforce(raw, readable, &plan.readable)?;
-        let interrupt = cancelled.clone();
+        let interrupt = control.cancelled.clone();
         raw.progress_handler(
             1000,
             Some(move || interrupt.load(Ordering::SeqCst) || Instant::now() >= expires),
         )
         .map_err(engine)?;
+        Ok(revision)
+    })();
+    let raw: &rusqlite::Connection = raw;
+    let prepared = revision.and_then(|revision| {
         (plan.guard)()?;
         let statement = prepare_confined(raw, readable, &plan.sql)?;
         if !statement.readonly() {
@@ -818,14 +821,13 @@ async fn run(
         }
         let columns = statement
             .columns()
-            .iter()
             .map(|column| ResultColumn {
                 name: column.name().to_string(),
                 declared: column.decl_type().map(str::to_string),
             })
             .collect();
         Ok((statement, Opened { columns, revision }))
-    })();
+    });
     let mut statement = match prepared {
         Ok((statement, open)) => {
             if opened.send(Ok(open)).is_err() {
@@ -924,7 +926,6 @@ fn whole(
     }
     let columns: Vec<ResultColumn> = statement
         .columns()
-        .iter()
         .map(|column| ResultColumn {
             name: column.name().to_string(),
             declared: column.decl_type().map(str::to_string),

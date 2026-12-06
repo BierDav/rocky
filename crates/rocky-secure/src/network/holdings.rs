@@ -1,5 +1,5 @@
 use super::*;
-use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit};
+use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};
 use std::collections::BTreeSet;
 
 const HOLDING_DENIED: &str = "ciphertext custody denied";
@@ -27,7 +27,11 @@ fn proof_cipher(key: &KeyMaterial, binding: Commitment) -> Result<ChaCha20Poly13
 }
 pub(crate) fn key_proof(key: &KeyMaterial, binding: Commitment) -> Result<[u8; 16], Error> {
     proof_cipher(key, binding)?
-        .encrypt_in_place_detached((&[0; 12]).into(), b"rocky.holding-proof.v1", &mut [])
+        .encrypt_inout_detached(
+            (&[0; 12]).into(),
+            b"rocky.holding-proof.v1",
+            [].as_mut_slice().into(),
+        )
         .map(Into::into)
         .map_err(|_| denied(HOLDING_DENIED))
 }
@@ -37,10 +41,10 @@ pub(crate) fn verify_key_proof(
     value: &[u8; 16],
 ) -> Result<bool, Error> {
     Ok(proof_cipher(key, binding)?
-        .decrypt_in_place_detached(
+        .decrypt_inout_detached(
             (&[0; 12]).into(),
             b"rocky.holding-proof.v1",
-            &mut [],
+            [].as_mut_slice().into(),
             value.into(),
         )
         .is_ok())

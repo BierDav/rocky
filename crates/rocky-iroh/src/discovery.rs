@@ -1,6 +1,6 @@
 use crate::address::{MAX_DIRECT, put_socket, reachable_first, take, take_socket};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce,
+    ChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
 use data_encoding::BASE64URL_NOPAD;
@@ -72,15 +72,13 @@ fn seal(cipher: &ChaCha20Poly1305, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, 
     let mut nonce = [0; 12];
     rand::fill(&mut nonce);
     let sealed = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
+        .encrypt((&nonce).into(), Payload { msg: plain, aad })
         .map_err(|_| "sealing failed")?;
     Ok([nonce.as_slice(), &sealed].concat())
 }
 fn open(cipher: &ChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
-    let (nonce, msg) = sealed.split_at_checked(12)?;
-    cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg, aad })
-        .ok()
+    let (nonce, msg) = sealed.split_first_chunk::<12>()?;
+    cipher.decrypt(nonce.into(), Payload { msg, aad }).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

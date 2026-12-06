@@ -1,7 +1,7 @@
 mod ordinals;
 use super::*;
 use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
+    KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
 use p2panda_core::{Body, Header, Operation, validate_operation};
@@ -339,7 +339,7 @@ pub(crate) fn encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Ve
     rocky_platform::entropy::fill(&mut nonce);
     let ciphertext = XChaCha20Poly1305::new(key.into())
         .encrypt(
-            XNonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -351,14 +351,14 @@ pub(crate) fn encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Ve
     Ok(bytes)
 }
 pub(crate) fn decrypt(key: &[u8; 32], aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = bytes
-        .get(..24)
+    let (nonce, ciphertext) = bytes
+        .split_first_chunk::<24>()
         .ok_or_else(|| denied("missing encryption nonce"))?;
     XChaCha20Poly1305::new(key.into())
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
-                msg: &bytes[24..],
+                msg: ciphertext,
                 aad,
             },
         )

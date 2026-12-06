@@ -1,4 +1,4 @@
-use super::super::compaction::{Replica, scalar, seal};
+use super::super::compaction::{Replica, publish_seal, scalar, seal};
 use super::super::generations::text;
 use super::*;
 use crate::{SchemaConfig, SchemaStage};
@@ -506,6 +506,120 @@ async fn a_seal_moves_a_whole_transaction_when_one_member_waits_on_a_left_out_in
         vec![vec![text("tag"), text("beside the edit")]],
         "the member beside the edit lands with it"
     );
+}
+
+async fn insert_with_tag(replica: &Replica) {
+    let sql = super::super::generations::session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    for (insert, values) in [
+        (
+            "INSERT INTO items(key,title) VALUES(?,?)",
+            vec![text("shared"), text("from a")],
+        ),
+        (
+            "INSERT INTO tags(key,label) VALUES(?,?)",
+            vec![text("tag"), text("beside the insert")],
+        ),
+    ] {
+        super::super::generations::identity_insert(&sql, insert, values)
+            .await
+            .unwrap();
+    }
+    sql.run("COMMIT", vec![]).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    insert_with_tag(&a).await;
+    receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    let records = frames_by(&lineage, (&b, &b_key), (&c, &c_key)).await;
+    assert!(
+        !records.is_empty(),
+        "b publishes its outcome of a's two-member transaction"
+    );
+    for status in c.receive_all(records.clone()).await {
+        status.unwrap();
+    }
+    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='shared'")
+        .await;
+    let written = frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    let edit = written
+        .iter()
+        .max_by_key(|frame| {
+            frame
+                .operation_ref()
+                .unwrap()
+                .header
+                .extensions
+                .author_sequence
+        })
+        .unwrap();
+    assert!(
+        records.iter().any(|record| edit
+            .operation_ref()
+            .unwrap()
+            .header
+            .previous
+            .contains(&hash(record))),
+        "the edit builds on b's outcome record"
+    );
+    for status in a
+        .receive_all(records.iter().chain(&written).cloned().collect())
+        .await
+    {
+        status.unwrap();
+    }
+    assert_eq!(
+        scalar(
+            &a,
+            "SELECT count(*) FROM secure_operations WHERE status!='applied'"
+        )
+        .await,
+        0
+    );
+
+    let frontier: Vec<_> = a
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    assert!(
+        frontier.iter().any(|mark| mark.author == writer_of(&c_key)),
+        "the seal covers the edit and leaves b's outcome record out"
+    );
+    let tip = a.followed_tip().await;
+    publish_seal(&lineage, &a, sign_seal(&lineage, tip, frontier)).await;
+    finalizes_without_waiting(&lineage, &a).await;
+    let record_hashes = records
+        .iter()
+        .map(|record| format!("x'{}'", hash(record).to_hex()))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        scalar(
+            &a,
+            &format!("SELECT count(*) FROM secure_replayed WHERE hash IN ({record_hashes})")
+        )
+        .await,
+        0,
+        "an outcome record changes no rows, so it never replays"
+    );
+    let placed = a.replayed_positions().await.unwrap();
+    assert_eq!(placed.len(), 2);
+    assert!(
+        placed.values().all(|(_, sealed)| *sealed),
+        "a frame left out of a seal holds back only the frames that build on it when it replays: {placed:?}"
+    );
+    assert_eq!(items(&a).await, vec![vec![text("shared"), text("edited")]]);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

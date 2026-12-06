@@ -34,8 +34,13 @@ impl<A: RowApplication> Inner<A> {
             }
             for index in grown {
                 let change = &mut changes[index];
-                self.exclude_dependents(change.id, change.through, &mut change.excluded)
-                    .await?;
+                self.exclude_dependents(
+                    change.id,
+                    change.replayed,
+                    change.through,
+                    &mut change.excluded,
+                )
+                .await?;
                 change.through = self
                     .last_included(change.id, change.bound, &change.excluded)
                     .await?;
@@ -87,10 +92,11 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn exclude_dependents(
         &self,
         id: i64,
+        replayed: bool,
         through: i64,
         excluded: &mut BTreeMap<i64, Vec<u8>>,
     ) -> Result<bool, Error> {
-        let Some(mut after) = excluded
+        let Some(first) = excluded
             .keys()
             .next()
             .copied()
@@ -98,31 +104,36 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Ok(false);
         };
-        let mut behind = excluded
-            .range(..through)
-            .map(|(_, hash)| checkpoint::hash_of(hash))
-            .collect::<Result<HashSet<_>, _>>()?;
+        let mut after = first - 1;
+        let mut behind = HashSet::new();
         let mut grew = false;
         loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
+            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=a.hash) FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
             for row in &rows {
-                let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
+                let [
+                    SqlValue::Integer(position),
+                    SqlValue::Blob(hash),
+                    header,
+                    SqlValue::Integer(replays),
+                ] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("seal dependent position".into()));
                 };
                 after = *position;
-                if excluded.contains_key(position) {
-                    continue;
-                }
-                let SqlValue::Blob(header) = header else {
-                    return Err(Error::Corrupt(
-                        "an applied operation after the last finalized seal is not retained".into(),
-                    ));
+                let left_out = excluded.contains_key(position);
+                let depends = match header {
+                    SqlValue::Blob(header) => depends_on_any(&decode(header)?, &behind),
+                    _ if left_out => false,
+                    _ => {
+                        return Err(Error::Corrupt(
+                            "an applied operation after the last finalized seal is not retained"
+                                .into(),
+                        ));
+                    }
                 };
-                if depends_on_any(&decode(header)?, &behind) {
+                if depends || (left_out && holds_back(replayed, *replays != 0)) {
                     behind.insert(checkpoint::hash_of(hash)?);
-                    excluded.insert(*position, hash.clone());
-                    grew = true;
+                    grew |= excluded.insert(*position, hash.clone()).is_none();
                 }
             }
             if rows.len() < STEP_OPERATIONS {
@@ -136,6 +147,10 @@ impl SealChange {
     fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
     }
+}
+
+pub(super) fn holds_back(replayed_scope: bool, replays: bool) -> bool {
+    !replayed_scope || replays
 }
 
 pub(super) fn depends_on_any(

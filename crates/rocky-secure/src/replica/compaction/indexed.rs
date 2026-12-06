@@ -121,7 +121,10 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let mut through = self.last_included(id, bound, &excluded).await?;
-        if self.exclude_dependents(id, through, &mut excluded).await? {
+        if self
+            .exclude_dependents(id, self.replayed_scope(scope), through, &mut excluded)
+            .await?
+        {
             through = self.last_included(id, bound, &excluded).await?;
         }
         Ok((through, excluded))

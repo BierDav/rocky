@@ -9,7 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
-use closed_cut::depends_on_any;
+use closed_cut::{depends_on_any, holds_back};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -687,7 +687,7 @@ impl<A: RowApplication> Inner<A> {
                 let records = collect_rows(
                 self.conn
                     .query(
-                        "SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position",
+                        "SELECT a.position,a.hash,o.header,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=a.hash) FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position",
                         [*id, bound],
                     )
                     .await?,
@@ -699,6 +699,7 @@ impl<A: RowApplication> Inner<A> {
                         SqlValue::Integer(position),
                         SqlValue::Blob(hash),
                         SqlValue::Blob(header),
+                        SqlValue::Integer(replays),
                     ] = record.as_slice()
                     else {
                         return Err(Error::Corrupt(
@@ -711,7 +712,8 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if !depends_on_any(&header, &behind)
+                    let depends = depends_on_any(&header, &behind);
+                    if !depends
                         && self.visible_frame(
                             graph,
                             e.tip,
@@ -722,7 +724,9 @@ impl<A: RowApplication> Inner<A> {
                     {
                         change.through = *position;
                     } else {
-                        behind.insert(checkpoint::hash_of(hash)?);
+                        if depends || holds_back(change.replayed, *replays != 0) {
+                            behind.insert(checkpoint::hash_of(hash)?);
+                        }
                         change.excluded.insert(*position, hash.clone());
                     }
                 }

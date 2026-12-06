@@ -30,7 +30,7 @@ rusqlite = { version = "=0.40.2", default-features = false, features = ["cache"]
 todo-app = { path = "examples/todo-app" }
 # Structured spans and events; Rocky crates never install a subscriber.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

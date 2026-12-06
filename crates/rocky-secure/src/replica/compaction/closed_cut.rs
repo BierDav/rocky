@@ -249,7 +249,7 @@ impl<A: RowApplication> Inner<A> {
             .eq(freeing.iter().map(SealChange::cut))
             .then_some(changes))
     }
-    pub(super) async fn unreadable_cut_wait(
+    pub(super) async fn cut_wait(
         &self,
         domain: Scope,
         seal: &SignedSeal,
@@ -263,11 +263,26 @@ impl<A: RowApplication> Inner<A> {
                 materialized.push((*scope, *id));
             }
         }
-        Ok(self
+        let Some(changes) = self
             .settled_seal_changes(domain, seal, &materialized, true)
             .await?
-            .is_none()
-            .then(|| UNREADABLE_LEFT_OUT.into()))
+        else {
+            return Ok(Some(UNREADABLE_LEFT_OUT.into()));
+        };
+        let replayed = changes.iter().filter(|change| change.replayed);
+        let cuts: Vec<_> = replayed
+            .clone()
+            .map(|change| (change.id, change.through))
+            .collect();
+        let left_out = replayed
+            .flat_map(|change| change.excluded.values())
+            .map(|hash| checkpoint::hash_of(hash))
+            .collect::<Result<_, _>>()?;
+        let depth = self.seal_depth(domain, seal).await?;
+        Ok(self
+            .seal_order_waits_for_key(domain, &cuts, &left_out, depth)
+            .await?
+            .then(|| super::super::replay::KEY_WAITS.into()))
     }
 }
 

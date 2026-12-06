@@ -34,6 +34,8 @@ pub(crate) use compaction::UnlistedRepair;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
+#[cfg(test)]
+pub(crate) use replay::KEY_WAITS;
 #[cfg(any(test, feature = "qualification"))]
 mod crash;
 #[cfg(any(test, feature = "qualification"))]

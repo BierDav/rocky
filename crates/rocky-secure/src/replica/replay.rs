@@ -175,7 +175,15 @@ pub(crate) fn order_bindings(scope: i64, (era, stamp): &Order) -> Result<Vec<Sql
 
 const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHERE domain=?)";
 
-pub(super) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
+pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
+
+type Rewinding = BTreeMap<(Order, i64), (Hash, Commitment, u16, Vec<Undo>, bool)>;
+
+struct SealOrder {
+    starts: Vec<(i64, Order)>,
+    moved: BTreeSet<Hash>,
+    covered: BTreeMap<Hash, i64>,
+}
 
 const REPLAY_CAPTURE: (usize, usize) = (MAX_BUNDLE_ROWS, MAX_BUNDLE_BYTES);
 
@@ -592,10 +600,10 @@ impl<A: RowApplication> Inner<A> {
         Ok(scopes)
     }
 
-    async fn rewind(&self, starts: Vec<(i64, Order)>) -> Result<Vec<Redo>, Error> {
+    async fn rewinding(&self, starts: Vec<(i64, Order)>) -> Result<Rewinding, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
         let mut work = starts;
-        let mut rewound = BTreeMap::new();
+        let mut rewound = Rewinding::new();
         let mut visited = BTreeSet::new();
         let mut links: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
         while let Some((scope, from)) = work.pop() {
@@ -667,6 +675,11 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
+        Ok(rewound)
+    }
+
+    async fn rewind(&self, starts: Vec<(i64, Order)>) -> Result<Vec<Redo>, Error> {
+        let rewound = self.rewinding(starts).await?;
         struct RewindGroup {
             order: Order,
             hashes: Vec<Hash>,
@@ -1240,81 +1253,11 @@ impl<A: RowApplication> Inner<A> {
         era: i64,
         time: u64,
     ) -> Result<(), Error> {
-        let corrupt = || Error::Corrupt("replayed member".into());
-        let mut starts = Vec::new();
-        let mut moved = BTreeSet::new();
-        let mut covered = BTreeMap::new();
-        let mut earlier = None;
-        for (scope, through) in cuts {
-            let first_verified_past = self.first_verified_past(domain, *scope).await?;
-            let rows = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era>=? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position<=?) ORDER BY clock,author,sequence",
-                        [*scope, if first_verified_past.is_some() { 0 } else { era }, *scope, *through],
-                    )
-                    .await?,
-            )
-            .await?;
-            let mut start: Option<Order> = None;
-            for row in &rows {
-                let [.., SqlValue::Blob(hash)] = row.as_slice() else {
-                    return Err(corrupt());
-                };
-                let (current, stamp) = order_of(row)?;
-                let mut target = era - 1;
-                if let Some(past) = first_verified_past {
-                    if earlier.is_none() {
-                        earlier = Some(self.finalized_frontiers(domain, era).await?);
-                    }
-                    if let Some((depth, _)) = earlier.iter().flatten().find(|(depth, frontier)| {
-                        *depth > past
-                            && frontier
-                                .get(&stamp.author)
-                                .is_some_and(|through| *through >= stamp.sequence)
-                    }) {
-                        target = target.min(depth - 1);
-                    }
-                    if current == target {
-                        continue;
-                    }
-                }
-                let order = (target.min(current), stamp);
-                if start.as_ref().is_none_or(|start| order < *start) {
-                    start = Some(order);
-                }
-                covered.insert(
-                    Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?,
-                    target,
-                );
-            }
-            if let Some(start) = start {
-                starts.push((*scope, start));
-            }
-            let rows = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era<? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>?) ORDER BY era,clock,author,sequence",
-                        [*scope, era, *scope, *through],
-                    )
-                    .await?,
-            )
-            .await?;
-            if let Some(first) = rows.first() {
-                let order = order_of(first)?;
-                match starts.iter_mut().find(|(known, _)| known == scope) {
-                    Some((_, start)) if order < *start => *start = order,
-                    Some(_) => {}
-                    None => starts.push((*scope, order)),
-                }
-            }
-            for row in rows {
-                let [.., SqlValue::Blob(hash)] = row.as_slice() else {
-                    return Err(corrupt());
-                };
-                moved.insert(Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?);
-            }
-        }
+        let SealOrder {
+            starts,
+            moved,
+            covered,
+        } = self.seal_order(domain, cuts, &BTreeSet::new(), era).await?;
         if starts.is_empty() {
             return Ok(());
         }
@@ -1337,6 +1280,120 @@ impl<A: RowApplication> Inner<A> {
             self.withhold_and_mark_rederive().await
         })
         .await
+    }
+
+    pub(super) async fn seal_order_waits_for_key(
+        &self,
+        domain: rocky_core::Scope,
+        cuts: &[(i64, i64)],
+        left_out: &BTreeSet<Hash>,
+        era: i64,
+    ) -> Result<bool, Error> {
+        let order = self.seal_order(domain, cuts, left_out, era).await?;
+        for (hash, ..) in self.rewinding(order.starts).await?.values() {
+            if let Some(frame) = self.frame(*hash).await? {
+                let extension = &frame.operation_ref()?.header.extensions;
+                if self
+                    .opening_key(extension.scope, extension.generation)
+                    .is_none()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn seal_order(
+        &self,
+        domain: rocky_core::Scope,
+        cuts: &[(i64, i64)],
+        left_out: &BTreeSet<Hash>,
+        era: i64,
+    ) -> Result<SealOrder, Error> {
+        let corrupt = || Error::Corrupt("replayed member".into());
+        let mut starts = Vec::new();
+        let mut moved = BTreeSet::new();
+        let mut covered = BTreeMap::new();
+        let mut earlier = None;
+        for (scope, through) in cuts {
+            let first_verified_past = self.first_verified_past(domain, *scope).await?;
+            let rows = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era>=? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position<=?) ORDER BY clock,author,sequence",
+                        [*scope, if first_verified_past.is_some() { 0 } else { era }, *scope, *through],
+                    )
+                    .await?,
+            )
+            .await?;
+            let mut start: Option<Order> = None;
+            for row in &rows {
+                let [.., SqlValue::Blob(hash)] = row.as_slice() else {
+                    return Err(corrupt());
+                };
+                let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
+                if left_out.contains(&hash) {
+                    continue;
+                }
+                let (current, stamp) = order_of(row)?;
+                let mut target = era - 1;
+                if let Some(past) = first_verified_past {
+                    if earlier.is_none() {
+                        earlier = Some(self.finalized_frontiers(domain, era).await?);
+                    }
+                    if let Some((depth, _)) = earlier.iter().flatten().find(|(depth, frontier)| {
+                        *depth > past
+                            && frontier
+                                .get(&stamp.author)
+                                .is_some_and(|through| *through >= stamp.sequence)
+                    }) {
+                        target = target.min(depth - 1);
+                    }
+                    if current == target {
+                        continue;
+                    }
+                }
+                let order = (target.min(current), stamp);
+                if start.as_ref().is_none_or(|start| order < *start) {
+                    start = Some(order);
+                }
+                covered.insert(hash, target);
+            }
+            if let Some(start) = start {
+                starts.push((*scope, start));
+            }
+            let rows = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT r.era,r.clock,r.author,r.sequence,r.hash,a.position FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND r.era<? AND a.scope=? ORDER BY r.era,r.clock,r.author,r.sequence",
+                        [*scope, era, *scope],
+                    )
+                    .await?,
+            )
+            .await?;
+            for row in rows {
+                let [.., SqlValue::Blob(hash), SqlValue::Integer(position)] = row.as_slice() else {
+                    return Err(corrupt());
+                };
+                let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
+                if *position <= *through && !left_out.contains(&hash) {
+                    continue;
+                }
+                let order = order_of(&row)?;
+                match starts.iter_mut().find(|(known, _)| known == scope) {
+                    Some((_, start)) if order < *start => *start = order,
+                    Some(_) => {}
+                    None => starts.push((*scope, order)),
+                }
+                moved.insert(hash);
+            }
+        }
+        Ok(SealOrder {
+            starts,
+            moved,
+            covered,
+        })
     }
 
     async fn first_verified_past(

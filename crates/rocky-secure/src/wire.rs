@@ -808,6 +808,38 @@ mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_signed_encrypted_frame_keeps_its_persisted_bytes() {
+        let _entropy = rocky_platform::entropy::simulation::seed(43);
+        let node = PrivateKey::from_bytes(&[83; 32]);
+        let chain = Chain::new(CredentialChain(vec![])).unwrap();
+        let extensions = extensions(chain.digest());
+        let frame = author(
+            &node,
+            FrameDraft {
+                extensions: extensions.clone(),
+                chain,
+                encryption_key: &[11; 32],
+                log: (2, Some(Hash::new(b"backlink")), 9),
+                previous: vec![Hash::new(b"previous")],
+                partition: None,
+                plaintext: b"golden payload",
+            },
+        )
+        .unwrap();
+        let golden = include_bytes!("wire/fixtures/signed-frame.cbor");
+        assert_eq!(frame.to_bytes().unwrap(), golden);
+        let decoded = EncryptedFrame::from_bytes(golden).unwrap();
+        let header = verified_header(decoded.header_bytes()).unwrap();
+        let opened = Opened::open(&[11; 32], &extensions, decoded.body_bytes()).unwrap();
+        assert_eq!(opened.payload, b"golden payload");
+        assert_eq!(header.hash(), frame.operation_ref().unwrap().hash);
+        assert_eq!(
+            header.hash().to_hex(),
+            "917cf5adb55ba82ee2af0f04ebc48d96e3f2ff2eb6e8e7190941ececa8fbe17b"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_frame_this_node_signs_is_not_verified_again() {
         let fixture = crate::tests::Fixture::new();
         let node = PrivateKey::from_bytes(&[83; 32]);

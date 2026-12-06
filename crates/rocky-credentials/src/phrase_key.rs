@@ -43,6 +43,17 @@ mod tests {
     use super::*;
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_persisted_phrase_restores_its_original_secret() {
+        let phrase = concat!(
+            "alpha deal scrub asthma idea logic bright thought ",
+            "alpha deal scrub asthma idea logic bright thought ",
+            "alpha deal scrub asthma idea logic bright truly",
+        );
+        assert_eq!(PhraseKey::from_secret([7; 32]).phrase(), phrase);
+        assert_eq!(PhraseKey::from_phrase(phrase).unwrap().secret(), [7; 32]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_phrase_restores_the_same_key_and_a_wrong_phrase_is_refused() {
         let key = PhraseKey::generate();
         let phrase = key.phrase();

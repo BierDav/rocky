@@ -80,6 +80,9 @@ impl Node {
     pub(super) async fn only_device(
         &self,
     ) -> Result<Option<rocky_secure::MembershipRevision>, Failure> {
+        let Ok(_no_redemption_in_flight) = self.redeeming.try_lock() else {
+            return Ok(None);
+        };
         let alone_since = self.replica.membership_revision().await;
         let settings = self.settings_snapshot().await;
         if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {

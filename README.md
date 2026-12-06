@@ -581,9 +581,9 @@ half. The device tracks this only while the database stays open; a reopen
 starts over and raises the alert again at three quarters. A write past the cap
 fails with `ErrorKind::HistoryFull`, which is not retryable.
 
-A database's only device, an admin with no issuer, saved contact, unexpired
-invitation redeemed by an unrevoked device, other admitted person or other
-certified device, seals and compacts on its own once its history reaches half
+A database's only device, an admin with no issuer, saved contact, invitation
+being redeemed, unexpired invitation redeemed by an unrevoked device, other
+admitted person or other certified device, seals and compacts on its own once its history reaches half
 the limit, or once it refuses a write that would fit within the limit by
 itself. With no other device to hold a copy, it prunes everything its
 checkpoint covers, ignoring the retention policy's `window` and `copies` but

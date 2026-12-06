@@ -26,14 +26,14 @@ pub use replica::{
     OutcomeDivergence, PUBLICATION_CHUNK_BUNDLES, PageCache, PeerRegression, PeerScopeFrontier,
     PendingSchema, Placement, PlacementPage, PlacementRequest, ProjectionPlan, PruneBlock,
     PruneReport, PrunedPage, Publication, ROWS_PER_FRAME, RangePage, RebootstrapReport,
-    ReceiveStatus, ReplicaDiverged, ReplicaFile, ReplicaRole, RetentionLimits, RetentionPolicy,
-    RetentionUsage, RoleConfig, SchemaConfig, SchemaDrop, SchemaStage, ScopeFrontier,
-    SealRebootstrap, SealedOutcome, SealedOutcomes, SealedTransaction, SecureCommit, SecureConfig,
-    SecurePage, SecureRows, SecureSession, SecureSnapshot, SecureSql, SecureTransaction,
-    SessionStatus, SetSummary, SignedCheckpoint, SignedVoid, StateAdvice, StoreSuperseded,
-    TipDevice, TipNodeObservation, TipObservation, TipStatement, UnlistedCandidate, UpdateMode,
-    created_name, installed_tip_schema, read_authority_entry, remove_authority_entry,
-    write_authority_entry,
+    ReceiveStatus, ReliefRequests, ReplicaDiverged, ReplicaFile, ReplicaRole, RetentionLimits,
+    RetentionPolicy, RetentionUsage, RoleConfig, SchemaConfig, SchemaDrop, SchemaStage,
+    ScopeFrontier, SealRebootstrap, SealedOutcome, SealedOutcomes, SealedTransaction, SecureCommit,
+    SecureConfig, SecurePage, SecureRows, SecureSession, SecureSnapshot, SecureSql,
+    SecureTransaction, SessionStatus, SetSummary, SignedCheckpoint, SignedVoid, StateAdvice,
+    StoreSuperseded, TipDevice, TipNodeObservation, TipObservation, TipStatement,
+    UnlistedCandidate, UpdateMode, created_name, installed_tip_schema, read_authority_entry,
+    remove_authority_entry, write_authority_entry,
 };
 pub use rocky_core::{Blocker, BlockerKind, ClearsBy, WaitReason, domain_label, scope_label};
 pub use rocky_credentials as credentials;

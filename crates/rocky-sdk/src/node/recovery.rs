@@ -33,6 +33,7 @@ impl Node {
         self.blockers().await
     }
     async fn relieve_history_alone(&self) -> Result<(), Failure> {
+        let relieving = self.replica.relief_requests().await;
         if !self.history_relief_due().await? {
             return Ok(());
         }
@@ -47,7 +48,7 @@ impl Node {
         self.before_relief_prunes().await?;
         match self
             .replica
-            .compact_as_only_replica(scope, alone_since)
+            .compact_as_only_replica(scope, alone_since, relieving)
             .await
         {
             Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),

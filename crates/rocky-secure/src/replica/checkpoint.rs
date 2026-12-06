@@ -591,6 +591,13 @@ pub struct RetentionUsage {
     pub hard_bytes: u64,
     pub relief_requested: bool,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReliefRequests(u64);
+impl ReliefRequests {
+    pub(in crate::replica) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
 #[derive(Clone, Debug)]
 pub struct CheckpointStatus {
     pub checkpoint: Option<SignedCheckpoint>,
@@ -1928,8 +1935,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(RetentionUsage {
             budgeted_bytes: inner.budgeted_bytes().await?,
             hard_bytes: inner.limits.hard_bytes as u64,
-            relief_requested: *inner.history_relief.borrow(),
+            relief_requested: inner.relieved < *inner.history_relief.borrow(),
         })
+    }
+    pub async fn relief_requests(&self) -> ReliefRequests {
+        *self
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .history_relief
+            .borrow()
     }
     pub async fn checkpoint_status(&self, scope: ResourceScope) -> Result<CheckpointStatus, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;

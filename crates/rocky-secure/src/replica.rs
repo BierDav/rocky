@@ -143,8 +143,9 @@ pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
     CoveredMark, CustodySummary, LogPosition, MAX_CHECKPOINT_LOGS, MAX_SEALED_OUTCOMES, PruneBlock,
-    PruneReport, PrunedPage, RebootstrapReport, ReplicaDiverged, RetentionLimits, RetentionPolicy,
-    RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary, SignedCheckpoint,
+    PruneReport, PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
+    RetentionPolicy, RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary,
+    SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
 pub(crate) use held::HeldWalk;
@@ -480,7 +481,8 @@ pub(super) struct Inner<A> {
     pub(super) authority_events: watch::Sender<u64>,
     recovery_events: watch::Sender<i64>,
     membership_revision: MembershipRevision,
-    history_relief: watch::Sender<bool>,
+    history_relief: watch::Sender<ReliefRequests>,
+    relieved: ReliefRequests,
     rebuilding_tip: bool,
     opening_revocations: Option<RevocationSet>,
     tip_base: bool,
@@ -1212,7 +1214,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             authority_events: watch::channel(1).0,
             recovery_events: watch::channel(0).0,
             membership_revision: MembershipRevision::default(),
-            history_relief: watch::channel(false).0,
+            history_relief: watch::channel(ReliefRequests::default()).0,
+            relieved: ReliefRequests::default(),
             rebuilding_tip: false,
             engine: rocky_core::EngineIdentity::current(),
             opening_revocations: None,
@@ -1587,7 +1590,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .recovery_events
             .subscribe()
     }
-    pub async fn observe_history_relief(&self) -> watch::Receiver<bool> {
+    pub async fn observe_history_relief(&self) -> watch::Receiver<ReliefRequests> {
         self.inner
             .lock(crate::replica::Class::Background)
             .await
@@ -2517,7 +2520,7 @@ impl<A: RowApplication> Inner<A> {
         {
             if incoming <= hard_bytes {
                 self.history_relief
-                    .send_if_modified(|requested| !std::mem::replace(requested, true));
+                    .send_modify(|requests| *requests = requests.next());
             }
             return Err(Error::HistoryFull);
         }

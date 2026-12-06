@@ -78,22 +78,21 @@ impl Node {
     async fn history_relief_due(&self) -> Result<bool, Failure> {
         Ok(self.history_needs_relief().await? && self.only_device().await?.is_some())
     }
-    async fn relief_waits_on_redemption(&self) -> Result<Option<Duration>, Failure> {
+    async fn relief_waits_on_redemption(&self, live_at: u64) -> Result<Option<Duration>, Failure> {
         if !self.history_needs_relief().await? {
             return Ok(None);
         }
-        let time = now()?;
         let expires = crate::invitation::Book::read(&self.replica)
             .await?
-            .live_redemptions_expire(time, |_| false);
-        Ok(expires.map(|expires| Duration::from_secs(expires.saturating_sub(time) + 1)))
+            .live_redemptions_expire(live_at, |_| false);
+        let time = now()?;
+        Ok(expires
+            .map(|expires| Duration::from_secs(expires.saturating_add(1).saturating_sub(time))))
     }
     pub(super) async fn only_device(
         &self,
     ) -> Result<Option<rocky_secure::MembershipRevision>, Failure> {
-        let Ok(_no_redemption_in_flight) = self.redeeming.try_lock() else {
-            return Ok(None);
-        };
+        let _no_redemption_in_flight = self.redeeming.lock().await;
         let alone_since = self.replica.membership_revision().await;
         let settings = self.settings_snapshot().await;
         if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {
@@ -328,6 +327,7 @@ impl Node {
             seen_before_pass(&mut frames);
             seen_before_pass(&mut passes);
             seen_before_pass(&mut wakes);
+            let pass_started = now().unwrap_or(u64::MAX);
             let blockers = match self.recover_locally().await {
                 Ok(blockers) => blockers,
                 Err(error) => {
@@ -346,7 +346,10 @@ impl Node {
             tokio::pin!(tick);
             let clock = [
                 self.replica.clock_wait().await.ok().flatten(),
-                self.relief_waits_on_redemption().await.ok().flatten(),
+                self.relief_waits_on_redemption(pass_started)
+                    .await
+                    .ok()
+                    .flatten(),
             ]
             .into_iter()
             .flatten()
@@ -363,7 +366,10 @@ impl Node {
                     changed = frames.changed() => if changed.is_err() { return },
                     changed = passes.changed() => if changed.is_err() { return },
                     changed = wakes.changed() => if changed.is_err() { return },
-                    changed = relief.changed() => if changed.is_err() { return },
+                    changed = relief.changed() => match changed {
+                        Ok(()) => break,
+                        Err(_) => return,
+                    },
                     () = &mut tick, if local => break,
                     () = &mut due, if clock.is_some() => break,
                 }

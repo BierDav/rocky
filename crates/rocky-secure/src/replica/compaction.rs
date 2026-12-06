@@ -8,6 +8,8 @@ use rocky_credentials::SignedSeal;
 mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
+mod closed_cut;
+use closed_cut::depends_on_any;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -659,8 +661,9 @@ impl<A: RowApplication> Inner<A> {
             let mut change = SealChange {
                 scope: *scope,
                 id: *id,
+                bound,
                 through: bound,
-                excluded: Vec::new(),
+                excluded: BTreeMap::new(),
                 changed: false,
                 replayed: self.replayed_scope(*scope),
             };
@@ -677,6 +680,7 @@ impl<A: RowApplication> Inner<A> {
                     .await?,
             )
             .await?;
+                let mut behind = HashSet::new();
                 for record in records {
                     let [
                         SqlValue::Integer(position),
@@ -694,28 +698,34 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if self.visible_frame(
-                        graph,
-                        e.tip,
-                        author,
-                        e.author_sequence,
-                        seal.statement.tip,
-                    )? {
+                    if !depends_on_any(&header, &behind)
+                        && self.visible_frame(
+                            graph,
+                            e.tip,
+                            author,
+                            e.author_sequence,
+                            seal.statement.tip,
+                        )?
+                    {
                         change.through = *position;
                     } else {
-                        change.excluded.push((*position, hash.clone()));
+                        behind.insert(checkpoint::hash_of(hash)?);
+                        change.excluded.insert(*position, hash.clone());
                     }
                 }
             }
-            change.changed = change.through > bound || !change.excluded.is_empty();
+            changes.push(change);
+        }
+        self.keep_transactions_whole(&mut changes).await?;
+        for change in &mut changes {
+            change.changed = change.through > change.bound || !change.excluded.is_empty();
             if !change.changed && !change.replayed {
                 change.changed = if indexed {
-                    self.has_indexed_seal_drops(*id).await?
+                    self.has_indexed_seal_drops(change.id).await?
                 } else {
-                    !self.seal_drops(*scope, false).await?.is_empty()
+                    !self.seal_drops(change.scope, false).await?.is_empty()
                 };
             }
-            changes.push(change);
         }
         Ok(changes)
     }
@@ -724,8 +734,9 @@ impl<A: RowApplication> Inner<A> {
 struct SealChange {
     scope: ResourceScope,
     id: i64,
+    bound: i64,
     through: i64,
-    excluded: Vec<(i64, Vec<u8>)>,
+    excluded: BTreeMap<i64, Vec<u8>>,
     changed: bool,
     replayed: bool,
 }

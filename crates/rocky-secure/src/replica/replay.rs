@@ -1246,21 +1246,12 @@ impl<A: RowApplication> Inner<A> {
         let mut covered = BTreeMap::new();
         let mut earlier = None;
         for (scope, through) in cuts {
-            let first_verified = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_seal_bounds WHERE scope=? LIMIT 1",
-                        [*scope],
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty();
+            let first_verified_past = self.first_verified_past(domain, *scope).await?;
             let rows = collect_rows(
                 self.conn
                     .query(
                         "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era>=? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position<=?) ORDER BY clock,author,sequence",
-                        [*scope, if first_verified { 0 } else { era }, *scope, *through],
+                        [*scope, if first_verified_past.is_some() { 0 } else { era }, *scope, *through],
                     )
                     .await?,
             )
@@ -1272,14 +1263,15 @@ impl<A: RowApplication> Inner<A> {
                 };
                 let (current, stamp) = order_of(row)?;
                 let mut target = era - 1;
-                if first_verified {
+                if let Some(past) = first_verified_past {
                     if earlier.is_none() {
                         earlier = Some(self.finalized_frontiers(domain, era).await?);
                     }
-                    if let Some((depth, _)) = earlier.iter().flatten().find(|(_, frontier)| {
-                        frontier
-                            .get(&stamp.author)
-                            .is_some_and(|through| *through >= stamp.sequence)
+                    if let Some((depth, _)) = earlier.iter().flatten().find(|(depth, frontier)| {
+                        *depth > past
+                            && frontier
+                                .get(&stamp.author)
+                                .is_some_and(|through| *through >= stamp.sequence)
                     }) {
                         target = target.min(depth - 1);
                     }
@@ -1345,6 +1337,36 @@ impl<A: RowApplication> Inner<A> {
             self.withhold_and_mark_rederive().await
         })
         .await
+    }
+
+    async fn first_verified_past(
+        &self,
+        domain: rocky_core::Scope,
+        id: i64,
+    ) -> Result<Option<i64>, Error> {
+        if !collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 FROM secure_seal_bounds WHERE scope=? LIMIT 1",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(base) = self.base_seal(id).await? else {
+            return Ok(Some(0));
+        };
+        Ok(Some(
+            self.finalized_seals(domain)
+                .await?
+                .into_iter()
+                .find(|(_, seal)| *seal == base)
+                .map_or(0, |(depth, _)| depth),
+        ))
     }
 
     async fn finalized_frontiers(

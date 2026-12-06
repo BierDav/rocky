@@ -656,6 +656,79 @@ async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out()
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_replica_without_the_key_of_a_left_out_record_waits_and_then_cuts_like_its_peers() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    insert_with_tag(&a).await;
+    receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    let records = frames_by(&lineage, (&b, &b_key), (&c, &c_key)).await;
+    for status in c.receive_all(records.clone()).await {
+        status.unwrap();
+    }
+    let items_scope = lineage.scope("items");
+    let first = KeyMaterial::new(items_scope, 1, [40; 32]);
+    let second = KeyMaterial::new(items_scope, 2, [60; 32]);
+    for replica in [&a, &c] {
+        replica.install_key_epoch(second.clone()).await.unwrap();
+    }
+    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='shared'")
+        .await;
+    let written = frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    for status in a
+        .receive_all(records.iter().chain(&written).cloned().collect())
+        .await
+    {
+        status.unwrap();
+    }
+
+    let frontier: Vec<_> = a
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    let left_out = sign_seal(&lineage, a.followed_tip().await, frontier);
+    for replica in [&a, &c] {
+        publish_seal(&lineage, replica, left_out.clone()).await;
+    }
+    c.logout().await;
+    c.install_key(second).await.unwrap();
+    c.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    finalizes_without_waiting(&lineage, &a).await;
+    c.finalize_path(lineage.domain).await.unwrap();
+    let status = c.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(
+        status.waiting.as_deref(),
+        Some(crate::replica::UNREADABLE_LEFT_OUT),
+        "a replica that cannot read a left-out frame waits instead of deciding the cut"
+    );
+    assert_eq!(status.finalized, None);
+
+    c.install_key_epoch(first).await.unwrap();
+    finalizes_without_waiting(&lineage, &c).await;
+    assert_eq!(
+        c.replayed_positions().await.unwrap(),
+        a.replayed_positions().await.unwrap(),
+        "both replicas cut the same seal alike once both can read the left-out record"
+    );
+    assert!(
+        a.replayed_positions()
+            .await
+            .unwrap()
+            .values()
+            .all(|(_, sealed)| *sealed)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_close_without_parent_reads_still_stages_over_a_pending_frame() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

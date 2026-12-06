@@ -10,6 +10,8 @@ mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
 use closed_cut::Behind;
+#[cfg(test)]
+pub(crate) use closed_cut::UNREADABLE_LEFT_OUT;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -522,16 +524,23 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(Some(wait));
         }
-        self.seal_coverage_waits_with_unverified(
-            domain,
-            seal,
-            previous,
-            scopes,
-            None,
-            credential_time,
-        )
-        .await
-        .map(|wait| wait.map(FinalizationWait::peer))
+        if let Some(reason) = self
+            .seal_coverage_waits_with_unverified(
+                domain,
+                seal,
+                previous,
+                scopes,
+                None,
+                credential_time,
+            )
+            .await?
+        {
+            return Ok(Some(FinalizationWait::peer(reason)));
+        }
+        Ok(self
+            .unreadable_cut_wait(domain, seal, scopes)
+            .await?
+            .map(FinalizationWait::peer))
     }
     pub(in crate::replica) async fn seal_coverage_waits_with_unverified(
         &self,

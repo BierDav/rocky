@@ -47,3 +47,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MembershipRevision(u64);
+
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub async fn membership_revision(&self) -> MembershipRevision {
+        self.inner.lock(Class::Background).await.membership_revision
+    }
+}
+
+impl<A: RowApplication> Inner<A> {
+    pub(super) fn revise_membership(&mut self) {
+        self.membership_revision = MembershipRevision(self.membership_revision.0.wrapping_add(1));
+    }
+}

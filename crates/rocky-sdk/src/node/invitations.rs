@@ -4,16 +4,29 @@ use crate::invitation::{AUTHORITY_INVITATIONS_KEY, Book};
 #[cfg(test)]
 pub(super) enum RedemptionHook {
     Fail,
-    Pause(Arc<RedemptionGate>),
+    Pause(Arc<Pause>),
 }
 
-#[cfg(test)]
-pub(super) struct RedemptionGate {
-    pub(super) reached: tokio::sync::Notify,
-    pub(super) open: tokio::sync::Semaphore,
+pub(super) struct Redeeming<'a> {
+    node: &'a Node,
+    held: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl Drop for Redeeming<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        self.node.wake_sync();
+    }
 }
 
 impl Node {
+    pub(super) async fn begin_redemption(&self) -> Redeeming<'_> {
+        Redeeming {
+            node: self,
+            held: Some(self.redeeming.lock().await),
+        }
+    }
+
     pub(super) async fn invite(
         &self,
         invite: &crate::Invite,
@@ -68,7 +81,7 @@ impl Node {
         &self,
         request: rocky_credentials::InvitedEnrollmentRequest,
     ) -> Result<IdentityReply, Failure> {
-        let _redeeming = self.redeeming.lock().await;
+        let _redeeming = self.begin_redemption().await;
         let registry = self.registry(&*self.settings_snapshot().await).await?;
         let bootstrap = self.enrollment_bootstrap().await?;
         let held = self.replica.revocations().await;
@@ -139,11 +152,7 @@ impl Node {
         match hook {
             None => Ok(()),
             Some(RedemptionHook::Fail) => Err("injected registry failure".into()),
-            Some(RedemptionHook::Pause(gate)) => {
-                gate.reached.notify_one();
-                gate.open.acquire().await?.forget();
-                Ok(())
-            }
+            Some(RedemptionHook::Pause(pause)) => pause.hold().await,
         }
     }
 

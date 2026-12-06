@@ -7,7 +7,26 @@ pub(super) enum RedemptionHook {
     Pause(Arc<Pause>),
 }
 
+pub(super) struct Redeeming<'a> {
+    node: &'a Node,
+    held: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl Drop for Redeeming<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        self.node.wake_sync();
+    }
+}
+
 impl Node {
+    pub(super) async fn begin_redemption(&self) -> Redeeming<'_> {
+        Redeeming {
+            node: self,
+            held: Some(self.redeeming.lock().await),
+        }
+    }
+
     pub(super) async fn invite(
         &self,
         invite: &crate::Invite,
@@ -62,7 +81,7 @@ impl Node {
         &self,
         request: rocky_credentials::InvitedEnrollmentRequest,
     ) -> Result<IdentityReply, Failure> {
-        let _redeeming = self.redeeming.lock().await;
+        let _redeeming = self.begin_redemption().await;
         let registry = self.registry(&*self.settings_snapshot().await).await?;
         let bootstrap = self.enrollment_bootstrap().await?;
         let held = self.replica.revocations().await;

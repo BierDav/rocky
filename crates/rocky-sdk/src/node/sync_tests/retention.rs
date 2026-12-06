@@ -434,6 +434,22 @@ async fn an_invitation_expiring_before_its_redemption_records_the_joiner_leaves_
 
 const INTERRUPTED_REDEMPTION_SECONDS: u64 = 10;
 
+async fn leave_an_unrecorded_redemption(node: &Node) -> Result<(), Failure> {
+    node.invite(&crate::Invite::new(crate::Access::Full))
+        .await?;
+    let redeemer = (
+        PrivateKey::new().public_key(),
+        PrivateKey::new().public_key(),
+    );
+    let expires = crate::enrollment::now()? + INTERRUPTED_REDEMPTION_SECONDS;
+    edit_open_invitations(node, |pending| {
+        pending["redeemed"] = serde_json::to_value(redeemer)?;
+        pending["expires"] = expires.into();
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn recovery_relieves_history_once_a_redemption_left_by_an_interrupted_enrollment_expires()
 -> Result<(), Failure> {
@@ -446,19 +462,7 @@ async fn recovery_relieves_history_once_a_redemption_left_by_an_interrupted_enro
             let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
             only.follow_main().await?;
             write_then_cap_history(&only, |budgeted| budgeted * 2).await?;
-            only.invite(&crate::Invite::new(crate::Access::Full))
-                .await?;
-            let redeemer = (
-                PrivateKey::new().public_key(),
-                PrivateKey::new().public_key(),
-            );
-            let expires = crate::enrollment::now()? + INTERRUPTED_REDEMPTION_SECONDS;
-            edit_open_invitations(&only, |pending| {
-                pending["redeemed"] = serde_json::to_value(redeemer)?;
-                pending["expires"] = expires.into();
-                Ok(())
-            })
-            .await?;
+            leave_an_unrecorded_redemption(&only).await?;
             assert!(only.only_device().await?.is_none());
             let recovery = tokio::task::spawn_local(only.clone().drive_recovery());
             tokio::time::sleep(Duration::from_secs(INTERRUPTED_REDEMPTION_SECONDS + 5)).await;
@@ -487,19 +491,7 @@ async fn recovery_waits_out_an_interrupted_redemption_for_relief_a_refused_write
             only.follow_main().await?;
             let hard_bytes = write_then_cap_history(&only, |budgeted| budgeted * 5 / 2).await?;
             let written = only.replica.retention_usage().await?.budgeted_bytes;
-            only.invite(&crate::Invite::new(crate::Access::Full))
-                .await?;
-            let redeemer = (
-                PrivateKey::new().public_key(),
-                PrivateKey::new().public_key(),
-            );
-            let expires = crate::enrollment::now()? + INTERRUPTED_REDEMPTION_SECONDS;
-            edit_open_invitations(&only, |pending| {
-                pending["redeemed"] = serde_json::to_value(redeemer)?;
-                pending["expires"] = expires.into();
-                Ok(())
-            })
-            .await?;
+            leave_an_unrecorded_redemption(&only).await?;
             let recovery = tokio::task::spawn_local(only.clone().drive_recovery());
             tokio::time::sleep(Duration::from_secs(2)).await;
             let past_the_remaining_budget = hard_bytes - written + written / 4;
@@ -527,6 +519,73 @@ async fn recovery_waits_out_an_interrupted_redemption_for_relief_a_refused_write
 }
 
 #[tokio::test]
+async fn recovery_waits_out_an_interrupted_redemption_for_relief_a_successful_write_makes_due()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _wall_clock_follows_tokio_time = rocky_platform::entropy::simulation::seed(95);
+            tokio::time::pause();
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            only.follow_main().await?;
+            write_then_cap_history(&only, |budgeted| budgeted * 5 / 2).await?;
+            let written = only.replica.retention_usage().await?.budgeted_bytes;
+            leave_an_unrecorded_redemption(&only).await?;
+            let recovery = tokio::task::spawn_local(only.clone().drive_recovery());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let past_half = "x".repeat(usize::try_from(written / 2)?);
+            add_titled(&only, FIRST_WRITES, past_half).await?;
+            let usage = only.replica.retention_usage().await?;
+            assert!(
+                usage.budgeted_bytes * 2 >= usage.hard_bytes && !usage.relief_requested,
+                "the write succeeds and takes the history past half: {usage:?}"
+            );
+            tokio::time::sleep(Duration::from_secs(INTERRUPTED_REDEMPTION_SECONDS + 5)).await;
+            recovery.abort();
+            let usage = only.replica.retention_usage().await?;
+            assert!(
+                usage.budgeted_bytes * 2 < usage.hard_bytes,
+                "recovery relieves the history once the interrupted redemption expires: {usage:?}"
+            );
+            only.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn recovery_keeps_working_while_a_redemption_is_in_flight() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            only.follow_main().await?;
+            write_then_cap_history(&only, |budgeted| budgeted * 2).await?;
+            tokio::time::pause();
+            let redemption_in_flight = only.begin_redemption().await;
+            let recovered = tokio::select! {
+                recovered = only.recover_locally() => Some(recovered),
+                () = tokio::time::sleep(Duration::from_secs(60)) => None,
+            };
+            assert!(
+                recovered.is_some(),
+                "a local recovery pass finishes without waiting for the redemption"
+            );
+            let usage = only.replica.retention_usage().await?;
+            assert!(
+                usage.budgeted_bytes * 2 >= usage.hard_bytes,
+                "the device claims no history relief while a redemption is in flight: {usage:?}"
+            );
+            drop(redemption_in_flight);
+            only.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn recovery_relieves_history_once_a_redemption_holding_it_off_ends_without_admitting_anyone()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
@@ -537,7 +596,7 @@ async fn recovery_relieves_history_once_a_redemption_holding_it_off_ends_without
             only.follow_main().await?;
             write_then_cap_history(&only, |budgeted| budgeted * 2).await?;
             tokio::time::pause();
-            let redemption_in_flight = only.redeeming.lock().await;
+            let redemption_in_flight = only.begin_redemption().await;
             let recovery = tokio::task::spawn_local(only.clone().drive_recovery());
             tokio::time::sleep(Duration::from_secs(2)).await;
             drop(redemption_in_flight);

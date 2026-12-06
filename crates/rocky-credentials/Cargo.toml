@@ -25,7 +25,7 @@ curve25519-dalek = "=5.1.0"
 rand = "=0.8.8"
 sha2 = "0.11"
 # The root key's 24-word backup phrase (BIP 39, English).
-bip39 = { version = "=2.2.2", default-features = false }
+bip39 = { version = "=3.0.0", default-features = false }
 # Erases root and identity secrets held for one use.
 zeroize = "1.9"
 

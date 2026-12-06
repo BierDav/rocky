@@ -154,12 +154,46 @@ impl<A: RowApplication> Inner<A> {
         Ok(false)
     }
     async fn changes_no_rows(&self, hash: Hash) -> Result<bool, Error> {
+        let Some(frame) = self.frame(hash).await? else {
+            return Ok(false);
+        };
+        if !self.can_read(&frame)? {
+            return Err(Error::Rejected(UNREADABLE_LEFT_OUT.into()));
+        }
+        Ok(self.is_outcome_record(&frame))
+    }
+    fn can_read(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let extension = &frame.operation_ref()?.header.extensions;
         Ok(self
-            .frame(hash)
-            .await?
-            .is_some_and(|frame| self.is_outcome_record(&frame)))
+            .opening_key(extension.scope, extension.generation)
+            .is_some()
+            && self.manifest_of_tip(extension.tip).is_ok_and(|manifest| {
+                manifest == self.manifest || self.catalog.contains_key(&manifest)
+            }))
+    }
+    pub(super) async fn unreadable_cut_wait(
+        &self,
+        domain: Scope,
+        seal: &SignedSeal,
+        scopes: &[(ResourceScope, Option<i64>)],
+    ) -> Result<Option<String>, Error> {
+        let mut materialized = Vec::new();
+        for (scope, id) in scopes {
+            if let Some(id) = id
+                && !self.deferred_at(*scope, seal).await?
+            {
+                materialized.push((*scope, *id));
+            }
+        }
+        match self.seal_changes(domain, seal, &materialized, true).await {
+            Err(Error::Rejected(reason)) if reason == UNREADABLE_LEFT_OUT => Ok(Some(reason)),
+            result => result.map(|_| None),
+        }
     }
 }
+
+pub(crate) const UNREADABLE_LEFT_OUT: &str =
+    "a seal waits for the key or schema to read a frame it leaves out that covered frames build on";
 
 #[derive(Default)]
 pub(super) struct Behind {

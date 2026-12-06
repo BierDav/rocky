@@ -28,6 +28,8 @@ mod compaction;
 mod crypto;
 #[cfg(test)]
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
+#[cfg(test)]
+pub(crate) use compaction::UNREADABLE_LEFT_OUT;
 pub(crate) use compaction::UnlistedRepair;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,

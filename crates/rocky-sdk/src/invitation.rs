@@ -541,17 +541,21 @@ impl Book {
     fn forget_expired(&mut self, time: u64) {
         self.open.retain(|_, pending| time <= pending.expires);
     }
-    pub(crate) fn redeemed_by_a_live_device(
+    pub(crate) fn live_redemptions_expire(
         &self,
         time: u64,
         revoked: impl Fn(&NodeKeys) -> bool,
-    ) -> bool {
-        self.open.values().any(|pending| {
-            time <= pending.expires
-                && pending
-                    .redeemed
-                    .is_some_and(|(identity, node)| !revoked(&NodeKeys { identity, node }))
-        })
+    ) -> Option<u64> {
+        self.open
+            .values()
+            .filter(|pending| {
+                time <= pending.expires
+                    && pending
+                        .redeemed
+                        .is_some_and(|(identity, node)| !revoked(&NodeKeys { identity, node }))
+            })
+            .map(|pending| pending.expires)
+            .max()
     }
     fn open(
         &mut self,
@@ -1107,18 +1111,24 @@ mod tests {
         opened(&mut book, [1; 32], None);
         let used = opened(&mut book, [2; 32], None);
         let unrevoked = |_: &NodeKeys| false;
-        assert!(
-            !book.redeemed_by_a_live_device(NOW, unrevoked),
+        assert_eq!(
+            book.live_redemptions_expire(NOW, unrevoked),
+            None,
             "an unused invitation admits no device"
         );
         assert!(redeemed(&mut book, &wire(used, 2, 20, Some(&[2; 32])), NOW).is_ok());
-        assert!(book.redeemed_by_a_live_device(NOW + OPEN_FOR, unrevoked));
-        assert!(
-            !book.redeemed_by_a_live_device(NOW, |redeemer| *redeemer == device(2, 20)),
+        assert_eq!(
+            book.live_redemptions_expire(NOW + OPEN_FOR, unrevoked),
+            Some(NOW + OPEN_FOR)
+        );
+        assert_eq!(
+            book.live_redemptions_expire(NOW, |redeemer| *redeemer == device(2, 20)),
+            None,
             "a revoked redeemer admits no device"
         );
-        assert!(
-            !book.redeemed_by_a_live_device(NOW + OPEN_FOR + 1, unrevoked),
+        assert_eq!(
+            book.live_redemptions_expire(NOW + OPEN_FOR + 1, unrevoked),
+            None,
             "an expired redemption admits no device"
         );
     }

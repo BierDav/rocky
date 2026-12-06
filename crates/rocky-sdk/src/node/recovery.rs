@@ -70,12 +70,22 @@ impl Node {
             None => Ok(()),
         }
     }
-    async fn history_relief_due(&self) -> Result<bool, Failure> {
+    async fn history_needs_relief(&self) -> Result<bool, Failure> {
         let usage = self.replica.retention_usage().await?;
-        if !usage.relief_requested && usage.budgeted_bytes < usage.hard_bytes / 2 {
-            return Ok(false);
+        Ok(usage.relief_requested || usage.budgeted_bytes >= usage.hard_bytes / 2)
+    }
+    async fn history_relief_due(&self) -> Result<bool, Failure> {
+        Ok(self.history_needs_relief().await? && self.only_device().await?.is_some())
+    }
+    async fn relief_waits_on_redemption(&self) -> Result<Option<Duration>, Failure> {
+        if !self.history_needs_relief().await? {
+            return Ok(None);
         }
-        Ok(self.only_device().await?.is_some())
+        let time = now()?;
+        let expires = crate::invitation::Book::read(&self.replica)
+            .await?
+            .live_redemptions_expire(time, |_| false);
+        Ok(expires.map(|expires| Duration::from_secs(expires.saturating_sub(time) + 1)))
     }
     pub(super) async fn only_device(
         &self,
@@ -97,9 +107,9 @@ impl Node {
         };
         let invitations = crate::invitation::Book::read(&self.replica).await?;
         let invited = invitations
-            .redeemed_by_a_live_device(now()?, |device| settings.revoked_node(device, &registry));
+            .live_redemptions_expire(now()?, |device| settings.revoked_node(device, &registry));
         drop(settings);
-        if invited {
+        if invited.is_some() {
             return Ok(None);
         }
         let own = Settings::node_key(&self.vault)?.public_key();
@@ -333,7 +343,13 @@ impl Node {
                 .any(|blocker| blocker.clears_by == ClearsBy::LocalWork);
             let tick = rocky_platform::time::sleep(TICK);
             tokio::pin!(tick);
-            let clock = self.replica.clock_wait().await.ok().flatten();
+            let clock = [
+                self.replica.clock_wait().await.ok().flatten(),
+                self.relief_waits_on_redemption().await.ok().flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let due = rocky_platform::time::sleep(clock.unwrap_or(TICK));
             tokio::pin!(due);
             loop {

@@ -110,13 +110,19 @@ fn public_roots() -> rustls::RootCertStore {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "The WebSocket client explicitly selects the ring provider"
+)]
 fn client_config(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, Failure> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }

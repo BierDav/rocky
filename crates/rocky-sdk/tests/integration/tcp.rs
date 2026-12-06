@@ -188,6 +188,10 @@ async fn the_issuer_reaches_its_joiner_without_add_peer() -> Result<(), Failure>
     Ok(())
 }
 
+#[expect(
+    deprecated,
+    reason = "The test server uses the same ring provider as the client"
+)]
 fn untrusted_tls() -> Result<Arc<rustls::ServerConfig>, Failure> {
     let key = rcgen::KeyPair::generate()?;
     let certificate =

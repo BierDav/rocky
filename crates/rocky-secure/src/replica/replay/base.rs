@@ -1058,7 +1058,7 @@ mod tests {
     }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn random_staged_pages_digest_byte_identically_in_parallel_and_in_sequence() {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
         let mut rng = StdRng::seed_from_u64(0x5eed_d16e57);
         let boundary_page_sizes = [
             0,
@@ -1071,8 +1071,8 @@ mod tests {
             let page_sizes: Vec<usize> = if case < boundary_page_sizes.len() as u64 {
                 vec![boundary_page_sizes[case as usize]]
             } else {
-                (0..rng.gen_range(1..=16))
-                    .map(|_| rng.gen_range(0..=3 * ROWS_PER_DIGEST_TASK / 2))
+                (0..rng.random_range(1..=16))
+                    .map(|_| rng.random_range(0..=3 * ROWS_PER_DIGEST_TASK / 2))
                     .collect()
             };
             let pages: Vec<Vec<(Commitment, Vec<u8>)>> = page_sizes
@@ -1081,8 +1081,8 @@ mod tests {
                     (0..size)
                         .map(|_| {
                             let mut row = [0u8; 32];
-                            rng.fill(&mut row);
-                            let mut image = vec![0u8; rng.gen_range(0..=256)];
+                            rng.fill(row.as_mut_slice());
+                            let mut image = vec![0u8; rng.random_range(0..=256)];
                             rng.fill(image.as_mut_slice());
                             (row, image)
                         })
@@ -1091,7 +1091,7 @@ mod tests {
                 .collect();
             let mut staged =
                 base_sets(&pages.iter().flatten().take(5).cloned().collect::<Vec<_>>());
-            staged.tombstones = rng.gen_range(0..5);
+            staged.tombstones = rng.random_range(0..5);
             staged.create(Hash::new(case.to_le_bytes()), case);
             let mut sequential = staged.clone();
             for (row, image) in pages.iter().flatten() {

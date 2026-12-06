@@ -1,6 +1,6 @@
 use crate::address::{MAX_DIRECT, put_socket, reachable_first, take, take_socket};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce,
+    ChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
 use data_encoding::BASE64URL_NOPAD;
@@ -9,7 +9,6 @@ use iroh::{
     address_lookup::{PkarrError, PkarrRelayClient},
 };
 use iroh_dns::pkarr::SignedPacket;
-use rand::RngCore;
 use rocky_core::{
     commitment,
     net::{BoxFuture, Discovery, Failure, Found, LOCAL_PATH, PathState, TOPIC_PATH},
@@ -71,17 +70,15 @@ fn cipher(label: &str, topic: &[u8; 32]) -> ChaCha20Poly1305 {
 }
 fn seal(cipher: &ChaCha20Poly1305, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut nonce = [0; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::fill(&mut nonce);
     let sealed = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
+        .encrypt((&nonce).into(), Payload { msg: plain, aad })
         .map_err(|_| "sealing failed")?;
     Ok([nonce.as_slice(), &sealed].concat())
 }
 fn open(cipher: &ChaCha20Poly1305, sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
-    let (nonce, msg) = sealed.split_at_checked(12)?;
-    cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg, aad })
-        .ok()
+    let (nonce, msg) = sealed.split_first_chunk::<12>()?;
+    cipher.decrypt(nonce.into(), Payload { msg, aad }).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,7 +265,7 @@ fn relay_client(_: &Endpoint, relay: &url::Url) -> Result<PkarrRelayClient, Fail
 
 fn rendezvous_jitter() -> Duration {
     let bound = u64::try_from(RENDEZVOUS_JITTER.as_millis()).unwrap_or(u64::MAX);
-    Duration::from_millis(rand::thread_rng().next_u64() % bound)
+    Duration::from_millis(rand::random::<u64>() % bound)
 }
 
 fn now() -> u64 {

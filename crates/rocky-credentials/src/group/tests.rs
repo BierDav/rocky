@@ -132,3 +132,17 @@ fn group_envelopes_open_only_for_the_pinned_recipient_group_and_epoch() {
     );
     assert!(GroupSecretEnvelope::from_bytes(&[0; 5000]).is_err());
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn key_agreement_keeps_its_persisted_bytes() {
+    let ephemeral = MontgomeryPoint::mul_base_clamped([42; 32]).to_bytes();
+    let shared = agreed(&PrivateKey::from_bytes(&[17; 32]), ephemeral);
+    assert_eq!(
+        hex(&ephemeral),
+        "07aaff3e9fc167275544f4c3a6a17cd837f2ec6e78cd8a57b1e3dfb3cc035a76"
+    );
+    assert_eq!(
+        hex(&shared),
+        "a3a4c31e9df1c1fe6afeba1e324b3aa67a770c9aaba12a17a743a0e283f0166b"
+    );
+}

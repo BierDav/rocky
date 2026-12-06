@@ -64,7 +64,7 @@ pub fn register(connection: &Connection) -> rusqlite::Result<()> {
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
     for (name, operation) in Operation::ALL {
-        connection.create_scalar_function(name, 2, flags, move |context: &Context<'_>| {
+        connection.create_scalar_function(name, 2, flags, move |context: &mut Context<'_>| {
             operation
                 .apply(context.get_raw(0), context.get_raw(1))
                 .map_err(|reason| rusqlite::Error::UserFunctionError(reason.into()))

@@ -1,11 +1,11 @@
-use rand::RngCore;
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 
 pub fn fill(bytes: &mut [u8]) {
     #[cfg(feature = "simulation")]
     if simulation::fill(bytes) {
         return;
     }
-    rand::rngs::OsRng.fill_bytes(bytes);
+    UnwrapErr(SysRng).fill_bytes(bytes);
 }
 pub fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];

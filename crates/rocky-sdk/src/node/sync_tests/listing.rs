@@ -357,19 +357,6 @@ async fn an_admin_link_alone_lists_checkpoints_and_a_member_link_does_not() -> R
         .await
 }
 
-async fn add_numbered(node: &Node, handle: i64) -> Result<(), Failure> {
-    let sql = node.sql_session(SqlOptions::default()).await?;
-    sql.run("BEGIN", Vec::new()).await?;
-    sql.run(
-        "INSERT INTO items(key,title) VALUES(?,'Milk')",
-        vec![SqlValue::Text(handle.to_string())],
-    )
-    .await?;
-    sql.commit(commitment("rocky.sdk.mutation.v1", &handle.to_le_bytes()))
-        .await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bounded()
 -> Result<(), Failure> {

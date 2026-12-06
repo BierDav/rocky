@@ -136,37 +136,53 @@ async fn enrolled_schema(
     issuer: Option<(&Arc<Node>, crate::Access)>,
     schema: &Schema,
 ) -> Result<Arc<Node>, Failure> {
+    let Some((issuer, profile)) = issuer else {
+        return owned(root, hub, name, schema, &crate::RootKey::generate()).await;
+    };
     std::fs::create_dir_all(root)?;
     let store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
     let path = root.join("rocky.sqlite");
-    if let Some((issuer, profile)) = issuer {
-        let invitation = issuer.invite(&crate::Invite::new(profile)).await?;
-        let person: Arc<dyn crate::IdentityProvider> = Arc::new(crate::IdentityKey::generate());
-        let prepared = Settings::prepare_invited(&path, &store, &person, &invitation.code)?;
-        let vault = prepared.vault.clone();
-        let transport = hub
-            .connector(name)
-            .start(false, Settings::route_secret(&vault)?)
-            .await?;
-        let settings = Settings::enroll_invited(
-            (&path, Some(schema)),
-            (prepared.intent, prepared.vault),
-            person,
-            &invitation.code,
-            &*transport,
-        )
+    let invitation = issuer.invite(&crate::Invite::new(profile)).await?;
+    let person: Arc<dyn crate::IdentityProvider> = Arc::new(crate::IdentityKey::generate());
+    let prepared = Settings::prepare_invited(&path, &store, &person, &invitation.code)?;
+    let vault = prepared.vault.clone();
+    let transport = hub
+        .connector(name)
+        .start(false, Settings::route_secret(&vault)?)
         .await?;
-        node(root, settings, vault, transport).await
-    } else {
-        let settings = Settings::create_owned(schema, &store, crate::enrollment::DEFAULT_TTL)?;
-        settings.save(&path).await?;
-        let vault = settings.vault(&store);
-        let transport = hub
-            .connector(name)
-            .start(true, Settings::route_secret(&vault)?)
-            .await?;
-        node(root, settings, vault, transport).await
-    }
+    let settings = Settings::enroll_invited(
+        (&path, Some(schema)),
+        (prepared.intent, prepared.vault),
+        person,
+        &invitation.code,
+        &*transport,
+    )
+    .await?;
+    node(root, settings, vault, transport).await
+}
+async fn owned(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    name: &str,
+    schema: &Schema,
+    key: &crate::RootKey,
+) -> Result<Arc<Node>, Failure> {
+    std::fs::create_dir_all(root)?;
+    let store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
+    let settings = Settings::create(
+        schema,
+        &store,
+        crate::enrollment::DEFAULT_TTL,
+        Arc::new(key.identity()),
+        key,
+    )?;
+    settings.save(&root.join("rocky.sqlite")).await?;
+    let vault = settings.vault(&store);
+    let transport = hub
+        .connector(name)
+        .start(true, Settings::route_secret(&vault)?)
+        .await?;
+    node(root, settings, vault, transport).await
 }
 async fn enable(node: &Node) -> Result<(), Failure> {
     let mut statuses = node.sync_status.subscribe();
@@ -194,6 +210,19 @@ async fn add(node: &Node, handle: u8) -> Result<(), Failure> {
     )
     .await?;
     sql.commit(commitment("rocky.sdk.mutation.v1", &[handle; 32]))
+        .await?;
+    Ok(())
+}
+
+async fn add_numbered(node: &Node, handle: i64) -> Result<(), Failure> {
+    let sql = node.sql_session(SqlOptions::default()).await?;
+    sql.run("BEGIN", Vec::new()).await?;
+    sql.run(
+        "INSERT INTO items(key,title) VALUES(?,'Milk')",
+        vec![SqlValue::Text(handle.to_string())],
+    )
+    .await?;
+    sql.commit(commitment("rocky.sdk.mutation.v1", &handle.to_le_bytes()))
         .await?;
     Ok(())
 }

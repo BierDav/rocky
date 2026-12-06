@@ -388,6 +388,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         updated_at: u64,
     ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.revise_membership();
         inner.lose_keys(|_| true);
         inner.secure_delete(true).await?;
         let forgotten = transaction!(inner, |inner| {

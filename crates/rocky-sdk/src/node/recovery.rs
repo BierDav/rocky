@@ -29,7 +29,98 @@ impl Node {
         }
         recovered?;
         self.follow_main_when_held().await?;
+        self.relieve_history_alone().await?;
         self.blockers().await
+    }
+    async fn relieve_history_alone(&self) -> Result<(), Failure> {
+        let relieving = self.replica.relief_requests().await;
+        if !self.history_relief_due().await? {
+            return Ok(());
+        }
+        let scope = self.domain().scope;
+        let observed = self.replica.tip_observation(scope).await?;
+        if observed.operations_since_seal > 0 {
+            self.seal_observed(scope, observed.tip).await?;
+        }
+        let Some(alone_since) = self.only_device().await? else {
+            return Ok(());
+        };
+        self.before_relief_prunes().await?;
+        match self
+            .replica
+            .compact_as_only_replica(scope, alone_since, relieving)
+            .await
+        {
+            Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(test))]
+    async fn before_relief_prunes(&self) -> Result<(), Failure> {
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn before_relief_prunes(&self) -> Result<(), Failure> {
+        let pause = self
+            .relief_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match pause {
+            Some(pause) => pause.hold().await,
+            None => Ok(()),
+        }
+    }
+    async fn history_needs_relief(&self) -> Result<bool, Failure> {
+        let usage = self.replica.retention_usage().await?;
+        Ok(usage.relief_requested || usage.budgeted_bytes >= usage.hard_bytes / 2)
+    }
+    async fn history_relief_due(&self) -> Result<bool, Failure> {
+        Ok(self.history_needs_relief().await? && self.only_device().await?.is_some())
+    }
+    async fn relief_waits_on_redemption(&self, live_at: u64) -> Result<Option<Duration>, Failure> {
+        if !self.history_needs_relief().await? {
+            return Ok(None);
+        }
+        let expires = crate::invitation::Book::read(&self.replica)
+            .await?
+            .live_redemptions_expire(live_at, |_| false);
+        let time = now()?;
+        Ok(expires
+            .map(|expires| Duration::from_secs(expires.saturating_add(1).saturating_sub(time))))
+    }
+    pub(super) async fn only_device(
+        &self,
+    ) -> Result<Option<rocky_secure::MembershipRevision>, Failure> {
+        let Ok(_no_redemption_in_flight) = self.redeeming.try_lock() else {
+            return Ok(None);
+        };
+        let alone_since = self.replica.membership_revision().await;
+        let settings = self.settings_snapshot().await;
+        if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {
+            return Ok(None);
+        }
+        let Some(registry) = self
+            .readable_registry(&settings)
+            .await?
+            .filter(|registry| !registry.admits_another_than(&settings.identity))
+        else {
+            return Ok(None);
+        };
+        let invitations = crate::invitation::Book::read(&self.replica).await?;
+        let invited = invitations
+            .live_redemptions_expire(now()?, |device| settings.revoked_node(device, &registry));
+        drop(settings);
+        if invited.is_some() {
+            return Ok(None);
+        }
+        let own = Settings::node_key(&self.vault)?.public_key();
+        let alone = self
+            .membership()
+            .await?
+            .all()
+            .all(|(_, linked)| linked.node == own || linked.line_signer);
+        Ok(alone.then_some(alone_since))
     }
     pub(super) async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
         match self.replica.compact(scope, 0).await {
@@ -125,6 +216,7 @@ impl Node {
         self.settings.lock().await.admin_links()?;
         let scope = self.domain().scope;
         let sealed = async {
+            let observed = self.replica.followed_tip().await;
             let own = Settings::node_key(&self.vault)?.public_key();
             let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
             let transactions = self.replica.unsealed_replayed_transactions().await?;
@@ -159,7 +251,7 @@ impl Node {
                 return Ok(due.then(|| crate::SealSkip::NoTipAuthority(error.to_string())));
             }
             if routine_due {
-                self.seal_followed(scope).await?;
+                self.seal_observed(scope, observed).await?;
             }
             let awaiting = self.replica.awaiting_outcomes().await?;
             if !awaiting.is_empty() {
@@ -229,12 +321,15 @@ impl Node {
         let mut frames = self.replica.observe_frames().await;
         let mut passes = self.topics.subscribe();
         let mut wakes = self.sync_events.subscribe();
+        let mut relief = self.replica.observe_history_relief().await;
         loop {
             seen_before_pass(&mut context);
+            seen_before_pass(&mut relief);
             seen_before_pass(&mut revisions);
             seen_before_pass(&mut frames);
             seen_before_pass(&mut passes);
             seen_before_pass(&mut wakes);
+            let pass_started = now().unwrap_or(u64::MAX);
             let blockers = match self.recover_locally().await {
                 Ok(blockers) => blockers,
                 Err(error) => {
@@ -251,7 +346,18 @@ impl Node {
                 .any(|blocker| blocker.clears_by == ClearsBy::LocalWork);
             let tick = rocky_platform::time::sleep(TICK);
             tokio::pin!(tick);
-            let clock = self.replica.clock_wait().await.ok().flatten();
+            let redemption_wake = self
+                .relief_waits_on_redemption(pass_started)
+                .await
+                .ok()
+                .flatten();
+            let clock = [
+                self.replica.clock_wait().await.ok().flatten(),
+                redemption_wake,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let due = rocky_platform::time::sleep(clock.unwrap_or(TICK));
             tokio::pin!(due);
             loop {
@@ -264,10 +370,21 @@ impl Node {
                     changed = frames.changed() => if changed.is_err() { return },
                     changed = passes.changed() => if changed.is_err() { return },
                     changed = wakes.changed() => if changed.is_err() { return },
+                    changed = relief.changed() => match changed {
+                        Ok(()) => break,
+                        Err(_) => return,
+                    },
                     () = &mut tick, if local => break,
                     () = &mut due, if clock.is_some() => break,
                 }
-                if !self.blockers().await.unwrap_or_default().is_empty() {
+                if self.history_relief_due().await.unwrap_or(false)
+                    || (redemption_wake.is_none()
+                        && self
+                            .relief_waits_on_redemption(now().unwrap_or(u64::MAX))
+                            .await
+                            .is_ok_and(|wait| wait.is_some()))
+                    || !self.blockers().await.unwrap_or_default().is_empty()
+                {
                     break;
                 }
             }

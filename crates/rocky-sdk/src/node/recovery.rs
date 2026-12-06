@@ -92,7 +92,9 @@ impl Node {
     pub(super) async fn only_device(
         &self,
     ) -> Result<Option<rocky_secure::MembershipRevision>, Failure> {
-        let _no_redemption_in_flight = self.redeeming.lock().await;
+        let Ok(_no_redemption_in_flight) = self.redeeming.try_lock() else {
+            return Ok(None);
+        };
         let alone_since = self.replica.membership_revision().await;
         let settings = self.settings_snapshot().await;
         if !settings.issuer() || !settings.kept().is_empty() || !settings.contact_refs.is_empty() {
@@ -344,12 +346,14 @@ impl Node {
                 .any(|blocker| blocker.clears_by == ClearsBy::LocalWork);
             let tick = rocky_platform::time::sleep(TICK);
             tokio::pin!(tick);
+            let redemption_wake = self
+                .relief_waits_on_redemption(pass_started)
+                .await
+                .ok()
+                .flatten();
             let clock = [
                 self.replica.clock_wait().await.ok().flatten(),
-                self.relief_waits_on_redemption(pass_started)
-                    .await
-                    .ok()
-                    .flatten(),
+                redemption_wake,
             ]
             .into_iter()
             .flatten()
@@ -374,6 +378,11 @@ impl Node {
                     () = &mut due, if clock.is_some() => break,
                 }
                 if self.history_relief_due().await.unwrap_or(false)
+                    || (redemption_wake.is_none()
+                        && self
+                            .relief_waits_on_redemption(now().unwrap_or(u64::MAX))
+                            .await
+                            .is_ok_and(|wait| wait.is_some()))
                     || !self.blockers().await.unwrap_or_default().is_empty()
                 {
                     break;

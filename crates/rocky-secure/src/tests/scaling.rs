@@ -1369,7 +1369,7 @@ async fn operations_schema() -> Vec<String> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     rows(
         &inner.conn,
-        "SELECT sql FROM sqlite_schema WHERE tbl_name='secure_operations' AND type IN ('table','index') AND sql IS NOT NULL ORDER BY type='index'",
+        "SELECT sql FROM sqlite_schema WHERE tbl_name IN ('secure_operations','secure_quarantine') AND type IN ('table','index') AND sql IS NOT NULL ORDER BY type='index'",
     )
     .await
     .unwrap()

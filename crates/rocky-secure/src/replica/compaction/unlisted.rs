@@ -165,6 +165,9 @@ impl<A: RowApplication> Inner<A> {
         surface: bool,
         time: u64,
     ) -> Result<InstallGate, Error> {
+        if !self.quarantine_replacement_allowed(signed, time).await? {
+            return Ok(InstallGate::NoLongerRepairs);
+        }
         if self.owns_key(signed.signer()) {
             return Ok(InstallGate::Allowed);
         }
@@ -316,7 +319,10 @@ impl<A: RowApplication> Inner<A> {
             .seal_need_at(scope, time)
             .await?
             .is_some_and(|need| need.replay == FrameReplay::Peers);
-        if !peers || !self.repair_clears(signed, true, time).await? {
+        if !peers
+            || !self.quarantine_replacement_allowed(signed, time).await?
+            || !self.repair_clears(signed, true, time).await?
+        {
             return Ok(UnlistedRepair::Refused);
         }
         let holds = self.holds_scope(scope).await?;

@@ -100,6 +100,10 @@ struct PublicVoter {
 }
 
 async fn public_voter() -> PublicVoter {
+    public_voter_with_route(Route::Tcp).await
+}
+
+async fn public_voter_with_route(route: Route) -> PublicVoter {
     let directory = tempfile::tempdir().unwrap();
     let root = PrivateKey::new();
     let admin = PrivateKey::new();
@@ -144,17 +148,10 @@ async fn public_voter() -> PublicVoter {
         &root,
     )
     .unwrap();
-    let voter = VoterService::open(
-        directory.path(),
-        genesis.clone(),
-        root.public_key(),
-        genesis.genesis.mesh,
-        1,
-        key,
-        true,
-    )
-    .await
-    .unwrap();
+    let store = Store::open(directory.path(), genesis.clone(), true, genesis.limits()).unwrap();
+    let voter = VoterService::start(store, genesis.clone(), 1, key, route)
+        .await
+        .unwrap();
     PublicVoter {
         _directory: directory,
         genesis,
@@ -526,7 +523,11 @@ async fn an_admitted_request_returns_its_unadmitted_slot_while_it_is_answered() 
         voter_port,
         voter,
         ..
-    } = public_voter().await;
+    } = public_voter_with_route(Route::Mesh {
+        mesh: Arc::new(Mesh::default()),
+        from: 1,
+    })
+    .await;
     lead_alone(&voter, voter_port.local_addr().unwrap().to_string()).await;
     let transport = CallerOwned::new();
     let serving = tokio::spawn(voter.clone().serve_clients(transport.clone()));

@@ -21,7 +21,7 @@ rocky-credentials.workspace = true
 iroh = "1.6"
 iroh-dns = "1.6"
 n0-error = "1"
-chacha20poly1305 = "=0.10.1"
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rand = "=0.10.4"

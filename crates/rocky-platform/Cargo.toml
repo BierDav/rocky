@@ -19,14 +19,14 @@ simulation = []
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 # `std::time` natively; the browser clock on wasm32.
 web-time = "1"
-rand = "=0.8.8"
+rand = { version = "=0.10.4", default-features = false, features = ["sys_rng"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # Browsers supply randomness through `crypto.getRandomValues`.
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"

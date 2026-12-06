@@ -33,14 +33,14 @@ p2panda-store = { version = "=0.5.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
-chacha20poly1305 = "=0.10.1"
-rand = "=0.8.8"
+chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
+rand = "=0.10.4"
 
 [dev-dependencies]
 rocky-credentials = { workspace = true, features = ["test-support"] }
 rocky-storage = { path = "../rocky-storage", features = ["test-support"] }
 rusqlite.workspace = true
-rocky-platform = { workspace = true, features = ["test-support"] }
+rocky-platform = { workspace = true, features = ["test-support", "simulation"] }
 # Each test also runs in a browser on wasm32 (`wasm_bindgen_test(unsupported = ...)`).
 wasm-bindgen-test = "0.3"
 tokio = { version = "1", features = ["macros", "rt"] }

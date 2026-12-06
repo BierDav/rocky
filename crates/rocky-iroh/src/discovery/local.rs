@@ -8,7 +8,6 @@
 use super::{Failure, Finder, LOCAL_PATH, cipher, now, open, seal};
 use data_encoding::BASE64URL_NOPAD;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr, Watcher};
-use rand::RngCore;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 #[cfg(target_vendor = "apple")]
@@ -181,7 +180,7 @@ pub(super) async fn run(
     topics: &[[u8; 32]],
 ) -> Result<(), Failure> {
     let mut random = [0; 16];
-    rand::thread_rng().fill_bytes(&mut random);
+    rand::fill(&mut random);
     let name = format!("rk{}", data_encoding::HEXLOWER.encode(&random));
     let port = port(endpoint)?;
     let mut addresses = endpoint.watch_addr();

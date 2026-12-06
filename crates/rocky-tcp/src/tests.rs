@@ -805,6 +805,10 @@ mod websocket {
         server: Arc<rustls::ServerConfig>,
     }
 
+    #[expect(
+        deprecated,
+        reason = "The test server uses the same ring provider as the client"
+    )]
     fn private_ca() -> Result<PrivateCa, Failure> {
         let mut authority = rcgen::CertificateParams::new(Vec::<String>::new())?;
         authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

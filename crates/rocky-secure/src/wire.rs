@@ -1,7 +1,7 @@
 mod ordinals;
 use super::*;
 use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
+    KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
 use p2panda_core::{Body, Header, Operation, validate_operation};
@@ -339,7 +339,7 @@ pub(crate) fn encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Ve
     rocky_platform::entropy::fill(&mut nonce);
     let ciphertext = XChaCha20Poly1305::new(key.into())
         .encrypt(
-            XNonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -351,14 +351,14 @@ pub(crate) fn encrypt(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Ve
     Ok(bytes)
 }
 pub(crate) fn decrypt(key: &[u8; 32], aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let nonce = bytes
-        .get(..24)
+    let (nonce, ciphertext) = bytes
+        .split_first_chunk::<24>()
         .ok_or_else(|| denied("missing encryption nonce"))?;
     XChaCha20Poly1305::new(key.into())
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
-                msg: &bytes[24..],
+                msg: ciphertext,
                 aad,
             },
         )
@@ -805,6 +805,38 @@ mod tests {
         altered.body = b"altered payload".to_vec();
         assert!(altered.operation_ref().is_err());
         assert_eq!(checks(), before + 2, "changed bytes are verified again");
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_signed_encrypted_frame_keeps_its_persisted_bytes() {
+        let _entropy = rocky_platform::entropy::simulation::seed(43);
+        let node = PrivateKey::from_bytes(&[83; 32]);
+        let chain = Chain::new(CredentialChain(vec![])).unwrap();
+        let extensions = extensions(chain.digest());
+        let frame = author(
+            &node,
+            FrameDraft {
+                extensions: extensions.clone(),
+                chain,
+                encryption_key: &[11; 32],
+                log: (2, Some(Hash::new(b"backlink")), 9),
+                previous: vec![Hash::new(b"previous")],
+                partition: None,
+                plaintext: b"golden payload",
+            },
+        )
+        .unwrap();
+        let golden = include_bytes!("wire/fixtures/signed-frame.cbor");
+        assert_eq!(frame.to_bytes().unwrap(), golden);
+        let decoded = EncryptedFrame::from_bytes(golden).unwrap();
+        let header = verified_header(decoded.header_bytes()).unwrap();
+        let opened = Opened::open(&[11; 32], &extensions, decoded.body_bytes()).unwrap();
+        assert_eq!(opened.payload, b"golden payload");
+        assert_eq!(header.hash(), frame.operation_ref().unwrap().hash);
+        assert_eq!(
+            header.hash().to_hex(),
+            "917cf5adb55ba82ee2af0f04ebc48d96e3f2ff2eb6e8e7190941ececa8fbe17b"
+        );
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

@@ -1009,8 +1009,7 @@ syncs.
   application with its own iroh endpoint registers
   `rocky_iroh::Attachment::new(endpoint)` on its router and passes
   `attachment.transport()` as `Network::Borrowed`. On iOS, also copy the
-  `[patch.crates-io]` entries for `netdev` and `netwatch` from Rocky's root
-  `Cargo.toml`.
+  `[patch.crates-io]` entry for `netdev` from Rocky's root `Cargo.toml`.
 - **TCP**: `rocky_tcp::Options::new(bind)`, for networks that already route
   and encrypt between peers, such as a WireGuard mesh. It claims `tcp://`
   routes; `advertise("tcp://host:port")` names a route other than the bound

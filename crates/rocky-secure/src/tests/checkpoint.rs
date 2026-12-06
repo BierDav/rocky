@@ -1182,7 +1182,11 @@ async fn an_only_replica_prunes_its_sole_copies_so_a_full_history_takes_writes_a
             Err(Error::HistoryFull)
         ));
         let alone = only
-            .compact_as_only_replica(f.public.domain, only.membership_revision().await)
+            .compact_as_only_replica(
+                f.public.domain,
+                only.membership_revision().await,
+                only.relief_requests().await,
+            )
             .await
             .unwrap();
         assert!(
@@ -1208,7 +1212,11 @@ async fn an_only_replica_prunes_its_sole_copies_so_a_full_history_takes_writes_a
         .unwrap();
     seal_main(&only, &f.publisher, f.public.domain).await;
     let required = only
-        .compact_as_only_replica(f.public.domain, only.membership_revision().await)
+        .compact_as_only_replica(
+            f.public.domain,
+            only.membership_revision().await,
+            only.relief_requests().await,
+        )
         .await
         .unwrap();
     assert!(
@@ -1258,7 +1266,7 @@ async fn an_only_replica_keeps_its_sole_copies_and_relief_request_once_membershi
         .unwrap();
     assert_ne!(only.membership_revision().await, claimed);
     let lapsed = only
-        .compact_as_only_replica(f.public.domain, claimed)
+        .compact_as_only_replica(f.public.domain, claimed, only.relief_requests().await)
         .await
         .unwrap();
     assert_eq!(lapsed.pruned, 0, "{lapsed:?}");
@@ -1271,7 +1279,11 @@ async fn an_only_replica_keeps_its_sole_copies_and_relief_request_once_membershi
         "a compaction whose claim lapsed leaves the refused write's relief request for the next pass"
     );
     let current = only
-        .compact_as_only_replica(f.public.domain, only.membership_revision().await)
+        .compact_as_only_replica(
+            f.public.domain,
+            only.membership_revision().await,
+            only.relief_requests().await,
+        )
         .await
         .unwrap();
     assert!(
@@ -1283,6 +1295,50 @@ async fn an_only_replica_keeps_its_sole_copies_and_relief_request_once_membershi
         .await
         .unwrap();
     only.audit(f.public).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_only_replica_compaction_leaves_a_write_refused_after_its_seal_waiting_for_relief() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (only, _) = open(&f, &dir.path().join("only.db"), &PrivateKey::new()).await;
+    only.set_retention_policy(f.public, RetentionPolicy::default())
+        .await
+        .unwrap();
+    for index in 0..40 {
+        only.author_buffered(handle(index), insert(&f, index, "row"), vec![])
+            .await
+            .unwrap();
+    }
+    let full = only.retention_usage().await.unwrap().budgeted_bytes;
+    only.set_retention_limits(RetentionLimits {
+        hard_bytes: usize::try_from(full).unwrap(),
+        ..RetentionLimits::default()
+    })
+    .await
+    .unwrap();
+    let refused = |index| only.author_buffered(handle(index), insert(&f, index, "row"), vec![]);
+    assert!(matches!(refused(40).await, Err(Error::HistoryFull)));
+    let relieving = only.relief_requests().await;
+    seal_main(&only, &f.publisher, f.public.domain).await;
+    assert!(matches!(refused(41).await, Err(Error::HistoryFull)));
+    let relieved = only
+        .compact_as_only_replica(f.public.domain, only.membership_revision().await, relieving)
+        .await
+        .unwrap();
+    assert!(relieved.pruned > 0, "{relieved:?}");
+    assert!(
+        only.retention_usage().await.unwrap().relief_requested,
+        "a write refused after the compaction chose its seal still waits for relief"
+    );
+    only.compact_as_only_replica(
+        f.public.domain,
+        only.membership_revision().await,
+        only.relief_requests().await,
+    )
+    .await
+    .unwrap();
+    assert!(!only.retention_usage().await.unwrap().relief_requested);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1312,7 +1368,11 @@ async fn an_only_replica_prunes_operations_inside_its_retention_window() {
     );
     let retained = only.retained_bytes().await.unwrap();
     let alone = only
-        .compact_as_only_replica(f.public.domain, only.membership_revision().await)
+        .compact_as_only_replica(
+            f.public.domain,
+            only.membership_revision().await,
+            only.relief_requests().await,
+        )
         .await
         .unwrap();
     assert!(

@@ -592,7 +592,7 @@ accepting writes, and a refused write succeeds when retried after that
 compaction. Once another device is admitted, even one that has not synced yet,
 pruning keeps the window and waits for copies again, including in a compaction
 already under way, and a refused write's request for relief stays pending until
-a compaction prunes as the only device.
+a relief pass that started after it prunes as the only device.
 
 Members do not yet compact on their own to recover. An admin device must seal
 and publish a newer checkpoint, and a member frees space only once it installs

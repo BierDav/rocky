@@ -2109,8 +2109,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         domain: Scope,
         alone_since: MembershipRevision,
+        relieving: ReliefRequests,
     ) -> Result<CompactReport, Error> {
-        self.compact_for(domain, 0, Replicas::OnlyThisSince(alone_since))
+        self.compact_for(domain, 0, Replicas::OnlyThisSince(alone_since, relieving))
             .await
     }
     async fn compact_for(
@@ -2371,8 +2372,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 break;
             }
         }
-        if replicas.alone_at(inner.membership_revision) {
-            inner.history_relief.send_if_modified(std::mem::take);
+        if let Replicas::OnlyThisSince(since, relieving) = replicas
+            && since == inner.membership_revision
+        {
+            inner.relieved = inner.relieved.max(relieving);
         }
         if report.pruned > 0 {
             inner.reclaim_free_pages().await;

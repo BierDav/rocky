@@ -16,11 +16,11 @@ pub enum PruneBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Replicas {
     Others,
-    OnlyThisSince(MembershipRevision),
+    OnlyThisSince(MembershipRevision, ReliefRequests),
 }
 impl Replicas {
     pub(in crate::replica) fn alone_at(self, current: MembershipRevision) -> bool {
-        self == Self::OnlyThisSince(current)
+        matches!(self, Self::OnlyThisSince(since, _) if since == current)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

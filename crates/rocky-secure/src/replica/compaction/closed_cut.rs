@@ -34,13 +34,8 @@ impl<A: RowApplication> Inner<A> {
             }
             for index in grown {
                 let change = &mut changes[index];
-                self.exclude_dependents(
-                    change.id,
-                    change.replayed,
-                    change.through,
-                    &mut change.excluded,
-                )
-                .await?;
+                self.exclude_dependents(change.id, change.through, &mut change.excluded)
+                    .await?;
                 change.through = self
                     .last_included(change.id, change.bound, &change.excluded)
                     .await?;
@@ -92,7 +87,6 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn exclude_dependents(
         &self,
         id: i64,
-        replayed: bool,
         through: i64,
         excluded: &mut BTreeMap<i64, Vec<u8>>,
     ) -> Result<bool, Error> {
@@ -105,24 +99,21 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         };
         let mut after = first - 1;
-        let mut behind = HashSet::new();
+        let mut behind = Behind::default();
         let mut grew = false;
         loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=a.hash) FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
+            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
             for row in &rows {
-                let [
-                    SqlValue::Integer(position),
-                    SqlValue::Blob(hash),
-                    header,
-                    SqlValue::Integer(replays),
-                ] = row.as_slice()
+                let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("seal dependent position".into()));
                 };
                 after = *position;
                 let left_out = excluded.contains_key(position);
                 let depends = match header {
-                    SqlValue::Blob(header) => depends_on_any(&decode(header)?, &behind),
+                    SqlValue::Blob(header) => {
+                        self.depends_on(&mut behind, &decode(header)?).await?
+                    }
                     _ if left_out => false,
                     _ => {
                         return Err(Error::Corrupt(
@@ -131,9 +122,14 @@ impl<A: RowApplication> Inner<A> {
                         ));
                     }
                 };
-                if depends || (left_out && holds_back(replayed, *replays != 0)) {
-                    behind.insert(checkpoint::hash_of(hash)?);
-                    grew |= excluded.insert(*position, hash.clone()).is_none();
+                let hash = checkpoint::hash_of(hash)?;
+                if depends {
+                    behind.holding.insert(hash);
+                    grew |= excluded
+                        .insert(*position, hash.as_bytes().to_vec())
+                        .is_none();
+                } else if left_out {
+                    behind.left_out.insert(hash);
                 }
             }
             if rows.len() < STEP_OPERATIONS {
@@ -141,25 +137,38 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+    pub(super) async fn depends_on(
+        &self,
+        behind: &mut Behind,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        for dependency in header.previous.iter().chain(header.backlink.iter()) {
+            if behind.holding.contains(dependency) {
+                return Ok(true);
+            }
+            if behind.left_out.remove(dependency) && !self.changes_no_rows(*dependency).await? {
+                behind.holding.insert(*dependency);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn changes_no_rows(&self, hash: Hash) -> Result<bool, Error> {
+        Ok(self
+            .frame(hash)
+            .await?
+            .is_some_and(|frame| self.is_outcome_record(&frame)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Behind {
+    pub(super) holding: HashSet<Hash>,
+    pub(super) left_out: HashSet<Hash>,
 }
 
 impl SealChange {
     fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
     }
-}
-
-pub(super) fn holds_back(replayed_scope: bool, replays: bool) -> bool {
-    !replayed_scope || replays
-}
-
-pub(super) fn depends_on_any(
-    header: &p2panda_core::Header<Extensions>,
-    behind: &HashSet<Hash>,
-) -> bool {
-    header
-        .previous
-        .iter()
-        .chain(header.backlink.iter())
-        .any(|dependency| behind.contains(dependency))
 }

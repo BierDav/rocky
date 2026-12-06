@@ -345,6 +345,39 @@ async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_e
     .await;
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_peer_that_rebuilds_and_finalizes_a_close_before_switching_keeps_the_edit() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), _, (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    assert!(
+        receive(&lineage, (&c, &c_key), (&a, &a_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::PendingDependencies)
+    );
+    assert!(
+        receive(&lineage, (&a, &a_key), (&c, &c_key))
+            .await
+            .into_iter()
+            .all(|status| status == ReceiveStatus::Applied)
+    );
+
+    let stage = close_covering(&lineage, &a, &[&c_key]).await;
+    c.receive_tip_statements(&stage.statements).await.unwrap();
+    c.rebuild_projection(lineage.scope("items")).await.unwrap();
+    c.finalize_path(lineage.domain).await.unwrap();
+    switch_to(&lineage, &c, &c_key, &stage).await;
+    finalizes_without_waiting(&lineage, &c).await;
+    holds_shared(
+        &lineage,
+        &c,
+        "edited",
+        "a close finalized before the switch still orders the edit after the insert it leaves out",
+    )
+    .await;
+}
+
 async fn crowd_out_older_heads(lineage: &Lineage, replica: &Replica, own: &PrivateKey) {
     for index in 0..crate::wire::MAX_PREVIOUS - 1 {
         let key = PrivateKey::new();

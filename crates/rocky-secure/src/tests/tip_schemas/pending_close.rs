@@ -749,118 +749,112 @@ fn sealed_transactions(
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_replica_that_finalized_a_losing_seal_cuts_its_rival_like_one_that_saw_only_the_rival() {
-    for _ in 0..64 {
-        let lineage = Lineage::new();
-        let dir = Scratch::new().await;
-        let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
-        let a = open(&lineage, &dir, "a", &a_key).await;
-        let b = open(&lineage, &dir, "b", &b_key).await;
-        let c = open(&lineage, &dir, "c", &c_key).await;
-        insert(&b, "row", "from b").await;
-        insert_with_tag(&a, "shared").await;
-        receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
-        let from_b = frames_by(&lineage, (&b, &b_key), (&c, &c_key)).await;
-        let insert_frame = from_b
-            .iter()
-            .min_by_key(|frame| sequence_of(frame))
-            .unwrap()
-            .clone();
-        let record = from_b
-            .iter()
-            .find(|frame| {
-                frame.operation_ref().unwrap().header.backlink == Some(hash(&insert_frame))
-            })
-            .expect("b's outcome record in the items log backlinks its insert")
-            .clone();
-        receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
-        for status in c.receive_all(from_b.clone()).await {
-            status.unwrap();
-        }
-        super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='row'")
-            .await;
-        let from_c = frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await;
-        let edit = from_c
-            .iter()
-            .max_by_key(|frame| sequence_of(frame))
-            .unwrap();
-        assert!(
-            edit.operation_ref()
-                .unwrap()
-                .header
-                .previous
-                .contains(&hash(&record)),
-            "the edit names b's outcome record"
-        );
-        for status in a
-            .receive_all(from_b.iter().chain(&from_c).cloned().collect())
-            .await
-        {
-            status.unwrap();
-        }
-
-        let full = a.seal_frontier(lineage.domain, false).await.unwrap();
-        let through_insert = full
-            .iter()
-            .cloned()
-            .map(|mut mark| {
-                if mark.author == writer_of(&b_key) {
-                    mark.sequence = sequence_of(&insert_frame);
-                }
-                mark
-            })
-            .collect();
-        let without_b = full
-            .iter()
-            .filter(|mark| mark.author != writer_of(&b_key))
-            .cloned()
-            .collect();
-        let tip = a.followed_tip().await;
-        let first = sign_seal(&lineage, tip, through_insert);
-        let winner = sign_seal(&lineage, tip, without_b);
-        if winner.id().unwrap() >= first.id().unwrap() {
-            continue;
-        }
-        publish_seal(&lineage, &a, first.clone()).await;
-        finalizes_without_waiting(&lineage, &a).await;
-        assert_eq!(
-            a.compaction_status(lineage.domain).await.unwrap().finalized,
-            Some(first.id().unwrap())
-        );
-        let rival = [
-            TipStatement::Seal(winner.clone()),
-            super::super::compaction::bookmark(
-                &lineage,
-                Some(tip),
-                winner.successor().unwrap().unwrap(),
-            ),
-        ];
-        for replica in [&a, &c] {
-            replica.receive_tip_statements(&rival).await.unwrap();
-            finalizes_without_waiting(&lineage, replica).await;
-            assert_eq!(
-                replica
-                    .compaction_status(lineage.domain)
-                    .await
-                    .unwrap()
-                    .finalized,
-                Some(winner.id().unwrap()),
-                "the rival wins and is finalized"
-            );
-        }
-        let sealed_on_a = sealed_transactions(&a.replayed_positions().await.unwrap());
-        assert_eq!(
-            sealed_on_a,
-            sealed_transactions(&c.replayed_positions().await.unwrap()),
-            "the rival's cut does not depend on where an earlier, losing cut moved a frame"
-        );
-        assert_eq!(
-            sealed_on_a.len(),
-            1,
-            "only a's transaction is sealed; the edit follows the insert it reaches through b's record"
-        );
-        return;
+    let lineage = Lineage::pinned(175);
+    let dir = Scratch::new().await;
+    let [a_key, b_key, c_key] = [172, 173, 174].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    insert(&b, "row", "from b").await;
+    insert_with_tag(&a, "shared").await;
+    receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    let from_b = frames_by(&lineage, (&b, &b_key), (&c, &c_key)).await;
+    let insert_frame = from_b
+        .iter()
+        .min_by_key(|frame| sequence_of(frame))
+        .unwrap()
+        .clone();
+    let record = from_b
+        .iter()
+        .find(|frame| frame.operation_ref().unwrap().header.backlink == Some(hash(&insert_frame)))
+        .expect("b's outcome record in the items log backlinks its insert")
+        .clone();
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    for status in c.receive_all(from_b.clone()).await {
+        status.unwrap();
     }
-    unreachable!("a rival with a lower id")
+    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='row'").await;
+    let from_c = frames_by(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    let edit = from_c
+        .iter()
+        .max_by_key(|frame| sequence_of(frame))
+        .unwrap();
+    assert!(
+        edit.operation_ref()
+            .unwrap()
+            .header
+            .previous
+            .contains(&hash(&record)),
+        "the edit names b's outcome record"
+    );
+    for status in a
+        .receive_all(from_b.iter().chain(&from_c).cloned().collect())
+        .await
+    {
+        status.unwrap();
+    }
+
+    let full = a.seal_frontier(lineage.domain, false).await.unwrap();
+    let through_insert = full
+        .iter()
+        .cloned()
+        .map(|mut mark| {
+            if mark.author == writer_of(&b_key) {
+                mark.sequence = sequence_of(&insert_frame);
+            }
+            mark
+        })
+        .collect();
+    let without_b = full
+        .iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .cloned()
+        .collect();
+    let tip = a.followed_tip().await;
+    let first = sign_seal(&lineage, tip, through_insert);
+    let winner = sign_seal(&lineage, tip, without_b);
+    assert!(
+        winner.id().unwrap() < first.id().unwrap(),
+        "the pinned keys give the seal without b the lower id, so it wins the tip"
+    );
+    publish_seal(&lineage, &a, first.clone()).await;
+    finalizes_without_waiting(&lineage, &a).await;
+    assert_eq!(
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(first.id().unwrap())
+    );
+    let rival = [
+        TipStatement::Seal(winner.clone()),
+        super::super::compaction::bookmark(
+            &lineage,
+            Some(tip),
+            winner.successor().unwrap().unwrap(),
+        ),
+    ];
+    for replica in [&a, &c] {
+        replica.receive_tip_statements(&rival).await.unwrap();
+        finalizes_without_waiting(&lineage, replica).await;
+        assert_eq!(
+            replica
+                .compaction_status(lineage.domain)
+                .await
+                .unwrap()
+                .finalized,
+            Some(winner.id().unwrap()),
+            "the rival wins and is finalized"
+        );
+    }
+    let sealed_on_a = sealed_transactions(&a.replayed_positions().await.unwrap());
+    assert_eq!(
+        sealed_on_a,
+        sealed_transactions(&c.replayed_positions().await.unwrap()),
+        "the rival's cut does not depend on where an earlier, losing cut moved a frame"
+    );
+    assert_eq!(
+        sealed_on_a.len(),
+        1,
+        "only a's transaction is sealed; the edit follows the insert it reaches through b's record"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1009,6 +1003,70 @@ async fn a_replica_missing_an_old_key_finalizes_an_edit_that_reaches_no_unreadab
             .unwrap()
             .values()
             .all(|(_, sealed)| *sealed)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_replica_missing_the_key_of_a_frame_its_seal_reorders_waits_instead_of_failing() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (b_key, c_key) = (PrivateKey::new(), PrivateKey::new());
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    let items_scope = lineage.scope("items");
+    let first = KeyMaterial::new(items_scope, 1, [40; 32]);
+    let second = KeyMaterial::new(items_scope, 2, [60; 32]);
+    insert(&b, "old", "under the first key").await;
+    for replica in [&b, &c] {
+        replica.install_key_epoch(second.clone()).await.unwrap();
+    }
+    insert(&b, "new", "under the second key").await;
+    receive(&lineage, (&b, &b_key), (&c, &c_key)).await;
+    super::super::generations::write(&c, "UPDATE items SET title='edited' WHERE key='new'").await;
+
+    let frontier = c
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    let sealed = publish_seal(
+        &lineage,
+        &c,
+        sign_seal(&lineage, c.followed_tip().await, frontier),
+    )
+    .await;
+    c.logout().await;
+    c.install_key(second).await.unwrap();
+    c.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+
+    let status = c.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(
+        status.waiting.as_deref(),
+        Some(crate::replica::KEY_WAITS),
+        "status reports the key the seal's reordering needs"
+    );
+    c.finalize_path(lineage.domain).await.unwrap();
+    let status = c.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(status.waiting.as_deref(), Some(crate::replica::KEY_WAITS));
+    assert_eq!(status.finalized, None);
+
+    c.install_key_epoch(first).await.unwrap();
+    finalizes_without_waiting(&lineage, &c).await;
+    assert_eq!(
+        c.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(sealed.id().unwrap())
+    );
+    assert!(
+        c.replayed_positions()
+            .await
+            .unwrap()
+            .values()
+            .all(|(_, sealed)| !*sealed),
+        "the edit follows b's left-out inserts after the seal"
     );
 }
 

@@ -549,7 +549,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(Some(wait));
         }
         Ok(self
-            .unreadable_cut_wait(domain, seal, scopes)
+            .cut_wait(domain, seal, scopes)
             .await?
             .map(FinalizationWait::peer))
     }
@@ -871,6 +871,29 @@ fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> O
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn seal_depth(&self, domain: Scope, seal: &SignedSeal) -> Result<i64, Error> {
+        if let Some(depth) = self
+            .finalized_depth(domain, seal.id().map_err(credential)?)
+            .await?
+        {
+            return Ok(depth);
+        }
+        match collect_rows(
+            self.conn
+                .query(
+                    "SELECT COALESCE(MAX(depth),0)+1 FROM secure_finalized WHERE domain=?",
+                    [encode(&domain)?],
+                )
+                .await?,
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+        {
+            Some([SqlValue::Integer(depth)]) => Ok(*depth),
+            _ => Err(Error::Corrupt("finalized depth".into())),
+        }
+    }
     async fn finalize_seal_impl(
         &mut self,
         domain: Scope,
@@ -905,27 +928,7 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Err(Error::Rejected(UNREADABLE_LEFT_OUT.into()));
         };
-        let depth = match self
-            .finalized_depth(domain, seal.id().map_err(credential)?)
-            .await?
-        {
-            Some(depth) => depth,
-            None => match collect_rows(
-                self.conn
-                    .query(
-                        "SELECT COALESCE(MAX(depth),0)+1 FROM secure_finalized WHERE domain=?",
-                        [encode(&domain)?],
-                    )
-                    .await?,
-            )
-            .await?
-            .first()
-            .map(Vec::as_slice)
-            {
-                Some([SqlValue::Integer(depth)]) => *depth,
-                _ => return Err(Error::Corrupt("finalized depth".into())),
-            },
-        };
+        let depth = self.seal_depth(domain, seal).await?;
         let changed: Vec<&SealChange> = changes.iter().filter(|change| change.changed).collect();
         let restored: Vec<&SealChange> = changed
             .iter()

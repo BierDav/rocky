@@ -22,14 +22,13 @@ serde_json = "1"
 chacha20poly1305 = "=0.10.1"
 # X25519 for sealing renewed keys to a device.
 curve25519-dalek = "=5.1.0"
-rand = "=0.8.8"
 sha2 = "0.11"
 # The root key's 24-word backup phrase (BIP 39, English).
 bip39 = { version = "=3.0.0", default-features = false }
 # Erases root and identity secrets held for one use.
 zeroize = "1.9"
 
-# Browsers supply randomness through `crypto.getRandomValues`.
+# Enable browser entropy for p2panda-core 0.5.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 

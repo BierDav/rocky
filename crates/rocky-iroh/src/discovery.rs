@@ -9,7 +9,6 @@ use iroh::{
     address_lookup::{PkarrError, PkarrRelayClient},
 };
 use iroh_dns::pkarr::SignedPacket;
-use rand::RngCore;
 use rocky_core::{
     commitment,
     net::{BoxFuture, Discovery, Failure, Found, LOCAL_PATH, PathState, TOPIC_PATH},
@@ -71,7 +70,7 @@ fn cipher(label: &str, topic: &[u8; 32]) -> ChaCha20Poly1305 {
 }
 fn seal(cipher: &ChaCha20Poly1305, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut nonce = [0; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::fill(&mut nonce);
     let sealed = cipher
         .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad })
         .map_err(|_| "sealing failed")?;
@@ -268,7 +267,7 @@ fn relay_client(_: &Endpoint, relay: &url::Url) -> Result<PkarrRelayClient, Fail
 
 fn rendezvous_jitter() -> Duration {
     let bound = u64::try_from(RENDEZVOUS_JITTER.as_millis()).unwrap_or(u64::MAX);
-    Duration::from_millis(rand::thread_rng().next_u64() % bound)
+    Duration::from_millis(rand::random::<u64>() % bound)
 }
 
 fn now() -> u64 {

@@ -1,5 +1,5 @@
 use super::*;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rocky_core::Commitment;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -468,14 +468,14 @@ async fn random_transaction(f: &Fixture, author: &Author, rng: &mut StdRng, hand
         held.iter()
             .any(|row| row[0] == text(list) && row[1] == text(key))
     };
-    let list = ["A", "B"][rng.gen_range(0..2)];
-    let key = format!("k{}", rng.gen_range(0..4));
-    match rng.gen_range(0..6) {
+    let list = ["A", "B"][rng.random_range(0..2)];
+    let key = format!("k{}", rng.random_range(0..4));
+    match rng.random_range(0..6) {
         0 | 1 if !has(list, &key) => {
             let other = if list == "A" { "B" } else { "A" };
-            let mut rows = vec![(list, key.as_str(), rng.gen_range(1..10))];
-            if rng.gen_bool(0.4) && !has(other, &key) {
-                rows.push((other, key.as_str(), rng.gen_range(1..10)));
+            let mut rows = vec![(list, key.as_str(), rng.random_range(1..10))];
+            if rng.random_bool(0.4) && !has(other, &key) {
+                rows.push((other, key.as_str(), rng.random_range(1..10)));
             }
             author.create(f, &rows, handle).await;
         }
@@ -485,7 +485,7 @@ async fn random_transaction(f: &Fixture, author: &Author, rng: &mut StdRng, hand
                     f,
                     &[(
                         "UPDATE items SET amount=amount+? WHERE key=?",
-                        vec![SqlValue::Integer(rng.gen_range(1..5)), text(&key)],
+                        vec![SqlValue::Integer(rng.random_range(1..5)), text(&key)],
                     )],
                     handle,
                 )
@@ -498,7 +498,7 @@ async fn random_transaction(f: &Fixture, author: &Author, rng: &mut StdRng, hand
                     &[(
                         "UPDATE items SET amount=? WHERE list=? AND key=?",
                         vec![
-                            SqlValue::Integer(rng.gen_range(0..100)),
+                            SqlValue::Integer(rng.random_range(0..100)),
                             text(list),
                             text(&key),
                         ],
@@ -572,11 +572,11 @@ async fn seeded(seed: u64) {
     let mut group_of = BTreeMap::new();
     let mut groups_held_by_author: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); authors.len()];
     for transaction in 0..32u8 {
-        let at = rng.gen_range(0..authors.len());
-        let from: Vec<bool> = (0..authors.len()).map(|_| rng.gen_bool(0.5)).collect();
+        let at = rng.random_range(0..authors.len());
+        let from: Vec<bool> = (0..authors.len()).map(|_| rng.random_bool(0.5)).collect();
         let mut incoming = Vec::new();
         for index in 0..groups.len() {
-            if groups[index].author != at && from[groups[index].author] && rng.gen_bool(0.7) {
+            if groups[index].author != at && from[groups[index].author] && rng.random_bool(0.7) {
                 with_dependencies(
                     index,
                     &groups,
@@ -611,16 +611,16 @@ async fn seeded(seed: u64) {
 
     let mut shuffled = frames.clone();
     for index in (1..shuffled.len()).rev() {
-        shuffled.swap(index, rng.gen_range(0..=index));
+        shuffled.swap(index, rng.random_range(0..=index));
     }
     let mut packets = Vec::new();
     while !shuffled.is_empty() {
-        let size = rng.gen_range(1..=8).min(shuffled.len());
+        let size = rng.random_range(1..=8).min(shuffled.len());
         packets.push(shuffled.drain(..size).collect::<Vec<_>>());
     }
     for fault in [
-        Fault::Restart(rng.gen_range(0..packets.len())),
-        Fault::Retransmit(rng.gen_range(0..packets.len())),
+        Fault::Restart(rng.random_range(0..packets.len())),
+        Fault::Retransmit(rng.random_range(0..packets.len())),
     ] {
         let path = root.path().join(format!("receiver-{fault:?}.sqlite"));
         deliver(&f, &path, &packets, fault, &expected).await;

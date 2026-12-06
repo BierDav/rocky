@@ -9,8 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
-use closed_cut::Behind;
-#[cfg(test)]
+use closed_cut::Reading;
 pub(crate) use closed_cut::UNREADABLE_LEFT_OUT;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
@@ -524,18 +523,30 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(Some(wait));
         }
-        if let Some(reason) = self
-            .seal_coverage_waits_with_unverified(
-                domain,
-                seal,
-                previous,
-                scopes,
-                None,
-                credential_time,
-            )
+        self.seal_coverage_waits_with_unverified(
+            domain,
+            seal,
+            previous,
+            scopes,
+            None,
+            credential_time,
+        )
+        .await
+        .map(|wait| wait.map(FinalizationWait::peer))
+    }
+    async fn finalization_wait(
+        &self,
+        domain: Scope,
+        seal: &SignedSeal,
+        previous: Option<&SignedSeal>,
+        scopes: &[(ResourceScope, Option<i64>)],
+        credential_time: u64,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        if let Some(wait) = self
+            .seal_waits(domain, seal, previous, scopes, credential_time)
             .await?
         {
-            return Ok(Some(FinalizationWait::peer(reason)));
+            return Ok(Some(wait));
         }
         Ok(self
             .unreadable_cut_wait(domain, seal, scopes)
@@ -675,6 +686,7 @@ impl<A: RowApplication> Inner<A> {
         seal: &SignedSeal,
         scopes: &[(ResourceScope, i64)],
         indexed: bool,
+        reading: &mut Reading,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
         let mut changes = Vec::new();
@@ -690,8 +702,9 @@ impl<A: RowApplication> Inner<A> {
                 replayed: self.replayed_scope(*scope),
             };
             if indexed {
-                (change.through, change.excluded) =
-                    self.indexed_seal_cut(*scope, *id, bound, seal).await?;
+                (change.through, change.excluded) = self
+                    .indexed_seal_cut(*scope, *id, bound, seal, reading)
+                    .await?;
             } else {
                 let records = collect_rows(
                 self.conn
@@ -702,7 +715,6 @@ impl<A: RowApplication> Inner<A> {
                     .await?,
             )
             .await?;
-                let mut behind = Behind::default();
                 for record in records {
                     let [
                         SqlValue::Integer(position),
@@ -720,31 +732,28 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    let depends = self.depends_on(&mut behind, &header).await?;
-                    if !depends
-                        && self.visible_frame(
-                            graph,
-                            e.tip,
-                            author,
-                            e.author_sequence,
-                            seal.statement.tip,
-                        )?
-                    {
+                    if self.visible_frame(
+                        graph,
+                        e.tip,
+                        author,
+                        e.author_sequence,
+                        seal.statement.tip,
+                    )? {
                         change.through = *position;
                     } else {
-                        let left = checkpoint::hash_of(hash)?;
-                        if depends {
-                            behind.holding.insert(left);
-                        } else {
-                            behind.left_out.insert(left);
-                        }
                         change.excluded.insert(*position, hash.clone());
                     }
+                }
+                if self
+                    .exclude_dependents(*id, bound, &mut change.excluded, reading)
+                    .await?
+                {
+                    change.through = self.last_included(*id, bound, &change.excluded).await?;
                 }
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(&mut changes).await?;
+        self.keep_transactions_whole(&mut changes, reading).await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
             if !change.changed && !change.replayed {
@@ -890,9 +899,12 @@ impl<A: RowApplication> Inner<A> {
                 self.clear_checkpoints(*scope, id).await?;
             }
         }
-        let changes = self
-            .seal_changes(domain, seal, &materialized, incremental)
-            .await?;
+        let Some(changes) = self
+            .settled_seal_changes(domain, seal, &materialized, incremental)
+            .await?
+        else {
+            return Err(Error::Rejected(UNREADABLE_LEFT_OUT.into()));
+        };
         let depth = match self
             .finalized_depth(domain, seal.id().map_err(credential)?)
             .await?
@@ -1202,7 +1214,7 @@ impl<A: RowApplication> Inner<A> {
                         .map_err(credential)?
                         .clone();
                     if let Some(wait) = self
-                        .seal_waits(domain, &seal, None, &unverified, credential_time)
+                        .finalization_wait(domain, &seal, None, &unverified, credential_time)
                         .await?
                     {
                         return Ok((count, Some(wait.reason)));
@@ -1227,7 +1239,7 @@ impl<A: RowApplication> Inner<A> {
                 .cloned();
             let scopes = self.readiness_scopes_at(domain, credential_time).await?;
             if let Some(wait) = self
-                .seal_waits(domain, &seal, previous.as_ref(), &scopes, credential_time)
+                .finalization_wait(domain, &seal, previous.as_ref(), &scopes, credential_time)
                 .await?
             {
                 return Ok((count, Some(wait.reason)));
@@ -1285,7 +1297,7 @@ impl<A: RowApplication> Inner<A> {
                     .and_then(|index| path.get(index))
                     .cloned();
                 let scopes = self.readiness_scopes(domain).await?;
-                self.seal_waits(domain, seal, previous.as_ref(), &scopes, now()?)
+                self.finalization_wait(domain, seal, previous.as_ref(), &scopes, now()?)
                     .await?
             }
             None => {
@@ -1296,7 +1308,7 @@ impl<A: RowApplication> Inner<A> {
                             .graph_for(domain)?
                             .seal_by_id(last.seal)
                             .map_err(credential)?;
-                        self.seal_waits(domain, seal, None, &unverified, now()?)
+                        self.finalization_wait(domain, seal, None, &unverified, now()?)
                             .await?
                     }
                     _ => None,

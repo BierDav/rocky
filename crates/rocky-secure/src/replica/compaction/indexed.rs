@@ -50,7 +50,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         seal: &SignedSeal,
-    ) -> Result<(i64, Vec<(i64, Vec<u8>)>), Error> {
+    ) -> Result<(i64, BTreeMap<i64, Vec<u8>>), Error> {
         let last = collect_rows(
             self.conn
                 .query(
@@ -64,7 +64,7 @@ impl<A: RowApplication> Inner<A> {
             return Err(Error::Corrupt("applied scope positions".into()));
         };
         if *last <= bound {
-            return Ok((bound, Vec::new()));
+            return Ok((bound, BTreeMap::new()));
         }
         let graph = self.graph_for(scope.domain)?;
         let blob = encode(&scope)?;
@@ -120,18 +120,11 @@ impl<A: RowApplication> Inner<A> {
                 excluded.insert(*position, hash.clone());
             }
         }
-        let latest = collect_rows(self.conn.query("SELECT position FROM secure_applied WHERE scope=? AND position>? ORDER BY position DESC LIMIT ?", [id, bound, i64::try_from(excluded.len()).map_err(|_| Error::Corrupt("excluded position count".into()))?.saturating_add(1)]).await?).await?;
-        let mut through = bound;
-        for row in latest {
-            let [SqlValue::Integer(position)] = row.as_slice() else {
-                return Err(Error::Corrupt("seal included position".into()));
-            };
-            if !excluded.contains_key(position) {
-                through = *position;
-                break;
-            }
+        let mut through = self.last_included(id, bound, &excluded).await?;
+        if self.exclude_dependents(id, through, &mut excluded).await? {
+            through = self.last_included(id, bound, &excluded).await?;
         }
-        Ok((through, excluded.into_iter().collect()))
+        Ok((through, excluded))
     }
 }
 

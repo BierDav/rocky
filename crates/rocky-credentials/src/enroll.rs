@@ -40,6 +40,20 @@ pub(crate) fn open(key: Commitment, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>
         .map_err(|_| denied("the message was not sealed for this device"))
 }
 
+#[cfg(test)]
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn sealed_enrollment_keeps_its_persisted_bytes() {
+    let _entropy = rocky_platform::entropy::simulation::seed(43);
+    let golden = [
+        0x88, 0xef, 0x4f, 0xeb, 0x90, 0xec, 0x69, 0xba, 0x4b, 0x03, 0x60, 0x2e, 0x70, 0xa3, 0x73,
+        0xa1, 0x54, 0xc1, 0xc2, 0x59, 0x55, 0x7c, 0xbf, 0xeb, 0xbe, 0x9c, 0xa7, 0x4a, 0xec, 0x2b,
+        0xc4, 0x8b, 0xe1, 0x74, 0x71, 0xa9, 0xc9, 0x30, 0xe8, 0xeb, 0xb2, 0x27,
+    ];
+    let plaintext = b"golden payload";
+    assert_eq!(seal([11; 32], b"enrollment", plaintext).unwrap(), golden);
+    assert_eq!(open([11; 32], b"enrollment", &golden).unwrap(), plaintext);
+}
+
 pub struct Exchange([u8; 32]);
 impl Exchange {
     pub fn new() -> (Self, [u8; 32]) {

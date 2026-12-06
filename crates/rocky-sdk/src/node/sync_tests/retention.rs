@@ -434,6 +434,48 @@ async fn an_invitation_expiring_before_its_redemption_records_the_joiner_leaves_
         .await
 }
 
+const INTERRUPTED_REDEMPTION_SECONDS: u64 = 10;
+
+#[tokio::test]
+async fn recovery_relieves_history_once_a_redemption_left_by_an_interrupted_enrollment_expires()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _wall_clock_follows_tokio_time = rocky_platform::entropy::simulation::seed(93);
+            tokio::time::pause();
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            only.follow_main().await?;
+            write_then_cap_history(&only, |budgeted| budgeted * 2).await?;
+            only.invite(&crate::Invite::new(crate::Access::Full))
+                .await?;
+            let redeemer = (
+                PrivateKey::new().public_key(),
+                PrivateKey::new().public_key(),
+            );
+            let expires = crate::enrollment::now()? + INTERRUPTED_REDEMPTION_SECONDS;
+            edit_open_invitations(&only, |pending| {
+                pending["redeemed"] = serde_json::to_value(redeemer)?;
+                pending["expires"] = expires.into();
+                Ok(())
+            })
+            .await?;
+            assert!(only.only_device().await?.is_none());
+            let recovery = tokio::task::spawn_local(only.clone().drive_recovery());
+            tokio::time::sleep(Duration::from_secs(INTERRUPTED_REDEMPTION_SECONDS + 5)).await;
+            recovery.abort();
+            let usage = only.replica.retention_usage().await?;
+            assert!(
+                usage.budgeted_bytes * 2 < usage.hard_bytes,
+                "recovery relieves the history once the interrupted redemption expires: {usage:?}"
+            );
+            only.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 async fn link_another_device(
     node: &Node,
     identity: &dyn crate::IdentityProvider,

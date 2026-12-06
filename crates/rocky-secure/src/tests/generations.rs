@@ -504,7 +504,12 @@ impl Lineage {
             })
             .collect()
     }
-    fn grants_of(&self, generation: u32, tables: Option<&[&str]>) -> Vec<ResourceGrant> {
+    fn grants_of(
+        &self,
+        generation: u32,
+        tables: Option<&[&str]>,
+        writable: Option<&[&str]>,
+    ) -> Vec<ResourceGrant> {
         let schema = self.schema(generation);
         schema
             .tables
@@ -517,17 +522,20 @@ impl Lineage {
                     .iter()
                     .map(|column| schema.field_id(table, column))
                     .collect();
-                grant(
-                    self.scope(&table.sql_name),
+                let rights: &[Right] = if writable
+                    .is_none_or(|writable| writable.contains(&table.sql_name.as_str()))
+                {
                     &[
                         Right::Read,
                         Right::Insert,
                         Right::Update,
                         Right::Delete,
                         Right::Custody,
-                    ],
-                    &fields,
-                )
+                    ]
+                } else {
+                    &[Right::Read, Right::Custody]
+                };
+                grant(self.scope(&table.sql_name), rights, &fields)
             })
             .collect()
     }
@@ -595,11 +603,27 @@ impl Lineage {
         let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
         self.certified_until(
             3,
-            &PrivateKey::from_bytes(&user),
-            node,
+            (&PrivateKey::from_bytes(&user), node),
             Some(self.domain),
             None,
             expires,
+            None,
+        )
+    }
+    pub(super) fn credentials_writing(
+        &self,
+        generation: u32,
+        node: &PrivateKey,
+        writable: &[&str],
+    ) -> CredentialChain {
+        let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
+        self.certified_until(
+            generation,
+            (&PrivateKey::from_bytes(&user), node),
+            None,
+            None,
+            None,
+            Some(writable),
         )
     }
     fn certified_for(
@@ -610,16 +634,16 @@ impl Lineage {
         trusted: Option<rocky_core::Scope>,
         tables: Option<&[&str]>,
     ) -> CredentialChain {
-        self.certified_until(generation, user, node, trusted, tables, None)
+        self.certified_until(generation, (user, node), trusted, tables, None, None)
     }
     fn certified_until(
         &self,
         generation: u32,
-        user: &PrivateKey,
-        node: &PrivateKey,
+        (user, node): (&PrivateKey, &PrivateKey),
         trusted: Option<rocky_core::Scope>,
         tables: Option<&[&str]>,
         until: Option<u64>,
+        writable: Option<&[&str]>,
     ) -> CredentialChain {
         let (not_before, expires) = crate::tests::lifetime();
         let expires = until.unwrap_or(expires);
@@ -627,7 +651,7 @@ impl Lineage {
             subject,
             kind,
             grants: if kind != PrincipalKind::Node {
-                self.grants_of(generation, tables)
+                self.grants_of(generation, tables, writable)
             } else {
                 Vec::new()
             },

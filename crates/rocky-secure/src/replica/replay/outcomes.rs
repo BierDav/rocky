@@ -292,7 +292,11 @@ impl<A: RowApplication> Inner<A> {
                         .iter()
                         .any(|right| grant.rights.contains(right))
             });
-            if writes && self.holds(scope).await? && !self.own_pending(scope, node).await? {
+            if writes
+                && self.can_author_log(scope)
+                && self.holds(scope).await?
+                && !self.own_pending(scope, node).await?
+            {
                 logs.push((scope, id));
             }
         }

@@ -354,8 +354,8 @@ impl<A: RowApplication> Inner<A> {
             usize::try_from(frame.stored_bytes()?).map_err(|_| denied("stored frame size"))?,
         )
         .await?;
-        self.keep_chain(frame.chain()?).await?;
         self.no_frames_intake(&operation.header).await?;
+        self.keep_chain(frame.chain()?).await?;
         let inserted = TransactionStore(self.conn.clone())
             .insert_applied_operation(&frame, &scope)
             .await?;

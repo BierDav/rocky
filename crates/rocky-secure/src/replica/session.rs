@@ -140,10 +140,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         inner.lose_keys(|key| !grants.iter().any(|grant| readable_grant(grant, key.scope)));
         inner.forget_unreadable_by_credentials().await?;
-        if inner.settle_owed_outcomes().await? {
-            inner = flush_guard(inner, &self.inner).await?;
-            inner.publish_revision().await?;
-        }
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
     pub async fn logout(&self) {

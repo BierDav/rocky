@@ -1853,7 +1853,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(error);
         }
         inner.publish_revision().await?;
-        drop(flush_guard(inner, &self.inner).await?);
+        let inner = flush_guard(inner, &self.inner).await?;
+        drop(self.settle_owed(inner).await?);
         Ok(new.len())
     }
     pub async fn tip_statements(
@@ -1982,7 +1983,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .ok_or_else(|| denied("bookmark does not exist"))?;
         inner.require_held_start(scope, target).await?;
         inner.follow_target(scope, name, target).await?;
-        drop(flush_guard(inner, &self.inner).await?);
+        let inner = flush_guard(inner, &self.inner).await?;
+        drop(self.settle_owed(inner).await?);
         Ok(target)
     }
     pub async fn enroll_line_node(
@@ -2080,6 +2082,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.select_line(scope, target).await?;
             }
         }
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -2091,6 +2094,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             credentials: node.credentials,
             key: node.key,
         });
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
     pub async fn register_line_node(&self, node: LineNode) -> Result<(), Error> {
@@ -2195,7 +2199,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.line_nodes.insert(bound_root, selected.clone());
         inner.node_author = Some(selected);
         inner.line_node_failure = None;
-        flush_guard(inner, &self.inner).await.map(|_| ())
+        let inner = flush_guard(inner, &self.inner).await?;
+        drop(self.settle_owed(inner).await?);
+        Ok(())
     }
     pub async fn own_chain(
         &self,

@@ -58,9 +58,14 @@ impl<A: RowApplication> Inner<A> {
         result: Result<T, Error>,
     ) -> Option<Result<T, Error>> {
         self.move_authority_if_committed(result.is_ok());
+        let signed = self
+            .signed_since_commit
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         if result.is_err() {
             self.invalidate_context();
             self.invalidate_held_refresh();
+        } else if signed {
+            self.frames.send_replace(());
         }
         match result {
             Err(error) if retryable(&error) => {

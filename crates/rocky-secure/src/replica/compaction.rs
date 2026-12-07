@@ -1410,6 +1410,7 @@ impl<A: RowApplication> Inner<A> {
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
         for (scope, id) in self.domain_scopes(domain).await? {
+            self.forget_owed_outcomes_replayed_in(id).await?;
             if self.replayed_scope(scope) {
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(
@@ -2402,7 +2403,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if report.pruned > 0 {
             inner.reclaim_free_pages().await;
         }
-        inner.settle_owed_outcomes().await?;
+        inner = self.settle_owed(inner).await?;
         let finalized = inner.finalized(domain).await?;
         report.finalized = finalized.last().map(|known| known.seal);
         report.compacted = finalized
@@ -2423,7 +2424,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
         inner.finalize_ready(domain, credential_time).await?;
-        inner.settle_owed_outcomes().await?;
+        inner = self.settle_owed(inner).await?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await
     }
@@ -2435,11 +2436,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let (finalized, _) = inner
             .finalize_at_most(domain, ARRIVED_SEALS_PER_PASS, credential_time)
             .await?;
-        let published = inner.settle_owed_outcomes().await?;
-        if finalized > 0 || published {
+        if finalized > 0 {
             inner = flush_guard(inner, &self.inner).await?;
             inner.publish_revision().await?;
         }
+        drop(self.settle_owed(inner).await?);
         Ok(finalized)
     }
     pub async fn needs_base_at(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {

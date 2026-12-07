@@ -313,7 +313,11 @@ async fn an_open_transaction_behind_a_compacted_seal_still_publishes_its_outcome
     let bundle = item_and_tag(&a).await;
     {
         let inner = a.inner.lock(crate::replica::Class::Background).await;
-        for table in ["secure_outcomes", "secure_outcome_members"] {
+        for table in [
+            "secure_outcomes",
+            "secure_outcome_members",
+            "secure_own_outcomes",
+        ] {
             inner
                 .conn
                 .execute(&format!("DELETE FROM {table}"), ())

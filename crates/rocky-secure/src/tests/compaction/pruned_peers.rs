@@ -1702,7 +1702,7 @@ async fn open_repairs_the_ledger_an_earlier_version_folded_while_the_base_waited
         "open rebuilds the waiting ledger from its history"
     );
     a.flush().await.unwrap();
-    a.maintain().await;
+    a.maintain().await.unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
     assert!(
         rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))
@@ -1858,7 +1858,7 @@ async fn a_restored_scope_reopens_after(stale: Stale) {
     let scope = lineage.scope("items");
     let path = dir.path().join("a.db");
     a.flush().await.unwrap();
-    a.maintain().await;
+    a.maintain().await.unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
     assert!(
         rebootstrap(&lineage, (&a, &keys[0]), (&b, &keys[1]))

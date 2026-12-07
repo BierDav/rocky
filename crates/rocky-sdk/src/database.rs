@@ -1186,7 +1186,9 @@ async fn drain_migration_work(
     scope: rocky_core::Scope,
 ) -> Result<(), Failure> {
     replica.flush().await?;
-    replica.maintain().await;
+    if let Err(error) = replica.maintain().await {
+        tracing::warn!(%error, "maintenance before the migration drain failed");
+    }
     replica.finalize_path(scope).await?;
     Ok(())
 }
@@ -1696,8 +1698,12 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
     let mut revisions = replica.observe_revision();
     revisions.mark_changed();
     let mut retry = crate::scheduling::Retry::default();
+    let mut owed = crate::scheduling::Retry::default();
     'settle: loop {
-        let deadline = retry.deadline();
+        let deadline = [retry.deadline(), owed.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         let triggered_by_change = tokio::select! {
             changed = revisions.changed() => {
                 if changed.is_err() {
@@ -1730,19 +1736,35 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
                 }
             }
         }
-        match replica.flush().await {
-            Ok(_) if replica.maintain().await => match replica.owes_outcomes().await {
-                Ok(false) => retry.reset(),
-                Ok(true) => retry.failed(),
-                Err(error) => {
-                    tracing::warn!(%error, "owed outcome check failed; maintenance retries");
-                    retry.failed();
-                }
-            },
-            Ok(_) => retry.soon(),
+        let maintained = match replica.flush().await {
+            Ok(_) => replica.maintain().await,
             Err(error) => {
                 tracing::warn!(%error, "background flush failed; maintenance remains queued");
                 retry.failed();
+                owed.wake();
+                continue;
+            }
+        };
+        match maintained {
+            Ok(true) => {
+                retry.reset();
+                match replica.owes_outcomes().await {
+                    Ok(false) => owed.reset(),
+                    Ok(true) => owed.failed(),
+                    Err(error) => {
+                        tracing::warn!(%error, "owed outcome check failed; maintenance retries");
+                        owed.failed();
+                    }
+                }
+            }
+            Ok(false) => {
+                retry.soon();
+                owed.wake();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "background maintenance failed; it retries with backoff");
+                retry.failed();
+                owed.wake();
             }
         }
     }

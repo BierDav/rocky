@@ -791,10 +791,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     [operations.len() as i64, bytes],
                 )
                 .await?;
-            inner
-                .conn
-                .execute("DELETE FROM secure_row_records WHERE scope=?", [blob.clone()])
-                .await?;
+            for table in ["secure_row_records", "secure_own_outcomes"] {
+                inner
+                    .conn
+                    .execute(format!("DELETE FROM {table} WHERE scope=?"), [blob.clone()])
+                    .await?;
+            }
             if let Some(id) = id {
                 for table in [
                     "secure_checkpoint_base",

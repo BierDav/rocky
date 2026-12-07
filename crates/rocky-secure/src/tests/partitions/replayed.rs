@@ -6,7 +6,11 @@ mod convergence;
 
 async fn lose_outcome_records(replica: &EncryptedReplica<TypedRows>) {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
-    for table in ["secure_outcomes", "secure_outcome_members"] {
+    for table in [
+        "secure_outcomes",
+        "secure_outcome_members",
+        "secure_own_outcomes",
+    ] {
         inner
             .conn
             .execute(&format!("DELETE FROM {table}"), ())

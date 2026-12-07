@@ -16,8 +16,8 @@ qualification = ["rocky-storage/qualification"]
 # reader opens, a checkpoint table changed under the next page export, a
 # node author dropped as if its line signer could not continue, and a line
 # signer selected without registration, outcome signatures withheld as if a
-# gate refused them, and a count of finished maintenance passes; adds API,
-# changes no default.
+# gate refused them, owed-outcome settles that fail, and a count of finished
+# maintenance passes; adds API, changes no default.
 test-support = ["rocky-storage/test-support"]
 
 [dependencies]

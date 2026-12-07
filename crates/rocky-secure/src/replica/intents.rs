@@ -202,10 +202,14 @@ impl<A: RowApplication> Inner<A> {
         record: &rocky_core::replay::OutcomeRecord,
     ) -> Result<EncryptedFrame, Error> {
         let names_only_its_own_log = Vec::new();
-        self.author_log_frame(log, time, names_only_its_own_log, |_, _| {
-            RowPayload::outcome_record(record.clone())
-        })
-        .await
+        let frame = self
+            .author_log_frame(log, time, names_only_its_own_log, |_, _| {
+                RowPayload::outcome_record(record.clone())
+            })
+            .await?;
+        self.record_own_outcome(super::replay::outcomes::OwnFrame::Signed, &frame, record)
+            .await?;
+        Ok(frame)
     }
 
     async fn author_log_frame(

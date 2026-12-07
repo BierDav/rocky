@@ -24,7 +24,7 @@ const OUTCOME_RECORDS: [&str; 5] = [
     "secure_outcome_divergence",
 ];
 
-const WRITTEN_SCOPE_RECORDS: [&str; 11] = [
+const WRITTEN_SCOPE_RECORDS: [&str; 12] = [
     "secure_identity_partitions",
     "secure_identity_ledger",
     "secure_identity_summary",
@@ -36,6 +36,7 @@ const WRITTEN_SCOPE_RECORDS: [&str; 11] = [
     "secure_move_rows",
     "secure_own_logs",
     "secure_own_outcomes",
+    "secure_outcome_expected",
 ];
 
 const SCOPE_STATE_KEYED_TABLES: &str = "SELECT m.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.type='table' AND m.name GLOB 'secure_*' AND c.name='scope' AND c.type='INTEGER' ORDER BY m.name";

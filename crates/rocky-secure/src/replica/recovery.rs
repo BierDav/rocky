@@ -43,6 +43,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
             inner.retry_rederive(domain).await?;
         }
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
     pub async fn holds_revoked_frames(&self, scope: ResourceScope) -> Result<bool, Error> {

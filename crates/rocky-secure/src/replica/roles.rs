@@ -354,15 +354,6 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         self.verify_chain(credentials, peer, now()?)
     }
-    pub(crate) async fn record_frontier(
-        &mut self,
-        peer: PublicKey,
-        credentials: &CredentialChain,
-        frontier: &ScopeFrontier,
-    ) -> Result<(), Error> {
-        self.record_frontiers(peer, credentials, std::slice::from_ref(frontier))
-            .await
-    }
     pub(crate) async fn record_frontiers(
         &mut self,
         peer: PublicKey,
@@ -907,7 +898,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if !cleared {
             return Ok(());
         }
-        inner.publish_revision().await
+        inner.publish_revision().await?;
+        drop(self.settle_owed(inner).await?);
+        Ok(())
     }
     pub async fn subscriptions(&self) -> Result<BTreeSet<ResourceScope>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -991,8 +984,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         credentials: &CredentialChain,
         frontier: &ScopeFrontier,
     ) -> Result<(), Error> {
+        self.acknowledge_frontiers(peer, credentials, std::slice::from_ref(frontier))
+            .await
+    }
+    pub(crate) async fn acknowledge_frontiers(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        frontiers: &[ScopeFrontier],
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.record_frontier(peer, credentials, frontier).await?;
+        inner.record_frontiers(peer, credentials, frontiers).await?;
         drop(self.settle_owed(inner).await?);
         Ok(())
     }

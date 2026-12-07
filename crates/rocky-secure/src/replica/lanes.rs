@@ -672,7 +672,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         transaction!(@keeping_frontier_cache inner, |inner| {
             inner.confirm_scopes(scopes).await
-        })
+        })?;
+        drop(self.settle_owed(inner).await?);
+        Ok(())
     }
     pub async fn lane_alerts(&self) -> Result<LaneAlerts, Error> {
         self.inner

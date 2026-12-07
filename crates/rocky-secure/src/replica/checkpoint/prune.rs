@@ -59,6 +59,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             report.pruned += step.pruned;
             report.blocked = step.blocked;
             if !step.more {
+                drop(self.settle_owed(inner).await?);
                 return Ok(report);
             }
         }

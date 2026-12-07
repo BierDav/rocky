@@ -101,10 +101,7 @@ impl NativeSession {
                     .map(|(_, state)| state.frontier.clone())
                     .collect();
                 replica
-                    .inner
-                    .lock(crate::replica::Class::Background)
-                    .await
-                    .record_frontiers(self.peer, &self.credentials, &remote)
+                    .acknowledge_frontiers(self.peer, &self.credentials, &remote)
                     .await?;
                 for (local, state) in held {
                     let needs_rows = local != &state.frontier

@@ -168,7 +168,7 @@ impl<A: RowApplication> Inner<A> {
                 .forget_pruned_replayed(scope, id, covered_outcomes.as_ref())
                 .await?;
             step.more |= forgotten == STEP_OPERATIONS;
-            inner.forget_carried_expectations().await?;
+            inner.forget_settled_expectations().await?;
             inner.forget_handles(STEP_OPERATIONS).await?;
             inner.fault(Stage::Prune)?;
             Ok(step)

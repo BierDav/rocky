@@ -409,6 +409,7 @@ impl<A: RowApplication> Inner<A> {
                         [hash.clone()],
                     )
                     .await?;
+                self.retain_unsettled_expectations(txn).await?;
                 self.conn
                     .execute("DELETE FROM secure_replayed WHERE hash=?", [hash.clone()])
                     .await?;

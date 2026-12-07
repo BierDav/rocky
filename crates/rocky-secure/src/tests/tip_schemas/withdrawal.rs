@@ -247,6 +247,48 @@ async fn withdrawing_a_stage_discards_the_rows_written_under_it() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn withdrawing_a_stage_does_not_sign_the_sources_outcome_records_again() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let replica = opened(&lineage, NARROWING, &dir, &key).await;
+    let sql = session(&replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    for (insert, values) in [
+        (
+            "INSERT INTO items(key,title) VALUES(?,?)",
+            vec![text("a"), text("written at the source")],
+        ),
+        (
+            "INSERT INTO tags(key,label) VALUES(?,?)",
+            vec![text("a tag"), text("beside it")],
+        ),
+    ] {
+        super::generations::identity_insert(&sql, insert, values)
+            .await
+            .unwrap();
+    }
+    sql.run("COMMIT", vec![]).await.unwrap();
+    drop(sql);
+    let frames = stored(&replica, "SELECT hash FROM secure_operations ORDER BY hash").await;
+    let publication = switched_to_stage(&lineage, NARROWING, &replica, &key).await;
+    insert(&replica, "b", "written under the stage").await;
+    withdraw(&lineage, NARROWING, &replica, &key, publication)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&replica, "SELECT hash FROM secure_operations ORDER BY hash").await,
+        frames,
+        "the source's own frames still carry their outcome records, so none is signed again"
+    );
+    assert!(
+        stored(&replica, "SELECT 1 FROM secure_outcome_owed")
+            .await
+            .is_empty()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn withdrawing_a_stage_whose_rows_break_a_restored_reference_restores_the_source() {
     let mut lineage = linked();
     lineage.unlinked_at = Some(NARROWING.staged);

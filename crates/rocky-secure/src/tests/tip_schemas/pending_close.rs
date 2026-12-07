@@ -2018,7 +2018,7 @@ async fn outcome_rows(replica: &Replica, table: &str) -> Vec<Vec<u8>> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     crate::storage::rows(
         &inner.conn,
-        &format!("SELECT scope FROM {table} ORDER BY scope"),
+        &format!("SELECT DISTINCT scope FROM {table} ORDER BY scope"),
     )
     .await
     .unwrap()
@@ -2172,6 +2172,74 @@ async fn a_failing_owed_outcome_settle_fails_maintenance_until_a_later_pass_clea
     );
     assert_eq!(owed(&a).await, 0);
     assert!(record_of(&a, &a_key, transaction).await.is_some());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_recovered_settle_clears_its_error_beside_an_older_domain_failure() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::new()).await;
+    a.withhold_outcome_signatures(true).await;
+    insert_with_tag(&a, "shared").await;
+    {
+        let mut inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner.maintenance_backoff = Some((u64::MAX, 1));
+        inner.maintenance_error = Some("an earlier domain failure".into());
+    }
+    a.fail_outcome_settles(true).await;
+    assert!(a.maintain().await.is_err());
+    a.fail_outcome_settles(false).await;
+    a.withhold_outcome_signatures(false).await;
+    assert!(a.maintain().await.unwrap());
+    assert_eq!(
+        a.checkpoint_status(lineage.scope("items"))
+            .await
+            .unwrap()
+            .maintenance_error
+            .as_deref(),
+        Some("an earlier domain failure"),
+        "the settle's own error clears; the domain's error stays until its maintenance succeeds"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_new_line_node_owes_a_record_that_only_the_previous_node_carries() {
+    let SignedOnlyIntoItems {
+        lineage,
+        a: (a, a_key),
+        b: (_, b_key),
+        ..
+    } = a_record_signed_into_items_while_a_restoration_holds_tags_back().await;
+    let line = PrivateKey::new();
+    let user = PrivateKey::from_bytes(&rocky_core::commitment(
+        "lineage.user",
+        a_key.public_key().as_bytes(),
+    ));
+    a.select_line_node_unchecked(crate::LineNode {
+        credentials: lineage.certified(2, &user, &line),
+        key: line,
+    })
+    .await
+    .unwrap();
+    let frontier = a
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    let seal = publish_seal(
+        &lineage,
+        &a,
+        sign_seal(&lineage, a.followed_tip().await, frontier),
+    )
+    .await;
+    finalizes(&lineage, &a, &seal).await;
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "the seal restores the applied record, which only the previous node's tags log carries"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -2435,4 +2503,89 @@ async fn latest_frame_of(
         .max_by_key(|(_, sequence)| *sequence)
         .unwrap()
         .0
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn revoking_the_admin_of_a_compacted_seal_forgets_the_outcomes_owed_on_its_fork() {
+    use rocky_credentials::{
+        Authority, ChainLink, CredentialChain, DatabaseContext, Revocation, RevocationMode,
+        RevocationSet, SignedRevocation, Signer,
+    };
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a_key = PrivateKey::new();
+    let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
+    follow_main(&lineage, &a).await;
+    a.withhold_outcome_signatures(true).await;
+    insert_with_tag(&a, "owed").await;
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["items", "tags"])
+    );
+    let admin = PrivateKey::new();
+    let chain = CredentialChain(vec![
+        Authority::owner(lineage.publisher())
+            .issue_trusted(admin.public_key(), lineage.domain, crate::now().unwrap())
+            .unwrap(),
+    ]);
+    let node_chain = chain.clone().certify(&admin, &admin).unwrap();
+    let genesis = a.followed_tip().await;
+    let seal = SignedSeal::endorse_linked(
+        sign_seal(
+            &lineage,
+            genesis,
+            a.seal_frontier(lineage.domain, false).await.unwrap(),
+        )
+        .statement,
+        Signer::node(&admin, &node_chain).unwrap(),
+        &chain,
+        Some(ChainLink::first(admin.public_key())),
+    )
+    .unwrap();
+    a.receive_tip_statements(&[TipStatement::Seal(seal.clone())])
+        .await
+        .unwrap();
+    finalizes(&lineage, &a, &seal).await;
+    assert_eq!(
+        a.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(seal.id().unwrap())
+    );
+    assert_eq!(
+        a.followed_tip().await,
+        genesis,
+        "main never moved past the seal"
+    );
+    let revoked = RevocationSet::try_from(vec![
+        SignedRevocation::sign_in(
+            Revocation {
+                app: lineage.domain.app,
+                issuer: lineage.publisher().public_key(),
+                time: crate::now().unwrap(),
+                mode: RevocationMode::Compromised,
+                nodes: Default::default(),
+                identities: [admin.public_key()].into(),
+                capabilities: Default::default(),
+                cut: Vec::new(),
+            },
+            lineage.publisher(),
+            &CredentialChain::default(),
+            DatabaseContext {
+                publisher: lineage.publisher().public_key(),
+                scope: lineage.domain,
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    a.learn_revocations(&revoked).await.unwrap();
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM secure_compaction_lost").await,
+        1,
+        "the revoked admin's compacted seal leaves the path"
+    );
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "the records owed on the lost fork are forgotten with it"
+    );
 }

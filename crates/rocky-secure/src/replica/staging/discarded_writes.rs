@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::replica) const FRAME_RECORDS: [&str; 12] = [
+pub(in crate::replica) const FRAME_RECORDS: [&str; 13] = [
     "secure_migration_frames",
     "secure_publication_frames",
     "secure_publication_unsent",
@@ -13,6 +13,7 @@ pub(in crate::replica) const FRAME_RECORDS: [&str; 12] = [
     "secure_ack",
     "secure_applied",
     "secure_operations",
+    "secure_own_outcomes",
 ];
 
 const OUTCOME_RECORDS: [&str; 5] = [
@@ -53,19 +54,6 @@ impl<A: RowApplication> Inner<A> {
         let logs = self.forget_written_frames(&written).await?;
         self.forget_outcomes(&transactions).await?;
         for ((scope, author), first) in logs {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_own_outcomes WHERE scope=? AND author=? AND sequence>=?",
-                    bindings(vec![
-                        SqlValue::Blob(encode(&scope)?),
-                        SqlValue::Blob(author.as_bytes().to_vec()),
-                        SqlValue::Integer(
-                            i64::try_from(first.sequence)
-                                .map_err(|_| Error::Corrupt("log sequence".into()))?,
-                        ),
-                    ]),
-                )
-                .await?;
             if let Some(id) = self.find_scope_id(scope).await? {
                 self.rewind_log(id, author, first).await?;
             }

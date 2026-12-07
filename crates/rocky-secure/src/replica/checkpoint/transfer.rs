@@ -2952,6 +2952,7 @@ impl<A: RowApplication> Inner<A> {
                     self.keep_covered(id, hash, &statement.outcomes).await?;
                     for sql in [
                         "DELETE FROM secure_operations WHERE hash=?",
+                        "DELETE FROM secure_own_outcomes WHERE hash=?",
                         "DELETE FROM secure_outbox WHERE hash=?",
                         "DELETE FROM secure_unoffered WHERE hash=?",
                         "DELETE FROM secure_ack WHERE hash=?",

@@ -549,6 +549,91 @@ async fn a_disagreeing_outcome_record_is_refused_as_divergence_naming_both_engin
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_refused_own_record_is_not_taken_as_what_the_log_carries() {
+    let root = rocky_platform::fs::Scratch::new().await;
+    let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
+    let (w, x) = (PrivateKey::new(), PrivateKey::new());
+    let open = |name: &'static str, node: &PrivateKey| {
+        let (f, root, node) = (&f, &root, node.clone());
+        async move {
+            let replica = f
+                .open(&root.path().join(name), node.clone(), f.grant(None, &all()))
+                .await;
+            f.key(&replica, "A", [1; 32]).await;
+            f.key(&replica, "B", [2; 32]).await;
+            replica
+        }
+    };
+    let (writer, forger) = (open("w.sqlite", &w).await, open("x.sqlite", &x).await);
+    let both = insert(&f, &writer, &["A", "B"], &[("A", "a", 1), ("B", "b", 1)], 1).await;
+    for status in forger.receive_all(both.clone()).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    let member = both
+        .iter()
+        .find(|frame| frame.scope().unwrap() == f.scope("A"))
+        .unwrap();
+    let txn = transaction(member, [1; 32], &f);
+    forger
+        .forge_outcome_for_test(txn, &[f.scope("A"), f.scope("B")], |record| {
+            record.dropped = Some(DropReason::Constraint);
+            record.engine = "forged engine".into();
+        })
+        .await
+        .unwrap();
+    let [honest, forged] = records(&f, &forger, &x, "A").await.try_into().unwrap();
+    let [authored] = records(&f, &writer, &w, "A").await.try_into().unwrap();
+
+    let restored = open("restored.sqlite", &x).await;
+    restored.withhold_outcome_signatures(true).await;
+    let (reporter, credentials) = {
+        let inner = writer.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner.config.node.public_key(),
+            inner.config.credentials.clone(),
+        )
+    };
+    for scope in ["A", "B"] {
+        restored
+            .acknowledge_frontier(
+                reporter,
+                &credentials,
+                &forger.frontier(f.scope(scope)).await.unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    for status in restored.receive_all(both).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    for record in [authored, honest] {
+        assert_eq!(
+            restored.receive(record).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+    }
+    assert_eq!(
+        restored.receive(forged).await.unwrap(),
+        ReceiveStatus::Rejected
+    );
+    let inner = restored.inner.lock(crate::replica::Class::Background).await;
+    let carried: Vec<rocky_core::replay::OutcomeRecord> =
+        crate::storage::rows(&inner.conn, "SELECT record FROM secure_own_outcomes")
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| match row.as_slice() {
+                [SqlValue::Blob(record)] => crate::decode(record).unwrap(),
+                other => panic!("own outcome {other:?}"),
+            })
+            .collect();
+    assert!(
+        carried.iter().all(|record| record.dropped.is_none()),
+        "the device's refused frame does not count as what its log carries: {carried:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_record_replayed_after_another_seal_is_not_compared_for_divergence() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::build_class(false, PrivateKey::new(), "replayed");

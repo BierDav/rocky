@@ -4,7 +4,9 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
 const OWED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_owed(txn BLOB NOT NULL,scope BLOB NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
-const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
+const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(hash BLOB PRIMARY KEY NOT NULL,txn BLOB NOT NULL,scope BLOB NOT NULL,record BLOB NOT NULL) WITHOUT ROWID";
+const OWN_OUTCOMES_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS secure_own_outcomes_txn ON secure_own_outcomes(txn,scope)";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
 pub(in crate::replica) const SCHEMA: &[&str] = &[
@@ -12,6 +14,7 @@ pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOME_MEMBERS_TABLE,
     OWED_OUTCOMES_TABLE,
     OWN_OUTCOMES_TABLE,
+    OWN_OUTCOMES_INDEX,
     OUTCOME_DIVERGENCE_TABLE,
 ];
 
@@ -29,38 +32,6 @@ fn engine() -> String {
         env!("CARGO_PKG_VERSION"),
         sqlite::engine()
     )
-}
-
-#[derive(Clone, Copy)]
-enum Ledger {
-    Carried,
-    Owed,
-}
-
-impl Ledger {
-    fn by_transaction(self) -> &'static str {
-        match self {
-            Self::Carried => "SELECT scope,record FROM secure_own_outcomes WHERE txn=?",
-            Self::Owed => "SELECT scope,record FROM secure_outcome_owed WHERE txn=?",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::replica) enum OwnFrame {
-    Signed,
-    Applied,
-}
-
-impl OwnFrame {
-    fn upsert(self) -> &'static str {
-        match self {
-            Self::Signed => "INSERT OR REPLACE INTO secure_own_outcomes VALUES(?1,?2,?3,?4,?5)",
-            Self::Applied => {
-                "INSERT INTO secure_own_outcomes VALUES(?1,?2,?3,?4,?5) ON CONFLICT(txn,scope) DO UPDATE SET sequence=excluded.sequence,record=excluded.record WHERE excluded.author=secure_own_outcomes.author AND excluded.sequence>secure_own_outcomes.sequence"
-            }
-        }
-    }
 }
 
 struct ReplayPosition {
@@ -344,8 +315,8 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
-        let logged = self.outcomes_by_scope(Ledger::Carried, transaction).await?;
-        let pending = self.outcomes_by_scope(Ledger::Owed, transaction).await?;
+        let logged = self.carried_outcomes(transaction).await?;
+        let pending = self.owed_outcomes(transaction).await?;
         let mut owes = Vec::new();
         let mut settled = Vec::new();
         for scope in logs {
@@ -391,28 +362,33 @@ impl<A: RowApplication> Inner<A> {
 
     pub(in crate::replica) async fn record_own_outcome(
         &self,
-        own: OwnFrame,
         frame: &EncryptedFrame,
         record: &OutcomeRecord,
     ) -> Result<(), Error> {
-        let header = &frame.operation_ref()?.header;
-        let scope = encode(&header.extensions.scope)?;
-        let sequence = i64::try_from(header.extensions.author_sequence)
-            .map_err(|_| Error::Corrupt("outcome sequence".into()))?;
+        let operation = frame.operation_ref()?;
         self.conn
             .execute(
-                own.upsert(),
-                bindings(vec![
-                    SqlValue::Blob(record.transaction.to_vec()),
-                    SqlValue::Blob(scope.clone()),
-                    SqlValue::Blob(header.public_key.as_bytes().to_vec()),
-                    SqlValue::Integer(sequence),
-                    SqlValue::Blob(encode(record)?),
-                ]),
+                "INSERT OR IGNORE INTO secure_own_outcomes VALUES(?,?,?,?)",
+                [
+                    operation.hash.as_bytes().to_vec(),
+                    record.transaction.to_vec(),
+                    encode(&operation.header.extensions.scope)?,
+                    encode(record)?,
+                ],
             )
             .await?;
+        Ok(())
+    }
+
+    async fn carry_own_outcome(
+        &self,
+        frame: &EncryptedFrame,
+        record: &OutcomeRecord,
+    ) -> Result<(), Error> {
+        self.record_own_outcome(frame, record).await?;
+        let scope = encode(&frame.operation_ref()?.header.extensions.scope)?;
         let carried = self
-            .outcomes_by_scope(Ledger::Owed, record.transaction)
+            .owed_outcomes(record.transaction)
             .await?
             .get(&scope)
             .is_some_and(|owed| same_outcome(owed, record));
@@ -460,25 +436,44 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn outcomes_by_scope(
+    async fn owed_outcomes(
         &self,
-        ledger: Ledger,
         transaction: Commitment,
     ) -> Result<BTreeMap<Vec<u8>, OutcomeRecord>, Error> {
-        let mut records = BTreeMap::new();
-        for row in collect_rows(
-            self.conn
-                .query(ledger.by_transaction(), [transaction.to_vec()])
-                .await?,
+        scoped_records(
+            collect_rows(
+                self.conn
+                    .query(
+                        "SELECT scope,record FROM secure_outcome_owed WHERE txn=?",
+                        [transaction.to_vec()],
+                    )
+                    .await?,
+            )
+            .await?,
         )
-        .await?
-        {
-            let [SqlValue::Blob(scope), SqlValue::Blob(record)] = row.as_slice() else {
-                return Err(Error::Corrupt("outcome by scope".into()));
-            };
-            records.insert(scope.clone(), decode(record)?);
-        }
-        Ok(records)
+    }
+
+    async fn carried_outcomes(
+        &self,
+        transaction: Commitment,
+    ) -> Result<BTreeMap<Vec<u8>, OutcomeRecord>, Error> {
+        let Some(author) = self.node_author.as_ref() else {
+            return Ok(BTreeMap::new());
+        };
+        scoped_records(
+            collect_rows(
+                self.conn
+                    .query(
+                        "SELECT c.scope,c.record FROM secure_own_outcomes c JOIN secure_operations o ON o.hash=c.hash WHERE c.txn=? AND o.author=? AND o.status='applied' ORDER BY c.scope,o.sequence",
+                        [
+                            transaction.to_vec(),
+                            author.key.public_key().as_bytes().to_vec(),
+                        ],
+                    )
+                    .await?,
+            )
+            .await?,
+        )
     }
 
     async fn may_author_outcome(
@@ -664,18 +659,17 @@ impl<A: RowApplication> Inner<A> {
         let header = &frame.operation_ref()?.header;
         let publisher = header.public_key;
         let sequence = header.extensions.author_sequence;
-        if self
+        let own = self
             .node_author
             .as_ref()
-            .is_some_and(|author| author.key.public_key() == publisher)
-        {
-            self.record_own_outcome(OwnFrame::Applied, frame, record)
-                .await?;
-        }
+            .is_some_and(|author| author.key.public_key() == publisher);
         let stored = self.outcome_records(record.transaction).await?;
         if stored.iter().any(|(stored, at, _)| {
             stored.as_slice() == publisher.as_bytes() && *at as u64 >= sequence
         }) {
+            if own {
+                self.carry_own_outcome(frame, record).await?;
+            }
             return Ok(Ok(()));
         }
         if let Some((.., other)) = stored.iter().find(|(stored, _, other)| {
@@ -705,6 +699,9 @@ impl<A: RowApplication> Inner<A> {
                 "divergent outcome records for one transaction: {} and {}",
                 other.engine, record.engine
             )));
+        }
+        if own {
+            self.carry_own_outcome(frame, record).await?;
         }
         self.store_outcome(publisher.as_bytes(), sequence, record)
             .await?;
@@ -957,6 +954,17 @@ impl<A: RowApplication> Inner<A> {
             .signed_since_commit
             .load(std::sync::atomic::Ordering::Relaxed))
     }
+}
+
+fn scoped_records(rows: Vec<Vec<SqlValue>>) -> Result<BTreeMap<Vec<u8>, OutcomeRecord>, Error> {
+    let mut records = BTreeMap::new();
+    for row in rows {
+        let [SqlValue::Blob(scope), SqlValue::Blob(record)] = row.as_slice() else {
+            return Err(Error::Corrupt("outcome by scope".into()));
+        };
+        records.insert(scope.clone(), decode(record)?);
+    }
+    Ok(records)
 }
 
 fn same_outcome(own: &OutcomeRecord, record: &OutcomeRecord) -> bool {

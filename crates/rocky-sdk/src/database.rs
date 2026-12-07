@@ -1750,10 +1750,13 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
                 retry.reset();
                 match replica.owes_outcomes().await {
                     Ok(false) => owed.reset(),
-                    Ok(true) => owed.failed(),
+                    Ok(true) if owed.ready() => owed.failed(),
+                    Ok(true) => {}
                     Err(error) => {
                         tracing::warn!(%error, "owed outcome check failed; maintenance retries");
-                        owed.failed();
+                        if owed.ready() {
+                            owed.failed();
+                        }
                     }
                 }
             }

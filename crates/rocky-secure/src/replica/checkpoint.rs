@@ -1954,7 +1954,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             pending: 0,
             pruned_prefix: vec![],
             retained_bytes: inner.retained().await?.1,
-            maintenance_error: inner.maintenance_error.clone(),
+            maintenance_error: inner
+                .maintenance_error
+                .clone()
+                .or_else(|| inner.settle_error.clone()),
         };
         let pending = collect_rows(
             inner

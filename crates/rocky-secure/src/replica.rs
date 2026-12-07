@@ -524,9 +524,10 @@ pub(super) struct Inner<A> {
     changes: u64,
     pub(super) wal_limits: (u64, u64),
     pub(super) limits: RetentionLimits,
-    maintenance_error: Option<String>,
+    pub(super) maintenance_error: Option<String>,
+    settle_error: Option<String>,
     maintenance: maintenance::Pass,
-    maintenance_backoff: Option<(u64, u32)>,
+    pub(super) maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
     pub(super) known_peers: admission::KnownPeers,
     checkpoint_exports: checkpoint::ExportLeases,
@@ -1268,6 +1269,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             file,
             limits: RetentionLimits::default(),
             maintenance_error: None,
+            settle_error: None,
             maintenance: Default::default(),
             maintenance_backoff: None,
             verified_at: BTreeMap::new(),
@@ -1850,13 +1852,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
                 return match self.settle_owed(inner).await {
                     Ok(mut inner) => {
-                        if inner.maintenance_backoff.is_none() {
-                            inner.maintenance_error = None;
-                        }
+                        inner.settle_error = None;
                         Ok(true)
                     }
                     Err(error) => {
-                        self.inner.lock(Class::Background).await.maintenance_error =
+                        self.inner.lock(Class::Background).await.settle_error =
                             Some(error.to_string());
                         Err(error)
                     }

@@ -90,7 +90,7 @@ impl<A: RowApplication> Inner<A> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    fn own_authors(&self) -> BTreeSet<PublicKey> {
+    pub(in crate::replica) fn own_authors(&self) -> BTreeSet<PublicKey> {
         let mut authors: BTreeSet<_> = self
             .line_nodes
             .values()

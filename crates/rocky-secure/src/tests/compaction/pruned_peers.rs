@@ -731,6 +731,40 @@ async fn a_newly_held_candidate_shows_in_the_next_read_of_its_scope() {
     assert!(unlisted(&read_blockers(a, "items").await));
 }
 
+async fn unlisted_clears_by(replica: &Replica) -> Vec<crate::ClearsBy> {
+    match session(replica)
+        .await
+        .run("SELECT key FROM items", vec![])
+        .await
+    {
+        Err(Error::Blocked(blockers)) => blockers
+            .into_iter()
+            .filter(|blocker| matches!(blocker.kind, crate::BlockerKind::UnlistedCheckpoint { .. }))
+            .map(|blocker| blocker.clears_by)
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_replica_that_stops_listing_checkpoints_reports_who_clears_its_unlisted_blocker_anew() {
+    let rivals = off_path_base(true).await;
+    let (lineage, a) = (&rivals.lineage, &rivals.a);
+    let signed = offered(&rivals.b, lineage, &rivals.keys[0], lineage.scope("items")).await;
+    a.set_lists_checkpoints(true).await;
+    assert_eq!(
+        a.unlisted_repair(&signed).await.unwrap(),
+        crate::replica::UnlistedRepair::AwaitsApproval
+    );
+    assert_eq!(unlisted_clears_by(a).await, [crate::ClearsBy::Application]);
+    a.set_lists_checkpoints(false).await;
+    assert_eq!(
+        unlisted_clears_by(a).await,
+        [crate::ClearsBy::AnyPeer],
+        "the next read sees that this replica no longer lists checkpoints"
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn held_candidates_past_the_limit_evict_the_earliest_arrival() {
     let joined = joiner_without_tags(false).await;

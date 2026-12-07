@@ -1235,14 +1235,18 @@ async fn tag_last(replica: &Replica, key: &str) {
 }
 
 async fn owed(replica: &Replica) -> i64 {
-    scalar(replica, "SELECT count(*) FROM secure_outcome_owed").await
+    scalar(
+        replica,
+        "SELECT count(*) FROM secure_outcome_owed WHERE signed=0",
+    )
+    .await
 }
 
 async fn stored_owed(replica: &Replica) -> Vec<Vec<u8>> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     crate::storage::rows(
         &inner.conn,
-        "SELECT scope FROM secure_outcome_owed ORDER BY scope",
+        "SELECT scope FROM secure_outcome_owed WHERE signed=0 ORDER BY scope",
     )
     .await
     .unwrap()
@@ -1263,7 +1267,7 @@ async fn owed_record(
         inner
             .conn
             .query(
-                "SELECT record FROM secure_outcome_owed WHERE txn=? LIMIT 1",
+                "SELECT record FROM secure_outcome_owed WHERE txn=? AND signed=0 LIMIT 1",
                 [transaction.to_vec()],
             )
             .await
@@ -1800,6 +1804,7 @@ async fn credentials_lapsing_during_compaction_keep_owed_outcomes_until_renewal(
         lineage,
         full: (a, a_key),
         seal,
+        transaction,
         ..
     } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
     let roomy = a.retention_limits().await;
@@ -1834,6 +1839,11 @@ async fn credentials_lapsing_during_compaction_keep_owed_outcomes_until_renewal(
     );
     renewed.unwrap();
     assert_eq!(after_renewal, 0, "renewed credentials publish what a owed");
+    assert_eq!(
+        record_of(&a, &a_key, transaction).await.unwrap().dropped,
+        None,
+        "a signs the record the seal's reordering computed"
+    );
 }
 
 async fn own_log_end(replica: &Replica, key: &PrivateKey, scope: ResourceScope) -> (i64, Vec<u8>) {
@@ -1960,6 +1970,54 @@ async fn pruning_publishes_an_outcome_owed_since_history_filled() {
     assert_eq!(
         record_of(&a, &a_key, transaction).await.unwrap().dropped,
         None
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn replaying_a_scope_again_still_owes_the_record_signed_only_into_its_sibling() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    let applied = record_of(&a, &a_key, transaction).await.unwrap();
+    assert_eq!(applied.dropped, None);
+    let tags = lineage.scope("tags");
+    let end = own_log_end(&a, &a_key, tags).await;
+    guard_restoration(&a, tags, (end.0 + 1, vec![0x11; 32])).await;
+    receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    let dropped = record_of(&a, &a_key, transaction).await.unwrap();
+    assert!(
+        dropped.dropped.is_some(),
+        "b's earlier insert drops the transaction and items carries that record"
+    );
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["tags"]),
+        "the unfinished restoration holds back only the tags record"
+    );
+    a.drop_local_history_for_test(tags).await;
+    let returned = frames_by(&lineage, (&b, &a_key), (&a, &a_key)).await;
+    for status in a.receive_all(returned).await {
+        status.unwrap();
+    }
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["tags"]),
+        "replaying tags again still owes it the record items already carries"
+    );
+    assert_eq!(owed_record(&a, transaction).await, Some(dropped));
+    let before = own_log_end(&a, &a_key, tags).await;
+    guard_restoration(&a, tags, before.clone()).await;
+    a.restored(tags).await.unwrap();
+    assert_eq!(owed(&a).await, 0);
+    assert_eq!(
+        own_log_end(&a, &a_key, tags).await.0,
+        before.0 + 1,
+        "tags receives the record"
     );
 }
 

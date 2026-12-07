@@ -1396,9 +1396,7 @@ impl<A: RowApplication> Inner<A> {
                     ]),
                 )
                 .await?;
-            for (_, id) in self.domain_scopes(domain).await? {
-                self.forget_owed_outcomes_replayed_in(id).await?;
-            }
+            self.forget_owed_outcomes_in(domain).await?;
             return Ok(false);
         }
         self.conn
@@ -1412,8 +1410,8 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
+        self.forget_owed_outcomes_in(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
-            self.forget_owed_outcomes_replayed_in(id).await?;
             if self.replayed_scope(scope) {
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(

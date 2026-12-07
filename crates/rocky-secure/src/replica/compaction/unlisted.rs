@@ -368,7 +368,10 @@ impl<A: RowApplication> Inner<A> {
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn set_lists_checkpoints(&self, lists: bool) {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.unlisted.lists = lists;
+        if inner.unlisted.lists != lists {
+            inner.unlisted.lists = lists;
+            inner.readiness.invalidate();
+        }
     }
     pub async fn approve_checkpoint(&self, checkpoint: Commitment) -> Result<bool, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;

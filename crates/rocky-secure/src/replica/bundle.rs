@@ -373,7 +373,8 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .map(|index| (&authored[*index], *index as u16))
                 .collect();
-            self.publish_outcome(transaction, &held, None, time).await?;
+            self.publish_outcome(transaction, &held, None, time, true)
+                .await?;
         }
         self.injected_commit_fault()?;
         Ok(authored)

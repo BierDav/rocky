@@ -129,6 +129,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
                     inner.retry_rederive(domain).await?;
                 }
+                inner.settle_owed_outcomes().await?;
                 return Ok(());
             }
         }

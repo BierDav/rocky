@@ -288,6 +288,7 @@ impl<A: RowApplication> Inner<A> {
                     &held,
                     None,
                     time,
+                    true,
                 )
                 .await?;
             }

@@ -3,11 +3,13 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
+const OWED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_owed(txn BLOB NOT NULL,scope BLOB NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
 pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
     OUTCOME_MEMBERS_TABLE,
+    OWED_OUTCOMES_TABLE,
     OUTCOME_DIVERGENCE_TABLE,
 ];
 
@@ -179,7 +181,7 @@ impl<A: RowApplication> Inner<A> {
         )))
     }
 
-    async fn outcome_records(
+    pub(in crate::replica) async fn outcome_records(
         &self,
         transaction: Commitment,
     ) -> Result<Vec<(Vec<u8>, i64, OutcomeRecord)>, Error> {
@@ -261,6 +263,7 @@ impl<A: RowApplication> Inner<A> {
         held: &[(&EncryptedFrame, u16)],
         dropped: Option<DropReason>,
         time: u64,
+        now: bool,
     ) -> Result<(), Error> {
         let Some(node) = self
             .node_author
@@ -292,12 +295,8 @@ impl<A: RowApplication> Inner<A> {
                         .iter()
                         .any(|right| grant.rights.contains(right))
             });
-            if writes
-                && self.can_author_log(scope)
-                && self.holds(scope).await?
-                && !self.own_pending(scope, node).await?
-            {
-                logs.push((scope, id));
+            if writes && self.holds(scope).await? && !self.own_pending(scope, node).await? {
+                logs.push(scope);
             }
         }
         if logs.is_empty() {
@@ -312,19 +311,18 @@ impl<A: RowApplication> Inner<A> {
             replayed.push((member, self.prefix(id, &position).await?));
         }
         replayed.sort_by_key(|(member, _)| *member);
-        let unchanged =
-            self.outcome_records(transaction)
-                .await?
-                .iter()
-                .any(|(publisher, _, own)| {
-                    publisher.as_slice() == node.as_bytes()
-                        && own.dropped == dropped
-                        && own
-                            .replayed
-                            .iter()
-                            .map(|(member, _)| member)
-                            .eq(replayed.iter().map(|(member, _)| member))
-                });
+        let own = self.own_outcome(transaction, node).await?;
+        let unchanged = own.as_ref().is_some_and(|(_, own)| {
+            own.dropped == dropped
+                && match now {
+                    true => own
+                        .replayed
+                        .iter()
+                        .map(|(member, _)| member)
+                        .eq(replayed.iter().map(|(member, _)| member)),
+                    false => own.replayed == replayed,
+                }
+        });
         if unchanged {
             return Ok(());
         }
@@ -337,7 +335,136 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
-        self.sign_outcome(&record, &logs, node, time).await
+        record.check().map_err(denied)?;
+        let signed = own.map_or(0, |(sequence, _)| sequence);
+        self.store_outcome(node.as_bytes(), signed, &record).await?;
+        self.conn
+            .execute(
+                "DELETE FROM secure_outcome_owed WHERE txn=?",
+                [transaction.to_vec()],
+            )
+            .await?;
+        for scope in logs {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_outcome_owed VALUES(?,?)",
+                    [transaction.to_vec(), encode(&scope)?],
+                )
+                .await?;
+        }
+        if now {
+            self.publish_owed_outcomes(Some(transaction), time).await?;
+        }
+        Ok(())
+    }
+
+    async fn own_outcome(
+        &self,
+        transaction: Commitment,
+        node: PublicKey,
+    ) -> Result<Option<(u64, OutcomeRecord)>, Error> {
+        Ok(self
+            .outcome_records(transaction)
+            .await?
+            .into_iter()
+            .find(|(publisher, ..)| publisher.as_slice() == node.as_bytes())
+            .map(|(_, sequence, record)| (sequence as u64, record)))
+    }
+
+    pub(in crate::replica) async fn settle_owed_outcomes(&mut self) -> Result<bool, Error> {
+        if rows(&self.conn, "SELECT 1 FROM secure_outcome_owed LIMIT 1")
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let time = now()?;
+        transaction!(self, |inner| inner.publish_owed_outcomes(None, time).await)?;
+        Ok(true)
+    }
+
+    pub(in crate::replica) async fn publish_owed_outcomes(
+        &self,
+        only: Option<Commitment>,
+        time: u64,
+    ) -> Result<(), Error> {
+        let Some(node) = self
+            .node_author
+            .as_ref()
+            .map(|author| author.key.public_key())
+        else {
+            return Ok(());
+        };
+        let corrupt = || Error::Corrupt("owed outcome".into());
+        let owed =
+            match only {
+                Some(transaction) => collect_rows(
+                    self.conn
+                        .query(
+                            "SELECT txn,scope FROM secure_outcome_owed WHERE txn=? ORDER BY scope",
+                            [transaction.to_vec()],
+                        )
+                        .await?,
+                )
+                .await?,
+                None => {
+                    collect_rows(
+                        self.conn
+                            .query(
+                                "SELECT txn,scope FROM secure_outcome_owed ORDER BY txn,scope",
+                                (),
+                            )
+                            .await?,
+                    )
+                    .await?
+                }
+            };
+        for row in owed {
+            let [SqlValue::Blob(txn), SqlValue::Blob(scope)] = row.as_slice() else {
+                return Err(corrupt());
+            };
+            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+            let resource: ResourceScope = decode(scope)?;
+            let Some((_, record)) = self.own_outcome(transaction, node).await? else {
+                self.conn
+                    .execute("DELETE FROM secure_outcome_owed WHERE txn=?", [txn.clone()])
+                    .await?;
+                continue;
+            };
+            if self.own_pending(resource, node).await? {
+                continue;
+            }
+            let id = self.scope_id(resource).await?;
+            self.conn.execute("SAVEPOINT owed_outcome", ()).await?;
+            let signed = async {
+                let tip = self.author_tip(resource, id, node).await?;
+                self.author_outcome_frame((resource, tip), time, &record)
+                    .await
+            }
+            .await;
+            match signed {
+                Ok(frame) => {
+                    self.conn.execute("RELEASE owed_outcome", ()).await?;
+                    let sequence = frame.operation_ref()?.header.extensions.author_sequence;
+                    self.store_outcome(node.as_bytes(), sequence, &record)
+                        .await?;
+                    self.conn
+                        .execute(
+                            "DELETE FROM secure_outcome_owed WHERE txn=? AND scope=?",
+                            [txn.clone(), scope.clone()],
+                        )
+                        .await?;
+                }
+                Err(error) => {
+                    self.conn.execute("ROLLBACK TO owed_outcome", ()).await?;
+                    self.conn.execute("RELEASE owed_outcome", ()).await?;
+                    if !matches!(error.reason(), FailureReason::Denial | FailureReason::Quota) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {
@@ -352,6 +479,7 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .is_empty())
     }
+    #[cfg(test)]
     async fn sign_outcome(
         &self,
         record: &OutcomeRecord,
@@ -617,9 +745,9 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .map(|(frame, index)| (frame, *index))
                 .collect();
-            self.publish_outcome(transaction, &held, dropped, time)
+            self.publish_outcome(transaction, &held, dropped, time, true)
                 .await?;
         }
-        Ok(())
+        self.publish_owed_outcomes(None, time).await
     }
 }

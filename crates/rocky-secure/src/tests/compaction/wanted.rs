@@ -122,7 +122,7 @@ async fn sync_both(lineage: &Lineage, source: &Replica, target: &Replica, key: &
 async fn start(lineage: &Lineage, dir: &Scratch, key: &PrivateKey) -> Result<Replica, Error> {
     let replica = lineage.reopen(&dir.path().join("a.db"), key, 3, 3).await?;
     replica.flush().await?;
-    replica.maintain().await;
+    replica.maintain().await.unwrap();
     replica.finalize_path(lineage.domain).await?;
     Ok(replica)
 }

@@ -18,10 +18,10 @@ async fn failed_flush_keeps_sql_maintenance_queued_until_retry() {
         .unwrap();
     replica.fail_flushes(1).await;
     assert!(replica.flush().await.is_err());
-    assert!(!replica.maintain().await);
+    assert!(!replica.maintain().await.unwrap());
     assert!(replica.maintenance_queued(t.items).await);
     replica.flush().await.unwrap();
-    assert!(replica.maintain().await);
+    assert!(replica.maintain().await.unwrap());
     assert!(!replica.maintenance_queued(t.items).await);
 }
 
@@ -55,10 +55,10 @@ async fn commit_during_flush_keeps_current_state_out_of_maintenance() {
     resume.send(()).unwrap();
     write.unwrap();
     flush.await.unwrap();
-    assert!(!replica.maintain().await);
+    assert!(!replica.maintain().await.unwrap());
     assert!(replica.maintenance_queued(t.items).await);
     replica.flush().await.unwrap();
-    assert!(replica.maintain().await);
+    assert!(replica.maintain().await.unwrap());
     assert!(!replica.maintenance_queued(t.items).await);
     assert_eq!(
         select(&sql, "SELECT title FROM items").await,
@@ -168,7 +168,7 @@ async fn flushed_commit_defers_maintenance_until_driver_runs() {
         .await
         .unwrap();
     assert!(replica.maintenance_queued(t.items).await);
-    assert!(replica.maintain().await);
+    assert!(replica.maintain().await.unwrap());
     assert!(!replica.maintenance_queued(t.items).await);
 }
 
@@ -192,9 +192,9 @@ async fn failed_flushed_commit_retains_maintenance_for_driver_retry() {
             .is_err()
     );
     assert!(replica.maintenance_queued(t.items).await);
-    assert!(!replica.maintain().await);
+    assert!(!replica.maintain().await.unwrap());
     replica.flush().await.unwrap();
-    assert!(replica.maintain().await);
+    assert!(replica.maintain().await.unwrap());
     assert!(!replica.maintenance_queued(t.items).await);
     assert_eq!(
         select(&sql, "SELECT title FROM items").await,

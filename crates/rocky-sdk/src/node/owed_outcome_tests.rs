@@ -68,3 +68,42 @@ async fn background_maintenance_signs_an_owed_outcome_after_its_gate_clears_with
         })
         .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_owed_outcome_settle_backs_off_instead_of_retrying_every_second()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hosted = owner(&root.path().join("owner")).await?;
+            let node = hosted.node.upgrade().ok_or("the hosted node stopped")?;
+            node.replica.withhold_outcome_signatures(true).await;
+            node.replica.fail_outcome_settles(true).await;
+            let passes = node.replica.maintenance_passes().await;
+            hosted
+                .database
+                .write(async |tx| {
+                    tx.execute("INSERT INTO items(key) VALUES('shared')", vec![])
+                        .await?;
+                    tx.execute("INSERT INTO notes(key) VALUES('shared')", vec![])
+                        .await?;
+                    Ok::<(), crate::Error>(())
+                })
+                .await?;
+            until(async || Ok(node.replica.maintenance_passes().await > passes)).await?;
+            let failing_since = node.replica.maintenance_passes().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let retries = node.replica.maintenance_passes().await - failing_since;
+            assert!(
+                retries <= 6,
+                "a settle that keeps failing backs off from one second instead of retrying every second: {retries} retries in 30 s"
+            );
+            node.replica.fail_outcome_settles(false).await;
+            node.replica.withhold_outcome_signatures(false).await;
+            until(async || Ok(!node.replica.owes_outcomes().await?))
+                .await
+                .map_err(|_| "maintenance never recovered from the failing settle")?;
+            Ok(())
+        })
+        .await
+}

@@ -1235,18 +1235,14 @@ async fn tag_last(replica: &Replica, key: &str) {
 }
 
 async fn owed(replica: &Replica) -> i64 {
-    scalar(
-        replica,
-        "SELECT count(*) FROM secure_outcome_owed WHERE signed=0",
-    )
-    .await
+    scalar(replica, "SELECT count(*) FROM secure_outcome_owed").await
 }
 
 async fn stored_owed(replica: &Replica) -> Vec<Vec<u8>> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     crate::storage::rows(
         &inner.conn,
-        "SELECT scope FROM secure_outcome_owed WHERE signed=0 ORDER BY scope",
+        "SELECT scope FROM secure_outcome_owed ORDER BY scope",
     )
     .await
     .unwrap()
@@ -1267,7 +1263,7 @@ async fn owed_record(
         inner
             .conn
             .query(
-                "SELECT record FROM secure_outcome_owed WHERE txn=? AND signed=0 LIMIT 1",
+                "SELECT record FROM secure_outcome_owed WHERE txn=? LIMIT 1",
                 [transaction.to_vec()],
             )
             .await
@@ -1617,6 +1613,11 @@ async fn a_scope_with_the_devices_own_waiting_frame_stays_owed_while_that_frame_
         outcome(&restored, transaction).await,
         Some(TransactionOutcome::Dropped { .. })
     ));
+    assert_eq!(
+        stored_owed(&restored).await,
+        owed_scopes(&lineage, &["tags"]),
+        "items is signed with the drop; the scope with the device's own waiting frame stays owed"
+    );
     let frontier = restored
         .seal_frontier(lineage.domain, false)
         .await
@@ -1637,8 +1638,8 @@ async fn a_scope_with_the_devices_own_waiting_frame_stays_owed_while_that_frame_
     ));
     assert_eq!(
         stored_owed(&restored).await,
-        owed_scopes(&lineage, &["items", "tags"]),
-        "the scope with the device's own waiting frame is owed, not dropped from the record"
+        owed_scopes(&lineage, &["items"]),
+        "the seal restores the applied record, which a's tags frames already carry"
     );
     switch_to_tip(
         &lineage,
@@ -1647,11 +1648,7 @@ async fn a_scope_with_the_devices_own_waiting_frame_stays_owed_while_that_frame_
         seal.successor().unwrap().unwrap(),
     )
     .await;
-    assert_eq!(
-        stored_owed(&restored).await,
-        owed_scopes(&lineage, &["tags"]),
-        "items is signed; the waiting tag was left out of the seal, so signing tags would fork the device's log"
-    );
+    assert_eq!(owed(&restored).await, 0);
     assert_eq!(
         record_of(&restored, &a_key, transaction)
             .await
@@ -1973,8 +1970,16 @@ async fn pruning_publishes_an_outcome_owed_since_history_filled() {
     );
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn replaying_a_scope_again_still_owes_the_record_signed_only_into_its_sibling() {
+struct SignedOnlyIntoItems {
+    lineage: Lineage,
+    dir: Scratch,
+    a: (Replica, PrivateKey),
+    b: (Replica, PrivateKey),
+    transaction: Commitment,
+    dropped: rocky_core::replay::OutcomeRecord,
+}
+
+async fn a_record_signed_into_items_while_a_restoration_holds_tags_back() -> SignedOnlyIntoItems {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
@@ -1999,6 +2004,43 @@ async fn replaying_a_scope_again_still_owes_the_record_signed_only_into_its_sibl
         owed_scopes(&lineage, &["tags"]),
         "the unfinished restoration holds back only the tags record"
     );
+    SignedOnlyIntoItems {
+        lineage,
+        dir,
+        a: (a, a_key),
+        b: (b, b_key),
+        transaction,
+        dropped,
+    }
+}
+
+async fn outcome_rows(replica: &Replica, table: &str) -> Vec<Vec<u8>> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::rows(
+        &inner.conn,
+        &format!("SELECT scope FROM {table} ORDER BY scope"),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Blob(scope)] => scope.clone(),
+        other => panic!("outcome scope {other:?}"),
+    })
+    .collect()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn replaying_a_scope_again_still_owes_the_record_signed_only_into_its_sibling() {
+    let SignedOnlyIntoItems {
+        lineage,
+        a: (a, a_key),
+        b: (b, _),
+        transaction,
+        dropped,
+        ..
+    } = a_record_signed_into_items_while_a_restoration_holds_tags_back().await;
+    let tags = lineage.scope("tags");
     a.drop_local_history_for_test(tags).await;
     let returned = frames_by(&lineage, (&b, &a_key), (&a, &a_key)).await;
     for status in a.receive_all(returned).await {
@@ -2019,6 +2061,117 @@ async fn replaying_a_scope_again_still_owes_the_record_signed_only_into_its_sibl
         before.0 + 1,
         "tags receives the record"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_restored_device_owes_its_record_to_the_scope_its_own_older_frames_still_carry() {
+    let SignedOnlyIntoItems {
+        lineage,
+        dir,
+        a: (a, a_key),
+        b: (b, b_key),
+        transaction,
+        dropped,
+    } = a_record_signed_into_items_while_a_restoration_holds_tags_back().await;
+    let tags = lineage.scope("tags");
+    let carried = own_log_end(&a, &a_key, tags).await;
+    let restored = open(&lineage, &dir, "restored", &a_key).await;
+    acknowledge_own_log(&lineage, &b, &restored, &a).await;
+    receive(&lineage, (&a, &a_key), (&restored, &a_key)).await;
+    receive(&lineage, (&b, &b_key), (&restored, &a_key)).await;
+    assert_eq!(owed(&restored).await, 0);
+    assert_eq!(
+        own_log_end(&restored, &a_key, tags).await.0,
+        carried.0 + 1,
+        "a's tags frames carry only the applied record, so the restored device signs the dropped one there"
+    );
+    assert_eq!(
+        record_of(&restored, &a_key, transaction).await,
+        Some(dropped)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn revoking_a_scope_leaves_no_outcome_rows_for_its_signed_sibling() {
+    let SignedOnlyIntoItems {
+        lineage,
+        a: (a, a_key),
+        ..
+    } = a_record_signed_into_items_while_a_restoration_holds_tags_back().await;
+    a.renew_credentials(lineage.credentials_for_tables(2, &a_key, &["items"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM secure_outcome_owed").await,
+        0,
+        "the tags obligation goes with the scope and nothing is kept for items"
+    );
+    assert_eq!(
+        outcome_rows(&a, "secure_own_outcomes").await,
+        owed_scopes(&lineage, &["items"]),
+        "only the items log is still known to carry a's record"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn dropping_a_scopes_history_leaves_no_outcome_rows_for_its_signed_sibling() {
+    let SignedOnlyIntoItems {
+        lineage, a: (a, _), ..
+    } = a_record_signed_into_items_while_a_restoration_holds_tags_back().await;
+    a.drop_local_history_for_test(lineage.scope("tags")).await;
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM secure_outcome_owed").await,
+        0,
+        "clearing tags' replay state leaves no row behind for items"
+    );
+    assert_eq!(
+        outcome_rows(&a, "secure_own_outcomes").await,
+        owed_scopes(&lineage, &["items"])
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_failing_owed_outcome_settle_fails_maintenance_until_a_later_pass_clears_its_error() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a_key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    a.withhold_outcome_signatures(true).await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["items", "tags"])
+    );
+    let error = |replica: &Replica| {
+        let replica = replica.clone();
+        let items = lineage.scope("items");
+        async move {
+            replica
+                .checkpoint_status(items)
+                .await
+                .unwrap()
+                .maintenance_error
+        }
+    };
+    a.fail_outcome_settles(true).await;
+    let failed = a.maintain().await;
+    let reported = error(&a).await;
+    a.fail_outcome_settles(false).await;
+    a.withhold_outcome_signatures(false).await;
+    let settled = a.maintain().await;
+    assert!(
+        matches!(failed, Err(crate::Error::InjectedFailure)),
+        "a failed settle is an error, not a foreign commit still flushing: {failed:?}"
+    );
+    assert!(reported.is_some());
+    assert!(settled.unwrap());
+    assert_eq!(
+        error(&a).await,
+        None,
+        "a later successful settle clears the error"
+    );
+    assert_eq!(owed(&a).await, 0);
+    assert!(record_of(&a, &a_key, transaction).await.is_some());
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -2147,7 +2300,7 @@ async fn a_rival_that_wins_after_a_losing_seal_reordered_an_outcome(compact_the_
     .unwrap();
     assert_eq!(a.followed_tip().await, winner.successor().unwrap().unwrap());
     a.finalize_path(lineage.domain).await.unwrap();
-    a.maintain().await;
+    a.maintain().await.unwrap();
     assert_eq!(
         owed(&a).await,
         0,

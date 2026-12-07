@@ -41,7 +41,7 @@ impl HeldPrefix {
             insert(&replica, &format!("old{index}"), "old line").await;
         }
         replica.flush().await.unwrap();
-        assert!(replica.maintain().await);
+        assert!(replica.maintain().await.unwrap());
         let frames = crate::tests::stored_frames(
             &replica,
             "SELECT header,body FROM secure_operations ORDER BY sequence",

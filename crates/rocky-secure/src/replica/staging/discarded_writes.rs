@@ -15,14 +15,15 @@ pub(in crate::replica) const FRAME_RECORDS: [&str; 12] = [
     "secure_operations",
 ];
 
-const OUTCOME_RECORDS: [&str; 4] = [
+const OUTCOME_RECORDS: [&str; 5] = [
     "secure_outcomes",
     "secure_outcome_members",
     "secure_outcome_owed",
+    "secure_own_outcomes",
     "secure_outcome_divergence",
 ];
 
-const WRITTEN_SCOPE_RECORDS: [&str; 10] = [
+const WRITTEN_SCOPE_RECORDS: [&str; 11] = [
     "secure_identity_partitions",
     "secure_identity_ledger",
     "secure_identity_summary",
@@ -33,6 +34,7 @@ const WRITTEN_SCOPE_RECORDS: [&str; 10] = [
     "secure_log_ranges",
     "secure_move_rows",
     "secure_own_logs",
+    "secure_own_outcomes",
 ];
 
 const SCOPE_STATE_KEYED_TABLES: &str = "SELECT m.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.type='table' AND m.name GLOB 'secure_*' AND c.name='scope' AND c.type='INTEGER' ORDER BY m.name";
@@ -51,6 +53,19 @@ impl<A: RowApplication> Inner<A> {
         let logs = self.forget_written_frames(&written).await?;
         self.forget_outcomes(&transactions).await?;
         for ((scope, author), first) in logs {
+            self.conn
+                .execute(
+                    "DELETE FROM secure_own_outcomes WHERE scope=? AND author=? AND sequence>=?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&scope)?),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        SqlValue::Integer(
+                            i64::try_from(first.sequence)
+                                .map_err(|_| Error::Corrupt("log sequence".into()))?,
+                        ),
+                    ]),
+                )
+                .await?;
             if let Some(id) = self.find_scope_id(scope).await? {
                 self.rewind_log(id, author, first).await?;
             }

@@ -535,6 +535,8 @@ pub(super) struct Inner<A> {
     #[cfg(any(test, feature = "test-support"))]
     withheld_outcome_signatures: bool,
     #[cfg(any(test, feature = "test-support"))]
+    failing_outcome_settles: bool,
+    #[cfg(any(test, feature = "test-support"))]
     maintenance_passes: u64,
     #[cfg(test)]
     checkpoint_export_pause: Option<(
@@ -1276,6 +1278,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             #[cfg(any(test, feature = "test-support"))]
             withheld_outcome_signatures: false,
             #[cfg(any(test, feature = "test-support"))]
+            failing_outcome_settles: false,
+            #[cfg(any(test, feature = "test-support"))]
             maintenance_passes: 0,
             #[cfg(test)]
             checkpoint_export_pause: None,
@@ -1830,13 +1834,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         drop(self);
         passive.wait().await;
     }
-    pub async fn maintain(&self) -> bool {
+    pub async fn maintain(&self) -> Result<bool, Error> {
         loop {
             let mut inner = self.inner.lock(Class::Background).await;
             let foreign_commit_not_durable =
                 inner.flusher.durable() < inner.commit && inner.maintenance.commit != inner.commit;
             if foreign_commit_not_durable {
-                return false;
+                return Ok(false);
             }
             let Some(scope) = inner.deferred_maintenance.first().copied() else {
                 inner.checkpoint_if_due().await;
@@ -1845,11 +1849,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     inner.maintenance_passes += 1;
                 }
                 return match self.settle_owed(inner).await {
-                    Ok(_) => true,
+                    Ok(mut inner) => {
+                        if inner.maintenance_backoff.is_none() {
+                            inner.maintenance_error = None;
+                        }
+                        Ok(true)
+                    }
                     Err(error) => {
                         self.inner.lock(Class::Background).await.maintenance_error =
                             Some(error.to_string());
-                        false
+                        Err(error)
                     }
                 };
             };

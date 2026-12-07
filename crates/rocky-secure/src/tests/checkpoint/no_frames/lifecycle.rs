@@ -835,7 +835,7 @@ async fn a_pruned_replica_follows_another_bookmark_from_a_checkpoint_behind_its_
     );
     assert_eq!(b.missing_bookmark_start(domain, "dev").await.unwrap(), None);
     b.flush().await.unwrap();
-    b.maintain().await;
+    b.maintain().await.unwrap();
     b.finalize_path(domain).await.unwrap();
     assert_eq!(x.pulled_scopes().await, 2, "maintenance keeps it");
     b.follow_bookmark(domain, "dev").await.unwrap();

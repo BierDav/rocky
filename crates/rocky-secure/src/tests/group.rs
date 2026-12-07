@@ -1219,7 +1219,7 @@ async fn a_truncating_checkpoint_waits_for_the_replica_writer() {
     let target = replica.clone();
     let task = rocky_platform::task::spawn(async move {
         started.send(()).unwrap();
-        target.maintain().await
+        target.maintain().await.unwrap()
     });
     ready.await.unwrap();
     rocky_platform::task::yield_now().await;

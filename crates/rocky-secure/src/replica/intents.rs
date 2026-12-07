@@ -207,8 +207,7 @@ impl<A: RowApplication> Inner<A> {
                 RowPayload::outcome_record(record.clone())
             })
             .await?;
-        self.record_own_outcome(super::replay::outcomes::OwnFrame::Signed, &frame, record)
-            .await?;
+        self.record_own_outcome(&frame, record).await?;
         Ok(frame)
     }
 

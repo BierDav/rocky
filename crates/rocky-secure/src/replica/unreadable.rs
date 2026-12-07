@@ -5,8 +5,9 @@ use rocky_core::TableClass;
 
 const SCOPE_NUMBERED_TABLES: &str = "SELECT m.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.type='table' AND m.name GLOB 'secure_*' AND c.name='scope' AND c.type='INTEGER' AND m.name<>'secure_scope_state' ORDER BY m.name<>'secure_rows',m.name";
 
-const SCOPE_RECORDS: [&str; 7] = [
+const SCOPE_RECORDS: [&str; 8] = [
     "secure_held_frames",
+    "secure_outcome_owed",
     "secure_keys",
     "secure_key_epochs",
     "secure_peer_frontiers",

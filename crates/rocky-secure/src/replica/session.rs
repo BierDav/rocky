@@ -139,7 +139,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(error);
         }
         inner.lose_keys(|key| !grants.iter().any(|grant| readable_grant(grant, key.scope)));
-        inner.forget_unreadable_by_credentials().await
+        inner.forget_unreadable_by_credentials().await?;
+        if inner.settle_owed_outcomes().await? {
+            inner = flush_guard(inner, &self.inner).await?;
+            inner.publish_revision().await?;
+        }
+        Ok(())
     }
     pub async fn logout(&self) {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;

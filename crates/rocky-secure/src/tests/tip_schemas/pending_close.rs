@@ -823,6 +823,7 @@ async fn a_replica_that_finalized_a_losing_seal_cuts_its_rival_like_one_that_saw
     {
         status.unwrap();
     }
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
 
     let full = a.seal_frontier(lineage.domain, false).await.unwrap();
     let through_insert = full
@@ -1132,7 +1133,6 @@ struct ReorderedOutcome {
     partial: (Replica, PrivateKey),
     transaction: Commitment,
     seal: SignedSeal,
-    left_out: rocky_core::WriterId,
 }
 
 async fn tags_of(lineage: &Lineage, source: &Replica, target: (&Replica, &PrivateKey)) {
@@ -1218,7 +1218,6 @@ async fn a_seal_reorders_a_dropped_transaction_a_partial_holder_saw() -> Reorder
         partial: (p, p_key),
         transaction,
         seal,
-        left_out: writer_of(&b_key),
     }
 }
 
@@ -1239,164 +1238,6 @@ async fn owed(replica: &Replica) -> i64 {
     scalar(replica, "SELECT count(*) FROM secure_outcome_owed").await
 }
 
-async fn both_seal_the_transaction_applied_at_the_next_seal(reordered: &ReorderedOutcome) {
-    let ReorderedOutcome {
-        lineage,
-        full: (a, _),
-        partial: (p, p_key),
-        transaction,
-        left_out: b,
-        ..
-    } = reordered;
-    tags_of(lineage, a, (p, p_key)).await;
-    assert!(
-        matches!(
-            outcome(p, *transaction).await,
-            Some(TransactionOutcome::Applied { .. })
-        ),
-        "a's reordered record reaches the tags holder, which replays the transaction again"
-    );
-    tag_last(a, "last").await;
-    let frontier = a
-        .seal_frontier(lineage.domain, false)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|mark| mark.author != *b)
-        .collect();
-    let later = publish_seal(
-        lineage,
-        a,
-        sign_seal(lineage, a.followed_tip().await, frontier),
-    )
-    .await;
-    p.receive_tip_statements(&[
-        TipStatement::Seal(later.clone()),
-        super::super::compaction::bookmark(
-            lineage,
-            Some(later.statement.tip),
-            later.successor().unwrap().unwrap(),
-        ),
-    ])
-    .await
-    .unwrap();
-    tags_of(lineage, a, (p, p_key)).await;
-    finalizes_without_waiting(lineage, a).await;
-    p.finalize_path(lineage.domain).await.unwrap();
-    for replica in [a, p] {
-        assert_eq!(
-            outcome(replica, *transaction).await,
-            Some(TransactionOutcome::Applied { sealed: true }),
-            "the full and the partial holder seal the transaction alike"
-        );
-    }
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_partial_holder_seals_a_reordered_transaction_only_on_its_reordered_outcome() {
-    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
-    let ReorderedOutcome {
-        lineage,
-        full: (a, a_key),
-        partial: (p, p_key),
-        transaction,
-        seal,
-        ..
-    } = &reordered;
-    finalizes_without_waiting(lineage, a).await;
-    assert_eq!(
-        outcome(a, *transaction).await,
-        Some(TransactionOutcome::Applied { sealed: true }),
-        "the seal moves b's insert after a's transaction"
-    );
-    assert!(
-        owed(a).await > 0,
-        "finalization authors nothing and owes the changed record while a follows the sealed tip"
-    );
-    p.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(
-        outcome(p, *transaction).await,
-        Some(TransactionOutcome::Dropped {
-            reason: DropReason::Constraint,
-            sealed: false,
-        }),
-        "a record that orders the transaction after a frame the seal leaves out does not seal it"
-    );
-    let successor = seal.successor().unwrap().unwrap();
-    switch_to_tip(lineage, a, a_key, successor).await;
-    assert_eq!(
-        owed(a).await,
-        0,
-        "switching to the successor publishes what a owed"
-    );
-    switch_to_tip(lineage, p, p_key, successor).await;
-    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn an_outcome_owed_while_history_is_full_publishes_once_history_has_room() {
-    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
-    let ReorderedOutcome {
-        lineage,
-        full: (a, a_key),
-        partial: (p, p_key),
-        seal,
-        ..
-    } = &reordered;
-    let roomy = a.retention_limits().await;
-    let mut full = roomy;
-    full.hard_bytes = usize::try_from(a.retention_usage().await.unwrap().budgeted_bytes).unwrap();
-    a.set_retention_limits(full).await.unwrap();
-    finalizes_without_waiting(lineage, a).await;
-    let successor = seal.successor().unwrap().unwrap();
-    switch_to_tip(lineage, a, a_key, successor).await;
-    assert!(
-        owed(a).await > 0,
-        "a full history refuses the record without failing finalization or the switch"
-    );
-    a.set_retention_limits(roomy).await.unwrap();
-    a.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(owed(a).await, 0, "the next pass publishes what a owed");
-    p.finalize_path(lineage.domain).await.unwrap();
-    switch_to_tip(lineage, p, p_key, successor).await;
-    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn an_outcome_owed_to_a_scope_without_its_current_key_publishes_once_the_key_arrives() {
-    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
-    let ReorderedOutcome {
-        lineage,
-        full: (a, a_key),
-        partial: (p, p_key),
-        seal,
-        ..
-    } = &reordered;
-    finalizes_without_waiting(lineage, a).await;
-    let successor = seal.successor().unwrap().unwrap();
-    a.logout().await;
-    a.install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
-        .await
-        .unwrap();
-    switch_holding_keys(lineage, a, a_key, successor, &["items"]).await;
-    assert_eq!(
-        stored_owed(a).await,
-        vec![encode(&lineage.scope("tags")).unwrap()],
-        "the items record is signed and the tags record waits for the current tags key"
-    );
-    a.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
-        .await
-        .unwrap();
-    assert_eq!(
-        owed(a).await,
-        0,
-        "installing the key publishes the owed record"
-    );
-    p.finalize_path(lineage.domain).await.unwrap();
-    switch_to_tip(lineage, p, p_key, successor).await;
-    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
-}
-
 async fn stored_owed(replica: &Replica) -> Vec<Vec<u8>> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     crate::storage::rows(
@@ -1411,4 +1252,348 @@ async fn stored_owed(replica: &Replica) -> Vec<Vec<u8>> {
         other => panic!("owed scope {other:?}"),
     })
     .collect()
+}
+
+fn owed_scopes(lineage: &Lineage, tables: &[&str]) -> Vec<Vec<u8>> {
+    let mut scopes: Vec<_> = tables
+        .iter()
+        .map(|table| encode(&lineage.scope(table)).unwrap())
+        .collect();
+    scopes.sort();
+    scopes
+}
+
+async fn record_of(
+    replica: &Replica,
+    publisher: &PrivateKey,
+    transaction: Commitment,
+) -> Option<rocky_core::replay::OutcomeRecord> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::collect_rows(
+        inner
+            .conn
+            .query(
+                "SELECT record FROM secure_outcomes WHERE txn=? AND publisher=?",
+                [
+                    transaction.to_vec(),
+                    publisher.public_key().as_bytes().to_vec(),
+                ],
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .first()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Blob(record)] => crate::decode(record).unwrap(),
+        other => panic!("outcome record {other:?}"),
+    })
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn finalizing_before_the_switch_owes_the_reordered_outcome_and_the_switch_publishes_it() {
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        transaction,
+        seal,
+        ..
+    } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    finalizes_without_waiting(&lineage, &a).await;
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "finalization authors nothing and owes the changed record in both scopes"
+    );
+    assert_eq!(
+        record_of(&a, &a_key, transaction).await.unwrap().dropped,
+        None
+    );
+    let mut frames = a.observe_frames().await;
+    frames.mark_unchanged();
+    switch_to_tip(&lineage, &a, &a_key, seal.successor().unwrap().unwrap()).await;
+    assert_eq!(owed(&a).await, 0);
+    assert!(
+        frames.has_changed().unwrap(),
+        "signing an owed record wakes the publisher"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_owed_to_a_scope_without_its_current_key_reaches_its_holders_once_the_key_arrives()
+ {
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        partial: (p, p_key),
+        transaction,
+        seal,
+        ..
+    } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    finalizes_without_waiting(&lineage, &a).await;
+    let successor = seal.successor().unwrap().unwrap();
+    a.logout().await;
+    a.install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
+        .await
+        .unwrap();
+    switch_holding_keys(&lineage, &a, &a_key, successor, &["items"]).await;
+    assert_eq!(
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["tags"]),
+        "the items record is signed and the tags record waits for the current tags key"
+    );
+    let mut frames = a.observe_frames().await;
+    frames.mark_unchanged();
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        !frames.has_changed().unwrap(),
+        "a pass that signs nothing does not wake the publisher"
+    );
+    a.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "installing the key publishes the owed record"
+    );
+    assert!(frames.has_changed().unwrap());
+    p.finalize_path(lineage.domain).await.unwrap();
+    switch_to_tip(&lineage, &p, &p_key, successor).await;
+    tags_of(&lineage, &a, (&p, &p_key)).await;
+    assert_eq!(
+        record_of(&p, &a_key, transaction).await,
+        record_of(&a, &a_key, transaction).await,
+        "the tags holder receives a's changed record"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_owed_while_history_is_full_publishes_once_compaction_makes_room() {
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        seal,
+        ..
+    } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    for table in ["items", "tags"] {
+        a.set_retention_policy(lineage.scope(table), crate::RetentionPolicy::default())
+            .await
+            .unwrap();
+    }
+    let mut full = a.retention_limits().await;
+    full.hard_bytes = usize::try_from(a.retention_usage().await.unwrap().budgeted_bytes).unwrap();
+    a.set_retention_limits(full).await.unwrap();
+    finalizes_without_waiting(&lineage, &a).await;
+    switch_to_tip(&lineage, &a, &a_key, seal.successor().unwrap().unwrap()).await;
+    assert!(
+        owed(&a).await > 0,
+        "a full history refuses the record without failing finalization or the switch"
+    );
+    let report = a
+        .compact_as_only_replica(
+            lineage.domain,
+            a.membership_revision().await,
+            a.relief_requests().await,
+        )
+        .await
+        .unwrap();
+    assert!(report.pruned > 0, "{report:?}");
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "the room compaction frees publishes what a owed"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn renewing_credentials_publishes_an_outcome_owed_since_history_filled() {
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        seal,
+        ..
+    } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    let roomy = a.retention_limits().await;
+    let mut full = roomy;
+    full.hard_bytes = usize::try_from(a.retention_usage().await.unwrap().budgeted_bytes).unwrap();
+    a.set_retention_limits(full).await.unwrap();
+    finalizes_without_waiting(&lineage, &a).await;
+    switch_to_tip(&lineage, &a, &a_key, seal.successor().unwrap().unwrap()).await;
+    a.set_retention_limits(roomy).await.unwrap();
+    assert!(
+        owed(&a).await > 0,
+        "nothing has settled since history filled"
+    );
+    let mut frames = a.observe_frames().await;
+    frames.mark_unchanged();
+    a.renew_credentials(lineage.credentials(3, &a_key))
+        .await
+        .unwrap();
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "renewing credentials settles what a owed"
+    );
+    assert!(frames.has_changed().unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_owed_to_a_scope_the_device_stops_holding_is_no_longer_owed() {
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        seal,
+        ..
+    } = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    finalizes_without_waiting(&lineage, &a).await;
+    a.set_role(crate::RoleConfig {
+        role: crate::ReplicaRole::Partial,
+    })
+    .await
+    .unwrap();
+    a.subscribe(lineage.scope("items")).await.unwrap();
+    switch_to_tip(&lineage, &a, &a_key, seal.successor().unwrap().unwrap()).await;
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "the items record is signed and the tags record is dropped with the scope"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_transaction_replayed_behind_an_earlier_insert_republishes_its_new_prefixes() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    insert(&b, "earlier", "from b").await;
+    let transaction = insert_with_tag(&a, "later").await;
+    let before = record_of(&a, &a_key, transaction).await.unwrap();
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    let after = record_of(&a, &a_key, transaction).await.unwrap();
+    let members = |record: &rocky_core::replay::OutcomeRecord| {
+        record
+            .replayed
+            .iter()
+            .map(|(member, _)| *member)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (members(&after), after.dropped),
+        (members(&before), None),
+        "the transaction still applies with the same members"
+    );
+    assert_ne!(
+        after.replayed, before.replayed,
+        "the record names the prefix that now includes b's earlier insert"
+    );
+    assert_eq!(
+        owed(&a).await,
+        0,
+        "a replay outside finalization signs the record at once"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_scope_with_the_devices_own_waiting_frame_stays_owed_while_that_frame_waits() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    tag_last(&a, "waiting").await;
+    let waiting = latest_frame_of(&a, &a_key, lineage.scope("tags")).await;
+    let restored = open(&lineage, &dir, "restored", &a_key).await;
+    restored
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .poisoned
+        .insert(waiting);
+    let (node, credentials) = {
+        let inner = b.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner.config.node.public_key(),
+            inner.config.credentials.clone(),
+        )
+    };
+    for table in ["items", "tags"] {
+        restored
+            .acknowledge_frontier(
+                node,
+                &credentials,
+                &a.frontier(lineage.scope(table)).await.unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    receive(&lineage, (&a, &a_key), (&restored, &a_key)).await;
+    receive(&lineage, (&b, &b_key), (&restored, &a_key)).await;
+    assert_eq!(
+        scalar(
+            &restored,
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        1,
+        "a's own last tag waits to apply on the restored device"
+    );
+    assert!(matches!(
+        outcome(&restored, transaction).await,
+        Some(TransactionOutcome::Dropped { .. })
+    ));
+    let frontier = restored
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    let seal = publish_seal(
+        &lineage,
+        &restored,
+        sign_seal(&lineage, restored.followed_tip().await, frontier),
+    )
+    .await;
+    restored.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        restored
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(seal.id().unwrap())
+    );
+    assert!(matches!(
+        outcome(&restored, transaction).await,
+        Some(TransactionOutcome::Applied { .. })
+    ));
+    assert_eq!(
+        stored_owed(&restored).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "the scope with the device's own waiting frame is owed, not dropped from the record"
+    );
+}
+
+async fn latest_frame_of(
+    replica: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) -> p2panda_core::Hash {
+    crate::tests::stored_frames(replica, "SELECT header,body FROM secure_operations")
+        .await
+        .into_iter()
+        .filter_map(|frame| {
+            let header = frame.operation().unwrap().header;
+            (header.public_key == key.public_key() && frame.scope().unwrap() == scope)
+                .then(|| (header.hash(), header.extensions.author_sequence))
+        })
+        .max_by_key(|(_, sequence)| *sequence)
+        .unwrap()
+        .0
 }

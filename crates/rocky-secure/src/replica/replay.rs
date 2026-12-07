@@ -177,6 +177,13 @@ const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHE
 
 pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcomes {
+    Publish,
+    Owe,
+    Withhold,
+}
+
 type Rewinding = BTreeMap<(Order, i64), (Hash, Commitment, u16, Vec<Undo>, bool)>;
 
 struct SealOrder {
@@ -1276,7 +1283,7 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
-            Box::pin(self.redo(redo, time)).await?;
+            Box::pin(self.redo_recorded(redo, time, None, Outcomes::Owe)).await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1451,19 +1458,40 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
-        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) AND (members=1 OR members=(SELECT COUNT(*) FROM secure_outcome_members m WHERE m.txn=secure_replayed.txn))";
+        const COVERED: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
+        let (sealing, values) = match self.first_unsettled(scope, through).await? {
+            Some(open) => {
+                let [_, era, clock, author, sequence] =
+                    <[SqlValue; 5]>::try_from(order_bindings(scope, &open)?)
+                        .map_err(|_| Error::Corrupt("replayed order".into()))?;
+                (
+                    format!("{COVERED} AND (era,clock,author,sequence)<(?3,?4,?5,?6)"),
+                    vec![
+                        SqlValue::Integer(scope),
+                        SqlValue::Integer(through),
+                        era,
+                        clock,
+                        author,
+                        sequence,
+                    ],
+                )
+            }
+            None => (
+                COVERED.to_owned(),
+                vec![SqlValue::Integer(scope), SqlValue::Integer(through)],
+            ),
+        };
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
+            let mut own = values.clone();
+            own.push(writer_value(author));
+            let marker = own.len();
             for row in collect_rows(
                 self.conn
                     .query(
                         format!(
-                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?3"
+                            "SELECT DISTINCT txn FROM secure_replayed WHERE {sealing} AND author=?{marker}"
                         ),
-                        bindings(vec![
-                            SqlValue::Integer(scope),
-                            SqlValue::Integer(through),
-                            writer_value(author),
-                        ]),
+                        bindings(own),
                     )
                     .await?,
             )
@@ -1481,20 +1509,107 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {SEALING} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
-                [scope, through],
+                format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {sealing} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
+                bindings(values.clone()),
             )
             .await?;
         self.conn
             .execute(
-                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {SEALING}"),
-                [scope, through],
+                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {sealing}"),
+                bindings(values),
             )
             .await?;
         self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;
         Ok(())
+    }
+
+    async fn first_unsettled(&self, scope: i64, through: i64) -> Result<Option<Order>, Error> {
+        let corrupt = || Error::Corrupt("replayed transaction".into());
+        let open = collect_rows(
+            self.conn
+                .query(
+                    "SELECT era,clock,author,sequence,txn,members FROM secure_replayed WHERE scope=?1 AND sealed=0 AND members>1 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) ORDER BY era,clock,author,sequence",
+                    [scope, through],
+                )
+                .await?,
+        )
+        .await?;
+        if open.is_empty() {
+            return Ok(None);
+        }
+        let covered = self.sealed_frontier(scope).await?;
+        let mut settled = BTreeMap::new();
+        for row in open {
+            let [.., SqlValue::Blob(txn), SqlValue::Integer(members)] = row.as_slice() else {
+                return Err(corrupt());
+            };
+            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+            let known = match settled.get(&transaction) {
+                Some(known) => *known,
+                None => {
+                    let known = self
+                        .outcome_settled(transaction, *members, &covered)
+                        .await?;
+                    settled.insert(transaction, known);
+                    known
+                }
+            };
+            if !known {
+                return Ok(Some(order_of(&row)?));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn outcome_settled(
+        &self,
+        transaction: Commitment,
+        members: i64,
+        covered: &BTreeMap<WriterId, u64>,
+    ) -> Result<bool, Error> {
+        let mut settled = BTreeSet::new();
+        for (.., record) in self.outcome_records(transaction).await? {
+            let after_the_seal =
+                record
+                    .replayed
+                    .iter()
+                    .flat_map(|(_, prefix)| prefix)
+                    .any(|mark| {
+                        covered
+                            .get(&mark.author)
+                            .is_none_or(|through| *through < mark.sequence)
+                    });
+            if !after_the_seal {
+                settled.extend(record.replayed.iter().map(|(member, _)| *member));
+            }
+        }
+        Ok(i64::try_from(settled.len()).is_ok_and(|settled| settled == members))
+    }
+
+    async fn sealed_frontier(&self, scope: i64) -> Result<BTreeMap<WriterId, u64>, Error> {
+        let rows = collect_rows(
+            self.conn
+                .query("SELECT scope FROM secure_scope_state WHERE id=?", [scope])
+                .await?,
+        )
+        .await?;
+        let Some([SqlValue::Blob(resource)]) = rows.first().map(Vec::as_slice) else {
+            return Err(Error::Corrupt("replayed scope".into()));
+        };
+        let resource: ResourceScope = decode(resource)?;
+        if self.graph_for(resource.domain).is_err() {
+            return Ok(BTreeMap::new());
+        }
+        let mut covered = BTreeMap::new();
+        for (_, frontier) in self.finalized_frontiers(resource.domain, i64::MAX).await? {
+            for (author, sequence) in frontier {
+                let through = covered.entry(author).or_insert(sequence);
+                *through = (*through).max(sequence);
+            }
+        }
+        Ok(covered)
     }
 
     async fn replay_intents(
@@ -1602,7 +1717,7 @@ impl<A: RowApplication> Inner<A> {
         intents: &'a [Replaying<'a>],
         era: Option<i64>,
         time: u64,
-        publish_outcomes: bool,
+        outcomes: Outcomes,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
             if members > 1 {
@@ -1690,7 +1805,7 @@ impl<A: RowApplication> Inner<A> {
                     self.touch(&table.sql_name);
                 }
             }
-            if members > 1 && publish_outcomes {
+            if members > 1 && outcomes != Outcomes::Withhold {
                 let mut others = Vec::new();
                 for record in collect_rows(
                     self.conn
@@ -1733,6 +1848,7 @@ impl<A: RowApplication> Inner<A> {
                     &held,
                     dropped.as_ref().map(|dropped| dropped.reason),
                     time,
+                    outcomes == Outcomes::Publish,
                 )
                 .await?;
             }
@@ -1794,7 +1910,14 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let Some(own) = own else {
-                Box::pin(self.replay_transaction(transaction, intents, era, time, true)).await?;
+                Box::pin(self.replay_transaction(
+                    transaction,
+                    intents,
+                    era,
+                    time,
+                    Outcomes::Publish,
+                ))
+                .await?;
                 Box::pin(self.redo(redo, time)).await?;
                 return self.withhold_and_mark_rederive().await;
             };
@@ -1846,7 +1969,8 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
-            Box::pin(self.replay_transaction(transaction, &joined, era, time, true)).await?;
+            Box::pin(self.replay_transaction(transaction, &joined, era, time, Outcomes::Publish))
+                .await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -1925,14 +2049,17 @@ impl<A: RowApplication> Inner<A> {
         redo: Vec<Redo>,
         time: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + '_>> {
-        Box::pin(async move { self.redo_recorded(redo, time, None, true).await })
+        Box::pin(async move {
+            self.redo_recorded(redo, time, None, Outcomes::Publish)
+                .await
+        })
     }
     async fn redo_recorded(
         &self,
         redo: Vec<Redo>,
         time: u64,
         recorded: Option<&BTreeMap<Hash, bool>>,
-        publish_outcomes: bool,
+        outcomes: Outcomes,
     ) -> Result<(), Error> {
         for (index, redo) in redo.into_iter().enumerate() {
             #[cfg(any(test, feature = "qualification"))]
@@ -1997,8 +2124,7 @@ impl<A: RowApplication> Inner<A> {
                     (*frame, *intent, grants.as_deref().unwrap_or(&[]), *member)
                 })
                 .collect();
-            Box::pin(self.replay_transaction(transaction, &intents, era, time, publish_outcomes))
-                .await?;
+            Box::pin(self.replay_transaction(transaction, &intents, era, time, outcomes)).await?;
         }
         Ok(())
     }

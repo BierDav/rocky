@@ -120,7 +120,8 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, false).await?;
+            self.redo_recorded(redo, time, None, Outcomes::Withhold)
+                .await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -738,7 +739,7 @@ impl<A: RowApplication> Inner<A> {
                         .execute("DELETE FROM secure_replayed_rederive WHERE scope=?", [*id])
                         .await?;
                 }
-                Box::pin(self.replay_checked(time, true)).await
+                Box::pin(self.replay_checked(time, Outcomes::Publish)).await
             }
             .await;
             let undo = async || -> Result<(), Error> {
@@ -1089,7 +1090,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         time: u64,
     ) -> Result<Result<BTreeSet<i64>, BrokenReference>, Error> {
-        match Box::pin(self.replay_checked(time, true)).await? {
+        match Box::pin(self.replay_checked(time, Outcomes::Publish)).await? {
             Ok(Replayed {
                 withheld,
                 unaligned,
@@ -1107,7 +1108,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         time: u64,
     ) -> Result<Result<(), BrokenReference>, Error> {
-        match Box::pin(self.replay_checked(time, false)).await? {
+        match Box::pin(self.replay_checked(time, Outcomes::Withhold)).await? {
             Ok(Replayed { unaligned, .. }) if !unaligned.is_empty() => {
                 Err(Error::Blocked(self.unaligned_blockers(&unaligned).await?))
             }
@@ -1135,12 +1136,12 @@ impl<A: RowApplication> Inner<A> {
         Ok(blockers)
     }
 
-    fn replay_checked(&self, time: u64, publish_outcomes: bool) -> ReplayChecked<'_> {
+    fn replay_checked(&self, time: u64, outcomes: Outcomes) -> ReplayChecked<'_> {
         Box::pin(async move {
             self.deferring_foreign_keys_or_rollback(async || {
                 self.conn.execute("SAVEPOINT replay_checked", ()).await?;
                 let result = async {
-                    let unaligned = Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
+                    let unaligned = Box::pin(self.replay_unchecked(time, outcomes)).await?;
                     if !unaligned.is_empty() {
                         return Ok(Ok(Replayed {
                             withheld: Vec::new(),
@@ -1183,7 +1184,7 @@ impl<A: RowApplication> Inner<A> {
     async fn replay_unchecked(
         &self,
         time: u64,
-        publish_outcomes: bool,
+        outcomes: Outcomes,
     ) -> Result<BTreeSet<i64>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let Some(typed) = self.workspace.typed.as_ref() else {
@@ -1307,7 +1308,7 @@ impl<A: RowApplication> Inner<A> {
                 }),
             }
         }
-        self.redo_recorded(redo, time, Some(&recorded), publish_outcomes)
+        self.redo_recorded(redo, time, Some(&recorded), outcomes)
             .await?;
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;

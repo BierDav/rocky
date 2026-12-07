@@ -3,6 +3,7 @@ use super::super::generations::text;
 use super::*;
 use crate::{SchemaConfig, SchemaStage};
 use rocky_core::SqlValue;
+use rocky_core::replay::{DropReason, TransactionOutcome};
 
 async fn open(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey) -> Replica {
     let replica = lineage
@@ -113,16 +114,38 @@ async fn close_covering(
 }
 
 async fn switch_to(lineage: &Lineage, issuer: &Replica, key: &PrivateKey, stage: &SchemaStage) {
+    switch_to_tip(lineage, issuer, key, stage.target).await;
+}
+
+async fn switch_to_tip(
+    lineage: &Lineage,
+    issuer: &Replica,
+    key: &PrivateKey,
+    target: rocky_core::TipId,
+) {
+    switch_holding_keys(lineage, issuer, key, target, &["items", "tags"]).await;
+}
+
+async fn switch_holding_keys(
+    lineage: &Lineage,
+    issuer: &Replica,
+    key: &PrivateKey,
+    target: rocky_core::TipId,
+    keyed: &[&str],
+) {
     issuer
-        .install_tip_schema(stage.target, lineage.definition(3), b"verified".to_vec())
+        .install_tip_schema(target, lineage.definition(3), b"verified".to_vec())
         .await
         .unwrap();
     let mut config = lineage.config(3, key);
     config.manifest = lineage.config(2, key).manifest;
+    config
+        .keys
+        .retain(|held| keyed.iter().any(|table| lineage.scope(table) == held.scope));
     assert!(
         issuer
             .switch_schema(
-                stage.target,
+                target,
                 lineage.app(3),
                 SchemaConfig {
                     security: config,
@@ -132,7 +155,7 @@ async fn switch_to(lineage: &Lineage, issuer: &Replica, key: &PrivateKey, stage:
             .await
             .unwrap()
     );
-    assert_eq!(issuer.followed_tip().await, stage.target);
+    assert_eq!(issuer.followed_tip().await, target);
 }
 
 async fn items(replica: &Replica) -> Vec<Vec<SqlValue>> {
@@ -541,7 +564,7 @@ async fn a_seal_moves_a_whole_transaction_when_one_member_waits_on_a_left_out_in
     );
 }
 
-async fn insert_with_tag(replica: &Replica, row: &str) {
+async fn insert_with_tag(replica: &Replica, row: &str) -> Commitment {
     let sql = super::super::generations::session(replica).await;
     sql.run("BEGIN", vec![]).await.unwrap();
     for (insert, values) in [
@@ -558,7 +581,14 @@ async fn insert_with_tag(replica: &Replica, row: &str) {
             .await
             .unwrap();
     }
-    sql.run("COMMIT", vec![]).await.unwrap();
+    let handle = sql
+        .run("COMMIT", vec![])
+        .await
+        .unwrap()
+        .committed
+        .expect("a replicated commit")
+        .handle;
+    replica.transaction_of(handle)
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1095,171 +1125,290 @@ async fn a_close_without_parent_reads_still_stages_over_a_pending_frame() {
     a.stage_schema(stage).await.unwrap();
 }
 
-struct SplitTransaction {
+struct ReorderedOutcome {
     lineage: Lineage,
     _dir: Scratch,
-    replica: Replica,
-    key: PrivateKey,
+    full: (Replica, PrivateKey),
+    partial: (Replica, PrivateKey),
+    transaction: Commitment,
     seal: SignedSeal,
+    left_out: rocky_core::WriterId,
 }
 
-async fn a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key()
--> SplitTransaction {
-    let lineage = Lineage::new();
-    let dir = Scratch::new().await;
-    let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
-    let a = open(&lineage, &dir, "a", &a_key).await;
-    let b = open(&lineage, &dir, "b", &b_key).await;
-    let mut reader = lineage.config(2, &c_key);
-    reader.credentials = lineage.credentials_writing(2, &c_key, &[]);
-    let c = lineage
-        .open_with(&dir.path().join("c.db"), reader, 2, None)
+async fn tags_of(lineage: &Lineage, source: &Replica, target: (&Replica, &PrivateKey)) {
+    let frames: Vec<_> = frames_of(lineage, source, target)
+        .await
+        .into_iter()
+        .filter(|frame| frame.scope().unwrap() == lineage.scope("tags"))
+        .collect();
+    for status in target.0.receive_all(frames).await {
+        status.unwrap();
+    }
+    let (node, credentials) = {
+        let inner = source.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner.config.node.public_key(),
+            inner.config.credentials.clone(),
+        )
+    };
+    let items = lineage.scope("items");
+    target
+        .0
+        .acknowledge_frontier(node, &credentials, &source.frontier(items).await.unwrap())
         .await
         .unwrap();
-    follow_main(&lineage, &c).await;
-    insert(&b, "row", "from b").await;
-    let from_b = frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await;
-    for status in a.receive_all(from_b.clone()).await {
-        status.unwrap();
-    }
-    insert_with_tag(&a, "shared").await;
-    let from_a = frames_by(&lineage, (&a, &a_key), (&c, &c_key)).await;
-    for status in c
-        .receive_all(from_b.iter().chain(&from_a).cloned().collect())
-        .await
-    {
-        status.unwrap();
-    }
-    let frontier = c
+}
+
+async fn outcome(replica: &Replica, transaction: Commitment) -> Option<TransactionOutcome> {
+    replica.transaction_outcome(transaction).await.unwrap()
+}
+
+async fn a_seal_reorders_a_dropped_transaction_a_partial_holder_saw() -> ReorderedOutcome {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key, p_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let p = open(&lineage, &dir, "p", &p_key).await;
+    p.set_role(crate::RoleConfig {
+        role: crate::ReplicaRole::Partial,
+    })
+    .await
+    .unwrap();
+    p.subscribe(lineage.scope("tags")).await.unwrap();
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    let dropped = Some(TransactionOutcome::Dropped {
+        reason: DropReason::Constraint,
+        sealed: false,
+    });
+    assert_eq!(
+        outcome(&a, transaction).await,
+        dropped,
+        "b's earlier insert of the same key drops a's transaction"
+    );
+    tags_of(&lineage, &a, (&p, &p_key)).await;
+    assert_eq!(
+        outcome(&p, transaction).await,
+        dropped,
+        "the tags holder learns the drop from a's record"
+    );
+    tag_last(&a, "later").await;
+    let frontier = a
         .seal_frontier(lineage.domain, false)
         .await
         .unwrap()
         .into_iter()
         .filter(|mark| mark.author != writer_of(&b_key))
         .collect();
-    let seal = publish_seal(
-        &lineage,
-        &c,
-        sign_seal(&lineage, c.followed_tip().await, frontier),
-    )
-    .await;
-    c.logout().await;
-    c.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
-        .await
-        .unwrap();
-    finalizes_without_waiting(&lineage, &c).await;
-    assert_eq!(
-        scalar(
-            &c,
-            "SELECT count(*) FROM secure_replayed WHERE members=2 AND sealed=1"
-        )
-        .await,
-        1,
-        "the seal seals the tags member while the keyless items scope defers its sibling"
-    );
-    c.logout().await;
-    c.install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
-        .await
-        .unwrap();
-    SplitTransaction {
+    let tip = a.followed_tip().await;
+    let seal = publish_seal(&lineage, &a, sign_seal(&lineage, tip, frontier)).await;
+    p.receive_tip_statements(&[
+        TipStatement::Seal(seal.clone()),
+        super::super::compaction::bookmark(&lineage, Some(tip), seal.successor().unwrap().unwrap()),
+    ])
+    .await
+    .unwrap();
+    tags_of(&lineage, &a, (&p, &p_key)).await;
+    ReorderedOutcome {
         lineage,
         _dir: dir,
-        replica: c,
-        key: c_key,
+        full: (a, a_key),
+        partial: (p, p_key),
+        transaction,
         seal,
+        left_out: writer_of(&b_key),
     }
 }
 
-async fn finalizes_the_deferred_member_after_the_seal(split: &SplitTransaction) {
-    let SplitTransaction {
-        lineage,
-        replica,
-        seal,
-        ..
-    } = split;
-    assert_eq!(
-        replica
-            .compaction_status(lineage.domain)
-            .await
-            .unwrap()
-            .waiting,
-        None,
-        "status reports the seal ready, so finalizing it must not fail"
-    );
-    finalizes_without_waiting(lineage, replica).await;
-    assert_eq!(
-        replica
-            .compaction_status(lineage.domain)
-            .await
-            .unwrap()
-            .finalized,
-        Some(seal.id().unwrap())
-    );
-    assert_eq!(
-        scalar(
-            replica,
-            "SELECT count(*) FROM secure_replayed WHERE members=2 AND sealed=0"
-        )
-        .await,
-        1,
-        "the items member follows b's left-out insert after the seal"
-    );
+async fn tag_last(replica: &Replica, key: &str) {
+    super::super::generations::identity_insert(
+        &super::super::generations::session(replica).await,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![
+            text(key),
+            text("ends the log in tags, so a tags holder sees how far it reaches"),
+        ],
+    )
+    .await
+    .unwrap();
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_rewound_outcome_skips_the_log_of_a_scope_without_its_current_key() {
-    let split =
-        a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key().await;
-    let SplitTransaction {
+async fn owed(replica: &Replica) -> i64 {
+    scalar(replica, "SELECT count(*) FROM secure_outcome_owed").await
+}
+
+async fn both_seal_the_transaction_applied_at_the_next_seal(reordered: &ReorderedOutcome) {
+    let ReorderedOutcome {
         lineage,
-        replica,
-        key,
-        seal,
+        full: (a, _),
+        partial: (p, p_key),
+        transaction,
+        left_out: b,
         ..
-    } = &split;
-    let successor = seal.successor().unwrap().unwrap();
-    replica
-        .install_tip_schema(successor, lineage.definition(3), b"verified".to_vec())
-        .await
-        .unwrap();
-    let mut writer = lineage.config(3, key);
-    writer.manifest = lineage.config(2, key).manifest;
-    writer.credentials = lineage.credentials_writing(3, key, &["tags"]);
+    } = reordered;
+    tags_of(lineage, a, (p, p_key)).await;
     assert!(
-        replica
-            .switch_schema(
-                successor,
-                lineage.app(3),
-                SchemaConfig {
-                    security: writer,
-                    tables: Some(lineage.projection(3)),
-                },
-            )
-            .await
-            .unwrap(),
-        "the reader gains write access to tags by switching to the successor"
+        matches!(
+            outcome(p, *transaction).await,
+            Some(TransactionOutcome::Applied { .. })
+        ),
+        "a's reordered record reaches the tags holder, which replays the transaction again"
     );
-    replica.logout().await;
-    replica
-        .install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
+    tag_last(a, "last").await;
+    let frontier = a
+        .seal_frontier(lineage.domain, false)
         .await
-        .unwrap();
-    finalizes_the_deferred_member_after_the_seal(&split).await;
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != *b)
+        .collect();
+    let later = publish_seal(
+        lineage,
+        a,
+        sign_seal(lineage, a.followed_tip().await, frontier),
+    )
+    .await;
+    p.receive_tip_statements(&[
+        TipStatement::Seal(later.clone()),
+        super::super::compaction::bookmark(
+            lineage,
+            Some(later.statement.tip),
+            later.successor().unwrap().unwrap(),
+        ),
+    ])
+    .await
+    .unwrap();
+    tags_of(lineage, a, (p, p_key)).await;
+    finalizes_without_waiting(lineage, a).await;
+    p.finalize_path(lineage.domain).await.unwrap();
+    for replica in [a, p] {
+        assert_eq!(
+            outcome(replica, *transaction).await,
+            Some(TransactionOutcome::Applied { sealed: true }),
+            "the full and the partial holder seal the transaction alike"
+        );
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_rewound_outcome_skips_its_logs_while_the_replica_follows_a_sealed_tip() {
-    let split =
-        a_reader_seals_one_member_of_a_transaction_while_the_other_scope_lacks_its_key().await;
-    split
-        .replica
-        .install_key(KeyMaterial::new(split.lineage.scope("tags"), 1, [41; 32]))
+async fn a_partial_holder_seals_a_reordered_transaction_only_on_its_reordered_outcome() {
+    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        partial: (p, p_key),
+        transaction,
+        seal,
+        ..
+    } = &reordered;
+    finalizes_without_waiting(lineage, a).await;
+    assert_eq!(
+        outcome(a, *transaction).await,
+        Some(TransactionOutcome::Applied { sealed: true }),
+        "the seal moves b's insert after a's transaction"
+    );
+    assert!(
+        owed(a).await > 0,
+        "finalization authors nothing and owes the changed record while a follows the sealed tip"
+    );
+    p.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        outcome(p, *transaction).await,
+        Some(TransactionOutcome::Dropped {
+            reason: DropReason::Constraint,
+            sealed: false,
+        }),
+        "a record that orders the transaction after a frame the seal leaves out does not seal it"
+    );
+    let successor = seal.successor().unwrap().unwrap();
+    switch_to_tip(lineage, a, a_key, successor).await;
+    assert_eq!(
+        owed(a).await,
+        0,
+        "switching to the successor publishes what a owed"
+    );
+    switch_to_tip(lineage, p, p_key, successor).await;
+    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_owed_while_history_is_full_publishes_once_history_has_room() {
+    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        partial: (p, p_key),
+        seal,
+        ..
+    } = &reordered;
+    let roomy = a.retention_limits().await;
+    let mut full = roomy;
+    full.hard_bytes = usize::try_from(a.retention_usage().await.unwrap().budgeted_bytes).unwrap();
+    a.set_retention_limits(full).await.unwrap();
+    finalizes_without_waiting(lineage, a).await;
+    let successor = seal.successor().unwrap().unwrap();
+    switch_to_tip(lineage, a, a_key, successor).await;
+    assert!(
+        owed(a).await > 0,
+        "a full history refuses the record without failing finalization or the switch"
+    );
+    a.set_retention_limits(roomy).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(owed(a).await, 0, "the next pass publishes what a owed");
+    p.finalize_path(lineage.domain).await.unwrap();
+    switch_to_tip(lineage, p, p_key, successor).await;
+    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_owed_to_a_scope_without_its_current_key_publishes_once_the_key_arrives() {
+    let reordered = a_seal_reorders_a_dropped_transaction_a_partial_holder_saw().await;
+    let ReorderedOutcome {
+        lineage,
+        full: (a, a_key),
+        partial: (p, p_key),
+        seal,
+        ..
+    } = &reordered;
+    finalizes_without_waiting(lineage, a).await;
+    let successor = seal.successor().unwrap().unwrap();
+    a.logout().await;
+    a.install_key(KeyMaterial::new(lineage.scope("items"), 1, [40; 32]))
         .await
         .unwrap();
-    split
-        .replica
-        .renew_credentials(split.lineage.credentials(2, &split.key))
+    switch_holding_keys(lineage, a, a_key, successor, &["items"]).await;
+    assert_eq!(
+        stored_owed(a).await,
+        vec![encode(&lineage.scope("tags")).unwrap()],
+        "the items record is signed and the tags record waits for the current tags key"
+    );
+    a.install_key(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
         .await
         .unwrap();
-    finalizes_the_deferred_member_after_the_seal(&split).await;
+    assert_eq!(
+        owed(a).await,
+        0,
+        "installing the key publishes the owed record"
+    );
+    p.finalize_path(lineage.domain).await.unwrap();
+    switch_to_tip(lineage, p, p_key, successor).await;
+    both_seal_the_transaction_applied_at_the_next_seal(&reordered).await;
+}
+
+async fn stored_owed(replica: &Replica) -> Vec<Vec<u8>> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::rows(
+        &inner.conn,
+        "SELECT scope FROM secure_outcome_owed ORDER BY scope",
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Blob(scope)] => scope.clone(),
+        other => panic!("owed scope {other:?}"),
+    })
+    .collect()
 }

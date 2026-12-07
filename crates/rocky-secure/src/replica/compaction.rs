@@ -2422,6 +2422,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
         inner.finalize_ready(domain, credential_time).await?;
+        inner.settle_owed_outcomes().await?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await
     }
@@ -2433,7 +2434,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let (finalized, _) = inner
             .finalize_at_most(domain, ARRIVED_SEALS_PER_PASS, credential_time)
             .await?;
-        if finalized > 0 {
+        let published = inner.settle_owed_outcomes().await?;
+        if finalized > 0 || published {
             inner = flush_guard(inner, &self.inner).await?;
             inner.publish_revision().await?;
         }

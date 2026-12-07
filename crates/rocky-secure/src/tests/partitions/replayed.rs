@@ -10,6 +10,7 @@ async fn lose_outcome_records(replica: &EncryptedReplica<TypedRows>) {
         "secure_outcomes",
         "secure_outcome_members",
         "secure_own_outcomes",
+        "secure_outcome_expected",
     ] {
         inner
             .conn
@@ -612,24 +613,27 @@ async fn a_refused_own_record_is_not_taken_as_what_the_log_carries() {
             ReceiveStatus::Applied
         );
     }
+    let refused = forged.id().unwrap();
     assert_eq!(
         restored.receive(forged).await.unwrap(),
         ReceiveStatus::Rejected
     );
     let inner = restored.inner.lock(crate::replica::Class::Background).await;
-    let carried: Vec<rocky_core::replay::OutcomeRecord> =
-        crate::storage::rows(&inner.conn, "SELECT record FROM secure_own_outcomes")
+    let recorded = crate::storage::collect_rows(
+        inner
+            .conn
+            .query(
+                "SELECT 1 FROM secure_own_outcomes WHERE hash=?",
+                [refused.as_bytes().to_vec()],
+            )
             .await
-            .unwrap()
-            .iter()
-            .map(|row| match row.as_slice() {
-                [SqlValue::Blob(record)] => crate::decode(record).unwrap(),
-                other => panic!("own outcome {other:?}"),
-            })
-            .collect();
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(
-        carried.iter().all(|record| record.dropped.is_none()),
-        "the device's refused frame does not count as what its log carries: {carried:?}"
+        recorded.is_empty(),
+        "the device's refused frame does not count as what its log carries"
     );
 }
 

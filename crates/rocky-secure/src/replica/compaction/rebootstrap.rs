@@ -764,7 +764,7 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(sql, [blob.clone()]).await?;
         }
         let mut reordered = false;
-        self.forget_owed_outcomes_in(domain).await?;
+        self.forget_expected_outcomes_in(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 reordered |= self.join_open_era(id, 0).await?;

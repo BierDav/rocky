@@ -168,6 +168,7 @@ impl<A: RowApplication> Inner<A> {
                 .forget_pruned_replayed(scope, id, covered_outcomes.as_ref())
                 .await?;
             step.more |= forgotten == STEP_OPERATIONS;
+            inner.forget_carried_expectations().await?;
             inner.forget_handles(STEP_OPERATIONS).await?;
             inner.fault(Stage::Prune)?;
             Ok(step)
@@ -248,7 +249,6 @@ impl<A: RowApplication> Inner<A> {
             }
             for sql in [
                 "DELETE FROM secure_operations WHERE hash=?",
-                "DELETE FROM secure_own_outcomes WHERE hash=?",
                 "DELETE FROM secure_outbox WHERE hash=?",
                 "DELETE FROM secure_unoffered WHERE hash=?",
                 "DELETE FROM secure_ack WHERE hash=?",

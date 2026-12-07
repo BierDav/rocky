@@ -348,7 +348,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
     ) -> Result<(), Error> {
         self.keep_outcomes(id).await?;
-        self.forget_owed_outcomes_replayed_in(id).await?;
+        self.forget_expected_outcomes_replayed_in(id).await?;
         self.conn
             .execute("DELETE FROM secure_replayed WHERE scope=?", [id])
             .await?;
@@ -512,7 +512,7 @@ impl<A: RowApplication> Inner<A> {
         let id = self.find_scope_id(scope).await?;
         if let Some(id) = id {
             self.keep_outcomes(id).await?;
-            self.forget_owed_outcomes_replayed_in(id).await?;
+            self.forget_expected_outcomes_replayed_in(id).await?;
             self.conn
                 .execute("DELETE FROM secure_replayed WHERE scope=?", [id])
                 .await?;

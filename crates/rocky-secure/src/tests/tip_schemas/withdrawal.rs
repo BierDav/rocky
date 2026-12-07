@@ -281,11 +281,7 @@ async fn withdrawing_a_stage_does_not_sign_the_sources_outcome_records_again() {
         frames,
         "the source's own frames still carry their outcome records, so none is signed again"
     );
-    assert!(
-        stored(&replica, "SELECT 1 FROM secure_outcome_owed")
-            .await
-            .is_empty()
-    );
+    assert!(replica.unsigned_outcomes_for_test().await.is_empty());
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

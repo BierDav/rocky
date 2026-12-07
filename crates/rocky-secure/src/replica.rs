@@ -1832,7 +1832,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             let Some(scope) = inner.deferred_maintenance.first().copied() else {
                 inner.checkpoint_if_due().await;
-                return true;
+                return match self.settle_owed(inner).await {
+                    Ok(_) => true,
+                    Err(error) => {
+                        self.inner.lock(Class::Background).await.maintenance_error =
+                            Some(error.to_string());
+                        false
+                    }
+                };
             };
             if !inner.maintain(scope).await {
                 inner.deferred_maintenance.remove(&scope);

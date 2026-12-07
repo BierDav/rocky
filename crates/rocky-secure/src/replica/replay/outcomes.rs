@@ -356,7 +356,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.conn
             .execute(
-                "DELETE FROM secure_outcome_owed WHERE txn IN (SELECT txn FROM secure_replayed WHERE scope=?)",
+                "DELETE FROM secure_outcome_owed WHERE txn IN (SELECT txn FROM secure_replayed WHERE scope=?1) OR scope=(SELECT scope FROM secure_scope_state WHERE id=?1)",
                 [scope],
             )
             .await?;
@@ -436,12 +436,6 @@ impl<A: RowApplication> Inner<A> {
             Err(error) if error.reason() == FailureReason::Denial => return Ok(false),
             Err(error) => return Err(error),
         };
-        self.conn
-            .execute(
-                "DELETE FROM secure_outcome_owed WHERE NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.txn=secure_outcome_owed.txn)",
-                (),
-            )
-            .await?;
         let corrupt = || Error::Corrupt("owed outcome".into());
         let owed = match only {
             Some(transaction) => collect_rows(
@@ -484,7 +478,7 @@ impl<A: RowApplication> Inner<A> {
                     continue;
                 }
             };
-            if self.own_pending(resource, node).await? || !self.may_sign_now(resource) {
+            if self.own_pending(resource, node).await? || !self.may_sign_now(resource).await? {
                 continue;
             }
             self.conn.execute("SAVEPOINT owed_outcome", ()).await?;
@@ -521,9 +515,17 @@ impl<A: RowApplication> Inner<A> {
         Ok(signed_any)
     }
 
-    fn may_sign_now(&self, scope: ResourceScope) -> bool {
-        self.ensure_tip_writable(scope.domain).is_ok()
-            && self.config.keys.iter().any(|key| key.scope == scope)
+    async fn may_sign_now(&self, scope: ResourceScope) -> Result<bool, Error> {
+        if self.ensure_tip_writable(scope.domain).is_err()
+            || !self.config.keys.iter().any(|key| key.scope == scope)
+        {
+            return Ok(false);
+        }
+        match self.refuse_intent_blockers(scope).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.reason() == FailureReason::Denial => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {

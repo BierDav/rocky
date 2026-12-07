@@ -1924,10 +1924,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if limits.hard_bytes == 0 {
             return Err(denied("invalid retention limits"));
         }
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .limits = limits;
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.limits = limits;
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
     pub async fn retention_usage(&self) -> Result<RetentionUsage, Error> {

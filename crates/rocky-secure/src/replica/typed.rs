@@ -275,6 +275,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         inner.workspace.typed = Some(Arc::new(typed));
         inner.start_events();
+        drop(self.settle_owed(inner).await?);
         Ok(())
     }
 }

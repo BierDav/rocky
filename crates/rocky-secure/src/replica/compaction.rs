@@ -1396,6 +1396,9 @@ impl<A: RowApplication> Inner<A> {
                     ]),
                 )
                 .await?;
+            for (_, id) in self.domain_scopes(domain).await? {
+                self.forget_owed_outcomes_replayed_in(id).await?;
+            }
             return Ok(false);
         }
         self.conn

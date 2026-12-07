@@ -901,6 +901,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let settled = transaction!(inner, |inner| inner.settle_seal_rebootstrap(domain).await)?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await?;
+        drop(self.settle_owed(inner).await?);
         Ok(settled)
     }
     pub async fn unlisted_checkpoints(

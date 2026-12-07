@@ -2402,6 +2402,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if report.pruned > 0 {
             inner.reclaim_free_pages().await;
         }
+        inner.settle_owed_outcomes().await?;
         let finalized = inner.finalized(domain).await?;
         report.finalized = finalized.last().map(|known| known.seal);
         report.compacted = finalized

@@ -181,7 +181,7 @@ impl<A: RowApplication> Inner<A> {
         )))
     }
 
-    pub(in crate::replica) async fn outcome_records(
+    async fn outcome_records(
         &self,
         transaction: Commitment,
     ) -> Result<Vec<(Vec<u8>, i64, OutcomeRecord)>, Error> {
@@ -289,13 +289,7 @@ impl<A: RowApplication> Inner<A> {
             let scope = operation.header.extensions.scope;
             let id = self.scope_id(scope).await?;
             members.push((*member, id));
-            let writes = grants.iter().any(|grant| {
-                grant.scope == scope
-                    && [Right::Insert, Right::Update, Right::Delete]
-                        .iter()
-                        .any(|right| grant.rights.contains(right))
-            });
-            if writes && self.holds(scope).await? && !self.own_pending(scope, node).await? {
+            if self.may_author_outcome(scope, &grants).await? {
                 logs.push(scope);
             }
         }
@@ -311,21 +305,6 @@ impl<A: RowApplication> Inner<A> {
             replayed.push((member, self.prefix(id, &position).await?));
         }
         replayed.sort_by_key(|(member, _)| *member);
-        let own = self.own_outcome(transaction, node).await?;
-        let unchanged = own.as_ref().is_some_and(|(_, own)| {
-            own.dropped == dropped
-                && match now {
-                    true => own
-                        .replayed
-                        .iter()
-                        .map(|(member, _)| member)
-                        .eq(replayed.iter().map(|(member, _)| member)),
-                    false => own.replayed == replayed,
-                }
-        });
-        if unchanged {
-            return Ok(());
-        }
         let linked = self.linked_prefixes(held, &position).await?;
         let record = OutcomeRecord {
             transaction,
@@ -335,6 +314,13 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
+        let own = self.own_outcome(transaction, node).await?;
+        if own
+            .as_ref()
+            .is_some_and(|(_, own)| same_outcome(own, &record))
+        {
+            return Ok(());
+        }
         record.check().map_err(denied)?;
         let signed = own.map_or(0, |(sequence, _)| sequence);
         self.store_outcome(node.as_bytes(), signed, &record).await?;
@@ -358,6 +344,20 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
+    async fn may_author_outcome(
+        &self,
+        scope: ResourceScope,
+        grants: &[rocky_core::ResourceGrant],
+    ) -> Result<bool, Error> {
+        let writes = grants.iter().any(|grant| {
+            grant.scope == scope
+                && [Right::Insert, Right::Update, Right::Delete]
+                    .iter()
+                    .any(|right| grant.rights.contains(right))
+        });
+        Ok(writes && self.holds(scope).await?)
+    }
+
     async fn own_outcome(
         &self,
         transaction: Commitment,
@@ -379,22 +379,23 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         let time = now()?;
-        transaction!(self, |inner| inner.publish_owed_outcomes(None, time).await)?;
-        Ok(true)
+        transaction!(self, |inner| inner.publish_owed_outcomes(None, time).await)
     }
 
     pub(in crate::replica) async fn publish_owed_outcomes(
         &self,
         only: Option<Commitment>,
         time: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let Some(node) = self
             .node_author
             .as_ref()
             .map(|author| author.key.public_key())
         else {
-            return Ok(());
+            return Ok(false);
         };
+        let grants = self.local_grants(time)?;
+        let mut published = false;
         let corrupt = || Error::Corrupt("owed outcome".into());
         let owed =
             match only {
@@ -431,10 +432,21 @@ impl<A: RowApplication> Inner<A> {
                     .await?;
                 continue;
             };
+            let id = match self.find_scope_id(resource).await? {
+                Some(id) if self.may_author_outcome(resource, &grants).await? => id,
+                _ => {
+                    self.conn
+                        .execute(
+                            "DELETE FROM secure_outcome_owed WHERE txn=? AND scope=?",
+                            [txn.clone(), scope.clone()],
+                        )
+                        .await?;
+                    continue;
+                }
+            };
             if self.own_pending(resource, node).await? {
                 continue;
             }
-            let id = self.scope_id(resource).await?;
             self.conn.execute("SAVEPOINT owed_outcome", ()).await?;
             let signed = async {
                 let tip = self.author_tip(resource, id, node).await?;
@@ -445,6 +457,7 @@ impl<A: RowApplication> Inner<A> {
             match signed {
                 Ok(frame) => {
                     self.conn.execute("RELEASE owed_outcome", ()).await?;
+                    published = true;
                     let sequence = frame.operation_ref()?.header.extensions.author_sequence;
                     self.store_outcome(node.as_bytes(), sequence, &record)
                         .await?;
@@ -458,13 +471,17 @@ impl<A: RowApplication> Inner<A> {
                 Err(error) => {
                     self.conn.execute("ROLLBACK TO owed_outcome", ()).await?;
                     self.conn.execute("RELEASE owed_outcome", ()).await?;
+                    self.clear_applied_cache();
                     if !matches!(error.reason(), FailureReason::Denial | FailureReason::Quota) {
                         return Err(error);
                     }
                 }
             }
         }
-        Ok(())
+        if published {
+            self.frames.send_replace(());
+        }
+        Ok(published)
     }
 
     async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {
@@ -748,6 +765,13 @@ impl<A: RowApplication> Inner<A> {
             self.publish_outcome(transaction, &held, dropped, time, true)
                 .await?;
         }
-        self.publish_owed_outcomes(None, time).await
+        self.publish_owed_outcomes(None, time).await.map(drop)
     }
+}
+
+fn same_outcome(own: &OutcomeRecord, record: &OutcomeRecord) -> bool {
+    own.after_seal == record.after_seal
+        && own.replayed == record.replayed
+        && own.linked == record.linked
+        && own.dropped == record.dropped
 }

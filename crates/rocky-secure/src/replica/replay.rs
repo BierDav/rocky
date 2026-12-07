@@ -1458,40 +1458,19 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
-        const COVERED: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
-        let (sealing, values) = match self.first_unsettled(scope, through).await? {
-            Some(open) => {
-                let [_, era, clock, author, sequence] =
-                    <[SqlValue; 5]>::try_from(order_bindings(scope, &open)?)
-                        .map_err(|_| Error::Corrupt("replayed order".into()))?;
-                (
-                    format!("{COVERED} AND (era,clock,author,sequence)<(?3,?4,?5,?6)"),
-                    vec![
-                        SqlValue::Integer(scope),
-                        SqlValue::Integer(through),
-                        era,
-                        clock,
-                        author,
-                        sequence,
-                    ],
-                )
-            }
-            None => (
-                COVERED.to_owned(),
-                vec![SqlValue::Integer(scope), SqlValue::Integer(through)],
-            ),
-        };
+        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) AND (members=1 OR members=(SELECT COUNT(*) FROM secure_outcome_members m WHERE m.txn=secure_replayed.txn))";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
-            let mut own = values.clone();
-            own.push(writer_value(author));
-            let marker = own.len();
             for row in collect_rows(
                 self.conn
                     .query(
                         format!(
-                            "SELECT DISTINCT txn FROM secure_replayed WHERE {sealing} AND author=?{marker}"
+                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?3"
                         ),
-                        bindings(own),
+                        bindings(vec![
+                            SqlValue::Integer(scope),
+                            SqlValue::Integer(through),
+                            writer_value(author),
+                        ]),
                     )
                     .await?,
             )
@@ -1509,107 +1488,20 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {sealing} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
-                bindings(values.clone()),
+                format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {SEALING} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
+                [scope, through],
             )
             .await?;
         self.conn
             .execute(
-                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {sealing}"),
-                bindings(values),
+                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {SEALING}"),
+                [scope, through],
             )
             .await?;
         self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;
         Ok(())
-    }
-
-    async fn first_unsettled(&self, scope: i64, through: i64) -> Result<Option<Order>, Error> {
-        let corrupt = || Error::Corrupt("replayed transaction".into());
-        let open = collect_rows(
-            self.conn
-                .query(
-                    "SELECT era,clock,author,sequence,txn,members FROM secure_replayed WHERE scope=?1 AND sealed=0 AND members>1 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) ORDER BY era,clock,author,sequence",
-                    [scope, through],
-                )
-                .await?,
-        )
-        .await?;
-        if open.is_empty() {
-            return Ok(None);
-        }
-        let covered = self.sealed_frontier(scope).await?;
-        let mut settled = BTreeMap::new();
-        for row in open {
-            let [.., SqlValue::Blob(txn), SqlValue::Integer(members)] = row.as_slice() else {
-                return Err(corrupt());
-            };
-            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-            let known = match settled.get(&transaction) {
-                Some(known) => *known,
-                None => {
-                    let known = self
-                        .outcome_settled(transaction, *members, &covered)
-                        .await?;
-                    settled.insert(transaction, known);
-                    known
-                }
-            };
-            if !known {
-                return Ok(Some(order_of(&row)?));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn outcome_settled(
-        &self,
-        transaction: Commitment,
-        members: i64,
-        covered: &BTreeMap<WriterId, u64>,
-    ) -> Result<bool, Error> {
-        let mut settled = BTreeSet::new();
-        for (.., record) in self.outcome_records(transaction).await? {
-            let after_the_seal =
-                record
-                    .replayed
-                    .iter()
-                    .flat_map(|(_, prefix)| prefix)
-                    .any(|mark| {
-                        covered
-                            .get(&mark.author)
-                            .is_none_or(|through| *through < mark.sequence)
-                    });
-            if !after_the_seal {
-                settled.extend(record.replayed.iter().map(|(member, _)| *member));
-            }
-        }
-        Ok(i64::try_from(settled.len()).is_ok_and(|settled| settled == members))
-    }
-
-    async fn sealed_frontier(&self, scope: i64) -> Result<BTreeMap<WriterId, u64>, Error> {
-        let rows = collect_rows(
-            self.conn
-                .query("SELECT scope FROM secure_scope_state WHERE id=?", [scope])
-                .await?,
-        )
-        .await?;
-        let Some([SqlValue::Blob(resource)]) = rows.first().map(Vec::as_slice) else {
-            return Err(Error::Corrupt("replayed scope".into()));
-        };
-        let resource: ResourceScope = decode(resource)?;
-        if self.graph_for(resource.domain).is_err() {
-            return Ok(BTreeMap::new());
-        }
-        let mut covered = BTreeMap::new();
-        for (_, frontier) in self.finalized_frontiers(resource.domain, i64::MAX).await? {
-            for (author, sequence) in frontier {
-                let through = covered.entry(author).or_insert(sequence);
-                *through = (*through).max(sequence);
-            }
-        }
-        Ok(covered)
     }
 
     async fn replay_intents(

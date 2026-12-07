@@ -393,7 +393,7 @@ async fn a_seal_covers_a_transaction_once_every_member_has_a_record() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_rewind_waits_for_its_partition_keys_and_records_only_changed_outcomes() {
+async fn a_rewind_waits_for_its_partition_keys_and_republishes_the_moved_prefixes() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
     let (w, x, r) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
@@ -449,8 +449,8 @@ async fn a_rewind_waits_for_its_partition_keys_and_records_only_changed_outcomes
     assert_eq!(keys(&f, &writer, &["A", "B"]).await.len(), 3);
     assert_eq!(
         records(&f, &writer, &w, "A").await.len(),
-        1,
-        "the writer's rewound transaction redoes with the same outcome and publishes no new record"
+        2,
+        "the writer's rewound transaction keeps its outcome but now follows the earlier insert, so its record names the new prefix"
     );
 }
 

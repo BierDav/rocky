@@ -697,7 +697,7 @@ impl<A: RowApplication> Inner<A> {
                         self.write_materialized(frame, rows, admission, payload.as_ref().ok())
                             .await?;
                         if let Some(record) = outcome {
-                            self.carry_own_outcome(frame, record, time).await?;
+                            self.note_own_outcome(frame, record).await?;
                         }
                         self.note_settled(operation.hash);
                         Ok(Outcome::Applied)

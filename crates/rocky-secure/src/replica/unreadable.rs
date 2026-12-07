@@ -7,7 +7,7 @@ const SCOPE_NUMBERED_TABLES: &str = "SELECT m.name FROM sqlite_schema m JOIN pra
 
 const SCOPE_RECORDS: [&str; 9] = [
     "secure_held_frames",
-    "secure_outcome_owed",
+    "secure_outcome_expected",
     "secure_own_outcomes",
     "secure_keys",
     "secure_key_epochs",
@@ -22,7 +22,7 @@ const UNSCOPED_RECORDS: [&str; 8] = [
     "secure_held_resolved",
     "secure_outcomes",
     "secure_outcome_members",
-    "secure_outcome_owed",
+    "secure_outcome_expected",
     "secure_outcome_divergence",
     "secure_kept_outcomes",
     "secure_schema_drops",

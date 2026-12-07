@@ -317,6 +317,7 @@ async fn an_open_transaction_behind_a_compacted_seal_still_publishes_its_outcome
             "secure_outcomes",
             "secure_outcome_members",
             "secure_own_outcomes",
+            "secure_outcome_expected",
         ] {
             inner
                 .conn

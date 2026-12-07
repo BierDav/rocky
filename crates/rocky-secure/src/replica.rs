@@ -532,6 +532,10 @@ pub(super) struct Inner<A> {
     checkpoint_exports: checkpoint::ExportLeases,
     #[cfg(any(test, feature = "test-support"))]
     checkpoint_export_change: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    withheld_outcome_signatures: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    maintenance_passes: u64,
     #[cfg(test)]
     checkpoint_export_pause: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -1269,6 +1273,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             checkpoint_exports: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             checkpoint_export_change: None,
+            #[cfg(any(test, feature = "test-support"))]
+            withheld_outcome_signatures: false,
+            #[cfg(any(test, feature = "test-support"))]
+            maintenance_passes: 0,
             #[cfg(test)]
             checkpoint_export_pause: None,
             #[cfg(test)]
@@ -1832,6 +1840,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             let Some(scope) = inner.deferred_maintenance.first().copied() else {
                 inner.checkpoint_if_due().await;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    inner.maintenance_passes += 1;
+                }
                 return match self.settle_owed(inner).await {
                     Ok(_) => true,
                     Err(error) => {
@@ -2055,6 +2067,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.quiet_pause = Some((reached, resume));
         inner.workspace.queries.cursors.held_opens()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn maintenance_passes(&self) -> u64 {
+        self.inner.lock(Class::Background).await.maintenance_passes
     }
     #[cfg(any(test, feature = "test-support"))]
     pub async fn preempt_reader_opens(&self, count: usize) {

@@ -1731,7 +1731,14 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
             }
         }
         match replica.flush().await {
-            Ok(_) if replica.maintain().await => retry.reset(),
+            Ok(_) if replica.maintain().await => match replica.owes_outcomes().await {
+                Ok(false) => retry.reset(),
+                Ok(true) => retry.failed(),
+                Err(error) => {
+                    tracing::warn!(%error, "owed outcome check failed; maintenance retries");
+                    retry.failed();
+                }
+            },
             Ok(_) => retry.soon(),
             Err(error) => {
                 tracing::warn!(%error, "background flush failed; maintenance remains queued");

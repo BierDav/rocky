@@ -2659,6 +2659,8 @@ mod error_tests {
 mod delivery_tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
+mod owed_outcome_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod revocation_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod rights_change_tests;

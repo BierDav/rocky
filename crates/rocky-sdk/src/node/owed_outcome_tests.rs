@@ -148,3 +148,48 @@ async fn a_burst_of_writes_does_not_stretch_the_owed_outcome_backoff() -> Result
         })
         .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn passes_that_find_a_commit_not_yet_durable_do_not_stretch_the_owed_outcome_backoff()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hosted = owner(&root.path().join("owner")).await?;
+            let node = hosted.node.upgrade().ok_or("the hosted node stopped")?;
+            node.replica.withhold_outcome_signatures(true).await;
+            for index in 0..8 {
+                node.replica.postpone_maintenance(true).await;
+                hosted
+                    .database
+                    .write(async |tx| {
+                        tx.execute(
+                            "INSERT INTO items(key) VALUES(?)",
+                            vec![rocky_core::SqlValue::Text(format!("overlap {index}"))],
+                        )
+                        .await?;
+                        tx.execute(
+                            "INSERT INTO notes(key) VALUES(?)",
+                            vec![rocky_core::SqlValue::Text(format!("overlap {index}"))],
+                        )
+                        .await?;
+                        Ok::<(), crate::Error>(())
+                    })
+                    .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                node.replica.postpone_maintenance(false).await;
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+            assert!(node.replica.owes_outcomes().await?);
+            node.replica.withhold_outcome_signatures(false).await;
+            let released = tokio::time::Instant::now();
+            until(async || Ok(!node.replica.owes_outcomes().await?)).await?;
+            let waited = released.elapsed();
+            assert!(
+                waited <= std::time::Duration::from_secs(20),
+                "a pass that finds a commit not yet durable keeps the owed-outcome deadline: waited {waited:?}"
+            );
+            Ok(())
+        })
+        .await
+}

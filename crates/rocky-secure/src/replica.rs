@@ -538,6 +538,8 @@ pub(super) struct Inner<A> {
     #[cfg(any(test, feature = "test-support"))]
     failing_outcome_settles: bool,
     #[cfg(any(test, feature = "test-support"))]
+    postponed_maintenance: bool,
+    #[cfg(any(test, feature = "test-support"))]
     maintenance_passes: u64,
     #[cfg(test)]
     checkpoint_export_pause: Option<(
@@ -1282,6 +1284,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             #[cfg(any(test, feature = "test-support"))]
             failing_outcome_settles: false,
             #[cfg(any(test, feature = "test-support"))]
+            postponed_maintenance: false,
+            #[cfg(any(test, feature = "test-support"))]
             maintenance_passes: 0,
             #[cfg(test)]
             checkpoint_export_pause: None,
@@ -1844,6 +1848,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if foreign_commit_not_durable {
                 return Ok(false);
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if inner.postponed_maintenance {
+                return Ok(false);
+            }
             let Some(scope) = inner.deferred_maintenance.first().copied() else {
                 inner.checkpoint_if_due().await;
                 #[cfg(any(test, feature = "test-support"))]
@@ -2076,6 +2084,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.quiet_pause = Some((reached, resume));
         inner.workspace.queries.cursors.held_opens()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn postpone_maintenance(&self, postponed: bool) {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .postponed_maintenance = postponed;
     }
     #[cfg(any(test, feature = "test-support"))]
     pub async fn maintenance_passes(&self) -> u64 {

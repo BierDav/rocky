@@ -1700,10 +1700,7 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
     let mut retry = crate::scheduling::Retry::default();
     let mut owed = crate::scheduling::Retry::default();
     'settle: loop {
-        let deadline = [retry.deadline(), owed.deadline()]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline = retry.deadline().or_else(|| owed.deadline());
         let triggered_by_change = tokio::select! {
             changed = revisions.changed() => {
                 if changed.is_err() {
@@ -1741,7 +1738,6 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
             Err(error) => {
                 tracing::warn!(%error, "background flush failed; maintenance remains queued");
                 retry.failed();
-                owed.wake();
                 continue;
             }
         };
@@ -1760,14 +1756,10 @@ async fn settle_commits(replica: EncryptedReplica<rocky_core::TypedRows>) {
                     }
                 }
             }
-            Ok(false) => {
-                retry.soon();
-                owed.wake();
-            }
+            Ok(false) => retry.soon(),
             Err(error) => {
                 tracing::warn!(%error, "background maintenance failed; it retries with backoff");
                 retry.failed();
-                owed.wake();
             }
         }
     }

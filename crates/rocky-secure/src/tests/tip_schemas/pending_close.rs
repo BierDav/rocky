@@ -1660,6 +1660,50 @@ async fn a_scope_with_the_devices_own_waiting_frame_stays_owed_while_that_frame_
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_later_own_record_that_ends_a_log_after_an_earlier_one_settled_it_owes_that_log_again() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    let applied = record_of(&a, &a_key, transaction).await.unwrap();
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    assert!(
+        record_of(&a, &a_key, transaction)
+            .await
+            .unwrap()
+            .dropped
+            .is_some(),
+        "b's earlier insert makes a sign a later record that drops the transaction"
+    );
+    let restored = open(&lineage, &dir, "restored", &a_key).await;
+    restored.withhold_outcome_signatures(true).await;
+    acknowledge_own_log(&lineage, &b, &restored, &a).await;
+    receive(&lineage, (&a, &a_key), (&restored, &a_key)).await;
+    assert_eq!(pending(&restored).await, 0);
+    assert!(
+        matches!(
+            outcome(&restored, transaction).await,
+            Some(TransactionOutcome::Applied { .. })
+        ),
+        "without b's insert the restored device replays the transaction as applied"
+    );
+    assert_eq!(
+        stored_owed(&restored).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "a's earlier applied records settle both logs, and its later dropped records then end them"
+    );
+    assert_eq!(
+        owed_record(&restored, transaction)
+            .await
+            .map(|owed| owed.replayed),
+        Some(applied.replayed)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_older_own_record_that_applies_late_does_not_replace_the_record_still_owed() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
@@ -2239,6 +2283,53 @@ async fn a_new_line_node_owes_a_record_that_only_the_previous_node_carries() {
         stored_owed(&a).await,
         owed_scopes(&lineage, &["items", "tags"]),
         "the seal restores the applied record, which only the previous node's tags log carries"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_own_record_received_under_another_line_node_counts_once_the_device_returns_to_its_node()
+{
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a_key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let reporter_key = PrivateKey::new();
+    let reporter = open(&lineage, &dir, "reporter", &reporter_key).await;
+    insert_with_tag(&a, "shared").await;
+    let restored = open(&lineage, &dir, "restored", &a_key).await;
+    restored.withhold_outcome_signatures(true).await;
+    let own = {
+        let inner = restored.inner.lock(crate::replica::Class::Background).await;
+        crate::LineNode {
+            credentials: inner.config.credentials.clone(),
+            key: inner.config.node.clone(),
+        }
+    };
+    let line = PrivateKey::new();
+    let user = PrivateKey::from_bytes(&rocky_core::commitment(
+        "lineage.user",
+        a_key.public_key().as_bytes(),
+    ));
+    restored
+        .select_line_node_unchecked(crate::LineNode {
+            credentials: lineage.certified(2, &user, &line),
+            key: line,
+        })
+        .await
+        .unwrap();
+    acknowledge_own_log(&lineage, &reporter, &restored, &a).await;
+    receive(&lineage, (&a, &a_key), (&restored, &a_key)).await;
+    assert_eq!(pending(&restored).await, 0);
+    assert_eq!(
+        stored_owed(&restored).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "the selected line node carries no record of its own"
+    );
+    restored.select_line_node_unchecked(own).await.unwrap();
+    assert_eq!(
+        owed(&restored).await,
+        0,
+        "back on its own node, the device's logs already carry the record it received meanwhile"
     );
 }
 

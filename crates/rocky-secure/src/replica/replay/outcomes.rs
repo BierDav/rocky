@@ -380,27 +380,112 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn carry_own_outcome(
+    pub(in crate::replica) async fn carry_own_outcome(
         &self,
         frame: &EncryptedFrame,
         record: &OutcomeRecord,
+        time: u64,
     ) -> Result<(), Error> {
+        let publisher = frame.operation_ref()?.header.public_key;
+        if !self.signs_as_this_device(publisher).await? {
+            return Ok(());
+        }
         self.record_own_outcome(frame, record).await?;
-        let scope = encode(&frame.operation_ref()?.header.extensions.scope)?;
-        let carried = self
-            .owed_outcomes(record.transaction)
-            .await?
-            .get(&scope)
-            .is_some_and(|owed| same_outcome(owed, record));
-        if carried {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_outcome_owed WHERE txn=? AND scope=?",
-                    [record.transaction.to_vec(), scope],
-                )
+        if self
+            .node_author
+            .as_ref()
+            .is_some_and(|author| author.key.public_key() == publisher)
+        {
+            self.reconcile_owed_outcome(record.transaction, time)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn signs_as_this_device(&self, publisher: PublicKey) -> Result<bool, Error> {
+        if self.own_authors().contains(&publisher) {
+            return Ok(true);
+        }
+        Ok(!collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 FROM secure_line_nodes WHERE node=?",
+                    [publisher.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty())
+    }
+
+    async fn reconcile_owed_outcome(
+        &self,
+        transaction: Commitment,
+        time: u64,
+    ) -> Result<(), Error> {
+        let (frames, dropped) = self.replayed_members(transaction).await?;
+        if !frames.is_empty() {
+            let held: Vec<_> = frames
+                .iter()
+                .map(|(frame, member)| (frame, *member))
+                .collect();
+            return self
+                .publish_outcome(transaction, &held, dropped, time, false)
+                .await;
+        }
+        let owed = self.owed_outcomes(transaction).await?;
+        let Some(expected) = owed.values().next() else {
+            return Ok(());
+        };
+        let encoded = encode(expected)?;
+        for (scope, carried) in self.carried_outcomes(transaction).await? {
+            if same_outcome(&carried, expected) {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_outcome_owed WHERE txn=? AND scope=?",
+                        [transaction.to_vec(), scope],
+                    )
+                    .await?;
+            } else {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO secure_outcome_owed VALUES(?,?,?)",
+                        [transaction.to_vec(), scope, encoded.clone()],
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn replayed_members(
+        &self,
+        transaction: Commitment,
+    ) -> Result<(Vec<(EncryptedFrame, u16)>, Option<DropReason>), Error> {
+        let corrupt = || Error::Corrupt("replayed member".into());
+        let mut frames = Vec::new();
+        let mut dropped = None;
+        for member in collect_rows(
+            self.conn
+                .query(
+                    "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
+                    [transaction.to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(hash), SqlValue::Integer(index), reason] = member.as_slice() else {
+                return Err(corrupt());
+            };
+            let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
+            let frame = self.frame(hash).await?.ok_or_else(corrupt)?;
+            if let SqlValue::Text(reason) = reason {
+                dropped = Some(reason_named(reason)?);
+            }
+            frames.push((frame, u16::try_from(*index).map_err(|_| corrupt())?));
+        }
+        Ok((frames, dropped))
     }
 
     pub(in crate::replica) async fn forget_owed_outcomes_replayed_in(
@@ -540,6 +625,7 @@ impl<A: RowApplication> Inner<A> {
             .await?,
         };
         let mut signed_any = false;
+        let mut carried = BTreeMap::new();
         for row in owed {
             let [
                 SqlValue::Blob(txn),
@@ -551,6 +637,15 @@ impl<A: RowApplication> Inner<A> {
             };
             let resource: ResourceScope = decode(scope)?;
             let record: OutcomeRecord = decode(record)?;
+            let carried_here = match carried.entry(record.transaction) {
+                std::collections::btree_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::btree_map::Entry::Vacant(unread) => {
+                    unread.insert(self.carried_outcomes(record.transaction).await?)
+                }
+            };
+            let already_carried = carried_here
+                .get(scope)
+                .is_some_and(|known| same_outcome(known, &record));
             let settled = || {
                 self.conn.execute(
                     "DELETE FROM secure_outcome_owed WHERE txn=? AND scope=?",
@@ -558,7 +653,11 @@ impl<A: RowApplication> Inner<A> {
                 )
             };
             let id = match self.find_scope_id(resource).await? {
-                Some(id) if self.may_author_outcome(resource, &grants).await? => id,
+                Some(id)
+                    if !already_carried && self.may_author_outcome(resource, &grants).await? =>
+                {
+                    id
+                }
                 _ => {
                     settled().await?;
                     continue;
@@ -659,17 +758,10 @@ impl<A: RowApplication> Inner<A> {
         let header = &frame.operation_ref()?.header;
         let publisher = header.public_key;
         let sequence = header.extensions.author_sequence;
-        let own = self
-            .node_author
-            .as_ref()
-            .is_some_and(|author| author.key.public_key() == publisher);
         let stored = self.outcome_records(record.transaction).await?;
         if stored.iter().any(|(stored, at, _)| {
             stored.as_slice() == publisher.as_bytes() && *at as u64 >= sequence
         }) {
-            if own {
-                self.carry_own_outcome(frame, record).await?;
-            }
             return Ok(Ok(()));
         }
         if let Some((.., other)) = stored.iter().find(|(stored, _, other)| {
@@ -699,9 +791,6 @@ impl<A: RowApplication> Inner<A> {
                 "divergent outcome records for one transaction: {} and {}",
                 other.engine, record.engine
             )));
-        }
-        if own {
-            self.carry_own_outcome(frame, record).await?;
         }
         self.store_outcome(publisher.as_bytes(), sequence, record)
             .await?;
@@ -919,29 +1008,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(corrupt());
             };
             let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-            let mut frames = Vec::new();
-            let mut dropped = None;
-            for member in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
-                        [txn.clone()],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Blob(hash), SqlValue::Integer(index), reason] = member.as_slice()
-                else {
-                    return Err(corrupt());
-                };
-                let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
-                let frame = self.frame(hash).await?.ok_or_else(corrupt)?;
-                if let SqlValue::Text(reason) = reason {
-                    dropped = Some(reason_named(reason)?);
-                }
-                frames.push((frame, *index as u16));
-            }
+            let (frames, dropped) = self.replayed_members(transaction).await?;
             let held: Vec<_> = frames
                 .iter()
                 .map(|(frame, index)| (frame, *index))

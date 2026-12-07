@@ -686,7 +686,8 @@ impl<A: RowApplication> Inner<A> {
             let result = match materialized {
                 Ok((rows, admission)) => {
                     let applied = async {
-                        if let Some(record) = payload.as_ref().ok().and_then(RowPayload::outcome)
+                        let outcome = payload.as_ref().ok().and_then(RowPayload::outcome);
+                        if let Some(record) = outcome
                             && let Err(divergence) = self.apply_outcome(frame, record, time).await?
                         {
                             self.reject(operation.hash).await?;
@@ -695,6 +696,9 @@ impl<A: RowApplication> Inner<A> {
                         self.record_key(key).await?;
                         self.write_materialized(frame, rows, admission, payload.as_ref().ok())
                             .await?;
+                        if let Some(record) = outcome {
+                            self.carry_own_outcome(frame, record, time).await?;
+                        }
                         self.note_settled(operation.hash);
                         Ok(Outcome::Applied)
                     }

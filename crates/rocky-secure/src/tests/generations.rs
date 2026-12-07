@@ -570,6 +570,22 @@ impl Lineage {
         let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
         self.certified(generation, &PrivateKey::from_bytes(&user), node)
     }
+    pub(super) fn credentials_until(
+        &self,
+        generation: u32,
+        node: &PrivateKey,
+        until: u64,
+    ) -> CredentialChain {
+        let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
+        self.certified_until(
+            generation,
+            &PrivateKey::from_bytes(&user),
+            node,
+            None,
+            None,
+            Some(until),
+        )
+    }
     pub(super) fn certified(
         &self,
         generation: u32,

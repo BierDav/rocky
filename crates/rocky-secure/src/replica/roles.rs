@@ -991,11 +991,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         credentials: &CredentialChain,
         frontier: &ScopeFrontier,
     ) -> Result<(), Error> {
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .record_frontier(peer, credentials, frontier)
-            .await
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.record_frontier(peer, credentials, frontier).await?;
+        drop(self.settle_owed(inner).await?);
+        Ok(())
     }
     pub(crate) async fn authorize_scope_peer(
         &self,
@@ -1032,6 +1031,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .cloned()
             .collect();
         inner.store_frontiers(peer, &grants, &held).await?;
+        inner = self.settle_owed(inner).await?;
         let mut replies = Vec::new();
         for frontier in frontiers {
             if !holds_whole(&grants, frontier.scope) || !inner.holds(frontier.scope).await? {

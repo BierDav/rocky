@@ -765,6 +765,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut reordered = false;
         for (scope, id) in self.domain_scopes(domain).await? {
+            self.forget_owed_outcomes_replayed_in(id).await?;
             if self.replayed_scope(scope) {
                 reordered |= self.join_open_era(id, 0).await?;
             }

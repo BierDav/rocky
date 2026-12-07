@@ -381,11 +381,17 @@ async fn a_seal_covers_a_transaction_once_every_member_has_a_record() {
     assert_eq!(partial.unsealed_replayed_transactions().await.unwrap(), 0);
 
     lose_outcome_records(&writer).await;
+    let mut revisions = writer.observe_revision();
+    revisions.mark_unchanged();
     writer.publish_missing_outcomes().await.unwrap();
     assert_eq!(
         records(&f, &writer, &w, "A").await.len(),
         2,
         "a replica holding the transaction whole fills in a lost record"
+    );
+    assert!(
+        revisions.has_changed().unwrap(),
+        "signing the lost record publishes a revision once it commits"
     );
     assert_eq!(records(&f, &writer, &w, "B").await.len(), 2);
     writer.publish_missing_outcomes().await.unwrap();
@@ -447,10 +453,20 @@ async fn a_rewind_waits_for_its_partition_keys_and_republishes_the_moved_prefixe
         ReceiveStatus::Applied
     );
     assert_eq!(keys(&f, &writer, &["A", "B"]).await.len(), 3);
+    let published = records(&f, &writer, &w, "A").await;
+    let [first, republished] = published.as_slice() else {
+        panic!("the writer republishes once: {} records", published.len());
+    };
+    let outcome = |frame: &EncryptedFrame| payload(frame, [1; 32], &f).outcome().cloned().unwrap();
+    let (first, republished) = (outcome(first), outcome(republished));
     assert_eq!(
-        records(&f, &writer, &w, "A").await.len(),
-        2,
-        "the writer's rewound transaction keeps its outcome but now follows the earlier insert, so its record names the new prefix"
+        (republished.transaction, republished.dropped),
+        (first.transaction, first.dropped),
+        "the rewound transaction keeps its outcome"
+    );
+    assert_ne!(
+        republished.replayed, first.replayed,
+        "the republished record names the prefix that now includes the earlier insert"
     );
 }
 

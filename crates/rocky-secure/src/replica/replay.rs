@@ -445,7 +445,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;
-        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX).await)
+        let time = now()?;
+        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX, time).await)
     }
 }
 
@@ -1457,7 +1458,12 @@ impl<A: RowApplication> Inner<A> {
         Ok(frontiers)
     }
 
-    pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
+    pub(super) async fn seal_replayed(
+        &self,
+        scope: i64,
+        through: i64,
+        time: u64,
+    ) -> Result<(), Error> {
         const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) AND (members=1 OR members=(SELECT COUNT(*) FROM secure_outcome_members m WHERE m.txn=secure_replayed.txn))";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
             for row in collect_rows(
@@ -1498,6 +1504,7 @@ impl<A: RowApplication> Inner<A> {
                 [scope, through],
             )
             .await?;
+        self.stamp_sealed_outcomes(scope, time).await?;
         self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;

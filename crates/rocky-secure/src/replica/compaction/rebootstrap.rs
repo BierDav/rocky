@@ -756,7 +756,6 @@ impl<A: RowApplication> Inner<A> {
                 self.anchor_seal_coverage(scope, id).await?;
             }
         }
-        self.retain_sealed_expectations(domain).await?;
         let blob = encode(&domain)?;
         for sql in [
             "DELETE FROM secure_finalized WHERE domain=?",
@@ -765,7 +764,6 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(sql, [blob.clone()]).await?;
         }
         let mut reordered = false;
-        self.forget_expected_outcomes_off_path(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 reordered |= self.join_open_era(id, 0).await?;

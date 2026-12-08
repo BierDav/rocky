@@ -1316,7 +1316,7 @@ impl<A: RowApplication> Inner<A> {
             self.reseed_ledger(*scope, *id).await?;
         }
         for (id, bound) in bounds {
-            self.seal_replayed(id, bound).await?;
+            self.seal_replayed(id, bound, time).await?;
         }
         Ok(BTreeSet::new())
     }

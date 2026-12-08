@@ -2340,7 +2340,7 @@ async fn an_own_record_received_under_another_line_node_counts_once_the_device_r
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn dropping_a_scopes_replayed_history_forgets_the_outcomes_owed_for_it() {
+async fn dropping_a_scopes_replayed_history_keeps_the_outcomes_a_seal_on_the_path_stamped() {
     let ReorderedOutcome {
         lineage,
         full: (a, _),
@@ -2353,9 +2353,9 @@ async fn dropping_a_scopes_replayed_history_forgets_the_outcomes_owed_for_it() {
     );
     a.drop_local_history_for_test(lineage.scope("tags")).await;
     assert_eq!(
-        owed(&a).await,
-        0,
-        "a record computed from replay state that is gone is not signed later"
+        stored_owed(&a).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "the finalized seal stamped both records, so they stay owed without their replay"
     );
 }
 
@@ -2795,7 +2795,7 @@ async fn compaction_forgets_a_carried_record_whatever_a_peer_reports_of_its_log(
             .conn
             .execute(
                 &format!(
-                    "UPDATE secure_peer_frontiers SET held=1000 WHERE (scope,author) IN (SELECT scope,author FROM secure_outcome_expected WHERE hex(txn)='{}')",
+                    "UPDATE secure_peer_frontiers SET held=1000 WHERE (scope,author) IN (SELECT scope,author FROM secure_own_outcomes WHERE hex(txn)='{}')",
                     hex_of(transaction)
                 ),
                 (),
@@ -3042,7 +3042,7 @@ async fn latest_frame_of(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn revoking_the_admin_of_a_compacted_seal_forgets_the_outcomes_owed_on_its_fork() {
+async fn revoking_the_admin_of_a_compacted_seal_signs_nothing_owed_on_its_fork() {
     use rocky_credentials::{
         Authority, ChainLink, CredentialChain, DatabaseContext, Revocation, RevocationMode,
         RevocationSet, SignedRevocation, Signer,
@@ -3053,7 +3053,7 @@ async fn revoking_the_admin_of_a_compacted_seal_forgets_the_outcomes_owed_on_its
     let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
     follow_main(&lineage, &a).await;
     a.withhold_outcome_signatures(true).await;
-    insert_with_tag(&a, "owed").await;
+    let transaction = insert_with_tag(&a, "owed").await;
     assert_eq!(
         stored_owed(&a).await,
         owed_scopes(&lineage, &["items", "tags"])
@@ -3119,10 +3119,20 @@ async fn revoking_the_admin_of_a_compacted_seal_forgets_the_outcomes_owed_on_its
         1,
         "the revoked admin's compacted seal leaves the path"
     );
+    a.withhold_outcome_signatures(false).await;
+    a.flush().await.unwrap();
+    a.maintain().await.unwrap();
+    assert!(
+        a.blockers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|blocker| matches!(blocker.kind, crate::BlockerKind::LostCompaction))
+    );
     assert_eq!(
-        owed(&a).await,
-        0,
-        "the records owed on the lost fork are forgotten with it"
+        record_of(&a, &a_key, transaction).await,
+        None,
+        "nothing owed on the lost fork is signed"
     );
 }
 

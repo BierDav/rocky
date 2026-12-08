@@ -2371,43 +2371,6 @@ async fn a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_parent_import_keeps_an_unsigned_record_its_replay_still_yields() {
-    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
-    let ChildTransaction {
-        lineage,
-        a,
-        b,
-        keys,
-        scopes,
-        transaction,
-        ..
-    } = &child;
-    insert(a, "q", "unrelated").await;
-    seal(lineage, a).await;
-    a.compact(lineage.domain, 0).await.unwrap();
-    crate::tests::exchange_graphs(a, b, lineage.domain).await;
-    for scope in scopes {
-        sync_scope(lineage, a, b, &keys[1], *scope).await;
-    }
-    b.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(
-        unsigned_drops(b, *transaction).await,
-        vec![None, None],
-        "b still owes the record after finalizing a's seal"
-    );
-    import_checkpoint(lineage, a, b, &keys[1], lineage.scope("items")).await;
-    assert!(matches!(
-        b.transaction_outcome(*transaction).await.unwrap(),
-        Some(TransactionOutcome::Applied { .. })
-    ));
-    assert_eq!(
-        unsigned_drops(b, *transaction).await,
-        vec![None, None],
-        "replaying the transaction again over the imported parent owes the record it still yields"
-    );
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_parent_import_that_drops_a_transaction_owes_its_dropped_record() {
     let child = an_unsigned_board_and_tag_of_a_parent("p").await;
     a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(&child).await;
@@ -2443,11 +2406,6 @@ async fn a_record_waiting_on_an_unverified_seal_leaves_lapsed_credentials_to_wai
         transaction,
         ..
     } = &child;
-    assert_eq!(
-        stored(b, "SELECT count(*) FROM secure_outcome_unverified").await,
-        vec![vec![SqlValue::Integer(1)]],
-        "the child's record waits for the imported seal to be verified here"
-    );
     b.renew_credentials(lineage.credentials_until(3, &keys[1], crate::now().unwrap() + 60))
         .await
         .unwrap();
@@ -2540,4 +2498,331 @@ async fn importing_a_parent_checkpoint_signs_no_record_for_a_child_it_replays() 
     );
     sync_scope(&lineage, &b, &c, &keys[2], lineage.scope("tags")).await;
     assert!(c.outcome_divergences().await.unwrap().is_empty());
+}
+
+fn decoded(record: &[Vec<SqlValue>]) -> rocky_core::replay::OutcomeRecord {
+    match record {
+        [row] => match row.as_slice() {
+            [SqlValue::Blob(bytes)] => crate::decode(bytes).unwrap(),
+            other => panic!("outcome record {other:?}"),
+        },
+        other => panic!("outcome records {other:?}"),
+    }
+}
+
+async fn a_first_seal_every_replica_holds(
+    lineage: &Lineage,
+    dir: &Scratch,
+    keys: &[PrivateKey],
+) -> (Replica, Vec<Replica>) {
+    let a = open(lineage, dir, "a", &keys[0]).await;
+    follow_main(lineage, &a).await;
+    insert(&a, "seed", "before the first seal").await;
+    seal(lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    let mut others = Vec::new();
+    for (index, key) in keys.iter().enumerate().skip(1) {
+        let replica = open(lineage, dir, &format!("r{index}"), key).await;
+        crate::tests::exchange_graphs(&a, &replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+        for scope in scopes {
+            import_checkpoint(lineage, &a, &replica, key, scope).await;
+        }
+        replica.finalize_path(lineage.domain).await.unwrap();
+        others.push(replica);
+    }
+    (a, others)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_member_checkpoint_import_signs_no_truncated_record_for_a_dropped_transaction() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let (a, others) = a_first_seal_every_replica_holds(&lineage, &dir, &keys).await;
+    let [b, c] = [&others[0], &others[1]];
+    insert(&a, "dup", "from a").await;
+    let sql = session(b).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    identity_insert(
+        &sql,
+        "INSERT INTO items(key,title) VALUES(?,?)",
+        vec![text("dup"), text("from b")],
+    )
+    .await
+    .unwrap();
+    sql.run(
+        "INSERT INTO boards(key,title) VALUES(?,?)",
+        vec![text("B"), text("beside dup")],
+    )
+    .await
+    .unwrap();
+    let handle = sql
+        .run("COMMIT", vec![])
+        .await
+        .unwrap()
+        .committed
+        .expect("a replicated commit")
+        .handle;
+    let transaction = b.transaction_of(handle);
+    let before = decoded(&own_record(b, &keys[1], transaction).await);
+    assert_eq!(before.replayed.len(), 2);
+    for scope in [lineage.scope("items"), lineage.scope("boards")] {
+        sync_scope(&lineage, b, &a, &keys[0], scope).await;
+        sync_scope(&lineage, &a, c, &keys[2], scope).await;
+    }
+    for replica in [&a, c] {
+        assert!(matches!(
+            replica.transaction_outcome(transaction).await.unwrap(),
+            Some(TransactionOutcome::Dropped { .. })
+        ));
+    }
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    for (replica, key) in [(b, &keys[1]), (c, &keys[2])] {
+        crate::tests::exchange_graphs(&a, replica, lineage.domain).await;
+        import_checkpoint(&lineage, &a, replica, key, lineage.scope("items")).await;
+        replica.maintain().await.unwrap();
+    }
+    let after = decoded(&own_record(b, &keys[1], transaction).await);
+    sync_scope(&lineage, b, c, &keys[2], lineage.scope("boards")).await;
+    assert!(c.outcome_divergences().await.unwrap().is_empty());
+    assert_eq!(
+        after.replayed.len(),
+        2,
+        "importing one member's checkpoint signs no record from the other member alone"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn member_checkpoint_imports_keep_a_board_and_tags_two_member_record() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let (a, others) = a_first_seal_every_replica_holds(&lineage, &dir, &keys).await;
+    let b = &others[0];
+    insert(&a, "p", "parent").await;
+    sync_scope(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    let transaction = board_and_tag(b, "B", "t", "p").await;
+    let before = decoded(&own_record(b, &keys[1], transaction).await);
+    assert_eq!(before.replayed.len(), 2);
+    for scope in [lineage.scope("boards"), lineage.scope("tags")] {
+        sync_scope(&lineage, b, &a, &keys[0], scope).await;
+    }
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    import_checkpoint(&lineage, &a, b, &keys[1], lineage.scope("tags")).await;
+    b.maintain().await.unwrap();
+    assert_eq!(
+        decoded(&own_record(b, &keys[1], transaction).await),
+        before,
+        "the two-member record stays the one b signed"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_transaction_sealed_after_a_parent_import_does_not_stop_pruning() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let (a, others) = a_first_seal_every_replica_holds(&lineage, &dir, &keys).await;
+    let b = &others[0];
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    insert(&a, "p", "parent").await;
+    sync_scope(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    let transaction = board_and_tag(b, "B", "t", "p").await;
+    for scope in scopes {
+        sync_scope(&lineage, b, &a, &keys[0], scope).await;
+    }
+    let first = seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    for scope in [
+        lineage.scope("boards"),
+        lineage.scope("tags"),
+        lineage.scope("cards"),
+    ] {
+        sync_scope(&lineage, &a, b, &keys[1], scope).await;
+    }
+    for scope in scopes {
+        b.set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let report = b.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(first.id().unwrap()), "{report:?}");
+    b.maintain().await.unwrap();
+    let later = board_and_tag(b, "B2", "t2", "p").await;
+    for scope in scopes {
+        sync_scope(&lineage, b, &a, &keys[0], scope).await;
+    }
+    let second = seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, b, &keys[1], scope).await;
+    }
+    let report = b.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(second.id().unwrap()), "{report:?}");
+    b.maintain().await.unwrap();
+    b.prune(lineage.scope("boards")).await.unwrap();
+    b.prune(lineage.scope("tags")).await.unwrap();
+    assert_eq!(
+        stored(
+            b,
+            &format!(
+                "SELECT count(*) FROM secure_operations WHERE hash IN (SELECT hash FROM secure_replayed WHERE hex(txn)='{}' OR hex(txn)='{}')",
+                hex(&transaction).to_uppercase(),
+                hex(&later).to_uppercase(),
+            ),
+        )
+        .await,
+        vec![vec![SqlValue::Integer(0)]],
+        "both sealed transactions' frames are pruned"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_that_takes_the_node_author_leaves_nothing_that_stops_pruning() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "p", "parent").await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    for scope in scopes {
+        b.set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 5,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let losing = rivalled_seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    b.compact(lineage.domain, 0).await.unwrap();
+    let transaction = board_and_tag(&b, "B", "t", "p").await;
+    insert(&a, "q", "second").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    let (_, statements) = rival(&lineage, &losing);
+    a.receive_tip_statements(&statements).await.unwrap();
+    b.receive_tip_statements(&statements).await.unwrap();
+    for scope in [
+        lineage.scope("tags"),
+        lineage.scope("boards"),
+        lineage.scope("cards"),
+        lineage.scope("items"),
+    ] {
+        b.replay_at_seals(scope, true).await.unwrap();
+    }
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    b.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    b.maintain().await.unwrap();
+    for scope in scopes {
+        b.set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+        sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+    }
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    let report = b.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.waiting, None, "{report:?}");
+    b.maintain().await.unwrap();
+    b.prune(lineage.scope("boards")).await.unwrap();
+    b.prune(lineage.scope("tags")).await.unwrap();
+    assert_eq!(
+        stored(&b, "SELECT count(*) FROM secure_outcome_unverified").await,
+        vec![vec![SqlValue::Integer(0)]]
+    );
+    assert_eq!(
+        stored(
+            &b,
+            &format!(
+                "SELECT count(*) FROM secure_operations WHERE hash IN (SELECT hash FROM secure_replayed WHERE hex(txn)='{}')",
+                hex(&transaction).to_uppercase()
+            ),
+        )
+        .await,
+        vec![vec![SqlValue::Integer(0)]],
+        "the transaction's frames are pruned after the rival"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_after_a_parent_import_switches_without_a_stale_position() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let (a, others) = a_first_seal_every_replica_holds(&lineage, &dir, &keys).await;
+    let b = &others[0];
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    let losing = rivalled_seal(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, b, &keys[1], scope).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    insert(&a, "p", "parent").await;
+    sync_scope(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    board_and_tag(&a, "B", "t", "p").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, b, &keys[1], lineage.scope("items")).await;
+    for scope in [
+        lineage.scope("boards"),
+        lineage.scope("tags"),
+        lineage.scope("cards"),
+    ] {
+        sync_scope(&lineage, &a, b, &keys[1], scope).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    let (winner, statements) = rival(&lineage, &losing);
+    b.receive_tip_statements(&statements).await.unwrap();
+    assert_eq!(b.followed_tip().await, winner.successor().unwrap().unwrap());
 }

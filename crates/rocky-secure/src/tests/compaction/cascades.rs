@@ -2312,14 +2312,24 @@ async fn unsigned_drops(
         .collect()
 }
 
-async fn a_parent_import_replays_an_unsigned_transaction_over_its_children(drop_parent: bool) {
+struct ChildTransaction {
+    lineage: Lineage,
+    _dir: Scratch,
+    a: Replica,
+    b: Replica,
+    keys: [PrivateKey; 2],
+    scopes: [ResourceScope; 4],
+    transaction: Commitment,
+}
+
+async fn an_unsigned_board_and_tag_of_a_parent(parent: &str) -> ChildTransaction {
     let mut lineage = linked();
     lineage.coded = true;
     let dir = Scratch::new().await;
     let keys = [PrivateKey::new(), PrivateKey::new()];
     let a = open(&lineage, &dir, "a", &keys[0]).await;
     follow_main(&lineage, &a).await;
-    insert(&a, "p", "parent").await;
+    insert(&a, parent, "parent").await;
     let b = open(&lineage, &dir, "b", &keys[1]).await;
     let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
     for scope in scopes {
@@ -2327,53 +2337,207 @@ async fn a_parent_import_replays_an_unsigned_transaction_over_its_children(drop_
     }
     b.follow_bookmark(lineage.domain, "main").await.unwrap();
     b.withhold_outcome_signatures(true).await;
-    let transaction = board_and_tag(&b, "B", "t", "p").await;
+    let transaction = board_and_tag(&b, "B", "t", parent).await;
     assert_eq!(unsigned_drops(&b, transaction).await, vec![None, None]);
-    if drop_parent {
-        delete(&a, "p").await;
-    } else {
-        insert(&a, "q", "unrelated").await;
+    ChildTransaction {
+        lineage,
+        _dir: dir,
+        a,
+        b,
+        keys,
+        scopes,
+        transaction,
     }
-    seal(&lineage, &a).await;
+}
+
+async fn a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(
+    child: &ChildTransaction,
+) {
+    let ChildTransaction {
+        lineage,
+        a,
+        b,
+        keys,
+        scopes,
+        ..
+    } = child;
+    delete(a, "p").await;
+    seal(lineage, a).await;
     a.compact(lineage.domain, 0).await.unwrap();
-    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
-    if drop_parent {
-        for scope in scopes {
-            import_checkpoint(&lineage, &a, &b, &keys[1], scope).await;
-        }
-        b.follow_bookmark(lineage.domain, "main").await.unwrap();
-        assert_eq!(b.followed_tip().await, a.followed_tip().await);
-        b.maintain().await.unwrap();
-    } else {
-        for scope in scopes {
-            sync_scope(&lineage, &a, &b, &keys[1], scope).await;
-        }
-        b.finalize_path(lineage.domain).await.unwrap();
-        assert_eq!(
-            unsigned_drops(&b, transaction).await.len(),
-            2,
-            "b still owes the record after finalizing a's seal"
-        );
-        import_checkpoint(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    crate::tests::exchange_graphs(a, b, lineage.domain).await;
+    for scope in scopes {
+        import_checkpoint(lineage, a, b, &keys[1], *scope).await;
     }
-    let reason = match b.transaction_outcome(transaction).await.unwrap() {
-        Some(TransactionOutcome::Applied { .. }) if !drop_parent => None,
-        Some(TransactionOutcome::Dropped { reason, .. }) if drop_parent => Some(reason),
-        other => panic!("unexpected outcome {other:?}"),
-    };
-    assert_eq!(
-        unsigned_drops(&b, transaction).await,
-        vec![reason, reason],
-        "replaying the transaction again over the imported parent owes the record it now yields"
-    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_parent_import_keeps_an_unsigned_record_its_replay_still_yields() {
-    a_parent_import_replays_an_unsigned_transaction_over_its_children(false).await;
+    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
+    let ChildTransaction {
+        lineage,
+        a,
+        b,
+        keys,
+        scopes,
+        transaction,
+        ..
+    } = &child;
+    insert(a, "q", "unrelated").await;
+    seal(lineage, a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(a, b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(lineage, a, b, &keys[1], *scope).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        unsigned_drops(b, *transaction).await,
+        vec![None, None],
+        "b still owes the record after finalizing a's seal"
+    );
+    import_checkpoint(lineage, a, b, &keys[1], lineage.scope("items")).await;
+    assert!(matches!(
+        b.transaction_outcome(*transaction).await.unwrap(),
+        Some(TransactionOutcome::Applied { .. })
+    ));
+    assert_eq!(
+        unsigned_drops(b, *transaction).await,
+        vec![None, None],
+        "replaying the transaction again over the imported parent owes the record it still yields"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_parent_import_that_drops_a_transaction_owes_its_dropped_record() {
-    a_parent_import_replays_an_unsigned_transaction_over_its_children(true).await;
+    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
+    a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(&child).await;
+    let ChildTransaction {
+        lineage,
+        a,
+        b,
+        transaction,
+        ..
+    } = &child;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    assert_eq!(b.followed_tip().await, a.followed_tip().await);
+    b.maintain().await.unwrap();
+    let reason = match b.transaction_outcome(*transaction).await.unwrap() {
+        Some(TransactionOutcome::Dropped { reason, .. }) => reason,
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    assert_eq!(
+        unsigned_drops(b, *transaction).await,
+        vec![Some(reason), Some(reason)]
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_record_waiting_on_an_unverified_seal_leaves_lapsed_credentials_to_wait() {
+    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
+    a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(&child).await;
+    let ChildTransaction {
+        lineage,
+        a,
+        b,
+        keys,
+        transaction,
+        ..
+    } = &child;
+    assert_eq!(
+        stored(b, "SELECT count(*) FROM secure_outcome_unverified").await,
+        vec![vec![SqlValue::Integer(1)]],
+        "the child's record waits for the imported seal to be verified here"
+    );
+    b.renew_credentials(lineage.credentials_until(3, &keys[1], crate::now().unwrap() + 60))
+        .await
+        .unwrap();
+    crate::CLOCK_SKEW.with(|skew| skew.set(120));
+    let maintained = b.maintain().await;
+    let received = b.receive_tip_statements(&[]).await;
+    let limited = b.set_retention_limits(b.retention_limits().await).await;
+    let owes = b.owes_outcomes().await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    maintained.unwrap();
+    received.unwrap();
+    limited.unwrap();
+    assert!(
+        !owes.unwrap(),
+        "a record that waits on an unverified seal owes nothing yet"
+    );
+    b.renew_credentials(lineage.credentials(3, &keys[1]))
+        .await
+        .unwrap();
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    assert_eq!(b.followed_tip().await, a.followed_tip().await);
+    b.maintain().await.unwrap();
+    assert!(matches!(
+        unsigned_drops(b, *transaction).await.as_slice(),
+        [Some(_), Some(_)]
+    ));
+}
+
+async fn own_record(
+    replica: &Replica,
+    key: &PrivateKey,
+    transaction: Commitment,
+) -> Vec<Vec<SqlValue>> {
+    stored(
+        replica,
+        &format!(
+            "SELECT record FROM secure_outcomes WHERE hex(txn)='{}' AND hex(publisher)='{}'",
+            hex(&transaction).to_uppercase(),
+            hex(key.public_key().as_bytes()).to_uppercase()
+        ),
+    )
+    .await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn importing_a_parent_checkpoint_signs_no_record_for_a_child_it_replays() {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "seed", "before the first seal").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    for (replica, key) in [(&b, &keys[1]), (&c, &keys[2])] {
+        crate::tests::exchange_graphs(&a, replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+        for scope in scopes {
+            import_checkpoint(&lineage, &a, replica, key, scope).await;
+        }
+    }
+    insert(&a, "p", "parent").await;
+    sync_scope(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    let transaction = board_and_tag(&b, "B", "t", "p").await;
+    let signed = own_record(&b, &keys[1], transaction).await;
+    assert_eq!(signed.len(), 1, "b signs its record when it commits");
+    sync_scope(&lineage, &b, &c, &keys[2], lineage.scope("boards")).await;
+    insert(&c, "later", "from c").await;
+    sync_scope(&lineage, &b, &c, &keys[2], lineage.scope("tags")).await;
+    assert!(matches!(
+        c.transaction_outcome(transaction).await.unwrap(),
+        Some(TransactionOutcome::Dropped { .. })
+    ));
+    insert(&a, "q", "unrelated").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    import_checkpoint(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    assert_eq!(
+        own_record(&b, &keys[1], transaction).await,
+        signed,
+        "installing a parent checkpoint signs nothing for the child it replays"
+    );
+    sync_scope(&lineage, &b, &c, &keys[2], lineage.scope("tags")).await;
+    assert!(c.outcome_divergences().await.unwrap().is_empty());
 }

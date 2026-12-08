@@ -119,11 +119,14 @@ impl<A: RowApplication> Inner<A> {
         LinkedReplay(redo): LinkedReplay,
         time: u64,
     ) -> Result<(), Error> {
+        let transactions: Vec<Commitment> = redo.iter().map(|redo| redo.transaction).collect();
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, Outcomes::Owe).await?;
+            self.redo_recorded(redo, time, None, Outcomes::Withhold)
+                .await?;
             self.withhold_and_mark_rederive().await
         })
-        .await
+        .await?;
+        self.mark_replays_unverified(&transactions).await
     }
     pub(super) async fn withhold_and_mark_rederive(&self) -> Result<(), Error> {
         for scope_id in self.withhold_all_orphans().await? {

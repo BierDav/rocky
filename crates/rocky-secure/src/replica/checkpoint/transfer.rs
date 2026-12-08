@@ -2800,6 +2800,7 @@ impl<A: RowApplication> Inner<A> {
         self.reseed_ledger(scope, id).await?;
         Box::pin(self.rederive_replayed(Some(scope), time)).await?;
         self.clear_staging(id).await?;
+        self.owe_marked_outcomes(time).await?;
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",

@@ -1126,6 +1126,7 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute("DELETE FROM secure_finalization_rows", ())
             .await?;
+        self.owe_marked_outcomes(credential_time).await?;
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
@@ -1410,9 +1411,9 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
-        self.forget_unretained_expectations_in(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
+                self.reopen_expectations_after(id, open).await?;
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(
                     self.conn
@@ -1452,6 +1453,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::LostSeal))?;
         }
+        self.owe_marked_outcomes(now()?).await?;
         Ok(reopened)
     }
     async fn compaction_target(

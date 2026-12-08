@@ -3172,3 +3172,153 @@ async fn finalizing_a_seal_that_leaves_out_an_unsigned_transaction_still_owes_it
         Some(seal.id().unwrap())
     );
 }
+
+async fn compacting_two_seals_whose_first_reorders_a_dropped_transaction(prune: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
+    let b = super::super::compaction::open(&lineage, &dir, "b", &b_key).await;
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    assert!(
+        record_of(&a, &a_key, transaction)
+            .await
+            .unwrap()
+            .dropped
+            .is_some()
+    );
+    super::super::compaction::delete(&b, "shared").await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    if prune {
+        for table in ["items", "tags"] {
+            a.set_retention_policy(
+                lineage.scope(table),
+                crate::RetentionPolicy {
+                    copies: 0,
+                    ..crate::RetentionPolicy::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let frontier = a.seal_frontier(lineage.domain, false).await.unwrap();
+    let tip = a.followed_tip().await;
+    let first = sign_seal(
+        &lineage,
+        tip,
+        frontier
+            .iter()
+            .filter(|mark| mark.author != writer_of(&a_key))
+            .cloned()
+            .collect(),
+    );
+    let between = first.successor().unwrap().unwrap();
+    let second = sign_seal(&lineage, between, frontier);
+    a.receive_tip_statements(&[
+        TipStatement::Seal(first),
+        super::super::compaction::bookmark(&lineage, Some(tip), between),
+        TipStatement::Seal(second.clone()),
+        super::super::compaction::bookmark(
+            &lineage,
+            Some(between),
+            second.successor().unwrap().unwrap(),
+        ),
+    ])
+    .await
+    .unwrap();
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(second.id().unwrap()), "{report:?}");
+    assert_eq!(report.pruned > 0, prune, "{report:?}");
+    assert!(matches!(
+        outcome(&a, transaction).await,
+        Some(TransactionOutcome::Applied { .. })
+    ));
+    a.maintain().await.unwrap();
+    assert_eq!(owed(&a).await, 0);
+    assert_eq!(
+        record_of(&a, &a_key, transaction).await.unwrap().dropped,
+        None,
+        "a signs the applied record the first seal's reordering computed"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compacting_two_seals_signs_the_record_the_first_reorders() {
+    compacting_two_seals_whose_first_reorders_a_dropped_transaction(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compacting_and_pruning_two_seals_signs_the_record_the_first_reorders() {
+    compacting_two_seals_whose_first_reorders_a_dropped_transaction(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_replacing_a_later_seal_keeps_the_unpruned_record_an_earlier_seal_owes() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
+    let b = super::super::compaction::open(&lineage, &dir, "b", &b_key).await;
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&b, "shared", "from b").await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    let tip = a.followed_tip().await;
+    let first = sign_seal(
+        &lineage,
+        tip,
+        a.seal_frontier(lineage.domain, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|mark| mark.author != writer_of(&b_key))
+            .collect(),
+    );
+    let between = first.successor().unwrap().unwrap();
+    let mut attempt = 0;
+    let loser = loop {
+        let seal = sign_seal(
+            &lineage,
+            between,
+            a.seal_frontier(lineage.domain, false).await.unwrap(),
+        );
+        if super::super::compaction::lower_rival(&lineage, &seal).is_some() {
+            break seal;
+        }
+        insert(&b, &format!("rival{attempt}"), "from b").await;
+        receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+        attempt += 1;
+    };
+    a.receive_tip_statements(&[
+        TipStatement::Seal(first),
+        super::super::compaction::bookmark(&lineage, Some(tip), between),
+        TipStatement::Seal(loser.clone()),
+    ])
+    .await
+    .unwrap();
+    finalizes(&lineage, &a, &loser).await;
+    assert_eq!(
+        owed_for(&a, transaction).await,
+        owed_scopes(&lineage, &["items", "tags"]),
+        "the loser seals the tip the first seal's reordering would sign onto"
+    );
+    let (winner, statements) = super::super::compaction::rival(&lineage, &loser);
+    a.receive_tip_statements(&statements).await.unwrap();
+    assert_eq!(a.followed_tip().await, winner.successor().unwrap().unwrap());
+    a.finalize_path(lineage.domain).await.unwrap();
+    a.maintain().await.unwrap();
+    assert_eq!(owed(&a).await, 0);
+    assert_eq!(
+        record_of(&a, &a_key, transaction).await.unwrap().dropped,
+        None,
+        "a rival replacing only the later seal keeps what the earlier one owes"
+    );
+}

@@ -1094,3 +1094,158 @@ async fn a_close_without_parent_reads_still_stages_over_a_pending_frame() {
     stage.parents.clear();
     a.stage_schema(stage).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_left_out_frame_already_replayed_here_needs_no_retired_key_to_finalize() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key, c_key, d_key, r_key) = (
+        PrivateKey::new(),
+        PrivateKey::new(),
+        PrivateKey::new(),
+        PrivateKey::new(),
+        PrivateKey::new(),
+    );
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    let d = open(&lineage, &dir, "d", &d_key).await;
+    let r = open(&lineage, &dir, "r", &r_key).await;
+
+    let items_first = KeyMaterial::new(lineage.scope("items"), 1, [40; 32]);
+    let tags_scope = lineage.scope("tags");
+    let tags_first = KeyMaterial::new(tags_scope, 1, [41; 32]);
+    let tags_second = KeyMaterial::new(tags_scope, 2, [61; 32]);
+    let tags_third = KeyMaterial::new(tags_scope, 3, [81; 32]);
+    r.logout().await;
+    r.install_key(items_first.clone()).await.unwrap();
+
+    insert(&a, "base", "from a").await;
+    {
+        let sql = super::super::generations::session(&b).await;
+        sql.run("BEGIN", vec![]).await.unwrap();
+        super::super::generations::identity_insert(
+            &sql,
+            "INSERT INTO tags(key,label) VALUES(?,?)",
+            vec![text("t1"), text("from b")],
+        )
+        .await
+        .unwrap();
+        sql.run("COMMIT", vec![]).await.unwrap();
+    }
+    for replica in [&a, &b, &c, &d] {
+        replica
+            .install_key_epoch(tags_second.clone())
+            .await
+            .unwrap();
+    }
+    receive(&lineage, (&b, &b_key), (&c, &c_key)).await;
+    super::super::generations::write(&c, "UPDATE tags SET label='edited' WHERE key='t1'").await;
+    for replica in [&a, &b, &c, &d] {
+        replica.install_key_epoch(tags_third.clone()).await.unwrap();
+    }
+    receive(&lineage, (&b, &b_key), (&d, &d_key)).await;
+    receive(&lineage, (&c, &c_key), (&d, &d_key)).await;
+    super::super::generations::write(&d, "UPDATE tags SET label='edited again' WHERE key='t1'")
+        .await;
+
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    receive(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    receive(&lineage, (&d, &d_key), (&a, &a_key)).await;
+
+    let from_a = frames_by(&lineage, (&a, &a_key), (&r, &r_key)).await;
+    let from_b = frames_by(&lineage, (&b, &b_key), (&r, &r_key)).await;
+    let from_c = frames_by(&lineage, (&c, &c_key), (&r, &r_key)).await;
+    let from_d = frames_by(&lineage, (&d, &d_key), (&r, &r_key)).await;
+
+    for frames in [from_a, from_b, from_c, from_d] {
+        for status in r.receive_all(frames).await {
+            status.unwrap();
+        }
+    }
+
+    let frontier: Vec<_> = a
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&b_key))
+        .collect();
+    assert!(
+        frontier.iter().any(|mark| mark.author == writer_of(&c_key))
+            && frontier.iter().any(|mark| mark.author == writer_of(&d_key)),
+        "the seal covers c and d and leaves b's tags insert out"
+    );
+    let sealed = SignedSeal::sign(
+        rocky_credentials::SealStatement {
+            format: rocky_credentials::SEAL_FORMAT,
+            scope: lineage.domain,
+            tip: a.followed_tip().await,
+            frontier,
+            action: SealAction::Continue {
+                schema: lineage.definition(2).hash(),
+            },
+        },
+        lineage.publisher(),
+    )
+    .unwrap();
+    publish_seal(&lineage, &r, sealed.clone()).await;
+    r.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        r.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(sealed.id().unwrap()),
+        "r finalizes the seal on items while tags is deferred without its key"
+    );
+
+    r.install_key_epoch(tags_first).await.unwrap();
+    r.install_key_epoch(tags_second.clone()).await.unwrap();
+    let tags_hex: String = encode(&tags_scope)
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let tags_id = scalar(
+        &r,
+        &format!("SELECT id FROM secure_scope_state WHERE scope=x'{tags_hex}'"),
+    )
+    .await;
+    assert_eq!(
+        scalar(
+            &r,
+            &format!("SELECT count(*) FROM secure_seal_bounds WHERE scope={tags_id}")
+        )
+        .await,
+        0,
+        "tags cannot verify the finalized seal while d's epoch-3 frame is still unreadable"
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            &format!("SELECT count(*) FROM secure_replayed WHERE scope={tags_id} AND era=1")
+        )
+        .await,
+        2,
+        "both b's left-out insert and c's edit are already replayed at era 1"
+    );
+
+    r.logout().await;
+    r.install_key(items_first).await.unwrap();
+    r.install_key_epoch(tags_second).await.unwrap();
+    r.install_key_epoch(tags_third).await.unwrap();
+
+    r.finalize_path(lineage.domain).await.unwrap();
+    let status = r.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(
+        status.waiting, None,
+        "tags verifies the finalized seal without the retired epoch-1 key, since b's replayed insert already proves it changes rows"
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            &format!("SELECT count(*) FROM secure_seal_bounds WHERE scope={tags_id}")
+        )
+        .await,
+        1,
+        "tags records its seal bound at depth 1"
+    );
+}

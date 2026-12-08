@@ -135,7 +135,6 @@ impl<A: RowApplication> Inner<A> {
                             .copied()
                             .collect()
                     }
-                    _ if left_out => Vec::new(),
                     _ => {
                         return Err(Error::Corrupt(
                             "an applied operation after the last finalized seal is not retained"
@@ -206,10 +205,25 @@ impl<A: RowApplication> Inner<A> {
             return Ok(true);
         };
         if !self.can_read(&frame)? {
+            if self.applied_rows_here(hash).await? {
+                return Ok(true);
+            }
             reading.met_unreadable = true;
             return Ok(reading.unreadable == Unreadable::Holds);
         }
         Ok(!self.is_outcome_record(&frame))
+    }
+    async fn applied_rows_here(&self, hash: Hash) -> Result<bool, Error> {
+        Ok(!collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 WHERE EXISTS(SELECT 1 FROM secure_replayed WHERE hash=?1) OR EXISTS(SELECT 1 FROM secure_applied a JOIN secure_row_positions p ON p.position=a.position AND p.scope=a.scope WHERE a.hash=?1)",
+                    [hash.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty())
     }
     fn can_read(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
         let extension = &frame.operation_ref()?.header.extensions;

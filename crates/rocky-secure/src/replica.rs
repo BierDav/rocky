@@ -529,7 +529,7 @@ pub(super) struct Inner<A> {
     maintenance: maintenance::Pass,
     pub(super) maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
-    unverified_outcomes: std::sync::Mutex<Option<BTreeSet<Commitment>>>,
+    unverified_outcomes: replay::outcomes::UnverifiedOutcomes,
     pub(super) known_peers: admission::KnownPeers,
     checkpoint_exports: checkpoint::ExportLeases,
     #[cfg(any(test, feature = "test-support"))]

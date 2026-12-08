@@ -2936,3 +2936,199 @@ async fn a_rival_that_defers_an_unaligned_replay_signs_nothing_the_lost_seal_exp
         decoded(&signed)
     );
 }
+
+async fn board_and_card(replica: &Replica, board: &str, card: &str) -> Commitment {
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run(
+        "INSERT INTO boards(key,title) VALUES(?,?)",
+        vec![text(board), text("title")],
+    )
+    .await
+    .unwrap();
+    sql.run(
+        "INSERT INTO cards(key,board) VALUES(?,?)",
+        vec![text(card), text(board)],
+    )
+    .await
+    .unwrap();
+    let handle = sql
+        .run("COMMIT", vec![])
+        .await
+        .unwrap()
+        .committed
+        .expect("a replicated commit")
+        .handle;
+    replica.transaction_of(handle)
+}
+
+fn continuing_to(
+    lineage: &Lineage,
+    tip: TipId,
+    frontier: Vec<AuthorMark>,
+    version: u32,
+) -> SignedSeal {
+    rocky_credentials::SignedSeal::sign(
+        rocky_credentials::SealStatement {
+            format: rocky_credentials::SEAL_FORMAT,
+            scope: lineage.domain,
+            tip,
+            frontier,
+            action: rocky_credentials::SealAction::Continue {
+                schema: lineage.definition(version).hash(),
+            },
+        },
+        lineage.publisher(),
+    )
+    .unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_schema_without_a_lost_seals_tables_never_signs_what_it_expected_there() {
+    use super::super::compaction::{bookmark, sign_seal};
+    let mut lineage = Lineage::pinned(7);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [a_key, b_key] = [112, 192].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let mut opened = Vec::new();
+    for (name, key) in [("a", &a_key), ("b", &b_key)] {
+        let mut config = lineage.config(1, key);
+        config.credentials = lineage.credentials(3, key);
+        opened.push(
+            lineage
+                .open_with(&dir.path().join(format!("{name}.db")), config, 1, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let [a, b] = <[Replica; 2]>::try_from(opened).ok().unwrap();
+    follow_main(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let mut spins = 0;
+    let (to_v3, winner) = loop {
+        let tip = a.followed_tip().await;
+        let frontier = a.seal_frontier(lineage.domain, false).await.unwrap();
+        let to_v3 = continuing_to(&lineage, tip, frontier.clone(), 3);
+        let winner = continuing_to(&lineage, tip, frontier, 1);
+        if winner.id().unwrap() < to_v3.id().unwrap() {
+            break (to_v3, winner);
+        }
+        session(&a)
+            .await
+            .run(
+                &format!("INSERT INTO items(key,title) VALUES('spin{spins}','spin')"),
+                vec![],
+            )
+            .await
+            .unwrap();
+        spins += 1;
+    };
+    let tip_v1 = a.followed_tip().await;
+    let tip_v3 = to_v3.successor().unwrap().unwrap();
+    let upgrade = [
+        TipStatement::Seal(to_v3.clone()),
+        bookmark(&lineage, Some(tip_v1), tip_v3),
+    ];
+    sync_scope(&lineage, &a, &b, &b_key, lineage.scope("items")).await;
+    for (replica, key) in [(&a, &a_key), (&b, &b_key)] {
+        assert!(
+            lineage
+                .follow(replica, lineage.config(3, key), 3, &upgrade)
+                .await
+                .unwrap()
+        );
+    }
+    let transaction = board_and_card(&a, "b1", "c1").await;
+    let loser = sign_seal(
+        &lineage,
+        tip_v3,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let after_loser = loser.successor().unwrap().unwrap();
+    let later = sign_seal(&lineage, after_loser, loser.statement.frontier.clone());
+    let sealed = [
+        TipStatement::Seal(loser),
+        bookmark(&lineage, Some(tip_v3), after_loser),
+        TipStatement::Seal(later),
+    ];
+    a.receive_tip_statements(&sealed).await.unwrap();
+    b.receive_tip_statements(&sealed).await.unwrap();
+    for table in ["boards", "cards"] {
+        sync_scope(&lineage, &a, &b, &b_key, lineage.scope(table)).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert!(own_record(&b, &b_key, transaction).await.is_empty());
+    assert_eq!(unsigned_drops(&b, transaction).await, vec![None, None]);
+    let tip_v1_winner = winner.successor().unwrap().unwrap();
+    let rival = [
+        TipStatement::Seal(winner),
+        bookmark(&lineage, Some(tip_v1), tip_v1_winner),
+    ];
+    let mut config = lineage.config(1, &b_key);
+    config.credentials = lineage.credentials(3, &b_key);
+    assert!(lineage.follow(&b, config, 1, &rival).await.unwrap());
+    b.maintain().await.unwrap();
+    assert!(
+        unsigned_drops(&b, transaction).await.is_empty(),
+        "nothing stays owed for tables the rival's schema removes"
+    );
+    let again = continuing_to(
+        &lineage,
+        tip_v1_winner,
+        b.seal_frontier(lineage.domain, false).await.unwrap(),
+        3,
+    );
+    let tip_v3_again = again.successor().unwrap().unwrap();
+    let upgrade_again = [
+        TipStatement::Seal(again),
+        bookmark(&lineage, Some(tip_v1_winner), tip_v3_again),
+    ];
+    assert!(
+        lineage
+            .follow(&b, lineage.config(3, &b_key), 3, &upgrade_again)
+            .await
+            .unwrap()
+    );
+    b.maintain().await.unwrap();
+    let signed = own_record(&b, &b_key, transaction).await;
+    assert!(
+        signed.is_empty(),
+        "b signs the lost seal's record once the tables return: {:?}",
+        decoded(&signed)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_forward_schema_that_removes_tables_owes_nothing_for_them() {
+    let mut lineage = Lineage::pinned(7);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [a_key, b_key] = [112, 192].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    follow_main(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let transaction = board_and_card(&a, "b1", "c1").await;
+    let to_v4 = lineage.publish(&a, 4).await.unwrap();
+    b.receive_tip_statements(&to_v4).await.unwrap();
+    for table in ["boards", "cards"] {
+        sync_scope(&lineage, &a, &b, &b_key, lineage.scope(table)).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert!(own_record(&b, &b_key, transaction).await.is_empty());
+    assert_eq!(unsigned_drops(&b, transaction).await, vec![None, None]);
+    assert!(b.owes_outcomes().await.unwrap());
+    let mut config = lineage.config(4, &b_key);
+    config.credentials = lineage.credentials(3, &b_key);
+    assert!(lineage.follow(&b, config, 4, &to_v4).await.unwrap());
+    b.maintain().await.unwrap();
+    assert!(
+        !b.owes_outcomes().await.unwrap(),
+        "b owes records for tables its schema removed: {:?}",
+        unsigned_drops(&b, transaction).await
+    );
+}

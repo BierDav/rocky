@@ -902,19 +902,11 @@ impl<A: RowApplication> Inner<A> {
         incremental: bool,
         credential_time: u64,
     ) -> Result<(), Error> {
-        *self
-            .unverified_outcomes
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BTreeSet::new());
+        let marks = self.unverified_outcomes.open();
         let finalized = self
             .finalize_seal_rows(domain, seal, scopes, incremental, credential_time)
             .await;
-        let marked = self
-            .unverified_outcomes
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
+        let marked = marks.close();
         finalized?;
         self.resolve_marked_outcomes(marked, credential_time).await
     }
@@ -1434,9 +1426,9 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
+        self.forget_expectations_after(domain, open).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
-                self.forget_expectations_after(id, open).await?;
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(
                     self.conn

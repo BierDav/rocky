@@ -529,7 +529,7 @@ pub(super) struct Inner<A> {
     maintenance: maintenance::Pass,
     pub(super) maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
-    finalizing_seal: bool,
+    unverified_outcomes: std::sync::Mutex<Option<BTreeSet<Commitment>>>,
     pub(super) known_peers: admission::KnownPeers,
     checkpoint_exports: checkpoint::ExportLeases,
     #[cfg(any(test, feature = "test-support"))]
@@ -1277,7 +1277,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             maintenance: Default::default(),
             maintenance_backoff: None,
             verified_at: BTreeMap::new(),
-            finalizing_seal: false,
+            unverified_outcomes: Default::default(),
             known_peers: Default::default(),
             checkpoint_exports: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

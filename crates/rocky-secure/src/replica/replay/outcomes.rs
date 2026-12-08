@@ -4,7 +4,6 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
 const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,retained INTEGER NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
-const UNVERIFIED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_unverified(txn BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID";
 const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(hash BLOB PRIMARY KEY NOT NULL,txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,outcome BLOB NOT NULL) WITHOUT ROWID";
 const LOG_CARRIES_EXPECTED: &str = "EXISTS(SELECT 1 FROM secure_own_outcomes c WHERE c.txn=e.txn AND c.scope=e.scope AND c.author=e.author AND c.outcome=e.outcome AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=c.hash AND o.status<>'applied') AND NOT EXISTS(SELECT 1 FROM secure_own_outcomes l WHERE l.txn=e.txn AND l.scope=e.scope AND l.author=e.author AND l.sequence>c.sequence AND NOT EXISTS(SELECT 1 FROM secure_operations n WHERE n.hash=l.hash AND n.status<>'applied')))";
 const REPLAYED_AGAIN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_replayed AFTER INSERT ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=NEW.txn; END";
@@ -18,7 +17,6 @@ pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
     OUTCOME_MEMBERS_TABLE,
     EXPECTED_OUTCOMES_TABLE,
-    UNVERIFIED_OUTCOMES_TABLE,
     OWN_OUTCOMES_TABLE,
     OWN_OUTCOMES_INDEX,
     OUTCOME_DIVERGENCE_TABLE,
@@ -179,6 +177,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         held: &[(&EncryptedFrame, u16)],
         position: &ReplayPosition,
+        time: u64,
     ) -> Result<bool, Error> {
         let mut domains = BTreeSet::new();
         let mut scopes = BTreeMap::new();
@@ -206,7 +205,7 @@ impl<A: RowApplication> Inner<A> {
         let scopes: BTreeSet<i64> = scopes.into_keys().collect();
         for domain in domains {
             if self
-                .unverified_scopes(domain)
+                .unverified_scopes_at(domain, time)
                 .await?
                 .iter()
                 .any(|(_, id)| id.is_some_and(|id| scopes.contains(&id)))
@@ -366,13 +365,12 @@ impl<A: RowApplication> Inner<A> {
         };
         let (record, logs) = match expected {
             Expected::Record(record, logs) => (record, logs),
-            Expected::AfterUnverifiedSeal if self.finalizing_seal => {
-                return self.mark_unverified(transaction).await;
+            Expected::AfterUnverifiedSeal => {
+                self.mark_unverified(transaction);
+                return Ok(());
             }
-            Expected::AfterUnverifiedSeal => return Ok(()),
-            Expected::Nothing => return self.forget_unverified(transaction).await,
+            Expected::Nothing => return Ok(()),
         };
-        self.forget_unverified(transaction).await?;
         let encoded = encode(&record)?;
         let outcome = comparable(&record)?;
         for scope in logs {
@@ -392,14 +390,15 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn mark_unverified(&self, transaction: Commitment) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO secure_outcome_unverified SELECT DISTINCT txn FROM secure_replayed WHERE txn=? AND members>1",
-                [transaction.to_vec()],
-            )
-            .await?;
-        Ok(())
+    fn mark_unverified(&self, transaction: Commitment) {
+        if let Some(marked) = self
+            .unverified_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            marked.insert(transaction);
+        }
     }
 
     async fn rederive_pending(&self) -> Result<bool, Error> {
@@ -434,7 +433,10 @@ impl<A: RowApplication> Inner<A> {
             return Ok(Expected::Nothing);
         }
         let position = self.replay_position(held).await?;
-        if self.follows_a_seal_unverified_here(held, &position).await? {
+        if self
+            .follows_a_seal_unverified_here(held, &position, time)
+            .await?
+        {
             return Ok(Expected::AfterUnverifiedSeal);
         }
         let mut replayed = Vec::with_capacity(members.len());
@@ -454,32 +456,16 @@ impl<A: RowApplication> Inner<A> {
         Ok(Expected::Record(record, logs))
     }
 
-    async fn forget_unverified(&self, transaction: Commitment) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "DELETE FROM secure_outcome_unverified WHERE txn=?",
-                [transaction.to_vec()],
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub(in crate::replica) async fn resolve_marked_outcomes(&self, time: u64) -> Result<(), Error> {
-        for row in rows(&self.conn, "SELECT txn FROM secure_outcome_unverified").await? {
-            let [SqlValue::Blob(transaction)] = row.as_slice() else {
-                return Err(Error::Corrupt("unverified outcome".into()));
-            };
-            let transaction: Commitment = transaction
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Corrupt("unverified outcome".into()))?;
+    pub(in crate::replica) async fn resolve_marked_outcomes(
+        &self,
+        marked: BTreeSet<Commitment>,
+        time: u64,
+    ) -> Result<(), Error> {
+        for transaction in marked {
             if let Some(expected) = self.verified_outcome(transaction, time).await? {
                 self.expect_outcome(transaction, expected).await?;
             }
         }
-        self.conn
-            .execute("DELETE FROM secure_outcome_unverified", ())
-            .await?;
         Ok(())
     }
 
@@ -492,9 +478,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(None);
         }
         let replayed = self.replayed_members(transaction).await?;
-        if replayed.frames.is_empty()
-            || replayed.missing > 0
-            || replayed.frames.len() != replayed.members
+        if replayed.members < 2 || replayed.missing > 0 || replayed.frames.len() != replayed.members
         {
             return Ok(None);
         }
@@ -516,7 +500,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.conn
             .execute(
-                "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND sealed=0 AND era>?)",
+                "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND era>=?)",
                 [scope, open],
             )
             .await?;
@@ -760,6 +744,9 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Ok(false);
         };
+        if self.rederive_pending().await? {
+            return Ok(false);
+        }
         let grants = match self.local_grants(time) {
             Ok(grants) => grants,
             Err(error) if error.reason() == FailureReason::Denial => return Ok(false),
@@ -1174,10 +1161,10 @@ impl<A: RowApplication> Inner<A> {
 impl<A: RowApplication> Inner<A> {
     async fn expectations_follow_replay_for_test(&self) {
         assert!(
-            rows(&self.conn, "SELECT txn FROM secure_outcome_unverified")
-                .await
-                .unwrap()
-                .is_empty(),
+            self.unverified_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
             "a mark outlives the seal finalization that made it"
         );
         let Some(author) = self.node_author.as_ref() else {

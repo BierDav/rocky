@@ -902,13 +902,21 @@ impl<A: RowApplication> Inner<A> {
         incremental: bool,
         credential_time: u64,
     ) -> Result<(), Error> {
-        self.finalizing_seal = true;
+        *self
+            .unverified_outcomes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BTreeSet::new());
         let finalized = self
             .finalize_seal_rows(domain, seal, scopes, incremental, credential_time)
             .await;
-        self.finalizing_seal = false;
+        let marked = self
+            .unverified_outcomes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
         finalized?;
-        self.resolve_marked_outcomes(credential_time).await
+        self.resolve_marked_outcomes(marked, credential_time).await
     }
     async fn finalize_seal_rows(
         &mut self,

@@ -2395,43 +2395,45 @@ async fn a_parent_import_that_drops_a_transaction_owes_its_dropped_record() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_record_waiting_on_an_unverified_seal_leaves_lapsed_credentials_to_wait() {
-    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
-    a_seal_that_deletes_the_parent_reaches_the_child_only_as_checkpoints(&child).await;
+async fn lapsed_credentials_keep_an_owed_record_until_renewal() {
     let ChildTransaction {
         lineage,
-        a,
         b,
         keys,
         transaction,
         ..
-    } = &child;
+    } = an_unsigned_board_and_tag_of_a_parent("p").await;
     b.renew_credentials(lineage.credentials_until(3, &keys[1], crate::now().unwrap() + 60))
         .await
         .unwrap();
+    b.withhold_outcome_signatures(false).await;
     crate::CLOCK_SKEW.with(|skew| skew.set(120));
     let maintained = b.maintain().await;
     let received = b.receive_tip_statements(&[]).await;
     let limited = b.set_retention_limits(b.retention_limits().await).await;
     let owes = b.owes_outcomes().await;
+    let kept = unsigned_drops(&b, transaction).await;
+    let signed = own_record(&b, &keys[1], transaction).await;
     crate::CLOCK_SKEW.with(|skew| skew.set(0));
     maintained.unwrap();
     received.unwrap();
     limited.unwrap();
+    assert!(owes.unwrap(), "the unsigned record stays owed");
+    assert_eq!(kept, vec![None, None], "lapsed credentials keep the record");
     assert!(
-        !owes.unwrap(),
-        "a record that waits on an unverified seal owes nothing yet"
+        signed.is_empty(),
+        "nothing is signed with lapsed credentials"
     );
     b.renew_credentials(lineage.credentials(3, &keys[1]))
         .await
         .unwrap();
-    b.follow_bookmark(lineage.domain, "main").await.unwrap();
-    assert_eq!(b.followed_tip().await, a.followed_tip().await);
     b.maintain().await.unwrap();
-    assert!(matches!(
-        unsigned_drops(b, *transaction).await.as_slice(),
-        [Some(_), Some(_)]
-    ));
+    assert!(!b.owes_outcomes().await.unwrap());
+    assert_eq!(
+        decoded(&own_record(&b, &keys[1], transaction).await).dropped,
+        None,
+        "renewed credentials sign the owed record"
+    );
 }
 
 async fn own_record(
@@ -2775,10 +2777,6 @@ async fn a_rival_that_takes_the_node_author_leaves_nothing_that_stops_pruning() 
     b.prune(lineage.scope("boards")).await.unwrap();
     b.prune(lineage.scope("tags")).await.unwrap();
     assert_eq!(
-        stored(&b, "SELECT count(*) FROM secure_outcome_unverified").await,
-        vec![vec![SqlValue::Integer(0)]]
-    );
-    assert_eq!(
         stored(
             &b,
             &format!(
@@ -2825,4 +2823,116 @@ async fn a_rival_after_a_parent_import_switches_without_a_stale_position() {
     let (winner, statements) = rival(&lineage, &losing);
     b.receive_tip_statements(&statements).await.unwrap();
     assert_eq!(b.followed_tip().await, winner.successor().unwrap().unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_that_defers_an_unaligned_replay_signs_nothing_the_lost_seal_expected() {
+    use super::super::compaction::{bookmark, sign_seal};
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [a_key, b_key, c_key] = [112, 192, 224].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "p0", "parent").await;
+    tag(&a, "t0", "p0").await;
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    for (replica, key) in [(&b, &b_key), (&c, &c_key)] {
+        crate::tests::exchange_graphs(&a, replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+        for scope in scopes {
+            sync_scope(&lineage, &a, replica, key, scope).await;
+        }
+        replica.finalize_path(lineage.domain).await.unwrap();
+    }
+    import_checkpoint(&lineage, &a, &b, &b_key, lineage.scope("items")).await;
+    session(&c)
+        .await
+        .run(
+            "INSERT INTO boards(key,title) VALUES('dup','from c')",
+            vec![],
+        )
+        .await
+        .unwrap();
+    let transaction = board_and_tag(&a, "dup", "t_dup", "p0").await;
+    sync_scope(&lineage, &c, &a, &a_key, lineage.scope("boards")).await;
+    assert!(
+        decoded(&own_record(&a, &a_key, transaction).await)
+            .dropped
+            .is_some()
+    );
+    let tip = a.followed_tip().await;
+    let mut spins = 0;
+    let (loser, winner) = loop {
+        let full = a.seal_frontier(lineage.domain, false).await.unwrap();
+        let without_c: Vec<_> = full
+            .iter()
+            .filter(|mark| mark.author != crate::writer::writer(&c_key.public_key()))
+            .cloned()
+            .collect();
+        let loser = sign_seal(&lineage, tip, without_c);
+        let winner = sign_seal(&lineage, tip, full);
+        if winner.id().unwrap() < loser.id().unwrap() {
+            break (loser, winner);
+        }
+        insert(&a, &format!("spin{spins}"), "spin").await;
+        spins += 1;
+    };
+    let later = sign_seal(
+        &lineage,
+        loser.successor().unwrap().unwrap(),
+        loser.statement.frontier.clone(),
+    );
+    sync_scope(&lineage, &c, &b, &b_key, lineage.scope("boards")).await;
+    sync_scope(&lineage, &a, &b, &b_key, lineage.scope("items")).await;
+    sync_scope(&lineage, &a, &b, &b_key, lineage.scope("boards")).await;
+    b.receive_tip_statements(&[TipStatement::Seal(loser.clone())])
+        .await
+        .unwrap();
+    sync_scope(&lineage, &a, &b, &b_key, lineage.scope("tags")).await;
+    b.receive_tip_statements(&[
+        bookmark(&lineage, Some(tip), loser.successor().unwrap().unwrap()),
+        TipStatement::Seal(later),
+    ])
+    .await
+    .unwrap();
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert!(own_record(&b, &b_key, transaction).await.is_empty());
+    assert_eq!(unsigned_drops(&b, transaction).await, vec![None, None]);
+    let rival = vec![
+        TipStatement::Seal(winner.clone()),
+        bookmark(&lineage, Some(tip), winner.successor().unwrap().unwrap()),
+    ];
+    a.receive_tip_statements(&rival).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(matches!(
+        a.transaction_outcome(transaction).await.unwrap(),
+        Some(TransactionOutcome::Dropped { .. })
+    ));
+    b.receive_tip_statements(&rival).await.unwrap();
+    assert_eq!(b.followed_tip().await, winner.successor().unwrap().unwrap());
+    let signed = own_record(&b, &b_key, transaction).await;
+    assert!(
+        signed.is_empty(),
+        "b signs the lost seal's applied record onto the rival: {:?}",
+        decoded(&signed)
+    );
+    assert!(
+        !unsigned_drops(&b, transaction).await.contains(&None),
+        "the lost seal's applied record is no longer owed"
+    );
+    b.maintain().await.unwrap();
+    let signed = own_record(&b, &b_key, transaction).await;
+    assert!(
+        signed.is_empty() || decoded(&signed).dropped.is_some(),
+        "after its rederive b signs only the rival dropped record: {:?}",
+        decoded(&signed)
+    );
 }

@@ -110,7 +110,7 @@ impl<A: RowApplication> Inner<A> {
             descriptor,
         }))
     }
-    fn is_outcome_record(&self, frame: &EncryptedFrame) -> bool {
+    pub(super) fn is_outcome_record(&self, frame: &EncryptedFrame) -> bool {
         self.row_payload(frame)
             .is_ok_and(|payload| payload.outcome().is_some())
     }

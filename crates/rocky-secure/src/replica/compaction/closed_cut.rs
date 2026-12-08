@@ -4,6 +4,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn keep_transactions_whole(
         &self,
         changes: &mut [SealChange],
+        reading: &mut Reading,
     ) -> Result<(), Error> {
         loop {
             let split = self.split_transactions(changes).await?;
@@ -34,7 +35,7 @@ impl<A: RowApplication> Inner<A> {
             }
             for index in grown {
                 let change = &mut changes[index];
-                self.exclude_dependents(change.id, change.through, &mut change.excluded)
+                self.exclude_dependents(change.id, change.bound, &mut change.excluded, reading)
                     .await?;
                 change.through = self
                     .last_included(change.id, change.bound, &change.excluded)
@@ -87,64 +88,261 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn exclude_dependents(
         &self,
         id: i64,
-        through: i64,
+        bound: i64,
         excluded: &mut BTreeMap<i64, Vec<u8>>,
+        reading: &mut Reading,
     ) -> Result<bool, Error> {
-        let Some(mut after) = excluded
-            .keys()
-            .next()
-            .copied()
-            .filter(|first| *first < through)
-        else {
+        if excluded.is_empty() || self.last_included(id, bound, excluded).await? == bound {
             return Ok(false);
-        };
-        let mut behind = excluded
-            .range(..through)
-            .map(|(_, hash)| checkpoint::hash_of(hash))
-            .collect::<Result<HashSet<_>, _>>()?;
+        }
+        let suffix = self.unsealed_suffix(id, bound, excluded).await?;
+        let mut holds = HashMap::new();
         let mut grew = false;
+        for (position, hash) in &suffix.order {
+            if !excluded.contains_key(position)
+                && self.held_back(*hash, &suffix, &mut holds, reading).await?
+            {
+                excluded.insert(*position, hash.as_bytes().to_vec());
+                grew = true;
+            }
+        }
+        Ok(grew)
+    }
+    async fn unsealed_suffix(
+        &self,
+        id: i64,
+        bound: i64,
+        excluded: &BTreeMap<i64, Vec<u8>>,
+    ) -> Result<Suffix, Error> {
+        let mut suffix = Suffix::default();
+        let mut after = bound;
         loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?", [id, after, through, STEP_OPERATIONS as i64]).await?).await?;
+            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT ?", [id, after, STEP_OPERATIONS as i64]).await?).await?;
             for row in &rows {
                 let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("seal dependent position".into()));
                 };
                 after = *position;
-                if excluded.contains_key(position) {
-                    continue;
-                }
-                let SqlValue::Blob(header) = header else {
-                    return Err(Error::Corrupt(
-                        "an applied operation after the last finalized seal is not retained".into(),
-                    ));
+                let left_out = excluded.contains_key(position);
+                let dependencies = match header {
+                    SqlValue::Blob(header) => {
+                        let header: p2panda_core::Header<Extensions> = decode(header)?;
+                        header
+                            .previous
+                            .iter()
+                            .chain(header.backlink.iter())
+                            .copied()
+                            .collect()
+                    }
+                    _ => {
+                        return Err(Error::Corrupt(
+                            "an applied operation after the last finalized seal is not retained"
+                                .into(),
+                        ));
+                    }
                 };
-                if depends_on_any(&decode(header)?, &behind) {
-                    behind.insert(checkpoint::hash_of(hash)?);
-                    excluded.insert(*position, hash.clone());
-                    grew = true;
-                }
+                let hash = checkpoint::hash_of(hash)?;
+                suffix.order.push((*position, hash));
+                suffix.frames.insert(
+                    hash,
+                    SuffixFrame {
+                        left_out,
+                        dependencies,
+                    },
+                );
             }
             if rows.len() < STEP_OPERATIONS {
-                return Ok(grew);
+                break;
             }
         }
+        let known: HashSet<Hash> = suffix.frames.keys().copied().collect();
+        for frame in suffix.frames.values_mut() {
+            frame
+                .dependencies
+                .retain(|dependency| known.contains(dependency));
+        }
+        Ok(suffix)
     }
+    async fn held_back(
+        &self,
+        root: Hash,
+        suffix: &Suffix,
+        holds: &mut HashMap<Hash, bool>,
+        reading: &mut Reading,
+    ) -> Result<bool, Error> {
+        let mut stack = vec![(root, false)];
+        while let Some((hash, expanded)) = stack.pop() {
+            if holds.contains_key(&hash) {
+                continue;
+            }
+            let frame = suffix
+                .frames
+                .get(&hash)
+                .ok_or_else(|| Error::Corrupt("seal dependency outside the suffix".into()))?;
+            if !expanded {
+                stack.push((hash, true));
+                stack.extend(
+                    frame
+                        .dependencies
+                        .iter()
+                        .filter(|dependency| !holds.contains_key(*dependency))
+                        .map(|dependency| (*dependency, false)),
+                );
+                continue;
+            }
+            let held = frame
+                .dependencies
+                .iter()
+                .any(|dependency| holds.get(dependency) == Some(&true))
+                || (frame.left_out && self.left_out_holds(hash, reading).await?);
+            holds.insert(hash, held);
+        }
+        Ok(holds.get(&root) == Some(&true))
+    }
+    async fn left_out_holds(&self, hash: Hash, reading: &mut Reading) -> Result<bool, Error> {
+        let Some(frame) = self.frame(hash).await? else {
+            return Ok(true);
+        };
+        if !self.can_read(&frame)? {
+            if self.applied_rows_here(hash).await? {
+                return Ok(true);
+            }
+            reading.met_unreadable = true;
+            return Ok(reading.unreadable == Unreadable::Holds);
+        }
+        Ok(!self.is_outcome_record(&frame))
+    }
+    async fn applied_rows_here(&self, hash: Hash) -> Result<bool, Error> {
+        Ok(!collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 WHERE EXISTS(SELECT 1 FROM secure_replayed WHERE hash=?1) OR EXISTS(SELECT 1 FROM secure_applied a JOIN secure_row_positions p ON p.position=a.position AND p.scope=a.scope WHERE a.hash=?1)",
+                    [hash.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty())
+    }
+    fn can_read(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let extension = &frame.operation_ref()?.header.extensions;
+        Ok(self
+            .opening_key(extension.scope, extension.generation)
+            .is_some()
+            && self.manifest_of_tip(extension.tip).is_ok_and(|manifest| {
+                manifest == self.manifest || self.catalog.contains_key(&manifest)
+            }))
+    }
+    pub(super) async fn settled_seal_changes(
+        &self,
+        domain: Scope,
+        seal: &SignedSeal,
+        scopes: &[(ResourceScope, i64)],
+        indexed: bool,
+    ) -> Result<Option<Vec<SealChange>>, Error> {
+        let mut holding = Reading::counting(Unreadable::Holds);
+        let changes = self
+            .seal_changes(domain, seal, scopes, indexed, &mut holding)
+            .await?;
+        if !holding.met_unreadable {
+            return Ok(Some(changes));
+        }
+        let freeing = self
+            .seal_changes(
+                domain,
+                seal,
+                scopes,
+                indexed,
+                &mut Reading::counting(Unreadable::Frees),
+            )
+            .await?;
+        Ok(changes
+            .iter()
+            .map(SealChange::cut)
+            .eq(freeing.iter().map(SealChange::cut))
+            .then_some(changes))
+    }
+    pub(super) async fn cut_wait(
+        &self,
+        domain: Scope,
+        seal: &SignedSeal,
+        scopes: &[(ResourceScope, Option<i64>)],
+    ) -> Result<Option<String>, Error> {
+        let mut materialized = Vec::new();
+        for (scope, id) in scopes {
+            if let Some(id) = id
+                && !self.deferred_at(*scope, seal).await?
+            {
+                materialized.push((*scope, *id));
+            }
+        }
+        let Some(changes) = self
+            .settled_seal_changes(domain, seal, &materialized, true)
+            .await?
+        else {
+            return Ok(Some(UNREADABLE_LEFT_OUT.into()));
+        };
+        let replayed = changes.iter().filter(|change| change.replayed);
+        let cuts: Vec<_> = replayed
+            .clone()
+            .map(|change| (change.id, change.through))
+            .collect();
+        let left_out = replayed
+            .flat_map(|change| change.excluded.values())
+            .map(|hash| checkpoint::hash_of(hash))
+            .collect::<Result<_, _>>()?;
+        let depth = self.seal_depth(domain, seal).await?;
+        Ok(self
+            .seal_order_waits_for_key(domain, &cuts, &left_out, depth)
+            .await?
+            .then(|| super::super::replay::KEY_WAITS.into()))
+    }
+}
+
+pub(crate) const UNREADABLE_LEFT_OUT: &str =
+    "a seal waits for the key or schema to read a frame it leaves out that covered frames build on";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unreadable {
+    Holds,
+    Frees,
+}
+
+pub(super) struct Reading {
+    unreadable: Unreadable,
+    met_unreadable: bool,
+}
+
+impl Reading {
+    fn counting(unreadable: Unreadable) -> Self {
+        Self {
+            unreadable,
+            met_unreadable: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Suffix {
+    order: Vec<(i64, Hash)>,
+    frames: HashMap<Hash, SuffixFrame>,
+}
+
+struct SuffixFrame {
+    left_out: bool,
+    dependencies: Vec<Hash>,
 }
 
 impl SealChange {
     fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
     }
-}
-
-pub(super) fn depends_on_any(
-    header: &p2panda_core::Header<Extensions>,
-    behind: &HashSet<Hash>,
-) -> bool {
-    header
-        .previous
-        .iter()
-        .chain(header.backlink.iter())
-        .any(|dependency| behind.contains(dependency))
+    fn cut(&self) -> (i64, i64, Vec<i64>) {
+        (
+            self.id,
+            self.through,
+            self.excluded.keys().copied().collect(),
+        )
+    }
 }

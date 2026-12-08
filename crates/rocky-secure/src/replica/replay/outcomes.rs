@@ -3,11 +3,11 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
-const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,retained INTEGER NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
+const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,retained BLOB,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
 const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(hash BLOB PRIMARY KEY NOT NULL,txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,outcome BLOB NOT NULL) WITHOUT ROWID";
 const LOG_CARRIES_EXPECTED: &str = "EXISTS(SELECT 1 FROM secure_own_outcomes c WHERE c.txn=e.txn AND c.scope=e.scope AND c.author=e.author AND c.outcome=e.outcome AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=c.hash AND o.status<>'applied') AND NOT EXISTS(SELECT 1 FROM secure_own_outcomes l WHERE l.txn=e.txn AND l.scope=e.scope AND l.author=e.author AND l.sequence>c.sequence AND NOT EXISTS(SELECT 1 FROM secure_operations n WHERE n.hash=l.hash AND n.status<>'applied')))";
-const REPLAYED_AGAIN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_replayed AFTER INSERT ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=NEW.txn; END";
-const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND retained=0 AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=OLD.txn); END";
+const REPLAYED_AGAIN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_replayed AFTER INSERT ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=NEW.txn AND retained IS NULL; END";
+const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND retained IS NULL AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=OLD.txn); END";
 const UNAPPLIED_FRAME_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_unapplied BEFORE DELETE ON secure_operations WHEN OLD.status='held' BEGIN DELETE FROM secure_own_outcomes WHERE hash=OLD.hash; END";
 const OWN_OUTCOMES_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_own_outcomes_txn ON secure_own_outcomes(txn,scope)";
@@ -419,7 +419,7 @@ impl<A: RowApplication> Inner<A> {
         for scope in logs {
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO secure_outcome_expected VALUES(?,?,?,?,?,0)",
+                    "INSERT OR REPLACE INTO secure_outcome_expected VALUES(?,?,?,?,?,NULL)",
                     [
                         transaction.to_vec(),
                         encode(&scope)?,
@@ -537,7 +537,7 @@ impl<A: RowApplication> Inner<A> {
             if decode::<ResourceScope>(scope)?.domain == domain {
                 self.conn
                     .execute(
-                        "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND era>=?)",
+                        "DELETE FROM secure_outcome_expected WHERE retained IS NULL AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND era>=?)",
                         [*id, open],
                     )
                     .await?;
@@ -659,51 +659,149 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: i64,
     ) -> Result<(), Error> {
+        self.retain_sealed_expectations_in(scope).await?;
         self.conn
             .execute(
-                "DELETE FROM secure_outcome_expected WHERE txn IN (SELECT txn FROM secure_replayed WHERE scope=?1) OR scope=(SELECT scope FROM secure_scope_state WHERE id=?1)",
+                "DELETE FROM secure_outcome_expected WHERE retained IS NULL AND (txn IN (SELECT txn FROM secure_replayed WHERE scope=?1) OR scope=(SELECT scope FROM secure_scope_state WHERE id=?1))",
                 [scope],
             )
             .await?;
         Ok(())
     }
 
-    pub(in crate::replica) async fn forget_expected_outcomes_in(
-        &self,
-        domain: rocky_core::Scope,
-    ) -> Result<(), Error> {
-        for row in rows(
-            &self.conn,
-            "SELECT DISTINCT scope FROM secure_outcome_expected",
+    async fn retain_sealed_expectations_in(&self, scope: i64) -> Result<(), Error> {
+        let corrupt = || Error::Corrupt("sealed expectation".into());
+        let state = collect_rows(
+            self.conn
+                .query("SELECT scope FROM secure_scope_state WHERE id=?", [scope])
+                .await?,
+        )
+        .await?;
+        let Some([SqlValue::Blob(resource)]) = state.first().map(Vec::as_slice) else {
+            return Ok(());
+        };
+        let domain = decode::<ResourceScope>(resource)?.domain;
+        let seals = self.compacted_seals_by_depth(domain).await?;
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT r.txn,r.era FROM secure_replayed r WHERE r.scope=? AND r.sealed=1 AND EXISTS(SELECT 1 FROM secure_outcome_expected e WHERE e.txn=r.txn AND e.retained IS NULL)",
+                    [scope],
+                )
+                .await?,
         )
         .await?
         {
-            let [SqlValue::Blob(scope)] = row.as_slice() else {
-                return Err(Error::Corrupt("owed outcome".into()));
+            let [SqlValue::Blob(transaction), SqlValue::Integer(era)] = row.as_slice() else {
+                return Err(corrupt());
             };
-            if decode::<ResourceScope>(scope)?.domain == domain {
-                self.conn
-                    .execute(
-                        "DELETE FROM secure_outcome_expected WHERE scope=?",
-                        [scope.clone()],
-                    )
-                    .await?;
+            if let Some(seal) = seals.get(&(era + 1))
+                && self.path_index(domain, *seal)?.is_some()
+            {
+                self.retain_unsettled_expectations(transaction, seal).await?;
             }
         }
         Ok(())
     }
 
+    pub(in crate::replica) async fn retain_sealed_expectations(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        for row in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = row.as_slice() else {
+                return Err(Error::Corrupt("scope state".into()));
+            };
+            if decode::<ResourceScope>(scope)?.domain == domain {
+                self.retain_sealed_expectations_in(*id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn forget_expected_outcomes_off_path(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        self.forget_expected_outcomes_where(domain, true).await
+    }
+
+    pub(in crate::replica) async fn forget_retained_outcomes_off_path(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        self.forget_expected_outcomes_where(domain, false).await
+    }
+
+    async fn forget_expected_outcomes_where(
+        &self,
+        domain: rocky_core::Scope,
+        unretained: bool,
+    ) -> Result<(), Error> {
+        for row in rows(
+            &self.conn,
+            "SELECT DISTINCT scope,retained FROM secure_outcome_expected",
+        )
+        .await?
+        {
+            let (scope, retained) = match row.as_slice() {
+                [SqlValue::Blob(scope), SqlValue::Null] => (scope, None),
+                [SqlValue::Blob(scope), SqlValue::Blob(seal)] => (scope, Some(seal)),
+                _ => return Err(Error::Corrupt("owed outcome".into())),
+            };
+            if decode::<ResourceScope>(scope)?.domain != domain {
+                continue;
+            }
+            match retained {
+                None if unretained => {
+                    self.conn
+                        .execute(
+                            "DELETE FROM secure_outcome_expected WHERE scope=? AND retained IS NULL",
+                            [scope.clone()],
+                        )
+                        .await?;
+                }
+                Some(seal) if !self.retaining_seal_on_path(domain, seal)? => {
+                    self.conn
+                        .execute(
+                            "DELETE FROM secure_outcome_expected WHERE scope=? AND retained=?",
+                            [scope.clone(), seal.clone()],
+                        )
+                        .await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn retaining_seal_on_path(
+        &self,
+        domain: rocky_core::Scope,
+        seal: &[u8],
+    ) -> Result<bool, Error> {
+        let seal: Commitment = seal
+            .try_into()
+            .map_err(|_| Error::Corrupt("owed outcome seal".into()))?;
+        Ok(self.path_index(domain, seal)?.is_some())
+    }
+
     pub(in crate::replica) async fn retain_unsettled_expectations(
         &self,
         transaction: &[u8],
+        seal: &[u8],
     ) -> Result<(), Error> {
         let Some(author) = self.node_author.as_ref() else {
             return Ok(());
         };
         self.conn
             .execute(
-                format!("UPDATE secure_outcome_expected SET retained=1 WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.txn=?1 AND e.author=?2 AND NOT {LOG_CARRIES_EXPECTED})"),
-                [transaction.to_vec(), author.key.public_key().as_bytes().to_vec()],
+                format!("UPDATE secure_outcome_expected SET retained=?3 WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.txn=?1 AND e.author=?2 AND NOT {LOG_CARRIES_EXPECTED})"),
+                [
+                    transaction.to_vec(),
+                    author.key.public_key().as_bytes().to_vec(),
+                    seal.to_vec(),
+                ],
             )
             .await?;
         Ok(())
@@ -715,7 +813,7 @@ impl<A: RowApplication> Inner<A> {
         };
         self.conn
             .execute(
-                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.retained=1 AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
+                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.retained IS NOT NULL AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
                 [author.key.public_key().as_bytes().to_vec()],
             )
             .await?;
@@ -1218,6 +1316,22 @@ impl<A: RowApplication> Inner<A> {
         );
         for row in rows(
             &self.conn,
+            "SELECT DISTINCT scope,retained FROM secure_outcome_expected WHERE retained IS NOT NULL",
+        )
+        .await
+        .unwrap()
+        {
+            let [SqlValue::Blob(scope), SqlValue::Blob(seal)] = row.as_slice() else {
+                panic!("retained outcome {row:?}");
+            };
+            let domain = decode::<ResourceScope>(scope).unwrap().domain;
+            assert!(
+                self.retaining_seal_on_path(domain, seal).unwrap_or(false),
+                "a retained expectation outlives the seal that retained it"
+            );
+        }
+        for row in rows(
+            &self.conn,
             "SELECT DISTINCT scope FROM secure_outcome_expected",
         )
         .await
@@ -1243,7 +1357,7 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT DISTINCT txn FROM secure_outcome_expected WHERE author=? AND retained=0",
+                    "SELECT DISTINCT txn FROM secure_outcome_expected WHERE author=? AND retained IS NULL",
                     [author.clone()],
                 )
                 .await
@@ -1259,7 +1373,7 @@ impl<A: RowApplication> Inner<A> {
             let stored = collect_rows(
                 self.conn
                     .query(
-                        "SELECT scope,outcome FROM secure_outcome_expected WHERE txn=? AND author=? AND retained=0",
+                        "SELECT scope,outcome FROM secure_outcome_expected WHERE txn=? AND author=? AND retained IS NULL",
                         [txn.clone(), author.clone()],
                     )
                     .await

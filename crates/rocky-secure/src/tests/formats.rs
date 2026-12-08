@@ -181,6 +181,8 @@ async fn a_v73_replica_without_expected_outcome_records_is_incompatible_before_w
             "DROP TRIGGER secure_outcome_expected_replayed",
             "DROP TRIGGER secure_outcome_expected_forgotten",
             "DROP TRIGGER secure_own_outcomes_unapplied",
+            "DROP TRIGGER secure_own_outcomes_status",
+            "DROP TRIGGER secure_own_outcomes_operation_removed",
             "DROP TABLE secure_outcome_expected",
             "DROP TABLE secure_own_outcomes",
         ] {
@@ -235,6 +237,11 @@ async fn damaged_replica_schema_refuses_before_writes() {
         "DROP TRIGGER secure_outcome_expected_forgotten",
         "DROP TRIGGER secure_own_outcomes_unapplied",
         "DROP INDEX secure_own_outcomes_txn",
+        "DROP INDEX secure_outcome_expected_unsettled",
+        "DROP TRIGGER secure_own_outcomes_added",
+        "DROP TRIGGER secure_own_outcomes_removed",
+        "DROP TRIGGER secure_own_outcomes_status",
+        "DROP TRIGGER secure_own_outcomes_operation_removed",
         "CREATE TRIGGER secure_outcome_expected_stray AFTER INSERT ON secure_outcomes BEGIN SELECT 1; END",
     ] {
         let directory = Scratch::new().await;

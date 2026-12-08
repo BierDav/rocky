@@ -1098,6 +1098,8 @@ impl<A: RowApplication> Inner<A> {
                     [change.id, depth, change.through],
                 )
                 .await?;
+        }
+        for change in &changes {
             self.seal_replayed(change.id, change.through, credential_time)
                 .await?;
         }

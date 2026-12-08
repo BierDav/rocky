@@ -1498,13 +1498,31 @@ impl<A: RowApplication> Inner<A> {
                 [scope, through],
             )
             .await?;
+        let sealed_now = collect_rows(
+            self.conn
+                .query(
+                    format!("SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING}"),
+                    [scope, through],
+                )
+                .await?,
+        )
+        .await?
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(txn)] => txn
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Corrupt("replayed transaction".into())),
+            _ => Err(Error::Corrupt("replayed transaction".into())),
+        })
+        .collect::<Result<Vec<Commitment>, Error>>()?;
         self.conn
             .execute(
                 format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {SEALING}"),
                 [scope, through],
             )
             .await?;
-        self.stamp_sealed_outcomes(scope, time).await?;
+        self.stamp_outcomes_sealed_now(&sealed_now, time).await?;
         self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;

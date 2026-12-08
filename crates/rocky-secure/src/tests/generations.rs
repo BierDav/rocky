@@ -364,7 +364,12 @@ impl Lineage {
                         table: "boards".into(),
                         columns: vec!["board".into()],
                         references: vec!["key".into()],
-                        on_delete: "CASCADE".into(),
+                        on_delete: if self.restricted {
+                            "RESTRICT"
+                        } else {
+                            "CASCADE"
+                        }
+                        .into(),
                         on_update: "NO ACTION".into(),
                         deferred: false,
                     }],

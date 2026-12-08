@@ -3,12 +3,17 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
-const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,seal BLOB,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
+const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,seal BLOB,settled INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
+const UNSETTLED_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_outcome_expected_unsettled ON secure_outcome_expected(author) WHERE settled=0";
 const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(hash BLOB PRIMARY KEY NOT NULL,txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,outcome BLOB NOT NULL) WITHOUT ROWID";
 const LOG_CARRIES_EXPECTED: &str = "EXISTS(SELECT 1 FROM secure_own_outcomes c WHERE c.txn=e.txn AND c.scope=e.scope AND c.author=e.author AND c.outcome=e.outcome AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=c.hash AND o.status<>'applied') AND NOT EXISTS(SELECT 1 FROM secure_own_outcomes l WHERE l.txn=e.txn AND l.scope=e.scope AND l.author=e.author AND l.sequence>c.sequence AND NOT EXISTS(SELECT 1 FROM secure_operations n WHERE n.hash=l.hash AND n.status<>'applied')))";
 const UNREPLAYED: &str = "NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.txn=e.txn)";
 const REPLAYED_AGAIN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_replayed AFTER INSERT ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=NEW.txn AND seal IS NULL; END";
-const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND seal IS NULL AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=OLD.txn); END";
+const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND (seal IS NULL OR settled=1) AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=OLD.txn); END";
+const OWN_OUTCOME_ADDED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_added AFTER INSERT ON secure_own_outcomes BEGIN UPDATE secure_outcome_expected SET settled=0 WHERE txn=NEW.txn AND scope=NEW.scope AND settled=1; END";
+const OWN_OUTCOME_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_removed AFTER DELETE ON secure_own_outcomes BEGIN UPDATE secure_outcome_expected SET settled=0 WHERE txn=OLD.txn AND scope=OLD.scope AND settled=1; END";
+const OWN_OUTCOME_STATUS: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_status AFTER UPDATE OF status ON secure_operations WHEN OLD.status IS NOT NEW.status BEGIN UPDATE secure_outcome_expected SET settled=0 WHERE txn=(SELECT txn FROM secure_own_outcomes WHERE hash=NEW.hash) AND scope=(SELECT scope FROM secure_own_outcomes WHERE hash=NEW.hash) AND settled=1; END";
+const OWN_OUTCOME_OPERATION_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_operation_removed AFTER DELETE ON secure_operations WHEN OLD.status<>'applied' BEGIN UPDATE secure_outcome_expected SET settled=0 WHERE txn=(SELECT txn FROM secure_own_outcomes WHERE hash=OLD.hash) AND scope=(SELECT scope FROM secure_own_outcomes WHERE hash=OLD.hash) AND settled=1; END";
 const UNAPPLIED_FRAME_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_unapplied BEFORE DELETE ON secure_operations WHEN OLD.status='held' BEGIN DELETE FROM secure_own_outcomes WHERE hash=OLD.hash; END";
 const OWN_OUTCOMES_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_own_outcomes_txn ON secure_own_outcomes(txn,scope)";
@@ -18,12 +23,17 @@ pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
     OUTCOME_MEMBERS_TABLE,
     EXPECTED_OUTCOMES_TABLE,
+    UNSETTLED_INDEX,
     OWN_OUTCOMES_TABLE,
     OWN_OUTCOMES_INDEX,
     OUTCOME_DIVERGENCE_TABLE,
     REPLAYED_AGAIN,
     REPLAY_FORGOTTEN,
     UNAPPLIED_FRAME_REMOVED,
+    OWN_OUTCOME_ADDED,
+    OWN_OUTCOME_REMOVED,
+    OWN_OUTCOME_STATUS,
+    OWN_OUTCOME_OPERATION_REMOVED,
 ];
 
 pub(in crate::replica) async fn check_schema(conn: &ScopedConnection) -> Result<(), Error> {
@@ -127,6 +137,7 @@ struct ReplayedMembers {
     dropped: Option<DropReason>,
     missing: usize,
     members: usize,
+    sealed: bool,
 }
 
 impl ReplayedMembers {
@@ -424,9 +435,12 @@ impl<A: RowApplication> Inner<A> {
         let encoded = encode(&record)?;
         let outcome = comparable(&record)?;
         for scope in logs {
+            if self.stamped_on_path(transaction, scope).await? {
+                continue;
+            }
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO secure_outcome_expected VALUES(?,?,?,?,?,NULL)",
+                    "INSERT OR REPLACE INTO secure_outcome_expected VALUES(?,?,?,?,?,NULL,0)",
                     [
                         transaction.to_vec(),
                         encode(&scope)?,
@@ -509,33 +523,28 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(in crate::replica) async fn stamp_sealed_outcomes(
+    pub(in crate::replica) async fn stamp_outcomes_sealed_now(
         &self,
-        scope: i64,
+        sealed_now: &[Commitment],
         time: u64,
     ) -> Result<(), Error> {
         let Some(author) = self.node_author.as_ref() else {
             return Ok(());
         };
-        let corrupt = || Error::Corrupt("sealed expectation".into());
-        for row in collect_rows(
-            self.conn
-                .query(
-                    format!("SELECT DISTINCT e.txn FROM secure_outcome_expected e WHERE e.seal IS NULL AND e.author=?2 AND e.txn IN (SELECT txn FROM secure_replayed WHERE scope=?1 AND sealed=1) AND NOT {LOG_CARRIES_EXPECTED}"),
-                    bindings(vec![
-                        SqlValue::Integer(scope),
-                        SqlValue::Blob(author.key.public_key().as_bytes().to_vec()),
-                    ]),
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Blob(txn)] = row.as_slice() else {
-                return Err(corrupt());
-            };
-            self.stamp_sealed_outcome(txn.as_slice().try_into().map_err(|_| corrupt())?, time)
-                .await?;
+        let author = author.key.public_key().as_bytes().to_vec();
+        for transaction in sealed_now {
+            let unstamped = collect_rows(
+                self.conn
+                    .query(
+                        format!("SELECT 1 FROM secure_outcome_expected e WHERE e.txn=?1 AND e.author=?2 AND e.seal IS NULL AND NOT {LOG_CARRIES_EXPECTED} LIMIT 1"),
+                        [transaction.to_vec(), author.clone()],
+                    )
+                    .await?,
+            )
+            .await?;
+            if !unstamped.is_empty() {
+                self.stamp_sealed_outcome(*transaction, time).await?;
+            }
         }
         Ok(())
     }
@@ -569,13 +578,15 @@ impl<A: RowApplication> Inner<A> {
         if replayed.missing > 0 {
             return Ok(());
         }
-        if let Some(Expected::Record(record, logs)) =
-            self.replayed_outcome(transaction, &replayed, time).await?
-        {
-            for scope in logs {
-                self.owe_record(transaction, scope, &record, Some(seal))
-                    .await?;
+        match self.replayed_outcome(transaction, &replayed, time).await? {
+            Some(Expected::Record(record, logs)) => {
+                for scope in logs {
+                    self.owe_record(transaction, scope, &record, Some(seal))
+                        .await?;
+                }
             }
+            Some(Expected::AfterUnverifiedSeal) => self.unverified_outcomes.mark(transaction),
+            Some(Expected::Nothing) | None => {}
         }
         Ok(())
     }
@@ -589,7 +600,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.conn
             .execute(
-                "UPDATE secure_outcome_expected SET record=?,outcome=?,seal=? WHERE txn=? AND scope=?",
+                "UPDATE secure_outcome_expected SET record=?,outcome=?,seal=?,settled=0 WHERE txn=? AND scope=? AND seal IS NULL",
                 bindings(vec![
                     SqlValue::Blob(encode(record)?),
                     SqlValue::Blob(comparable(record)?.to_vec()),
@@ -661,11 +672,12 @@ impl<A: RowApplication> Inner<A> {
             dropped: None,
             missing: 0,
             members: 0,
+            sealed: false,
         };
         for member in collect_rows(
             self.conn
                 .query(
-                    "SELECT hash,member,dropped,members FROM secure_replayed WHERE txn=? ORDER BY member",
+                    "SELECT hash,member,dropped,members,sealed FROM secure_replayed WHERE txn=? ORDER BY member",
                     [transaction.to_vec()],
                 )
                 .await?,
@@ -677,10 +689,12 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Integer(index),
                 reason,
                 SqlValue::Integer(members),
+                SqlValue::Integer(sealed),
             ] = member.as_slice()
             else {
                 return Err(Error::Corrupt("replayed member".into()));
             };
+            replayed.sealed |= *sealed == 1;
             replayed.members =
                 usize::try_from(*members).map_err(|_| Error::Corrupt("replayed member".into()))?;
             if let SqlValue::Text(name) = reason {
@@ -771,7 +785,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(!collect_rows(
             self.conn
                 .query(
-                    format!("SELECT 1 FROM secure_outcome_expected e WHERE {UNREPLAYED} AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}) LIMIT 1"),
+                    format!("SELECT 1 FROM secure_outcome_expected e WHERE e.settled=0 AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}) LIMIT 1"),
                     [author.key.public_key().as_bytes().to_vec()],
                 )
                 .await?,
@@ -784,10 +798,17 @@ impl<A: RowApplication> Inner<A> {
         let Some(author) = self.node_author.as_ref() else {
             return Ok(());
         };
+        let author = author.key.public_key().as_bytes().to_vec();
         self.conn
             .execute(
-                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE {UNREPLAYED} AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
-                [author.key.public_key().as_bytes().to_vec()],
+                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.settled=0 AND {UNREPLAYED} AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
+                [author.clone()],
+            )
+            .await?;
+        self.conn
+            .execute(
+                format!("UPDATE secure_outcome_expected SET settled=1 WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.settled=0 AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
+                [author],
             )
             .await?;
         Ok(())
@@ -815,19 +836,12 @@ impl<A: RowApplication> Inner<A> {
             SqlValue::Blob(author.key.public_key().as_bytes().to_vec()),
             SqlValue::Integer(limit),
         ];
-        let only = match only {
-            Some(transaction) => {
-                params.push(SqlValue::Blob(transaction.to_vec()));
-                "AND e.txn=?3"
-            }
-            None => "",
-        };
+        if let Some(transaction) = only {
+            params.push(SqlValue::Blob(transaction.to_vec()));
+        }
         collect_rows(
             self.conn
-                .query(
-                    format!("SELECT e.txn,e.scope,e.record,e.seal FROM secure_outcome_expected e WHERE e.author=?1 AND NOT {LOG_CARRIES_EXPECTED} {only} ORDER BY e.txn,e.scope LIMIT ?2"),
-                    bindings(params),
-                )
+                .query(unsigned_outcomes_query(only.is_some()), bindings(params))
                 .await?,
         )
         .await
@@ -934,12 +948,12 @@ impl<A: RowApplication> Inner<A> {
                     continue;
                 }
             };
-            if comparable(&record)? != comparable(&stored)? {
-                self.owe_record(transaction, resource, &record, None)
-                    .await?;
-            }
             self.conn.execute("SAVEPOINT owed_outcome", ()).await?;
             let signed = async {
+                if comparable(&record)? != comparable(&stored)? {
+                    self.owe_record(transaction, resource, &record, seal)
+                        .await?;
+                }
                 record.check().map_err(denied)?;
                 let tip = self.author_tip(resource, id, node).await?;
                 self.author_outcome_frame((resource, tip), time, &record)
@@ -980,27 +994,56 @@ impl<A: RowApplication> Inner<A> {
         seal: Option<Commitment>,
         time: u64,
     ) -> Result<Owed, Error> {
+        if seal.is_some() {
+            return Ok(Owed::Sign(stored.clone()));
+        }
         let replayed = self.replayed_members(transaction).await?;
-        let replay_covers_record = replayed.missing == 0
+        let open_replay_covers_record = !replayed.sealed
+            && replayed.missing == 0
             && stored.replayed.iter().all(|(member, _)| {
                 replayed
                     .frames
                     .iter()
                     .any(|(_, replayed)| replayed == member)
             });
-        let recomputed = match replay_covers_record {
-            true => self.replayed_outcome(transaction, &replayed, time).await?,
-            false => None,
-        };
-        Ok(match (recomputed, seal) {
-            (Some(Expected::Record(record, logs)), _) if logs.contains(&scope) => {
-                Owed::Sign(record)
-            }
-            (Some(Expected::Record(..) | Expected::Nothing), _) => Owed::Drop,
-            (_, Some(_)) => Owed::Sign(stored.clone()),
-            (_, None) if replay_covers_record => Owed::Wait,
-            (_, None) => Owed::Drop,
-        })
+        if !open_replay_covers_record {
+            return Ok(Owed::Drop);
+        }
+        Ok(
+            match self.replayed_outcome(transaction, &replayed, time).await? {
+                Some(Expected::Record(record, logs)) if logs.contains(&scope) => Owed::Sign(record),
+                Some(Expected::AfterUnverifiedSeal) => Owed::Wait,
+                Some(Expected::Record(..) | Expected::Nothing) | None => Owed::Drop,
+            },
+        )
+    }
+
+    async fn stamped_on_path(
+        &self,
+        transaction: Commitment,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let stamped = collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal FROM secure_outcome_expected WHERE txn=? AND scope=? AND seal IS NOT NULL",
+                    [transaction.to_vec(), encode(&scope)?],
+                )
+                .await?,
+        )
+        .await?;
+        match stamped.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(seal)]) => self.stamp_on_path(
+                scope,
+                Some(
+                    seal.as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Corrupt("expected outcome seal".into()))?,
+                ),
+            ),
+            Some(_) => Err(Error::Corrupt("expected outcome seal".into())),
+            None => Ok(false),
+        }
     }
 
     fn stamp_on_path(&self, scope: ResourceScope, seal: Option<Commitment>) -> Result<bool, Error> {
@@ -1189,6 +1232,32 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 other => panic!("unsigned outcome {other:?}"),
             })
             .collect()
+    }
+
+    pub(crate) async fn unsigned_outcomes_plan_for_test(&self) -> Vec<String> {
+        let inner = self.inner.lock(Class::Background).await;
+        let author = inner.node_author.as_ref().unwrap().key.public_key();
+        collect_rows(
+            inner
+                .conn
+                .query(
+                    format!("EXPLAIN QUERY PLAN {}", unsigned_outcomes_query(false)),
+                    bindings(vec![
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        SqlValue::Integer(1),
+                    ]),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.last() {
+            Some(SqlValue::Text(detail)) => Some(detail.clone()),
+            _ => None,
+        })
+        .collect()
     }
 
     pub(crate) async fn forge_outcome_for_test(
@@ -1432,6 +1501,13 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+}
+
+fn unsigned_outcomes_query(only: bool) -> String {
+    let only = if only { "AND e.txn=?3" } else { "" };
+    format!(
+        "SELECT e.txn,e.scope,e.record,e.seal FROM secure_outcome_expected e WHERE e.author=?1 AND e.settled=0 AND NOT {LOG_CARRIES_EXPECTED} {only} ORDER BY e.txn,e.scope LIMIT ?2"
+    )
 }
 
 fn comparable(record: &OutcomeRecord) -> Result<Commitment, Error> {

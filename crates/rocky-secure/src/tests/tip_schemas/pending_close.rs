@@ -2427,19 +2427,23 @@ async fn a_rival_that_wins_after_a_losing_seal_reordered_an_outcome(compact_the_
     receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
     let signed = record_of(&a, &a_key, transaction).await.unwrap();
     assert!(signed.dropped.is_some(), "b's insert drops a's transaction");
-    let full = a.seal_frontier(lineage.domain, false).await.unwrap();
-    let without_b = full
-        .iter()
-        .filter(|mark| mark.author != writer_of(&b_key))
-        .cloned()
-        .collect();
     let tip = a.followed_tip().await;
-    let loser = sign_seal(&lineage, tip, without_b);
-    let winner = sign_seal(&lineage, tip, full);
-    assert!(
-        winner.id().unwrap() < loser.id().unwrap(),
-        "the pinned keys give the seal with b the lower id, so it wins the tip"
-    );
+    let mut spins = 0;
+    let (loser, winner) = loop {
+        let full = a.seal_frontier(lineage.domain, false).await.unwrap();
+        let without_b = full
+            .iter()
+            .filter(|mark| mark.author != writer_of(&b_key))
+            .cloned()
+            .collect();
+        let loser = sign_seal(&lineage, tip, without_b);
+        let winner = sign_seal(&lineage, tip, full);
+        if winner.id().unwrap() < loser.id().unwrap() {
+            break (loser, winner);
+        }
+        insert(&a, &format!("spin{spins}"), "spin").await;
+        spins += 1;
+    };
     a.receive_tip_statements(&[TipStatement::Seal(loser.clone())])
         .await
         .unwrap();

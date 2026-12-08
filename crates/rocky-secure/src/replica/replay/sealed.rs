@@ -357,6 +357,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(horizon) = self.replayed_prefix_horizon(scope, id).await? else {
             return Ok(0);
         };
+        let seals = self.seals_by_depth(scope.domain).await?;
         let mut after: Option<Order> = None;
         let mut forgotten = 0;
         loop {
@@ -384,7 +385,13 @@ impl<A: RowApplication> Inner<A> {
             .await?;
             for row in &page {
                 let (_, stamp) = order_of(row)?;
-                let [.., SqlValue::Blob(hash), SqlValue::Blob(txn), dropped] = row.as_slice()
+                let [
+                    SqlValue::Integer(era),
+                    ..,
+                    SqlValue::Blob(hash),
+                    SqlValue::Blob(txn),
+                    dropped,
+                ] = row.as_slice()
                 else {
                     return Err(corrupt());
                 };
@@ -409,7 +416,8 @@ impl<A: RowApplication> Inner<A> {
                         [hash.clone()],
                     )
                     .await?;
-                self.retain_unsettled_expectations(txn).await?;
+                let seal = seals.get(&(era + 1)).ok_or_else(corrupt)?;
+                self.retain_unsettled_expectations(txn, seal).await?;
                 self.conn
                     .execute("DELETE FROM secure_replayed WHERE hash=?", [hash.clone()])
                     .await?;

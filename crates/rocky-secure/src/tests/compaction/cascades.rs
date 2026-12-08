@@ -3132,3 +3132,294 @@ async fn a_forward_schema_that_removes_tables_owes_nothing_for_them() {
         unsigned_drops(&b, transaction).await
     );
 }
+
+async fn hold_unlisted_board_checkpoint(
+    lineage: &Lineage,
+    (target, target_key): (&Replica, &PrivateKey),
+    (source, source_key): (&Replica, &PrivateKey),
+) {
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (
+            target,
+            target_key.clone(),
+            lineage.credentials(3, target_key),
+        ),
+        (
+            source,
+            source_key.clone(),
+            lineage.credentials(3, source_key),
+        ),
+    )
+    .await
+    .unwrap();
+    let (result, ()) = tokio::join!(
+        async {
+            let result = client
+                .rebootstrap(target, lineage.scope("boards"), 64 * 1024)
+                .await;
+            client.close().await.unwrap();
+            result
+        },
+        async move { while server.serve_once(source).await.is_ok() {} }
+    );
+    assert!(
+        matches!(&result, Err(error) if crate::network::refuses_candidate(error)),
+        "{result:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained() {
+    use super::super::compaction::{bookmark, sign_seal};
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [a_key, b_key, c_key] = [112, 192, 224].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    follow_main(&lineage, &a).await;
+    for replica in [&b, &c] {
+        crate::tests::exchange_graphs(&a, replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+    }
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    insert(&a, "p0", "parent").await;
+    session(&a)
+        .await
+        .run("INSERT INTO boards(key,title) VALUES('b0','seed')", vec![])
+        .await
+        .unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+        sync_scope(&lineage, &a, &c, &c_key, scope).await;
+    }
+    let transaction = board_and_tag(&a, "b1", "t1", "p0").await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &c, &c_key, scope).await;
+    }
+    let tip0 = a.followed_tip().await;
+    let seal1 = sign_seal(
+        &lineage,
+        tip0,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip1 = seal1.successor().unwrap().unwrap();
+    let advance1 = [
+        TipStatement::Seal(seal1.clone()),
+        bookmark(&lineage, Some(tip0), tip1),
+    ];
+    for replica in [&a, &b, &c] {
+        replica.receive_tip_statements(&advance1).await.unwrap();
+    }
+    a.compact(lineage.domain, 0).await.unwrap();
+    b.set_lists_checkpoints(true).await;
+    hold_unlisted_board_checkpoint(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    assert!(
+        b.blockers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|blocker| matches!(blocker.kind, crate::BlockerKind::UnlistedCheckpoint { .. }))
+    );
+    for scope in scopes {
+        sync_scope(&lineage, &c, &b, &b_key, scope).await;
+    }
+    assert!(b.owes_outcomes().await.unwrap());
+    insert(&a, "p1", "loser").await;
+    tag(&a, "t2", "p1").await;
+    session(&a)
+        .await
+        .run("INSERT INTO boards(key,title) VALUES('b2','loser')", vec![])
+        .await
+        .unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
+    let loser = sign_seal(
+        &lineage,
+        tip1,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip_loser = loser.successor().unwrap().unwrap();
+    let advance_loser = [
+        TipStatement::Seal(loser.clone()),
+        bookmark(&lineage, Some(tip1), tip_loser),
+    ];
+    for replica in [&a, &b] {
+        replica
+            .receive_tip_statements(&advance_loser)
+            .await
+            .unwrap();
+    }
+    insert(&a, "p2", "loser2").await;
+    tag(&a, "t3", "p2").await;
+    session(&a)
+        .await
+        .run(
+            "INSERT INTO boards(key,title) VALUES('b3','loser2')",
+            vec![],
+        )
+        .await
+        .unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
+    let loser2 = sign_seal(
+        &lineage,
+        tip_loser,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip_loser2 = loser2.successor().unwrap().unwrap();
+    let advance_loser2 = [
+        TipStatement::Seal(loser2.clone()),
+        bookmark(&lineage, Some(tip_loser), tip_loser2),
+    ];
+    for replica in [&a, &b] {
+        replica
+            .receive_tip_statements(&advance_loser2)
+            .await
+            .unwrap();
+    }
+    a.compact(lineage.domain, 0).await.unwrap();
+    hold_unlisted_board_checkpoint(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    b.compact(lineage.domain, 2).await.unwrap();
+    assert!(b.owes_outcomes().await.unwrap());
+    b.compact(lineage.domain, 1).await.unwrap();
+    assert!(b.owes_outcomes().await.unwrap());
+    let mut spins = 0;
+    let winner = loop {
+        insert(&c, &format!("spin{spins}"), "spin").await;
+        let full = c.seal_frontier(lineage.domain, false).await.unwrap();
+        let winner = sign_seal(&lineage, tip1, full);
+        if winner.id().unwrap() < loser.id().unwrap() {
+            break winner;
+        }
+        spins += 1;
+    };
+    let tip_winner = winner.successor().unwrap().unwrap();
+    let advance_winner = [
+        TipStatement::Seal(winner.clone()),
+        bookmark(&lineage, Some(tip1), tip_winner),
+    ];
+    c.receive_tip_statements(&advance_winner).await.unwrap();
+    c.compact(lineage.domain, 0).await.unwrap();
+    b.receive_tip_statements(&advance_winner).await.unwrap();
+    assert_eq!(b.followed_tip().await, tip_winner);
+    b.set_lists_checkpoints(false).await;
+    for scope in scopes {
+        import_checkpoint(&lineage, &c, &b, &b_key, scope).await;
+    }
+    b.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    b.finalize_path(lineage.domain).await.unwrap();
+    b.maintain().await.unwrap();
+    assert!(b.blockers().await.unwrap().is_empty());
+    sync_scope(&lineage, &b, &c, &c_key, lineage.scope("boards")).await;
+    assert!(
+        !own_record(&c, &b_key, transaction).await.is_empty(),
+        "b signs the record the surviving seal retained"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_seal_retained() {
+    use super::super::compaction::{bookmark, sign_seal};
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [a_key, b_key, c_key] = [112, 192, 224].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let c = open(&lineage, &dir, "c", &c_key).await;
+    follow_main(&lineage, &a).await;
+    for replica in [&b, &c] {
+        crate::tests::exchange_graphs(&a, replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+    }
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    insert(&a, "p0", "parent").await;
+    session(&a)
+        .await
+        .run("INSERT INTO boards(key,title) VALUES('b0','seed')", vec![])
+        .await
+        .unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+        sync_scope(&lineage, &a, &c, &c_key, scope).await;
+    }
+    let transaction = board_and_tag(&a, "b1", "t1", "p0").await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &c, &c_key, scope).await;
+    }
+    let tip0 = a.followed_tip().await;
+    let seal1 = sign_seal(
+        &lineage,
+        tip0,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip1 = seal1.successor().unwrap().unwrap();
+    let advance1 = [
+        TipStatement::Seal(seal1.clone()),
+        bookmark(&lineage, Some(tip0), tip1),
+    ];
+    for replica in [&a, &c] {
+        replica.receive_tip_statements(&advance1).await.unwrap();
+    }
+    insert(&a, "p1", "later").await;
+    tag(&a, "t2", "p1").await;
+    session(&a)
+        .await
+        .run("INSERT INTO boards(key,title) VALUES('b2','later')", vec![])
+        .await
+        .unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &a, &c, &c_key, scope).await;
+    }
+    let seal2 = sign_seal(
+        &lineage,
+        tip1,
+        a.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip2 = seal2.successor().unwrap().unwrap();
+    let advance2 = [
+        TipStatement::Seal(seal2.clone()),
+        bookmark(&lineage, Some(tip1), tip2),
+    ];
+    for replica in [&a, &c] {
+        replica.receive_tip_statements(&advance2).await.unwrap();
+    }
+    a.compact(lineage.domain, 0).await.unwrap();
+    b.receive_tip_statements(&advance1).await.unwrap();
+    b.receive_tip_statements(&advance2).await.unwrap();
+    b.set_lists_checkpoints(true).await;
+    hold_unlisted_board_checkpoint(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    assert!(
+        b.blockers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|blocker| matches!(blocker.kind, crate::BlockerKind::UnlistedCheckpoint { .. }))
+    );
+    for scope in scopes {
+        sync_scope(&lineage, &c, &b, &b_key, scope).await;
+    }
+    assert!(b.owes_outcomes().await.unwrap());
+    b.compact(lineage.domain, 1).await.unwrap();
+    assert!(b.owes_outcomes().await.unwrap());
+    b.set_lists_checkpoints(false).await;
+    import_checkpoint(&lineage, &a, &b, &b_key, lineage.scope("boards")).await;
+    b.finalize_path(lineage.domain).await.unwrap();
+    b.maintain().await.unwrap();
+    assert!(b.blockers().await.unwrap().is_empty());
+    sync_scope(&lineage, &b, &c, &c_key, lineage.scope("boards")).await;
+    assert!(
+        !own_record(&c, &b_key, transaction).await.is_empty(),
+        "b signs the record the earlier seal retained"
+    );
+}

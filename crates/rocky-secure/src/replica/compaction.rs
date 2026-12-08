@@ -1371,6 +1371,45 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("lost compaction".into())),
         }
     }
+    pub(in crate::replica) async fn compacted_seals_by_depth(
+        &self,
+        domain: Scope,
+    ) -> Result<BTreeMap<i64, Commitment>, Error> {
+        let mut seals = self.seals_by_depth(domain).await?;
+        let finalized = self.finalized(domain).await?;
+        let compacted = finalized
+            .iter()
+            .rev()
+            .find(|known| known.compacted)
+            .map(|known| known.depth)
+            .or_else(|| finalized.first().map(|first| first.depth - 1))
+            .unwrap_or(0);
+        seals.retain(|depth, _| *depth <= compacted);
+        Ok(seals)
+    }
+    pub(in crate::replica) async fn seals_by_depth(
+        &self,
+        domain: Scope,
+    ) -> Result<BTreeMap<i64, Commitment>, Error> {
+        let finalized = self.finalized(domain).await?;
+        let mut seals = BTreeMap::new();
+        if let (Some(first), Some(graph)) = (finalized.first(), self.graphs.get(&domain)) {
+            let tip = graph
+                .seal_by_id(first.seal)
+                .map_err(credential)?
+                .statement
+                .tip;
+            let mut ancestors = tip_path_seals(graph, tip)?;
+            if graph.seal(tip).map_err(credential)?.is_some() {
+                ancestors.pop();
+            }
+            for (depth, seal) in (1..).zip(&ancestors) {
+                seals.insert(depth, seal.id().map_err(credential)?);
+            }
+        }
+        seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
+        Ok(seals)
+    }
     pub(super) async fn revalidate_finalized(
         &mut self,
         domain: Scope,
@@ -1412,7 +1451,8 @@ impl<A: RowApplication> Inner<A> {
                     ]),
                 )
                 .await?;
-            self.forget_expected_outcomes_in(domain).await?;
+            self.retain_sealed_expectations(domain).await?;
+            self.forget_expected_outcomes_off_path(domain).await?;
             return Ok(false);
         }
         self.conn
@@ -1427,6 +1467,7 @@ impl<A: RowApplication> Inner<A> {
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
         self.forget_expectations_after(domain, open).await?;
+        self.forget_retained_outcomes_off_path(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 reopened |= self.join_open_era(id, open).await?;

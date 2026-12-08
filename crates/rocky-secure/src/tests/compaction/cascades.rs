@@ -2924,16 +2924,17 @@ async fn a_rival_that_defers_an_unaligned_replay_signs_nothing_the_lost_seal_exp
         "b signs the lost seal's applied record onto the rival: {:?}",
         decoded(&signed)
     );
-    assert!(
-        !unsigned_drops(&b, transaction).await.contains(&None),
-        "the lost seal's applied record is no longer owed"
-    );
     b.maintain().await.unwrap();
     let signed = own_record(&b, &b_key, transaction).await;
     assert!(
         signed.is_empty() || decoded(&signed).dropped.is_some(),
         "after its rederive b signs only the rival dropped record: {:?}",
         decoded(&signed)
+    );
+    assert_eq!(
+        stamps(&b, transaction).await,
+        vec![hex(&loser.id().unwrap()).to_uppercase(); 2],
+        "the lost seal's applied record stays stamped with the lost seal, which the guard drops"
     );
 }
 
@@ -3169,7 +3170,7 @@ async fn hold_unlisted_board_checkpoint(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained() {
+async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_stamped() {
     use super::super::compaction::{bookmark, sign_seal};
     let mut lineage = linked();
     lineage.coded = true;
@@ -3198,6 +3199,15 @@ async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained
         sync_scope(&lineage, &a, &c, &c_key, scope).await;
     }
     let transaction = board_and_tag(&a, "b1", "t1", "p0").await;
+    tag(&a, "t1b", "p0").await;
+    session(&a)
+        .await
+        .run(
+            "INSERT INTO boards(key,title) VALUES('b1b','after')",
+            vec![],
+        )
+        .await
+        .unwrap();
     for scope in scopes {
         sync_scope(&lineage, &a, &c, &c_key, scope).await;
     }
@@ -3216,6 +3226,7 @@ async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained
         replica.receive_tip_statements(&advance1).await.unwrap();
     }
     a.compact(lineage.domain, 0).await.unwrap();
+    b.withhold_outcome_signatures(true).await;
     b.set_lists_checkpoints(true).await;
     hold_unlisted_board_checkpoint(&lineage, (&b, &b_key), (&a, &a_key)).await;
     assert!(
@@ -3229,6 +3240,13 @@ async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained
         sync_scope(&lineage, &c, &b, &b_key, scope).await;
     }
     assert!(b.owes_outcomes().await.unwrap());
+    let report = compact_and_prune(&lineage, &b, &scopes).await;
+    assert_eq!(report.compacted, Some(seal1.id().unwrap()), "{report:?}");
+    assert_eq!(
+        replayed_and_stamped(&b, transaction).await,
+        (0, 2),
+        "compacting seal1 prunes the transaction and keeps both scopes' records stamped with seal1"
+    );
     insert(&a, "p1", "loser").await;
     tag(&a, "t2", "p1").await;
     session(&a)
@@ -3286,9 +3304,8 @@ async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained
     }
     a.compact(lineage.domain, 0).await.unwrap();
     hold_unlisted_board_checkpoint(&lineage, (&b, &b_key), (&a, &a_key)).await;
-    b.compact(lineage.domain, 2).await.unwrap();
-    assert!(b.owes_outcomes().await.unwrap());
-    b.compact(lineage.domain, 1).await.unwrap();
+    let report = b.compact(lineage.domain, 1).await.unwrap();
+    assert_eq!(report.compacted, Some(loser.id().unwrap()), "{report:?}");
     assert!(b.owes_outcomes().await.unwrap());
     let mut spins = 0;
     let winner = loop {
@@ -3314,18 +3331,37 @@ async fn losing_a_later_compacted_seal_keeps_the_record_an_earlier_seal_retained
         import_checkpoint(&lineage, &c, &b, &b_key, scope).await;
     }
     b.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    a.receive_tip_statements(&advance_winner).await.unwrap();
+    for scope in scopes {
+        sync_scope(&lineage, &c, &a, &a_key, scope).await;
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
     b.finalize_path(lineage.domain).await.unwrap();
+    b.withhold_outcome_signatures(false).await;
     b.maintain().await.unwrap();
-    assert!(b.blockers().await.unwrap().is_empty());
+    assert!(
+        b.blockers().await.unwrap().is_empty(),
+        "{:?}",
+        b.blockers().await.unwrap()
+    );
     sync_scope(&lineage, &b, &c, &c_key, lineage.scope("boards")).await;
     assert!(
         !own_record(&c, &b_key, transaction).await.is_empty(),
-        "b signs the record the surviving seal retained"
+        "b signs the record the surviving seal stamped"
     );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_seal_retained() {
+async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_compacted_seal_stamped() {
+    importing_a_later_checkpoint_signs_the_record_an_earlier_seal_stamped(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_uncompacted_seal_stamped() {
+    importing_a_later_checkpoint_signs_the_record_an_earlier_seal_stamped(false).await;
+}
+
+async fn importing_a_later_checkpoint_signs_the_record_an_earlier_seal_stamped(compacted: bool) {
     use super::super::compaction::{bookmark, sign_seal};
     let mut lineage = linked();
     lineage.coded = true;
@@ -3410,8 +3446,10 @@ async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_seal_retained(
         sync_scope(&lineage, &c, &b, &b_key, scope).await;
     }
     assert!(b.owes_outcomes().await.unwrap());
-    b.compact(lineage.domain, 1).await.unwrap();
-    assert!(b.owes_outcomes().await.unwrap());
+    if compacted {
+        b.compact(lineage.domain, 1).await.unwrap();
+        assert!(b.owes_outcomes().await.unwrap());
+    }
     b.set_lists_checkpoints(false).await;
     import_checkpoint(&lineage, &a, &b, &b_key, lineage.scope("boards")).await;
     b.finalize_path(lineage.domain).await.unwrap();
@@ -3420,6 +3458,224 @@ async fn importing_a_later_checkpoint_keeps_the_record_an_earlier_seal_retained(
     sync_scope(&lineage, &b, &c, &c_key, lineage.scope("boards")).await;
     assert!(
         !own_record(&c, &b_key, transaction).await.is_empty(),
-        "b signs the record the earlier seal retained"
+        "b signs the record the earlier seal stamped"
     );
+}
+
+async fn compact_and_prune(
+    lineage: &Lineage,
+    replica: &Replica,
+    scopes: &[ResourceScope],
+) -> crate::CompactReport {
+    for scope in scopes {
+        replica
+            .set_retention_policy(
+                *scope,
+                crate::RetentionPolicy {
+                    copies: 0,
+                    ..crate::RetentionPolicy::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    for scope in scopes {
+        replica.prune(*scope).await.unwrap();
+    }
+    report
+}
+
+async fn replayed_and_stamped(replica: &Replica, transaction: Commitment) -> (i64, i64) {
+    let txn = hex(&transaction).to_uppercase();
+    let rows = stored(
+        replica,
+        &format!(
+            "SELECT (SELECT count(*) FROM secure_replayed WHERE hex(txn)='{txn}'),(SELECT count(*) FROM secure_outcome_expected WHERE hex(txn)='{txn}' AND seal IS NOT NULL)"
+        ),
+    )
+    .await;
+    match rows.as_slice() {
+        [row] => match row.as_slice() {
+            [SqlValue::Integer(replayed), SqlValue::Integer(stamped)] => (*replayed, *stamped),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn stamps(replica: &Replica, transaction: Commitment) -> Vec<String> {
+    stored(
+        replica,
+        &format!(
+            "SELECT coalesce(hex(seal),'') FROM secure_outcome_expected WHERE hex(txn)='{}' ORDER BY scope",
+            hex(&transaction).to_uppercase()
+        ),
+    )
+    .await
+    .into_iter()
+    .map(|row| match row.as_slice() {
+        [SqlValue::Text(seal)] => seal.clone(),
+        other => panic!("{other:?}"),
+    })
+    .collect()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_stale_owed_record_whose_replay_remains_signs_what_replay_yields_now() {
+    let ChildTransaction {
+        b,
+        keys,
+        transaction,
+        ..
+    } = an_unsigned_board_and_tag_of_a_parent("p").await;
+    let stale = plant_stale_record(&b, transaction).await;
+    b.withhold_outcome_signatures(false).await;
+    b.maintain().await.unwrap();
+    let signed = decoded(&own_record(&b, &keys[1], transaction).await);
+    assert_eq!(
+        signed.dropped, None,
+        "b signs what its replay yields, never the planted {stale:?}"
+    );
+    assert!(!b.owes_outcomes().await.unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_owed_record_without_replay_signs_only_under_a_stamp_on_the_path() {
+    let ChildTransaction {
+        b,
+        keys,
+        transaction,
+        ..
+    } = an_unsigned_board_and_tag_of_a_parent("p").await;
+    let unstamped: Commitment = [0x51; 32];
+    let stamped_off_path: Commitment = [0x52; 32];
+    for (planted, seal) in [
+        (unstamped, "NULL".to_owned()),
+        (stamped_off_path, format!("x'{}'", hex(&[0x53; 32]))),
+    ] {
+        execute(
+            &b,
+            &format!(
+                "INSERT INTO secure_outcome_expected SELECT x'{}',scope,author,record,outcome,{seal} FROM secure_outcome_expected WHERE hex(txn)='{}'",
+                hex(&planted),
+                hex(&transaction).to_uppercase()
+            ),
+        )
+        .await;
+    }
+    b.withhold_outcome_signatures(false).await;
+    b.maintain().await.unwrap();
+    for planted in [unstamped, stamped_off_path] {
+        assert!(stamps(&b, planted).await.is_empty(), "the guard drops it");
+    }
+    assert_eq!(
+        stored(&b, "SELECT count(*) FROM secure_own_outcomes").await,
+        vec![vec![SqlValue::Integer(2)]],
+        "b signs only the replayed transaction's two records, nothing for the planted rows"
+    );
+    assert!(!own_record(&b, &keys[1], transaction).await.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_owed_record_stamped_off_the_path_is_dropped_while_its_replay_remains() {
+    let ChildTransaction {
+        b,
+        keys,
+        transaction,
+        ..
+    } = an_unsigned_board_and_tag_of_a_parent("p").await;
+    execute(
+        &b,
+        &format!(
+            "UPDATE secure_outcome_expected SET seal=x'{}' WHERE hex(txn)='{}'",
+            hex(&[0x53; 32]),
+            hex(&transaction).to_uppercase()
+        ),
+    )
+    .await;
+    b.withhold_outcome_signatures(false).await;
+    b.maintain().await.unwrap();
+    assert!(own_record(&b, &keys[1], transaction).await.is_empty());
+    assert!(stamps(&b, transaction).await.is_empty());
+    assert!(!b.owes_outcomes().await.unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_stale_record_replayed_again_before_its_seal_signs_only_the_sealed_record() {
+    let child = an_unsigned_board_and_tag_of_a_parent("p").await;
+    let ChildTransaction {
+        lineage,
+        a,
+        b,
+        keys,
+        scopes,
+        transaction,
+        ..
+    } = &child;
+    let stale = plant_stale_record(b, *transaction).await;
+    b.mark_rederive_for_test(lineage.scope("boards"))
+        .await
+        .unwrap();
+    b.maintain().await.unwrap();
+    assert_eq!(
+        unsigned_drops(b, *transaction).await,
+        vec![None, None],
+        "replaying the transaction again replaces the stale record"
+    );
+    for scope in scopes {
+        sync_scope(lineage, b, a, &keys[0], *scope).await;
+    }
+    seal(lineage, a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(a, b, lineage.domain).await;
+    for scope in scopes {
+        sync_scope(lineage, a, b, &keys[1], *scope).await;
+    }
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        stamps(b, *transaction)
+            .await
+            .iter()
+            .all(|seal| !seal.is_empty()),
+        "finalizing the seal stamps the record"
+    );
+    import_checkpoint(lineage, a, b, &keys[1], lineage.scope("boards")).await;
+    b.withhold_outcome_signatures(false).await;
+    b.flush().await.unwrap();
+    assert!(b.maintain().await.unwrap());
+    let signed = decoded(&own_record(b, &keys[1], *transaction).await);
+    assert_eq!(
+        signed.dropped, None,
+        "b signs the sealed record, never the planted {stale:?}"
+    );
+}
+
+async fn plant_stale_record(
+    replica: &Replica,
+    transaction: Commitment,
+) -> rocky_core::replay::OutcomeRecord {
+    let txn = hex(&transaction).to_uppercase();
+    let mut record = decoded(
+        &stored(
+            replica,
+            &format!("SELECT record FROM secure_outcome_expected WHERE hex(txn)='{txn}' LIMIT 1"),
+        )
+        .await,
+    );
+    record.dropped = Some(rocky_core::replay::DropReason::Constraint);
+    execute(
+        replica,
+        &format!(
+            "UPDATE secure_outcome_expected SET record=x'{}' WHERE hex(txn)='{txn}'",
+            hex(&crate::encode(&record).unwrap())
+        ),
+    )
+    .await;
+    record
+}
+
+async fn execute(replica: &Replica, sql: &str) {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    inner.conn.execute(sql, ()).await.unwrap();
 }

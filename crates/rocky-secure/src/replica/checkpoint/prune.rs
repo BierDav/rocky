@@ -169,6 +169,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             step.more |= forgotten == STEP_OPERATIONS;
             inner.forget_settled_expectations().await?;
+            inner.forget_unowed_own_outcomes().await?;
             inner.forget_handles(STEP_OPERATIONS).await?;
             inner.fault(Stage::Prune)?;
             Ok(step)

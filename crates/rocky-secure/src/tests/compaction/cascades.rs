@@ -2271,3 +2271,109 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
         Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
     );
 }
+
+async fn board_and_tag(replica: &Replica, board: &str, tag: &str, parent: &str) -> Commitment {
+    let parent = item_id(replica, parent).await;
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run(
+        "INSERT INTO boards(key,title) VALUES(?,?)",
+        vec![text(board), text("beside the tag")],
+    )
+    .await
+    .unwrap();
+    identity_insert(
+        &sql,
+        "INSERT INTO tags(key,label,item,also) VALUES(?,'l',?,?)",
+        vec![text(tag), parent.clone(), parent],
+    )
+    .await
+    .unwrap();
+    let handle = sql
+        .run("COMMIT", vec![])
+        .await
+        .unwrap()
+        .committed
+        .expect("a replicated commit")
+        .handle;
+    replica.transaction_of(handle)
+}
+
+async fn unsigned_drops(
+    replica: &Replica,
+    transaction: Commitment,
+) -> Vec<Option<rocky_core::replay::DropReason>> {
+    replica
+        .unsigned_outcomes_for_test()
+        .await
+        .into_iter()
+        .filter(|(owed, ..)| *owed == transaction)
+        .map(|(.., record)| record.dropped)
+        .collect()
+}
+
+async fn a_parent_import_replays_an_unsigned_transaction_over_its_children(drop_parent: bool) {
+    let mut lineage = linked();
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &a).await;
+    insert(&a, "p", "parent").await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let scopes = ["items", "tags", "boards", "cards"].map(|table| lineage.scope(table));
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    b.withhold_outcome_signatures(true).await;
+    let transaction = board_and_tag(&b, "B", "t", "p").await;
+    assert_eq!(unsigned_drops(&b, transaction).await, vec![None, None]);
+    if drop_parent {
+        delete(&a, "p").await;
+    } else {
+        insert(&a, "q", "unrelated").await;
+    }
+    seal(&lineage, &a).await;
+    a.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    if drop_parent {
+        for scope in scopes {
+            import_checkpoint(&lineage, &a, &b, &keys[1], scope).await;
+        }
+        b.follow_bookmark(lineage.domain, "main").await.unwrap();
+        assert_eq!(b.followed_tip().await, a.followed_tip().await);
+        b.maintain().await.unwrap();
+    } else {
+        for scope in scopes {
+            sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+        }
+        b.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            unsigned_drops(&b, transaction).await.len(),
+            2,
+            "b still owes the record after finalizing a's seal"
+        );
+        import_checkpoint(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    }
+    let reason = match b.transaction_outcome(transaction).await.unwrap() {
+        Some(TransactionOutcome::Applied { .. }) if !drop_parent => None,
+        Some(TransactionOutcome::Dropped { reason, .. }) if drop_parent => Some(reason),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    assert_eq!(
+        unsigned_drops(&b, transaction).await,
+        vec![reason, reason],
+        "replaying the transaction again over the imported parent owes the record it now yields"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_parent_import_keeps_an_unsigned_record_its_replay_still_yields() {
+    a_parent_import_replays_an_unsigned_transaction_over_its_children(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_parent_import_that_drops_a_transaction_owes_its_dropped_record() {
+    a_parent_import_replays_an_unsigned_transaction_over_its_children(true).await;
+}

@@ -1410,7 +1410,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         let mut reopened = false;
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
-        self.forget_expected_outcomes_in(domain).await?;
+        self.forget_unretained_expectations_in(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 reopened |= self.join_open_era(id, open).await?;

@@ -952,6 +952,7 @@ async fn check_replica_format_of(conn: &ScopedConnection) -> Result<(), Error> {
         }
     }
     positions::check_schema(conn).await?;
+    replay::outcomes::check_schema(conn).await?;
     compaction::check_incremental_schema(conn).await?;
     if rows(conn, "SELECT 1 FROM secure_admission_context WHERE id=1")
         .await?

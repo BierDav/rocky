@@ -78,6 +78,49 @@ fn engine() -> String {
     )
 }
 
+#[derive(Default)]
+pub(in crate::replica) struct UnverifiedOutcomes(
+    std::sync::Arc<std::sync::Mutex<Option<BTreeSet<Commitment>>>>,
+);
+
+impl UnverifiedOutcomes {
+    fn marks(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<Commitment>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(in crate::replica) fn open(&self) -> FinalizationMarks {
+        *self.marks() = Some(BTreeSet::new());
+        FinalizationMarks(Self(self.0.clone()))
+    }
+
+    fn mark(&self, transaction: Commitment) {
+        if let Some(marked) = self.marks().as_mut() {
+            marked.insert(transaction);
+        }
+    }
+
+    #[cfg(test)]
+    fn open_for_test(&self) -> bool {
+        self.marks().is_some()
+    }
+}
+
+pub(in crate::replica) struct FinalizationMarks(UnverifiedOutcomes);
+
+impl FinalizationMarks {
+    pub(in crate::replica) fn close(self) -> BTreeSet<Commitment> {
+        self.0.marks().take().unwrap_or_default()
+    }
+}
+
+impl Drop for FinalizationMarks {
+    fn drop(&mut self) {
+        *self.0.marks() = None;
+    }
+}
+
 struct ReplayedMembers {
     frames: Vec<(EncryptedFrame, u16)>,
     dropped: Option<DropReason>,
@@ -366,7 +409,7 @@ impl<A: RowApplication> Inner<A> {
         let (record, logs) = match expected {
             Expected::Record(record, logs) => (record, logs),
             Expected::AfterUnverifiedSeal => {
-                self.mark_unverified(transaction);
+                self.unverified_outcomes.mark(transaction);
                 return Ok(());
             }
             Expected::Nothing => return Ok(()),
@@ -388,17 +431,6 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         Ok(())
-    }
-
-    fn mark_unverified(&self, transaction: Commitment) {
-        if let Some(marked) = self
-            .unverified_outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            marked.insert(transaction);
-        }
     }
 
     async fn rederive_pending(&self) -> Result<bool, Error> {
@@ -495,13 +527,33 @@ impl<A: RowApplication> Inner<A> {
 
     pub(in crate::replica) async fn forget_expectations_after(
         &self,
-        scope: i64,
+        domain: rocky_core::Scope,
         open: i64,
+    ) -> Result<(), Error> {
+        for row in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = row.as_slice() else {
+                return Err(Error::Corrupt("scope state".into()));
+            };
+            if decode::<ResourceScope>(scope)?.domain == domain {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND era>=?)",
+                        [*id, open],
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn forget_expected_outcomes_of(
+        &self,
+        scope: &[u8],
     ) -> Result<(), Error> {
         self.conn
             .execute(
-                "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND era>=?)",
-                [scope, open],
+                "DELETE FROM secure_outcome_expected WHERE scope=?",
+                [scope.to_vec()],
             )
             .await?;
         Ok(())
@@ -717,7 +769,7 @@ impl<A: RowApplication> Inner<A> {
                     .iter()
                     .any(|right| grant.rights.contains(right))
         });
-        Ok(writes && self.holds(scope).await?)
+        Ok(writes && self.tables.contains(&scope.table) && self.holds(scope).await?)
     }
 
     pub(in crate::replica) async fn settle_owed_outcomes(&mut self) -> Result<bool, Error> {
@@ -1161,12 +1213,25 @@ impl<A: RowApplication> Inner<A> {
 impl<A: RowApplication> Inner<A> {
     async fn expectations_follow_replay_for_test(&self) {
         assert!(
-            self.unverified_outcomes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none(),
+            !self.unverified_outcomes.open_for_test(),
             "a mark outlives the seal finalization that made it"
         );
+        for row in rows(
+            &self.conn,
+            "SELECT DISTINCT scope FROM secure_outcome_expected",
+        )
+        .await
+        .unwrap()
+        {
+            let [SqlValue::Blob(scope)] = row.as_slice() else {
+                panic!("expected outcome scope {row:?}");
+            };
+            let scope: ResourceScope = decode(scope).unwrap();
+            assert!(
+                self.tables.contains(&scope.table),
+                "an expected outcome outlives its table's removal from the schema: {scope:?}"
+            );
+        }
         let Some(author) = self.node_author.as_ref() else {
             return;
         };

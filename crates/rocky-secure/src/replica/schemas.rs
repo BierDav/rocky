@@ -1429,6 +1429,7 @@ impl<A: RowApplication> Inner<A> {
             let resource: ResourceScope = decode(bytes)?;
             if resource.domain == scope && !self.tables.contains(&resource.table) {
                 self.clear_seal_anchor(*id).await?;
+                self.forget_expected_outcomes_of(bytes).await?;
             }
         }
         self.invalidate_context();

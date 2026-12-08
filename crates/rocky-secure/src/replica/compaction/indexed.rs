@@ -50,6 +50,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         seal: &SignedSeal,
+        reading: &mut Reading,
     ) -> Result<(i64, BTreeMap<i64, Vec<u8>>), Error> {
         let last = collect_rows(
             self.conn
@@ -121,7 +122,10 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let mut through = self.last_included(id, bound, &excluded).await?;
-        if self.exclude_dependents(id, through, &mut excluded).await? {
+        if self
+            .exclude_dependents(id, bound, &mut excluded, reading)
+            .await?
+        {
             through = self.last_included(id, bound, &excluded).await?;
         }
         Ok((through, excluded))

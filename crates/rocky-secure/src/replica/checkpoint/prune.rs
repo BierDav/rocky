@@ -243,7 +243,7 @@ impl<A: RowApplication> Inner<A> {
                     (!alone && peers.len() < policy.copies)
                         .then_some(PruneBlock::SoleCopy { operation })
                 });
-            if step.blocked.is_some() {
+            if step.blocked.is_some() || self.frame_of_marked_transaction(hash).await? {
                 step.more = false;
                 break;
             }

@@ -98,7 +98,13 @@ impl ReplayedMembers {
 enum Expected {
     Record(OutcomeRecord, Vec<ResourceScope>),
     AfterUnverifiedSeal,
-    Unwritable,
+    Nothing,
+}
+
+enum Marked {
+    Ready(Expected),
+    Waiting,
+    Deferred,
 }
 
 struct ReplayPosition {
@@ -337,6 +343,25 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
         now: bool,
     ) -> Result<(), Error> {
+        if self.node_author.is_none() || self.rederive_pending().await? {
+            return Ok(());
+        }
+        let expected = self
+            .expected_outcome(transaction, held, dropped, time)
+            .await?;
+        let recorded = matches!(expected, Expected::Record(..));
+        self.expect_outcome(transaction, expected).await?;
+        if now && recorded {
+            self.publish_owed_outcomes(Some(transaction), time).await?;
+        }
+        Ok(())
+    }
+
+    async fn expect_outcome(
+        &self,
+        transaction: Commitment,
+        expected: Expected,
+    ) -> Result<(), Error> {
         let Some(author) = self
             .node_author
             .as_ref()
@@ -344,24 +369,12 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Ok(());
         };
-        if self.rederive_pending().await? {
-            return Ok(());
-        }
-        let (record, logs) = match self
-            .expected_outcome(transaction, held, dropped, time)
-            .await?
-        {
+        let (record, logs) = match expected {
             Expected::Record(record, logs) => (record, logs),
             Expected::AfterUnverifiedSeal => {
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_outcome_unverified VALUES(?)",
-                        [transaction.to_vec()],
-                    )
-                    .await?;
-                return Ok(());
+                return self.mark_unverified(transaction).await;
             }
-            Expected::Unwritable => return self.forget_unverified(transaction).await,
+            Expected::Nothing => return self.forget_unverified(transaction).await,
         };
         self.forget_unverified(transaction).await?;
         let encoded = encode(&record)?;
@@ -380,8 +393,28 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        if now {
-            self.publish_owed_outcomes(Some(transaction), time).await?;
+        Ok(())
+    }
+
+    async fn mark_unverified(&self, transaction: Commitment) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO secure_outcome_unverified SELECT DISTINCT txn FROM secure_replayed WHERE txn=? AND members>1",
+                [transaction.to_vec()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn mark_replays_unverified(
+        &self,
+        transactions: &[Commitment],
+    ) -> Result<(), Error> {
+        if self.node_author.is_none() {
+            return Ok(());
+        }
+        for transaction in transactions {
+            self.mark_unverified(*transaction).await?;
         }
         Ok(())
     }
@@ -415,7 +448,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if logs.is_empty() {
-            return Ok(Expected::Unwritable);
+            return Ok(Expected::Nothing);
         }
         let position = self.replay_position(held).await?;
         if self.follows_a_seal_unverified_here(held, &position).await? {
@@ -448,24 +481,106 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn owe_outcomes_of_verified_seals(&self, time: u64) -> Result<(), Error> {
-        for row in rows(&self.conn, "SELECT txn FROM secure_outcome_unverified").await? {
-            let [SqlValue::Blob(transaction)] = row.as_slice() else {
-                return Err(Error::Corrupt("unverified outcome".into()));
-            };
-            let transaction: Commitment = transaction
+    async fn marked_transactions(&self) -> Result<Vec<Commitment>, Error> {
+        rows(
+            &self.conn,
+            "SELECT txn FROM secure_outcome_unverified ORDER BY txn",
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(transaction)] => transaction
                 .as_slice()
                 .try_into()
-                .map_err(|_| Error::Corrupt("unverified outcome".into()))?;
-            let replayed = self.replayed_members(transaction).await?;
-            if replayed.frames.is_empty() {
-                self.forget_unverified(transaction).await?;
-                continue;
+                .map_err(|_| Error::Corrupt("unverified outcome".into())),
+            _ => Err(Error::Corrupt("unverified outcome".into())),
+        })
+        .collect()
+    }
+
+    async fn marked_outcome(&self, transaction: Commitment, time: u64) -> Result<Marked, Error> {
+        if self.node_author.is_none() || self.rederive_pending().await? {
+            return Ok(Marked::Waiting);
+        }
+        let replayed = self.replayed_members(transaction).await?;
+        if replayed.frames.is_empty() || replayed.missing > 0 {
+            return Ok(Marked::Ready(Expected::Nothing));
+        }
+        match self.local_grants(time) {
+            Ok(_) => {}
+            Err(error) if error.reason() == FailureReason::Denial => return Ok(Marked::Deferred),
+            Err(error) => return Err(error),
+        }
+        Ok(
+            match self
+                .expected_outcome(transaction, &replayed.held(), replayed.dropped, time)
+                .await?
+            {
+                Expected::AfterUnverifiedSeal => Marked::Waiting,
+                expected => Marked::Ready(expected),
+            },
+        )
+    }
+
+    pub(in crate::replica) async fn owe_marked_outcomes(&self, time: u64) -> Result<(), Error> {
+        for transaction in self.marked_transactions().await? {
+            match self.marked_outcome(transaction, time).await? {
+                Marked::Ready(expected) => self.expect_outcome(transaction, expected).await?,
+                Marked::Waiting => {}
+                Marked::Deferred => return Ok(()),
             }
-            self.publish_outcome(transaction, &replayed.held(), replayed.dropped, time, false)
-                .await?;
         }
         Ok(())
+    }
+
+    async fn marks_ready(&self, time: u64) -> Result<bool, Error> {
+        for transaction in self.marked_transactions().await? {
+            if matches!(
+                self.marked_outcome(transaction, time).await?,
+                Marked::Ready(_)
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(in crate::replica) async fn reopen_expectations_after(
+        &self,
+        scope: i64,
+        open: i64,
+    ) -> Result<(), Error> {
+        if self.node_author.is_some() {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_outcome_unverified SELECT DISTINCT txn FROM secure_replayed WHERE scope=? AND sealed=0 AND era>? AND members>1",
+                    [scope, open],
+                )
+                .await?;
+        }
+        self.conn
+            .execute(
+                "DELETE FROM secure_outcome_expected WHERE retained=0 AND txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND sealed=0 AND era>?)",
+                [scope, open],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn frame_of_marked_transaction(
+        &self,
+        hash: &[u8],
+    ) -> Result<bool, Error> {
+        Ok(!collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 FROM secure_replayed r JOIN secure_outcome_unverified u ON u.txn=r.txn WHERE r.hash=? LIMIT 1",
+                    [hash.to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty())
     }
 
     async fn replayed_members(&self, transaction: Commitment) -> Result<ReplayedMembers, Error> {
@@ -572,26 +687,6 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
     ) -> Result<(), Error> {
-        self.forget_expectations_in(domain, "DELETE FROM secure_outcome_expected WHERE scope=?")
-            .await
-    }
-
-    pub(in crate::replica) async fn forget_unretained_expectations_in(
-        &self,
-        domain: rocky_core::Scope,
-    ) -> Result<(), Error> {
-        self.forget_expectations_in(
-            domain,
-            "DELETE FROM secure_outcome_expected WHERE scope=? AND retained=0",
-        )
-        .await
-    }
-
-    async fn forget_expectations_in(
-        &self,
-        domain: rocky_core::Scope,
-        delete: &str,
-    ) -> Result<(), Error> {
         for row in rows(
             &self.conn,
             "SELECT DISTINCT scope FROM secure_outcome_expected",
@@ -602,7 +697,12 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("owed outcome".into()));
             };
             if decode::<ResourceScope>(scope)?.domain == domain {
-                self.conn.execute(delete, [scope.clone()]).await?;
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_outcome_expected WHERE scope=?",
+                        [scope.clone()],
+                    )
+                    .await?;
             }
         }
         Ok(())
@@ -687,23 +787,21 @@ impl<A: RowApplication> Inner<A> {
         Ok(writes && self.holds(scope).await?)
     }
 
+    async fn owes_outcomes_at(&self, time: u64) -> Result<bool, Error> {
+        Ok(!self.unsigned_outcomes(None, 1).await?.is_empty() || self.marks_ready(time).await?)
+    }
+
     pub(in crate::replica) async fn settle_owed_outcomes(&mut self) -> Result<bool, Error> {
-        let unverified = !rows(
-            &self.conn,
-            "SELECT 1 FROM secure_outcome_unverified LIMIT 1",
-        )
-        .await?
-        .is_empty();
-        if !unverified && self.unsigned_outcomes(None, 1).await?.is_empty() {
+        let time = now()?;
+        if !self.owes_outcomes_at(time).await? {
             return Ok(false);
         }
         #[cfg(any(test, feature = "test-support"))]
         if self.failing_outcome_settles {
             return Err(Error::InjectedFailure);
         }
-        let time = now()?;
         transaction!(self, |inner| {
-            inner.owe_outcomes_of_verified_seals(time).await?;
+            inner.owe_marked_outcomes(time).await?;
             inner.publish_owed_outcomes(None, time).await
         })
     }
@@ -1072,7 +1170,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
     pub async fn owes_outcomes(&self) -> Result<bool, Error> {
         let inner = self.inner.lock(Class::Background).await;
-        Ok(!inner.unsigned_outcomes(None, 1).await?.is_empty())
+        inner.owes_outcomes_at(now()?).await
     }
 
     pub async fn awaiting_outcomes(&self) -> Result<Vec<Commitment>, Error> {
@@ -1184,7 +1282,8 @@ impl<A: RowApplication> Inner<A> {
             };
             let computed = match &now {
                 Expected::Record(record, logs) => Some((record, logs)),
-                Expected::AfterUnverifiedSeal | Expected::Unwritable => None,
+                Expected::AfterUnverifiedSeal => continue,
+                Expected::Nothing => None,
             };
             for row in stored {
                 let [SqlValue::Blob(scope), SqlValue::Blob(outcome)] = row.as_slice() else {
@@ -1202,6 +1301,20 @@ impl<A: RowApplication> Inner<A> {
                     computed.map(|(record, _)| record)
                 );
             }
+        }
+        for transaction in self.marked_transactions().await.unwrap() {
+            let replayed = self.replayed_members(transaction).await.unwrap();
+            assert!(
+                replayed.missing == 0 && !replayed.frames.is_empty(),
+                "a marked transaction keeps its replay and frames: {transaction:?}"
+            );
+            assert!(
+                !matches!(
+                    self.marked_outcome(transaction, time).await.unwrap(),
+                    Marked::Ready(_)
+                ),
+                "a mark outlives the verification of its transaction's position: {transaction:?}"
+            );
         }
     }
 }

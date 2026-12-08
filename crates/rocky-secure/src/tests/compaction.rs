@@ -406,7 +406,7 @@ pub(super) fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<Signed
         })
         .find(|rival| rival.id().unwrap() < seal.id().unwrap())
 }
-async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
+pub(super) async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     for attempt in 0.. {
         let tip = replica.followed_tip().await;
         let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();

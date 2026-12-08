@@ -396,7 +396,7 @@ async fn a_scope_held_after_compaction_places_writes_in_the_era_of_their_first_s
     }
 }
 
-fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
+pub(super) fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
     let latest = seal.statement.frontier.last()?.sequence;
     (1..=latest)
         .map(|fewer| {
@@ -418,7 +418,7 @@ async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     }
     unreachable!()
 }
-fn rival(lineage: &Lineage, seal: &SignedSeal) -> (SignedSeal, Vec<TipStatement>) {
+pub(super) fn rival(lineage: &Lineage, seal: &SignedSeal) -> (SignedSeal, Vec<TipStatement>) {
     let rival = lower_rival(lineage, seal).expect("a rival with a lower digest");
     let next = rival.successor().unwrap().unwrap();
     let statements = vec![

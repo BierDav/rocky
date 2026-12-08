@@ -120,8 +120,7 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, Outcomes::Withhold)
-                .await?;
+            self.redo_recorded(redo, time, None, Outcomes::Owe).await?;
             self.withhold_and_mark_rederive().await
         })
         .await

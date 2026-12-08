@@ -4,12 +4,12 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
 const EXPECTED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_expected(txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,record BLOB NOT NULL,outcome BLOB NOT NULL,retained INTEGER NOT NULL,PRIMARY KEY(txn,scope)) WITHOUT ROWID";
+const UNVERIFIED_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_unverified(txn BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID";
 const OWN_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_own_outcomes(hash BLOB PRIMARY KEY NOT NULL,txn BLOB NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,outcome BLOB NOT NULL) WITHOUT ROWID";
 const LOG_CARRIES_EXPECTED: &str = "EXISTS(SELECT 1 FROM secure_own_outcomes c WHERE c.txn=e.txn AND c.scope=e.scope AND c.author=e.author AND c.outcome=e.outcome AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=c.hash AND o.status<>'applied') AND NOT EXISTS(SELECT 1 FROM secure_own_outcomes l WHERE l.txn=e.txn AND l.scope=e.scope AND l.author=e.author AND l.sequence>c.sequence AND NOT EXISTS(SELECT 1 FROM secure_operations n WHERE n.hash=l.hash AND n.status<>'applied')))";
-const LOG_MAY_GROW: &str = "(EXISTS(SELECT 1 FROM secure_operations p WHERE p.scope=e.scope AND p.author=e.author AND p.status='pending') OR EXISTS(SELECT 1 FROM secure_peer_frontiers f WHERE f.scope=e.scope AND f.author=e.author AND f.held>COALESCE((SELECT l.sequence+1 FROM secure_logs l JOIN secure_scope_state s ON s.id=l.scope WHERE s.scope=e.scope AND l.author=e.author),0)))";
 const REPLAYED_AGAIN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_replayed AFTER INSERT ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=NEW.txn; END";
-const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND retained=0; END";
-const UNAPPLIED_FRAME_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_unapplied BEFORE DELETE ON secure_operations WHEN OLD.status<>'applied' BEGIN DELETE FROM secure_own_outcomes WHERE hash=OLD.hash; END";
+const REPLAY_FORGOTTEN: &str = "CREATE TRIGGER IF NOT EXISTS secure_outcome_expected_forgotten AFTER DELETE ON secure_replayed BEGIN DELETE FROM secure_outcome_expected WHERE txn=OLD.txn AND retained=0 AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=OLD.txn); END";
+const UNAPPLIED_FRAME_REMOVED: &str = "CREATE TRIGGER IF NOT EXISTS secure_own_outcomes_unapplied BEFORE DELETE ON secure_operations WHEN OLD.status='held' BEGIN DELETE FROM secure_own_outcomes WHERE hash=OLD.hash; END";
 const OWN_OUTCOMES_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_own_outcomes_txn ON secure_own_outcomes(txn,scope)";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
@@ -18,6 +18,7 @@ pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
     OUTCOME_MEMBERS_TABLE,
     EXPECTED_OUTCOMES_TABLE,
+    UNVERIFIED_OUTCOMES_TABLE,
     OWN_OUTCOMES_TABLE,
     OWN_OUTCOMES_INDEX,
     OUTCOME_DIVERGENCE_TABLE,
@@ -25,6 +26,43 @@ pub(in crate::replica) const SCHEMA: &[&str] = &[
     REPLAY_FORGOTTEN,
     UNAPPLIED_FRAME_REMOVED,
 ];
+
+pub(in crate::replica) async fn check_schema(conn: &ScopedConnection) -> Result<(), Error> {
+    let mut actual = BTreeMap::new();
+    for row in rows(
+        conn,
+        "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'secure_outcome*' OR name GLOB 'secure_own_outcome*'",
+    )
+    .await?
+    {
+        let [SqlValue::Text(name), SqlValue::Text(sql)] = row.as_slice() else {
+            return Err(Error::Corrupt("outcome schema object".into()));
+        };
+        actual.insert(name.clone(), sql.clone());
+    }
+    let expected: BTreeMap<_, _> = SCHEMA
+        .iter()
+        .map(|sql| sql.replacen("IF NOT EXISTS ", "", 1))
+        .map(|sql| {
+            (
+                sql.split_whitespace()
+                    .nth(2)
+                    .unwrap_or_default()
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                sql,
+            )
+        })
+        .collect();
+    if actual != expected {
+        return Err(Error::Corrupt(
+            "secure outcome schema differs from current format".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeDivergence {
@@ -40,6 +78,27 @@ fn engine() -> String {
         env!("CARGO_PKG_VERSION"),
         sqlite::engine()
     )
+}
+
+struct ReplayedMembers {
+    frames: Vec<(EncryptedFrame, u16)>,
+    dropped: Option<DropReason>,
+    missing: usize,
+}
+
+impl ReplayedMembers {
+    fn held(&self) -> Vec<(&EncryptedFrame, u16)> {
+        self.frames
+            .iter()
+            .map(|(frame, index)| (frame, *index))
+            .collect()
+    }
+}
+
+enum Expected {
+    Record(OutcomeRecord, Vec<ResourceScope>),
+    AfterUnverifiedSeal,
+    Unwritable,
 }
 
 struct ReplayPosition {
@@ -288,12 +347,23 @@ impl<A: RowApplication> Inner<A> {
         if self.rederive_pending().await? {
             return Ok(());
         }
-        let Some((record, logs)) = self
+        let (record, logs) = match self
             .expected_outcome(transaction, held, dropped, time)
             .await?
-        else {
-            return Ok(());
+        {
+            Expected::Record(record, logs) => (record, logs),
+            Expected::AfterUnverifiedSeal => {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO secure_outcome_unverified VALUES(?)",
+                        [transaction.to_vec()],
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Expected::Unwritable => return self.forget_unverified(transaction).await,
         };
+        self.forget_unverified(transaction).await?;
         let encoded = encode(&record)?;
         let outcome = comparable(&record)?;
         for scope in logs {
@@ -331,7 +401,7 @@ impl<A: RowApplication> Inner<A> {
         held: &[(&EncryptedFrame, u16)],
         dropped: Option<DropReason>,
         time: u64,
-    ) -> Result<Option<(OutcomeRecord, Vec<ResourceScope>)>, Error> {
+    ) -> Result<Expected, Error> {
         let grants = self.local_grants(time)?;
         let mut members = Vec::with_capacity(held.len());
         let mut logs = Vec::new();
@@ -345,11 +415,11 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if logs.is_empty() {
-            return Ok(None);
+            return Ok(Expected::Unwritable);
         }
         let position = self.replay_position(held).await?;
         if self.follows_a_seal_unverified_here(held, &position).await? {
-            return Ok(None);
+            return Ok(Expected::AfterUnverifiedSeal);
         }
         let mut replayed = Vec::with_capacity(members.len());
         for (member, id) in members {
@@ -365,7 +435,69 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
-        Ok(Some((record, logs)))
+        Ok(Expected::Record(record, logs))
+    }
+
+    async fn forget_unverified(&self, transaction: Commitment) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM secure_outcome_unverified WHERE txn=?",
+                [transaction.to_vec()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn owe_outcomes_of_verified_seals(&self, time: u64) -> Result<(), Error> {
+        for row in rows(&self.conn, "SELECT txn FROM secure_outcome_unverified").await? {
+            let [SqlValue::Blob(transaction)] = row.as_slice() else {
+                return Err(Error::Corrupt("unverified outcome".into()));
+            };
+            let transaction: Commitment = transaction
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Corrupt("unverified outcome".into()))?;
+            let replayed = self.replayed_members(transaction).await?;
+            if replayed.frames.is_empty() {
+                self.forget_unverified(transaction).await?;
+                continue;
+            }
+            self.publish_outcome(transaction, &replayed.held(), replayed.dropped, time, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn replayed_members(&self, transaction: Commitment) -> Result<ReplayedMembers, Error> {
+        let mut replayed = ReplayedMembers {
+            frames: Vec::new(),
+            dropped: None,
+            missing: 0,
+        };
+        for member in collect_rows(
+            self.conn
+                .query(
+                    "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
+                    [transaction.to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(hash), SqlValue::Integer(index), reason] = member.as_slice() else {
+                return Err(Error::Corrupt("replayed member".into()));
+            };
+            if let SqlValue::Text(name) = reason {
+                replayed.dropped = Some(reason_named(name)?);
+            }
+            let index =
+                u16::try_from(*index).map_err(|_| Error::Corrupt("replayed member".into()))?;
+            match self.frame(super::super::checkpoint::hash_of(hash)?).await? {
+                Some(frame) => replayed.frames.push((frame, index)),
+                None => replayed.missing += 1,
+            }
+        }
+        Ok(replayed)
     }
 
     pub(in crate::replica) async fn record_own_outcome(
@@ -423,36 +555,6 @@ impl<A: RowApplication> Inner<A> {
         .is_empty())
     }
 
-    async fn replayed_members(
-        &self,
-        transaction: Commitment,
-    ) -> Result<(Vec<(EncryptedFrame, u16)>, Option<DropReason>), Error> {
-        let corrupt = || Error::Corrupt("replayed member".into());
-        let mut frames = Vec::new();
-        let mut dropped = None;
-        for member in collect_rows(
-            self.conn
-                .query(
-                    "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
-                    [transaction.to_vec()],
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Blob(hash), SqlValue::Integer(index), reason] = member.as_slice() else {
-                return Err(corrupt());
-            };
-            let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
-            let frame = self.frame(hash).await?.ok_or_else(corrupt)?;
-            if let SqlValue::Text(reason) = reason {
-                dropped = Some(reason_named(reason)?);
-            }
-            frames.push((frame, u16::try_from(*index).map_err(|_| corrupt())?));
-        }
-        Ok((frames, dropped))
-    }
-
     pub(in crate::replica) async fn forget_expected_outcomes_replayed_in(
         &self,
         scope: i64,
@@ -470,6 +572,26 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
     ) -> Result<(), Error> {
+        self.forget_expectations_in(domain, "DELETE FROM secure_outcome_expected WHERE scope=?")
+            .await
+    }
+
+    pub(in crate::replica) async fn forget_unretained_expectations_in(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        self.forget_expectations_in(
+            domain,
+            "DELETE FROM secure_outcome_expected WHERE scope=? AND retained=0",
+        )
+        .await
+    }
+
+    async fn forget_expectations_in(
+        &self,
+        domain: rocky_core::Scope,
+        delete: &str,
+    ) -> Result<(), Error> {
         for row in rows(
             &self.conn,
             "SELECT DISTINCT scope FROM secure_outcome_expected",
@@ -480,12 +602,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("owed outcome".into()));
             };
             if decode::<ResourceScope>(scope)?.domain == domain {
-                self.conn
-                    .execute(
-                        "DELETE FROM secure_outcome_expected WHERE scope=?",
-                        [scope.clone()],
-                    )
-                    .await?;
+                self.conn.execute(delete, [scope.clone()]).await?;
             }
         }
         Ok(())
@@ -500,7 +617,7 @@ impl<A: RowApplication> Inner<A> {
         };
         self.conn
             .execute(
-                format!("UPDATE secure_outcome_expected SET retained=1 WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.txn=?1 AND e.author=?2 AND (NOT {LOG_CARRIES_EXPECTED} OR {LOG_MAY_GROW}))"),
+                format!("UPDATE secure_outcome_expected SET retained=1 WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.txn=?1 AND e.author=?2 AND NOT {LOG_CARRIES_EXPECTED})"),
                 [transaction.to_vec(), author.key.public_key().as_bytes().to_vec()],
             )
             .await?;
@@ -513,7 +630,7 @@ impl<A: RowApplication> Inner<A> {
         };
         self.conn
             .execute(
-                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.retained=1 AND (e.author<>?1 OR ({LOG_CARRIES_EXPECTED} AND NOT {LOG_MAY_GROW})))"),
+                format!("DELETE FROM secure_outcome_expected WHERE (txn,scope) IN (SELECT e.txn,e.scope FROM secure_outcome_expected e WHERE e.retained=1 AND (e.author<>?1 OR {LOG_CARRIES_EXPECTED}))"),
                 [author.key.public_key().as_bytes().to_vec()],
             )
             .await?;
@@ -571,7 +688,13 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(in crate::replica) async fn settle_owed_outcomes(&mut self) -> Result<bool, Error> {
-        if self.unsigned_outcomes(None, 1).await?.is_empty() {
+        let unverified = !rows(
+            &self.conn,
+            "SELECT 1 FROM secure_outcome_unverified LIMIT 1",
+        )
+        .await?
+        .is_empty();
+        if !unverified && self.unsigned_outcomes(None, 1).await?.is_empty() {
             return Ok(false);
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -579,7 +702,10 @@ impl<A: RowApplication> Inner<A> {
             return Err(Error::InjectedFailure);
         }
         let time = now()?;
-        transaction!(self, |inner| inner.publish_owed_outcomes(None, time).await)
+        transaction!(self, |inner| {
+            inner.owe_outcomes_of_verified_seals(time).await?;
+            inner.publish_owed_outcomes(None, time).await
+        })
     }
 
     pub(in crate::replica) async fn publish_owed_outcomes(
@@ -990,12 +1116,11 @@ impl<A: RowApplication> Inner<A> {
                 return Err(corrupt());
             };
             let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-            let (frames, dropped) = self.replayed_members(transaction).await?;
-            let held: Vec<_> = frames
-                .iter()
-                .map(|(frame, index)| (frame, *index))
-                .collect();
-            self.publish_outcome(transaction, &held, dropped, time, true)
+            let replayed = self.replayed_members(transaction).await?;
+            if replayed.missing > 0 {
+                return Err(corrupt());
+            }
+            self.publish_outcome(transaction, &replayed.held(), replayed.dropped, time, true)
                 .await?;
         }
         self.publish_owed_outcomes(None, time).await?;
@@ -1043,52 +1168,29 @@ impl<A: RowApplication> Inner<A> {
             )
             .await
             .unwrap();
-            let replayed = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT r.hash,r.member,r.dropped,o.hash IS NULL FROM secure_replayed r LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.txn=? ORDER BY r.member",
-                        [txn.clone()],
-                    )
-                    .await
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+            let replayed = self.replayed_members(transaction).await.unwrap();
             assert!(
-                !replayed.is_empty(),
+                replayed.missing + replayed.frames.len() > 0,
                 "an unretained expectation outlives its transaction's replay: {transaction:?}"
             );
-            if replayed
-                .iter()
-                .any(|row| matches!(row.last(), Some(SqlValue::Integer(1))))
-            {
+            if replayed.missing > 0 {
                 continue;
             }
-            let mut frames = Vec::new();
-            let mut dropped = None;
-            for row in &replayed {
-                let [SqlValue::Blob(hash), SqlValue::Integer(member), reason, _] = row.as_slice()
-                else {
-                    panic!("replayed member {row:?}");
-                };
-                let hash = Hash::try_from(hash.as_slice()).unwrap();
-                frames.push((self.frame(hash).await.unwrap().unwrap(), *member as u16));
-                if let SqlValue::Text(reason) = reason {
-                    dropped = Some(reason_named(reason).unwrap());
-                }
-            }
-            let held: Vec<_> = frames.iter().map(|(frame, member)| (frame, *member)).collect();
             let Ok(now) = self
-                .expected_outcome(transaction, &held, dropped, time)
+                .expected_outcome(transaction, &replayed.held(), replayed.dropped, time)
                 .await
             else {
                 continue;
+            };
+            let computed = match &now {
+                Expected::Record(record, logs) => Some((record, logs)),
+                Expected::AfterUnverifiedSeal | Expected::Unwritable => None,
             };
             for row in stored {
                 let [SqlValue::Blob(scope), SqlValue::Blob(outcome)] = row.as_slice() else {
                     panic!("expected outcome {row:?}");
                 };
-                let matches = now.as_ref().is_some_and(|(record, logs)| {
+                let matches = computed.is_some_and(|(record, logs)| {
                     comparable(record).unwrap().as_slice() == outcome.as_slice()
                         && logs
                             .iter()
@@ -1097,7 +1199,7 @@ impl<A: RowApplication> Inner<A> {
                 assert!(
                     matches,
                     "a stored expectation differs from what replay yields now for {transaction:?}: {:?}",
-                    now.as_ref().map(|(record, _)| record)
+                    computed.map(|(record, _)| record)
                 );
             }
         }

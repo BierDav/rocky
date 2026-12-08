@@ -2614,8 +2614,16 @@ async fn a_rival_seal_forgets_the_outcome_a_compacted_losing_seal_left_owed() {
     a_rival_that_wins_after_a_losing_seal_reordered_an_outcome(true).await;
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn compaction_pruning_a_sealed_transaction_keeps_the_outcome_still_owed_for_it() {
+struct PrunedWhileOwed {
+    lineage: Lineage,
+    _dir: Scratch,
+    a: (Replica, PrivateKey),
+    b: (Replica, PrivateKey),
+    transaction: Commitment,
+    restorations: Vec<(ResourceScope, (i64, Vec<u8>))>,
+}
+
+async fn compaction_prunes_a_transaction_still_owed() -> PrunedWhileOwed {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
@@ -2672,17 +2680,7 @@ async fn compaction_pruning_a_sealed_transaction_keeps_the_outcome_still_owed_fo
         sealed.push(seal);
     }
     assert_eq!(
-        scalar(
-            &a,
-            &format!(
-                "SELECT count(*) FROM secure_replayed WHERE hex(txn)='{}'",
-                transaction
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect::<String>()
-            )
-        )
-        .await,
+        replayed_rows_of(&a, transaction).await,
         0,
         "compaction pruned every replayed member of the transaction"
     );
@@ -2691,6 +2689,36 @@ async fn compaction_pruning_a_sealed_transaction_keeps_the_outcome_still_owed_fo
         owed_scopes(&lineage, &["items", "tags"]),
         "pruning a transaction's history keeps the records still owed for it"
     );
+    PrunedWhileOwed {
+        lineage,
+        _dir: dir,
+        a: (a, a_key),
+        b: (b, b_key),
+        transaction,
+        restorations,
+    }
+}
+
+async fn replayed_rows_of(replica: &Replica, transaction: Commitment) -> i64 {
+    scalar(
+        replica,
+        &format!(
+            "SELECT count(*) FROM secure_replayed WHERE hex(txn)='{}'",
+            hex_of(transaction)
+        ),
+    )
+    .await
+}
+
+async fn completing_the_restorations_signs_what_was_owed(
+    PrunedWhileOwed {
+        lineage,
+        a: (a, a_key),
+        transaction,
+        restorations,
+        ..
+    }: PrunedWhileOwed,
+) {
     for (scope, end) in restorations {
         guard_restoration(&a, scope, end).await;
         a.restored(scope).await.unwrap();
@@ -2704,6 +2732,165 @@ async fn compaction_pruning_a_sealed_transaction_keeps_the_outcome_still_owed_fo
     );
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compaction_pruning_a_sealed_transaction_keeps_the_outcome_still_owed_for_it() {
+    completing_the_restorations_signs_what_was_owed(
+        compaction_prunes_a_transaction_still_owed().await,
+    )
+    .await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_rival_that_replaces_a_later_uncompacted_seal_keeps_the_records_owed_before_it() {
+    let pruned = compaction_prunes_a_transaction_still_owed().await;
+    let (lineage, (a, a_key), (b, b_key)) = (&pruned.lineage, &pruned.a, &pruned.b);
+    let mut attempt = 0;
+    let loser = loop {
+        let tip = a.followed_tip().await;
+        let frontier = a.seal_frontier(lineage.domain, false).await.unwrap();
+        let seal = sign_seal(lineage, tip, frontier);
+        if super::super::compaction::lower_rival(lineage, &seal).is_some() {
+            break seal;
+        }
+        insert(b, &format!("rival{attempt}"), "from b").await;
+        receive(lineage, (b, b_key), (a, a_key)).await;
+        attempt += 1;
+    };
+    a.receive_tip_statements(&[TipStatement::Seal(loser.clone())])
+        .await
+        .unwrap();
+    finalizes(lineage, a, &loser).await;
+    let (winner, statements) = super::super::compaction::rival(lineage, &loser);
+    a.receive_tip_statements(&statements).await.unwrap();
+    assert_eq!(a.followed_tip().await, winner.successor().unwrap().unwrap());
+    assert_eq!(
+        stored_owed(a).await,
+        owed_scopes(lineage, &["items", "tags"]),
+        "a rival replacing only an uncompacted seal keeps what the compacted seals left owed"
+    );
+    completing_the_restorations_signs_what_was_owed(pruned).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn compaction_forgets_a_carried_record_whatever_a_peer_reports_of_its_log() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
+    let b = super::super::compaction::open(&lineage, &dir, "b", &b_key).await;
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    let transaction = insert_with_tag(&a, "shared").await;
+    assert!(owed_for(&a, transaction).await.is_empty());
+    receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    acknowledge_own_log(&lineage, &b, &a, &b).await;
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        let reported = inner
+            .conn
+            .execute(
+                &format!(
+                    "UPDATE secure_peer_frontiers SET held=1000 WHERE (scope,author) IN (SELECT scope,author FROM secure_outcome_expected WHERE hex(txn)='{}')",
+                    hex_of(transaction)
+                ),
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reported, 2, "b reports a's log in both scopes");
+    }
+    for table in ["items", "tags"] {
+        a.set_retention_policy(
+            lineage.scope(table),
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for round in 0..2 {
+        let tip = a.followed_tip().await;
+        let seal = sign_seal(
+            &lineage,
+            tip,
+            a.seal_frontier(lineage.domain, false).await.unwrap(),
+        );
+        let statements = [
+            TipStatement::Seal(seal.clone()),
+            super::super::compaction::bookmark(
+                &lineage,
+                Some(tip),
+                seal.successor().unwrap().unwrap(),
+            ),
+        ];
+        for replica in [&a, &b] {
+            replica.receive_tip_statements(&statements).await.unwrap();
+        }
+        finalizes(&lineage, &a, &seal).await;
+        assert!(a.compact(lineage.domain, 0).await.unwrap().pruned > 0);
+        insert(&b, &format!("later{round}"), "from b").await;
+        receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    }
+    assert_eq!(replayed_rows_of(&a, transaction).await, 0);
+    assert_eq!(
+        scalar(
+            &a,
+            &format!(
+                "SELECT count(*) FROM secure_outcome_expected WHERE hex(txn)='{}'",
+                hex_of(transaction)
+            )
+        )
+        .await,
+        0,
+        "a record its logs carry goes with its replay, however far a peer reports those logs"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_own_record_superseded_while_waiting_to_apply_again_still_counts_as_carried() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let a_key = PrivateKey::new();
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    assert!(owed_for(&a, transaction).await.is_empty());
+    let carried = latest_frame_of(&a, &a_key, lineage.scope("tags")).await;
+    a.withhold_outcome_signatures(true).await;
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        let hash = carried.as_bytes().to_vec();
+        inner
+            .conn
+            .execute(
+                "UPDATE secure_operations SET status='pending' WHERE hash=?",
+                [hash.clone()],
+            )
+            .await
+            .unwrap();
+        for table in [
+            "secure_operations",
+            "secure_outbox",
+            "secure_unoffered",
+            "secure_ack",
+            "secure_applied",
+            "secure_publication_frames",
+        ] {
+            inner
+                .conn
+                .execute(format!("DELETE FROM {table} WHERE hash=?"), [hash.clone()])
+                .await
+                .unwrap();
+        }
+    }
+    assert!(
+        owed_for(&a, transaction).await.is_empty(),
+        "a checkpoint that supersedes a record reset to apply again still carries it"
+    );
+}
+
 fn hex_of(transaction: Commitment) -> String {
     transaction
         .iter()
@@ -2713,16 +2900,6 @@ fn hex_of(transaction: Commitment) -> String {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_own_record_that_lands_in_the_successor_after_compaction_owes_its_scope_again() {
-    an_own_record_lands_in_the_successor_after_compaction(false).await;
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn an_own_record_that_lands_after_compaction_forgot_its_transactions_replay_owes_its_scope_again()
- {
-    an_own_record_lands_in_the_successor_after_compaction(true).await;
-}
-
-async fn an_own_record_lands_in_the_successor_after_compaction(later_transaction: bool) {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
@@ -2760,13 +2937,6 @@ async fn an_own_record_lands_in_the_successor_after_compaction(later_transaction
             .await
             .unwrap();
     }
-    if later_transaction {
-        let c_key = PrivateKey::new();
-        let c = super::super::compaction::open(&lineage, &dir, "c", &c_key).await;
-        follow_main(&lineage, &c).await;
-        insert_with_tag(&c, "later").await;
-        receive(&lineage, (&c, &c_key), (&restored, &a_key)).await;
-    }
     let frontier = restored
         .seal_frontier(lineage.domain, false)
         .await
@@ -2785,22 +2955,8 @@ async fn an_own_record_lands_in_the_successor_after_compaction(later_transaction
         .await
         .unwrap();
     finalizes(&lineage, &restored, &seal).await;
-    let mut followed = successor;
-    if later_transaction {
-        let frontier = restored.seal_frontier(lineage.domain, false).await.unwrap();
-        let covering_b = sign_seal(&lineage, successor, frontier);
-        followed = covering_b.successor().unwrap().unwrap();
-        restored
-            .receive_tip_statements(&[
-                TipStatement::Seal(covering_b.clone()),
-                super::super::compaction::bookmark(&lineage, Some(successor), followed),
-            ])
-            .await
-            .unwrap();
-        finalizes(&lineage, &restored, &covering_b).await;
-    }
     assert!(restored.compact(lineage.domain, 0).await.unwrap().pruned > 0);
-    assert_eq!(restored.followed_tip().await, followed);
+    assert_eq!(restored.followed_tip().await, successor);
     assert!(matches!(
         outcome(&restored, transaction).await,
         Some(TransactionOutcome::Applied { .. })
@@ -2819,8 +2975,8 @@ async fn an_own_record_lands_in_the_successor_after_compaction(later_transaction
             )
         )
         .await,
-        i64::from(!later_transaction),
-        "compaction keeps a replayed row only of the latest transaction"
+        1,
+        "compaction keeps the latest transaction's replayed row"
     );
     assert_eq!(
         scalar(
@@ -2963,5 +3119,56 @@ async fn revoking_the_admin_of_a_compacted_seal_forgets_the_outcomes_owed_on_its
         owed(&a).await,
         0,
         "the records owed on the lost fork are forgotten with it"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn finalizing_a_seal_that_leaves_out_an_unsigned_transaction_still_owes_its_record() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::super::compaction::open(&lineage, &dir, "a", &a_key).await;
+    let b = super::super::compaction::open(&lineage, &dir, "b", &b_key).await;
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&b, "before", "from b").await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    a.withhold_outcome_signatures(true).await;
+    let transaction = insert_with_tag(&a, "shared").await;
+    assert_eq!(
+        owed_for(&a, transaction).await,
+        owed_scopes(&lineage, &["items", "tags"])
+    );
+    let frontier = a
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author != writer_of(&a_key))
+        .collect();
+    let tip = a.followed_tip().await;
+    let seal = sign_seal(&lineage, tip, frontier);
+    a.receive_tip_statements(&[
+        TipStatement::Seal(seal.clone()),
+        super::super::compaction::bookmark(&lineage, Some(tip), seal.successor().unwrap().unwrap()),
+    ])
+    .await
+    .unwrap();
+    finalizes(&lineage, &a, &seal).await;
+    let expected = owed_record(&a, transaction).await.expect(
+        "the transaction the seal leaves out still owes its record once the seal is verified",
+    );
+    assert_eq!(expected.after_seal, Some(seal.id().unwrap()));
+    assert_eq!(
+        owed_for(&a, transaction).await,
+        owed_scopes(&lineage, &["items", "tags"])
+    );
+    a.withhold_outcome_signatures(false).await;
+    a.maintain().await.unwrap();
+    assert_eq!(owed(&a).await, 0);
+    assert_eq!(
+        record_of(&a, &a_key, transaction).await.unwrap().after_seal,
+        Some(seal.id().unwrap())
     );
 }

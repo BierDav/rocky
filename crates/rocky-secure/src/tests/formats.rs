@@ -75,7 +75,7 @@ async fn unsupported_checkpoint_formats_refuse_before_writes() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unsupported_replica_formats_refuse_before_writes() {
     let (f, _template, source, node) = format_template().await;
-    for version in (0..73).chain([74]) {
+    for version in (0..74).chain([75]) {
         let directory = Scratch::new().await;
         let path = directory.path().join("replica.sqlite");
         rocky_platform::fs::copy(&source, &path).unwrap();
@@ -167,6 +167,58 @@ async fn a_v72_replica_with_authorless_kept_outcomes_is_incompatible_before_writ
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_v73_replica_without_expected_outcome_records_is_incompatible_before_writes() {
+    let (f, _template, source, node) = format_template().await;
+    let directory = Scratch::new().await;
+    let path = directory.path().join("replica.sqlite");
+    rocky_platform::fs::copy(&source, &path).unwrap();
+    let replica = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .unwrap();
+    {
+        let mut inner = replica.inner.lock(crate::replica::Class::Background).await;
+        for statement in [
+            "DROP TRIGGER secure_outcome_expected_replayed",
+            "DROP TRIGGER secure_outcome_expected_forgotten",
+            "DROP TRIGGER secure_own_outcomes_unapplied",
+            "DROP TABLE secure_outcome_expected",
+            "DROP TABLE secure_own_outcomes",
+        ] {
+            inner.conn.execute(statement, ()).await.unwrap();
+        }
+        inner
+            .conn
+            .execute(
+                "UPDATE secure_metadata SET identity=?",
+                [encode(&(
+                    "rocky.encrypted-replica.v73",
+                    rocky_credentials::genesis_tip(f.app().definition().hash()),
+                    node.public_key(),
+                ))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+        inner.flush().unwrap();
+    }
+    drop(replica);
+    let before = rocky_platform::fs::read(&path).unwrap();
+    let checked = crate::check_replica_format(&path).await;
+    assert!(
+        matches!(&checked, Err(Error::Incompatible(reason)) if reason == "unsupported encrypted replica format"),
+        "{checked:?}"
+    );
+    let opened = EncryptedReplica::open(&path, f.app(), f.config(&node, f.full(), &[f.public]))
+        .await
+        .err();
+    assert!(
+        matches!(&opened, Some(Error::Incompatible(reason)) if reason == "unsupported encrypted replica format"),
+        "{opened:?}"
+    );
+    assert_eq!(rocky_platform::fs::read(&path).unwrap(), before);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn damaged_replica_schema_refuses_before_writes() {
     let (f, _template, source, node) = format_template().await;
     for damaged in [
@@ -179,6 +231,11 @@ async fn damaged_replica_schema_refuses_before_writes() {
         "DROP TABLE secure_birth_positions",
         "DROP TRIGGER secure_row_positions_delete",
         "DROP INDEX secure_row_position_operations",
+        "DROP TRIGGER secure_outcome_expected_replayed",
+        "DROP TRIGGER secure_outcome_expected_forgotten",
+        "DROP TRIGGER secure_own_outcomes_unapplied",
+        "DROP INDEX secure_own_outcomes_txn",
+        "CREATE TRIGGER secure_outcome_expected_stray AFTER INSERT ON secure_outcomes BEGIN SELECT 1; END",
     ] {
         let directory = Scratch::new().await;
         let path = directory.path().join("replica.sqlite");
@@ -495,7 +552,7 @@ async fn a_parent_checkpoint_binding_is_refused_even_with_the_same_version_label
 fn pinned_persisted_and_wire_formats() {
     assert_eq!(
         crate::replica::generation::FILE_IDENTITY,
-        "rocky.encrypted-replica.v73"
+        "rocky.encrypted-replica.v74"
     );
     assert_eq!(crate::wire::ROW_FORMAT, 21);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 22);

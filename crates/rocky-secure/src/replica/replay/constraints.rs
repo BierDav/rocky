@@ -128,10 +128,23 @@ pub(in crate::replica) fn referenced(
     reached
 }
 
-pub(in crate::replica) fn linked(
+pub(in crate::replica) fn linked_tables(
     schema: &rocky_core::LogicalSchema,
-    table: &str,
-) -> BTreeSet<String> {
+) -> BTreeMap<String, BTreeSet<String>> {
+    schema
+        .tables
+        .iter()
+        .map(|table| {
+            (
+                table.sql_name.to_ascii_lowercase(),
+                linked(schema, &table.sql_name),
+            )
+        })
+        .filter(|(_, linked)| linked.len() > 1)
+        .collect()
+}
+
+fn linked(schema: &rocky_core::LogicalSchema, table: &str) -> BTreeSet<String> {
     let replayed = |name: &str| {
         schema
             .table(name)
@@ -307,7 +320,7 @@ fn replayed_checks<'a>(
             distinct_partitions(written.iter().filter(|(table, _)| tables.contains(table)));
         for partition in partitions {
             let mut rules = BTreeMap::new();
-            for name in &tables {
+            for name in tables {
                 let logical = schema
                     .table(name)
                     .ok_or_else(|| Error::Corrupt("assertion table".into()))?;
@@ -327,15 +340,15 @@ fn replayed_checks<'a>(
                 );
             }
             let checked = rocky_storage::partition_sql::check_assertion(
-                &assertion.select_sql,
+                assertion.select_sql(),
                 &schema.views,
                 &rules,
             )
             .map_err(|refusal| {
-                Error::Corrupt(format!("assertion {}: {refusal}", assertion.name))
+                Error::Corrupt(format!("assertion {}: {refusal}", assertion.name()))
             })?;
             checks.push(Check::Assertion {
-                name: &assertion.name,
+                name: assertion.name(),
                 sql: checked.sql,
                 params: checked.params,
             });
@@ -462,5 +475,55 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .map(|orphan| orphan.identity)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn tables_link_through_foreign_keys_and_assertions_but_not_alone() {
+        let table = |name: &str, extra: serde_json::Value| {
+            let mut table = serde_json::json!({
+                "name": name, "class": "replayed", "primary_key": ["id"],
+                "columns": [{"name": "parent", "type": "blob"},
+                            {"name": "amount", "type": "integer"}],
+            });
+            table
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            table
+        };
+        let definition = serde_json::json!({
+            "format": 10,
+            "application": "linked_tables",
+            "publisher": "00".repeat(32),
+            "tables": [
+                table("teams", serde_json::json!({})),
+                table("members", serde_json::json!({"foreign_keys": [
+                    {"columns": ["parent"], "table": "teams", "on_delete": "cascade"}]})),
+                table("orders", serde_json::json!({})),
+                table("lines", serde_json::json!({})),
+                table("ranges", serde_json::json!({})),
+            ],
+            "assertions": [{"name": "order_total", "select_sql":
+                "SELECT o.id FROM orders o WHERE o.amount <> (SELECT SUM(l.amount) FROM Lines l)"}]
+        });
+        let schema = rocky_core::SchemaDefinition::parse(&serde_json::to_vec(&definition).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let pair = |a: &str, b: &str| BTreeSet::from([a.to_owned(), b.to_owned()]);
+        assert_eq!(
+            linked_tables(&schema),
+            BTreeMap::from([
+                ("lines".to_owned(), pair("lines", "orders")),
+                ("members".to_owned(), pair("members", "teams")),
+                ("orders".to_owned(), pair("lines", "orders")),
+                ("teams".to_owned(), pair("members", "teams")),
+            ])
+        );
     }
 }

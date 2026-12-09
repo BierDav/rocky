@@ -146,18 +146,10 @@ impl<A: RowApplication> Inner<A> {
         let Some(typed) = self.workspace.typed.as_ref() else {
             return Ok(children);
         };
-        let schema = typed.rows.schema();
-        let has_links = schema
-            .assertions
-            .iter()
-            .any(|assertion| assertion.tables().len() > 1)
-            || schema
-                .tables
-                .iter()
-                .any(|table| table.class == TableClass::Replayed && !table.foreign_keys.is_empty());
-        if !has_links {
+        if !typed.has_linked_tables() {
             return Ok(children);
         }
+        let schema = typed.rows.schema();
         let mut info = Vec::with_capacity(scopes.len());
         for scope in scopes {
             let Some(logical) = typed

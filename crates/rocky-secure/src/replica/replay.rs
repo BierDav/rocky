@@ -17,8 +17,8 @@ mod sealed;
 pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of, remove_row};
 use bystanders::{Bystanders, plan_table};
 pub(super) use constraints::{
-    Written, cascades, check_member_order, checked, leaf_first, leaf_first_ranks, linked, note,
-    with_referencing, written,
+    Written, cascades, check_member_order, checked, leaf_first, leaf_first_ranks, linked_tables,
+    note, with_referencing, written,
 };
 pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use restrictions::restricted;
@@ -543,28 +543,14 @@ impl<A: RowApplication> Inner<A> {
             return Ok(Vec::new());
         };
         let schema = typed.rows.schema();
-        let links = schema
-            .assertions
-            .iter()
-            .any(|assertion| assertion.tables().len() > 1)
-            || schema
-                .tables
-                .iter()
-                .any(|table| table.class == TableClass::Replayed && !table.foreign_keys.is_empty());
-        if !links {
-            return Ok(Vec::new());
-        }
-        let Some(logical) = typed
+        let Some((logical, tables)) = typed
             .rows
             .table(&own.table)
             .and_then(|table| schema.table(&table.sql_name))
+            .and_then(|logical| Some((logical, typed.linked_tables(&logical.sql_name)?)))
         else {
             return Ok(Vec::new());
         };
-        let tables = linked(schema, &logical.sql_name);
-        if tables.len() == 1 {
-            return Ok(Vec::new());
-        }
         let values = |logical, scope| {
             self.partitions
                 .get(scope)

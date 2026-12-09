@@ -703,7 +703,7 @@ fn canonical(c: &Constrained, frames: &[EncryptedFrame]) -> Canonical {
             .unwrap()
             .is_some()
             || c.schema.assertions.iter().any(|assertion| {
-                db.prepare(&assertion.select_sql)
+                db.prepare(assertion.select_sql())
                     .unwrap()
                     .query([])
                     .unwrap()

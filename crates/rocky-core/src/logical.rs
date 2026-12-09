@@ -1,3 +1,4 @@
+use crate::deterministic::{AssertionShape, assertion_tables};
 use crate::{
     AppId, ApplicationManifest, AuthorLogScope, Commitment, DefinitionItem, DomainId, DomainRule,
     SqlValue, commitment, definition_item_id,
@@ -110,21 +111,54 @@ pub struct LogicalView {
     pub create_sql: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "AssertionSource")]
 pub struct LogicalAssertion {
-    pub name: String,
-    pub select_sql: String,
+    name: String,
+    select_sql: String,
+    #[serde(skip)]
+    shape: AssertionShape,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssertionSource {
+    name: String,
+    select_sql: String,
+}
+impl From<AssertionSource> for LogicalAssertion {
+    fn from(source: AssertionSource) -> Self {
+        Self::new(source.name, source.select_sql)
+    }
 }
 
 impl LogicalAssertion {
-    pub fn tables(&self) -> Vec<String> {
-        match crate::deterministic::assertion_tables(&self.select_sql) {
-            crate::deterministic::AssertionShape::Reads(tables) => tables
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
+    pub fn new(name: impl Into<String>, select_sql: impl Into<String>) -> Self {
+        let select_sql = select_sql.into();
+        let shape = match assertion_tables(&select_sql) {
+            AssertionShape::Reads(tables) => AssertionShape::Reads(
+                tables
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            ),
+            refused => refused,
+        };
+        Self {
+            name: name.into(),
+            select_sql,
+            shape,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn select_sql(&self) -> &str {
+        &self.select_sql
+    }
+    pub fn tables(&self) -> &[String] {
+        match &self.shape {
+            AssertionShape::Reads(tables) => tables,
+            AssertionShape::Function(_) | AssertionShape::Refused(_) => &[],
         }
     }
     pub fn reads_table(&self, table: &str) -> bool {
@@ -1372,15 +1406,16 @@ impl LogicalSchema {
         Ok(())
     }
     fn assertion_installable(&self, assertion: &LogicalAssertion) -> Result<(), Incompatibility> {
-        use crate::deterministic::{AssertionShape, assertion_tables};
         let refused = |reason: &str| Err(Incompatibility::Assertion(reason.into()));
-        let names = match assertion_tables(&assertion.select_sql) {
+        let names = match &assertion.shape {
             AssertionShape::Reads(names) => names,
-            AssertionShape::Function(function) => return Err(Incompatibility::Function(function)),
-            AssertionShape::Refused(reason) => return refused(&reason),
+            AssertionShape::Function(function) => {
+                return Err(Incompatibility::Function(function.clone()));
+            }
+            AssertionShape::Refused(reason) => return refused(reason),
         };
         let mut tables = Vec::with_capacity(names.len());
-        for name in &names {
+        for name in names {
             match self.table(name) {
                 Some(table) if table.class == TableClass::Replayed => tables.push(table),
                 Some(_) => return refused(&format!("{name} is not a replayed table")),
@@ -1554,6 +1589,47 @@ impl LogicalSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn an_assertion_reads_each_table_once_in_name_order() {
+        let lines = LogicalAssertion::new(
+            "balanced",
+            "SELECT h.id FROM lines l JOIN headers h ON l.header = h.id \
+             WHERE h.total <> (SELECT SUM(amount) FROM Lines x WHERE x.header = h.id)",
+        );
+        assert_eq!(lines.tables(), ["headers", "lines"]);
+        assert!(lines.reads_table("LINES"));
+        assert!(!lines.reads_table("totals"));
+        assert!(
+            LogicalAssertion::new("two", "SELECT 1; SELECT 2")
+                .tables()
+                .is_empty()
+        );
+        assert!(
+            LogicalAssertion::new("random", "SELECT id FROM t WHERE random() > 0")
+                .tables()
+                .is_empty()
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn an_assertion_stores_only_its_name_and_sql() {
+        let stored = r#"{"name":"balanced","select_sql":"SELECT id FROM totals WHERE amount < 0"}"#;
+        let assertion: LogicalAssertion = serde_json::from_str(stored).unwrap();
+        assert_eq!(assertion.name(), "balanced");
+        assert_eq!(assertion.tables(), ["totals"]);
+        assert_eq!(serde_json::to_string(&assertion).unwrap(), stored);
+        assert_eq!(
+            assertion,
+            LogicalAssertion::new("balanced", "SELECT id FROM totals WHERE amount < 0")
+        );
+        assert!(
+            serde_json::from_str::<LogicalAssertion>(
+                r#"{"name":"balanced","select_sql":"SELECT 1","tables":["totals"]}"#
+            )
+            .is_err()
+        );
+    }
 
     fn column(name: &str, affinity: Affinity) -> LogicalColumn {
         LogicalColumn {

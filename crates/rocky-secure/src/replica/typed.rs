@@ -19,6 +19,7 @@ pub(super) struct Typed {
     pub(super) declarations: Vec<Projected>,
     pub(super) names: Names,
     pub(super) whole_tables: rocky_credentials::WholeTables,
+    linked_tables: BTreeMap<String, BTreeSet<String>>,
 }
 pub(super) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -61,6 +62,7 @@ impl Typed {
         .map_err(credential)?;
         let statements = statements(&schema);
         Ok(Self {
+            linked_tables: super::replay::linked_tables(&schema),
             whole_tables,
             names: Names::new(None, &statements),
             rows,
@@ -130,6 +132,12 @@ impl Typed {
     }
     pub(super) fn by_scope(&self, scope: ResourceScope) -> Option<&Projected> {
         self.covering(&self.tables, scope)
+    }
+    pub(super) fn linked_tables(&self, sql_name: &str) -> Option<&BTreeSet<String>> {
+        self.linked_tables.get(&sql_name.to_ascii_lowercase())
+    }
+    pub(super) fn has_linked_tables(&self) -> bool {
+        !self.linked_tables.is_empty()
     }
     pub(super) fn by_name(&self, sql_name: &str) -> Option<&Projected> {
         self.tables

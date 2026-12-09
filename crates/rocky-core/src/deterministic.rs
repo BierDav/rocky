@@ -229,7 +229,7 @@ pub(crate) fn refused_operator(statement: &str) -> Option<char> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AssertionShape {
     Reads(Vec<String>),
     Function(String),

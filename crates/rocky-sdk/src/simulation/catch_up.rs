@@ -385,7 +385,7 @@ impl Cluster {
     async fn seal(&mut self, server: usize) {
         rocky_platform::entropy::simulation::pass(STEP);
         let sealed = match self.servers[server].database() {
-            Ok(database) => database.seal().await.is_ok(),
+            Ok(database) => database.seal_status().await.is_ok(),
             Err(_) => false,
         };
         match sealed {

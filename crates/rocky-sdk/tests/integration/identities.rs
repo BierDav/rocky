@@ -1017,7 +1017,7 @@ async fn trusted_siblings_seal_and_observe_links_and_unlinks_durably() -> Result
         signer
             .add(100 + index as u8, &format!("sealed {index}"))
             .await;
-        let sealed = snap::ok(signer.database.seal()).await;
+        let sealed = snap::ok(signer.database.seal_status()).await;
         seals.push(sealed["tip"].clone());
         for _ in 0..2 {
             for device in all {

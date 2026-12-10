@@ -207,7 +207,7 @@ async fn an_applied_transaction_turns_final_with_the_seal_and_stays_final() -> R
             provisional
         );
     }
-    a.database.seal().await?;
+    a.database.seal_status().await?;
     sync().await?;
     let sealed = Some(TransactionOutcome::Applied { sealed: true });
     for device in [&a, &b] {
@@ -252,7 +252,7 @@ async fn a_member_holding_the_seal_reports_its_drop_final() -> Result<(), Failur
     create(&a.database, "k", 1).await?;
     let later = create(&b.database, "k", 2).await?;
     sync().await?;
-    a.database.seal().await?;
+    a.database.seal_status().await?;
     sync().await?;
     for device in [&a, &b] {
         assert_eq!(

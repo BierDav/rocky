@@ -453,7 +453,7 @@ async fn prepare_member_fixture(large: usize, history: usize) -> Result<MemberFi
     sync(&b).await;
     let history_clock = std::time::Instant::now();
     for index in 0..history {
-        snap::ok(a.database.seal()).await;
+        snap::ok(a.database.seal_status()).await;
         if index == 0 {
             snap::ok(a.database.compact(0)).await;
         }
@@ -1761,7 +1761,7 @@ async fn offline_v1_peer_syncs_v2_with_restricted_foreign_key() -> Result<(), Fa
         .await?;
     bob.sync().await.unwrap();
     carol.sync().await.unwrap();
-    alice.database.seal().await?;
+    alice.database.seal_status().await?;
     bob.sync().await.unwrap();
     carol.sync().await.unwrap();
 
@@ -1812,7 +1812,7 @@ async fn offline_v1_peer_syncs_v2_with_restricted_foreign_key() -> Result<(), Fa
         })
         .await?;
     alice.sync().await.unwrap();
-    alice.database.seal().await?;
+    alice.database.seal_status().await?;
     alice.database.compact(0).await?;
     let prune_all: rocky_sdk::inspection::RetentionPolicy = serde_json::from_value(json!({
         "required": [], "behind": [], "copies": 1, "window": 0
@@ -2036,7 +2036,7 @@ async fn rewinding_multi_table_restricted_foreign_key_write_succeeds() -> Result
         })?;
         alice.sync().await.unwrap();
         bob.sync().await.unwrap();
-        alice.database.seal().await?;
+        alice.database.seal_status().await?;
         bob.sync().await.unwrap();
         carol.sync().await.unwrap();
 
@@ -2064,7 +2064,7 @@ async fn rewinding_multi_table_restricted_foreign_key_write_succeeds() -> Result
             })
             .await?;
         alice.sync().await.unwrap();
-        alice.database.seal().await?;
+        alice.database.seal_status().await?;
         alice.database.compact(0).await?;
         bob.sync().await.unwrap();
         let prune_all: rocky_sdk::inspection::RetentionPolicy = serde_json::from_value(json!({

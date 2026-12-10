@@ -974,6 +974,14 @@ async fn owner_with_root(
     root: &std::path::Path,
     hub: &Arc<Hub>,
 ) -> Result<(Arc<Node>, Arc<rocky_credentials::RootKey>), Failure> {
+    owner_sealing(root, hub, crate::RoutineSealing::default()).await
+}
+
+async fn owner_sealing(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    sealing: crate::RoutineSealing,
+) -> Result<(Arc<Node>, Arc<rocky_credentials::RootKey>), Failure> {
     let owner_dir = root.join("owner");
     std::fs::create_dir_all(&owner_dir)?;
     let owner_store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
@@ -991,7 +999,15 @@ async fn owner_with_root(
         .connector("owner")
         .start(true, Settings::route_secret(&owner_vault)?)
         .await?;
-    let owner = node(&owner_dir, owner_settings, owner_vault, owner_transport).await?;
+    let owner = super::node_on(
+        &owner_dir,
+        owner_settings,
+        owner_vault,
+        owner_transport,
+        &rocky_secure::ManualLeaseClock::default(),
+        sealing,
+    )
+    .await?;
     owner.follow_main().await?;
     Ok((owner, root_key))
 }
@@ -1054,7 +1070,7 @@ async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result
     a.automatic.store(false, Ordering::SeqCst);
     b.automatic.store(false, Ordering::SeqCst);
     let start_tip = higher.replica.followed_tip().await;
-    let batch = rocky_secure::ROUTINE_SEAL_TRANSACTIONS as u8;
+    let batch = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8;
     for handle in 0..batch {
         add(higher, handle).await?;
     }
@@ -1413,7 +1429,7 @@ async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
         "the rank is read only while the node has a link"
     );
     let start_tip = owner.replica.followed_tip().await;
-    for handle in 0..rocky_secure::ROUTINE_SEAL_TRANSACTIONS as u8 {
+    for handle in 0..crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8 {
         add(&owner, handle).await?;
     }
     owner.registry_awaits_key.store(true, Ordering::SeqCst);
@@ -1972,5 +1988,75 @@ async fn acquire_error_before_follow() -> Result<(), Failure> {
         &race.loser,
         crate::database::fault::Stage::SchemasAcquired
     )?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn routine_sealing_waits_for_its_configured_count_and_never_runs_when_manual()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(routine_sealing_follows_its_configuration())
+        .await
+}
+async fn routine_sealing_follows_its_configuration() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let count = std::num::NonZeroU64::new(4).ok_or("count")?;
+    let (counted, _) = owner_sealing(
+        &root.path().join("counted"),
+        &Arc::new(Hub::default()),
+        crate::RoutineSealing::After(count),
+    )
+    .await?;
+    let (manual, _) = owner_sealing(
+        &root.path().join("manual"),
+        &Arc::new(Hub::default()),
+        crate::RoutineSealing::Manual,
+    )
+    .await?;
+    counted.automatic.store(false, Ordering::SeqCst);
+    manual.automatic.store(false, Ordering::SeqCst);
+
+    let start = counted.replica.followed_tip().await;
+    for handle in 0..3 {
+        add(&counted, handle).await?;
+    }
+    assert!(counted.seal_routinely().await.is_none());
+    assert_eq!(
+        counted.replica.followed_tip().await,
+        start,
+        "an admin waits for its configured count of transactions"
+    );
+    add(&counted, 3).await?;
+    assert!(counted.seal_routinely().await.is_none());
+    assert_ne!(
+        counted.replica.followed_tip().await,
+        start,
+        "an admin seals once its configured count of transactions waits"
+    );
+
+    let start = manual.replica.followed_tip().await;
+    for handle in 0..crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8 {
+        add(&manual, handle).await?;
+    }
+    assert!(manual.seal_routinely().await.is_none());
+    assert_eq!(
+        manual.replica.followed_tip().await,
+        start,
+        "a manual admin never seals routinely"
+    );
+    assert!(manual.seal_written().await?);
+    let sealed = manual.replica.followed_tip().await;
+    assert_ne!(
+        sealed, start,
+        "a manual admin still seals when the application asks"
+    );
+    assert!(!manual.seal_written().await?);
+    assert_eq!(
+        manual.replica.followed_tip().await,
+        sealed,
+        "asking again with nothing written signs no empty seal"
+    );
+    counted.detach().await;
+    manual.detach().await;
     Ok(())
 }

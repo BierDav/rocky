@@ -446,7 +446,7 @@ impl Simulation {
                 Ok(format!("{fired}, {}", self.reopen(*node).await?))
             }
             Action::Seal(node) => {
-                let sealed = self.running(*node)?.database()?.seal().await?;
+                let sealed = self.running(*node)?.database()?.seal_status().await?;
                 Ok(format!("sealed {}", short_hash(&sealed.tip)))
             }
             Action::Compact(node) => {

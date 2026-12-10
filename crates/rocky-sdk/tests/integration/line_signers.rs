@@ -112,8 +112,8 @@ impl Siblings {
     }
     async fn seal_apart_and_write_past_both_seals(&self, handle: u8) {
         self.isolate_first(true);
-        snap::ok(self.first.database.seal()).await;
-        snap::ok(self.second.database.seal()).await;
+        snap::ok(self.first.database.seal_status()).await;
+        snap::ok(self.second.database.seal_status()).await;
         self.first.add(handle, "past a racing seal").await;
         self.second.add(handle + 1, "past a racing seal").await;
         self.isolate_first(false);
@@ -233,7 +233,7 @@ async fn second_admin_seals_and_publishes_new_schema_without_costing_the_owner_i
         device.sync().await.expect("v1 sync");
     }
 
-    snap::ok(admin.database.seal()).await;
+    snap::ok(admin.database.seal_status()).await;
     for device in [&admin, &owner] {
         device.sync().await.expect("post-seal sync");
     }

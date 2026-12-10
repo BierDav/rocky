@@ -51,6 +51,7 @@ pub(crate) enum Request {
     Status(Reply<crate::DatabaseStatus>),
     StatusAfter(String, Reply<crate::DatabaseStatus>),
     Sync(Reply<crate::SyncReport>),
+    Seal(Reply<bool>),
     FirstPull(Reply<()>),
     SetSync(crate::SyncMode, Reply<()>),
     Logout(crate::Logout, Reply<()>),
@@ -132,6 +133,9 @@ impl Request {
                 let _ = reply.send(Err(error));
             }
             Self::Sync(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Seal(reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::FirstPull(reply) => {

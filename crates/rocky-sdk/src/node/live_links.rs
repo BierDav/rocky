@@ -5,6 +5,8 @@ pub(super) mod io;
 mod liveness;
 mod scope_reading;
 #[cfg(test)]
+pub(super) use liveness::SUPERSEDED_LINK_DRAIN;
+#[cfg(test)]
 pub(super) use scope_reading::ScopeReadGate;
 pub(super) use scope_reading::{ScopeReadSite, ScopeReading, ScopeToken};
 
@@ -30,6 +32,8 @@ struct Entry {
     authority: watch::Receiver<u64>,
     close: watch::Sender<Option<CloseReason>>,
     released: watch::Sender<bool>,
+    superseded: watch::Sender<bool>,
+    draining: Option<watch::Sender<Option<CloseReason>>>,
     changed: watch::Sender<Option<ChangeHint>>,
     tokens: BTreeMap<ResourceScope, ScopeToken>,
     cursors: BTreeMap<ResourceScope, rocky_secure::ScopeFrontier>,
@@ -60,6 +64,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     pub(super) authority_close_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
     #[cfg(test)]
+    pub(super) inbound_admission_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
+    #[cfg(test)]
     pub(super) push_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
     #[cfg(test)]
     scope_read_gate: std::sync::Mutex<Option<Arc<ScopeReadGate>>>,
@@ -81,6 +87,8 @@ impl Default for Registry {
             closing: AtomicU64::new(0),
             #[cfg(test)]
             authority_close_gate: Default::default(),
+            #[cfg(test)]
+            inbound_admission_gate: Default::default(),
             #[cfg(test)]
             push_gate: Default::default(),
             #[cfg(test)]
@@ -707,6 +715,7 @@ impl Node {
         let id = service.live.next.fetch_add(1, Ordering::Relaxed);
         let close = watch::channel(None).0;
         let released = watch::channel(false).0;
+        let superseded = watch::channel(false).0;
         let changed = watch::channel(None).0;
         let mut tokens = BTreeMap::new();
         let mut cursors = BTreeMap::new();
@@ -731,6 +740,18 @@ impl Node {
                 scopes: initial,
                 control: false,
             }));
+        }
+        #[cfg(test)]
+        if expected.is_none() {
+            let gate = service
+                .live
+                .inbound_admission_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.acquire().await?.forget();
+            }
         }
         let accepted = {
             self.replica.flush().await?;
@@ -757,6 +778,12 @@ impl Node {
                 old_direction_kept && (old.usable() || old.draining_short())
             });
             if existing_link_wins {
+                if let Some(earlier) = entries
+                    .get_mut(&peer)
+                    .and_then(|kept| kept.draining.replace(close.clone()))
+                {
+                    earlier.send_replace(Some(CloseReason::Duplicate));
+                }
                 false
             } else {
                 if let Some(old) = entries.insert(
@@ -776,12 +803,20 @@ impl Node {
                         authority: authority.clone(),
                         close: close.clone(),
                         released: released.clone(),
+                        superseded: superseded.clone(),
+                        draining: None,
                         changed: changed.clone(),
                         tokens,
                         cursors,
                     },
                 ) {
-                    old.close.send_replace(Some(CloseReason::Duplicate));
+                    if let Some(earlier) = &old.draining {
+                        earlier.send_replace(Some(CloseReason::Duplicate));
+                    }
+                    old.superseded.send_replace(true);
+                    if let Some(kept) = entries.get_mut(&peer) {
+                        kept.draining = Some(old.close.clone());
+                    }
                     self.activity
                         .record(crate::activity::ActivityKind::LinkClosed {
                             peer: (peer).to_owned(),
@@ -793,16 +828,28 @@ impl Node {
             }
         };
         if !accepted {
-            let _ = opened
-                .writer
-                .send(Frame::new(
-                    opened.direction,
-                    Message::Close {
-                        reason: CloseReason::Duplicate,
-                    },
-                ))
-                .await;
-            let _ = opened.writer.finish().await;
+            superseded.send_replace(true);
+            let node = self.clone();
+            let superseded_rx = superseded.subscribe();
+            let released_rx = released.subscribe();
+            let running = self.signed(async move {
+                let _permit = permit;
+                if let Err(error) = node
+                    .run_link(
+                        &service,
+                        opened,
+                        close,
+                        released_rx,
+                        superseded_rx,
+                        changed,
+                        authority,
+                    )
+                    .await
+                {
+                    tracing::debug!(%error, "a link that lost a duplicate admission ended with an error");
+                }
+            });
+            self.background.spawn("live_link", running);
             return Ok(());
         }
         if persistent || dialed {
@@ -846,6 +893,7 @@ impl Node {
         let node = self.clone();
         let closing = close.clone();
         let released_rx = released.subscribe();
+        let superseded_rx = superseded.subscribe();
         let changed_tx = changed.clone();
         let running = self.signed(async move {
             let started = rocky_platform::time::Instant::now();
@@ -856,6 +904,7 @@ impl Node {
                     opened,
                     closing,
                     released_rx,
+                    superseded_rx,
                     changed_tx,
                     authority,
                 )

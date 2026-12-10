@@ -2,6 +2,7 @@ use super::*;
 use std::collections::VecDeque;
 
 pub(super) const CLOSE: Duration = Duration::from_millis(100);
+pub(in crate::node) const SUPERSEDED_LINK_DRAIN: Duration = Duration::from_secs(120);
 enum Exit {
     Finished(Result<CloseReason, Failure>),
     Close(CloseReason),
@@ -13,6 +14,7 @@ impl Node {
         opened: link::Link,
         closing: watch::Sender<Option<CloseReason>>,
         mut released: watch::Receiver<bool>,
+        mut superseded: watch::Receiver<bool>,
         changed: watch::Sender<Option<ChangeHint>>,
         mut authority: watch::Receiver<u64>,
     ) -> Result<CloseReason, Failure> {
@@ -206,7 +208,28 @@ impl Node {
                 }
                 std::future::pending::<()>().await
             };
-            tokio::pin!(receive, send, health, close_once_drained);
+            let close_once_superseded = async {
+                if superseded.wait_for(|superseded| *superseded).await.is_ok() {
+                    let dialed_this_link = !direction;
+                    if dialed_this_link {
+                        if let Err(error) = channels.finish_reconciles(SUPERSEDED_LINK_DRAIN).await
+                        {
+                            tracing::debug!(%error, "a superseded link closes before its reconcile finished");
+                        }
+                    } else {
+                        rocky_platform::time::sleep(SUPERSEDED_LINK_DRAIN).await;
+                    }
+                    return CloseReason::Duplicate;
+                }
+                std::future::pending::<CloseReason>().await
+            };
+            tokio::pin!(
+                receive,
+                send,
+                health,
+                close_once_drained,
+                close_once_superseded
+            );
             tokio::select! {
                 biased;
                 _ = authority.changed() => Exit::Close(CloseReason::Authority),
@@ -214,6 +237,7 @@ impl Node {
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => Exit::Close(CloseReason::Detached),
                 reason = close.wait_for(|reason| reason.is_some()) => Exit::Close((*reason?).ok_or("link close reason")?),
                 () = &mut close_once_drained => Exit::Close(CloseReason::Detached),
+                reason = &mut close_once_superseded => Exit::Close(reason),
                 result = &mut receive => Exit::Finished(result),
                 result = &mut send => Exit::Finished(result),
             }

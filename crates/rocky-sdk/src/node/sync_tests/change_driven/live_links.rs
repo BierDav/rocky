@@ -1238,6 +1238,33 @@ async fn a_link_that_loses_a_crossed_dial_closes_when_its_reconcile_outlasts_the
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn removing_the_peer_closes_a_link_still_draining_a_crossed_dial() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let crossed =
+                crossed_dial_while_the_losing_link_reconciles(LowerNodeAdmits::LosingLinkFirst)
+                    .await?;
+            let lower = if crossed.lower_key
+                == PrivateKey::from_bytes(&crossed.a.vault.get("node")?).public_key()
+            {
+                &crossed.a
+            } else {
+                &crossed.b
+            };
+            lower.remove_peer(crossed.higher_key).await?;
+            until(|| crossed.losing.is_closed()).await;
+            assert!(
+                crossed.in_flight.close().await.is_err(),
+                "the reconcile outlived the link it ran on"
+            );
+            crossed.a.detach().await;
+            crossed.b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 struct EofLinks(Arc<dyn Transport>);
 impl Transport for EofLinks {
     fn request<'a>(

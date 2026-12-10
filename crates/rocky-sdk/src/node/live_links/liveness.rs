@@ -12,12 +12,15 @@ impl Node {
         &self,
         service: &Link,
         opened: link::Link,
-        closing: watch::Sender<Option<CloseReason>>,
-        mut released: watch::Receiver<bool>,
-        mut superseded: watch::Receiver<bool>,
-        changed: watch::Sender<Option<ChangeHint>>,
+        signals: LinkSignals,
         mut authority: watch::Receiver<u64>,
     ) -> Result<CloseReason, Failure> {
+        let LinkSignals {
+            closing,
+            mut released,
+            mut superseded,
+            changed,
+        } = signals;
         let peer = opened.peer;
         let channels = opened.channels.handle.clone();
         let mut close = closing.subscribe();

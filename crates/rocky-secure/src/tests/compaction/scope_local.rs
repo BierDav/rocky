@@ -136,3 +136,92 @@ async fn an_idle_finalization_pass_publishes_nothing() {
     }
     assert!(!revision.has_changed().unwrap());
 }
+
+async fn seal_base(replica: &Replica, scope: ResourceScope) -> Option<Commitment> {
+    replica
+        .checkpoint_status(scope)
+        .await
+        .unwrap()
+        .checkpoint
+        .and_then(|signed| signed.statement.seal)
+}
+
+fn own_mark(seal: &SignedSeal) -> u64 {
+    seal.statement.frontier.last().unwrap().sequence
+}
+
+async fn tags_seal_rivalled_above(lineage: &Lineage, replica: &Replica, floor: u64) -> SignedSeal {
+    for attempt in 0.. {
+        insert_tag(replica, &format!("r{attempt}")).await.unwrap();
+        let tip = replica.followed_tip().await;
+        let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
+        let seal = sign_seal(lineage, tip, frontier);
+        if lower_rival(lineage, &seal).is_some_and(|rival| own_mark(&rival) > floor) {
+            return publish_seal(lineage, replica, seal).await;
+        }
+    }
+    unreachable!()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the_winner() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let admin = open(&lineage, &dir, "admin", &keys[0]).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &admin).await;
+    insert(&admin, "a", "first").await;
+    insert_tag(&admin, "t").await.unwrap();
+    let first_seal = seal(&lineage, &admin).await;
+    let first = first_seal.id().unwrap();
+    admin.compact(lineage.domain, 0).await.unwrap();
+    let losing = tags_seal_rivalled_above(&lineage, &admin, own_mark(&first_seal)).await;
+
+    let peer = open(&lineage, &dir, "peer", &keys[1]).await;
+    crate::tests::exchange_graphs(&admin, &peer, lineage.domain).await;
+    peer.follow_bookmark(lineage.domain, "main").await.unwrap();
+    super::sync_scope(&lineage, &admin, &peer, &keys[1], items).await;
+    super::sync_scope(&lineage, &admin, &peer, &keys[1], tags).await;
+
+    admin
+        .set_retention_policy(
+            tags,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = admin.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(losing.id().unwrap()));
+    assert!(report.pruned > 0, "{report:?}");
+    assert_eq!(seal_base(&admin, items).await, Some(first));
+
+    let (winner, statements) = rival(&lineage, &losing);
+    let winner_id = winner.id().unwrap();
+    admin.receive_tip_statements(&statements).await.unwrap();
+    peer.receive_tip_statements(&statements).await.unwrap();
+    peer.compact(lineage.domain, 0).await.unwrap();
+    let listed = list_checkpoints(&lineage, &peer).await;
+    admin.receive_tip_statements(&listed).await.unwrap();
+    import_checkpoint(&lineage, &peer, &admin, &keys[0], tags).await;
+    super::sync_scope(&lineage, &peer, &admin, &keys[0], tags).await;
+    admin.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    assert_eq!(seal_base(&admin, tags).await, Some(winner_id));
+    assert_eq!(seal_base(&admin, items).await, Some(first));
+
+    admin.finalize_path(lineage.domain).await.unwrap();
+    let status = admin.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(
+        (status.finalized, status.waiting),
+        (Some(winner_id), None),
+        "own tags frames pruned under the losing seal still fill their positions"
+    );
+    insert_tag(&admin, "after").await.unwrap();
+    insert(&admin, "b", "after").await;
+    assert_eq!(admin.blockers().await.unwrap(), Vec::new());
+    admin.audit(items).await.unwrap();
+    admin.audit(tags).await.unwrap();
+}

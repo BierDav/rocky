@@ -68,18 +68,6 @@ impl<A: RowApplication> Inner<A> {
     }
 
     async fn prefix(&self, scope: i64, position: &ReplayPosition) -> Result<Vec<BaseMark>, Error> {
-        let prefix = self.prefix_unbounded(scope, position).await?;
-        if prefix.len() > rocky_core::replay::MAX_OUTCOME_MEMBERS {
-            return Err(denied("outcome prefix quota"));
-        }
-        Ok(prefix)
-    }
-
-    async fn prefix_unbounded(
-        &self,
-        scope: i64,
-        position: &ReplayPosition,
-    ) -> Result<Vec<BaseMark>, Error> {
         let rows = collect_rows(
             self.conn
                 .query(
@@ -167,7 +155,7 @@ impl<A: RowApplication> Inner<A> {
             let Some([SqlValue::Blob(scope)]) = rows.first().map(Vec::as_slice) else {
                 return Err(Error::Corrupt("replayed scope".into()));
             };
-            prefixes.push((scope.clone(), self.prefix_unbounded(*id, position).await?));
+            prefixes.push((scope.clone(), self.prefix(*id, position).await?));
         }
         if prefixes.is_empty() {
             return Ok(None);
@@ -493,7 +481,7 @@ impl<A: RowApplication> Inner<A> {
         scope: i64,
         order: (i64, Stamp),
     ) -> Result<Vec<BaseMark>, Error> {
-        self.prefix_unbounded(
+        self.prefix(
             scope,
             &ReplayPosition {
                 order,

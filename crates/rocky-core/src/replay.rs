@@ -120,10 +120,9 @@ impl OutcomeRecord {
             return Err("outcome members");
         }
         if self.replayed.iter().any(|(_, prefix)| {
-            prefix.len() > MAX_OUTCOME_MEMBERS
-                || prefix
-                    .windows(2)
-                    .any(|pair| pair[0].author >= pair[1].author)
+            prefix
+                .windows(2)
+                .any(|pair| pair[0].author >= pair[1].author)
         }) {
             return Err("outcome prefix");
         }

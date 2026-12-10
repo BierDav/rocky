@@ -1070,7 +1070,7 @@ async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result
     a.automatic.store(false, Ordering::SeqCst);
     b.automatic.store(false, Ordering::SeqCst);
     let start_tip = higher.replica.followed_tip().await;
-    let batch = crate::sealing::DEFAULT_TRANSACTIONS.get() as u8;
+    let batch = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8;
     for handle in 0..batch {
         add(higher, handle).await?;
     }
@@ -1429,7 +1429,7 @@ async fn seal_while_the_registry_waits_on_a_key() -> Result<(), Failure> {
         "the rank is read only while the node has a link"
     );
     let start_tip = owner.replica.followed_tip().await;
-    for handle in 0..crate::sealing::DEFAULT_TRANSACTIONS.get() as u8 {
+    for handle in 0..crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8 {
         add(&owner, handle).await?;
     }
     owner.registry_awaits_key.store(true, Ordering::SeqCst);
@@ -2035,7 +2035,7 @@ async fn routine_sealing_follows_its_configuration() -> Result<(), Failure> {
     );
 
     let start = manual.replica.followed_tip().await;
-    for handle in 0..crate::sealing::DEFAULT_TRANSACTIONS.get() as u8 {
+    for handle in 0..crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as u8 {
         add(&manual, handle).await?;
     }
     assert!(manual.seal_routinely().await.is_none());
@@ -2044,11 +2044,17 @@ async fn routine_sealing_follows_its_configuration() -> Result<(), Failure> {
         start,
         "a manual admin never seals routinely"
     );
-    manual.seal_followed(manual.domain().scope).await?;
+    assert!(manual.seal_written().await?);
+    let sealed = manual.replica.followed_tip().await;
     assert_ne!(
-        manual.replica.followed_tip().await,
-        start,
+        sealed, start,
         "a manual admin still seals when the application asks"
+    );
+    assert!(!manual.seal_written().await?);
+    assert_eq!(
+        manual.replica.followed_tip().await,
+        sealed,
+        "asking again with nothing written signs no empty seal"
     );
     counted.detach().await;
     manual.detach().await;

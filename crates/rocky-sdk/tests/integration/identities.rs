@@ -304,7 +304,10 @@ async fn one_root_phrase_restores_the_owner_and_no_identity_key_is_persisted() -
     )?;
     opened.database.close().await?;
     let opened = config.open().await?;
-    assert_eq!(outcome(opened.seal()).await?.0, "ok");
+    assert!(
+        opened.seal().await?,
+        "a reopened device signs a seal without a stored identity secret"
+    );
     opened.close().await?;
     no_identity_secret(
         &path,
@@ -497,7 +500,10 @@ async fn an_application_root_signer_creates_with_the_owner_key_it_is_given() -> 
     no_identity_secret(&path, &[identity_secret(&identity)])?;
     opened.close().await?;
     let opened = config.open().await?;
-    assert_eq!(outcome(opened.seal()).await?.0, "ok");
+    assert!(
+        opened.seal().await?,
+        "a reopened device signs a seal without a stored identity secret"
+    );
     opened.close().await?;
     Ok(())
 }

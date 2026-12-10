@@ -1052,6 +1052,192 @@ async fn a_sync_whose_link_loses_a_crossed_dial_continues_on_the_winning_link()
         .await
 }
 
+struct CrossedDial {
+    _root: tempfile::TempDir,
+    a: Arc<Node>,
+    b: Arc<Node>,
+    low_service: Arc<Link>,
+    high_service: Arc<Link>,
+    lower_key: PublicKey,
+    higher_key: PublicKey,
+    losing: link::channels::Handle,
+    in_flight: link::channels::Reconcile,
+}
+
+#[derive(Clone, Copy)]
+enum LowerNodeAdmits {
+    LosingLinkFirst,
+    WinningLinkFirst,
+}
+
+async fn crossed_dial_while_the_losing_link_reconciles(
+    order: LowerNodeAdmits,
+) -> Result<CrossedDial, Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+    let b = enrolled(
+        &root.path().join("b"),
+        &hub,
+        "b",
+        Some((&a, crate::Access::Read)),
+    )
+    .await?;
+    targets(&a, std::slice::from_ref(&b)).await?;
+    targets(&b, std::slice::from_ref(&a)).await?;
+    let ka = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+    let kb = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+    let (lower, higher, lower_key, higher_key, higher_address) = if ka < kb {
+        (&a, &b, ka, kb, "memory:b")
+    } else {
+        (&b, &a, kb, ka, "memory:a")
+    };
+    let low_service = lower.current().ok_or("service")?;
+    let high_service = higher.current().ok_or("service")?;
+    let gates = match order {
+        LowerNodeAdmits::LosingLinkFirst => None,
+        LowerNodeAdmits::WinningLinkFirst => {
+            let (low_gate, high_gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            *low_service.live.inbound_admission_gate.lock().unwrap() = Some(low_gate.clone());
+            *high_service.live.inbound_admission_gate.lock().unwrap() = Some(high_gate.clone());
+            Some((low_gate, high_gate))
+        }
+    };
+    let high_contact = higher.settings.lock().await.peers[&lower_key].clone();
+    let losing = higher
+        .request_link(&*high_service.transport, lower_key, &high_contact, false)
+        .await?;
+    let in_flight = losing.begin_reconcile().await?;
+    let crossing = low_service
+        .transport
+        .connect(higher_address, Protocol::Link, None)
+        .await?;
+    let low_settings = lower.settings.lock().await.clone();
+    lower
+        .admit_link(
+            low_service.clone(),
+            crossing,
+            Some(higher_key),
+            low_settings,
+            None,
+        )
+        .await?;
+    if let Some((low_gate, high_gate)) = gates {
+        assert_eq!(
+            low_service.live.dialed(higher_key),
+            Some(true),
+            "the lower node admitted its own dial before the higher node's"
+        );
+        low_gate.add_permits(1);
+        high_gate.add_permits(1);
+    }
+    until(|| {
+        high_service.live.dialed(lower_key) == Some(false)
+            && low_service.live.dialed(higher_key) == Some(true)
+    })
+    .await;
+    Ok(CrossedDial {
+        _root: root,
+        a,
+        b,
+        low_service,
+        high_service,
+        lower_key,
+        higher_key,
+        losing,
+        in_flight,
+    })
+}
+
+async fn the_losing_link_finishes_its_reconcile_before_it_closes(
+    order: LowerNodeAdmits,
+) -> Result<(), Failure> {
+    let crossed = crossed_dial_while_the_losing_link_reconciles(order).await?;
+    let longer_than_a_link_read_timeout = Duration::from_secs(30);
+    tokio::time::advance(longer_than_a_link_read_timeout).await;
+    assert!(
+        !crossed.losing.is_closed(),
+        "the crossed dial closed a link while its reconcile was in flight"
+    );
+    crossed.in_flight.close().await.map_err(|error| {
+        format!("the reconcile in flight on the losing link did not finish: {error}")
+    })?;
+    until(|| crossed.losing.is_closed()).await;
+    assert_eq!(
+        (
+            crossed.low_service.live.len(),
+            crossed.high_service.live.len()
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        crossed.high_service.live.dialed(crossed.lower_key),
+        Some(false)
+    );
+    assert_eq!(
+        crossed.low_service.live.dialed(crossed.higher_key),
+        Some(true)
+    );
+    let winning = crossed
+        .high_service
+        .live
+        .handle(crossed.lower_key)
+        .ok_or("the winning link is not usable after the losing link closed")?;
+    winning.begin_reconcile().await?.close().await?;
+    crossed.a.detach().await;
+    crossed.b.detach().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_loses_a_crossed_dial_finishes_its_reconcile_before_it_closes()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(the_losing_link_finishes_its_reconcile_before_it_closes(
+            LowerNodeAdmits::LosingLinkFirst,
+        ))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crossed_link_the_lower_node_admits_second_finishes_its_reconcile_before_it_closes()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(the_losing_link_finishes_its_reconcile_before_it_closes(
+            LowerNodeAdmits::WinningLinkFirst,
+        ))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_loses_a_crossed_dial_closes_when_its_reconcile_outlasts_the_drain_limit()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let crossed =
+                crossed_dial_while_the_losing_link_reconciles(LowerNodeAdmits::LosingLinkFirst)
+                    .await?;
+            let limit = crate::node::live_links::SUPERSEDED_LINK_DRAIN;
+            let just_inside_the_limit = Duration::from_secs(1);
+            tokio::time::advance(limit - just_inside_the_limit).await;
+            assert!(
+                !crossed.losing.is_closed(),
+                "the superseded link closed before its drain limit"
+            );
+            tokio::time::advance(just_inside_the_limit * 2).await;
+            until(|| crossed.losing.is_closed()).await;
+            assert_eq!(
+                crossed.high_service.live.dialed(crossed.lower_key),
+                Some(false)
+            );
+            drop(crossed.in_flight);
+            crossed.a.detach().await;
+            crossed.b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 struct EofLinks(Arc<dyn Transport>);
 impl Transport for EofLinks {
     fn request<'a>(
@@ -2288,6 +2474,8 @@ async fn a_stalled_peer_does_not_hold_publication_to_another() -> Result<(), Fai
             for node in [&b, &c] {
                 targets(node, std::slice::from_ref(&a)).await?;
             }
+            let b_and_c_reach_each_other_only_through_a = true;
+            hub.set_down("b", "c", b_and_c_reach_each_other_only_through_a);
             for node in [&a, &b, &c] {
                 start(node, true).await?;
             }

@@ -598,6 +598,16 @@ Members do not yet compact on their own to recover. An admin device must seal
 and publish a newer checkpoint, and a member frees space only once it installs
 that checkpoint or compacts; until then, its writes keep failing.
 
+An admin device seals on its own once 128 replayed transactions wait unsealed
+or its history reaches a quarter of the limit. Each live-linked admin with a
+lower node key adds 32 transactions to that count, so linked admins take turns;
+admins that cannot reach each other seal at once and fork the history.
+`Configuration::routine_sealing` sets the count with `RoutineSealing::After`,
+or turns routine seals off with `RoutineSealing::Manual` so the application
+seals with `Database::seal`, for example only on the device holding its leader
+lease. A manual device still seals to relieve a full history as the only device
+and to cover writes from an earlier key epoch.
+
 Design schemas and write loops accordingly:
 
 - **Avoid high-frequency ephemeral telemetry in `Table::replayed`:** periodic

@@ -858,7 +858,7 @@ async fn a_crash_after_the_switch_and_a_same_schema_advance_reopens_on_the_targe
     let b = reopen(&b_dir, &noted(), network("b")).await?;
     b.sync().await.expect("sync");
     assert_eq!(tip(&b).await, target.0);
-    snap::ok(a.database.seal()).await;
+    snap::ok(a.database.seal_status()).await;
     let advanced_with_the_same_schema = tip(&a).await;
     assert_ne!(advanced_with_the_same_schema, target.0);
     b.sync().await.expect("sync");
@@ -1216,7 +1216,7 @@ async fn a_compacted_node_publishes_a_migration_adding_a_field() -> Result<(), F
     let a = Device::create(&directory, None).await?;
     a.add(1, "cherries").await;
     a.add(2, "apples").await;
-    snap::ok(a.database.seal()).await;
+    snap::ok(a.database.seal_status()).await;
     snap::ok(a.database.compact(0)).await;
     a.close().await;
     let a = reopen(&directory, &required_position(), None).await?;

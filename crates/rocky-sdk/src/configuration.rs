@@ -17,6 +17,7 @@ pub struct Configuration {
     pub(crate) network: Option<Network>,
     pub(crate) sync: SyncMode,
     pub(crate) admin_stale_after: std::time::Duration,
+    pub(crate) routine_sealing: crate::RoutineSealing,
 }
 impl Configuration {
     /// A database in `directory` with the application's schema, syncing `Live` and with no network
@@ -39,6 +40,7 @@ impl Configuration {
             network: None,
             sync: SyncMode::Live,
             admin_stale_after: crate::status::ADMIN_STALE_AFTER,
+            routine_sealing: crate::RoutineSealing::default(),
         }
     }
     /// Keeps this device's keys in `store` instead of files under `directory/secrets`.
@@ -77,6 +79,13 @@ impl Configuration {
         }
         self.admin_stale_after = after;
         Ok(self)
+    }
+    /// When this device seals on its own while it is an admin; `RoutineSealing::Manual` leaves
+    /// routine seals to the application, such as the holder of its leader lease.
+    #[must_use]
+    pub fn routine_sealing(mut self, sealing: crate::RoutineSealing) -> Self {
+        self.routine_sealing = sealing;
+        self
     }
     /// Creates a new database owned by a new root key and returns both keys once; Rocky never
     /// stores them.

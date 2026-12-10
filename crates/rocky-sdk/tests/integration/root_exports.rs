@@ -8,8 +8,8 @@ use rocky_sdk::{
     DropReason, DroppedTransaction, Error, ErrorKind, ForeignKey, IdentityKey, IdentityProvider,
     Index, Invitation, Invite, JoinError, Limit, MigrationStep, Network, Partition, PendingLink,
     Person, PersonId, RefusedChange, Removal, Right, Role, RoleInUse, RolloutImpact, RootKey,
-    RowIdentity, Schema, SchemaBuilder, SchemaError, ServiceError, SyncMode, SyncReport,
-    TRANSACTION_TIMEOUT, Table, TableChange, TableEvents, Timestamp, Transaction,
+    RoutineSealing, RowIdentity, Schema, SchemaBuilder, SchemaError, ServiceError, SyncMode,
+    SyncReport, TRANSACTION_TIMEOUT, Table, TableChange, TableEvents, Timestamp, Transaction,
     TransactionOutcome, TransactionToken, Unsupported,
 };
 

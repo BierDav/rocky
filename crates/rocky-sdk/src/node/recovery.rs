@@ -6,8 +6,9 @@ const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
 const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
 
-fn routine_seal_thresholds(rank: u64, hard_bytes: u64) -> (u64, u64) {
-    let transactions = rocky_secure::ROUTINE_SEAL_TRANSACTIONS
+fn routine_seal_thresholds(base: std::num::NonZeroU64, rank: u64, hard_bytes: u64) -> (u64, u64) {
+    let transactions = base
+        .get()
         .saturating_add(rank.saturating_mul(ROUTINE_SEAL_STAGGER_TRANSACTIONS));
     let base_bytes = hard_bytes / 4;
     let bytes = base_bytes.saturating_add(
@@ -217,31 +218,9 @@ impl Node {
         let scope = self.domain().scope;
         let sealed = async {
             let observed = self.replica.followed_tip().await;
-            let own = Settings::node_key(&self.vault)?.public_key();
-            let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
-            let transactions = self.replica.unsealed_replayed_transactions().await?;
-            let retained = self.replica.retained_bytes().await?;
-            let crosses = |rank| {
-                let (tx_threshold, byte_threshold) = routine_seal_thresholds(rank, hard_bytes);
-                (
-                    transactions >= tx_threshold,
-                    byte_threshold > 0 && retained >= byte_threshold,
-                )
-            };
-            let routine_due = match crosses(0) {
-                (false, false) => false,
-                _ => match crosses(self.live_lower_admins(own).await) {
-                    (true, _) => true,
-                    (false, bytes) => {
-                        bytes
-                            && self
-                                .replica
-                                .tip_observation(scope)
-                                .await?
-                                .operations_since_seal
-                                > 0
-                    }
-                },
+            let routine_due = match self.routine_sealing {
+                crate::RoutineSealing::Manual => false,
+                crate::RoutineSealing::After(base) => self.routine_seal_due(base).await?,
             };
             let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
@@ -270,6 +249,35 @@ impl Node {
                     error: (error.to_string()).to_owned(),
                 });
             Some(crate::SealSkip::Failed(error.to_string()))
+        })
+    }
+    async fn routine_seal_due(&self, base: std::num::NonZeroU64) -> Result<bool, Failure> {
+        let scope = self.domain().scope;
+        let own = Settings::node_key(&self.vault)?.public_key();
+        let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
+        let transactions = self.replica.unsealed_replayed_transactions().await?;
+        let retained = self.replica.retained_bytes().await?;
+        let crosses = |rank| {
+            let (tx_threshold, byte_threshold) = routine_seal_thresholds(base, rank, hard_bytes);
+            (
+                transactions >= tx_threshold,
+                byte_threshold > 0 && retained >= byte_threshold,
+            )
+        };
+        Ok(match crosses(0) {
+            (false, false) => false,
+            _ => match crosses(self.live_lower_admins(own).await) {
+                (true, _) => true,
+                (false, bytes) => {
+                    bytes
+                        && self
+                            .replica
+                            .tip_observation(scope)
+                            .await?
+                            .operations_since_seal
+                            > 0
+                }
+            },
         })
     }
     pub(super) fn seal_skipped(&self, reason: Option<crate::SealSkip>) {
@@ -396,12 +404,16 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::routine_seal_thresholds;
+    use crate::RoutineSealing;
 
     #[test]
     fn every_live_admin_rank_seals_at_its_own_transaction_and_byte_threshold() {
         let hard_bytes = rocky_secure::RetentionLimits::default().hard_bytes as u64;
+        let RoutineSealing::After(base) = RoutineSealing::default() else {
+            panic!("routine sealing is on by default");
+        };
         let thresholds: Vec<_> = (0..1024)
-            .map(|rank| routine_seal_thresholds(rank, hard_bytes))
+            .map(|rank| routine_seal_thresholds(base, rank, hard_bytes))
             .collect();
         for pair in thresholds.windows(2) {
             assert!(

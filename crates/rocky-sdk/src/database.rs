@@ -89,6 +89,7 @@ struct Setup {
     confirmation: Option<String>,
     sync: crate::SyncMode,
     admin_stale_after: std::time::Duration,
+    routine_sealing: crate::RoutineSealing,
     #[cfg(test)]
     expose: Option<std::sync::mpsc::Sender<std::sync::Weak<Node>>>,
 }
@@ -387,6 +388,7 @@ impl Database {
             confirmation,
             sync: configuration.sync,
             admin_stale_after: configuration.admin_stale_after,
+            routine_sealing: configuration.routine_sealing,
             #[cfg(test)]
             expose: None,
         };
@@ -1386,7 +1388,8 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     );
     let node = node
         .with_signer(signer)
-        .with_admin_stale_after(setup.admin_stale_after);
+        .with_admin_stale_after(setup.admin_stale_after)
+        .with_routine_sealing(setup.routine_sealing);
     let node = Arc::new(match &setup.schema {
         Some(schema) => node.with_declared(schema.clone()),
         None => node,

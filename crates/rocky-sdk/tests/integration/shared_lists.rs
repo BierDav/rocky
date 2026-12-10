@@ -197,7 +197,7 @@ async fn checkpoint_writer(
             "INSERT INTO lists(id,title) VALUES(?,'Base list')",
         )
         .await?;
-    snap::value(issuer.database.seal()).await?;
+    snap::value(issuer.database.seal_status()).await?;
     snap::value(issuer.database.compact(0)).await?;
     let invite = issuer
         .database
@@ -255,7 +255,7 @@ async fn an_unused_own_partition_prepared_before_a_seal_remains_creatable() -> R
     )?;
     writer.sync_now().await?;
     let prepared = snap::value(writer.database.next_partition("lists")).await?;
-    snap::value(issuer.database.seal()).await?;
+    snap::value(issuer.database.seal_status()).await?;
     snap::value(issuer.database.compact(0)).await?;
     writer.sync_now().await?;
     let status = snap::value(writer.database.status()).await?;
@@ -542,7 +542,7 @@ async fn a_joined_writer_uses_its_node_number_and_activity_shows_the_list_arrivi
             "INSERT INTO lists(id,title) VALUES(?,'Groceries')",
         )
         .await?;
-    snap::value(issuer.database.seal()).await?;
+    snap::value(issuer.database.seal_status()).await?;
     snap::value(issuer.database.compact(0)).await?;
     writer.sync_now().await?;
     writer
@@ -686,7 +686,7 @@ async fn compacting_releases_a_shared_lists_history_under_its_collections_policy
         writer.column(&titles).await?,
         [json!("Flour"), json!("Milk")]
     );
-    snap::value(issuer.database.seal()).await?;
+    snap::value(issuer.database.seal_status()).await?;
     let compacted = snap::value(issuer.database.compact(0)).await?;
     assert!(
         compacted["pruned"].as_u64() >= Some(4),
@@ -729,7 +729,7 @@ async fn an_issuer_migrates_its_lists_after_compacting() -> Result<(), Failure> 
             )
             .await?;
     }
-    snap::value(issuer.database.seal()).await?;
+    snap::value(issuer.database.seal_status()).await?;
     snap::value(issuer.database.compact(0)).await?;
     issuer.database.close().await?;
 

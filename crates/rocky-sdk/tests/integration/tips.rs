@@ -36,7 +36,7 @@ async fn a_continue_seal_moves_the_bookmark_and_keeps_every_row() -> Result<(), 
     );
     assert_eq!(written["evidence_releasable"], Value::Null);
 
-    let sealed = snap::ok(a.database.seal()).await;
+    let sealed = snap::ok(a.database.seal_status()).await;
     assert_ne!(sealed["tip"], genesis);
     assert_eq!(sealed["bookmark"], "main");
     assert_eq!(sealed["operations_since_seal"], 0);
@@ -76,9 +76,9 @@ async fn compact_keeps_the_requested_seals_and_every_row_across_reopen() -> Resu
     a.add(1, "milk").await;
     let eggs = a.add(2, "eggs").await;
     a.set(3, &eggs, "completed", json!(true)).await;
-    let first = snap::ok(a.database.seal()).await["tip"].clone();
+    let first = snap::ok(a.database.seal_status()).await["tip"].clone();
     a.add(4, "bread").await;
-    let second = snap::ok(a.database.seal()).await["tip"].clone();
+    let second = snap::ok(a.database.seal_status()).await["tip"].clone();
 
     assert_eq!(
         snap::ok(a.database.compaction()).await["compacted"],
@@ -161,13 +161,13 @@ async fn only_trusted_devices_and_issuers_seal() -> Result<(), Failure> {
     )
     .await?;
     introduce(&a, &b).await;
-    let sealed = snap::ok(a.database.seal()).await;
+    let sealed = snap::ok(a.database.seal_status()).await;
     b.sync().await.expect("sync");
     assert_eq!(
         snap::ok(b.database.tip_status()).await["tip"],
         sealed["tip"]
     );
-    let refused = message(snap::observe(b.database.seal()).await.unwrap_err());
+    let refused = message(snap::observe(b.database.seal_status()).await.unwrap_err());
     assert!(
         refused.contains("only an admin or an issuer"),
         "a writer never seals: {refused}"
@@ -183,7 +183,7 @@ async fn only_trusted_devices_and_issuers_seal() -> Result<(), Failure> {
     introduce(&a, &issuer).await;
     issuer.sync().await.expect("issuer sync");
     issuer.add(1, "issued").await;
-    let resealed = snap::ok(issuer.database.seal()).await;
+    let resealed = snap::ok(issuer.database.seal_status()).await;
     assert_ne!(
         resealed["tip"], sealed["tip"],
         "an issuer seals and moves main forward"
@@ -213,7 +213,7 @@ async fn status_reports_the_rebootstrap_a_member_promoted_after_a_seal_waits_on(
     )
     .await?;
     introduce(&a, &member).await;
-    snap::ok(a.database.seal()).await;
+    snap::ok(a.database.seal_status()).await;
     member.sync().await.expect("sync");
     let promoted = Device::join(
         &root.path().join("promoted"),
@@ -285,7 +285,7 @@ mod trusted {
             devices.push(device);
         }
         owner.add(1, "before").await;
-        snap::ok(owner.database.seal()).await;
+        snap::ok(owner.database.seal_status()).await;
         let all: Vec<&Device> = std::iter::once(&owner).chain(&devices).collect();
         settle(&all).await;
         for device in &devices {
@@ -345,7 +345,7 @@ mod trusted {
         ))
         .await;
         settle(&[owner, t]).await;
-        snap::observe(t.database.seal())
+        snap::observe(t.database.seal_status())
             .await
             .expect_err("the revoked trusted node learned it and seals nothing more");
         let status = snap::ok(t.database.status()).await;
@@ -399,7 +399,7 @@ mod races {
             joined.push(device);
         }
         owner.add(1, "before").await;
-        snap::ok(owner.database.seal()).await;
+        snap::ok(owner.database.seal_status()).await;
         let mut joined = joined.into_iter();
         let (t0, t1, member) = (
             joined.next().ok_or("t0")?,
@@ -494,7 +494,7 @@ mod races {
         let house = household().await?;
         let (owner, member) = (&house.owner, &house.member);
         owner.add(2, "sealed by the creator").await;
-        let sealed = snap::ok(owner.database.seal()).await["tip"].clone();
+        let sealed = snap::ok(owner.database.seal_status()).await["tip"].clone();
         let titles = ["before", "sealed by the creator"];
         settle_on(&house.all(), &sealed, &titles).await;
 
@@ -527,7 +527,7 @@ mod races {
         assert_eq!(ended["code"], "removed", "{ended}");
         t0.add(3, "after").await;
         settle(&rest).await;
-        let next = snap::ok(t1.database.seal()).await["tip"].clone();
+        let next = snap::ok(t1.database.seal_status()).await["tip"].clone();
         assert_ne!(
             next, followed,
             "main keeps moving through the other trusted node"
@@ -546,7 +546,7 @@ mod races {
         let (owner, member) = (&house.owner, &house.member);
         let (t0, t1) = (&house.trusted[0], &house.trusted[1]);
         isolate_t0(&house.hub, true);
-        let late = snap::ok(owner.database.seal()).await["tip"].clone();
+        let late = snap::ok(owner.database.seal_status()).await["tip"].clone();
         settle(&[owner, t1, member]).await;
         assert!(!seal_by_id(&snap::ok(t1.database.inspect_tips()).await, &late).is_null());
         let creator = snap::ok(snap::device(&owner.database)).await["principal"].clone();

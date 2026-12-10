@@ -414,7 +414,7 @@ impl Device {
         self.database.close().await.expect("close");
     }
     pub async fn seal_and_compact(&self) -> Value {
-        self.database.seal().await.expect("seal");
+        self.database.seal_status().await.expect("seal");
         serde_json::to_value(self.database.compact(0).await.expect("compact")).expect("report")
     }
 }

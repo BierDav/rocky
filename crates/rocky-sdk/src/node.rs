@@ -327,6 +327,7 @@ pub(crate) struct Node {
     mesh: std::sync::Mutex<BTreeMap<PublicKey, health::Held>>,
     admin_watch: std::sync::Mutex<health::AdminWatch>,
     admin_stale_after: u64,
+    routine_sealing: crate::RoutineSealing,
     tip_chain: Arc<tokio::sync::Mutex<()>>,
     seal_skipped: std::sync::Mutex<Option<crate::Alert>>,
     history_near_limit: std::sync::Mutex<Option<crate::Alert>>,
@@ -406,6 +407,7 @@ impl Node {
             mesh_revision: watch::channel(0).0,
             admin_watch: Default::default(),
             admin_stale_after: crate::status::ADMIN_STALE_AFTER.as_secs(),
+            routine_sealing: crate::RoutineSealing::default(),
             seal_skipped: Default::default(),
             history_near_limit: Default::default(),
             tip_chain: Default::default(),
@@ -487,6 +489,10 @@ impl Node {
     }
     pub(crate) fn with_admin_stale_after(mut self, after: std::time::Duration) -> Self {
         self.admin_stale_after = after.as_secs();
+        self
+    }
+    pub(crate) fn with_routine_sealing(mut self, sealing: crate::RoutineSealing) -> Self {
+        self.routine_sealing = sealing;
         self
     }
     pub(crate) fn with_signer(

@@ -389,7 +389,7 @@ async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bou
                 .set_retention_policy(scope, policy.clone())
                 .await?;
             worker.replica.set_retention_policy(scope, policy).await?;
-            let batch = rocky_secure::ROUTINE_SEAL_TRANSACTIONS as i64;
+            let batch = crate::sealing::DEFAULT_TRANSACTIONS.get() as i64;
             let rounds = 3_i64;
             let mut peak_before_compaction = 0_u64;
             for round in 0..rounds {
@@ -455,7 +455,7 @@ async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
             promote(&a, &key, &admin).await?;
             joined(&admin, &a).await?;
             let domain = a.domain().scope;
-            for handle in 1..=rocky_secure::ROUTINE_SEAL_TRANSACTIONS as i64 {
+            for handle in 1..=crate::sealing::DEFAULT_TRANSACTIONS.get() as i64 {
                 add_numbered(&admin, handle).await?;
             }
             let (peer, contact) = contact_of(&admin, &a).await?;

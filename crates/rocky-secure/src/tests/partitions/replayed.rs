@@ -589,3 +589,72 @@ async fn a_record_replayed_after_another_seal_is_not_compared_for_divergence() {
         Some(TransactionOutcome::Applied { sealed: false })
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_transaction_after_more_authors_than_a_record_has_members_still_commits_and_records() {
+    let root = rocky_platform::fs::Scratch::new().await;
+    let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
+    let w = PrivateKey::new();
+    let writer = f
+        .open(
+            &root.path().join("w.sqlite"),
+            w.clone(),
+            f.grant(None, &all()),
+        )
+        .await;
+    let reader = f
+        .open(
+            &root.path().join("r.sqlite"),
+            PrivateKey::new(),
+            f.grant(None, &all()),
+        )
+        .await;
+    for replica in [&writer, &reader] {
+        f.key(replica, "A", [1; 32]).await;
+        f.key(replica, "B", [2; 32]).await;
+    }
+    let authors = rocky_core::replay::MAX_OUTCOME_MEMBERS + 1;
+    for index in 0..authors {
+        let other = f
+            .open(
+                &root.path().join(format!("{index}.sqlite")),
+                PrivateKey::new(),
+                f.grant(Some(&["A"]), &all()),
+            )
+            .await;
+        f.key(&other, "A", [1; 32]).await;
+        let key = format!("other-{index}");
+        for frame in insert(&f, &other, &["A"], &[("A", &key, 1)], 1).await {
+            for replica in [&writer, &reader] {
+                assert_eq!(
+                    replica.receive(frame.clone()).await.unwrap(),
+                    ReceiveStatus::Applied
+                );
+            }
+        }
+    }
+    let both = insert(&f, &writer, &["A", "B"], &[("A", "a", 1), ("B", "b", 1)], 2).await;
+    let published = records(&f, &writer, &w, "A").await;
+    assert_eq!(
+        published.len(),
+        1,
+        "the writer records its transaction even though A's prefix names {authors} authors"
+    );
+    for status in reader
+        .receive_all(both.into_iter().chain(published).collect())
+        .await
+    {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    lose_outcome_records(&writer).await;
+    writer
+        .publish_missing_outcomes()
+        .await
+        .expect("a seal's outcome step publishes records past the member bound");
+    assert_eq!(
+        records(&f, &writer, &w, "A").await.len(),
+        2,
+        "the backfill publishes a record again"
+    );
+    assert_eq!(keys(&f, &reader, &["A", "B"]).await.len(), authors + 2);
+}

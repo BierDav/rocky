@@ -205,8 +205,6 @@ fn reason_name(reason: DropReason) -> &'static str {
     }
 }
 
-pub const ROUTINE_SEAL_TRANSACTIONS: u64 = 128;
-
 pub(crate) const SEAL_SNAPSHOTS: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

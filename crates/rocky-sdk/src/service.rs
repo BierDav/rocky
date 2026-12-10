@@ -252,6 +252,13 @@ impl Database {
     pub async fn sync_now(&self) -> Result<SyncReport, crate::Error> {
         self.send(Request::Sync).await
     }
+    /// Seals what this admin or issuer device wrote or received since the last seal so replicas can
+    /// compact, returning `false` when nothing waited and publishing on the next sync when offline.
+    /// A device that may not seal, or whose history another seal moved meanwhile, is `Rejected`,
+    /// and retrying is safe.
+    pub async fn seal(&self) -> Result<bool, crate::Error> {
+        self.send(Request::Seal).await
+    }
     /// Allows a later sync to try the exact checkpoint an `UnlistedCheckpoint` blocker names; it is
     /// still verified and rechecked before install, and the approval lasts until it is installed or the database closes.
     pub async fn approve_checkpoint(

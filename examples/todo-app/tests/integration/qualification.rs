@@ -34,7 +34,7 @@ async fn converged(
 }
 
 async fn seal(world: &World) -> Result<String, Failure> {
-    let tip = world.admin().database().seal().await?.tip;
+    let tip = world.admin().database().seal_status().await?.tip;
     world.sync().await?;
     for device in &world.devices {
         assert_eq!(device.database().tip_status().await?.tip, tip);
@@ -316,7 +316,7 @@ async fn the_open_tip_grows_while_no_owner_is_online_and_converges() -> Result<(
 const WRITES_APART_PER_ROUND: usize = 16;
 
 fn rocky_secure_routine() -> usize {
-    rocky_secure::ROUTINE_SEAL_TRANSACTIONS as usize
+    rocky_sdk::RoutineSealing::DEFAULT_TRANSACTIONS.get() as usize
 }
 
 const CHILD: &str = "TODO_QUALIFICATION_CHILD";

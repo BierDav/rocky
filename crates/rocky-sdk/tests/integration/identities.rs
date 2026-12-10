@@ -304,7 +304,10 @@ async fn one_root_phrase_restores_the_owner_and_no_identity_key_is_persisted() -
     )?;
     opened.database.close().await?;
     let opened = config.open().await?;
-    assert_eq!(outcome(opened.seal()).await?.0, "ok");
+    assert!(
+        opened.seal().await?,
+        "a reopened device signs a seal without a stored identity secret"
+    );
     opened.close().await?;
     no_identity_secret(
         &path,
@@ -497,7 +500,10 @@ async fn an_application_root_signer_creates_with_the_owner_key_it_is_given() -> 
     no_identity_secret(&path, &[identity_secret(&identity)])?;
     opened.close().await?;
     let opened = config.open().await?;
-    assert_eq!(outcome(opened.seal()).await?.0, "ok");
+    assert!(
+        opened.seal().await?,
+        "a reopened device signs a seal without a stored identity secret"
+    );
     opened.close().await?;
     Ok(())
 }
@@ -1017,7 +1023,7 @@ async fn trusted_siblings_seal_and_observe_links_and_unlinks_durably() -> Result
         signer
             .add(100 + index as u8, &format!("sealed {index}"))
             .await;
-        let sealed = snap::ok(signer.database.seal()).await;
+        let sealed = snap::ok(signer.database.seal_status()).await;
         seals.push(sealed["tip"].clone());
         for _ in 0..2 {
             for device in all {

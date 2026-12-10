@@ -53,6 +53,7 @@ mod request;
 mod rollout;
 mod scheduling;
 mod schema;
+mod sealing;
 mod secrets;
 mod self_enrollment;
 mod service;
@@ -112,6 +113,7 @@ pub use rollout::{RemovalImpact, RoleInUse, RolloutConfirmationRequired, Rollout
 pub use schema::{
     Column, ForeignKey, Index, MigrationStep, Role, RoleName, Schema, SchemaBuilder, Table,
 };
+pub use sealing::RoutineSealing;
 pub use secrets::{FileSecretStore, SecretStore};
 pub use service::{Cause, ContactInfo, Network, ServiceError, StatusChanges, SyncMode};
 pub use sql::{

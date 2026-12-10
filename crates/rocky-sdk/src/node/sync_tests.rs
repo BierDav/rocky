@@ -85,6 +85,7 @@ async fn node(
         vault,
         transport,
         &leases_held_until_a_test_advances_them,
+        crate::RoutineSealing::default(),
     )
     .await
 }
@@ -94,6 +95,7 @@ async fn node_on(
     vault: Vault,
     transport: impl Into<crate::transport::Connected>,
     lease_clock: &rocky_secure::ManualLeaseClock,
+    sealing: crate::RoutineSealing,
 ) -> Result<Arc<Node>, Failure> {
     let domain = settings.domain()?;
     let replica = EncryptedReplica::open(
@@ -110,14 +112,17 @@ async fn node_on(
     replica
         .install_readable_tables(domain.logical().clone(), domain.scope, domain.readers())
         .await?;
-    let node = Arc::new(Node::new(
-        replica,
-        domain,
-        vault,
-        settings,
-        root.join("rocky.sqlite"),
-        BootstrapIntentFile::in_directory(root),
-    ));
+    let node = Arc::new(
+        Node::new(
+            replica,
+            domain,
+            vault,
+            settings,
+            root.join("rocky.sqlite"),
+            BootstrapIntentFile::in_directory(root),
+        )
+        .with_routine_sealing(sealing),
+    );
     node.link(transport, true).await?;
     Ok(node)
 }
@@ -628,7 +633,15 @@ async fn the_write_lease_times_out_and_aborts_until_acknowledged() -> Result<(),
                 .start(true, Settings::route_secret(&vault)?)
                 .await?;
             let clock = rocky_secure::ManualLeaseClock::default();
-            let node = node_on(root.path(), settings, vault, transport, &clock).await?;
+            let node = node_on(
+                root.path(),
+                settings,
+                vault,
+                transport,
+                &clock,
+                crate::RoutineSealing::default(),
+            )
+            .await?;
             let timeout = Duration::from_millis(200);
             let connections = Registry::default();
             let writer = connections.get(
@@ -718,7 +731,15 @@ async fn a_second_write_gets_busy_once_the_transaction_timeout_passes() -> Resul
                 .start(true, Settings::route_secret(&vault)?)
                 .await?;
             let clock = rocky_secure::ManualLeaseClock::default();
-            let node = node_on(root.path(), settings, vault, transport, &clock).await?;
+            let node = node_on(
+                root.path(),
+                settings,
+                vault,
+                transport,
+                &clock,
+                crate::RoutineSealing::default(),
+            )
+            .await?;
             let held_for = crate::TRANSACTION_TIMEOUT * 12;
             let connections = Registry::default();
             let mut writers = Vec::new();

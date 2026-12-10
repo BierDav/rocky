@@ -57,7 +57,7 @@ impl Database {
         self.send(|reply| crate::request::Request::Tips(Probe::Inspect(reply)))
             .await
     }
-    pub async fn seal(&self) -> Result<TipStatus, crate::Error> {
+    pub async fn seal_status(&self) -> Result<TipStatus, crate::Error> {
         self.send(|reply| crate::request::Request::Tips(Probe::Seal(reply)))
             .await
     }

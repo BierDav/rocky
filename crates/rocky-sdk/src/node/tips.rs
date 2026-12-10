@@ -373,6 +373,16 @@ impl Node {
         self.seal_observed(scope, tip).await
     }
 
+    pub(super) async fn seal_written(&self) -> Result<bool, Failure> {
+        let scope = self.domain().scope;
+        let observed = self.replica.tip_observation(scope).await?;
+        if observed.operations_since_seal == 0 {
+            return Ok(false);
+        }
+        self.seal_observed(scope, observed.tip).await?;
+        Ok(true)
+    }
+
     pub(super) async fn seal_observed(&self, scope: Scope, tip: TipId) -> Result<(), Failure> {
         let (followed, name) = self
             .replica

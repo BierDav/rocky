@@ -5,6 +5,8 @@ pub(super) mod io;
 mod liveness;
 mod scope_reading;
 #[cfg(test)]
+pub(super) use liveness::SUPERSEDED_LINK_DRAIN;
+#[cfg(test)]
 pub(super) use scope_reading::ScopeReadGate;
 pub(super) use scope_reading::{ScopeReadSite, ScopeReading, ScopeToken};
 
@@ -14,6 +16,16 @@ pub(super) const BUDGET: usize = 32;
 struct ChangeHint {
     scopes: Vec<ResourceScope>,
     control: bool,
+}
+enum Admission {
+    Accepted,
+    Rejected { crossed_dial: bool },
+}
+struct LinkSignals {
+    closing: watch::Sender<Option<CloseReason>>,
+    released: watch::Receiver<bool>,
+    superseded: watch::Receiver<bool>,
+    changed: watch::Sender<Option<ChangeHint>>,
 }
 struct Entry {
     opened_at: u64,
@@ -30,6 +42,7 @@ struct Entry {
     authority: watch::Receiver<u64>,
     close: watch::Sender<Option<CloseReason>>,
     released: watch::Sender<bool>,
+    superseded: watch::Sender<bool>,
     changed: watch::Sender<Option<ChangeHint>>,
     tokens: BTreeMap<ResourceScope, ScopeToken>,
     cursors: BTreeMap<ResourceScope, rocky_secure::ScopeFrontier>,
@@ -52,6 +65,7 @@ pub(super) struct Registry {
     #[cfg(test)]
     pub(super) publishing: Mutex<()>,
     entries: std::sync::Mutex<BTreeMap<PublicKey, Entry>>,
+    draining: std::sync::Mutex<BTreeMap<PublicKey, watch::Sender<Option<CloseReason>>>>,
     opening: std::sync::Mutex<BTreeMap<PublicKey, usize>>,
     next: AtomicU64,
     events: watch::Sender<()>,
@@ -59,6 +73,8 @@ pub(super) struct Registry {
     pub closing: AtomicU64,
     #[cfg(test)]
     pub(super) authority_close_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
+    #[cfg(test)]
+    pub(super) inbound_admission_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
     #[cfg(test)]
     pub(super) push_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
     #[cfg(test)]
@@ -74,6 +90,7 @@ impl Default for Registry {
             #[cfg(test)]
             publishing: Mutex::new(()),
             entries: Default::default(),
+            draining: Default::default(),
             opening: Default::default(),
             next: AtomicU64::new(0),
             events: watch::channel(()).0,
@@ -81,6 +98,8 @@ impl Default for Registry {
             closing: AtomicU64::new(0),
             #[cfg(test)]
             authority_close_gate: Default::default(),
+            #[cfg(test)]
+            inbound_admission_gate: Default::default(),
             #[cfg(test)]
             push_gate: Default::default(),
             #[cfg(test)]
@@ -362,6 +381,35 @@ impl Registry {
         {
             entry.close.send_replace(Some(CloseReason::Detached));
         }
+        if let Some(draining) = self
+            .draining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+        {
+            draining.send_replace(Some(CloseReason::Detached));
+        }
+    }
+
+    fn start_draining(&self, peer: PublicKey, close: watch::Sender<Option<CloseReason>>) {
+        if let Some(earlier) = self
+            .draining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, close)
+        {
+            earlier.send_replace(Some(CloseReason::Duplicate));
+        }
+    }
+
+    fn finish_draining(&self, peer: PublicKey, close: &watch::Sender<Option<CloseReason>>) {
+        let mut draining = self.draining.lock().unwrap_or_else(PoisonError::into_inner);
+        if draining
+            .get(&peer)
+            .is_some_and(|draining| draining.same_channel(close))
+        {
+            draining.remove(&peer);
+        }
     }
 
     pub fn short(&self, peer: PublicKey) -> ShortLink<'_> {
@@ -425,6 +473,14 @@ impl Registry {
             .values()
         {
             entry.close.send_replace(Some(reason));
+        }
+        for draining in self
+            .draining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            draining.send_replace(Some(reason));
         }
     }
     pub fn contains(&self, peer: PublicKey) -> bool {
@@ -707,6 +763,7 @@ impl Node {
         let id = service.live.next.fetch_add(1, Ordering::Relaxed);
         let close = watch::channel(None).0;
         let released = watch::channel(false).0;
+        let superseded = watch::channel(false).0;
         let changed = watch::channel(None).0;
         let mut tokens = BTreeMap::new();
         let mut cursors = BTreeMap::new();
@@ -732,7 +789,19 @@ impl Node {
                 control: false,
             }));
         }
-        let accepted = {
+        #[cfg(test)]
+        if expected.is_none() {
+            let gate = service
+                .live
+                .inbound_admission_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.acquire().await?.forget();
+            }
+        }
+        let admission = {
             self.replica.flush().await?;
             let admission_excludes_revocation_receipt = self.settings.lock().await;
             if let Some(statement) = self
@@ -747,8 +816,8 @@ impl Node {
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let crossed_dial = entries.get(&peer).is_some_and(|old| old.dialed != dialed);
             let existing_link_wins = entries.get(&peer).is_some_and(|old| {
-                let crossed_dial = old.dialed != dialed;
                 let restarted_peer_relinks = persistent;
                 let old_direction_kept = match crossed_dial {
                     true => old.dialed == preferred,
@@ -757,7 +826,10 @@ impl Node {
                 old_direction_kept && (old.usable() || old.draining_short())
             });
             if existing_link_wins {
-                false
+                if crossed_dial {
+                    service.live.start_draining(peer, close.clone());
+                }
+                Admission::Rejected { crossed_dial }
             } else {
                 if let Some(old) = entries.insert(
                     peer,
@@ -776,12 +848,18 @@ impl Node {
                         authority: authority.clone(),
                         close: close.clone(),
                         released: released.clone(),
+                        superseded: superseded.clone(),
                         changed: changed.clone(),
                         tokens,
                         cursors,
                     },
                 ) {
-                    old.close.send_replace(Some(CloseReason::Duplicate));
+                    if crossed_dial {
+                        old.superseded.send_replace(true);
+                        service.live.start_draining(peer, old.close.clone());
+                    } else {
+                        old.close.send_replace(Some(CloseReason::Duplicate));
+                    }
                     self.activity
                         .record(crate::activity::ActivityKind::LinkClosed {
                             peer: (peer).to_owned(),
@@ -789,21 +867,46 @@ impl Node {
                             error: None,
                         });
                 }
-                true
+                Admission::Accepted
             }
         };
-        if !accepted {
-            let _ = opened
-                .writer
-                .send(Frame::new(
-                    opened.direction,
-                    Message::Close {
-                        reason: CloseReason::Duplicate,
-                    },
-                ))
-                .await;
-            let _ = opened.writer.finish().await;
-            return Ok(());
+        match admission {
+            Admission::Accepted => {}
+            Admission::Rejected {
+                crossed_dial: false,
+            } => {
+                let _ = opened
+                    .writer
+                    .send(Frame::new(
+                        opened.direction,
+                        Message::Close {
+                            reason: CloseReason::Duplicate,
+                        },
+                    ))
+                    .await;
+                let _ = opened.writer.finish().await;
+                return Ok(());
+            }
+            Admission::Rejected { crossed_dial: true } => {
+                superseded.send_replace(true);
+                let node = self.clone();
+                let own_close = close.clone();
+                let signals = LinkSignals {
+                    closing: close,
+                    released: released.subscribe(),
+                    superseded: superseded.subscribe(),
+                    changed: watch::channel(None).0,
+                };
+                let running = self.signed(async move {
+                    let _permit = permit;
+                    if let Err(error) = node.run_link(&service, opened, signals, authority).await {
+                        tracing::debug!(%error, "a link that lost a crossed dial ended with an error");
+                    }
+                    service.live.finish_draining(peer, &own_close);
+                });
+                self.background.spawn("live_link", running);
+                return Ok(());
+            }
         }
         if persistent || dialed {
             self.inbound_sync(peer);
@@ -844,22 +947,18 @@ impl Node {
             });
         self.link_status_changed();
         let node = self.clone();
-        let closing = close.clone();
-        let released_rx = released.subscribe();
-        let changed_tx = changed.clone();
+        let own_close = close.clone();
+        let signals = LinkSignals {
+            closing: close.clone(),
+            released: released.subscribe(),
+            superseded: superseded.subscribe(),
+            changed: changed.clone(),
+        };
         let running = self.signed(async move {
             let started = rocky_platform::time::Instant::now();
             let _permit = permit;
-            let result = node
-                .run_link(
-                    &service,
-                    opened,
-                    closing,
-                    released_rx,
-                    changed_tx,
-                    authority,
-                )
-                .await;
+            let result = node.run_link(&service, opened, signals, authority).await;
+            service.live.finish_draining(peer, &own_close);
             node.link_ended(peer);
             let still_open = *service.stage.borrow() == Stage::Open;
             let authority_close = matches!(result, Ok(CloseReason::Authority));

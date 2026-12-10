@@ -686,40 +686,26 @@ impl Handle {
     }
 
     pub async fn drain(&self) -> Result<(), Error> {
-        self.wait_for_idle(TIMEOUT, |state| {
-            state.slots.values().all(|slot| slot.closed) && state.reconciling.is_empty()
-        })
-        .await
-    }
-    pub async fn finish_reconciles(&self, limit: Duration) -> Result<(), Error> {
-        self.wait_for_idle(limit, |state| state.reconciling.is_empty())
-            .await
-    }
-    async fn wait_for_idle(&self, limit: Duration, idle: fn(&State) -> bool) -> Result<(), Error> {
         let span = tracing::debug_span!(
             "drain",
             waits = tracing::field::Empty,
             outcome = tracing::field::Empty,
             reason = tracing::field::Empty
         );
-        let result =
-            tracing::Instrument::instrument(self.drain_within(limit, idle, &span), span.clone())
-                .await;
+        let result = tracing::Instrument::instrument(self.drain_within(&span), span.clone()).await;
         crate::network::trace::outcome(&span, &result);
         result
     }
-    async fn drain_within(
-        &self,
-        limit: Duration,
-        idle: fn(&State) -> bool,
-        span: &tracing::Span,
-    ) -> Result<(), Error> {
+    async fn drain_within(&self, span: &tracing::Span) -> Result<(), Error> {
         let mut events = self.events.subscribe();
         let mut waits = 0_u64;
-        timeout(limit, async {
+        timeout(TIMEOUT, async {
             loop {
                 events.borrow_and_update();
-                let drained = idle(&self.state.lock().unwrap_or_else(PoisonError::into_inner));
+                let drained = {
+                    let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.slots.values().all(|slot| slot.closed) && state.reconciling.is_empty()
+                };
                 if drained {
                     return Ok(());
                 }

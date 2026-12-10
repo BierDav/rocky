@@ -203,14 +203,14 @@ impl<A: RowApplication> Inner<A> {
         for candidate in candidates {
             let [
                 SqlValue::Blob(hash),
-                SqlValue::Blob(header),
+                SqlValue::Blob(encoded),
                 SqlValue::Integer(size),
             ] = candidate.as_slice()
             else {
                 return Err(Error::Corrupt("prune candidate".into()));
             };
             let operation = hash_of(hash)?;
-            let header: p2panda_core::Header<Extensions> = decode(header)?;
+            let header: p2panda_core::Header<Extensions> = decode(encoded)?;
             let (mut peers, _) = self
                 .covering_peers(&blob, header.public_key, header.seq_num)
                 .await?;
@@ -245,6 +245,7 @@ impl<A: RowApplication> Inner<A> {
                 step.more = false;
                 break;
             }
+            self.place_superseded(&header, encoded).await?;
             for sql in [
                 "DELETE FROM secure_operations WHERE hash=?",
                 "DELETE FROM secure_outbox WHERE hash=?",

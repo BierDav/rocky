@@ -331,7 +331,8 @@ impl<A: RowApplication> Inner<A> {
         let Some(author) = e.author(&header.public_key) else {
             return Ok(());
         };
-        self.conn
+        let placed = self
+            .conn
             .execute(
                 "INSERT OR IGNORE INTO secure_placements VALUES(?,?,?,?,?,?)",
                 bindings(vec![
@@ -347,7 +348,25 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        if placed == 0 {
+            if let Some(known) = self
+                .header_at(e.scope.domain, author, e.author_sequence, header.hash())
+                .await?
+                && known.hash() != header.hash()
+            {
+                self.record_equivocation(e.scope.domain, &known, header)
+                    .await?;
+            }
+            return Ok(());
+        }
         positions::insert(&self.conn, header, 2, false, false).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn place_superseded_for_test(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<(), Error> {
+        self.place_superseded(header, &header.to_bytes()).await
     }
     async fn place(
         &self,

@@ -244,3 +244,51 @@ async fn placement_fallback_finds_conflicts_after_equal_matches_and_checks_its_s
     replica.audit(pair.lineage.scope("items")).await.unwrap();
     replica.audit(pair.lineage.scope("tags")).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn superseding_two_headers_at_one_position_records_an_equivocation_and_keeps_positions_whole()
+{
+    let pair = pair().await;
+    let inner = pair
+        .alice
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    let headers: Vec<p2panda_core::Header<crate::wire::Extensions>> = rows(
+        &inner.conn,
+        "SELECT header FROM secure_operations ORDER BY sequence",
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        let [SqlValue::Blob(bytes)] = row.as_slice() else {
+            panic!("header")
+        };
+        crate::wire::verified_header(bytes).unwrap()
+    })
+    .collect();
+    let first = headers
+        .iter()
+        .find(|h| h.extensions.scope == pair.lineage.scope("items"))
+        .unwrap()
+        .clone();
+    let mut other = headers
+        .iter()
+        .find(|h| h.extensions.scope == pair.lineage.scope("tags"))
+        .unwrap()
+        .clone();
+    other.extensions.author_sequence = first.extensions.author_sequence;
+    other.sign(&inner.config.node);
+    assert_ne!(first.hash(), other.hash());
+
+    inner.place_superseded_for_test(&first).await.unwrap();
+    inner.place_superseded_for_test(&other).await.unwrap();
+    inner.audit_positions_for_test().await.unwrap();
+    assert_eq!(
+        rows(&inner.conn, "SELECT count(*) FROM secure_equivocations")
+            .await
+            .unwrap(),
+        vec![vec![SqlValue::Integer(1)]]
+    );
+}

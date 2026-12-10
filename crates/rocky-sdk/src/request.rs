@@ -51,7 +51,7 @@ pub(crate) enum Request {
     Status(Reply<crate::DatabaseStatus>),
     StatusAfter(String, Reply<crate::DatabaseStatus>),
     Sync(Reply<crate::SyncReport>),
-    Seal(Reply<()>),
+    Seal(Reply<bool>),
     FirstPull(Reply<()>),
     SetSync(crate::SyncMode, Reply<()>),
     Logout(crate::Logout, Reply<()>),

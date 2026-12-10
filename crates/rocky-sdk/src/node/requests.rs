@@ -62,7 +62,7 @@ impl Node {
                 let _ = reply.send(self.sync_once().await);
             }
             Request::Seal(reply) => {
-                let _ = reply.send(self.seal_followed(self.domain().scope).await);
+                let _ = reply.send(self.seal_written().await);
             }
             Request::FirstPull(mut reply) => {
                 let mut pulled = self.first_pull.subscribe();

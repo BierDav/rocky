@@ -252,9 +252,11 @@ impl Database {
     pub async fn sync_now(&self) -> Result<SyncReport, crate::Error> {
         self.send(Request::Sync).await
     }
-    /// Seals the history this admin device follows so every replica can compact; a device that may
-    /// not seal is refused, and an already sealed tip is left as it is.
-    pub async fn seal(&self) -> Result<(), crate::Error> {
+    /// Seals what this admin or issuer device wrote or received since the last seal so replicas can
+    /// compact, returning `false` when nothing waited and publishing on the next sync when offline.
+    /// A device that may not seal, or whose history another seal moved meanwhile, is `Rejected`,
+    /// and retrying is safe.
+    pub async fn seal(&self) -> Result<bool, crate::Error> {
         self.send(Request::Seal).await
     }
     /// Allows a later sync to try the exact checkpoint an `UnlistedCheckpoint` blocker names; it is

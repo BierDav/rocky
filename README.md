@@ -605,8 +605,13 @@ admins that cannot reach each other seal at once and fork the history.
 `Configuration::routine_sealing` sets the count with `RoutineSealing::After`,
 or turns routine seals off with `RoutineSealing::Manual` so the application
 seals with `Database::seal`, for example only on the device holding its leader
-lease. A manual device still seals to relieve a full history as the only device
-and to cover writes from an earlier key epoch.
+lease. An application that turns them off must seal regularly, or members
+cannot compact and their writes fail at the hard limit. A manual device still
+seals to relieve its history as the database's only device, to cover writes
+from an earlier key epoch and to close a schema migration. Manual admins still
+count toward the turns of the others, so give every admin the same setting.
+`Database::seal` seals only when something was written since the last seal and
+returns whether it did; offline, the seal is published on the next sync.
 
 Design schemas and write loops accordingly:
 

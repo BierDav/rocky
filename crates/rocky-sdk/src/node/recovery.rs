@@ -38,11 +38,8 @@ impl Node {
         if !self.history_relief_due().await? {
             return Ok(());
         }
+        self.seal_written().await?;
         let scope = self.domain().scope;
-        let observed = self.replica.tip_observation(scope).await?;
-        if observed.operations_since_seal > 0 {
-            self.seal_observed(scope, observed.tip).await?;
-        }
         let Some(alone_since) = self.only_device().await? else {
             return Ok(());
         };
@@ -404,16 +401,18 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::routine_seal_thresholds;
-    use crate::RoutineSealing;
 
     #[test]
     fn every_live_admin_rank_seals_at_its_own_transaction_and_byte_threshold() {
         let hard_bytes = rocky_secure::RetentionLimits::default().hard_bytes as u64;
-        let RoutineSealing::After(base) = RoutineSealing::default() else {
-            panic!("routine sealing is on by default");
-        };
         let thresholds: Vec<_> = (0..1024)
-            .map(|rank| routine_seal_thresholds(base, rank, hard_bytes))
+            .map(|rank| {
+                routine_seal_thresholds(
+                    crate::RoutineSealing::DEFAULT_TRANSACTIONS,
+                    rank,
+                    hard_bytes,
+                )
+            })
             .collect();
         for pair in thresholds.windows(2) {
             assert!(

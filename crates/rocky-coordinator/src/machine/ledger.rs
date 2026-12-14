@@ -234,6 +234,12 @@ impl Metadata {
             .get(&Key::from(issuer))
             .map_or(0, |h| h.open)
     }
+    pub(super) fn closed_domains(&self, issuer: PublicKey) -> usize {
+        self.index
+            .issuers
+            .get(&Key::from(issuer))
+            .map_or(0, |h| h.domains - h.open)
+    }
     pub(super) fn tenant_used(&self, issuer: PublicKey) -> usize {
         let issuer = Key::from(issuer);
         self.index.issuers.get(&issuer).map_or(0, |h| h.bytes)

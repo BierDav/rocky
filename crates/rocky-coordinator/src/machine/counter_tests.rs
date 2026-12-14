@@ -178,7 +178,7 @@ fn only_admin_nodes_claim_and_only_while_the_domain_is_open() {
         );
     }
     let uncertified = Request::sign_at(
-        fixture.state.genesis.id().unwrap(),
+        fixture.state.genesis().id().unwrap(),
         [1; 32],
         Operation::claim(fixture.scope, name("invoices"), claim(1, T)),
         &fixture.nodes[0],
@@ -388,11 +388,8 @@ fn counter_name_count_and_byte_budgets_fail_closed() {
 
     let mut fixture = Fixture::new(Limits::default());
     fixture.claim(0, "invoices", claim(1, T), T).unwrap();
-    let used = fixture
-        .state
-        .tenant_used(fixture.owner.public_key())
-        .unwrap();
-    fixture.state.state.limits.tenant_bytes = used + 96;
+    let used = fixture.state.tenant_used(fixture.owner.public_key());
+    fixture.state.ledger.limits.tenant_bytes = used + 96;
     assert_eq!(
         fixture.claim(0, "invoices", Claim::fixed(2, 2, T + 10), T),
         Ok(First(2)),
@@ -446,7 +443,7 @@ fn admin_siblings_claim_until_their_identity_unlinks_them() {
         .collect();
     let request = |index: usize, n: u8| {
         Request::certified(
-            f.state.genesis.id().unwrap(),
+            f.state.genesis().id().unwrap(),
             [n; 32],
             Operation::claim(f.scope, name("siblings"), claim(n, T)),
             (&nodes[index], chains[index].certificate().cloned()),
@@ -485,7 +482,7 @@ fn admin_siblings_claim_until_their_identity_unlinks_them() {
             .unwrap();
     }
     let push = Request::sign_at(
-        f.state.genesis.id().unwrap(),
+        f.state.genesis().id().unwrap(),
         [10; 32],
         Operation::Revoke {
             scope: f.scope,
@@ -498,7 +495,7 @@ fn admin_siblings_claim_until_their_identity_unlinks_them() {
     f.state.apply_at(T, &push).unwrap();
     for index in 0..3 {
         let request = Request::certified(
-            f.state.genesis.id().unwrap(),
+            f.state.genesis().id().unwrap(),
             [20 + index as u8; 32],
             Operation::claim(f.scope, name("after unlink"), claim(20 + index as u8, T)),
             (&nodes[index], chains[index].certificate().cloned()),

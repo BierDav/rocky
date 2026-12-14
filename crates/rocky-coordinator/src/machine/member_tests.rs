@@ -67,7 +67,7 @@ impl Fixture {
     }
     fn presenting(&self, person: &Person, operation: Operation, time: u64) -> Request {
         Request::unsigned(
-            self.state.genesis.id().unwrap(),
+            self.state.genesis().id().unwrap(),
             crate::transport::nonce(),
             operation,
             (person.node.public_key(), None, Some(person.chain.clone())),
@@ -132,7 +132,7 @@ impl Fixture {
         )
         .unwrap();
         let request = Request::sign_at(
-            self.state.genesis.id().unwrap(),
+            self.state.genesis().id().unwrap(),
             crate::transport::nonce(),
             Operation::Revoke {
                 scope: self.scope,
@@ -151,8 +151,10 @@ fn a_writer_that_is_not_an_admin_claims_gap_free_values_with_admin_nodes() {
     let mut f = Fixture::new(Limits::default());
     let writer = f.person(&[Right::Insert]);
     assert!(
-        !f.state.controls[0]
-            .control
+        !f.state
+            .domain(f.scope)
+            .unwrap()
+            .control()
             .admins
             .contains(&writer.node.public_key())
     );
@@ -232,7 +234,7 @@ fn readers_strangers_and_foreign_chains_never_claim() {
         "a person of another publisher claims nothing"
     );
     let unchained = Request::sign_at(
-        f.state.genesis.id().unwrap(),
+        f.state.genesis().id().unwrap(),
         [1; 32],
         Operation::claim(f.scope, name("invoices"), claim(5, T)),
         &writer.node,
@@ -363,7 +365,7 @@ fn a_removed_person_is_refused_once_pushed_or_when_their_link_expires() {
     )
     .unwrap();
     let request = Request::sign_at(
-        f.state.genesis.id().unwrap(),
+        f.state.genesis().id().unwrap(),
         [2; 32],
         Operation::Revoke {
             scope: f.scope,
@@ -384,12 +386,12 @@ fn a_removed_person_is_refused_once_pushed_or_when_their_link_expires() {
 fn a_control_without_a_publisher_admits_only_admin_nodes() {
     let mut f = Fixture::new(Limits::default());
     let writer = f.person(&[Right::Insert]);
-    let mut control = f.state.controls[0].control.clone();
+    let mut control = f.state.domain(f.scope).unwrap().control().clone();
     control.revision += 1;
     control.publisher = None;
     let revision = ControlCertificate::sign(control, &f.owner).unwrap();
     let request = Request::sign_at(
-        f.state.genesis.id().unwrap(),
+        f.state.genesis().id().unwrap(),
         [3; 32],
         Operation::Control(Box::new(revision)),
         &f.owner,
@@ -401,9 +403,15 @@ fn a_control_without_a_publisher_admits_only_admin_nodes() {
         Err(CoordinationError::Denied(Refusal::NotDomainAuthority)),
         "a revision cannot drop the domain's publisher"
     );
-    let mut control = f.state.controls[0].control.clone();
+    let mut control = f.state.domain(f.scope).unwrap().control().clone();
     control.publisher = None;
-    f.state.controls[0] = ControlCertificate::sign(control, &f.owner).unwrap();
+    let replaced = ControlCertificate::sign(control, &f.owner).unwrap();
+    f.state
+        .update_domain(f.scope, |domain| {
+            domain.certificate = replaced;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(
         f.claim_by(&writer, "invoices", claim(1, T), T),
         Err(CoordinationError::Denied(Refusal::NotMember)),

@@ -497,7 +497,7 @@ impl VoterService {
                 encode(&self.raft.vote(rpc).await)?
             }
             Message::Snapshot(rpc) if peer && sender == Some(rpc.vote.leader_id.node_id) => {
-                if rpc.offset.saturating_add(rpc.data.len() as u64) > MAX_STORE as u64 {
+                if rpc.offset.saturating_add(rpc.data.len() as u64) > MAX_STORE {
                     return Err(CoordinationError::Backpressure);
                 }
                 encode(&self.raft.install_snapshot(rpc).await)?
@@ -513,6 +513,7 @@ impl VoterService {
                     state_bytes: footprint.state_bytes,
                     retry_records: footprint.retry_records,
                     tenants: self.store.tenants().await,
+                    retired_domains: footprint.state.retired,
                     fenced: self.fenced.load(Ordering::SeqCst),
                     metrics: self.counters.snapshot(),
                     node: self.node,

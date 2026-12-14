@@ -24,7 +24,7 @@ pub struct Proposal {
 
 openraft::declare_raft_types!(pub Types: D = Proposal, R = Result<Outcome, CoordinationError>);
 pub type Consensus = Raft<Types>;
-const FORMAT: u32 = 19;
+const FORMAT: u32 = 20;
 const RETAINED_SNAPSHOTS: usize = 2;
 const MAX_LOGS: usize = 2048;
 const MAX_LOG_BYTES: usize = 64 * 1024;
@@ -46,6 +46,15 @@ struct SnapshotFile {
     identity: Commitment,
     meta: SnapshotMeta<u64, BasicNode>,
     metadata: Encoded,
+}
+#[derive(Serialize)]
+struct SnapshotFileRef<'a> {
+    format: u32,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    identity: Commitment,
+    meta: &'a SnapshotMeta<u64, BasicNode>,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    metadata: &'a [u8],
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Encoded(#[serde(with = "encoded_bytes")] Vec<u8>);
@@ -208,7 +217,7 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8], stage: &str) -> std::io::Re
 fn seal<T: Serialize>(label: &str, value: &T) -> Result<Vec<u8>, CoordinationError> {
     let payload = encode(value)?;
     let data = encode(&(commitment(label, &payload), Encoded(payload)))?;
-    if data.len() > MAX_STORE {
+    if data.len() as u64 > MAX_STORE {
         return Err(CoordinationError::Backpressure);
     }
     Ok(data)
@@ -441,7 +450,7 @@ impl Store {
         let (metadata, applied, membership, meta) = match snapshot {
             Some(file) => {
                 let metadata: Metadata = decode(&file.metadata.0)?;
-                if metadata.genesis.id()? != hard.identity {
+                if metadata.genesis().id()? != hard.identity {
                     return Err(CoordinationError::Configuration);
                 }
                 (
@@ -600,14 +609,14 @@ impl Store {
         &self,
         identity: Commitment,
         meta: &SnapshotMeta<u64, BasicNode>,
-        metadata: Vec<u8>,
+        metadata: &[u8],
         stage: &str,
     ) -> Result<(), StorageError<u64>> {
-        let file = SnapshotFile {
+        let file = SnapshotFileRef {
             format: FORMAT,
             identity,
-            meta: meta.clone(),
-            metadata: Encoded(metadata),
+            meta,
+            metadata,
         };
         let data = seal(SNAPSHOT_LABEL, &file).map_err(io_error)?;
         let dir = self.snapshots_dir();
@@ -780,7 +789,13 @@ impl Store {
         Ok(manifest)
     }
     pub async fn desired_voters(&self) -> std::collections::BTreeSet<u64> {
-        self.0.machine.read().await.metadata.desired_voters.clone()
+        self.0
+            .machine
+            .read()
+            .await
+            .metadata
+            .desired_voters()
+            .clone()
     }
     pub async fn footprint(&self) -> Result<Footprint, CoordinationError> {
         self.exclusive(|store| {
@@ -817,7 +832,7 @@ impl Store {
                 disk_bytes,
                 allocated_bytes,
                 state: machine.metadata.retention(),
-                state_bytes: machine.metadata.total_used().map_err(io_error)?,
+                state_bytes: machine.metadata.total_used(),
                 retry_records: machine.metadata.retry_records(),
             })
         })
@@ -1014,7 +1029,9 @@ impl RaftStateMachine<Types> for Store {
                         let mut machine = store.0.machine.blocking_write();
                         machine.membership = membership;
                         machine.applied = Some(entry.log_id);
-                        Ok(Outcome::Membership(machine.metadata.desired_voters.clone()))
+                        Ok(Outcome::Membership(
+                            machine.metadata.desired_voters().clone(),
+                        ))
                     }
                     EntryPayload::Normal(proposal) => {
                         let request = &proposal.request;
@@ -1053,10 +1070,10 @@ impl RaftStateMachine<Types> for Store {
         self.exclusive(move |store| {
             let data = snapshot.into_inner();
             let metadata: Metadata = decode(&data).map_err(io_error)?;
-            if metadata.genesis.id().map_err(io_error)? != store.0.genesis_id {
+            if metadata.genesis().id().map_err(io_error)? != store.0.genesis_id {
                 return Err(other("foreign snapshot"));
             }
-            store.write_snapshot(store.0.genesis_id, &meta, data, "install_snapshot")?;
+            store.write_snapshot(store.0.genesis_id, &meta, &data, "install_snapshot")?;
             store.publish(|store, image| {
                 image.snapshot = Some(meta.clone());
                 store.observe_membership(image, &meta.last_membership)?;
@@ -1108,7 +1125,7 @@ impl RaftSnapshotBuilder<Types> for Store {
                 };
                 (data, meta)
             };
-            store.write_snapshot(store.0.genesis_id, &meta, data.clone(), "snapshot")?;
+            store.write_snapshot(store.0.genesis_id, &meta, &data, "snapshot")?;
             store.publish(|store, image| {
                 image.snapshot = Some(meta.clone());
                 store.finish_purge(image)

@@ -30,8 +30,10 @@ pub struct Status {
     pub state_bytes: usize,
     /// Remembered request outcomes.
     pub retry_records: usize,
-    /// Registered tenants.
+    /// Tenants still holding a database, a retry record or the day of their last registration.
     pub tenants: usize,
+    /// Databases retired for good after closing or lapsing.
+    pub retired_domains: usize,
     /// Whether the voter was restored from older state and holds back from elections.
     pub fenced: bool,
     /// Request counters since start.

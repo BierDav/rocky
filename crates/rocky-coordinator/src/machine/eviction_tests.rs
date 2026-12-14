@@ -216,7 +216,8 @@ fn tenant_budgets_overcommit_the_total_and_refuse_only_when_it_is_spent() {
     let service = Service::sized(false, limits(), 1_000_000);
     let public = service.genesis.genesis.public.as_ref().unwrap();
     assert!(
-        public.tenants as usize * public.limits.tenant_bytes > public.limits.total_bytes,
+        u64::from(public.tenants) * public.limits.tenant_bytes as u64
+            > public.limits.total_bytes as u64,
         "the genesis promises more than the total"
     );
     let mut m = service.open();

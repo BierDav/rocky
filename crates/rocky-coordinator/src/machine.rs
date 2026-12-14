@@ -421,7 +421,6 @@ impl Metadata {
     }
     fn usage(&self, key: PublicKey) -> Result<Usage, CoordinationError> {
         let tenant = self.tenant(key)?;
-        let open_domains = self.open_domains(key);
         Ok(Usage {
             bytes: self.tenant_used(key),
             registrations_today: if tenant.day == self.ledger.time / DAY {
@@ -429,8 +428,8 @@ impl Metadata {
             } else {
                 0
             },
-            open_domains,
-            closed_domains: self.issued(key).count() - open_domains,
+            open_domains: self.open_domains(key),
+            closed_domains: self.closed_domains(key),
         })
     }
     fn admin_budget(&self, certificate: &ControlCertificate) -> Result<(), CoordinationError> {

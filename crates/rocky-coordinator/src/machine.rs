@@ -1,125 +1,43 @@
 use crate::request::*;
 use crate::tenancy::{SignedCoordinationGrant, SignedTenantAdmission};
-use crate::{CoordinationError, Limits, Refusal, certified::*, counters, retention::DAY};
+use crate::{CoordinationError, Limits, Refusal, certified::*, retention::DAY};
+use ledger::{ACCOUNTED_TENANT_BYTES, Key, Ledger, Retained, RetryKey, certificate_bytes};
 use p2panda_core::PublicKey;
 use rocky_core::*;
 use rocky_credentials::RevocationSet;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "machine/ledger.rs"]
+mod ledger;
 
 /// What a coordinator's counters and registrations hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retention {
     /// Registered databases.
     pub domains: usize,
+    /// Databases retired for good after closing or lapsing, each kept as a small marker.
+    pub retired: usize,
     /// Accounted bytes.
     pub bytes: usize,
 }
 
-const ACCOUNTED_DOMAIN_BYTES: usize = 1024;
-const ACCOUNTED_TENANT_BYTES: usize = 64;
-pub const MAX_PUBLIC_DOMAINS: usize = 65536;
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct Domain {
-    scope: Scope,
-    counters: counters::Counters,
-    revocations: RevocationSet,
-    revocation_bytes: usize,
-    closed: bool,
-}
-impl Domain {
-    fn new(scope: Scope) -> Self {
-        Self {
-            scope,
-            counters: counters::Counters::default(),
-            revocations: RevocationSet::new(),
-            revocation_bytes: 0,
-            closed: false,
-        }
-    }
-    fn open(&self) -> bool {
-        !self.closed
-    }
-    fn bytes(&self) -> usize {
-        self.counters.bytes() + self.revocation_bytes
-    }
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct State {
-    domains: Vec<Domain>,
-    limits: Limits,
-    time: u64,
-}
-impl State {
-    fn new(limits: Limits) -> Self {
-        Self {
-            domains: Vec::new(),
-            limits,
-            time: 0,
-        }
-    }
-    fn advance(&mut self, time: u64) {
-        self.time = self.time.max(time);
-    }
-    fn retention(&self) -> Retention {
-        Retention {
-            domains: self.domains.len(),
-            bytes: self.bytes(),
-        }
-    }
-    fn bytes(&self) -> usize {
-        self.domains.iter().map(Domain::bytes).sum()
-    }
-    fn domain(&mut self, scope: Scope) -> Result<&mut Domain, CoordinationError> {
-        self.domains
-            .iter_mut()
-            .find(|d| d.scope == scope)
-            .ok_or(CoordinationError::UnknownDomain)
-    }
-    fn find(&self, scope: Scope) -> Result<&Domain, CoordinationError> {
-        self.domains
-            .iter()
-            .find(|d| d.scope == scope)
-            .ok_or(CoordinationError::UnknownDomain)
-    }
-    fn close(&mut self, scope: Scope) -> Result<(), CoordinationError> {
-        self.domain(scope)?.closed = true;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Retained {
-    key: PublicKey,
-    #[serde(with = "rocky_core::byte_arrays::one")]
-    id: Commitment,
-    time: u64,
-    #[serde(with = "rocky_core::byte_arrays::one")]
-    digest: Commitment,
-    result: Result<Outcome, CoordinationError>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tenant: Option<PublicKey>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Tenant {
-    key: PublicKey,
-    day: u64,
-    registrations: u32,
-}
 /// The coordinator's replicated state machine.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Metadata {
-    /// The deployment's genesis.
-    pub genesis: CertifiedGenesis,
-    controls: Vec<ControlCertificate>,
-    state: State,
-    retained: Vec<Retained>,
-    /// The voters membership changes aim for.
-    pub desired_voters: BTreeSet<u64>,
-    membership_revision: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tenants: Vec<Tenant>,
+    ledger: Ledger,
+    index: ledger::Index,
+}
+impl Serialize for Metadata {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.ledger.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Metadata {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_ledger(Ledger::deserialize(deserializer)?)
+            .map_err(|error| serde::de::Error::custom(error.category()))
+    }
 }
 impl Metadata {
     /// An empty state machine with the default limits.
@@ -133,45 +51,55 @@ impl Metadata {
         limits: Limits,
     ) -> Result<Self, CoordinationError> {
         limits.validate()?;
-        Ok(Self {
+        Self::from_ledger(Ledger {
             desired_voters: genesis.genesis.initial_voters.clone(),
             membership_revision: 0,
             genesis,
-            controls: Vec::new(),
-            state: State::new(limits),
-            retained: Vec::new(),
-            tenants: Vec::new(),
+            limits,
+            time: 0,
+            domains: BTreeMap::new(),
+            retired: BTreeSet::new(),
+            tenants: BTreeMap::new(),
+            retained: BTreeMap::new(),
         })
+    }
+    /// The deployment's genesis.
+    pub fn genesis(&self) -> &CertifiedGenesis {
+        &self.ledger.genesis
+    }
+    /// The voters membership changes aim for.
+    pub fn desired_voters(&self) -> &BTreeSet<u64> {
+        &self.ledger.desired_voters
     }
     /// The last applied time.
     pub fn time(&self) -> u64 {
-        self.state.time
+        self.ledger.time
     }
-    /// Registered tenants.
+    /// Registered tenants that still hold a database, a retry record or today's registrations.
     pub fn tenants(&self) -> usize {
-        self.tenants.len()
+        self.ledger.tenants.len()
     }
     /// What counters and domains hold.
     pub fn retention(&self) -> Retention {
-        self.state.retention()
+        Retention {
+            domains: self.ledger.domains.len(),
+            retired: self.ledger.retired.len(),
+            bytes: self.total_used(),
+        }
     }
     /// Remembered request outcomes.
     pub fn retry_records(&self) -> usize {
-        self.retained.len()
+        self.ledger.retained.len()
     }
     /// Authenticates and authorizes a request before it is proposed.
     pub fn preflight(&self, request: &Request) -> Result<(), CoordinationError> {
-        request.authenticate(self.genesis.id()?)?;
+        request.authenticate(self.genesis().id()?)?;
         request.fresh()?;
         self.authorize_authenticated(request)
     }
     /// Authorizes a request whose signature was already checked.
     pub fn authorize_authenticated(&self, request: &Request) -> Result<(), CoordinationError> {
-        if self
-            .retained
-            .iter()
-            .any(|r| r.key == request.key && r.id == request.id)
-        {
+        if self.ledger.retained.contains_key(&retry_key(request)) {
             return Ok(());
         }
         let time = request.time;
@@ -183,7 +111,7 @@ impl Metadata {
                 self.control_authorized(c, time)
             }
             Operation::Membership { .. } => {
-                if request.key == self.genesis.genesis.membership_authority {
+                if request.key == self.genesis().genesis.membership_authority {
                     Ok(())
                 } else {
                     Err(CoordinationError::Denied(Refusal::NotMembershipAuthority))
@@ -211,7 +139,7 @@ impl Metadata {
     /// Applies a request at `time`.
     pub fn apply_at(&mut self, time: u64, request: &Request) -> Result<Outcome, CoordinationError> {
         let authenticated = self
-            .genesis
+            .genesis()
             .id()
             .and_then(|genesis| request.authenticate(genesis));
         self.apply_authenticated(time, request, authenticated)
@@ -223,19 +151,11 @@ impl Metadata {
         request: &Request,
         authenticated: Result<(), CoordinationError>,
     ) -> Result<Outcome, CoordinationError> {
-        if time > self.state.time {
-            self.state.advance(time);
-            let window = self.state.limits.retry_window;
-            self.retained
-                .retain(|r| r.time.saturating_add(window) >= time);
-        }
+        self.advance(time)?;
         authenticated?;
         let digest = request.digest()?;
-        if let Some(old) = self
-            .retained
-            .iter()
-            .find(|r| r.key == request.key && r.id == request.id)
-        {
+        let key = retry_key(request);
+        if let Some(old) = self.ledger.retained.get(&key) {
             return if old.digest == digest {
                 old.result.clone()
             } else {
@@ -243,47 +163,34 @@ impl Metadata {
             };
         }
         let retry_record_may_be_gone =
-            request.time.saturating_add(self.state.limits.retry_window) < self.state.time;
+            request.time.saturating_add(self.ledger.limits.retry_window) < self.ledger.time;
         if retry_record_may_be_gone {
             return Err(CoordinationError::Expired);
         }
         let tenant = self.retry_tenant(request);
-        if request.keeps_retry_outcome()
-            && (self.retained.len() >= MAX_RECORDS
-                || self
-                    .retained
-                    .iter()
-                    .filter(|r| r.key == request.key && r.tenant == tenant)
-                    .count()
-                    >= self.state.limits.retry_records
-                || tenant.is_some_and(|tenant| {
-                    self.retained
-                        .iter()
-                        .filter(|r| r.tenant == Some(tenant))
-                        .count()
-                        >= self.state.limits.retry_records
-                }))
-        {
+        let tenant = tenant.map(Key::from);
+        if request.keeps_retry_outcome() && !self.retry_room(key.key, tenant) {
             return Err(CoordinationError::Backpressure);
         }
         let result = self.transition(request);
         let refused_registration =
             matches!(request.operation, Operation::Register(_)) && result.is_err();
         if request.keeps_retry_outcome() && !refused_registration {
-            self.retained.push(Retained {
-                key: request.key,
-                id: request.id,
-                time: request.time,
-                digest,
-                result: result.clone(),
-                tenant,
-            });
+            self.retain(
+                key,
+                Retained {
+                    time: request.time,
+                    digest,
+                    result: result.clone(),
+                    tenant,
+                },
+            );
         }
         result
     }
     /// Answers a read-only request without changing state.
     pub fn read(&self, request: &Request) -> Result<Outcome, CoordinationError> {
-        request.authenticate(self.genesis.id()?)?;
+        request.authenticate(self.genesis().id()?)?;
         self.read_authenticated(request)
     }
     /// Answers a read-only request whose signature was already checked.
@@ -306,7 +213,7 @@ impl Metadata {
             self.member(control, claim, request, time)
                 .map_err(CoordinationError::Denied)?;
         }
-        if claim && !self.state.find(scope)?.open() {
+        if claim && !self.domain(scope)?.open() {
             return Err(CoordinationError::Denied(Refusal::ClosedDomain));
         }
         Ok(())
@@ -321,7 +228,7 @@ impl Metadata {
         let (Some(publisher), Some(chain), Ok(domain)) = (
             control.publisher.as_deref().copied(),
             request.credentials.as_ref(),
-            self.state.find(control.scope),
+            self.domain(control.scope),
         ) else {
             return Err(Refusal::NotMember);
         };
@@ -334,7 +241,7 @@ impl Metadata {
         {
             return Err(Refusal::NotMember);
         }
-        let person = match chain.node_holder(publisher, request.key, &domain.revocations, time) {
+        let person = match chain.node_holder(publisher, request.key, domain.revocations(), time) {
             Ok(person) => person,
             Err(_)
                 if chain
@@ -366,24 +273,20 @@ impl Metadata {
         pushed: &RevocationSet,
         time: u64,
     ) -> Result<RevocationSet, CoordinationError> {
-        let publisher = self
-            .controls
-            .iter()
-            .find(|c| c.control.scope == scope)
-            .ok_or(CoordinationError::UnknownDomain)?
-            .control
+        let domain = self.domain(scope)?;
+        let publisher = domain
+            .control()
             .publisher
             .as_deref()
             .copied()
             .ok_or(CoordinationError::Denied(Refusal::NoPublisher))?;
-        let domain = self.state.find(scope)?;
         if !domain.open() {
             return Err(CoordinationError::Denied(Refusal::ClosedDomain));
         }
         pushed
             .verify_in(rocky_credentials::DatabaseContext { publisher, scope })
             .map_err(|_| CoordinationError::Denied(Refusal::InvalidRevocations))?;
-        let mut merged = domain.revocations.clone();
+        let mut merged = domain.revocations().clone();
         merged
             .merge(pushed, publisher, scope.app, time)
             .map_err(|_| CoordinationError::Denied(Refusal::InvalidRevocations))?;
@@ -394,26 +297,20 @@ impl Metadata {
         scope: Scope,
         pushed: &RevocationSet,
     ) -> Result<Outcome, CoordinationError> {
-        let time = self.state.time;
+        let time = self.ledger.time;
         let merged = self.merged_revocations(scope, pushed, time)?;
         let bytes = encode(&merged)?.len();
-        let growth = bytes.saturating_sub(self.state.find(scope)?.revocation_bytes);
-        if growth > self.tenant_available(scope)?
-            || growth
-                > self
-                    .state
-                    .limits
-                    .total_bytes
-                    .saturating_sub(self.total_used()?)
-        {
+        let growth = bytes.saturating_sub(self.domain(scope)?.revocation_bytes);
+        if growth > self.tenant_available(scope)? || growth > self.total_available() {
             return Err(CoordinationError::Backpressure);
         }
         let digest = merged
             .digest(time)
             .map_err(|_| CoordinationError::Corrupt)?;
-        let domain = self.state.domain(scope)?;
-        domain.revocations = merged;
-        domain.revocation_bytes = bytes;
+        self.update_domain(scope, |domain| {
+            domain.revoke(merged, bytes);
+            Ok(())
+        })?;
         Ok(Outcome::Revoked(digest))
     }
     fn counter(
@@ -422,9 +319,8 @@ impl Metadata {
         counter: &crate::counters::Name,
         request: &Request,
     ) -> Result<Outcome, CoordinationError> {
-        self.counter_authorized(scope, false, request, self.state.time)?;
-        let domain = self.state.find(scope)?;
-        Ok(Outcome::Counter(domain.counters.read(counter)))
+        self.counter_authorized(scope, false, request, self.ledger.time)?;
+        Ok(Outcome::Counter(self.domain(scope)?.counters.read(counter)))
     }
     fn claim(
         &mut self,
@@ -433,34 +329,34 @@ impl Metadata {
         claim: crate::counters::Claim,
         request: &Request,
     ) -> Result<Outcome, CoordinationError> {
-        let time = self.state.time;
+        let time = self.ledger.time;
         self.counter_authorized(scope, true, request, time)?;
-        let available = self.tenant_available(scope)?.min(
-            self.state
-                .limits
-                .total_bytes
-                .saturating_sub(self.total_used()?),
-        );
-        self.state
-            .domain(scope)?
-            .counters
-            .claim(counter, claim, time, available)
-            .map(Outcome::Claimed)
+        let available = self.tenant_available(scope)?.min(self.total_available());
+        self.update_domain(scope, |domain| {
+            domain.counters.claim(counter, claim, time, available)
+        })
+        .map(Outcome::Claimed)
     }
     fn issuer(&self, scope: Scope) -> Option<PublicKey> {
-        self.controls
-            .iter()
-            .find(|c| c.control.scope == scope)
-            .map(|c| c.issuer)
+        self.ledger
+            .domains
+            .get(&scope)
+            .map(|domain| domain.certificate.issuer)
     }
-    fn tenant(&self, key: PublicKey) -> Result<&Tenant, CoordinationError> {
-        self.tenants
-            .iter()
-            .find(|t| t.key == key)
+    fn tenant(&self, key: PublicKey) -> Result<&ledger::Tenant, CoordinationError> {
+        self.ledger
+            .tenants
+            .get(&Key::from(key))
             .ok_or(CoordinationError::Denied(Refusal::UnknownTenant))
     }
+    fn registered(&self, key: PublicKey) -> Option<PublicKey> {
+        self.ledger
+            .tenants
+            .contains_key(&Key::from(key))
+            .then_some(key)
+    }
     fn genesis_bound(&self, scope: Scope) -> bool {
-        self.genesis
+        self.genesis()
             .genesis
             .authorities
             .iter()
@@ -469,16 +365,16 @@ impl Metadata {
     fn is_scope_authority(&self, scope: Scope, key: PublicKey) -> bool {
         if self.genesis_bound(scope) {
             return self
-                .genesis
+                .genesis()
                 .genesis
                 .authorities
                 .iter()
                 .any(|a| a.scope == scope && a.issuer == key);
         }
-        self.issuer(scope) == Some(key) && self.tenants.iter().any(|t| t.key == key)
+        self.issuer(scope) == Some(key) && self.registered(key).is_some()
     }
     pub(crate) fn retry_tenant(&self, request: &Request) -> Option<PublicKey> {
-        self.genesis.genesis.public.as_ref()?;
+        self.genesis().genesis.public.as_ref()?;
         let (scope, counter) = match &request.operation {
             Operation::Register(_) | Operation::Usage => return Some(request.key),
             Operation::Membership { .. } => return None,
@@ -486,7 +382,7 @@ impl Metadata {
             Operation::Close { scope } | Operation::Revoke { scope, .. } => (*scope, false),
             Operation::Claim { scope, .. } | Operation::Counter { scope, .. } => (*scope, true),
         };
-        let certificate = self.controls.iter().find(|c| c.control.scope == scope)?;
+        let certificate = &self.ledger.domains.get(&scope)?.certificate;
         if certificate.issuer != request.key
             && !self.calls_as_admin(&certificate.control, request, request.time)
             && !(counter
@@ -496,97 +392,54 @@ impl Metadata {
         {
             return None;
         }
-        self.tenant(certificate.issuer).ok().map(|t| t.key)
+        self.registered(certificate.issuer)
     }
     /// The tenant whose lane a request uses, if any.
     pub fn tenant_lane(&self, request: &Request) -> Option<PublicKey> {
-        self.tenant(self.retry_tenant(request)?).ok().map(|t| t.key)
+        self.registered(self.retry_tenant(request)?)
     }
-    fn certificate_bytes(certificate: &ControlCertificate) -> Result<usize, CoordinationError> {
-        Ok(ACCOUNTED_DOMAIN_BYTES + encode(certificate)?.len())
+    fn total_available(&self) -> usize {
+        self.ledger
+            .limits
+            .total_bytes
+            .saturating_sub(self.total_used())
     }
-    fn tenant_used(&self, issuer: PublicKey) -> Result<usize, CoordinationError> {
-        let mut used =
-            usize::from(self.tenants.iter().any(|t| t.key == issuer)) * ACCOUNTED_TENANT_BYTES;
-        for certificate in self.controls.iter().filter(|c| c.issuer == issuer) {
-            used += Self::certificate_bytes(certificate)?;
-            if let Some(domain) = self
-                .state
-                .domains
-                .iter()
-                .find(|d| d.scope == certificate.control.scope)
-            {
-                used += domain.bytes();
-            }
-        }
-        Ok(used)
-    }
-    /// Accounted bytes of all state.
-    pub fn total_used(&self) -> Result<usize, CoordinationError> {
-        let mut used = self.state.bytes() + self.tenants.len() * ACCOUNTED_TENANT_BYTES;
-        for certificate in &self.controls {
-            used += Self::certificate_bytes(certificate)?;
-        }
-        Ok(used)
-    }
-    fn issuer_available(&self, issuer: PublicKey) -> Result<usize, CoordinationError> {
+    fn issuer_available(&self, issuer: PublicKey) -> usize {
         let own = self
-            .state
+            .ledger
             .limits
             .tenant_bytes
-            .saturating_sub(self.tenant_used(issuer)?);
-        if self.genesis.genesis.public.is_none() {
-            return Ok(own);
+            .saturating_sub(self.tenant_used(issuer));
+        if self.genesis().genesis.public.is_none() {
+            return own;
         }
-        Ok(own.min(
-            self.state
-                .limits
-                .total_bytes
-                .saturating_sub(self.total_used()?),
-        ))
+        own.min(self.total_available())
     }
     fn tenant_available(&self, scope: Scope) -> Result<usize, CoordinationError> {
         let issuer = self.issuer(scope).ok_or(CoordinationError::UnknownDomain)?;
-        self.issuer_available(issuer)
+        Ok(self.issuer_available(issuer))
     }
     fn usage(&self, key: PublicKey) -> Result<Usage, CoordinationError> {
         let tenant = self.tenant(key)?;
-        let mut usage = Usage {
-            bytes: self.tenant_used(key)?,
-            registrations_today: if tenant.day == self.state.time / DAY {
+        Ok(Usage {
+            bytes: self.tenant_used(key),
+            registrations_today: if tenant.day == self.ledger.time / DAY {
                 tenant.registrations
             } else {
                 0
             },
-            ..Usage::default()
-        };
-        for certificate in self.controls.iter().filter(|c| c.issuer == key) {
-            let open = self
-                .state
-                .domains
-                .iter()
-                .any(|d| d.scope == certificate.control.scope && d.open());
-            if open {
-                usage.open_domains += 1;
-            } else {
-                usage.closed_domains += 1;
-            }
-        }
-        Ok(usage)
+            open_domains: self.open_domains(key),
+            closed_domains: self.closed_domains(key),
+        })
     }
-    fn admin_budget(
-        &self,
-        certificate: &ControlCertificate,
-        retired: Option<Scope>,
-    ) -> Result<(), CoordinationError> {
+    fn admin_budget(&self, certificate: &ControlCertificate) -> Result<(), CoordinationError> {
+        let scope = certificate.control.scope;
         let mut keys: BTreeSet<_> = certificate.control.admins.iter().copied().collect();
-        for existing in self.controls.iter().filter(|c| {
-            c.issuer == certificate.issuer
-                && c.control.scope != certificate.control.scope
-                && Some(c.control.scope) != retired
-                && self.state.find(c.control.scope).is_ok_and(Domain::open)
-        }) {
-            keys.extend(existing.control.admins.iter().copied());
+        for existing in self
+            .issued(certificate.issuer)
+            .filter(|domain| domain.control().scope != scope && domain.open())
+        {
+            keys.extend(existing.control().admins.iter().copied());
         }
         if keys.len() > MAX_ADMINS {
             return Err(CoordinationError::Backpressure);
@@ -598,50 +451,51 @@ impl Metadata {
         certificate: &ControlCertificate,
         time: u64,
     ) -> Result<(), CoordinationError> {
-        self.admin_budget(certificate, None)?;
+        self.admin_budget(certificate)?;
         let scope = certificate.control.scope;
+        if self.retired(scope) {
+            return Err(CoordinationError::Denied(Refusal::ClosedDomain));
+        }
         if self.genesis_bound(scope) || self.issuer(scope).is_none() {
-            return certificate.verify(&self.genesis.genesis, time);
+            return certificate.verify(&self.genesis().genesis, time);
         }
         if !self.is_scope_authority(scope, certificate.issuer) {
             return Err(CoordinationError::Denied(Refusal::NotDomainAuthority));
         }
-        certificate.check_without_authority(&self.genesis.genesis, time)
+        certificate.check_without_authority(&self.genesis().genesis, time)
     }
     fn control(&mut self, certificate: ControlCertificate) -> Result<Outcome, CoordinationError> {
-        let control = &certificate.control;
+        let scope = certificate.control.scope;
         let reference = certificate.reference()?;
-        if let Some(index) = self
-            .controls
-            .iter()
-            .position(|c| c.control.scope == control.scope)
-        {
-            let old = &self.controls[index];
-            if control.revision
+        if let Some(old) = self.ledger.domains.get(&scope) {
+            if certificate.control.revision
                 != old
-                    .control
+                    .control()
                     .revision
                     .checked_add(1)
                     .ok_or(CoordinationError::Configuration)?
             {
                 return Err(CoordinationError::Configuration);
             }
-            let changes_authority =
-                old.issuer != certificate.issuer || old.control.publisher != control.publisher;
+            let changes_authority = old.certificate.issuer != certificate.issuer
+                || old.control().publisher != certificate.control.publisher;
             if changes_authority {
                 return Err(CoordinationError::Denied(Refusal::NotDomainAuthority));
             }
-            let growth = Self::certificate_bytes(&certificate)?
-                .saturating_sub(Self::certificate_bytes(old)?);
-            if growth > self.issuer_available(certificate.issuer)? {
+            let growth = certificate_bytes(&certificate)?
+                .saturating_sub(certificate_bytes(&old.certificate)?);
+            if growth > self.issuer_available(certificate.issuer) {
                 return Err(CoordinationError::Backpressure);
             }
-            if !self.state.find(control.scope)?.open() {
+            if !old.open() {
                 return Err(CoordinationError::Denied(Refusal::ClosedDomain));
             }
-            self.controls[index] = certificate;
+            self.update_domain(scope, |domain| {
+                domain.certificate = certificate;
+                Ok(())
+            })?;
         } else {
-            if control.revision != 1 || self.controls.len() >= 64 {
+            if certificate.control.revision != 1 {
                 return Err(CoordinationError::Configuration);
             }
             self.tenant_admits(certificate.issuer)?;
@@ -650,25 +504,11 @@ impl Metadata {
         Ok(Outcome::Controlled(reference))
     }
     fn install(&mut self, certificate: ControlCertificate) -> Result<(), CoordinationError> {
-        self.admin_budget(&certificate, None)?;
-        let control = &certificate.control;
-        self.state.domains.push(Domain::new(control.scope));
-        self.controls.push(certificate);
-        Ok(())
+        self.admin_budget(&certificate)?;
+        self.insert_domain(certificate)
     }
     fn tenant_admits(&self, issuer: PublicKey) -> Result<(), CoordinationError> {
-        let open = self
-            .controls
-            .iter()
-            .filter(|c| c.issuer == issuer)
-            .filter(|c| {
-                self.state
-                    .domains
-                    .iter()
-                    .any(|d| d.scope == c.control.scope && d.open())
-            })
-            .count();
-        if open >= self.state.limits.tenant_domains {
+        if self.open_domains(issuer) >= self.ledger.limits.tenant_domains {
             return Err(CoordinationError::Backpressure);
         }
         Ok(())
@@ -679,45 +519,30 @@ impl Metadata {
         certificate: &ControlCertificate,
     ) -> Result<(), CoordinationError> {
         let public = self
-            .genesis
+            .genesis()
             .genesis
             .public
             .as_ref()
             .ok_or(CoordinationError::Denied(Refusal::NoPublicService))?;
-        let day = self.state.time / DAY;
-        let mut cost = Self::certificate_bytes(certificate)?;
-        match self.tenants.iter().find(|t| t.key == tenant) {
+        let day = self.ledger.time / DAY;
+        let mut cost = certificate_bytes(certificate)?;
+        match self.ledger.tenants.get(&Key::from(tenant)) {
             Some(known) => {
                 if known.day == day && known.registrations >= public.registrations_per_day {
                     return Err(CoordinationError::Backpressure);
                 }
             }
             None => {
-                if self.tenants.len() >= public.tenants as usize {
+                if self.ledger.tenants.len() >= public.tenants as usize {
                     return Err(CoordinationError::Backpressure);
                 }
                 cost += ACCOUNTED_TENANT_BYTES;
             }
         }
-        if self.controls.len() >= MAX_PUBLIC_DOMAINS || cost > self.issuer_available(tenant)? {
+        if cost > self.issuer_available(tenant) {
             return Err(CoordinationError::Backpressure);
         }
         self.tenant_admits(tenant)
-    }
-    fn count_registration(&mut self, tenant: PublicKey) {
-        let day = self.state.time / DAY;
-        match self.tenants.iter_mut().find(|t| t.key == tenant) {
-            Some(known) if known.day == day => known.registrations += 1,
-            Some(known) => {
-                known.day = day;
-                known.registrations = 1;
-            }
-            None => self.tenants.push(Tenant {
-                key: tenant,
-                day,
-                registrations: 1,
-            }),
-        }
     }
     fn registration_authorized(
         &self,
@@ -728,7 +553,7 @@ impl Metadata {
         time: u64,
     ) -> Result<(), CoordinationError> {
         let public = self
-            .genesis
+            .genesis()
             .genesis
             .public
             .as_ref()
@@ -764,23 +589,19 @@ impl Metadata {
         if self.genesis_bound(scope) {
             return Err(CoordinationError::Denied(Refusal::NotDomainAuthority));
         }
-        self.admin_budget(certificate, None)?;
-        certificate.check_without_authority(&self.genesis.genesis, time)
+        self.admin_budget(certificate)?;
+        certificate.check_without_authority(&self.genesis().genesis, time)
     }
     fn current_control(
         &self,
         scope: Scope,
         time: u64,
     ) -> Result<&DomainControl, CoordinationError> {
-        let certificate = self
-            .controls
-            .iter()
-            .find(|c| c.control.scope == scope)
-            .ok_or(CoordinationError::UnknownDomain)?;
+        let certificate = &self.domain(scope)?.certificate;
         if self.genesis_bound(scope) {
-            certificate.verify(&self.genesis.genesis, time)?;
+            certificate.verify(&self.genesis().genesis, time)?;
         } else {
-            certificate.check_without_authority(&self.genesis.genesis, time)?;
+            certificate.check_without_authority(&self.genesis().genesis, time)?;
         }
         Ok(&certificate.control)
     }
@@ -802,20 +623,25 @@ impl Metadata {
         }
         request.identity(time).is_some_and(|identity| {
             control.admins.contains(&identity)
-                && self.state.find(control.scope).is_ok_and(|domain| {
-                    !domain.revocations.revokes_origin(&identity)
-                        && !domain.revocations.ends_node_of(identity, request.key, true)
+                && self.domain(control.scope).is_ok_and(|domain| {
+                    !domain.revocations().revokes_origin(&identity)
+                        && !domain
+                            .revocations()
+                            .ends_node_of(identity, request.key, true)
                 })
         })
     }
     fn closure_authorized(&self, request: &Request, scope: Scope) -> Result<(), CoordinationError> {
+        if self.retired(scope) {
+            return Err(CoordinationError::Denied(Refusal::ClosedDomain));
+        }
         if !self.is_scope_authority(scope, request.key) || self.issuer(scope) != Some(request.key) {
             return Err(CoordinationError::Denied(Refusal::NotDomainAuthority));
         }
         Ok(())
     }
     fn transition(&mut self, request: &Request) -> Result<Outcome, CoordinationError> {
-        let time = self.state.time;
+        let time = self.ledger.time;
         match &request.operation {
             Operation::Control(certificate) => {
                 if certificate.issuer != request.key {
@@ -838,9 +664,12 @@ impl Metadata {
                     time,
                 )?;
                 let scope = certificate.control.scope;
-                if let Some(known) = self.controls.iter().find(|c| c.control.scope == scope) {
-                    let still_open = self.state.find(scope).is_ok_and(Domain::open);
-                    let same_registration_retried = known == certificate && still_open;
+                if self.retired(scope) {
+                    return Err(CoordinationError::Denied(Refusal::AlreadyRegistered));
+                }
+                if let Some(known) = self.ledger.domains.get(&scope) {
+                    let same_registration_retried =
+                        known.certificate == *certificate && known.open();
                     return if same_registration_retried {
                         certificate.reference().map(Outcome::Controlled)
                     } else {
@@ -873,36 +702,43 @@ impl Metadata {
             Operation::Revoke { scope, revocations } => self.revoke(*scope, revocations),
             Operation::Close { scope } => {
                 self.closure_authorized(request, *scope)?;
-                self.state.close(*scope).map(|()| Outcome::Closed)
+                self.close(*scope).map(|()| Outcome::Closed)
             }
             Operation::Membership {
                 voters,
                 expected,
                 expected_revision,
             } => {
-                if request.key != self.genesis.genesis.membership_authority {
+                if request.key != self.genesis().genesis.membership_authority {
                     return Err(CoordinationError::Denied(Refusal::NotMembershipAuthority));
                 }
                 if voters.len() < 2
                     || !voters
                         .iter()
-                        .all(|id| self.genesis.genesis.voters.iter().any(|v| v.id == *id))
+                        .all(|id| self.genesis().genesis.voters.iter().any(|v| v.id == *id))
                 {
                     return Err(CoordinationError::Denied(Refusal::UnknownVoter));
                 }
-                if expected != &self.desired_voters
-                    || *expected_revision != self.membership_revision
+                if expected != &self.ledger.desired_voters
+                    || *expected_revision != self.ledger.membership_revision
                 {
                     return Err(CoordinationError::Configuration);
                 }
-                self.membership_revision = self
+                self.ledger.membership_revision = self
+                    .ledger
                     .membership_revision
                     .checked_add(1)
                     .ok_or(CoordinationError::Configuration)?;
-                self.desired_voters = voters.clone();
+                self.ledger.desired_voters = voters.clone();
                 Ok(Outcome::Membership(voters.clone()))
             }
         }
+    }
+}
+fn retry_key(request: &Request) -> RetryKey {
+    RetryKey {
+        key: Key::from(request.key),
+        id: request.id,
     }
 }
 
@@ -916,6 +752,9 @@ mod retention_tests;
 #[cfg(test)]
 #[path = "machine/counter_tests.rs"]
 mod counter_tests;
+#[cfg(test)]
+#[path = "machine/eviction_tests.rs"]
+mod eviction_tests;
 #[cfg(test)]
 #[path = "machine/fixture.rs"]
 mod fixture;

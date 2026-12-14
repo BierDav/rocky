@@ -65,7 +65,7 @@ impl Fixture {
     }
     pub(super) fn certified(&self, operation: Operation, key: &PrivateKey, time: u64) -> Request {
         Request::certified(
-            self.state.genesis.id().unwrap(),
+            self.state.genesis().id().unwrap(),
             crate::transport::nonce(),
             operation,
             (

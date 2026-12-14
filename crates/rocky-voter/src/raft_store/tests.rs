@@ -352,10 +352,10 @@ async fn snapshots_larger_than_32_mib_can_be_saved_and_loaded() {
         .write_snapshot(
             genesis.id().unwrap(),
             &meta,
-            large_payload.clone(),
+            &large_payload,
             "large_snapshot_test",
         )
-        .expect("writing a >32 MiB snapshot should succeed under 1 GiB store limit");
+        .expect("writing a >32 MiB snapshot should succeed under the store limit");
     let path = store.snapshots_dir().join(file_name(snapshot_index(&meta)));
     let raw = read(&path).expect("reading snapshot file should succeed");
     assert!(raw.len() > LARGE_SNAPSHOT_BYTES);
@@ -363,7 +363,7 @@ async fn snapshots_larger_than_32_mib_can_be_saved_and_loaded() {
     let unsealed: SnapshotFile =
         unseal(SNAPSHOT_LABEL, &raw).expect("unsealing >32 MiB snapshot should succeed");
     assert_eq!(unsealed.meta, meta);
-    assert_eq!(unsealed.metadata.0.len(), LARGE_SNAPSHOT_BYTES);
+    assert_eq!(unsealed.metadata.0, large_payload);
 }
 
 const LARGE_SNAPSHOT_BYTES: usize = 33 * 1024 * 1024;

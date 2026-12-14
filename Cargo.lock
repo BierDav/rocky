@@ -5915,6 +5915,7 @@ dependencies = [
 name = "rocky-coordinator"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
  "p2panda-core",
  "rocky-coordinator",
  "rocky-core",

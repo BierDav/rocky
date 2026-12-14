@@ -1228,6 +1228,16 @@ lifetime)` extends the registration before it expires and needs both, so keep
 `ControlReceipt` as `receipt.to_bytes()` (read back with
 `ControlReceipt::from_bytes`).
 
+A registration that expired can still be renewed for 30 days
+(`DOMAIN_RETIREMENT`), and a closed database's counters stay readable as
+long. After that the coordinator retires the database for good: its counters
+are gone, every call is refused with `Refusal::ClosedDomain`, and it is never
+registered again, so its numbers never repeat. A tenant holding no database
+leaves the coordinator after the day of its last registration and comes back
+with its next one. Tenants of a public service share its storage first come:
+`register` and `claim` answer `Backpressure` when the service's or the
+tenant's own budget is spent.
+
 A counter is the unit of uniqueness: a key is admitted once per counter, so
 every door, till or device that must agree claims against the same name, such
 as one `admissions` counter for all doors. A counter per door would admit a

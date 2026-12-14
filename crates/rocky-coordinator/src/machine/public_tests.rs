@@ -8,16 +8,16 @@ use crate::transport::nonce;
 use p2panda_core::PrivateKey;
 use rocky_credentials::Publisher;
 
-const T: u64 = 1_900_000_000;
+pub(super) const T: u64 = 1_900_000_000;
 
-struct Tenant {
-    key: PrivateKey,
+pub(super) struct Tenant {
+    pub(super) key: PrivateKey,
     publisher: PrivateKey,
-    executor: PrivateKey,
+    pub(super) executor: PrivateKey,
     alternate: PrivateKey,
 }
 impl Tenant {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             key: PrivateKey::new(),
             publisher: PrivateKey::new(),
@@ -28,7 +28,7 @@ impl Tenant {
     fn app(&self) -> AppId {
         ApplicationManifest::app_id(*self.publisher.public_key().as_bytes(), "notes")
     }
-    fn scope(&self, n: u8) -> Scope {
+    pub(super) fn scope(&self, n: u8) -> Scope {
         Scope {
             mesh: MeshId([n; 16]),
             app: self.app(),
@@ -48,7 +48,12 @@ impl Tenant {
         )
         .unwrap()
     }
-    fn control(&self, scope: Scope, revision: u64, admins: &[&PrivateKey]) -> ControlCertificate {
+    pub(super) fn control(
+        &self,
+        scope: Scope,
+        revision: u64,
+        admins: &[&PrivateKey],
+    ) -> ControlCertificate {
         self.signed_control(scope, revision, admins, &self.key)
     }
     fn signed_control(
@@ -73,11 +78,11 @@ impl Tenant {
         .unwrap()
     }
 }
-struct Service {
-    genesis: CertifiedGenesis,
+pub(super) struct Service {
+    pub(super) genesis: CertifiedGenesis,
     provider: PrivateKey,
 }
-fn limits() -> Limits {
+pub(super) fn limits() -> Limits {
     Limits {
         tenant_domains: 2,
         tenant_bytes: 12 * 1024,
@@ -93,10 +98,13 @@ fn log_limits() -> Limits {
     }
 }
 impl Service {
-    fn new(admission: bool) -> Self {
+    pub(super) fn new(admission: bool) -> Self {
         Self::with(admission, limits())
     }
     fn with(admission: bool, limits: Limits) -> Self {
+        Self::sized(admission, limits, 2)
+    }
+    pub(super) fn sized(admission: bool, limits: Limits, tenants: u32) -> Self {
         let root = PrivateKey::new();
         let provider = PrivateKey::new();
         let voters: Vec<_> = (1..=3)
@@ -124,7 +132,7 @@ impl Service {
                         .collect(),
                     admission: admission.then(|| provider.public_key()),
                     limits,
-                    tenants: 2,
+                    tenants,
                     registrations_per_day: 3,
                     tenant_lanes: 4,
                 }),
@@ -135,7 +143,7 @@ impl Service {
         .unwrap();
         Self { genesis, provider }
     }
-    fn open(&self) -> Metadata {
+    pub(super) fn open(&self) -> Metadata {
         Metadata::with_limits(self.genesis.clone(), self.genesis.limits()).unwrap()
     }
     fn admission(&self, tenant: &Tenant) -> SignedTenantAdmission {
@@ -150,7 +158,7 @@ impl Service {
         )
         .unwrap()
     }
-    fn apply(
+    pub(super) fn apply(
         &self,
         metadata: &mut Metadata,
         key: &PrivateKey,
@@ -183,7 +191,7 @@ impl Service {
         .unwrap();
         metadata.read(&request)
     }
-    fn register(
+    pub(super) fn register(
         &self,
         metadata: &mut Metadata,
         tenant: &Tenant,
@@ -209,26 +217,26 @@ impl Service {
             time,
         )
     }
-    fn claim(&self, metadata: &mut Metadata, key: &PrivateKey, scope: Scope) -> i64 {
+    pub(super) fn claim(&self, metadata: &mut Metadata, key: &PrivateKey, scope: Scope) -> i64 {
         match self.apply(metadata, key, claim(scope), T) {
             Ok(Outcome::Claimed(Claimed::First(value))) => value,
             other => panic!("claim: {other:?}"),
         }
     }
-    fn reading(&self, metadata: &Metadata, key: &PrivateKey, scope: Scope) -> i64 {
+    pub(super) fn reading(&self, metadata: &Metadata, key: &PrivateKey, scope: Scope) -> i64 {
         match self.read(metadata, key, read(scope)) {
             Ok(Outcome::Counter(value)) => value,
             other => panic!("reading: {other:?}"),
         }
     }
 }
-fn read(scope: Scope) -> Operation {
+pub(super) fn read(scope: Scope) -> Operation {
     Operation::Counter {
         scope,
         counter: Name::new("invoices").unwrap(),
     }
 }
-fn claim(scope: Scope) -> Operation {
+pub(super) fn claim(scope: Scope) -> Operation {
     Operation::claim(
         scope,
         Name::new("invoices").unwrap(),
@@ -291,8 +299,8 @@ fn tenants_register_isolated_domains_without_reaching_each_other() {
         }
     }
     assert_eq!(
-        m.total_used().unwrap(),
-        m.tenant_used(a.key.public_key()).unwrap() + m.tenant_used(b.key.public_key()).unwrap(),
+        m.total_used(),
+        m.tenant_used(a.key.public_key()) + m.tenant_used(b.key.public_key()),
         "every accounted byte belongs to a tenant, including its account record"
     );
     assert_eq!(
@@ -336,7 +344,7 @@ fn tenants_register_isolated_domains_without_reaching_each_other() {
         Outcome::Usage(Usage {
             open_domains: 1,
             closed_domains: 0,
-            bytes: m.tenant_used(a.key.public_key()).unwrap(),
+            bytes: m.tenant_used(a.key.public_key()),
             registrations_today: 1,
         })
     );
@@ -459,8 +467,8 @@ fn admission_quotas_and_churn_bound_every_tenant() {
             }
             Err(error) => Err(error),
         };
-        assert!(m.tenant_used(a.key.public_key()).unwrap() <= limits().tenant_bytes);
-        assert!(m.total_used().unwrap() <= limits().total_bytes);
+        assert!(m.tenant_used(a.key.public_key()) <= limits().tenant_bytes);
+        assert!(m.total_used() <= limits().total_bytes);
         if outcome.is_err() {
             break;
         }
@@ -521,16 +529,10 @@ fn retained_outcomes_are_bounded_per_tenant() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-fn a_public_genesis_needs_disjoint_budgets() {
+fn a_genesis_needs_authorities_or_a_public_service() {
     let service = Service::new(false);
     let mut genesis = service.genesis.genesis.clone();
-    let public = genesis.public.as_mut().unwrap();
-    public.tenants = 3;
     let root = PrivateKey::new();
-    assert_eq!(
-        CertifiedGenesis::sign(genesis.clone(), &root).err(),
-        Some(CoordinationError::Configuration)
-    );
     genesis.public = None;
     assert_eq!(
         CertifiedGenesis::sign(genesis, &root).err(),
@@ -614,70 +616,46 @@ fn a_registered_control_names_the_publisher_of_its_coordination_grant() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-fn limits_at_1_gib_bounds_validate_correctly() {
-    let max_total = crate::certified::MAX_STORE / 4 * 3;
-    assert_eq!(max_total, 768 * 1024 * 1024);
-
-    let valid_limits = Limits {
+fn limits_bound_each_tenant_by_the_total_and_the_total_by_the_store() {
+    let max_total = usize::try_from(crate::certified::MAX_STORE / 4 * 3).unwrap();
+    assert_eq!(max_total, 3 << 30);
+    let valid = Limits {
         tenant_domains: 16,
-        tenant_bytes: 1024 * 1024,
+        tenant_bytes: 1 << 20,
         total_bytes: max_total,
         retry_window: 3600,
         retry_records: 64,
     };
-    assert!(valid_limits.validate().is_ok());
-
-    let mut invalid_limits = valid_limits;
-    invalid_limits.total_bytes = max_total + 1;
-    assert_eq!(
-        invalid_limits.validate().err(),
-        Some(CoordinationError::Configuration)
-    );
-
+    assert!(valid.validate().is_ok());
+    for invalid in [
+        Limits {
+            total_bytes: max_total + 1,
+            ..valid
+        },
+        Limits {
+            tenant_bytes: valid.total_bytes + 1,
+            ..valid
+        },
+        Limits {
+            retry_records: MAX_RECORDS + 1,
+            ..valid
+        },
+    ] {
+        assert_eq!(
+            invalid.validate().err(),
+            Some(CoordinationError::Configuration),
+            "{invalid:?}"
+        );
+    }
     let service = Service::new(false);
-    let voters = &service.genesis.genesis.voters;
-    let endpoints = service
-        .genesis
-        .genesis
-        .public
-        .as_ref()
-        .unwrap()
-        .endpoints
-        .clone();
-
     let public = PublicService {
-        endpoints: endpoints.clone(),
-        admission: None,
-        limits: valid_limits,
-        tenants: 768,
+        limits: valid,
+        tenants: u32::MAX,
         registrations_per_day: 256,
-        tenant_lanes: 4,
+        ..service.genesis.genesis.public.clone().unwrap()
     };
     assert!(
-        public.validate(voters).is_ok(),
-        "768 tenants of 1 MiB and 64 retry records each fit the service"
-    );
-
-    let starved = PublicService {
-        tenants: 769,
-        ..public.clone()
-    };
-    assert_eq!(
-        starved.validate(voters).err(),
-        Some(CoordinationError::Configuration),
-        "769 tenants of 1 MiB exceed the 768 MiB total"
-    );
-
-    let too_many_retries = PublicService {
-        limits: Limits {
-            retry_records: 128,
-            ..valid_limits
-        },
-        ..public
-    };
-    assert_eq!(
-        too_many_retries.validate(voters).err(),
-        Some(CoordinationError::Configuration),
-        "768 tenants of 128 retry records each exceed the record budget"
+        public.validate(&service.genesis.genesis.voters).is_ok(),
+        "four billion tenants of 1 MiB may share a 3 GiB total"
     );
 }

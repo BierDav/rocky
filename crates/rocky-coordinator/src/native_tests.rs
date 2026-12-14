@@ -136,7 +136,7 @@ fn membership_replays_cannot_reverse_a_later_configuration_after_retry_expiry() 
         metadata.apply_at(later, &sign([1; 32], plan, later)),
         Err(CoordinationError::Configuration)
     );
-    assert_eq!(metadata.desired_voters, [1, 2, 3].into());
+    assert_eq!(*metadata.desired_voters(), [1, 2, 3].into());
 }
 
 #[tokio::test]

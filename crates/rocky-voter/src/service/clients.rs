@@ -188,7 +188,7 @@ impl VoterService {
             .tenant_lanes
             .lock()
             .map_err(|_| CoordinationError::Corrupt)?;
-        if lanes.len() > public.tenants as usize {
+        if lanes.len() > CLIENT_LANES as usize {
             let permits_per_lane = public.tenant_lanes as usize;
             lanes.retain(|_, lane| lane.available_permits() < permits_per_lane);
         }

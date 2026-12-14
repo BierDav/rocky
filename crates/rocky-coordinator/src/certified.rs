@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 pub const MAX_FRAME: usize = 256 * 1024;
 /// Retry records all tenants may hold together.
 pub const MAX_RECORDS: usize = 65536;
-/// The largest encoded state a decoder accepts, in bytes.
-pub const MAX_STORE: usize = 1024 * 1024 * 1024;
+/// The largest encoded state a decoder accepts, in bytes: 4 GiB.
+pub const MAX_STORE: u64 = 4 << 30;
 const CONTROL_LABEL: &str = "rocky.control.v5";
 
 /// One Raft voter of the coordinator.
@@ -131,7 +131,8 @@ pub struct PublicService {
     pub admission: Option<PublicKey>,
     /// Storage and retry limits.
     pub limits: crate::retention::Limits,
-    /// The most tenants the service holds.
+    /// The most tenants the service holds at once; a tenant holding no database and no retry
+    /// record leaves after the day of its last registration.
     pub tenants: u32,
     /// Registrations one tenant may make per day.
     pub registrations_per_day: u32,
@@ -158,7 +159,6 @@ impl PublicService {
                     || e.route.len() > 1024
             })
             || self.tenants == 0
-            || !self.every_tenant_budget_fits()
             || self.registrations_per_day == 0
             || self.tenant_lanes == 0
             || self.tenant_lanes > CLIENT_LANES / 2
@@ -166,13 +166,6 @@ impl PublicService {
             return Err(CoordinationError::Configuration);
         }
         Ok(())
-    }
-    fn every_tenant_budget_fits(&self) -> bool {
-        let tenants = self.tenants as usize;
-        tenants.saturating_mul(self.limits.tenant_bytes) <= self.limits.total_bytes
-            && MAX_RECORDS
-                .checked_sub(self.limits.retry_records)
-                .is_some_and(|room| tenants.saturating_mul(self.limits.retry_records) <= room)
     }
 }
 /// A coordinator deployment's founding configuration.
@@ -304,14 +297,29 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, CoordinationError> {
 }
 /// Decodes canonical CBOR, refusing a non-canonical encoding.
 pub fn decode<T: Serialize + DeserializeOwned>(data: &[u8]) -> Result<T, CoordinationError> {
-    if data.len() > MAX_STORE {
+    if data.len() as u64 > MAX_STORE {
         return Err(CoordinationError::Denied(Refusal::Oversized));
     }
     let value = p2panda_core::cbor::decode_cbor(data).map_err(|_| CoordinationError::Corrupt)?;
-    if encode(&value)? != data {
+    let mut unmatched = Unmatched(data);
+    ciborium::into_writer(&value, &mut unmatched).map_err(|_| CoordinationError::Corrupt)?;
+    if !unmatched.0.is_empty() {
         return Err(CoordinationError::Corrupt);
     }
     Ok(value)
+}
+pub(crate) struct Unmatched<'a>(pub(crate) &'a [u8]);
+impl std::io::Write for Unmatched<'_> {
+    fn write(&mut self, written: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(written)
+            .ok_or_else(|| std::io::Error::other("not the canonical encoding"))?;
+        Ok(written.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 /// The bytes a signature covers: a domain label and a value.
 pub fn bytes<T: Serialize>(label: &str, value: &T) -> Result<Vec<u8>, CoordinationError> {

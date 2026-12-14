@@ -15,6 +15,7 @@ pub use counters::{Claim, Claimed, Name};
 #[cfg(feature = "database")]
 pub use database::{ControlReceipt, CounterError, Counters};
 pub use error::{CoordinationError, Refusal};
+pub use retention::DOMAIN_RETIREMENT;
 #[cfg(feature = "voter")]
 pub use retention::Limits;
 pub use tenancy::Tenant;

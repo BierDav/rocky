@@ -112,7 +112,6 @@ struct Opened {
 struct Control {
     cancelled: Arc<AtomicBool>,
     ended: Mutex<Option<End>>,
-    alive: task::Held,
     dropped: AtomicBool,
     wake: mpsc::WeakUnboundedSender<Request>,
     released: watch::Sender<bool>,
@@ -135,6 +134,14 @@ impl Control {
     fn ending(&self) -> Option<End> {
         self.ended.lock().ok().and_then(|ended| *ended)
     }
+    fn stop(&self, end: End) {
+        self.end(end);
+        if !self.cancelled.swap(true, Ordering::SeqCst)
+            && let Some(worker) = self.wake.upgrade()
+        {
+            let _ = worker.send(Request::Wake);
+        }
+    }
     fn error(&self) -> Error {
         match self.ending() {
             Some(End::Expired) => Error::Sql(SqlError::Aborted(AbortReason::Timeout)),
@@ -144,7 +151,6 @@ impl Control {
         }
     }
     fn release(&self) {
-        self.alive.set(false);
         self.released.send_replace(true);
     }
 }
@@ -209,9 +215,7 @@ impl CursorHost {
             Err(_) => return,
         };
         for control in controls.iter().filter_map(Weak::upgrade) {
-            control.end(End::Closed);
-            control.cancelled.store(true, Ordering::SeqCst);
-            control.alive.wait_released(POLL);
+            control.stop(End::Closed);
         }
         for worker in workers {
             drop(worker.jobs);
@@ -239,10 +243,12 @@ impl CursorHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.quiet.send_modify(|quiet| *quiet += 1);
         }
-        Quiet {
+        let mut quiet = Quiet {
             host: self.clone(),
-            preempted: self.preempt().await,
-        }
+            preempted: 0,
+        };
+        quiet.preempted = self.preempt().await;
+        quiet
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn held_opens(&self) -> watch::Receiver<usize> {
@@ -270,27 +276,22 @@ impl CursorHost {
         let _reopened_or_host_gone = quiet.wait_for(reopened).await;
     }
     async fn preempt(&self) -> usize {
-        let open: Vec<_> = match self.controls.lock() {
+        let unreleased: Vec<_> = match self.controls.lock() {
             Ok(controls) => controls
                 .iter()
                 .filter_map(Weak::upgrade)
-                .filter(|control| control.ending().is_none())
+                .filter(|control| !*control.released.borrow())
                 .collect(),
             Err(_) => return 0,
         };
-        let mut released = Vec::with_capacity(open.len());
-        for control in &open {
-            control.end(End::Preempted);
-            control.cancelled.store(true, Ordering::SeqCst);
-            if let Some(worker) = control.wake.upgrade() {
-                let _ = worker.send(Request::Wake);
-            }
-            released.push(control.released.subscribe());
+        for control in &unreleased {
+            control.stop(End::Preempted);
         }
-        for mut released in released {
+        for control in &unreleased {
+            let mut released = control.released.subscribe();
             let _released_or_gone = released.wait_for(|released| *released).await;
         }
-        open.len()
+        unreleased.len()
     }
     pub fn open_cursors(&self) -> usize {
         self.controls
@@ -315,11 +316,11 @@ pub struct SnapshotCursor {
 }
 impl Drop for SnapshotCursor {
     fn drop(&mut self) {
-        self.requests = None;
+        self.control.end(End::Cancelled);
         self.control.cancelled.store(true, Ordering::SeqCst);
+        self.requests = None;
         self.control.dropped.store(true, Ordering::SeqCst);
         self.count.fetch_sub(1, Ordering::SeqCst);
-        self.control.alive.wait_released(POLL);
     }
 }
 impl SnapshotCursor {
@@ -351,7 +352,6 @@ impl SnapshotCursor {
             let control = Arc::new(Control {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 ended: Mutex::new(None),
-                alive: task::Held::new(true),
                 dropped: AtomicBool::new(false),
                 wake: requests.downgrade(),
                 released: watch::Sender::new(false),
@@ -419,8 +419,7 @@ impl SnapshotCursor {
         answer.await.map_err(|_| self.control.error())?
     }
     pub fn cancel(&self) {
-        self.control.end(End::Cancelled);
-        self.control.cancelled.store(true, Ordering::SeqCst);
+        self.control.stop(End::Cancelled);
     }
     pub fn close(self) {}
     fn send(&self, request: Request) -> Result<(), Error> {
@@ -720,6 +719,9 @@ async fn report_on_next_request(
     reason = "The worker owns its connection; nothing else locks it across page awaits."
 )]
 async fn serve(job: Job, connection: &mut Option<Reader>) {
+    if job.control.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
     let Job {
         plan,
         mut requests,
@@ -1100,6 +1102,70 @@ mod tests {
             page_rows: rows,
             ..CursorLimits::default()
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn cancelling_an_open_leaves_the_reactor_free_while_the_reader_releases() {
+        use std::{future::poll_fn, task::Poll};
+
+        let file = file(1).await;
+        let host = CursorHost::new();
+        let (entered, reader_entered) = oneshot::channel();
+        let (resume, reader_resume) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((entered, reader_resume)));
+        let guard: Guard = Arc::new(move || {
+            if let Some((entered, reader_resume)) = gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = reader_resume.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        });
+        let mut opening = Box::pin(SnapshotCursor::open(
+            &host,
+            Arc::default(),
+            plan(&file, "SELECT id FROM items", small(1), guard),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending())).await);
+        reader_entered.await.unwrap();
+        let control = host.controls.lock().unwrap()[0].upgrade().unwrap();
+
+        drop(opening);
+        assert!(
+            !*control.released.borrow(),
+            "cursor cancellation blocked the reactor"
+        );
+        let queued_started = Arc::new(AtomicBool::new(false));
+        let started = queued_started.clone();
+        let guard: Guard = Arc::new(move || {
+            started.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut queued = Box::pin(SnapshotCursor::open(
+            &host,
+            Arc::default(),
+            plan(&file, "SELECT id FROM items", small(1), guard),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(queued.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(host.workers(), 1);
+        drop(queued);
+
+        {
+            let mut quiet = Box::pin(host.quiesce());
+            assert!(poll_fn(|cx| Poll::Ready(quiet.as_mut().poll(cx).is_pending())).await);
+        }
+        assert_eq!(
+            *host.quiet.borrow(),
+            0,
+            "cancelling quiesce reopens admission"
+        );
+        let quiet = host.quiesce();
+        tokio::pin!(quiet);
+        assert!(poll_fn(|cx| Poll::Ready(quiet.as_mut().poll(cx).is_pending())).await);
+        resume.send(()).unwrap();
+        let _quiet = quiet.await;
+        assert!(*control.released.borrow());
+        assert!(!queued_started.load(Ordering::SeqCst));
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

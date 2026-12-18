@@ -171,18 +171,6 @@ impl<T> Drop for JoinSet<T> {
     }
 }
 
-#[derive(Default)]
-pub struct Held(std::sync::atomic::AtomicBool);
-impl Held {
-    pub fn new(held: bool) -> Self {
-        Self(std::sync::atomic::AtomicBool::new(held))
-    }
-    pub fn set(&self, held: bool) {
-        self.0.store(held, std::sync::atomic::Ordering::SeqCst);
-    }
-    pub fn wait_released(&self, _poll: std::time::Duration) {}
-}
-
 pub fn backoff_blocking(_duration: std::time::Duration) {}
 
 #[derive(Clone, Debug)]

@@ -78,41 +78,6 @@ impl<T: Send + 'static> Dedicated<T> {
 #[derive(Debug)]
 pub struct Ended;
 
-#[derive(Default)]
-pub struct Held {
-    held: std::sync::Mutex<bool>,
-    released: std::sync::Condvar,
-}
-impl Held {
-    pub fn new(held: bool) -> Self {
-        Self {
-            held: std::sync::Mutex::new(held),
-            released: std::sync::Condvar::new(),
-        }
-    }
-    pub fn set(&self, held: bool) {
-        if let Ok(mut current) = self.held.lock() {
-            *current = held;
-        }
-        self.released.notify_all();
-    }
-    pub fn wait_released(&self, poll: std::time::Duration) {
-        #[cfg(feature = "simulation")]
-        if crate::entropy::simulation::installed() {
-            return;
-        }
-        let Ok(mut held) = self.held.lock() else {
-            return;
-        };
-        while *held {
-            match self.released.wait_timeout(held, poll) {
-                Ok((next, _)) => held = next,
-                Err(_) => return,
-            }
-        }
-    }
-}
-
 pub fn backoff_blocking(duration: std::time::Duration) {
     std::thread::sleep(duration);
 }

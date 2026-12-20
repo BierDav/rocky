@@ -24,6 +24,14 @@ fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
 
 impl Node {
     pub(crate) async fn recover_locally(&self) -> Result<Vec<Blocker>, Failure> {
+        if let Some(installation) = &self.managed
+            && self
+                .replica
+                .approve_recovery_from(self.domain().scope, &installation.issuers())
+                .await?
+        {
+            self.wake_sync();
+        }
         let recovered = self.replica.recover_locally().await;
         if self.replica.earlier_epoch_due().await && self.signs_for_members().await {
             self.wake_sync();
@@ -197,7 +205,10 @@ impl Node {
             .collect();
         lower.len() as u64
     }
-    async fn admin_devices(&self, settings: &Settings) -> Result<Vec<PublicKey>, Failure> {
+    pub(super) async fn admin_devices(
+        &self,
+        settings: &Settings,
+    ) -> Result<Vec<PublicKey>, Failure> {
         let registry = self.registry(settings).await?;
         let membership = self.membership().await?;
         let database = settings.database_context()?;

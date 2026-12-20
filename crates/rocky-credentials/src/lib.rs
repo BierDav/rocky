@@ -49,7 +49,9 @@ pub use checkpoint_record::{
 };
 pub use delivery::{DeliveryReceipt, MAX_DELIVERY_PAYLOAD, SealedDelivery};
 pub use discovery::{DiscoverySecret, open_discovery, seal_discovery};
-pub use enroll::{Exchange, IdentityAnswer, IdentityRequest, RenewRequest, Renewal};
+pub use enroll::{
+    Exchange, IdentityAnswer, IdentityRequest, RenewRequest, Renewal, open_record, seal_record,
+};
 pub use extension::{DatabaseContext, Extended, Extension, Origin};
 pub use group::{GROUP_SECRET_LEN, GroupSecretEnvelope, GroupSecrets, derive_table_key};
 pub use identity::{Identity, IdentityProvider, Publisher, Purpose};
@@ -61,11 +63,11 @@ pub use p2panda_core::{Hash, PrivateKey, PublicKey, Signature};
 pub use partition::{PartitionContext, PartitionGrant};
 pub use peer::PeerId;
 pub use peer_rpc::{
-    EpochRequest, IdentityEnrollment, IdentityEnrollmentRequest, IdentityReply,
-    InvitedEnrollmentRequest, MAX_MESSAGE as MAX_PEER_RPC_MESSAGE, PeerAdmission, PeerError,
-    PeerReply, PeerReplyFrame, PeerRequest, PeerRequestFrame, PeerResolutionProof,
-    PeerResolutionRequest, PeerTrust, StatementPage, TIP_STATEMENT_PAGE, TipStatementsRequest,
-    UnlinkReply, VERSION as PEER_RPC_VERSION,
+    EpochRequest, IdentityEnrollment, IdentityEnrollmentRequest, IdentityReply, InstallationAction,
+    InstallationRequest, InvitedEnrollmentRequest, MAX_MESSAGE as MAX_PEER_RPC_MESSAGE,
+    PeerAdmission, PeerError, PeerReply, PeerReplyFrame, PeerRequest, PeerRequestFrame,
+    PeerResolutionProof, PeerResolutionRequest, PeerTrust, StatementPage, TIP_STATEMENT_PAGE,
+    TipStatementsRequest, UnlinkReply, VERSION as PEER_RPC_VERSION,
 };
 pub use possession::NodePossession;
 pub use revocation::{

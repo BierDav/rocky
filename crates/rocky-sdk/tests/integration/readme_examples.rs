@@ -1,7 +1,8 @@
 use crate::common::Failure;
 use rocky_sdk::{
-    Access, Affinity, Column, Configuration, Database, DenyReason, ErrorKind, IdentityKey, Index,
-    Partition, PersonId, Role, RoleName, Schema, Table, params,
+    Access, Affinity, Column, Configuration, Database, DenyReason, Enrollment, ErrorKind,
+    IdentityKey, IdentityProvider, Index, Installation, Network, Partition, PersonId, Role,
+    RoleName, Schema, Table, params,
 };
 use std::{path::Path, sync::Arc};
 
@@ -501,5 +502,56 @@ async fn the_readme_backfill_reads_another_table_uncorrelated_where_a_correlated
         "{refused:?}"
     );
     database.close().await?;
+    Ok(())
+}
+
+async fn provision(admin: &Database, person: PersonId) -> Result<String, rocky_sdk::Error> {
+    let enrollment = admin
+        .enroll(Installation::new(person, Access::Full).label("worker"))
+        .await?;
+    Ok(enrollment.to_string())
+}
+
+async fn start_host(
+    directory: &Path,
+    schema: &Schema,
+    person_signer: Arc<dyn IdentityProvider>,
+    network: Network,
+    provisioning_secret: &str,
+) -> Result<Database, rocky_sdk::Error> {
+    let enrollment = provisioning_secret.parse::<Enrollment>()?;
+    Configuration::new(directory, schema)?
+        .identity(person_signer)
+        .network(network)
+        .open_managed(&enrollment)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_readme_host_provisions_once_and_opens_twice() -> Result<(), Failure> {
+    let dir = tempfile::tempdir()?;
+    let hub = Arc::new(rocky_sdk::transport::memory::Hub::default());
+    let schema = clinic()?;
+    let admin = Configuration::new(dir.path().join("admin"), &schema)?
+        .network(Network::Owned(hub.connector("admin")))
+        .create()
+        .await?
+        .database;
+    let signer = Arc::new(IdentityKey::generate());
+    let person = PersonId::of(&*signer)?;
+    let secret = provision(&admin, person).await?;
+    for _ in 0..2 {
+        let host = start_host(
+            &dir.path().join("host"),
+            &schema,
+            signer.clone(),
+            Network::Owned(hub.connector("host")),
+            &secret,
+        )
+        .await?;
+        assert_eq!(host.me().await?.person, person);
+        host.close().await?;
+    }
+    admin.close().await?;
     Ok(())
 }

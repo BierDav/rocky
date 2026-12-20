@@ -64,6 +64,40 @@ impl<'de> Deserialize<'de> for CheckpointId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct MissingFrames {
+    pub author: crate::WriterId,
+    pub from: u64,
+    pub through: u64,
+    #[serde(with = "crate::byte_arrays::one")]
+    pub seal: Commitment,
+}
+impl MissingFrames {
+    pub fn new(author: crate::WriterId, from: u64, through: u64, seal: Commitment) -> Self {
+        Self {
+            author,
+            from,
+            through,
+            seal,
+        }
+    }
+}
+impl fmt::Display for MissingFrames {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "missing frames of author {} from sequence {} through the frontier at {} of seal ",
+            self.author, self.from, self.through
+        )?;
+        for byte in self.seal {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BlockerKind {
@@ -98,6 +132,9 @@ pub enum BlockerKind {
     Quarantined {
         reason: String,
         count: u64,
+    },
+    MissingFrames {
+        gap: MissingFrames,
     },
     FinalizationWaiting {
         reason: String,
@@ -316,6 +353,7 @@ impl fmt::Display for Blocker {
             BlockerKind::Quarantined { reason, count } => {
                 format!("{count} quarantined frames ({reason})")
             }
+            BlockerKind::MissingFrames { gap } => format!("finalization waiting ({gap})"),
             BlockerKind::FinalizationWaiting { reason } => {
                 format!("finalization waiting ({reason})")
             }

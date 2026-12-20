@@ -61,6 +61,9 @@ impl Node {
             Request::Sync(reply) => {
                 let _ = reply.send(self.sync_once().await);
             }
+            Request::Durable(token, reply) => {
+                let _ = reply.send(self.await_durable(token).await);
+            }
             Request::Seal(reply) => {
                 let _ = reply.send(self.seal_written().await);
             }
@@ -103,6 +106,15 @@ impl Node {
             }
             Request::RevokeAdmin(person, removal, root, reply) => {
                 let _ = reply.send(self.revoke_admin(person, removal, &root).await);
+            }
+            Request::CoordinateEnrollments(store, reply) => {
+                let _ = reply.send(self.coordinate_enrollments(store).await);
+            }
+            Request::Enroll(installation, root, reply) => {
+                let _ = reply.send(self.enroll(*installation, &root).await);
+            }
+            Request::RevokeEnrollment(id, reply) => {
+                let _ = reply.send(self.revoke_enrollment(id).await);
             }
             Request::Invite(invite, reply) => {
                 let _ = reply.send(self.invite(&invite).await);

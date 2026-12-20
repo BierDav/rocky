@@ -300,6 +300,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .and_then(|(_, violated)| violated))
     }
 
+    pub async fn writer_outcome(
+        &self,
+        author: PublicKey,
+        transaction: Commitment,
+    ) -> Result<Option<TransactionOutcome>, Error> {
+        let inner = self.inner.lock(Class::Interactive).await;
+        let found = collect_rows(inner.conn.query(
+            "SELECT author FROM secure_replayed WHERE txn=?1 UNION SELECT author FROM secure_kept_outcomes WHERE txn=?1",
+            [transaction.to_vec()],
+        ).await?).await?;
+        if !matches!(found.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Blob(key)] if key.as_slice() == author.as_bytes()))
+        {
+            return Ok(None);
+        }
+        Ok(inner
+            .outcome_of(transaction)
+            .await?
+            .map(|(outcome, _)| outcome))
+    }
+
     pub async fn transaction_outcome(
         &self,
         transaction: Commitment,

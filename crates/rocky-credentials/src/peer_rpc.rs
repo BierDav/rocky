@@ -90,10 +90,124 @@ const TOKEN_PROOF: &[u8] = b"rocky.credentials.invitation-token-proof.v1";
 pub enum IdentityEnrollment {
     Shared(IdentityEnrollmentRequest),
     Invited(InvitedEnrollmentRequest),
+    Installation(Box<InstallationRequest>),
 }
 impl IdentityEnrollment {
     pub fn invited(&self) -> bool {
-        matches!(self, Self::Invited(_))
+        matches!(self, Self::Invited(_) | Self::Installation(_))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRequest {
+    pub proof: InvitedEnrollmentRequest,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    pub installation: Commitment,
+    pub action: InstallationAction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum InstallationAction {
+    Inspect,
+    Refresh {
+        revision: u64,
+        until: u64,
+    },
+    Release {
+        revision: u64,
+    },
+    Durable {
+        revision: u64,
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        transaction: Commitment,
+    },
+    Resume {
+        revision: u64,
+    },
+    Replace {
+        revision: u64,
+        certificate: Box<SignedCapability>,
+        previous: Option<Box<crate::SignedRevocation>>,
+    },
+}
+
+impl InstallationAction {
+    pub fn replace(
+        revision: u64,
+        provider: &dyn crate::IdentityProvider,
+        node: &PrivateKey,
+        database: crate::DatabaseContext,
+        at: u64,
+        membership: (u64, Option<Commitment>),
+        previous: Option<crate::SignedRevocation>,
+    ) -> Result<Self, Error> {
+        let certificate =
+            crate::issue::node_certificate(provider, node, database, at, membership, false)?;
+        Ok(Self::Replace {
+            revision,
+            certificate: Box::new(certificate),
+            previous: previous.map(Box::new),
+        })
+    }
+
+    fn binding(&self, installation: Commitment) -> Result<Commitment, Error> {
+        Ok(rocky_core::commitment(
+            "rocky.installation.operation.v1",
+            &crate::encode(&(installation, self))?,
+        ))
+    }
+}
+
+impl InstallationRequest {
+    pub fn token(
+        root: Commitment,
+        database: crate::DatabaseContext,
+        identity: PublicKey,
+        installation: Commitment,
+    ) -> Result<Commitment, Error> {
+        Ok(crate::group::hmac(
+            &root,
+            &[&signing_bytes(
+                "rocky.installation.token.v1",
+                &(database, identity, installation),
+            )?],
+        ))
+    }
+
+    pub fn sign(
+        request: IdentityRequest,
+        installation: Commitment,
+        action: InstallationAction,
+        token: &[u8; 32],
+        node: &PrivateKey,
+    ) -> Result<Self, Error> {
+        let binding = action.binding(installation)?;
+        Ok(Self {
+            proof: InvitedEnrollmentRequest::sign(request, binding, Some(token), node)?,
+            installation,
+            action,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        issuer: PublicKey,
+        identity: PublicKey,
+        time: (u64, u64),
+        database: crate::DatabaseContext,
+        token: &[u8; 32],
+    ) -> Result<(), Error> {
+        self.proof
+            .request
+            .verify(issuer, identity, time, database)?;
+        self.proof.verify_binding()?;
+        if self.proof.invitation != self.action.binding(self.installation)?
+            || !self.proof.proves_token(token)?
+        {
+            return Err(denied("invalid installation authority"));
+        }
+        Ok(())
     }
 }
 
@@ -214,7 +328,7 @@ fn receipt_bytes(
     )
 }
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 pub const MAX_MESSAGE: usize = 3 * crate::MAX_REVOCATION_SET_BYTES;
 
 #[derive(Serialize, Deserialize)]
@@ -720,6 +834,68 @@ mod tests {
             assert_eq!(error.message, "peer refused");
             assert_eq!(error.retryable, retryable);
         }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn installation_proofs_and_record_bytes_bind_the_operation_database_and_revision() {
+        let identity = PrivateKey::from_bytes(&[5; 32]);
+        let node = PrivateKey::from_bytes(&[6; 32]);
+        let issuer = PrivateKey::from_bytes(&[7; 32]);
+        let database = crate::DatabaseContext {
+            publisher: issuer.public_key(),
+            scope: rocky_core::Scope {
+                mesh: rocky_core::MeshId([1; 16]),
+                app: rocky_core::AppId([2; 16]),
+                domain: rocky_core::DomainId([3; 16]),
+            },
+        };
+        let another = crate::DatabaseContext {
+            publisher: node.public_key(),
+            ..database
+        };
+        let token = |db, person, id| InstallationRequest::token([9; 32], db, person, id).unwrap();
+        let secret = token(database, identity.public_key(), [7; 32]);
+        assert_ne!(secret, token(another, identity.public_key(), [7; 32]));
+        assert_ne!(secret, token(database, node.public_key(), [7; 32]));
+        assert_ne!(secret, token(database, identity.public_key(), [8; 32]));
+        let (signed, _) =
+            IdentityRequest::sign(&identity, &node, issuer.public_key(), 1_000, database).unwrap();
+        let mut wire = InstallationRequest::sign(
+            signed,
+            [7; 32],
+            InstallationAction::Resume { revision: 3 },
+            &secret,
+            &node,
+        )
+        .unwrap();
+        let verify = |wire: &InstallationRequest, database, secret| {
+            wire.verify(
+                issuer.public_key(),
+                identity.public_key(),
+                (1_000, 30),
+                database,
+                &secret,
+            )
+        };
+        verify(&wire, database, secret).unwrap();
+        assert!(verify(&wire, another, secret).is_err());
+        assert!(verify(&wire, database, [8; 32]).is_err());
+        wire.action = InstallationAction::Release { revision: 3 };
+        assert!(verify(&wire, database, secret).is_err());
+        wire.action = InstallationAction::Resume { revision: 4 };
+        assert!(verify(&wire, database, secret).is_err());
+        wire.action = InstallationAction::Resume { revision: 3 };
+        wire.installation[0] ^= 1;
+        assert!(verify(&wire, database, secret).is_err());
+
+        let bytes = crate::seal_record([9; 32], database, [7; 32], 3, b"record").unwrap();
+        assert_eq!(
+            crate::open_record([9; 32], database, [7; 32], 3, &bytes).unwrap(),
+            b"record"
+        );
+        assert!(crate::open_record([9; 32], another, [7; 32], 3, &bytes).is_err());
+        assert!(crate::open_record([9; 32], database, [6; 32], 3, &bytes).is_err());
+        assert!(crate::open_record([9; 32], database, [7; 32], 4, &bytes).is_err());
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

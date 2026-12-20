@@ -577,15 +577,10 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(None);
         }
-        Ok(self.finalization_waits(domain).await?.map(|wait| {
-            blocker(
-                domain_label(&domain),
-                BlockerKind::FinalizationWaiting {
-                    reason: wait.reason,
-                },
-                wait.clears_by,
-            )
-        }))
+        Ok(self
+            .finalization_waits(domain)
+            .await?
+            .map(|wait| blocker(domain_label(&domain), wait.reason.blocker(), wait.clears_by)))
     }
 }
 

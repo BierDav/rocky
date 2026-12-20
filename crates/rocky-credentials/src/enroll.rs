@@ -525,3 +525,45 @@ impl IdentityAnswer {
 fn placeholder_signature(node: &PrivateKey) -> Signature {
     node.sign(&[])
 }
+
+fn record_key(
+    root: Commitment,
+    database: crate::DatabaseContext,
+    key: Commitment,
+) -> Result<Commitment, Error> {
+    Ok(crate::group::hmac(
+        &root,
+        &[&signing_bytes(
+            "rocky.authority-record-key.v1",
+            &(database, key),
+        )?],
+    ))
+}
+
+pub fn seal_record(
+    root: Commitment,
+    database: crate::DatabaseContext,
+    key: Commitment,
+    revision: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, Error> {
+    seal(
+        record_key(root, database, key)?,
+        &revision.to_be_bytes(),
+        bytes,
+    )
+}
+
+pub fn open_record(
+    root: Commitment,
+    database: crate::DatabaseContext,
+    key: Commitment,
+    revision: u64,
+    bytes: &[u8],
+) -> Result<Vec<u8>, Error> {
+    open(
+        record_key(root, database, key)?,
+        &revision.to_be_bytes(),
+        bytes,
+    )
+}

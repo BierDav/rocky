@@ -534,3 +534,116 @@ async fn a_lost_reply_to_a_committed_claim_is_outcome_unknown_and_the_retry_lear
         cluster.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_keep_enrollment_authority_across_restart_and_refuse_ordinary_writers()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut office = Office::in_process().await;
+    let (authority, _) = office.registered().await;
+    authority.coordinate_enrollments().await?;
+    let ordinary = office.person("ordinary", Access::Full).await;
+    let member = office.counters(&ordinary).await;
+    assert!(matches!(
+        member.coordinate_enrollments().await,
+        Err(CounterError::Coordination(CoordinationError::Denied(_)))
+    ));
+    member.close().await;
+    ordinary.close().await?;
+    let key = Arc::new(rocky_sdk::IdentityKey::generate());
+    let grant = office
+        .publisher
+        .enroll(rocky_sdk::Installation::new(
+            PersonId::of(&*key)?,
+            Access::Full,
+        ))
+        .await?;
+    let client = configuration(
+        &office.directory.path().join("managed"),
+        &office.hub,
+        "managed",
+    )
+    .identity(key);
+    let joined = client.open_managed(&grant).await?;
+    let device = joined.me().await?.device;
+    joined.close().await?;
+    office.stop_in_process_voters().await;
+    office.reopen_in_process_voters().await;
+    let reopened = client.open_managed(&grant).await?;
+    assert_eq!(reopened.me().await?.device, device);
+    reopened.close().await?;
+    office.publisher.revoke_enrollment(grant.id()).await?;
+    assert!(client.open_managed(&grant).await.is_err());
+    authority.close().await;
+    office.publisher.close().await?;
+    office.stop_in_process_voters().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_admin_can_recover_an_installation_after_its_issuer_is_lost()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut office = Office::in_process().await;
+    let (authority, _) = office.registered().await;
+    authority.coordinate_enrollments().await?;
+    let other = office.person("secondary", Access::Full).await;
+    let person = other.me().await?.person;
+    office
+        .publisher
+        .make_admin(
+            person,
+            Arc::new(RootKey::from_phrase(&office.root.phrase())?),
+        )
+        .await?;
+    other.sync_now().await?;
+    assert!(other.me().await?.admin);
+    office
+        .publisher
+        .add_peer(&other.contact().await?.uri)
+        .await?;
+    office.publisher.sync_now().await?;
+    let secondary = office.counters(&other).await;
+    let key = Arc::new(rocky_sdk::IdentityKey::generate());
+    let grant = office
+        .publisher
+        .enroll(rocky_sdk::Installation::new(
+            PersonId::of(&*key)?,
+            Access::Full,
+        ))
+        .await?;
+    let client = |name: &str| {
+        configuration(&office.directory.path().join(name), &office.hub, name).identity(key.clone())
+    };
+    let joined = client("worker").open_managed(&grant).await?;
+    let old = joined.me().await?.device;
+    joined.close().await?;
+    other.sync_now().await?;
+    authority.close().await;
+    let unavailable = client("new-worker")
+        .open_managed(&grant)
+        .await
+        .err()
+        .ok_or("an admin without the shared authority accepted the enrollment")?;
+    assert!(unavailable.retryable(), "{unavailable}");
+    assert!(other.revoke_enrollment(grant.id()).await.is_err());
+    secondary.coordinate_enrollments().await?;
+    let resumed = client("worker").open_managed(&grant).await?;
+    assert_eq!(resumed.me().await?.device, old);
+    resumed.close().await?;
+    office.publisher.close().await?;
+    std::fs::remove_dir_all(office.directory.path().join("publisher"))?;
+    let replacement = client("new-worker").open_managed(&grant).await?;
+    assert_ne!(replacement.me().await?.device, old);
+    assert_eq!(replacement.me().await?.person, grant.person());
+    replacement.close().await?;
+    other.revoke_enrollment(grant.id()).await?;
+    let revoked = client("new-worker")
+        .open_managed(&grant)
+        .await
+        .err()
+        .ok_or("accepted a revoked enrollment")?;
+    assert_eq!(revoked.kind(), &rocky_sdk::ErrorKind::Removed);
+    secondary.close().await;
+    other.close().await?;
+    office.stop_in_process_voters().await;
+    Ok(())
+}

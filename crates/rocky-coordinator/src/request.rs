@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 #[cfg(feature = "voter")]
 pub const MAX_ADMINS: usize = 32;
-pub const REQUEST_LABEL: &str = "rocky.ext.coordinator-request.v12";
+pub const REQUEST_LABEL: &str = "rocky.ext.coordinator-request.v13";
 
 /// What a coordinator request asks for.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +55,27 @@ pub enum Operation {
         scope: Scope,
         /// The counter.
         counter: crate::counters::Name,
+    },
+    /// Reads an opaque admin record in this database.
+    Record {
+        /// Database owning the record.
+        scope: Scope,
+        /// Stable record identifier.
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        key: Commitment,
+    },
+    /// Conditionally replaces an opaque admin record. A stale revision cannot overwrite a newer record.
+    ReplaceRecord {
+        /// Database owning the record.
+        scope: Scope,
+        /// Stable record identifier.
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        key: Commitment,
+        /// Revision read before writing, or zero to create.
+        expected: u64,
+        /// Encrypted contents, bounded by the request quota.
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        value: Vec<u8>,
     },
     /// Pushes a database's revocations.
     Revoke {
@@ -254,7 +275,10 @@ impl Request {
     }
     /// Whether the request only reads.
     pub fn read_only(&self) -> bool {
-        matches!(self.operation, Operation::Usage | Operation::Counter { .. })
+        matches!(
+            self.operation,
+            Operation::Usage | Operation::Counter { .. } | Operation::Record { .. }
+        )
     }
 }
 #[cfg(feature = "voter")]
@@ -309,6 +333,8 @@ impl Request {
             Operation::Usage
                 | Operation::Claim { .. }
                 | Operation::Counter { .. }
+                | Operation::Record { .. }
+                | Operation::ReplaceRecord { .. }
                 | Operation::Revoke { .. }
         )
     }
@@ -320,6 +346,16 @@ pub enum Outcome {
     Claimed(crate::counters::Claimed),
     /// A counter's last number, or 0 before any.
     Counter(i64),
+    /// The current record. Revision zero means it was never written.
+    Record {
+        /// Monotonic, scoped to this record.
+        revision: u64,
+        /// Empty for a missing record.
+        #[serde(with = "rocky_core::byte_arrays::one")]
+        value: Vec<u8>,
+    },
+    /// Whether this conditional replacement won or was an exact retry.
+    Replaced(bool),
     /// The digest of the merged revocations.
     Revoked(#[serde(with = "rocky_core::byte_arrays::one")] Commitment),
     /// The reference of the accepted control certificate.

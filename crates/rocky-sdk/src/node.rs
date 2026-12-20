@@ -12,6 +12,7 @@ mod invitations;
 mod linking;
 mod listed_grants;
 mod live_links;
+mod managed;
 mod membership;
 mod mesh;
 mod partition;
@@ -294,6 +295,8 @@ pub(crate) struct Node {
     closing: watch::Sender<bool>,
     syncing: Mutex<()>,
     bootstrap: Mutex<()>,
+    pub(crate) managed: Option<crate::managed::Active>,
+    enrollment_store: std::sync::OnceLock<Arc<dyn crate::extension::AuthorityStore>>,
     redeeming: Mutex<()>,
     #[cfg(test)]
     redemption_hook: std::sync::Mutex<Option<invitations::RedemptionHook>>,
@@ -435,6 +438,8 @@ impl Node {
             closing: watch::channel(false).0,
             syncing: Mutex::new(()),
             bootstrap: Mutex::new(()),
+            managed: None,
+            enrollment_store: std::sync::OnceLock::new(),
             redeeming: Mutex::new(()),
             #[cfg(test)]
             redemption_hook: std::sync::Mutex::new(None),
@@ -2346,6 +2351,9 @@ impl Node {
                     settings.learn_revocations(&self.replica.revocations().await)?;
                     Ok(PeerReply::Identity(self.answer_link(&settings, request)?))
                 }
+                IdentityEnrollment::Installation(request) => Ok(PeerReply::Identity(
+                    Box::pin(self.answer_installation(*request)).await?,
+                )),
                 IdentityEnrollment::Invited(request) => Ok(PeerReply::Identity(
                     Box::pin(self.answer_invitation(request)).await?,
                 )),

@@ -41,3 +41,31 @@ pub async fn sign(
         .send(|reply| Request::SignExtension(signing, reply))
         .await
 }
+
+/// A call to an external metadata authority. Failure never falls back to local authority.
+pub type AuthorityCall<'a, T> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// A linearizable metadata store for one database, shared by its enrollment issuers. Records are encrypted by Rocky.
+pub trait AuthorityStore: Send + Sync {
+    /// Reads the latest revision and sealed bytes. A missing key returns revision zero and empty bytes.
+    fn read(&self, key: [u8; 32]) -> AuthorityCall<'_, (u64, Vec<u8>)>;
+
+    /// Advances exactly one revision if expected is current. Conflicting writes return false.
+    fn replace(&self, key: [u8; 32], expected: u64, value: Vec<u8>) -> AuthorityCall<'_, bool>;
+}
+
+/// Installs an enrollment authority on this admin handle. Configure it before issuing the first enrollment.
+pub async fn coordinate_enrollments(
+    database: &Database,
+    store: std::sync::Arc<dyn AuthorityStore>,
+) -> Result<(), crate::Error> {
+    database
+        .send(|reply| Request::CoordinateEnrollments(store, reply))
+        .await
+}

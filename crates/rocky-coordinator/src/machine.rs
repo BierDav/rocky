@@ -127,6 +127,9 @@ impl Metadata {
                 self.registration_authorized(request, grant, admission.as_ref(), certificate, time)
             }
             Operation::Usage => self.tenant(request.key).map(|_| ()),
+            Operation::Record { scope, .. } | Operation::ReplaceRecord { scope, .. } => {
+                self.record_authorized(*scope, request, time)
+            }
             Operation::Claim { scope, .. } => self.counter_authorized(*scope, true, request, time),
             Operation::Counter { scope, .. } => {
                 self.counter_authorized(*scope, false, request, time)
@@ -197,10 +200,90 @@ impl Metadata {
     pub fn read_authenticated(&self, request: &Request) -> Result<Outcome, CoordinationError> {
         match &request.operation {
             Operation::Usage => self.usage(request.key).map(Outcome::Usage),
+            Operation::Record { scope, key } => self.record(*scope, key, request),
             Operation::Counter { scope, counter } => self.counter(*scope, counter, request),
             _ => Err(CoordinationError::Denied(Refusal::UnexpectedMessage)),
         }
     }
+    fn record_authorized(
+        &self,
+        scope: Scope,
+        request: &Request,
+        time: u64,
+    ) -> Result<(), CoordinationError> {
+        let control = self.current_control(scope, time)?;
+        let domain = self.domain(scope)?;
+        if !domain.open() {
+            return Err(CoordinationError::Denied(Refusal::ClosedDomain));
+        }
+        let denied = CoordinationError::Denied(Refusal::NotDomainAuthority);
+        let publisher = control
+            .publisher
+            .as_deref()
+            .copied()
+            .ok_or(denied.clone())?;
+        let chain = request.credentials.as_ref().ok_or(denied.clone())?;
+        self.member(control, false, request, time)
+            .map_err(CoordinationError::Denied)?;
+        let identity = chain
+            .capabilities()
+            .trusted_identity(publisher, scope, domain.revocations(), time)
+            .map_err(|_| denied.clone())?;
+        if chain.principal() != Some(identity) {
+            return Err(denied);
+        }
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        scope: Scope,
+        key: &Commitment,
+        request: &Request,
+    ) -> Result<Outcome, CoordinationError> {
+        self.record_authorized(scope, request, self.ledger.time.max(request.time))?;
+        let entry = self.domain(scope)?.records.get(key);
+        Ok(Outcome::Record {
+            revision: entry.map_or(0, |entry| entry.revision),
+            value: entry.map_or_else(Vec::new, |entry| entry.value.clone()),
+        })
+    }
+
+    fn replace_record(
+        &mut self,
+        scope: Scope,
+        key: Commitment,
+        expected: u64,
+        value: &[u8],
+        request: &Request,
+    ) -> Result<Outcome, CoordinationError> {
+        self.record_authorized(scope, request, self.ledger.time)?;
+        request.within_client_limit()?;
+        let revision = expected
+            .checked_add(1)
+            .ok_or(CoordinationError::Exhausted)?;
+        let old = self.domain(scope)?.records.get(&key);
+        if old.map_or(0, |entry| entry.revision) != expected {
+            return Ok(Outcome::Replaced(old.is_some_and(|entry| {
+                entry.revision == revision && entry.value == value
+            })));
+        }
+        let next = ledger::Record {
+            revision,
+            value: value.to_vec(),
+        };
+        let increase = next
+            .bytes()
+            .saturating_sub(old.map_or(0, ledger::Record::bytes));
+        if increase > self.tenant_available(scope)?.min(self.total_available()) {
+            return Err(CoordinationError::Backpressure);
+        }
+        self.update_domain(scope, |domain| {
+            domain.records.insert(key, next);
+            Ok(Outcome::Replaced(true))
+        })
+    }
+
     fn counter_authorized(
         &self,
         scope: Scope,
@@ -380,6 +463,9 @@ impl Metadata {
             Operation::Membership { .. } => return None,
             Operation::Control(certificate) => (certificate.control.scope, false),
             Operation::Close { scope } | Operation::Revoke { scope, .. } => (*scope, false),
+            Operation::Record { scope, .. } | Operation::ReplaceRecord { scope, .. } => {
+                (*scope, true)
+            }
             Operation::Claim { scope, .. } | Operation::Counter { scope, .. } => (*scope, true),
         };
         let certificate = &self.ledger.domains.get(&scope)?.certificate;
@@ -682,6 +768,7 @@ impl Metadata {
                 certificate.reference().map(Outcome::Controlled)
             }
             Operation::Usage => self.usage(request.key).map(Outcome::Usage),
+            Operation::Record { scope, key } => self.record(*scope, key, request),
             Operation::Claim {
                 scope,
                 counter,
@@ -699,6 +786,12 @@ impl Metadata {
                 request,
             ),
             Operation::Counter { scope, counter } => self.counter(*scope, counter, request),
+            Operation::ReplaceRecord {
+                scope,
+                key,
+                expected,
+                value,
+            } => self.replace_record(*scope, *key, *expected, value, request),
             Operation::Revoke { scope, revocations } => self.revoke(*scope, revocations),
             Operation::Close { scope } => {
                 self.closure_authorized(request, *scope)?;

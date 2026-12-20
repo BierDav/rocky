@@ -986,3 +986,49 @@ async fn join_returns_once_its_first_pull_brought_the_issuers_rows() -> Result<(
     a.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_interrupted_activation_resumes_its_staged_replica_without_claiming_another_device()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let owner = create(open(
+        &root.path().join("owner"),
+        Some(Network::Owned(hub.connector("owner"))),
+    )?)
+    .await?;
+    let key = Arc::new(crate::IdentityKey::generate());
+    let person = crate::PersonId::of(&*key)?;
+    let grant = owner
+        .enroll(crate::Installation::new(person, crate::Access::Full))
+        .await?;
+    let directory = root.path().join("member");
+    let member = open(&directory, Some(Network::Owned(hub.connector("member"))))?.identity(key);
+    let at = crate::database::fault::Stage::InstallationReady;
+    crate::database::fault::STOPS
+        .lock()
+        .map_err(|_| "poisoned fault")?
+        .push((directory.clone(), at));
+    let failure = member
+        .open_managed(&grant)
+        .await
+        .err()
+        .ok_or("missed activation fault")?;
+    assert!(
+        failure.to_string().contains("InstallationReady"),
+        "{failure}"
+    );
+    let linked = owner
+        .people()
+        .await?
+        .into_iter()
+        .find(|p| p.id == person)
+        .ok_or("person not admitted")?;
+    let db = member.open_managed(&grant).await?;
+    let active = db.me().await?.device;
+    assert!(linked.devices.iter().any(|d| d.id == active));
+    assert!(db.previous_replica().is_none());
+    db.close().await?;
+    owner.close().await?;
+    Ok(())
+}

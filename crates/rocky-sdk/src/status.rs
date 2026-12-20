@@ -1,7 +1,7 @@
 use crate::Timestamp;
 pub use rocky_core::{
     BlockerKind, CheckpointId, ClearsBy, FrameReplay, InvalidCheckpointId, LineNodeFailure,
-    SchemaFollowWait, WaitReason,
+    MissingFrames, SchemaFollowWait, WaitReason,
 };
 
 /// Data that cannot be read yet, and what clears it.
@@ -45,6 +45,9 @@ impl std::fmt::Display for Blocker {
 }
 use serde::{Deserialize, Serialize};
 
+mod readiness;
+pub(crate) use readiness::table_names;
+pub use readiness::{Convergence, Readiness};
 mod attempts;
 pub(crate) use attempts::{Attempt, Observations, epoch_millis, failure};
 
@@ -843,6 +846,10 @@ pub const SILENT_AFTER: std::time::Duration = std::time::Duration::from_secs(300
 pub struct DatabaseStatus {
     #[serde(skip)]
     pub(crate) token: String,
+    #[serde(skip)]
+    pub(crate) tables: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) installation_confirmed: Option<bool>,
     pub(crate) observed_at_epoch_millis: Option<u64>,
     pub(crate) authority: AuthorityStatus,
     pub(crate) data: DataStatus,

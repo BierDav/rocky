@@ -52,11 +52,22 @@ pub(crate) enum Request {
     StatusAfter(String, Reply<crate::DatabaseStatus>),
     Sync(Reply<crate::SyncReport>),
     Seal(Reply<bool>),
+    Durable(crate::TransactionToken, Reply<crate::TransactionOutcome>),
     FirstPull(Reply<()>),
     SetSync(crate::SyncMode, Reply<()>),
     Logout(crate::Logout, Reply<()>),
     #[cfg(any(test, feature = "test-support"))]
     Tips(crate::testing::Probe),
+    CoordinateEnrollments(
+        std::sync::Arc<dyn crate::extension::AuthorityStore>,
+        Reply<()>,
+    ),
+    Enroll(
+        Box<crate::Installation>,
+        crate::node::Root,
+        Reply<crate::Enrollment>,
+    ),
+    RevokeEnrollment(crate::EnrollmentId, Reply<()>),
     Invite(Box<crate::Invite>, Reply<crate::Invitation>),
     Me(Reply<crate::Me>),
     People(Reply<Vec<crate::Person>>),
@@ -135,6 +146,9 @@ impl Request {
             Self::Sync(reply) => {
                 let _ = reply.send(Err(error));
             }
+            Self::Durable(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
             Self::Seal(reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -149,6 +163,12 @@ impl Request {
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Tips(probe) => probe.fail(error),
+            Self::Enroll(_, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::CoordinateEnrollments(_, reply) | Self::RevokeEnrollment(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
             Self::Invite(_, reply) => {
                 let _ = reply.send(Err(error));
             }

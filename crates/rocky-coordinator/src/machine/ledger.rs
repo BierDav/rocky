@@ -22,10 +22,25 @@ pub(super) fn certificate_bytes(
 pub(super) struct Domain {
     pub(super) certificate: ControlCertificate,
     pub(super) counters: counters::Counters,
+    #[serde(with = "rocky_core::byte_arrays::keys")]
+    pub(super) records: BTreeMap<Commitment, Record>,
     revocations: Option<Box<RevocationSet>>,
     pub(super) revocation_bytes: usize,
     pub(super) closed: Option<u64>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub(super) revision: u64,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    pub(super) value: Vec<u8>,
+}
+
+impl Record {
+    pub(super) fn bytes(&self) -> usize {
+        64 + self.value.len()
+    }
+}
+
 impl Domain {
     pub(super) fn open(&self) -> bool {
         self.closed.is_none()
@@ -43,7 +58,10 @@ impl Domain {
         self.revocation_bytes = bytes;
     }
     fn bytes(&self) -> Result<usize, CoordinationError> {
-        Ok(certificate_bytes(&self.certificate)? + self.counters.bytes() + self.revocation_bytes)
+        Ok(certificate_bytes(&self.certificate)?
+            + self.counters.bytes()
+            + self.revocation_bytes
+            + self.records.values().map(Record::bytes).sum::<usize>())
     }
     fn retires_at(&self, lapses: bool) -> Option<u64> {
         let since = match self.closed {
@@ -186,6 +204,11 @@ impl Metadata {
     pub(super) fn from_ledger(ledger: Ledger) -> Result<Self, CoordinationError> {
         let mut index = Index::default();
         for (scope, domain) in &ledger.domains {
+            if domain.records.values().any(|entry| {
+                entry.revision == 0 || entry.value.len() > crate::request::Request::MAX_CLIENT_BYTES
+            }) {
+                return Err(CoordinationError::Corrupt);
+            }
             index.add_domain(*scope, domain, lapses(&ledger.genesis, *scope))?;
         }
         index.bytes += ledger.tenants.len() * ACCOUNTED_TENANT_BYTES
@@ -274,6 +297,7 @@ impl Metadata {
         let domain = Box::new(Domain {
             certificate,
             counters: counters::Counters::default(),
+            records: BTreeMap::new(),
             revocations: None,
             revocation_bytes: 0,
             closed: None,

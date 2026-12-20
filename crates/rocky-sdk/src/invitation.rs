@@ -667,7 +667,7 @@ impl Book {
     }
 }
 
-fn admissible(
+pub(crate) fn admissible(
     settings: &Settings,
     registry: &Registry,
     identity: &PublicKey,

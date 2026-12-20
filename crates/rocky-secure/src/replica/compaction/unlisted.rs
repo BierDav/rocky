@@ -370,6 +370,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.unlisted.lists = lists;
     }
+    pub async fn approve_recovery_from(
+        &self,
+        domain: Scope,
+        issuers: &[PublicKey],
+    ) -> Result<bool, Error> {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut added = false;
+        for candidate in inner.unlisted_candidates(domain).await? {
+            if candidate.seal.is_some() && issuers.contains(&candidate.signer) {
+                added |= inner.unlisted.approved.insert(candidate.checkpoint);
+            }
+        }
+        Ok(added)
+    }
     pub async fn approve_checkpoint(&self, checkpoint: Commitment) -> Result<bool, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let mut named = false;

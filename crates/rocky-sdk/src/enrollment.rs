@@ -462,6 +462,12 @@ pub(crate) struct Enrollment {
     issuers: Vec<String>,
 }
 impl Enrollment {
+    pub(crate) fn member_chain(&self, certificate: SignedCapability) -> CredentialChain {
+        let mut chain = self.chain.clone();
+        chain.0.push(self.capability.clone());
+        chain.with_certificate(certificate)
+    }
+
     pub(crate) fn into_answer_bytes(
         mut self,
     ) -> Result<(Vec<u8>, crate::tip_schemas::ListedStatements), Failure> {

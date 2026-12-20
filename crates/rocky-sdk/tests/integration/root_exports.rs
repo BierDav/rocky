@@ -4,13 +4,14 @@
 )]
 use rocky_sdk::{
     Access, Affinity, AlertKind, BlockerKind, ChangeCause, ClearsBy, Column, Configuration,
-    Created, Database, DatabaseStatus, DeclaredSchema, DeleteAction, DenyReason, Device, DeviceId,
-    DropReason, DroppedTransaction, Error, ErrorKind, ForeignKey, IdentityKey, IdentityProvider,
-    Index, Invitation, Invite, JoinError, Limit, MigrationStep, Network, Partition, PendingLink,
-    Person, PersonId, RefusedChange, Removal, Right, Role, RoleInUse, RolloutImpact, RootKey,
+    Convergence, Created, Database, DatabaseStatus, DeclaredSchema, DeleteAction, DenyReason,
+    Device, DeviceId, DropReason, DroppedTransaction, Enrollment, EnrollmentId, Error, ErrorKind,
+    ForeignKey, IdentityKey, IdentityProvider, Index, Installation, Invitation, Invite, JoinError,
+    Limit, MigrationStep, MissingFrames, Network, Partition, PendingLink, Person, PersonId,
+    Readiness, RefusedChange, Removal, Right, Role, RoleInUse, RolloutImpact, RootKey,
     RoutineSealing, RowIdentity, Schema, SchemaBuilder, SchemaError, ServiceError, SyncMode,
     SyncReport, TRANSACTION_TIMEOUT, Table, TableChange, TableEvents, Timestamp, Transaction,
-    TransactionOutcome, TransactionToken, Unsupported,
+    TransactionOutcome, TransactionToken, Unsupported, WriterId,
 };
 
 const VARIANTS: &[&str] = &[

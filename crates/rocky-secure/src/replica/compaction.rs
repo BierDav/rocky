@@ -76,14 +76,32 @@ pub struct CompactionStatus {
 }
 
 pub(super) struct FinalizationWait {
-    pub(super) reason: String,
+    pub(super) reason: FinalizationReason,
     pub(super) clears_by: rocky_core::ClearsBy,
 }
 
+pub(super) enum FinalizationReason {
+    Message(String),
+    Missing(rocky_core::MissingFrames),
+}
+impl FinalizationReason {
+    fn message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::Missing(gap) => gap.to_string(),
+        }
+    }
+    pub(super) fn blocker(self) -> rocky_core::BlockerKind {
+        match self {
+            Self::Message(reason) => rocky_core::BlockerKind::FinalizationWaiting { reason },
+            Self::Missing(gap) => rocky_core::BlockerKind::MissingFrames { gap },
+        }
+    }
+}
 impl FinalizationWait {
     fn peer(reason: String) -> Self {
         Self {
-            reason,
+            reason: FinalizationReason::Message(reason),
             clears_by: rocky_core::ClearsBy::AnyPeer,
         }
     }
@@ -500,7 +518,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<String>, Error> {
         self.seal_waits(seal.statement.scope, seal, None, scopes, now()?)
             .await
-            .map(|wait| wait.map(|wait| wait.reason))
+            .map(|wait| wait.map(|wait| wait.reason.message()))
     }
     pub(in crate::replica) async fn seal_waits(
         &self,
@@ -532,7 +550,6 @@ impl<A: RowApplication> Inner<A> {
             credential_time,
         )
         .await
-        .map(|wait| wait.map(FinalizationWait::peer))
     }
     async fn finalization_wait(
         &self,
@@ -561,7 +578,7 @@ impl<A: RowApplication> Inner<A> {
         scopes: &[(ResourceScope, Option<i64>)],
         known_unverified: Option<&BTreeSet<ResourceScope>>,
         credential_time: u64,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<FinalizationWait>, Error> {
         let seal_id = seal.id().map_err(credential)?;
         let at = self.path_index(domain, seal_id)?;
         let introductions = self.table_introductions(domain)?;
@@ -578,7 +595,9 @@ impl<A: RowApplication> Inner<A> {
                     continue;
                 }
                 if state.is_none() && self.has_pruned_prefix(*scope).await? {
-                    return Ok(Some(Self::unverified_reason(*scope)));
+                    return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
+                        *scope,
+                    ))));
                 }
             }
             open.push((*scope, *id));
@@ -621,17 +640,31 @@ impl<A: RowApplication> Inner<A> {
                             None => false,
                         }
                     {
-                        Self::unverified_reason(*scope)
+                        FinalizationWait::peer(Self::unverified_reason(*scope))
                     } else {
-                        format!(
-                            "missing frames of author {author} from sequence {first_missing} through the frontier of seal {}",
-                            blockers::hex(&seal_id)
-                        )
+                        let through = seal
+                            .statement
+                            .frontier
+                            .iter()
+                            .find(|mark| mark.author == author)
+                            .ok_or_else(|| Error::Corrupt("missing seal author".into()))?
+                            .sequence;
+                        FinalizationWait {
+                            reason: FinalizationReason::Missing(rocky_core::MissingFrames::new(
+                                author,
+                                first_missing,
+                                through,
+                                seal_id,
+                            )),
+                            clears_by: rocky_core::ClearsBy::AnyPeer,
+                        }
                     },
                 ));
             }
             if self.has_pruned_prefix(*scope).await? && id.is_none() {
-                return Ok(Some(Self::unverified_reason(*scope)));
+                return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
+                    *scope,
+                ))));
             }
         }
         Ok(None)
@@ -1220,7 +1253,7 @@ impl<A: RowApplication> Inner<A> {
                         .finalization_wait(domain, &seal, None, &unverified, credential_time)
                         .await?
                     {
-                        return Ok((count, Some(wait.reason)));
+                        return Ok((count, Some(wait.reason.message())));
                     }
                     transaction!(self, |inner| inner
                         .finalize_seal(domain, &seal, &unverified, credential_time)
@@ -1245,7 +1278,7 @@ impl<A: RowApplication> Inner<A> {
                 .finalization_wait(domain, &seal, previous.as_ref(), &scopes, credential_time)
                 .await?
             {
-                return Ok((count, Some(wait.reason)));
+                return Ok((count, Some(wait.reason.message())));
             }
             self.cut_wal().await;
             transaction!(self, |inner| inner
@@ -1283,12 +1316,7 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
     ) -> Result<Option<FinalizationWait>, Error> {
         if let Some(reason) = self.rederive_waits(domain).await? {
-            let clears_by = if reason.contains("schema switch") {
-                rocky_core::ClearsBy::LocalWork
-            } else {
-                rocky_core::ClearsBy::AnyPeer
-            };
-            return Ok(Some(FinalizationWait { reason, clears_by }));
+            return Ok(Some(FinalizationWait::peer(reason)));
         }
         let finalized = self.finalized(domain).await?;
         let path = self.path_seals(domain)?;
@@ -2449,6 +2477,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(false)
     }
 
+    pub async fn finalized_through(
+        &self,
+        domain: Scope,
+        required: Commitment,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let path = inner.path_ids(domain)?;
+        let Some(last) = inner.finalized(domain).await?.last().map(|row| row.seal) else {
+            return Ok(false);
+        };
+        let Some(at) = path.iter().position(|seal| *seal == last) else {
+            return Ok(false);
+        };
+        Ok(path[..=at].contains(&required) && inner.compaction_lost(domain).await?.is_none())
+    }
+
     pub async fn compaction_status(&self, domain: Scope) -> Result<CompactionStatus, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
@@ -2456,7 +2500,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let waiting = inner
             .finalization_waits(domain)
             .await?
-            .map(|wait| wait.reason);
+            .map(|wait| wait.reason.message());
         let rebootstrap = inner.compaction_lost(domain).await?;
         Ok(CompactionStatus {
             finalized: finalized.last().map(|known| known.seal),

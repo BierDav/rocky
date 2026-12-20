@@ -412,3 +412,84 @@ mod tests {
             .expect("the last handle dropping closes the endpoint");
     }
 }
+
+struct Records {
+    shared: std::sync::Weak<Shared>,
+    deadline: Duration,
+}
+
+impl Records {
+    async fn request(
+        &self,
+        operation: impl FnOnce(rocky_core::Scope) -> Operation,
+    ) -> Result<Outcome, CounterError> {
+        let client = Counters {
+            shared: self.shared.upgrade().ok_or(CounterError::Closed)?,
+            deadline: self.deadline,
+        };
+        let device = client.device().await?;
+        let command = operation(device.scope);
+        client.submit(device, command).await
+    }
+}
+
+impl extension::AuthorityStore for Records {
+    fn read(&self, key: Commitment) -> extension::AuthorityCall<'_, (u64, Vec<u8>)> {
+        Box::pin(async move {
+            match self
+                .request(|scope| Operation::Record { scope, key })
+                .await?
+            {
+                Outcome::Record { revision, value } => Ok((revision, value)),
+                _ => Err(CoordinationError::Corrupt.into()),
+            }
+        })
+    }
+
+    fn replace(
+        &self,
+        key: Commitment,
+        expected: u64,
+        value: Vec<u8>,
+    ) -> extension::AuthorityCall<'_, bool> {
+        Box::pin(async move {
+            match self
+                .request(|scope| Operation::ReplaceRecord {
+                    scope,
+                    key,
+                    expected,
+                    value,
+                })
+                .await?
+            {
+                Outcome::Replaced(won) => Ok(won),
+                _ => Err(CoordinationError::Corrupt.into()),
+            }
+        })
+    }
+}
+
+impl Counters {
+    /// Uses the registered database's voters to serialize managed enrollment decisions. Keep this client alive while the admin serves requests.
+    pub async fn coordinate_enrollments(&self) -> Result<(), CounterError> {
+        let device = self.device().await?;
+        let scope = device.scope;
+        self.submit(
+            device,
+            Operation::Record {
+                scope,
+                key: [0; 32],
+            },
+        )
+        .await?;
+        extension::coordinate_enrollments(
+            &self.shared.database,
+            Arc::new(Records {
+                shared: Arc::downgrade(&self.shared),
+                deadline: self.deadline,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+}

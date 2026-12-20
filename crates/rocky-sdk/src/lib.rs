@@ -36,6 +36,7 @@ mod identities;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inspection;
 mod invitation;
+mod managed;
 mod membership;
 mod mesh;
 mod node;
@@ -93,6 +94,7 @@ pub(crate) use inspection::*;
 pub use invitation::{
     Invitation, InvitationCode, InvitationId, Invite, InviteError, JoinError, PendingInvitation,
 };
+pub use managed::{Enrollment, EnrollmentId, Installation};
 pub(crate) use partitions::*;
 pub use partitions::{CreatedPartition, Partition};
 pub use people::{
@@ -107,7 +109,7 @@ pub use rocky_core::{Affinity, DeleteAction};
 pub use rocky_core::{
     ForeignKeyName, ForeignKeyRule, InvalidName, NameRule, RefusedChange, RoleError, SchemaError,
 };
-pub use rocky_core::{NotANumber, RowIdentity, SqlValue};
+pub use rocky_core::{NotANumber, RowIdentity, SqlValue, WriterId};
 pub use rocky_credentials::{IdentityKey, IdentityProvider, PublicKey, Purpose, RootKey};
 pub use rollout::{RemovalImpact, RoleInUse, RolloutConfirmationRequired, RolloutImpact};
 pub use schema::{
@@ -122,9 +124,10 @@ pub use sql::{
 };
 pub(crate) use status::*;
 pub use status::{
-    Alert, AlertKind, Blocker, BlockerKind, CheckpointId, ClearsBy, DatabaseStatus, DeclaredSchema,
-    EngineStatus, FrameReplay, InvalidCheckpointId, LineNodeFailure, MigrationStatus, PeerStatus,
-    SchemaFollowWait, SealSkip, SyncReport, WaitReason,
+    Alert, AlertKind, Blocker, BlockerKind, CheckpointId, ClearsBy, Convergence, DatabaseStatus,
+    DeclaredSchema, EngineStatus, FrameReplay, InvalidCheckpointId, LineNodeFailure,
+    MigrationStatus, MissingFrames, PeerStatus, Readiness, SchemaFollowWait, SealSkip, SyncReport,
+    WaitReason,
 };
 pub use store_only::StoreOnlyRefusal;
 #[cfg(any(test, feature = "test-support"))]

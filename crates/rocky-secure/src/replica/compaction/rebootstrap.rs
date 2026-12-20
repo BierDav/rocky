@@ -300,13 +300,13 @@ impl<A: RowApplication> Inner<A> {
                     "Waiting for an admin-listed checkpoint at or after this seal that covers the quarantined frames."
                 };
                 return Ok(Some(FinalizationWait {
-                    reason: format!(
+                    reason: FinalizationReason::Message(format!(
                         "seal {} covers quarantined frame of author {} at sequence {} in scope {}. {recovery}",
                         blockers::hex(&seal_id),
                         frame.author,
                         frame.sequence,
                         rocky_core::scope_label(&held.0)
-                    ),
+                    )),
                     clears_by: ClearsBy::Admin,
                 }));
             }

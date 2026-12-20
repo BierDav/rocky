@@ -493,7 +493,8 @@ impl Database {
         self.send(|reply| Request::ApproveLink(device.0, code.clone(), reply))
             .await
     }
-    /// Ends one device: one of the person's own, or as an admin a member's lost device.
+    /// Ends one of the person's devices or, as an admin, a member's lost device.
+    /// Issuers that learn of the unlink also refuse to replace it under its current enrollment.
     pub async fn unlink(&self, device: DeviceId) -> Result<(), crate::Error> {
         self.send(|reply| Request::Unlink(rocky_credentials::PeerId::of(device.0), reply))
             .await

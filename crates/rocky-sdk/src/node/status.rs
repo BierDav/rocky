@@ -225,6 +225,11 @@ impl Node {
         let application = self.application(&settings).await?;
         let mut status = DatabaseStatus {
             token: String::new(),
+            tables: crate::status::table_names(&self.domain(), &self.scopes()),
+            installation_confirmed: self
+                .managed
+                .as_ref()
+                .map(|session| session.confirmed.load(Ordering::SeqCst)),
             observed_at_epoch_millis: epoch_millis(),
             authority: AuthorityStatus {
                 principal: crate::PersonId::new(settings.identity),

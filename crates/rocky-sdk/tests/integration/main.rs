@@ -44,6 +44,8 @@ mod line_signers;
 #[cfg(not(target_family = "wasm"))]
 mod local_tables;
 #[cfg(not(target_family = "wasm"))]
+mod managed;
+#[cfg(not(target_family = "wasm"))]
 mod migrations;
 #[cfg(not(target_family = "wasm"))]
 mod narrowed_access;

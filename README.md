@@ -232,6 +232,7 @@ ones an application calls, and the sections below explain each.
 | Lifecycle | `Configuration::create` | A new database; returns the root and owner keys once |
 | | `Configuration::open` | The database already in the directory |
 | | `Configuration::join` | Redeems an invitation code on a new device |
+| | `Configuration::open_managed` | Opens or replaces a provisioned replica |
 | | `Configuration::link` | Adds a device to a person who holds another |
 | | `close` | Ends the database for every clone |
 | | `flush` | Makes every returned write durable |
@@ -248,6 +249,7 @@ ones an application calls, and the sections below explain each.
 | | `add_peer`, `remove_peer` | Adds or forgets a peer by contact or `DeviceId` |
 | People | `me` | Who this device belongs to, what it may do per table and the partitions it holds |
 | | `people` | Every member, their access, partitions and devices; admins only |
+| | `enroll`, `revoke_enrollment` | Issues or ends an authorization for a managed installation |
 | | `invite`, `invitations`, `cancel_invitation` | Issues, lists and cancels invitations |
 | | `set_access`, `remove` | Changes or ends a member's access |
 | | `make_admin`, `revoke_admin` | Promotes or ends an admin, with the root key |
@@ -260,7 +262,7 @@ ones an application calls, and the sections below explain each.
 
 | Key | What it is | Who holds it | Needed for |
 | --- | --- | --- | --- |
-| Root key and its 24-word phrase (`Created::root`, `RootKey`) | The database's offline authority | The owner, offline; Rocky never stores it | `make_admin`, `revoke_admin` and `Counters::register` only |
+| Root key and its 24-word phrase (`Created::root`, `RootKey`) | The database's offline authority | The owner, offline; Rocky never stores it | `make_admin`, `revoke_admin`, `Installation::admin` and `Counters::register` |
 | Person key (`Created::owner`, `IdentityKey`) | One person's identity | The app, in its secure storage; `IdentityKey::phrase` and `IdentityKey::from_phrase` move it as 24 words | `join` and `link`, and any session that signs, through `Configuration::identity`: invitations, links, unlinks and schema publications; a database opened without it reads and writes but refuses those |
 | Device key | One device's identity | Rocky, under the database directory or in `Configuration::secrets` | Opening and renewing the device's credentials; it never leaves the device |
 
@@ -502,19 +504,107 @@ synced since a change still holds what it held.
 
 ## Unattended hosts
 
-A fleet of headless hosts, such as kiosks or servers, joins without anyone at
-each host:
+For a host that may lose its directory, keep the person key and an
+`Enrollment` in the application's secure configuration. Generate a separate
+person key for each service account. A person can have several installations,
+each with its own enrollment and one active replica. The label is for display.
 
-1. On an admin device that stays online, issue one default invitation per host
-   with `Invite::new(access).valid_for(..)` and hand the host its code, one
-   line that fits an environment variable or a provisioning file.
-2. On first boot the host generates its person key with
-   `IdentityKey::generate()` and stores `phrase()` in its own storage before
-   anything else.
-3. At every boot, the host calls `open`, configured with
-   `Configuration::identity(Arc::new(IdentityKey::from_phrase(&phrase)?))`; on
-   `NoDatabase` or `JoinUnfinished` it calls `join` with its code and the same
-   identity instead, which needs the issuing admin device online.
+On an admin device, issue the enrollment once for the host's public person key.
+The printed enrollment is a secret. Debug output omits the secret.
+
+```rust crates/rocky-sdk/tests/integration/readme_examples.rs
+async fn provision(admin: &Database, person: PersonId) -> Result<String, rocky_sdk::Error> {
+    let enrollment = admin
+        .enroll(Installation::new(person, Access::Full).label("worker"))
+        .await?;
+    Ok(enrollment.to_string())
+}
+```
+
+For an administrative service account, issue
+`Installation::admin(person, root_signer)` instead. The root signs the person's
+grant once. The service account needs only its own signer and enrollment.
+
+At every start the host uses the same call, including after a restore.
+
+```rust crates/rocky-sdk/tests/integration/readme_examples.rs
+async fn start_host(
+    directory: &Path,
+    schema: &Schema,
+    person_signer: Arc<dyn IdentityProvider>,
+    network: Network,
+    provisioning_secret: &str,
+) -> Result<Database, rocky_sdk::Error> {
+    let enrollment = provisioning_secret.parse::<Enrollment>()?;
+    Configuration::new(directory, schema)?
+        .identity(person_signer)
+        .network(network)
+        .open_managed(&enrollment)
+        .await
+}
+```
+
+A managed start requires a network, live or manual sync, and a reachable
+issuer. A clean close leaves a single-use revision for the next start. A
+crash, stale copy or empty directory can require a new device key. The
+issuer serializes claims and reserves the current generation for two
+minutes, refreshed while online. A conflicting start must retry after the
+other copy closes or its reservation expires. A disconnected writer can
+still commit locally. A replacement ends its old device's authority when
+the signed revocation arrives.
+
+Rocky stages a fresh copy under the configured directory and checks its
+initial pull before selecting it. `database.previous_replica()` names the
+previous active copy set aside by this open. If a staged copy itself needs
+replacement, Rocky logs its path and retains it and its keys for recovery.
+Keep old copies if they may contain local-only
+rows or unsent changes. Neither is transferred to a fresh replica. Use
+`database.await_durable(token).await?` for a replayed transaction that
+must survive the loss of this writer. It runs a sync pass and asks the
+issuer to seal and flush the outcome. Check for
+`TransactionOutcome::Applied { sealed: true }`, since replay can also drop
+a transaction. A lost reply can be retried with the same token while its
+outcome is retained.
+
+The local directory is disposable only for data that another surviving
+replica can supply. A replacement needs the required history or an
+eligible checkpoint. Rocky leaves missing history blocked when it cannot
+verify a recovery source. It never uses elapsed time to authorize discarding
+writes. Replacing a device releases its membership slot, but historical
+authors and revocations still count toward protocol limits. A seal or
+checkpoint frontier holds up to 256 authors and the revocation set holds
+up to 1,024 live statements.
+
+By default the issuing admin keeps the enrollment authority locally.
+Keep that directory and its advertised route stable. Managed admins can
+issue enrollments only with a shared authority. To share the
+authority, register the database with the [coordinator](#coordinator)
+and call `counters.coordinate_enrollments().await?` on each serving admin
+before issuing enrollments and after reopening. Keep the clients alive.
+The voters serialize updates to encrypted records. They hold no application
+rows. An enrollment includes the issuer's contact and as many other
+known admin contacts as fit in the 8 KiB grant. Keep at least one of
+these issuers reachable with both the authority and the required history.
+Retain independent copies of application data and keys.
+
+`admin.revoke_enrollment(enrollment.id()).await?` at the issuing authority
+prevents future starts and renewals of the reservation. To retire an
+installation, revoke the enrollment first, then `unlink` its current
+device to end its credentials. Once an issuer learns of that unlink it
+refuses both resume and replacement under the old enrollment. Issue a new
+enrollment to start again. A managed replica can only be opened with
+its enrollment. For interactive one-time admission use `invite` and `join`.
+
+This change requires matching versions of the peer RPC protocol, the
+coordinator request format and the voter ledger. Back up application data
+and authority before cutover. An older voter ledger cannot be read in this
+format. Reopening hosts from configuration alone cannot recreate a lost
+database or its enrollment authority.
+
+Use `status.readiness()` or `status.readiness_for("items")` for local
+availability, `status.blockers()` for causes and `status.convergence()`
+for evidence from the last sync. An offline reader can be ready. A complete
+pass covers the peers known at the time and says nothing about unseen writes.
 
 ## How merging works
 

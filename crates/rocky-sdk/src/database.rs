@@ -48,6 +48,7 @@ pub(crate) enum Install {
         code: crate::InvitationCode,
     },
     Installed,
+    Managed(Box<crate::managed::Session>),
 }
 impl Install {
     pub(crate) fn create(
@@ -61,6 +62,7 @@ impl Install {
     }
     fn bootstraps_from_checkpoint(&self) -> bool {
         matches!(self, Self::Identity { .. } | Self::Invited { .. })
+            || matches!(self, Self::Managed(session) if session.staging)
     }
     fn unwinds_on_failure(&self) -> bool {
         matches!(self, Self::Create { .. } | Self::Identity { .. })
@@ -73,7 +75,7 @@ impl Install {
                     || error.downcast_ref::<crate::JoinError>()
                         == Some(&crate::JoinError::OtherApplication)
             }
-            Self::Identity { .. } | Self::Installed => false,
+            Self::Identity { .. } | Self::Installed | Self::Managed(_) => false,
         }
     }
     fn discards_secrets(&self) -> bool {
@@ -205,6 +207,7 @@ impl Shared {
 pub struct Database {
     shared: Arc<Shared>,
     pub(crate) scope: rocky_core::Scope,
+    pub(crate) previous_replica: Option<PathBuf>,
 }
 impl PartialEq for Database {
     fn eq(&self, other: &Self) -> bool {
@@ -434,6 +437,7 @@ impl Database {
                 _handles: senders.handles,
             }),
             scope,
+            previous_replica: None,
         }
     }
     pub(crate) async fn send<T>(
@@ -849,7 +853,7 @@ async fn identity(
         ..
     } = setup;
     let exists = Settings::exists_in(file)?;
-    if exists && !matches!(install, Install::Installed) {
+    if exists && !matches!(install, Install::Installed | Install::Managed(_)) {
         return Err(Box::new(crate::Error::database_exists()));
     }
     if !exists && matches!(install, Install::Installed) {
@@ -940,6 +944,24 @@ async fn identity(
                     Err(error)
                 }
             }
+        }
+        Install::Managed(session) => {
+            let provider = setup.identity.clone().ok_or_else(|| {
+                crate::Error::refused(crate::Right::Sign, crate::DenyReason::IdentityRequired)
+            })?;
+            let network =
+                network.ok_or(ServiceError::NetworkRequired("open a managed installation"))?;
+            let (settings, link) = session
+                .start(
+                    path,
+                    file,
+                    schema.as_ref(),
+                    secrets,
+                    provider.clone(),
+                    network,
+                )
+                .await?;
+            Ok((settings, Some(link), Some(provider)))
         }
         Install::Installed => {
             let mut settings = Settings::load_from(file)?;
@@ -1244,7 +1266,8 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             },
         )
     };
-    let opens_installed = matches!(setup.install, Install::Installed);
+    let opens_installed = matches!(setup.install, Install::Installed)
+        || matches!(&setup.install, Install::Managed(session) if !session.staging);
     let unlocked = rocky_secure::ReplicaFile::check(&replica_path).await?;
     if opens_installed && !Settings::exists_in(&unlocked)? {
         return Err(missing_database());
@@ -1254,16 +1277,29 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     let lock = rocky_platform::fs::Owner::acquire(&directory.join(SDK_LOCK))
         .await
         .map_err(|_| "data directory is already in use")?;
+    if crate::managed::selected(&directory) {
+        return Err(Box::new(crate::Error::database_exists()));
+    }
     let file = rocky_secure::ReplicaFile::check(&replica_path).await?;
     if opens_installed && !Settings::exists_in(&file)? {
         return Err(missing_database());
     }
+    if !matches!(setup.install, Install::Managed(_))
+        && file.authority_entry(crate::managed::SESSION_KEY)?.is_some()
+    {
+        return Err(Box::new(crate::Error::new(
+            crate::ErrorKind::Rejected,
+            "a managed replica requires open_managed",
+        )));
+    }
+    let opens_installed = opens_installed
+        || matches!(setup.install, Install::Managed(_)) && Settings::exists_in(&file)?;
     let bootstrap_intent = BootstrapIntentFile::in_directory(&directory);
     let path = replica_path;
     if setup.install.bootstraps_from_checkpoint() && !Settings::exists_in(&file)? {
         bootstrap_intent.request_checkpoint_import().await?;
     }
-    if matches!(setup.install, Install::Installed) {
+    if opens_installed {
         confirm_removals(&setup, &file, &path).await?;
     }
     let installing = !Settings::exists_in(&file)?;
@@ -1282,7 +1318,9 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         if setup.schema.is_none() && !settings.stores_only() {
             return Err(crate::StoreOnlyRefusal::ReadableAccess.into());
         }
-        if let (Install::Invited { .. }, Some(inviter)) = (&setup.install, settings.issuers.first())
+        if (matches!(setup.install, Install::Invited { .. })
+            || matches!(&setup.install, Install::Managed(_) if installing))
+            && let Some(inviter) = settings.issuers.first()
         {
             bootstrap_intent.join(*inviter).await?;
         }
@@ -1386,10 +1424,13 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         path.clone(),
         bootstrap_intent,
     );
-    let node = node
+    let mut node = node
         .with_signer(signer)
         .with_admin_stale_after(setup.admin_stale_after)
         .with_routine_sealing(setup.routine_sealing);
+    if let Install::Managed(session) = &setup.install {
+        node.managed = Some(session.active()?);
+    }
     let node = Arc::new(match &setup.schema {
         Some(schema) => node.with_declared(schema.clone()),
         None => node,
@@ -1406,7 +1447,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             node.complete_revocation().await?;
             node.refresh_importing().await?;
             node.try_ensure_tip_node().await;
-            if matches!(setup.install, Install::Installed) {
+            if opens_installed {
                 if let Some(mismatch) = node.removed_what_the_application_declares().await? {
                     return Err(mismatch.into());
                 }
@@ -1472,6 +1513,10 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     if bootstrapping.is_none() {
         node.first_pull.send_replace(true);
     }
+    let renewing = node
+        .managed
+        .as_ref()
+        .map(|_| crate::reactor::spawn_local("installation", node.clone().refresh_installation()));
     let budget = Arc::new(Semaphore::new(ACTIVE_CALL_QUOTA));
     let mut tasks = rocky_platform::task::JoinSet::new();
     let mut shutdown = None;
@@ -1647,16 +1692,31 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     }
     reads.stop();
     pause::at(&directory, pause::Point::Teardown).await;
-    for background in std::iter::once(recovering).chain(bootstrapping) {
+    for background in std::iter::once(recovering)
+        .chain(bootstrapping)
+        .chain(renewing)
+    {
         background.abort();
         let _ = background.await;
     }
+    node.release_installation().await;
     end_users_of_file(&node, &connections, &reads, &mut tasks).await;
     let purge = node.lifecycle.lock().await.purge_on_close();
     let released = Arc::into_inner(node).is_some();
     settling.abort();
     let _ = settling.await;
-    let mut result = close_file(replica).await;
+    let stamp = if released
+        && !purge
+        && let Install::Managed(session) = &setup.install
+    {
+        session
+            .finish(&replica)
+            .await
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    };
+    let mut result = close_file(replica).await.and(stamp);
     if !released {
         result = Err(
             "a task still held the database at close, so its directory was not purged; open and close it again"
@@ -1754,7 +1814,7 @@ fn purge_directory(directory: &Path) -> Result<(), Failure> {
     }
     Ok(rocky_platform::fs::remove_dir_if_empty(directory)?)
 }
-const SDK_LOCK: &str = "sdk";
+pub(crate) const SDK_LOCK: &str = "sdk";
 const INSTALLATION_IDENTITY_FILE: &str = "rocky.sqlite";
 const INSTALLATION_DATA_FILES: [&str; 3] = ["rocky.sqlite-wal", "rocky.sqlite-shm", "mailbox.json"];
 fn remove_if_present(path: &Path) -> Result<(), Failure> {

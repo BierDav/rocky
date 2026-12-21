@@ -247,7 +247,7 @@ async fn a_chain_revoked_during_a_session_admits_no_later_frame_of_it() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_chain_goes_with_the_last_operation_that_names_it() {
+async fn a_chain_goes_with_the_last_operation_or_placement_that_names_it() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
@@ -305,8 +305,18 @@ async fn a_chain_goes_with_the_last_operation_that_names_it() {
     );
     assert_eq!(
         b.chain_census().await,
+        ([a_chain.digest(), b_chain.digest()].into(), 0),
+        "the pruned headers still need Alice's chain"
+    );
+    assert_eq!(
+        count(&b, "SELECT hash FROM secure_placements").await,
+        usize::from(ALICE_OPERATIONS_BOB_HOLDS)
+    );
+    seal_and_compact(&b, &f.publisher, f.public.domain).await;
+    assert_eq!(
+        b.chain_census().await,
         ([b_chain.digest()].into(), 0),
-        "Alice's chain goes in the batch that takes her last operation"
+        "the last placement releases Alice's chain"
     );
     assert_eq!(b.audit(f.public).await.unwrap().operations, 3);
 }

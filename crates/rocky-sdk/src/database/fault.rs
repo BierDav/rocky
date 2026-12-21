@@ -10,6 +10,8 @@ pub(crate) enum Stage {
     RightsChangeCommitted,
     RevocationBegun,
     LineNodeRebound,
+    #[cfg(test)]
+    BootstrapRows,
     SyncReconciled,
     SchemasAcquired,
     SchemaFollow,

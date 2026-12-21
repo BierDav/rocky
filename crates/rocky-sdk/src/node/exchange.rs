@@ -50,10 +50,8 @@ fn record_exchange_outcome(
 }
 
 enum Bootstrap {
-    NotPending {
-        first: Box<NativeSession>,
-    },
-    Finished,
+    Ready(Option<Box<NativeSession>>),
+    AwaitingRows(Box<BootstrapIntent>),
     Interrupted {
         importing: Vec<ResourceScope>,
         work: PeerWork,
@@ -147,18 +145,27 @@ impl Node {
             repair_generation,
             ..Default::default()
         };
-        let (first, importing, bootstrap_work) = match self
+        let (first, importing, bootstrap_work, imported) = match self
             .resume_bootstrap(transport, peer, &upstream, first, &mut transfer)
             .await?
         {
-            Bootstrap::NotPending { first } => (Some(*first), Vec::new(), PeerWork::Done),
-            Bootstrap::Finished => (None, Vec::new(), PeerWork::Done),
-            Bootstrap::Interrupted { importing, work } => (None, importing, work),
+            Bootstrap::Ready(first) => (
+                first.map(|session| *session),
+                Vec::new(),
+                PeerWork::Done,
+                None,
+            ),
+            Bootstrap::AwaitingRows(intent) => (None, Vec::new(), PeerWork::Done, Some(intent)),
+            Bootstrap::Interrupted { importing, work } => (None, importing, work, None),
         };
         self.sync_state.send_replace(SyncActivityState::Syncing);
         self.follow_main_when_held().await?;
-        let scopes = self.reconciliation_scopes(peer, &importing).await?;
-        let reconciled = sync::reconcile(
+        let scopes = if imported.is_some() {
+            self.unpartitioned_scopes()
+        } else {
+            self.reconciliation_scopes(peer, &importing).await?
+        };
+        let rows = sync::reconcile(
             &self.replica,
             &upstream,
             &scopes,
@@ -170,11 +177,21 @@ impl Node {
                 });
             },
             first,
-        )
-        .await;
-        drop(import_slot);
+        );
+        #[cfg(test)]
+        let reconciled = if self
+            .check_fault(crate::database::fault::Stage::BootstrapRows)
+            .is_err()
+        {
+            Ok((sync::Remaining::SessionBudget, sync::Transfer::default()))
+        } else {
+            rows.await
+        };
+        #[cfg(not(test))]
+        let reconciled = rows.await;
         let (remaining, rows) = match reconciled {
             Err(error) => {
+                drop(import_slot);
                 self.observations.record_partial(peer.to_hex(), transfer);
                 abandon(reconcile).await;
                 return Err(error);
@@ -182,6 +199,16 @@ impl Node {
             Ok(reconciled) => reconciled,
         };
         transfer.extend(rows);
+        if let Some(intent) = imported
+            && remaining == sync::Remaining::Nothing
+            && transfer.failed.is_empty()
+            && transfer.unfinished.is_empty()
+            && transfer.waiting.is_empty()
+            && transfer.refused.is_empty()
+        {
+            self.finish_bootstrap(peer, &intent).await?;
+        }
+        drop(import_slot);
         if let Err(error) = reconcile.close().await {
             self.observations.record_partial(peer.to_hex(), transfer);
             return Err(error.into());
@@ -219,9 +246,7 @@ impl Node {
     ) -> Result<Bootstrap, Failure> {
         let file = &self.bootstrap_intent;
         if !file.exists().await {
-            return Ok(Bootstrap::NotPending {
-                first: Box::new(first),
-            });
+            return Ok(Bootstrap::Ready(Some(Box::new(first))));
         }
         self.sync_state
             .send_replace(SyncActivityState::Bootstrapping);
@@ -250,9 +275,12 @@ impl Node {
         )
         .await;
         match result {
+            Ok(Some(completed)) if completed.inviter().is_some() => {
+                Ok(Bootstrap::AwaitingRows(Box::new(completed)))
+            }
             Ok(Some(completed)) => {
                 self.finish_bootstrap(peer, &completed).await?;
-                Ok(Bootstrap::Finished)
+                Ok(Bootstrap::Ready(None))
             }
             Ok(None) => Ok(Bootstrap::Interrupted {
                 importing: match file.load().await? {

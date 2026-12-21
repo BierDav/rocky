@@ -934,6 +934,90 @@ async fn an_observer_hears_only_of_changed_rows_not_of_renewals_or_idle_syncs()
 }
 
 #[tokio::test]
+async fn join_retries_an_offerless_scope_cut_after_planning_before_enabling_live_sync()
+-> Result<(), Failure> {
+    interrupted_join(
+        crate::database::fault::Stage::BootstrapRows,
+        crate::SyncMode::Live,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn join_does_not_report_success_when_the_first_reconciliation_fails() -> Result<(), Failure> {
+    interrupted_join(
+        crate::database::fault::Stage::SyncReconciled,
+        crate::SyncMode::Manual,
+    )
+    .await
+}
+
+async fn interrupted_join(
+    stage: crate::database::fault::Stage,
+    mode: crate::SyncMode,
+) -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let owner = create(open(
+        &root.path().join("owner"),
+        Some(Network::Owned(hub.connector("owner"))),
+    )?)
+    .await?;
+    let writer = owner.connect(WRITER).await?;
+    run(
+        &writer,
+        "INSERT INTO lists(key,title) VALUES('l1','Groceries')",
+    )
+    .await?;
+    writer.close().await;
+    for (name, attempts) in [("single", 1), ("retry", 2)] {
+        let path = root.path().join(name);
+        let member = open(&path, Some(Network::Owned(hub.connector(name))))?
+            .fixture_person()
+            .sync(mode)
+            .join_attempts(std::num::NonZeroUsize::new(attempts).ok_or("zero attempts")?);
+        let code = owner
+            .invite(crate::Invite::new(crate::Access::Full))
+            .await?
+            .code;
+        crate::database::fault::STOPS
+            .lock()
+            .map_err(|_| "poisoned fault")?
+            .push((path, stage));
+        let result = member.join(&code).await;
+        if attempts == 1 {
+            let error = result
+                .err()
+                .ok_or("a skipped row transfer was reported as complete")?;
+            assert!(matches!(
+                error.kind(),
+                crate::ErrorKind::JoinIncomplete { .. }
+            ));
+            if stage == crate::database::fault::Stage::BootstrapRows {
+                assert!(
+                    error
+                        .blockers()
+                        .iter()
+                        .any(|b| matches!(b.kind, crate::BlockerKind::AwaitingInviter))
+                );
+            } else {
+                assert!(error.to_string().contains("SyncReconciled"), "{error}");
+            }
+            member.open().await?.close().await?;
+        } else {
+            let db = result?;
+            assert_eq!(db.status().await?.sync_mode(), mode);
+            let reader = db.connect(READER).await?;
+            assert_eq!(count(&reader, "lists").await?, 1);
+            reader.close().await;
+            db.close().await?;
+        }
+    }
+    owner.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_returns_once_its_first_pull_brought_the_issuers_rows() -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
@@ -973,6 +1057,8 @@ async fn join_returns_once_its_first_pull_brought_the_issuers_rows() -> Result<(
     }
     let _ = finish_bootstrap.send(());
     let b = joining.await?;
+    let usage = b.history_usage().await?;
+    assert!(usage.operations > 0 && usage.position_sources > 0);
     let reader = b.connect(READER).await?;
     assert_eq!(
         count(&reader, "items").await?,

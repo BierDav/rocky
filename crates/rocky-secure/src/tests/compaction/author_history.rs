@@ -152,7 +152,46 @@ async fn an_empty_advance_never_excuses_an_inherited_missing_frame() {
         .await
         .unwrap();
     assert_eq!(page.headers.len(), 1);
-    target.receive_placements(request, page).await.unwrap();
+    target.configure_peers([key.public_key()]).await;
+    target
+        .receive_placements_from(key.public_key(), request, page)
+        .await
+        .unwrap();
+    let gap = async || {
+        target
+            .blockers()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| matches!(b.kind, crate::BlockerKind::MissingFrames { .. }))
+            .unwrap()
+    };
+    assert_eq!(
+        gap().await.clears_by,
+        crate::ClearsBy::AnyPeer,
+        "a different seal is not evidence"
+    );
+    let request = crate::PlacementRequest {
+        seal: first.id().unwrap(),
+        ..request
+    };
+    let page = source
+        .placement_page(peer.public_key(), &lineage.credentials(3, &peer), request)
+        .await
+        .unwrap();
+    assert_eq!(
+        target
+            .receive_placements_from(key.public_key(), request, page)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        gap().await.clears_by,
+        crate::ClearsBy::Peer {
+            node: key.public_key().to_hex()
+        }
+    );
     assert!(
         target
             .compact(lineage.domain, 0)

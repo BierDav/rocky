@@ -247,6 +247,11 @@ impl Database {
         self.send(|reply| Request::RemovePeer(device.key(), reply))
             .await
     }
+    /// Scans retained history and reports bytes of operation payloads and metadata blobs by category.
+    /// Excludes SQLite indexes, integer columns, page overhead and free space.
+    pub async fn history_usage(&self) -> Result<crate::HistoryUsage, crate::Error> {
+        self.send(Request::HistoryUsage).await
+    }
     /// Runs one sync pass; fails with `NoPeerReached` when no peer reconciled and with `SyncOff`
     /// when sync is off.
     pub async fn sync_now(&self) -> Result<SyncReport, crate::Error> {

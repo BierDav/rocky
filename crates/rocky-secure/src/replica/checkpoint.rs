@@ -652,6 +652,15 @@ pub struct RetentionUsage {
     pub hard_bytes: u64,
     pub relief_requested: bool,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryUsage {
+    pub operations: u64,
+    pub placements: u64,
+    pub position_sources: u64,
+    pub credentials: u64,
+    pub tip_statements: u64,
+    pub seal_rows: u64,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReliefRequests(u64);
 impl ReliefRequests {
@@ -1980,6 +1989,29 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .limits = limits;
         Ok(())
+    }
+    pub async fn history_usage(&self) -> Result<HistoryUsage, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut usage = inner.conn.query(
+            "SELECT bytes,
+            (SELECT coalesce(sum(length(header)+length(hash)+length(domain)+length(author)+length(scope)),0) FROM secure_placements),
+            (SELECT coalesce(sum(length(hash)+length(scope)+length(author)+length(signer)+length(tip)),0) FROM secure_position_sources),
+            (SELECT coalesce(sum(length(digest)+length(chain)),0) FROM secure_chains),
+            (SELECT coalesce(sum(length(digest)+length(statement)),0) FROM secure_tip_statements),
+            (SELECT coalesce(sum(length(seal)+length(row)+length(image)),0) FROM secure_replayed_seal_rows)
+            FROM secure_retained WHERE id=1", ()).await?;
+        let row = usage
+            .next()
+            .await?
+            .ok_or_else(|| Error::Corrupt("retained history counters".into()))?;
+        Ok(HistoryUsage {
+            operations: row.get::<i64>(0)? as u64,
+            placements: row.get::<i64>(1)? as u64,
+            position_sources: row.get::<i64>(2)? as u64,
+            credentials: row.get::<i64>(3)? as u64,
+            tip_statements: row.get::<i64>(4)? as u64,
+            seal_rows: row.get::<i64>(5)? as u64,
+        })
     }
     pub async fn retention_usage(&self) -> Result<RetentionUsage, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;

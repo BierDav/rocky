@@ -78,6 +78,7 @@ impl SettingsGuard<'_> {
             .unwrap_or_else(PoisonError::into_inner) = self.held.clone();
     }
     async fn relist(&self, replica: &EncryptedReplica<TypedRows>) {
+        replica.configure_peers(self.held.kept()).await;
         if let Ok(domain) = self.held.domain() {
             replica
                 .set_lists_checkpoints(self.held.lists_checkpoints(domain.scope))

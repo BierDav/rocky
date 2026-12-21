@@ -9,7 +9,7 @@ pub(super) const SCHEMA: &[&str] = &[
 
 pub const MAX_PLACEMENTS: usize = 64;
 const PLACEMENT_BYTES: usize = MAX_SECURE_FRAME - 1024;
-const MAX_REQUESTS: usize = 16;
+pub(super) const MAX_REQUESTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,13 @@ pub struct Placement(#[serde(with = "serde_bytes")] pub Vec<u8>);
 pub struct PlacementPage {
     pub headers: Vec<Placement>,
     pub chains: Vec<CredentialChain>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderSource {
+    Payload,
+    Void,
+    Placement,
 }
 
 struct PlacementPlan {
@@ -162,10 +169,24 @@ impl<A: RowApplication> Inner<A> {
         let mut headers = BTreeSet::new();
         let mut chains = BTreeMap::new();
         let mut candidates = Vec::new();
-        for (header, has_body) in self
+        let mut sources = self
             .headers_at(domain, request.author, request.from, request.to)
-            .await?
-        {
+            .await?;
+        let mut placed = self.conn.query(
+            "SELECT header FROM secure_placements WHERE domain=? AND author=? AND sequence BETWEEN ? AND ?",
+            bindings(vec![
+                SqlValue::Blob(encode(&domain)?),
+                writer_value(request.author),
+                SqlValue::Integer(i64::try_from(request.from).map_err(|_| denied("placement sequence"))?),
+                SqlValue::Integer(i64::try_from(request.to).map_err(|_| denied("placement sequence"))?),
+            ]),
+        ).await?;
+        while let Some(row) = placed.next().await? {
+            let bytes = row.get::<Vec<u8>>(0)?;
+            sources.push((bytes, HeaderSource::Placement));
+        }
+        drop(placed);
+        for (header, source) in sources {
             let decoded: p2panda_core::Header<Extensions> = decode(&header)?;
             let e = &decoded.extensions;
             if e.scope.domain != domain
@@ -174,7 +195,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Err(Error::Corrupt("indexed placement source".into()));
             }
-            candidates.push((decoded, header, has_body));
+            candidates.push((decoded, header, source));
         }
         candidates.sort_by(|a, b| {
             a.0.extensions
@@ -183,12 +204,12 @@ impl<A: RowApplication> Inner<A> {
                 .then_with(|| a.1.cmp(&b.1))
         });
         let mut bytes = 0usize;
-        for (decoded, header, has_body) in candidates {
+        for (decoded, header, source) in candidates {
             let e = &decoded.extensions;
             if staged.contains(&decoded.hash()) {
                 continue;
             }
-            if has_body
+            if source == HeaderSource::Payload
                 && !matches!(
                     self.migration_membership(decoded.hash()).await,
                     Ok(None
@@ -200,7 +221,23 @@ impl<A: RowApplication> Inner<A> {
             {
                 continue;
             }
-            let chain = self.stored_chain(e.chain).await?;
+            let chain = if source == HeaderSource::Placement {
+                let Some(chain) = self.find_chain(e.chain).await? else {
+                    continue;
+                };
+                if !self.visible_frame(
+                    self.graph_for(domain)?,
+                    e.tip,
+                    request.author,
+                    e.author_sequence,
+                    seal.statement.tip,
+                )? {
+                    continue;
+                }
+                chain
+            } else {
+                self.stored_chain(e.chain).await?
+            };
             let offered = match self.standing(chain.credentials())? {
                 Standing::Unrevoked => true,
                 Standing::Departed { at } => {
@@ -244,6 +281,7 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn receive_placements(
         &mut self,
+        peer: Option<PublicKey>,
         request: PlacementRequest,
         placements: Vec<Placement>,
         chains: Vec<CredentialChain>,
@@ -276,6 +314,7 @@ impl<A: RowApplication> Inner<A> {
             .ok_or_else(|| denied("placement outside the seal's frontier"))?;
         let custody = self.custody_scopes(time)?;
         let mut verified = Vec::new();
+        let mut offered = Vec::new();
         for Placement(bytes) in placements {
             let header = crate::wire::verified_header(&bytes)?;
             let e = &header.extensions;
@@ -298,6 +337,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(denied("placement not inside the seal's state"));
             }
             self.sealed_placement_authority(&header, chain.credentials(), request.seal, time)?;
+            offered.push(e.author_sequence);
             let needs_frame_itself = custody.contains(&e.scope)
                 && self.holds(e.scope).await?
                 && !self
@@ -306,18 +346,23 @@ impl<A: RowApplication> Inner<A> {
             if needs_frame_itself {
                 continue;
             }
-            verified.push((header, bytes));
+            verified.push((header, bytes, chain));
         }
         let mut stored = 0;
         transaction!(self, |inner| {
             stored = 0;
-            for (header, bytes) in &verified {
+            for (header, bytes, chain) in &verified {
                 if inner.place(domain, header, bytes).await? {
+                    inner.keep_chain(chain).await?;
                     stored += 1;
                 }
             }
             Ok(())
         })?;
+        if let Some(peer) = peer {
+            self.finalization_observation
+                .reply(&self.known_peers, peer, request, offered);
+        }
         Ok(stored)
     }
     pub(in crate::replica) async fn place_superseded(
@@ -409,7 +454,7 @@ impl<A: RowApplication> Inner<A> {
         author: WriterId,
         from: u64,
         to: u64,
-    ) -> Result<Vec<(Vec<u8>, bool)>, Error> {
+    ) -> Result<Vec<(Vec<u8>, HeaderSource)>, Error> {
         let mut headers = Vec::new();
         let scopes = collect_rows(
             self.conn
@@ -440,7 +485,14 @@ impl<A: RowApplication> Inner<A> {
                 let [SqlValue::Blob(header), SqlValue::Integer(body)] = record.as_slice() else {
                     return Err(Error::Corrupt("placement header".into()));
                 };
-                headers.push((header.clone(), *body != 0));
+                headers.push((
+                    header.clone(),
+                    if *body != 0 {
+                        HeaderSource::Payload
+                    } else {
+                        HeaderSource::Void
+                    },
+                ));
             }
         }
         Ok(headers)
@@ -556,37 +608,93 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
+    async fn has_placements(&self, domain: Scope) -> Result<bool, Error> {
+        let mut positions = self
+            .conn
+            .query(
+                "SELECT 1 FROM secure_placements WHERE domain=? LIMIT 1",
+                [encode(&domain)?],
+            )
+            .await?;
+        Ok(positions.next().await?.is_some())
+    }
     pub(super) async fn prune_placements(
         &self,
-        domain: Scope,
+        seal: &rocky_credentials::SignedSeal,
         credential_time: u64,
+        reader_depth: Option<i64>,
     ) -> Result<(), Error> {
-        let path = self.path_seals(domain)?;
-        let mut oldest: Option<usize> = None;
-        for (_, id) in self.domain_scopes_at(domain, credential_time).await? {
-            let at = match self.base_seal(id).await? {
-                Some(base) => self.path_index(domain, base)?,
-                None => None,
-            };
-            let Some(at) = at else {
-                return Ok(());
-            };
-            oldest = Some(oldest.map_or(at, |oldest| oldest.min(at)));
-        }
-        let Some(seal) = oldest.and_then(|at| path.get(at)) else {
+        let domain = seal.statement.scope;
+        if !self.has_placements(domain).await? {
             return Ok(());
-        };
-        for mark in self.resolved_frontier(seal)?.iter() {
-            self.conn
+        }
+        let mut needed: Option<BTreeMap<WriterId, u64>> = None;
+        for (scope, id) in self.readiness_scopes_at(domain, credential_time).await? {
+            let deferred = self.deferred_at(scope, seal).await?;
+            let id = match id {
+                Some(id) => id,
+                None if deferred => self.scope_id(scope).await?,
+                None => return Ok(()),
+            };
+            let base = self
+                .checkpoint_record(id, true)
+                .await?
+                .and_then(|record| record.signed);
+            let publishes = base.as_ref().is_some_and(|signed| {
+                signed.statement.seal.is_some()
+                    && (self.lists_checkpoints() || self.owns_key(signed.signer()))
+            });
+            let verified = match reader_depth {
+                Some(depth) => self
+                    .seal_bounds(id)
+                    .await?
+                    .iter()
+                    .any(|(at, _)| *at == depth),
+                _ => false,
+            };
+            if !publishes
+                && (verified
+                    || (deferred
+                        && !self.has_pruned_prefix(scope).await?
+                        && !self
+                            .replay_has_gaps(scope, id, seal, credential_time)
+                            .await?))
+            {
+                self.merge_position_anchor(id, &self.resolved_frontier(seal)?)
+                    .await?;
+            } else if base.is_none_or(|signed| signed.statement.seal.is_none()) {
+                self.anchor_seal_coverage(scope, id).await?;
+            }
+            let starts = self.seal_starts(Some(id), None, &[]).await?;
+            if let Some(first) = &mut needed {
+                first.retain(|author, next| {
+                    let Some(start) = starts.get(author) else {
+                        return false;
+                    };
+                    *next = (*next).min(*start);
+                    true
+                });
+            } else {
+                needed = Some(starts);
+            }
+        }
+        let mut removed = false;
+        for (author, next) in needed.into_iter().flatten() {
+            removed |= self
+                .conn
                 .execute(
-                    "DELETE FROM secure_placements WHERE domain=? AND author=? AND sequence<=?",
+                    "DELETE FROM secure_placements WHERE domain=? AND author=? AND sequence<?",
                     bindings(vec![
                         SqlValue::Blob(encode(&domain)?),
-                        writer_value(mark.author),
-                        SqlValue::Integer(mark.sequence as i64),
+                        writer_value(author),
+                        SqlValue::Integer(i64::try_from(next).unwrap_or(i64::MAX)),
                     ]),
                 )
-                .await?;
+                .await?
+                > 0;
+        }
+        if removed {
+            self.sweep_chains().await?;
         }
         Ok(())
     }
@@ -680,9 +788,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
         request: PlacementRequest,
         page: PlacementPage,
     ) -> Result<usize, Error> {
+        self.receive_placements_from(None, request, page).await
+    }
+    pub(crate) async fn receive_placements_from(
+        &self,
+        peer: impl Into<Option<PublicKey>>,
+        request: PlacementRequest,
+        page: PlacementPage,
+    ) -> Result<usize, Error> {
+        let peer = peer.into();
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let stored = inner
-            .receive_placements(request, page.headers, page.chains)
+            .receive_placements(peer, request, page.headers, page.chains)
             .await?;
         if stored > 0 {
             inner.publish_revision().await?;

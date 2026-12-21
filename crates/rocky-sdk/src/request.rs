@@ -49,6 +49,7 @@ pub(crate) enum Request {
     ActivityNext(u64, Reply<crate::activity::ActivityPage>),
 
     Status(Reply<crate::DatabaseStatus>),
+    HistoryUsage(Reply<rocky_secure::HistoryUsage>),
     StatusAfter(String, Reply<crate::DatabaseStatus>),
     Sync(Reply<crate::SyncReport>),
     Seal(Reply<bool>),
@@ -138,6 +139,9 @@ impl Request {
                 let _ = reply.send(Err(error));
             }
             Self::Status(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::HistoryUsage(reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::StatusAfter(_, reply) => {

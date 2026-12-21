@@ -510,6 +510,68 @@ async fn covered_private_history_contradicts_a_no_frames_claim_now_or_later() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_publisher_keeps_positions_past_a_no_frames_base_after_private_ciphertext_arrives() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let (a, a_credentials) = open(&f, &dir.path().join("a.db"), &keys[0]).await;
+    let (writer, credentials) = open_keyed(&f, &dir.path().join("writer.db"), &keys[1]).await;
+    let first = compacted_and_pruned(&f, &a, (&writer, &keys[1], &credentials)).await;
+    let private = private_row(&f, &writer, 9).await;
+    assert_ne!(
+        a.receive(private.clone()).await.unwrap(),
+        ReceiveStatus::Applied
+    );
+    a.set_retention_policy(
+        f.public,
+        RetentionPolicy {
+            copies: 0,
+            window: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for row in [11, 12] {
+        a.author(handle(row), insert(&f, row, "after"), vec![])
+            .await
+            .unwrap();
+        compacted(&f, &a).await;
+    }
+    list(&f, &a).await;
+    let (late, credentials) = open(&f, &dir.path().join("late.db"), &keys[2]).await;
+    share_graph(&f, &a, (&late, &keys[2], &credentials)).await;
+    let imported = import_no_frames(&f, &a, (&late, &keys[2], &credentials)).await;
+    assert_eq!(imported.id().unwrap(), first.id().unwrap());
+    late.receive(private).await.unwrap();
+    let (mut client, mut server) = network::link::testing::sessions(
+        (&late, keys[2].clone(), credentials),
+        (&a, keys[0].clone(), a_credentials),
+    )
+    .await
+    .unwrap();
+    let (served, ()) = tokio::join!(server.serve_to_end(&a), async {
+        client
+            .rebootstrap(&late, f.public, MAX_SECURE_FRAME / 2)
+            .await
+            .unwrap();
+        client.pull_placements(&late).await.unwrap();
+        client.close().await.unwrap();
+    });
+    served.unwrap();
+    late.finalize_path(f.public.domain).await.unwrap();
+    let status = late.compaction_status(f.public.domain).await.unwrap();
+    assert_eq!(status.waiting, None);
+    assert_eq!(
+        status.finalized,
+        a.compaction_status(f.public.domain)
+            .await
+            .unwrap()
+            .finalized
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_late_key_applies_the_private_suffix_past_a_no_frames_base() {
     let f = Fixture::new();
     let dir = Scratch::new().await;

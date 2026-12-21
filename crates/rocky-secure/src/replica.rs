@@ -146,8 +146,8 @@ pub use admission::MAX_UNCONFIGURED_PEERS;
 pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_FRAME};
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
-    CoveredMark, CustodySummary, LogPosition, MAX_SEALED_OUTCOMES, PruneBlock, PruneReport,
-    PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
+    CoveredMark, CustodySummary, HistoryUsage, LogPosition, MAX_SEALED_OUTCOMES, PruneBlock,
+    PruneReport, PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
     RetentionPolicy, RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary,
     SignedCheckpoint,
 };
@@ -528,6 +528,7 @@ pub(super) struct Inner<A> {
     maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
     pub(super) known_peers: admission::KnownPeers,
+    finalization_observation: blockers::FinalizationObservation,
     checkpoint_exports: checkpoint::ExportLeases,
     #[cfg(any(test, feature = "test-support"))]
     checkpoint_export_change: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1264,6 +1265,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             maintenance_backoff: None,
             verified_at: BTreeMap::new(),
             known_peers: Default::default(),
+            finalization_observation: Default::default(),
             checkpoint_exports: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             checkpoint_export_change: None,

@@ -57,6 +57,13 @@ impl<A: RowApplication> Inner<A> {
         let Some(frontier) = self.verified_scope_frontier(scope, id).await? else {
             return Ok(());
         };
+        self.merge_position_anchor(id, &frontier).await
+    }
+    pub(in crate::replica) async fn merge_position_anchor(
+        &self,
+        id: i64,
+        frontier: &[AuthorMark],
+    ) -> Result<(), Error> {
         let mut merged: BTreeMap<WriterId, u64> = self
             .seal_anchor(id)
             .await?

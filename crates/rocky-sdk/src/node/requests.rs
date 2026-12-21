@@ -54,6 +54,9 @@ impl Node {
             Request::Status(reply) => {
                 let _ = reply.send(self.status_beside_writes().await);
             }
+            Request::HistoryUsage(reply) => {
+                let _ = reply.send(self.replica.history_usage().await.map_err(Into::into));
+            }
             Request::StatusAfter(after, mut reply) => {
                 let result = tokio::select! { result = self.readiness_after(&after) => result, () = reply.closed() => return, };
                 let _ = reply.send(result);
@@ -70,7 +73,10 @@ impl Node {
             Request::FirstPull(mut reply) => {
                 let mut pulled = self.first_pull.subscribe();
                 let result = tokio::select! {
-                    pulled = pulled.wait_for(|pulled| *pulled) => pulled.map(drop).map_err(Failure::from),
+                    pulled = pulled.wait_for(Option::is_some) => match pulled.ok().and_then(|result| result.clone()) {
+                        Some(result) => result.map_err(Failure::from),
+                        None => Err(ServiceError::Closed("bootstrap").into()),
+                    },
                     () = reply.closed() => return,
                 };
                 let _ = reply.send(result);

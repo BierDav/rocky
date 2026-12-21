@@ -148,8 +148,12 @@ impl Node {
         if !automatic {
             self.pending_sync();
         }
-        let dialed = self.dialed(&*self.settings.lock().await, automatic);
-        self.replica.configure_peers(settings.kept()).await;
+        let settings = {
+            let current = self.settings.lock().await;
+            self.replica.configure_peers(current.kept()).await;
+            current.clone()
+        };
+        let dialed = self.dialed(&settings, automatic);
         let initial = self.initial_repair(&dialed, &settings).await?;
         let targets = self.select_targets(dialed, &initial, automatic, retry_only, report);
         if targets.is_empty() {

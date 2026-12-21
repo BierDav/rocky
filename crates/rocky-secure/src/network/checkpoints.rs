@@ -211,9 +211,25 @@ impl NativeSession {
                 .collect()
         };
         let mut needs = wanted(replica.seal_rebootstraps(domain).await?);
+        let mut empty_bases = std::collections::BTreeSet::new();
         if !needs.is_empty() {
             self.pull_placements(replica).await?;
-            needs = wanted(replica.seal_rebootstraps(domain).await?);
+            let mut remaining = wanted(replica.seal_rebootstraps(domain).await?);
+            for need in needs {
+                if !need.listed.is_empty()
+                    && !remaining.iter().any(|other| other.scope == need.scope)
+                    && replica.key_epochs(need.scope).await.is_empty()
+                    && replica
+                        .checkpoint_status(need.scope)
+                        .await?
+                        .checkpoint
+                        .is_none()
+                {
+                    empty_bases.insert(need.scope);
+                    remaining.push(need);
+                }
+            }
+            needs = remaining;
         }
         if needs.is_empty()
             && replica
@@ -239,7 +255,11 @@ impl NativeSession {
             .collect();
         let mut first_failure = None;
         for need in needs {
-            match self.rebootstrap_need(replica, &shared, need).await {
+            let empty_only = empty_bases.contains(&need.scope);
+            match self
+                .rebootstrap_need(replica, &shared, need, empty_only)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
                 Err(error) => {
@@ -255,6 +275,7 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         shared: &[ResourceScope],
         need: SealRebootstrap,
+        empty_only: bool,
     ) -> Result<bool, Error> {
         let scope = need.scope;
         let shared =
@@ -263,6 +284,7 @@ impl NativeSession {
         if !need.listed.is_empty()
             && shared
             && let Some(signed) = self.checkpoint_offer(scope).await?
+            && (!empty_only || signed.statement.no_frames())
             && need.listed.contains(&signed.id()?)
             && replica.quarantine_replacement_allowed(&signed).await?
         {
@@ -270,6 +292,9 @@ impl NativeSession {
                 .import_within(replica, signed, CHECKPOINT_PAGE, false)
                 .await?
                 .is_some());
+        }
+        if empty_only {
+            return Ok(true);
         }
         match need.replay {
             FrameReplay::Local => replica.replay_at_seals(scope, false).await?,

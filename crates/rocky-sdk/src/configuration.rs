@@ -1,7 +1,7 @@
 use crate::{
     Created, Database, IdentityProvider, Network, Schema, SecretStore, SyncMode, database::Install,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 const ADMIN_STALE_AFTER_RANGE: std::ops::RangeInclusive<std::time::Duration> =
     std::time::Duration::from_secs(60)..=std::time::Duration::from_secs(10 * 366 * 24 * 60 * 60);
@@ -18,6 +18,7 @@ pub struct Configuration {
     pub(crate) sync: SyncMode,
     pub(crate) admin_stale_after: std::time::Duration,
     pub(crate) routine_sealing: crate::RoutineSealing,
+    join_attempts: NonZeroUsize,
 }
 impl Configuration {
     /// A database in `directory` with the application's schema, syncing `Live` and with no network
@@ -41,6 +42,7 @@ impl Configuration {
             sync: SyncMode::Live,
             admin_stale_after: crate::status::ADMIN_STALE_AFTER,
             routine_sealing: crate::RoutineSealing::default(),
+            join_attempts: NonZeroUsize::new(3).unwrap_or(NonZeroUsize::MIN),
         }
     }
     /// Keeps this device's keys in `store` instead of files under `directory/secrets`.
@@ -153,14 +155,35 @@ impl Configuration {
             },
         }
     }
-    /// Redeems an invitation as the person in `identity` and returns after the first pull from the
-    /// issuing device, so the first read sees the issuer's rows.
+    /// Limits `join` to this many sync passes including the first pull. The default is three.
+    #[must_use]
+    pub fn join_attempts(mut self, attempts: NonZeroUsize) -> Self {
+        self.join_attempts = attempts;
+        self
+    }
+    /// Redeems an invitation and waits for the initial download and its pending frames.
+    /// After `JoinIncomplete`, resume the enrolled device with `open`.
     pub async fn join(&self, code: &crate::InvitationCode) -> Result<Database, crate::Error> {
+        let mut joining = self.clone();
+        if self.sync == SyncMode::Live {
+            joining.sync = SyncMode::Manual;
+        }
+        let database = joining.start_join(code).await?;
+        if let Err(error) = database.finish_join(self.join_attempts).await {
+            database.close().await?;
+            return Err(error);
+        }
+        if self.sync == SyncMode::Live {
+            database.set_sync(SyncMode::Live).await?;
+        }
+        Ok(database)
+    }
+    /// Redeems the invitation and starts the first pull in the background. Watch `status_changes`
+    /// for progress before reading data.
+    pub async fn start_join(&self, code: &crate::InvitationCode) -> Result<Database, crate::Error> {
         self.require_identity()?;
         let install = Install::Invited { code: code.clone() };
-        let database = Database::launch(self, install, None).await?;
-        database.send(crate::request::Request::FirstPull).await?;
-        Ok(database)
+        Database::launch(self, install, None).await
     }
     fn require_identity(&self) -> Result<(), crate::Error> {
         match self.identity {
@@ -171,4 +194,65 @@ impl Configuration {
             )),
         }
     }
+}
+
+impl Database {
+    async fn finish_join(&self, attempts: NonZeroUsize) -> Result<(), crate::Error> {
+        let mut result = self.send(crate::request::Request::FirstPull).await;
+        let mut passes = attempts.get();
+        loop {
+            let status = self.status().await?;
+            let blockers: Vec<_> = status
+                .blockers()
+                .into_iter()
+                .filter(|blocker| waits_for_download(&blocker.kind))
+                .collect();
+            if result.is_ok() && !status.bootstrapping() && blockers.is_empty() {
+                return Ok(());
+            }
+            passes -= 1;
+            if passes == 0 {
+                let detail = result.as_ref().err().map_or_else(
+                    || "the initial download still has unresolved dependencies".to_owned(),
+                    |cause| format!("the initial download failed: {cause}"),
+                );
+                return Err(crate::Error::new(
+                    crate::ErrorKind::JoinIncomplete {
+                        blockers,
+                        cause: result.err().map(Box::new),
+                    },
+                    format!("{detail}. Open the enrolled database to resume"),
+                ));
+            }
+            result = self.sync_now().await.map(drop);
+        }
+    }
+}
+
+fn waits_for_download(kind: &crate::BlockerKind) -> bool {
+    use crate::{BlockerKind, WaitReason};
+    match kind {
+        BlockerKind::PendingFrames { reason, .. } => *reason != WaitReason::ReadGrant,
+        BlockerKind::BootstrapMarker
+        | BlockerKind::AwaitingInviter
+        | BlockerKind::Importing
+        | BlockerKind::StagedImport { .. }
+        | BlockerKind::SealRebootstrap { .. }
+        | BlockerKind::RestorationGuard
+        | BlockerKind::LostCompaction
+        | BlockerKind::Rederiving { .. }
+        | BlockerKind::Quarantined { .. }
+        | BlockerKind::ClockAhead { .. } => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn join_waits_for_dependencies_but_a_custody_only_relay_never_needs_a_read_grant() {
+    let pending = |reason| crate::BlockerKind::PendingFrames { reason, count: 1 };
+    assert!(waits_for_download(&pending(
+        crate::WaitReason::Dependencies
+    )));
+    assert!(!waits_for_download(&pending(crate::WaitReason::ReadGrant)));
 }

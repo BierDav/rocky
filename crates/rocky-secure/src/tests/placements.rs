@@ -78,6 +78,310 @@ async fn placement_pages_bound_renewed_chains_and_continue_in_author_order() {
     );
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_idle_scope_cannot_pin_every_pruned_position_of_an_active_scope() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "writer", &PrivateKey::new()).await;
+    follow_main(&lineage, &replica).await;
+    let items = lineage.scope("items");
+    let tags = lineage.scope("tags");
+    replica
+        .set_retention_policy(
+            items,
+            crate::RetentionPolicy {
+                copies: 0,
+                window: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    identity_insert(
+        &session(&replica).await,
+        "INSERT INTO tags(key,label) VALUES('t','idle')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    for n in 0..18 {
+        insert(&replica, &format!("i{n}"), "active").await;
+        seal(&lineage, &replica).await;
+        let report = replica.compact(lineage.domain, 0).await.unwrap();
+        assert_eq!(report.pruned, 1, "{report:?}");
+        if n == 7 {
+            let key = PrivateKey::new();
+            list_checkpoints(&lineage, &replica).await;
+            let late = open(&lineage, &dir, "late", &key).await;
+            crate::tests::exchange_graphs(&replica, &late, lineage.domain).await;
+            import_checkpoint(&lineage, &replica, &late, &key, items).await;
+            import_checkpoint(&lineage, &replica, &late, &key, tags).await;
+            let late = (key, late);
+            assert_eq!(place(&replica, &late).await, 7);
+            late.1.finalize_path(lineage.domain).await.unwrap();
+            assert!(
+                late.1
+                    .compaction_status(lineage.domain)
+                    .await
+                    .unwrap()
+                    .waiting
+                    .is_none()
+            );
+        }
+    }
+    let count = scalar(&replica, "SELECT count(*) FROM secure_placements").await;
+    assert!(count <= 8, "{count} placements remain");
+    let usage = replica.history_usage().await.unwrap();
+    assert!(usage.operations > 0 && usage.placements > 0 && usage.credentials > 0);
+    assert!(usage.position_sources > 0 && usage.tip_statements > 0);
+    assert_eq!(usage.operations, replica.retained_bytes().await.unwrap());
+    assert_eq!(usage.placements, scalar(&replica, "SELECT sum(length(header)+length(hash)+length(domain)+length(author)+length(scope)) FROM secure_placements").await as u64);
+    assert_eq!(
+        scalar(
+            &replica,
+            "SELECT count(*) FROM secure_position_sources WHERE kind=2"
+        )
+        .await,
+        count
+    );
+    replica.audit(items).await.unwrap();
+    replica.audit(tags).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_reader_retires_headers_without_replacing_an_imported_checkpoint() {
+    reader_coverage(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn custody_positions_retire_before_key_arrival_without_signing_an_empty_checkpoint() {
+    reader_coverage(true).await;
+}
+
+async fn reader_coverage(keyless: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let writer = PrivateKey::new();
+    let alice = open(&lineage, &dir, "writer", &writer).await;
+    follow_main(&lineage, &alice).await;
+    insert(&alice, "a", "one").await;
+    let key = PrivateKey::new();
+    let scope = lineage.scope("items");
+    let path = dir.path().join("reader.db");
+    let mut config = lineage.config(3, &key);
+    config.keys.retain(|entry| entry.scope == scope);
+    let mut grant = config.credentials.0[0].capability.clone();
+    grant.grants.retain(|entry| entry.scope == scope);
+    if keyless {
+        config.keys.clear();
+    }
+    for entry in &mut grant.grants {
+        entry
+            .rights
+            .retain(|right| *right == Right::Custody || (!keyless && *right == Right::Read));
+    }
+    config.credentials.0[0] = SignedCapability::sign(grant, lineage.publisher()).unwrap();
+    let reader = lineage.open_with(&path, config, 3, None).await.unwrap();
+    crate::tests::exchange_graphs(&alice, &reader, lineage.domain).await;
+    let imported = if keyless {
+        assert!(reader.key_epochs(scope).await.is_empty());
+        sync(&lineage, &alice, &reader, &key).await;
+        assert_eq!(
+            scalar(
+                &reader,
+                "SELECT count(*) FROM secure_operations WHERE status='pending'"
+            )
+            .await,
+            1
+        );
+        None
+    } else {
+        seal(&lineage, &alice).await;
+        alice.compact(lineage.domain, 0).await.unwrap();
+        list_checkpoints(&lineage, &alice).await;
+        crate::tests::exchange_graphs(&alice, &reader, lineage.domain).await;
+        let checkpoint = import_checkpoint(&lineage, &alice, &reader, &key, scope).await;
+        reader.finalize_arrived(lineage.domain).await.unwrap();
+        Some(checkpoint)
+    };
+    let reader = (key, reader);
+    let operations = reader.1.retained_bytes().await.unwrap();
+    for n in 0..16 {
+        identity_insert(
+            &session(&alice).await,
+            &format!("INSERT INTO tags(key,label) VALUES('t{n}','tag')"),
+            vec![],
+        )
+        .await
+        .unwrap();
+        seal(&lineage, &alice).await;
+        crate::tests::exchange_graphs(&alice, &reader.1, lineage.domain).await;
+        if n == 9 {
+            assert!(
+                reader
+                    .1
+                    .blockers()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|b| matches!(b.kind, crate::BlockerKind::MissingFrames { .. }))
+            );
+        }
+        assert_eq!(
+            place(&alice, &reader).await,
+            1,
+            "retired positions stay accounted for"
+        );
+        if keyless {
+            assert_eq!(reader.1.finalize_arrived(lineage.domain).await.unwrap(), 1);
+        } else {
+            reader.1.finalize_path(lineage.domain).await.unwrap();
+        }
+    }
+    assert!(scalar(&reader.1, "SELECT count(*) FROM secure_placements").await < 8);
+    assert_eq!(reader.1.retained_bytes().await.unwrap(), operations);
+    if let Some(checkpoint) = imported {
+        let next = PrivateKey::new();
+        let credentials = lineage.credentials(3, &next);
+        reader
+            .1
+            .admit_peer(
+                next.public_key(),
+                &credentials,
+                reader.1.followed_tip().await,
+            )
+            .await
+            .unwrap();
+        let forwarded = reader
+            .1
+            .checkpoint_offer(next.public_key(), &credentials, scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(forwarded.id().unwrap(), checkpoint);
+    } else {
+        assert!(
+            reader
+                .1
+                .checkpoint_status(scope)
+                .await
+                .unwrap()
+                .checkpoint
+                .is_none()
+        );
+        assert_eq!(
+            scalar(&reader.1, "SELECT count(*) FROM secure_applied").await,
+            0
+        );
+        insert(&alice, "b", "two").await;
+        seal(&lineage, &alice).await;
+        alice.compact(lineage.domain, 0).await.unwrap();
+        list_checkpoints(&lineage, &alice).await;
+        let (mut client, mut server) = crate::network::link::testing::sessions(
+            (&reader.1, reader.0.clone(), chain(&reader.1).await),
+            (&alice, writer, chain(&alice).await),
+        )
+        .await
+        .unwrap();
+        let (served, ()) = tokio::join!(server.serve_to_end(&alice), async {
+            client.sync_tip_graph(&reader.1).await.unwrap();
+            assert!(client.rebootstrap_at_seals(&reader.1).await.unwrap());
+            let moved = client
+                .sync_scope(&reader.1, scope, MAX_SECURE_FRAME / 2)
+                .await
+                .unwrap();
+            assert_eq!(moved.catch_up.frames, 1);
+            client.close().await.unwrap();
+        });
+        served.unwrap();
+        assert_eq!(
+            scalar(
+                &reader.1,
+                "SELECT count(*) FROM secure_operations WHERE status='pending'"
+            )
+            .await,
+            2
+        );
+        let (key, replica) = reader;
+        drop(replica);
+        let reopened = lineage
+            .open_scoped(&path, &key, false, &["items"])
+            .await
+            .unwrap();
+        reopened.settle().await.unwrap();
+        reopened.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            scalar(&reopened, "SELECT max(position) FROM secure_seal_bounds").await,
+            2
+        );
+        assert_eq!(
+            super::generations::select(&reopened, "SELECT title FROM items ORDER BY key").await,
+            vec![
+                vec![super::generations::text("one")],
+                vec![super::generations::text("two")]
+            ]
+        );
+        assert!(
+            reopened
+                .compaction_status(lineage.domain)
+                .await
+                .unwrap()
+                .waiting
+                .is_none()
+        );
+        reopened.audit(scope).await.unwrap();
+        return;
+    }
+    reader.1.audit(scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_late_joiner_finalizes_from_a_reopened_relays_only_copy_of_a_placement() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let alice = open(&lineage, &dir, "alice", &PrivateKey::new()).await;
+    follow_main(&lineage, &alice).await;
+    identity_insert(
+        &session(&alice).await,
+        "INSERT INTO tags(key,label) VALUES('t1','tag')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let sealed = seal(&lineage, &alice).await.id().unwrap();
+    let path = dir.path().join("relay.db");
+    let key = PrivateKey::new();
+    let relay = lineage
+        .open_scoped(&path, &key, false, &["items"])
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&alice, &relay, lineage.domain).await;
+    let relay = (key, relay);
+    assert_eq!(place(&alice, &relay).await, 1);
+    drop(alice);
+    assert_eq!(
+        scalar(&relay.1, "SELECT count(*) FROM secure_operations").await,
+        0
+    );
+    relay.1.sweep_chains_for_test().await;
+    drop(relay.1);
+    let relay = lineage
+        .open_scoped(&path, &relay.0, false, &["items"])
+        .await
+        .unwrap();
+    let key = PrivateKey::new();
+    let joiner = lineage
+        .open_scoped(&dir.path().join("late.db"), &key, false, &["items"])
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&relay, &joiner, lineage.domain).await;
+    let late = (key, joiner);
+    assert_eq!(place(&relay, &late).await, 1);
+    late.1.finalize_path(lineage.domain).await.unwrap();
+    let status = late.1.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!((status.finalized, status.waiting), (Some(sealed), None));
+}
+
 struct Pair {
     lineage: Lineage,
     _dir: Scratch,
@@ -126,7 +430,21 @@ async fn a_joiner_places_a_frame_its_newer_base_covers_to_finalize_an_older_base
     .await
     .unwrap();
     let second = seal(&lineage, &a).await.id().unwrap();
-    a.compact(lineage.domain, 0).await.unwrap();
+    a.set_retention_policy(
+        lineage.scope("tags"),
+        crate::RetentionPolicy {
+            copies: 0,
+            window: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.compact(lineage.domain, 0).await.unwrap().pruned, 1);
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM secure_placements").await,
+        1
+    );
     list_checkpoints(&lineage, &a).await;
     let joiner = (keys[1].clone(), open(&lineage, &dir, "b", &keys[1]).await);
     let b = &joiner.1;
@@ -327,6 +645,178 @@ async fn a_held_scope_requires_its_payload_even_when_its_key_is_missing() {
         Some(seal)
     );
     bob.audit(lineage.scope("items")).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_next_missing_payload_keeps_the_offer_from_the_same_or_next_page() {
+    for (count, split) in [(1, false), (crate::MAX_PLACEMENTS, false), (1, true)] {
+        offered_payload(count, split).await;
+    }
+}
+
+async fn offered_payload(count: usize, split: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let writer = PrivateKey::new();
+    let source = open(&lineage, &dir, "source", &writer).await;
+    follow_main(&lineage, &source).await;
+    for n in 0..count {
+        identity_insert(
+            &session(&source).await,
+            &format!("INSERT INTO tags(key,label) VALUES('t{n}','tag')"),
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
+    if split {
+        seal(&lineage, &source).await;
+    }
+    insert(&source, "a", "missing").await;
+    seal(&lineage, &source).await;
+    let key = PrivateKey::new();
+    let reader = lineage
+        .open_scoped(&dir.path().join("reader.db"), &key, false, &["items"])
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&source, &reader, lineage.domain).await;
+    reader.configure_peers([writer.public_key()]).await;
+    let mut stored = 0;
+    for request in reader.wanted_placements().await.unwrap() {
+        let page = source
+            .placement_page(key.public_key(), &chain(&reader).await, request)
+            .await
+            .unwrap();
+        stored += reader
+            .receive_placements_from(writer.public_key(), request, page)
+            .await
+            .unwrap();
+    }
+    assert_eq!(stored, count);
+    reader.finalize_path(lineage.domain).await.unwrap();
+    let blocker = reader
+        .blockers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| {
+            matches!(
+                &b.kind, crate::BlockerKind::MissingFrames { gap } if gap.from == count as u64
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        blocker.clears_by,
+        crate::ClearsBy::Peer {
+            node: writer.public_key().to_hex()
+        }
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_gap_dates_from_failed_finalization_even_before_anyone_reads_status() {
+    let pair = pair().await;
+    let bob = &pair.bob.1;
+    let peer = PrivateKey::new().public_key();
+    bob.configure_peers([peer]).await;
+    let request = bob.wanted_placements().await.unwrap()[0];
+    bob.receive_placements_from(
+        peer,
+        request,
+        PlacementPage {
+            headers: vec![],
+            chains: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    bob.finalize_arrived(pair.lineage.domain).await.unwrap();
+    let observed_by = now().unwrap();
+    let previous = crate::CLOCK_SKEW.with(|skew| skew.replace(3600));
+    let status = bob.blockers().await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(previous));
+    let gap = status
+        .unwrap()
+        .into_iter()
+        .find(|b| matches!(b.kind, crate::BlockerKind::MissingFrames { .. }))
+        .unwrap();
+    assert_eq!(gap.clears_by, crate::ClearsBy::NoPeer);
+    assert!(
+        gap.since.is_some_and(|since| since <= observed_by),
+        "{gap:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_missing_range_reports_only_peers_that_answered_for_its_first_position() {
+    let pair = pair().await;
+    let bob = &pair.bob.1;
+    let alice = pair
+        .alice
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .config
+        .node
+        .public_key();
+    let other = PrivateKey::new().public_key();
+    bob.admit_peer(
+        alice,
+        &chain(&pair.alice).await,
+        pair.alice.followed_tip().await,
+    )
+    .await
+    .unwrap();
+    bob.configure_peers([alice, other]).await;
+    let gap = async || {
+        bob.blockers()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| matches!(b.kind, crate::BlockerKind::MissingFrames { .. }))
+            .unwrap()
+    };
+    let first = gap().await;
+    assert_eq!(first.clears_by, crate::ClearsBy::AnyPeer);
+    assert!(first.since.is_some());
+    let request = bob.wanted_placements().await.unwrap()[0];
+    let empty = || PlacementPage {
+        headers: vec![],
+        chains: vec![],
+    };
+    bob.receive_placements_from(other, request, empty())
+        .await
+        .unwrap();
+    assert_eq!(gap().await, first);
+    bob.configure_peers([other]).await;
+    assert_eq!(gap().await.clears_by, crate::ClearsBy::NoPeer);
+    bob.configure_peers([alice, other]).await;
+    assert_eq!(gap().await, first);
+    bob.receive_placements_from(alice, request, empty())
+        .await
+        .unwrap();
+    let exhausted = gap().await;
+    assert_eq!(exhausted.clears_by, crate::ClearsBy::NoPeer);
+    assert_eq!(exhausted.since, first.since);
+    bob.configure_peers([other]).await;
+    bob.configure_peers([alice, other]).await;
+    assert_eq!(
+        gap().await,
+        first,
+        "re-adding a peer must discard its old reply"
+    );
+    bob.configure_peers([alice, other, PrivateKey::new().public_key()])
+        .await;
+    assert_eq!(gap().await, first);
+    assert_eq!(place(&pair.alice, &pair.bob).await, 2);
+    bob.finalize_path(pair.lineage.domain).await.unwrap();
+    assert!(
+        !bob.blockers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| matches!(b.kind, crate::BlockerKind::MissingFrames { .. }))
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

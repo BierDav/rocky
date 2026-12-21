@@ -637,6 +637,24 @@ impl<A: RowApplication> Inner<A> {
         Ok(result)
     }
 
+    pub(super) async fn pending_at(
+        &self,
+        scope: ResourceScope,
+        frontier: &[rocky_credentials::AuthorMark],
+    ) -> Result<bool, Error> {
+        Ok(self
+            .position_ranges(scope.domain)
+            .await?
+            .iter()
+            .any(|range| {
+                range.scope == scope
+                    && range.kind == 0
+                    && range.pending
+                    && frontier
+                        .iter()
+                        .any(|mark| mark.author == range.author && range.start <= mark.sequence)
+            }))
+    }
     pub(in crate::replica) async fn deferred_at(
         &self,
         scope: ResourceScope,

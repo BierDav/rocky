@@ -1,5 +1,96 @@
 use super::*;
 use rocky_core::{LineNodeFailure, Scope, domain_label, scope_label};
+use rocky_credentials::PeerId;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(super) struct FinalizationObservation {
+    current: Option<(Scope, BlockerKind, u64)>,
+    replies: BTreeMap<PeerId, VecDeque<PlacementReply>>,
+}
+
+struct PlacementReply {
+    peer: PublicKey,
+    request: PlacementRequest,
+    offered: Vec<u64>,
+}
+
+impl FinalizationObservation {
+    pub(super) fn retain_peers(&mut self, peers: &BTreeSet<PeerId>) {
+        self.replies.retain(|peer, _| peers.contains(peer));
+    }
+    pub(super) fn reply(
+        &mut self,
+        known: &admission::KnownPeers,
+        peer: PublicKey,
+        request: PlacementRequest,
+        offered: Vec<u64>,
+    ) {
+        let id = PeerId::of(peer);
+        if !self.replies.contains_key(&id) {
+            let peers = known.placement_peers().copied().collect();
+            self.retain_peers(&peers);
+            if !peers.contains(&id) {
+                return;
+            }
+        }
+        let pages = self.replies.entry(id).or_default();
+        if pages.len() == placements::MAX_REQUESTS {
+            pages.pop_front();
+        }
+        pages.push_back(PlacementReply {
+            peer,
+            request,
+            offered,
+        });
+    }
+    pub(super) fn observe(&mut self, domain: Scope, kind: &BlockerKind, time: u64) -> u64 {
+        if let Some((prior, observed, since)) = &self.current
+            && *prior == domain
+            && observed == kind
+        {
+            return *since;
+        }
+        self.current = Some((domain, kind.clone(), time));
+        time
+    }
+    pub(super) fn clear(&mut self, domain: Scope) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(prior, _, _)| *prior == domain)
+        {
+            self.current = None;
+        }
+    }
+    fn source(&self, peers: &BTreeSet<PeerId>, gap: &rocky_core::MissingFrames) -> ClearsBy {
+        let mut exhausted = !peers.is_empty();
+        for peer in peers {
+            let reply = self.replies.get(peer).and_then(|pages| {
+                pages.iter().rev().find(|page| {
+                    let request = page.request;
+                    request.seal == gap.seal
+                        && request.author == gap.author
+                        && (request.from == gap.from || page.offered.contains(&gap.from))
+                })
+            });
+            match reply {
+                Some(page) if page.offered.contains(&gap.from) => {
+                    return ClearsBy::Peer {
+                        node: page.peer.to_hex(),
+                    };
+                }
+                Some(_) => (),
+                None => exhausted = false,
+            }
+        }
+        if exhausted {
+            ClearsBy::NoPeer
+        } else {
+            ClearsBy::AnyPeer
+        }
+    }
+}
 
 fn blocker(scope: String, kind: BlockerKind, clears_by: ClearsBy) -> Blocker {
     Blocker {
@@ -571,16 +662,39 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(blockers)
     }
-    async fn finalization_blocker(&self, domain: Scope) -> Result<Option<Blocker>, Error> {
-        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain)
-            || !self.device_credential_valid(now()?)
-        {
+    pub(super) async fn finalization_blocker(
+        &mut self,
+        domain: Scope,
+    ) -> Result<Option<Blocker>, Error> {
+        if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
             return Ok(None);
         }
-        Ok(self
-            .finalization_waits(domain)
-            .await?
-            .map(|wait| blocker(domain_label(&domain), wait.reason.blocker(), wait.clears_by)))
+        let time = now()?;
+        if !self.device_credential_valid(time) {
+            self.finalization_observation = Default::default();
+            return Ok(None);
+        }
+        let Some(wait) = self.finalization_waits(domain).await? else {
+            self.finalization_observation.clear(domain);
+            return Ok(None);
+        };
+        let mut current = blocker(domain_label(&domain), wait.reason.blocker(), wait.clears_by);
+        let observation = &mut self.finalization_observation;
+        current.since = Some(observation.observe(domain, &current.kind, time));
+        if let BlockerKind::MissingFrames { gap } = &current.kind
+            && !observation.replies.is_empty()
+        {
+            let own = PeerId::of(self.config.node.public_key());
+            let peers = self
+                .known_peers
+                .placement_peers()
+                .filter(|peer| **peer != own && !self.config.revocations.revokes_reference(peer))
+                .copied()
+                .collect();
+            observation.retain_peers(&peers);
+            current.clears_by = observation.source(&peers, gap);
+        }
+        Ok(Some(current))
     }
 }
 
@@ -700,7 +814,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 result => return result,
             }
         }
-        let inner = self.inner.lock(Class::Background).await;
+        let mut inner = self.inner.lock(Class::Background).await;
         #[cfg(any(test, feature = "qualification"))]
         inner
             .flusher
@@ -769,7 +883,7 @@ fn listed(mut blockers: Vec<Blocker>, pending: PendingCounts) -> Vec<Blocker> {
     blockers
 }
 impl<A: RowApplication> Inner<A> {
-    async fn domain_listing(&self, domain: Scope) -> Result<Vec<Blocker>, Error> {
+    async fn domain_listing(&mut self, domain: Scope) -> Result<Vec<Blocker>, Error> {
         let mut blockers = self.workspace_blockers(domain).await?;
         if self.graphs.contains_key(&domain) {
             blockers.extend(self.finalization_blocker(domain).await?);

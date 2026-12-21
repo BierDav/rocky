@@ -176,6 +176,23 @@ impl Device {
     ) -> Result<Self, Failure> {
         Self::join_with(directory, parsed_schema(), invitation, network).await
     }
+    pub async fn start_join(
+        directory: &Path,
+        invitation: &rocky_sdk::InvitationCode,
+        network: Network,
+    ) -> Result<Self, Failure> {
+        Self::new(
+            open(
+                directory,
+                parsed_schema(),
+                Some(external_identity(directory)),
+                Some(network),
+            )
+            .fixture_person()
+            .start_join(invitation)
+            .await?,
+        )
+    }
     pub async fn join_with(
         directory: &Path,
         schema: &rocky_sdk::Schema,

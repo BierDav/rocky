@@ -1504,14 +1504,15 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         let held = directory.clone();
         crate::reactor::spawn_local("bootstrap", node.signed(async move {
             pause::at(&held, pause::Point::Bootstrap).await;
-            if let Err(error) = joining.initial_sync().await {
+            let result = joining.initial_sync().await;
+            if let Err(error) = &result {
                 tracing::debug!(%error, "initial sync failed; its bootstrap intent stays for the next sync or open");
             }
-            joining.first_pull.send_replace(true);
+            joining.first_pull.send_replace(Some(result.map_err(crate::Error::failed)));
         }))
     });
     if bootstrapping.is_none() {
-        node.first_pull.send_replace(true);
+        node.first_pull.send_replace(Some(Ok(())));
     }
     let renewing = node
         .managed

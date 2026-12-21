@@ -28,6 +28,7 @@ pub(crate) use unlisted::UnlistedRepair;
 pub(in crate::replica) use unlisted::{InstallGate, UnlistedGate};
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
+const MAX_IDLE_BASE_LAG: usize = 8;
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_seal_anchors(scope INTEGER PRIMARY KEY,frontier BLOB NOT NULL) WITHOUT ROWID",
@@ -82,19 +83,21 @@ pub(super) struct FinalizationWait {
 
 pub(super) enum FinalizationReason {
     Message(String),
-    Missing(rocky_core::MissingFrames),
+    Missing(rocky_core::MissingFrames, Option<String>),
 }
 impl FinalizationReason {
     fn message(self) -> String {
         match self {
             Self::Message(message) => message,
-            Self::Missing(gap) => gap.to_string(),
+            Self::Missing(gap, detail) => detail.unwrap_or_else(|| gap.to_string()),
         }
     }
-    pub(super) fn blocker(self) -> rocky_core::BlockerKind {
+    pub(super) fn blocker(&self) -> rocky_core::BlockerKind {
         match self {
-            Self::Message(reason) => rocky_core::BlockerKind::FinalizationWaiting { reason },
-            Self::Missing(gap) => rocky_core::BlockerKind::MissingFrames { gap },
+            Self::Message(reason) => rocky_core::BlockerKind::FinalizationWaiting {
+                reason: reason.clone(),
+            },
+            Self::Missing(gap, _) => rocky_core::BlockerKind::MissingFrames { gap: gap.clone() },
         }
     }
 }
@@ -306,7 +309,7 @@ impl<A: RowApplication> Inner<A> {
         seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
         Ok(seals)
     }
-    async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
+    pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
         let records = collect_rows(
             self.conn
                 .query(
@@ -552,23 +555,30 @@ impl<A: RowApplication> Inner<A> {
         .await
     }
     async fn finalization_wait(
-        &self,
+        &mut self,
         domain: Scope,
         seal: &SignedSeal,
         previous: Option<&SignedSeal>,
         scopes: &[(ResourceScope, Option<i64>)],
         credential_time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
-        if let Some(wait) = self
+        let wait = match self
             .seal_waits(domain, seal, previous, scopes, credential_time)
             .await?
         {
-            return Ok(Some(wait));
+            Some(wait) => Some(wait),
+            None => self
+                .cut_wait(domain, seal, scopes)
+                .await?
+                .map(FinalizationWait::peer),
+        };
+        if let Some(wait) = &wait {
+            self.finalization_observation
+                .observe(domain, &wait.reason.blocker(), credential_time);
+        } else {
+            self.finalization_observation.clear(domain);
         }
-        Ok(self
-            .cut_wait(domain, seal, scopes)
-            .await?
-            .map(FinalizationWait::peer))
+        Ok(wait)
     }
     pub(in crate::replica) async fn seal_coverage_waits_with_unverified(
         &self,
@@ -616,6 +626,15 @@ impl<A: RowApplication> Inner<A> {
         let (held, last) = self.held_positions(domain, &open, &held_scopes).await?;
         let frontier = self.resolved_frontier(seal)?;
         for (scope, id) in &open {
+            if let Some(id) = id
+                && self.has_scope_key(*scope)
+                && self.has_seal_anchor(*id).await?
+                && self.pending_at(*scope, &frontier).await?
+            {
+                return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
+                    *scope,
+                ))));
+            }
             let previous = if unverified.contains(scope) {
                 None
             } else {
@@ -634,31 +653,23 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .next()
             {
-                return Ok(Some(
-                    if unverified.contains(scope)
-                        || match id {
-                            Some(id) => self.has_seal_anchor(*id).await?,
-                            None => false,
-                        }
-                    {
-                        FinalizationWait::peer(Self::unverified_reason(*scope))
-                    } else {
-                        let through = frontier
-                            .iter()
-                            .find(|mark| mark.author == author)
-                            .ok_or_else(|| Error::Corrupt("missing seal author".into()))?
-                            .sequence;
-                        FinalizationWait {
-                            reason: FinalizationReason::Missing(rocky_core::MissingFrames::new(
-                                author,
-                                first_missing,
-                                through,
-                                seal_id,
-                            )),
-                            clears_by: rocky_core::ClearsBy::AnyPeer,
-                        }
-                    },
-                ));
+                let unverified = unverified.contains(scope)
+                    || match id {
+                        Some(id) => self.has_seal_anchor(*id).await?,
+                        None => false,
+                    };
+                let through = frontier
+                    .iter()
+                    .find(|mark| mark.author == author)
+                    .ok_or_else(|| Error::Corrupt("missing seal author".into()))?
+                    .sequence;
+                return Ok(Some(FinalizationWait {
+                    reason: FinalizationReason::Missing(
+                        rocky_core::MissingFrames::new(author, first_missing, through, seal_id),
+                        unverified.then(|| Self::unverified_reason(*scope)),
+                    ),
+                    clears_by: rocky_core::ClearsBy::AnyPeer,
+                }));
             }
             if self.has_pruned_prefix(*scope).await? && id.is_none() {
                 return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
@@ -1158,6 +1169,10 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute("DELETE FROM secure_finalization_rows", ())
             .await?;
+        if (depth as usize).is_multiple_of(MAX_IDLE_BASE_LAG) {
+            self.prune_placements(seal, credential_time, Some(depth))
+                .await?;
+        }
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
@@ -1311,7 +1326,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(false)
     }
     pub(super) async fn finalization_waits(
-        &self,
+        &mut self,
         domain: Scope,
     ) -> Result<Option<FinalizationWait>, Error> {
         if let Some(reason) = self.rederive_waits(domain).await? {
@@ -1337,8 +1352,9 @@ impl<A: RowApplication> Inner<A> {
                         let seal = self
                             .graph_for(domain)?
                             .seal_by_id(last.seal)
-                            .map_err(credential)?;
-                        self.finalization_wait(domain, seal, None, &unverified, now()?)
+                            .map_err(credential)?
+                            .clone();
+                        self.finalization_wait(domain, &seal, None, &unverified, now()?)
                             .await?
                     }
                     _ => None,
@@ -1577,9 +1593,13 @@ impl<A: RowApplication> Inner<A> {
             }
             None => false,
         };
-        let realigned = unchanged
-            && base.is_some_and(|(_, signed)| signed.statement.seal != Some(target.seal))
-            && self.trails_linked_base(scope, id).await?;
+        let realigned = match base {
+            Some((_, signed)) if unchanged && signed.statement.seal != Some(target.seal) => {
+                self.idle_base_due(scope.domain, signed, target)?
+                    || self.trails_linked_base(scope, id).await?
+            }
+            _ => false,
+        };
         if unchanged && !realigned {
             self.conn
                 .execute(
@@ -1805,6 +1825,20 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
+    fn idle_base_due(
+        &self,
+        domain: Scope,
+        base: &SignedCheckpoint,
+        target: &Finalized,
+    ) -> Result<bool, Error> {
+        let Some(seal) = base.statement.seal else {
+            return Ok(false);
+        };
+        Ok(
+            matches!((self.path_index(domain, seal)?, self.path_index(domain, target.seal)?),
+            (Some(from), Some(to)) if to.saturating_sub(from) >= MAX_IDLE_BASE_LAG),
+        )
+    }
     async fn compact_scope(
         &mut self,
         scope: ResourceScope,
@@ -1886,6 +1920,7 @@ impl<A: RowApplication> Inner<A> {
             Some((_, signed)) => {
                 signed.statement.key_epoch() == Some(key_epoch)
                     && signed.statement.revocations == self.revocation_digest()?
+                    && !self.idle_base_due(scope.domain, signed, target)?
             }
             None => false,
         };
@@ -2309,7 +2344,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if let Some(published) = inner.compaction_published_hook.take() {
             published();
         }
-        inner.prune_placements(domain, credential_time).await?;
+        transaction!(inner, |inner| inner
+            .prune_placements(seal, credential_time, None)
+            .await)?;
         while inner.base_cleanup_step().await? {
             let before = inner.changes_while_unlocked()?;
             drop(inner);
@@ -2493,7 +2530,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 
     pub async fn compaction_status(&self, domain: Scope) -> Result<CompactionStatus, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let finalized = inner.finalized(domain).await?;
         let waiting = inner

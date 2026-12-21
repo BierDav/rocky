@@ -381,7 +381,8 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
     });
     let mut attempts = gate.attempts.subscribe();
     let path = root.path().join("member");
-    let member = Device::join(&path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
+    let member =
+        Device::start_join(&path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
     attempts.wait_for(|count| *count > 0).await?;
     let mut changes = member.database.status_changes();
     let status = snap::ok(changes.next()).await;
@@ -419,13 +420,19 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
         pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
     });
     let path = root.path().join("retry");
-    let retry = Device::join(&path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
-    assert!(common::exchange_failed(&retry.sync().await));
-    assert_eq!(
-        snap::ok(retry.database.status()).await["data"]["bootstrap_pending"],
-        true
-    );
-    retry.close().await;
+    let failure = Device::join(&path, &a.invite().await, Network::Borrowed(gate.clone()))
+        .await
+        .err()
+        .ok_or("an interrupted first pull returned a device")?;
+    let failure = failure.downcast::<rocky_sdk::Error>()?;
+    assert!(matches!(
+        failure.kind(),
+        rocky_sdk::ErrorKind::JoinIncomplete { .. }
+    ));
+    assert!(failure.blockers().iter().any(|b| matches!(
+        b.kind,
+        rocky_sdk::BlockerKind::AwaitingInviter | rocky_sdk::BlockerKind::BootstrapMarker
+    )));
     let retry = Device::open(&path, None).await?;
     assert_eq!(
         snap::ok(retry.database.status()).await["data"]["bootstrap_pending"],
@@ -478,7 +485,7 @@ async fn a_join_stays_pending_until_it_meets_its_inviter() -> Result<(), Failure
         pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
     });
     let c_path = root.path().join("c");
-    let c = Device::join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
+    let c = Device::start_join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
     c.close().await;
     gate.close().await;
     a.close().await;
@@ -541,7 +548,7 @@ async fn a_join_that_learns_a_revocation_before_meeting_its_inviter_still_waits_
         pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
     });
     let c_path = root.path().join("c");
-    let c = Device::join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
+    let c = Device::start_join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
     c.close().await;
     gate.close().await;
     snap::ok(a.database.remove(rocky_sdk::PersonId::new(snap::public_key(
@@ -709,7 +716,7 @@ async fn interrupted_parallel_join_preserves_pending_scopes_after_reopen() -> Re
             Some(Network::Borrowed(gate.clone())),
         )
         .fixture_person()
-        .join(&invitation)
+        .start_join(&invitation)
         .await?,
     )?;
     attempts.wait_for(|count| *count >= 2).await?;
@@ -888,6 +895,17 @@ async fn an_intent_without_offers_reports_no_progress() -> Result<(), Failure> {
     Ok(())
 }
 
+async fn cut_join(
+    directory: &std::path::Path,
+    code: &rocky_sdk::InvitationCode,
+    network: Network,
+) -> Result<Device, Failure> {
+    let device = Device::start_join(directory, code, network).await?;
+    let _ = device.database.first_pull_result().await;
+    assert!(device.database.status().await?.bootstrapping());
+    Ok(device)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn join_progress_only_grows_to_its_total() -> Result<(), Failure> {
     const STEP: usize = 8 * 1024;
@@ -923,7 +941,7 @@ async fn join_progress_only_grows_to_its_total() -> Result<(), Failure> {
     };
     let joining = tokio::spawn({
         let (directory, network) = (root.path().join("b"), hub.connector("b"));
-        async move { Device::join(&directory, &invitation, Network::Owned(network)).await }
+        async move { cut_join(&directory, &invitation, Network::Owned(network)).await }
     });
     tokio::pin!(joining);
     let b = loop {
@@ -1011,7 +1029,7 @@ async fn a_cut_join_resumes_its_pages_and_keeps_edits_from_both_sides() -> Resul
     hub.cut_after(Some(0));
     let mut written = hub.written();
     let directory = root.path().join("b");
-    let joining = Device::join(&directory, &invitation, Network::Owned(hub.connector("b")));
+    let joining = cut_join(&directory, &invitation, Network::Owned(hub.connector("b")));
     tokio::pin!(joining);
     let b = Arc::new(loop {
         if *written.borrow_and_update() >= INTO_THE_IMPORT {

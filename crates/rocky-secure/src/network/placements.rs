@@ -25,7 +25,9 @@ impl NativeSession {
             let PlacementMessage::Page(page) = self.reply::<PlacementMessage>().await? else {
                 return Err(denied("unexpected placement response"));
             };
-            stored += replica.receive_placements(request, page).await?;
+            stored += replica
+                .receive_placements_from(self.peer, request, page)
+                .await?;
         }
         Ok(stored)
     }

@@ -353,7 +353,17 @@ impl fmt::Display for Blocker {
             BlockerKind::Quarantined { reason, count } => {
                 format!("{count} quarantined frames ({reason})")
             }
-            BlockerKind::MissingFrames { gap } => format!("finalization waiting ({gap})"),
+            BlockerKind::MissingFrames { gap } => {
+                let evidence = match &self.clears_by {
+                    ClearsBy::NoPeer => "no known peer offered the missing position".to_owned(),
+                    ClearsBy::Peer { node } => format!(
+                        "peer {} offered the first header",
+                        node.get(..12).unwrap_or(node)
+                    ),
+                    _ => "peer coverage is unknown".to_owned(),
+                };
+                return write!(f, "{} finalization waiting ({gap}), {evidence}", self.scope);
+            }
             BlockerKind::FinalizationWaiting { reason } => {
                 format!("finalization waiting ({reason})")
             }

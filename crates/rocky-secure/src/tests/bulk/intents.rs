@@ -36,7 +36,7 @@ pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
             format: rocky_credentials::SEAL_FORMAT,
             scope: l.domain,
             tip: source,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Close,
         },
         l.publisher(),

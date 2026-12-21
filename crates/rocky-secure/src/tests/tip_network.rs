@@ -52,7 +52,7 @@ fn seal(f: &Fixture, sequence: u64) -> SignedSeal {
             format: SEAL_FORMAT,
             scope: f.public.domain,
             tip: rocky_credentials::genesis_tip(manifest),
-            frontier: vec![AuthorMark {
+            advances: vec![AuthorMark {
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],

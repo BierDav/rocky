@@ -38,7 +38,7 @@ async fn seal_and_compact(c: &Constrained, replica: &EncryptedReplica<TypedRows>
             format: SEAL_FORMAT,
             scope: c.domain,
             tip,
-            frontier: replica.seal_frontier(c.domain, false).await.unwrap(),
+            advances: replica.seal_frontier(c.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: c.app().manifest().hash(),
             },

@@ -71,7 +71,7 @@ pub(super) fn sign_seal(lineage: &Lineage, tip: TipId, frontier: Vec<AuthorMark>
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip,
-            frontier,
+            advances: frontier,
             action: SealAction::Continue {
                 schema: lineage.definition(3).hash(),
             },
@@ -397,22 +397,40 @@ async fn a_scope_held_after_compaction_places_writes_in_the_era_of_their_first_s
 }
 
 fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
-    let latest = seal.statement.frontier.last()?.sequence;
+    let latest = seal.statement.advances.last()?.sequence;
     (1..=latest)
         .map(|fewer| {
             let mut statement = seal.statement.clone();
-            statement.frontier.last_mut().unwrap().sequence = latest - fewer;
+            statement.advances.last_mut().unwrap().sequence = latest - fewer;
             SignedSeal::sign(statement, lineage.publisher()).unwrap()
         })
         .find(|rival| rival.id().unwrap() < seal.id().unwrap())
 }
+async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
+    let tip = replica.followed_tip().await;
+    let advances = replica
+        .seal_advances(lineage.domain, tip, false)
+        .await
+        .unwrap();
+    let seal = sign_seal(lineage, tip, advances);
+    let rival = lower_rival(lineage, &seal)?;
+    let mark = rival.statement.advances.last()?;
+    let graph = replica.tip_graph(lineage.domain).await.unwrap();
+    if let Some(parent) = graph.parent_seal(tip).unwrap()
+        && graph
+            .seal_frontier(parent)
+            .unwrap()
+            .iter()
+            .any(|prior| prior.author == mark.author && prior.sequence > mark.sequence)
+    {
+        return None;
+    }
+    Some(publish_seal(lineage, replica, seal).await)
+}
 async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     for attempt in 0.. {
-        let tip = replica.followed_tip().await;
-        let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
-        let seal = sign_seal(lineage, tip, frontier);
-        if lower_rival(lineage, &seal).is_some() {
-            return publish_seal(lineage, replica, seal).await;
+        if let Some(seal) = seal_with_rival(lineage, replica).await {
+            return seal;
         }
         churn(replica, 1, &format!("rival{attempt}-")).await;
     }
@@ -659,11 +677,8 @@ async fn a_compacted_seal_that_loses_rebootstraps_from_a_checkpoint_the_graph_li
     b.follow_bookmark(lineage.domain, "main").await.unwrap();
     insert(&a, "y", "late").await;
     let sealed_with_a_birth_last_so_the_rival_excludes_a_newer_identity = loop {
-        let tip = a.followed_tip().await;
-        let frontier = a.seal_frontier(lineage.domain, false).await.unwrap();
-        let signed = sign_seal(&lineage, tip, frontier);
-        if lower_rival(&lineage, &signed).is_some() {
-            break publish_seal(&lineage, &a, signed).await;
+        if let Some(seal) = seal_with_rival(&lineage, &a).await {
+            break seal;
         }
         delete(&a, "y").await;
         insert(&a, "y", "late").await;
@@ -1238,6 +1253,8 @@ async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched(
 
 mod anchors;
 pub(in crate::tests) mod audit;
+#[cfg(not(target_family = "wasm"))]
+mod author_history;
 mod bounded;
 mod cascades;
 mod deferred;

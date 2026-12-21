@@ -144,7 +144,7 @@ impl Lineage {
                 format: rocky_credentials::SEAL_FORMAT,
                 scope: self.domain,
                 tip: source,
-                frontier: replica.seal_frontier(self.domain, false).await?,
+                advances: replica.seal_frontier(self.domain, false).await?,
                 action: rocky_credentials::SealAction::Continue {
                     schema: self.definition(version).hash(),
                 },

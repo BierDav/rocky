@@ -147,9 +147,8 @@ impl<A: RowApplication> Inner<A> {
         {
             return Err(denied("placement requester is not a domain member"));
         }
-        let mark = seal
-            .statement
-            .frontier
+        let mark = self
+            .resolved_frontier(&seal)?
             .iter()
             .find(|mark| mark.author == request.author)
             .map(|mark| mark.sequence);
@@ -269,9 +268,8 @@ impl<A: RowApplication> Inner<A> {
                     .map(|seal| (*domain, seal.clone()))
             })
             .ok_or_else(|| denied("unknown seal"))?;
-        let mark = seal
-            .statement
-            .frontier
+        let mark = self
+            .resolved_frontier(&seal)?
             .iter()
             .find(|mark| mark.author == request.author)
             .map(|mark| mark.sequence)
@@ -578,7 +576,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(seal) = oldest.and_then(|at| path.get(at)) else {
             return Ok(());
         };
-        for mark in &seal.statement.frontier {
+        for mark in self.resolved_frontier(seal)?.iter() {
             self.conn
                 .execute(
                     "DELETE FROM secure_placements WHERE domain=? AND author=? AND sequence<=?",
@@ -629,7 +627,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     )
                     .await?;
                 gaps.extend(compaction::blocking_gaps(
-                    seal,
+                    inner.resolved_frontier(seal)?.as_ref(),
                     &starts,
                     &[(*scope, *scope_id)],
                     &plan.held,

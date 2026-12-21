@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(ledger.get(writer(&seven)).unwrap().sequence, 3);
         assert!(ledger.get(writer(&eight)).is_none());
         let mut unsigned_own = serde_json::to_value(&marks[0]).unwrap();
-        unsigned_own.as_object_mut().unwrap().remove("own");
+        unsigned_own.as_array_mut().unwrap().pop();
         assert!(serde_json::from_value::<checkpoint::CoveredMark>(unsigned_own).is_err());
     }
 

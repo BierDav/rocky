@@ -85,7 +85,7 @@ async fn switch_to_v2(
             format: SEAL_FORMAT,
             scope: v1.domain,
             tip: current,
-            frontier: device
+            advances: device
                 .replica
                 .seal_frontier(v1.domain, false)
                 .await
@@ -198,7 +198,7 @@ async fn seal_and_compact(c: &Constrained, device: &Device) {
             format: SEAL_FORMAT,
             scope: c.domain,
             tip,
-            frontier: device.replica.seal_frontier(c.domain, false).await.unwrap(),
+            advances: device.replica.seal_frontier(c.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: c.app().manifest().hash(),
             },

@@ -399,7 +399,7 @@ async fn seal(f: &Fixture, replica: &Replica) -> SignedSeal {
             format: SEAL_FORMAT,
             scope: f.public.domain,
             tip,
-            frontier: frontier(replica, tip, f.public.domain).await,
+            advances: frontier(replica, tip, f.public.domain).await,
             action: SealAction::Continue {
                 schema: f.app().definition().hash(),
             },

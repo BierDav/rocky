@@ -113,7 +113,9 @@ impl<A: RowApplication> Inner<A> {
             .ok_or_else(|| denied("schema publication has no seal"))?;
         let include_pending =
             matches!(close.statement.action, rocky_credentials::SealAction::Close);
-        if close.statement.frontier != self.seal_frontier(stage.scope, include_pending).await? {
+        if candidate.seal_frontier(close).map_err(credential)?.as_ref()
+            != self.seal_frontier(stage.scope, include_pending).await?
+        {
             return Err(denied("source frontier changed before schema staging"));
         }
         Ok(())

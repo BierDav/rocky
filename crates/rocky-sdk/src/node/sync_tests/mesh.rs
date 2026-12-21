@@ -58,6 +58,7 @@ async fn one_contact_hands_over_a_second_and_answers_a_request_for_a_third() -> 
                 b.settings.lock().await.contact_meta[&c_key].source,
                 "handover"
             );
+            assert!(b.replica.placement_peer_known(c_key).await);
             assert!(!b.settings.lock().await.peers.contains_key(&d_key));
             let b_link = b.network.read().await;
             assert_eq!(
@@ -74,6 +75,7 @@ async fn one_contact_hands_over_a_second_and_answers_a_request_for_a_third() -> 
                 b.settings.lock().await.contact_meta[&d_key].source,
                 "request"
             );
+            assert!(b.replica.placement_peer_known(d_key).await);
             let a_key = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
             b.configure(|settings| {
                 settings.forget_peer(a_key);

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct KnownPeers {
     clock: u64,
     seen: BTreeMap<PeerId, Seen>,
-    configured: BTreeSet<PeerId>,
+    configured: Option<BTreeSet<PeerId>>,
 }
 
 struct Seen {
@@ -17,6 +17,12 @@ struct Seen {
 }
 
 impl KnownPeers {
+    pub(in crate::replica) fn placement_peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.configured
+            .iter()
+            .flatten()
+            .chain(self.admitted().filter(|_| self.configured.is_none()))
+    }
     pub(in crate::replica) fn tip(&self, peer: &PeerId) -> Option<TipId> {
         self.seen.get(peer).and_then(|seen| seen.tip)
     }
@@ -27,7 +33,9 @@ impl KnownPeers {
             .map(|(peer, _)| peer)
     }
     pub(super) fn kept(&self, peer: &PeerId) -> bool {
-        self.configured.contains(peer)
+        self.configured
+            .as_ref()
+            .is_some_and(|peers| peers.contains(peer))
     }
     pub(super) fn last_seen(&self, peer: &PeerId) -> Option<u64> {
         self.seen.get(peer).map(|seen| seen.at)
@@ -67,7 +75,7 @@ impl KnownPeers {
         }
     }
     pub(super) fn configure(&mut self, peers: BTreeSet<PeerId>) {
-        self.configured = peers;
+        self.configured = Some(peers);
         self.evict_beyond_bound(None);
     }
     fn tick(&mut self) -> u64 {
@@ -75,7 +83,7 @@ impl KnownPeers {
         self.clock
     }
     fn evict_beyond_bound(&mut self, arriving: Option<PeerId>) {
-        let unkept = |peer: &PeerId| !self.configured.contains(peer);
+        let unkept = |peer: &PeerId| !self.kept(peer);
         let excess = self
             .seen
             .keys()

@@ -203,8 +203,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`join` returns after its first pull from the issuing device, so Bob's first
-read already sees Alice's rows. `SyncMode::Live`, the default, sends Alice's
+`join` waits for the issuing device's data and pending frames. It tries up to
+three sync passes by default. Set `Configuration::join_attempts` to change the
+limit. Once enrollment succeeds, an unfinished download returns
+`ErrorKind::JoinIncomplete` with its blockers and last pull error, if any.
+Use `open` and `sync_now` to resume on that device. To watch the download
+from the start, use `start_join` and follow `status_changes` before reading.
+
+`SyncMode::Live`, the default, sends Alice's
 commits automatically; `sync_now` makes the example deterministic. Run it with
 `cargo run -p rocky-sdk --example two_devices`.
 
@@ -215,7 +221,7 @@ the issuing device fails with `ErrorKind::Service(ServiceError::Unreachable)` or
 `TimedOut`, which are retryable and whose `source()` is the transport's error,
 such as a refused connection or an untrusted TLS certificate; a code whose
 routes no attached transport dials, as a `wss://` route without rocky-tcp's
-`websocket` feature, fails with `NoRoute`, which is not. A join that fails keeps
+`websocket` feature, fails with `NoRoute`, which is not. A failure during enrollment keeps
 its device key so the issuer can recognize a retry: `open` then fails with
 `JoinUnfinished`, and `join` with the same or a newer invitation resumes it.
 `Configuration::link` and `PendingLink::confirm` fail the same way when the
@@ -612,6 +618,12 @@ availability, `status.blockers()` for causes and `status.convergence()`
 for evidence from the last sync. An offline reader can be ready. A complete
 pass covers the peers known at the time and says nothing about unseen writes.
 
+For a `MissingFrames` blocker, `since` records when this running replica first
+observed that gap. `ClearsBy::Peer` identifies a device that offered its first
+header. `ClearsBy::NoPeer` means every known eligible peer answered without it.
+A new peer or a later sync can change the answer. A header can account for a
+position on another table but cannot replace a required row payload.
+
 ## How merging works
 
 A transaction is recorded as SQL intents: its statements and their
@@ -690,9 +702,20 @@ pruning keeps the window and waits for copies again, including in a compaction
 already under way, and a refused write's request for relief stays pending until
 a relief pass that started after it prunes as the only device.
 
-Members do not yet compact on their own to recover. An admin device must seal
-and publish a newer checkpoint, and a member frees space only once it installs
-that checkpoint or compacts; until then, its writes keep failing.
+When pruning payloads Rocky can keep signed headers to account for gaps across
+tables. Peers can relay these headers with their credentials. Compaction
+refreshes idle checkpoints once they trail by eight seals and retires positions
+covered across the held tables. Every eight seals a member retires headers
+using verified position coverage. This leaves its imported checkpoints and
+operations intact.
+To recover space for writes it still needs an admin's newer checkpoint or
+compaction with a retention policy.
+
+`database.history_usage().await?` measures stored operation bytes, placement
+headers, position records, credentials, signed tip statements and seal images
+separately. It scans metadata on demand. The history limit applies to budgeted
+operations. Signed ancestry needed to verify seals grows with the graph, and
+SQLite files also contain indexes and reusable pages.
 
 An admin device seals on its own once 128 replayed transactions wait unsealed
 or its history reaches a quarter of the limit. Each live-linked admin with a

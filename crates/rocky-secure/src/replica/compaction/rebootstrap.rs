@@ -370,8 +370,8 @@ impl<A: RowApplication> Inner<A> {
             None => None,
         };
         let anchored = match id {
-            Some(id) => self.has_seal_anchor(id).await?,
-            None => false,
+            Some(id) if self.has_scope_key(scope) => self.has_seal_anchor(id).await?,
+            _ => false,
         };
         let missing = if unknown || anchored {
             match (id, self.path_seals(domain)?.last()) {

@@ -184,11 +184,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
     pub async fn configure_peers(&self, peers: impl IntoIterator<Item = PublicKey>) {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let peers = peers.into_iter().map(PeerId::of).collect();
+        inner.finalization_observation.retain_peers(&peers);
+        inner.known_peers.configure(peers);
+    }
+    #[cfg(feature = "test-support")]
+    pub async fn placement_peer_known(&self, node: PublicKey) -> bool {
         self.inner
             .lock(crate::replica::Class::Background)
             .await
             .known_peers
-            .configure(peers.into_iter().map(PeerId::of).collect());
+            .placement_peers()
+            .any(|peer| *peer == PeerId::of(node))
     }
     #[cfg(test)]
     pub(crate) async fn admitted_tip(&self, peer: PublicKey) -> Option<TipId> {

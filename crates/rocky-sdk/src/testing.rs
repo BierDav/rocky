@@ -49,6 +49,10 @@ impl crate::Configuration {
 }
 
 impl Database {
+    pub async fn first_pull_result(&self) -> Result<(), crate::Error> {
+        self.send(crate::request::Request::FirstPull).await
+    }
+
     pub async fn tip_status(&self) -> Result<TipStatus, crate::Error> {
         self.send(|reply| crate::request::Request::Tips(Probe::Status(reply)))
             .await

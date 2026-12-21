@@ -129,6 +129,13 @@ pub enum ErrorKind {
     /// A join or link into the directory did not finish; repeating it with the same or a newer
     /// invitation, or the same contact, resumes it.
     JoinUnfinished,
+    /// Enrollment succeeded, but the first download did not finish. Use `open` to resume it.
+    JoinIncomplete {
+        /// Outstanding dependencies, possibly empty when the pull itself failed.
+        blockers: Vec<Blocker>,
+        /// The last failed pull, or None when the pass left data pending.
+        cause: Option<Box<Error>>,
+    },
     /// The database or transaction is closed.
     Closed,
     /// Local storage failed.
@@ -276,6 +283,7 @@ impl ErrorKind {
             Self::NoDatabase => "no_database",
             Self::DatabaseExists => "database_exists",
             Self::JoinUnfinished => "join_unfinished",
+            Self::JoinIncomplete { .. } => "join_incomplete",
             Self::Closed => "closed",
             Self::Storage => "storage",
             Self::Internal => "internal",
@@ -485,10 +493,11 @@ impl Error {
         }
     }
 
-    /// The blockers of a `Blocked` error, or none.
+    /// The blockers of a refused read or incomplete join, or none.
     pub fn blockers(&self) -> &[Blocker] {
         match &self.kind {
             ErrorKind::Blocked { blockers, .. } => blockers,
+            ErrorKind::JoinIncomplete { blockers, .. } => blockers,
             _ => &[],
         }
     }
@@ -560,6 +569,9 @@ impl std::error::Error for Error {
             ErrorKind::RolloutConfirmation(required) => Some(required.as_ref()),
             ErrorKind::Invite(error) => Some(error),
             ErrorKind::Join(error) => Some(error),
+            ErrorKind::JoinIncomplete {
+                cause: Some(error), ..
+            } => Some(error.as_ref()),
             ErrorKind::Link(error) => Some(error),
             ErrorKind::Access(error) => Some(error),
             ErrorKind::Schema(error) => Some(error.as_ref()),

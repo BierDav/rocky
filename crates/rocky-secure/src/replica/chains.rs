@@ -47,13 +47,18 @@ impl<A: RowApplication> Inner<A> {
         Ok(kept.next().await?.is_some())
     }
     pub(super) async fn stored_chain(&self, digest: Commitment) -> Result<Chain, Error> {
+        self.find_chain(digest)
+            .await?
+            .ok_or_else(|| Error::Corrupt("a stored credential chain is missing".into()))
+    }
+    pub(super) async fn find_chain(&self, digest: Commitment) -> Result<Option<Chain>, Error> {
         let cached = || {
             self.chains
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
         if let Some(chain) = cached().get(&digest) {
-            return Ok(chain.clone());
+            return Ok(Some(chain.clone()));
         }
         let mut stored = self
             .conn
@@ -62,10 +67,9 @@ impl<A: RowApplication> Inner<A> {
                 [digest.to_vec()],
             )
             .await?;
-        let row = stored
-            .next()
-            .await?
-            .ok_or_else(|| Error::Corrupt("a stored credential chain is missing".into()))?;
+        let Some(row) = stored.next().await? else {
+            return Ok(None);
+        };
         let chain = Chain::from_bytes(&row.get::<Vec<u8>>(0)?)?;
         if chain.digest() != digest {
             return Err(Error::Corrupt("stored credential chain digest".into()));
@@ -75,7 +79,7 @@ impl<A: RowApplication> Inner<A> {
             cached.clear();
         }
         cached.insert(digest, chain.clone());
-        Ok(chain)
+        Ok(Some(chain))
     }
     pub(super) async fn chained_frame(
         &self,
@@ -110,7 +114,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?,
         )
         .await?;
-        let mut removed = false;
+        let mut unused = BTreeSet::new();
         for record in unnamed {
             let [SqlValue::Blob(digest)] = record.as_slice() else {
                 return Err(Error::Corrupt("stored credential chain".into()));
@@ -118,12 +122,27 @@ impl<A: RowApplication> Inner<A> {
             if registered.contains(digest) {
                 continue;
             }
-            self.conn
-                .execute("DELETE FROM secure_chains WHERE digest=?", [digest.clone()])
-                .await?;
-            removed = true;
+            unused.insert(digest.clone());
         }
-        if removed {
+        if !unused.is_empty() {
+            let mut placed = self
+                .conn
+                .query("SELECT header FROM secure_placements", ())
+                .await?;
+            while let Some(row) = placed.next().await? {
+                let header: p2panda_core::Header<Extensions> = decode(&row.get::<Vec<u8>>(0)?)?;
+                unused.remove(header.extensions.chain.as_slice());
+                if unused.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        if !unused.is_empty() {
+            for digest in unused {
+                self.conn
+                    .execute("DELETE FROM secure_chains WHERE digest=?", [digest])
+                    .await?;
+            }
             self.chains
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -147,6 +166,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn sweep_chains_for_test(&self) {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .sweep_chains()
+            .await
+            .unwrap();
+    }
     pub(crate) async fn chain_census(&self) -> (BTreeSet<Commitment>, usize) {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let stored = rows(&inner.conn, "SELECT digest FROM secure_chains")

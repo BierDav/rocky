@@ -249,7 +249,8 @@ impl<A: RowApplication> Inner<A> {
             {
                 continue;
             }
-            if let Some(id) = id
+            if last.is_none()
+                && let Some(id) = id
                 && self.has_seal_anchor(id).await?
             {
                 continue;

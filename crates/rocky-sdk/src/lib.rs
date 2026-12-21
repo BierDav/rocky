@@ -111,6 +111,7 @@ pub use rocky_core::{
 };
 pub use rocky_core::{NotANumber, RowIdentity, SqlValue, WriterId};
 pub use rocky_credentials::{IdentityKey, IdentityProvider, PublicKey, Purpose, RootKey};
+pub use rocky_secure::HistoryUsage;
 pub use rollout::{RemovalImpact, RoleInUse, RolloutConfirmationRequired, RolloutImpact};
 pub use schema::{
     Column, ForeignKey, Index, MigrationStep, Role, RoleName, Schema, SchemaBuilder, Table,

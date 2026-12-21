@@ -644,7 +644,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let mut deferred = false;
         if !self.has_scope_key(scope) {
-            for mark in &seal.statement.frontier {
+            for mark in self.resolved_frontier(seal)?.iter() {
                 if !collect_rows(self.conn.query("SELECT 1 FROM secure_position_ranges WHERE scope=? AND author=? AND kind=0 AND start<=? LIMIT 1",bindings(vec![SqlValue::Blob(encode(&scope)?),writer_value(mark.author),SqlValue::Integer(i64::try_from(mark.sequence).unwrap_or(i64::MAX))])).await?).await?.is_empty() { deferred=true; break; }
             }
         }
@@ -685,10 +685,8 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {
-            for (log, prefix) in self.logs(id, None, false, MAX_CHECKPOINT_LOGS + 1).await? {
-                if prefix >= 0 {
-                    starts.insert(*log.author.as_bytes(), prefix as u64 + 1);
-                }
+            for (author, prefix) in self.pruned_logs(id).await? {
+                starts.insert(*author.as_bytes(), prefix + 1);
             }
         }
         let mut logs = Vec::new();
@@ -715,10 +713,8 @@ impl<A: RowApplication> Inner<A> {
                 });
             }
         }
-        if logs.len() > MAX_CHECKPOINT_LOGS {
-            return Err(denied("logs per scope quota"));
-        }
         let frontier = ScopeFrontier { scope, logs };
+        frontier.validate()?;
         #[cfg(test)]
         {
             let _oracle = self.position_oracles.start();

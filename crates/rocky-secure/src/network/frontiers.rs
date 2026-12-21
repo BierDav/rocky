@@ -189,6 +189,7 @@ pub(super) fn frontier_query(
     partitions: &[crate::replica::PartitionOffer],
     proofs: &[(ResourceScope, Vec<holdings::HoldingProof>)],
 ) -> Result<FrontierMessage, Error> {
+    frontiers.truncate(page_len(&frontiers, MAX_FRONTIER_SCOPES)?);
     loop {
         let scopes: Vec<_> = frontiers.iter().map(|frontier| frontier.scope).collect();
         let query = FrontierMessage::FrontiersQuery {

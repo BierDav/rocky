@@ -614,6 +614,7 @@ impl<A: RowApplication> Inner<A> {
         };
         let held_scopes = self.custody_scopes(credential_time)?;
         let (held, last) = self.held_positions(domain, &open, &held_scopes).await?;
+        let frontier = self.resolved_frontier(seal)?;
         for (scope, id) in &open {
             let previous = if unverified.contains(scope) {
                 None
@@ -621,7 +622,7 @@ impl<A: RowApplication> Inner<A> {
                 previous
             };
             if let Some((author, first_missing)) = blocking_gaps(
-                seal,
+                &frontier,
                 &self
                     .seal_starts(*id, previous, introductions.frontier(scope.table, at))
                     .await?,
@@ -642,9 +643,7 @@ impl<A: RowApplication> Inner<A> {
                     {
                         FinalizationWait::peer(Self::unverified_reason(*scope))
                     } else {
-                        let through = seal
-                            .statement
-                            .frontier
+                        let through = frontier
                             .iter()
                             .find(|mark| mark.author == author)
                             .ok_or_else(|| Error::Corrupt("missing seal author".into()))?
@@ -826,7 +825,7 @@ type Positions = (
     BTreeMap<(ResourceScope, WriterId), u64>,
 );
 pub(super) fn blocking_gaps(
-    seal: &SignedSeal,
+    frontier: &[rocky_credentials::AuthorMark],
     starts: &BTreeMap<WriterId, u64>,
     scopes: &[(ResourceScope, Option<i64>)],
     held: &BTreeMap<WriterId, positions::Runs>,
@@ -837,7 +836,7 @@ pub(super) fn blocking_gaps(
     if scopes.is_empty() {
         return gaps;
     }
-    for mark in &seal.statement.frontier {
+    for mark in frontier {
         let from = starts.get(&mark.author).copied().unwrap_or(0);
         if from > mark.sequence
             || highest_missing(held.get(&mark.author), from, mark.sequence).is_none()
@@ -2703,7 +2702,7 @@ mod tests {
                 format: SEAL_FORMAT,
                 scope: domain,
                 tip: TipId([6; 32]),
-                frontier: vec![AuthorMark {
+                advances: vec![AuthorMark {
                     author: WriterId::from_bytes([1; 32]),
                     sequence: 1,
                 }],
@@ -2712,10 +2711,10 @@ mod tests {
             &PrivateKey::new(),
         )
         .unwrap();
-        seal.statement.frontier[0].sequence = u64::MAX;
+        seal.statement.advances[0].sequence = u64::MAX;
         assert_eq!(
             blocking_gaps(
-                &seal,
+                &seal.statement.advances,
                 &BTreeMap::from([(WriterId::from_bytes([1; 32]), u64::MAX)]),
                 &[(scope, None)],
                 &BTreeMap::new(),

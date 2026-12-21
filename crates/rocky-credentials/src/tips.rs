@@ -11,10 +11,11 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+mod frontier;
 mod schema;
 use schema::Schemas;
 
-pub const SEAL_FORMAT: u32 = 5;
+pub const SEAL_FORMAT: u32 = 6;
 pub const TIP_OPENING_FORMAT: u32 = 5;
 pub const BOOKMARK_MOVE_FORMAT: u32 = 3;
 pub const MAX_BOOKMARK_NAME: usize = 128;
@@ -141,7 +142,7 @@ pub struct SealStatement {
     pub format: u32,
     pub scope: Scope,
     pub tip: TipId,
-    pub frontier: Vec<AuthorMark>,
+    pub advances: Vec<AuthorMark>,
     pub action: SealAction,
 }
 impl SealStatement {
@@ -149,13 +150,13 @@ impl SealStatement {
         if self.format != SEAL_FORMAT {
             return Err(denied("unsupported seal format"));
         }
-        if self.frontier.len() > 256
+        if self.advances.len() > crate::MAX_CREDENTIAL_BYTES / 32
             || self
-                .frontier
+                .advances
                 .windows(2)
                 .any(|pair| pair[0].author >= pair[1].author)
             || self
-                .frontier
+                .advances
                 .iter()
                 .any(|mark| mark.sequence > i64::MAX as u64)
         {
@@ -370,8 +371,8 @@ signed_statement!(
     SignedSeal,
     SealStatement,
     SEAL_FORMAT,
-    "rocky.seal.v3",
-    "rocky.seal.id.v3"
+    "rocky.seal.v4",
+    "rocky.seal.id.v4"
 );
 signed_statement!(
     SignedTipOpening,
@@ -391,6 +392,7 @@ signed_statement!(
 impl SignedSeal {
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
         graph.schema_any(self.statement.tip)?;
+        graph.seal_frontier(self)?;
         Ok(())
     }
     pub fn successor(&self) -> Result<Option<TipId>, Error> {
@@ -533,6 +535,7 @@ struct Places {
     continuations: BTreeMap<TipId, usize>,
     openings: BTreeMap<TipId, (usize, TipAuthority)>,
     schemas: Schemas,
+    frontiers: frontier::Frontiers,
 }
 impl Places {
     fn reset_active(&mut self) {

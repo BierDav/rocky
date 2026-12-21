@@ -535,7 +535,7 @@ async fn interleaved_scope_coordinates_clip_inside_an_ancestor_log_run() {
     insert(&f, &replica, 3, "excluded").await;
     assert_eq!(replica.frontier(f.public).await.unwrap().logs[0].held, 3);
     let mut statement = seal(&f, &replica).await.statement;
-    statement.frontier[0].sequence = cut;
+    statement.advances[0].sequence = cut;
     let signed = SignedSeal::sign(statement, &f.publisher).unwrap();
     let (_, mut records) = branch(&f, &signed);
     records.push(TipStatement::Seal(signed));

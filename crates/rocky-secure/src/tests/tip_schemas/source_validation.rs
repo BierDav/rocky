@@ -78,7 +78,7 @@ pub(in crate::tests) fn closed_statements(
             format: rocky_credentials::SEAL_FORMAT,
             scope,
             tip: source,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Close,
         },
         publisher,

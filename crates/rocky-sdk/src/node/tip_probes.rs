@@ -138,8 +138,8 @@ impl Node {
                 Ok(TipSeal {
                     id: hex(&seal.id()?),
                     tip: hex(&statement.tip.0),
-                    frontier: statement
-                        .frontier
+                    frontier: graph
+                        .seal_frontier(seal)?
                         .iter()
                         .map(|mark| TipAuthorMark {
                             author: mark.author,

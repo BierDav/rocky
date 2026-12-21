@@ -31,7 +31,7 @@ async fn a_device_seals_none_of_its_own_frames_that_still_wait_to_apply() {
     a.compact(lineage.domain, 0).await.unwrap();
     let (winner, statements) = rival(&lineage, &lost);
     assert!(
-        winner.statement.frontier[0].sequence < waiting.sequence,
+        winner.statement.advances[0].sequence < waiting.sequence,
         "the winning seal leaves the late frame unsealed"
     );
     a.receive_tip_statements(&statements).await.unwrap();
@@ -56,7 +56,7 @@ async fn a_device_seals_none_of_its_own_frames_that_still_wait_to_apply() {
 
     let own = seal(&lineage, &a).await;
     assert_eq!(
-        own.statement.frontier,
+        own.statement.advances,
         vec![AuthorMark {
             sequence: waiting.sequence - 1,
             ..waiting

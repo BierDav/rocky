@@ -21,7 +21,7 @@ async fn candidate_at(
             format: rocky_credentials::SEAL_FORMAT,
             scope: lineage.domain,
             tip: source,
-            frontier: replica.seal_frontier(lineage.domain, true).await.unwrap(),
+            advances: replica.seal_frontier(lineage.domain, true).await.unwrap(),
             action: SealAction::Close,
         },
         lineage.publisher(),
@@ -99,7 +99,7 @@ async fn a_source_write_between_preflight_and_admission_refuses_the_stage_atomic
     assert_ne!(
         a.seal_frontier(lineage.domain, true).await.unwrap(),
         match &stage.statements[0] {
-            TipStatement::Seal(seal) => seal.statement.frontier.clone(),
+            TipStatement::Seal(seal) => seal.statement.advances.clone(),
             _ => unreachable!(),
         }
     );
@@ -223,7 +223,7 @@ async fn a_source_move_between_preflight_and_admission_refuses_the_stage_atomica
             format: rocky_credentials::SEAL_FORMAT,
             scope: lineage.domain,
             tip: stage.source,
-            frontier: a.seal_frontier(lineage.domain, false).await.unwrap(),
+            advances: a.seal_frontier(lineage.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: lineage.definition(2).hash(),
             },

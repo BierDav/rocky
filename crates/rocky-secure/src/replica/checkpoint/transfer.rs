@@ -1000,7 +1000,7 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     pub(in crate::replica) async fn prefix_pruned(&self, id: i64) -> Result<bool, Error> {
-        Ok(!self.logs(id, None, true, 1).await?.is_empty())
+        Ok(!self.pruned_log_page(id, None, 1).await?.is_empty())
     }
     pub(in crate::replica) async fn offered_checkpoint(
         &mut self,
@@ -1111,18 +1111,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner = flushed(inner, &self.inner).await?;
         inner.authorize_peer(peer, credentials, scope)?;
         let mut logs = match inner.find_scope_id(scope).await? {
-            Some(id) => inner.logs(id, after, true, STEP_ROWS + 1).await?,
+            Some(id) => inner.pruned_log_page(id, after, STEP_ROWS + 1).await?,
             None => vec![],
         };
         let more = logs.len() > STEP_ROWS;
         logs.truncate(STEP_ROWS);
         Ok(PrunedPage {
             scope,
-            next: logs.last().filter(|_| more).map(|(log, _)| log.author),
-            logs: logs
-                .into_iter()
-                .map(|(log, pruned_prefix)| (log.author, pruned_prefix as u64))
-                .collect(),
+            next: logs.last().filter(|_| more).map(|(author, _)| *author),
+            logs,
         })
     }
     pub async fn behind_pruned(&self, pruned_prefix: &PrunedPage) -> Result<bool, Error> {
@@ -2896,10 +2893,13 @@ impl<A: RowApplication> Inner<A> {
         if self.base_off_path(signed.statement.scope, id).await? {
             return Ok(());
         }
-        for (log, pruned_prefix) in self.logs(id, None, true, MAX_CHECKPOINT_LOGS + 1).await? {
-            if !signed.statement.frontier.iter().any(|position| {
-                position.author == log.author && position.sequence as i64 >= pruned_prefix
-            }) {
+        for (author, pruned_prefix) in self.pruned_logs(id).await? {
+            if !signed
+                .statement
+                .frontier
+                .binary_search_by_key(&author, |position| position.author)
+                .is_ok_and(|at| signed.statement.frontier[at].sequence >= pruned_prefix)
+            {
                 return Err(denied("checkpoint is behind this replica's pruned_prefix"));
             }
         }

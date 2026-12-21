@@ -121,7 +121,7 @@ async fn fixture() -> (
     }
     let mut statement = seal(&f, &a).await.statement;
     statement.action = SealAction::Close;
-    statement.frontier = [&a0, &b0]
+    statement.advances = [&a0, &b0]
         .into_iter()
         .map(|frame| {
             let operation = frame.operation_ref().unwrap();
@@ -135,9 +135,9 @@ async fn fixture() -> (
             }
         })
         .collect();
-    statement.frontier.sort_by_key(|mark| mark.author);
-    assert_eq!(statement.frontier.len(), 2);
-    assert_ne!(statement.frontier[0].author, statement.frontier[1].author);
+    statement.advances.sort_by_key(|mark| mark.author);
+    assert_eq!(statement.advances.len(), 2);
+    assert_ne!(statement.advances[0].author, statement.advances[1].author);
     (f, dir, a, vec![a0, b0, b1, c0], statement)
 }
 

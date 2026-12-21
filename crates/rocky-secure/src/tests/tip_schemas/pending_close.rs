@@ -102,7 +102,7 @@ async fn close_covering(
         assert!(
             close
                 .statement
-                .frontier
+                .advances
                 .iter()
                 .any(|mark| mark.author == writer_of(key) && mark.sequence == 0),
             "a close covers the frame so its successor waits for it instead of switching without it"
@@ -329,7 +329,7 @@ async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_e
         assert!(
             later
                 .statement
-                .frontier
+                .advances
                 .iter()
                 .any(|mark| mark.author == writer_of(key)),
             "the later seal covers both the insert and the edit"
@@ -749,7 +749,7 @@ fn sealed_transactions(
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_replica_that_finalized_a_losing_seal_cuts_its_rival_like_one_that_saw_only_the_rival() {
-    let lineage = Lineage::pinned(175);
+    let lineage = Lineage::pinned(176);
     let dir = Scratch::new().await;
     let [a_key, b_key, c_key] = [172, 173, 174].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &a_key).await;
@@ -1181,7 +1181,7 @@ async fn a_left_out_frame_already_replayed_here_needs_no_retired_key_to_finalize
             format: rocky_credentials::SEAL_FORMAT,
             scope: lineage.domain,
             tip: a.followed_tip().await,
-            frontier,
+            advances: frontier,
             action: SealAction::Continue {
                 schema: lineage.definition(2).hash(),
             },

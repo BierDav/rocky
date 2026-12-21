@@ -244,7 +244,7 @@ async fn seal_positions_per_author_stay_monotone_across_a_lost_continue_race() {
             .map(|mark| mark.sequence)
     };
     let graph = r.winner.tip_graph(r.f.public.domain).await.unwrap();
-    let won_with = mark(&graph.continuing(r.won).unwrap().unwrap().statement.frontier);
+    let won_with = mark(&graph.continuing(r.won).unwrap().unwrap().statement.advances);
     for replica in [&r.winner, &r.loser] {
         let frontier = replica
             .seal_frontier(r.f.public.domain, false)
@@ -614,7 +614,7 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
             format: SEAL_FORMAT,
             scope: f.public.domain,
             tip: tip_1,
-            frontier: Vec::new(),
+            advances: Vec::new(),
             action: SealAction::Continue {
                 schema: f.app().definition().hash(),
             },

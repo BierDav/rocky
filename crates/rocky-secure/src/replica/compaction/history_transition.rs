@@ -242,9 +242,6 @@ impl<A: RowApplication> Inner<A> {
                 {
                     work.prepared.frontier.insert(log.author, log);
                 }
-                if work.prepared.frontier.len() > checkpoint::MAX_CHECKPOINT_LOGS {
-                    return Err(denied("too many checkpoint logs"));
-                }
                 continue;
             }
             if *position <= work.prepared.through {

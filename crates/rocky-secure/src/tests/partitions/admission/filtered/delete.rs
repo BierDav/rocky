@@ -110,7 +110,7 @@ async fn an_additive_sql_delete_covers_every_live_row_and_preserves_the_other_pa
             format: SEAL_FORMAT,
             scope: f.domain,
             tip: source,
-            frontier: a.seal_frontier(f.domain, false).await.unwrap(),
+            advances: a.seal_frontier(f.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: app.manifest().hash(),
             },

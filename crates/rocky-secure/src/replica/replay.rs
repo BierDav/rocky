@@ -443,9 +443,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         else {
             return Ok(false);
         };
-        Ok(seal
-            .statement
-            .frontier
+        Ok(inner
+            .resolved_frontier(seal)?
             .iter()
             .any(|mark| mark.author == stamp.author && mark.sequence >= stamp.sequence))
     }
@@ -1441,11 +1440,12 @@ impl<A: RowApplication> Inner<A> {
             if depth > era {
                 continue;
             }
-            let statement = &graph.seal_by_id(seal).map_err(credential)?.statement;
+            let seal = graph.seal_by_id(seal).map_err(credential)?;
             frontiers.push((
                 depth,
-                statement
-                    .frontier
+                graph
+                    .seal_frontier(seal)
+                    .map_err(credential)?
                     .iter()
                     .map(|mark| (mark.author, mark.sequence))
                     .collect(),

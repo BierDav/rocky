@@ -10,7 +10,7 @@ pub(in crate::replica) struct RefreshGraphContext<'a> {
     structural: BTreeMap<(Scope, TipId), bool>,
     winners: BTreeMap<(Scope, TipId), Option<&'a SignedSeal>>,
     paths: BTreeMap<(Scope, TipId, TipId), FramePath>,
-    abandoned: BTreeMap<(Scope, TipId), Vec<Vec<rocky_credentials::AuthorMark>>>,
+    abandoned: BTreeMap<(Scope, TipId), Vec<SealFrontier>>,
     entries: usize,
     bytes: usize,
     #[cfg(test)]
@@ -143,13 +143,11 @@ impl<'a> RefreshGraphContext<'a> {
         let result = path.admits(author, sequence);
         let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath)>()
             + 48
-            + path.bounds.capacity() * std::mem::size_of::<Vec<rocky_credentials::AuthorMark>>()
+            + path.bounds.capacity() * std::mem::size_of::<SealFrontier>()
             + path
                 .bounds
                 .iter()
-                .map(|bound| {
-                    bound.capacity() * std::mem::size_of::<rocky_credentials::AuthorMark>()
-                })
+                .map(|bound| std::mem::size_of_val(bound.as_ref()))
                 .sum::<usize>();
         if self.retain(bytes) {
             self.paths.insert(key, path);
@@ -165,7 +163,7 @@ impl<'a> RefreshGraphContext<'a> {
         sequence: u64,
     ) -> Result<bool, Error> {
         let key = (scope, source);
-        let beyond = |bounds: &[Vec<rocky_credentials::AuthorMark>]| {
+        let beyond = |bounds: &[SealFrontier]| {
             bounds.iter().any(|common| {
                 !common
                     .iter()
@@ -186,16 +184,13 @@ impl<'a> RefreshGraphContext<'a> {
         }
         let bounds = inner.abandoned_bounds(scope, self.graph(scope)?, source)?;
         let result = beyond(&bounds);
-        let bytes =
-            std::mem::size_of::<((Scope, TipId), Vec<Vec<rocky_credentials::AuthorMark>>)>()
-                + 48
-                + bounds.capacity() * std::mem::size_of::<Vec<rocky_credentials::AuthorMark>>()
-                + bounds
-                    .iter()
-                    .map(|bound| {
-                        bound.capacity() * std::mem::size_of::<rocky_credentials::AuthorMark>()
-                    })
-                    .sum::<usize>();
+        let bytes = std::mem::size_of::<((Scope, TipId), Vec<SealFrontier>)>()
+            + 48
+            + bounds.capacity() * std::mem::size_of::<SealFrontier>()
+            + bounds
+                .iter()
+                .map(|bound| std::mem::size_of_val(bound.as_ref()))
+                .sum::<usize>();
         if self.retain(bytes) {
             self.abandoned.insert(key, bounds);
         }
@@ -269,10 +264,10 @@ mod tests {
         context.paths.insert(
             (scope, tip, tip),
             FramePath {
-                bounds: vec![vec![rocky_credentials::AuthorMark {
+                bounds: vec![Arc::from([rocky_credentials::AuthorMark {
                     author: WriterId::from_bytes([1; 32]),
                     sequence: 5,
-                }]],
+                }])],
                 end: PathEnd::Cyclic,
             },
         );

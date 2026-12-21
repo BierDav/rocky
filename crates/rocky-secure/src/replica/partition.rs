@@ -339,7 +339,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("own-id partition requires an insert grant"));
         }
         if inner.graphs.contains_key(&scope.domain) {
-            let frontier = encode(&inner.seal_frontier(scope.domain, false).await?)?;
+            let frontier =
+                Inner::<A>::encode_seal_anchor(&inner.seal_frontier(scope.domain, false).await?)?;
             let logical = typed.rows.schema();
             let group = logical
                 .partition_groups()

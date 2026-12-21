@@ -58,7 +58,7 @@ impl HeldPrefix {
                 format: SEAL_FORMAT,
                 scope: lineage.domain,
                 tip: replica.followed_tip().await,
-                frontier: replica.seal_frontier(lineage.domain, true).await.unwrap(),
+                advances: replica.seal_frontier(lineage.domain, true).await.unwrap(),
                 action: SealAction::Close,
             },
             lineage.publisher(),

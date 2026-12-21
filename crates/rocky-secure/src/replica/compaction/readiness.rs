@@ -76,7 +76,7 @@ impl<A: RowApplication> Inner<A> {
                     continue;
                 };
                 let at = unknown_from.take().unwrap_or(at);
-                let frontier: Arc<[_]> = path[at].statement.frontier.clone().into();
+                let frontier = self.resolved_frontier(&path[at])?;
                 for entity in &definition.entities {
                     if seen.insert(entity.id) {
                         introductions
@@ -121,9 +121,8 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("frame header".into()));
             };
             let e = self.oracle_header(bytes)?;
-            if seal
-                .statement
-                .frontier
+            if self
+                .resolved_frontier(seal)?
                 .iter()
                 .any(|mark| Some(mark.author) == e.author && e.author_sequence <= mark.sequence)
             {

@@ -62,7 +62,7 @@ async fn candidate_kind(n: usize, tags: bool, issuer: bool) -> (Candidate, Optio
             format: rocky_credentials::SEAL_FORMAT,
             scope: l.domain,
             tip: source,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Close,
         },
         l.publisher(),

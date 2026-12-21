@@ -975,11 +975,8 @@ async fn off_path_base(compact_at_winner: bool) -> Rivals {
     }
     insert(&a, "y", "late").await;
     let sealed = loop {
-        let tip = a.followed_tip().await;
-        let frontier = a.seal_frontier(lineage.domain, false).await.unwrap();
-        let signed = sign_seal(&lineage, tip, frontier);
-        if super::lower_rival(&lineage, &signed).is_some() {
-            break publish_seal(&lineage, &a, signed).await;
+        if let Some(seal) = super::seal_with_rival(&lineage, &a).await {
+            break seal;
         }
         delete(&a, "y").await;
         insert(&a, "y", "late").await;

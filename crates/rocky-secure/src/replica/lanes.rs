@@ -439,7 +439,7 @@ impl<A: RowApplication> Inner<A> {
             .graphs
             .values()
             .flat_map(|graph| graph.seals())
-            .flat_map(|seal| &seal.statement.frontier)
+            .flat_map(|seal| &seal.statement.advances)
             .filter(|mark| mark.author == writer)
             .map(|mark| mark.sequence)
             .max();

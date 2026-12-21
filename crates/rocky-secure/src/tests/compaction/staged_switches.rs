@@ -45,7 +45,7 @@ async fn a_different_staged_target_is_refused_before_writes() {
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip: staged,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Continue {
                 schema: lineage.definition(4).hash(),
             },
@@ -128,7 +128,7 @@ async fn a_moved_bookmark_after_a_switch_crash_can_resume_the_saved_target() {
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip: staged,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Continue {
                 schema: lineage.definition(4).hash(),
             },
@@ -357,7 +357,7 @@ fn continued(lineage: &Lineage, tip: TipId, version: u32) -> SignedSeal {
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip,
-            frontier: vec![],
+            advances: vec![],
             action: SealAction::Continue {
                 schema: lineage.definition(version).hash(),
             },
@@ -481,7 +481,7 @@ async fn a_sideways_move_with_a_close_seal_withdraws_the_staged_switch() {
                 format: SEAL_FORMAT,
                 scope: lineage.domain,
                 tip: target,
-                frontier: vec![],
+                advances: vec![],
                 action: SealAction::Close,
             },
             lineage.publisher(),
@@ -587,7 +587,7 @@ async fn a_revoked_target_withdraws_the_staged_switch() {
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip: source,
-            frontier: a.seal_frontier(lineage.domain, false).await.unwrap(),
+            advances: a.seal_frontier(lineage.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: lineage.definition(4).hash(),
             },

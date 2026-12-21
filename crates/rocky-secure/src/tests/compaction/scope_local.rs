@@ -147,7 +147,7 @@ async fn seal_base(replica: &Replica, scope: ResourceScope) -> Option<Commitment
 }
 
 fn own_mark(seal: &SignedSeal) -> u64 {
-    seal.statement.frontier.last().unwrap().sequence
+    seal.statement.advances.last().unwrap().sequence
 }
 
 async fn tags_seal_rivalled_above(lineage: &Lineage, replica: &Replica, floor: u64) -> SignedSeal {

@@ -255,7 +255,7 @@ impl<A: RowApplication> Inner<A> {
         let Ok(seal) = self.graph_for(scope.domain)?.seal_by_id(seal) else {
             return Ok(());
         };
-        for mark in &seal.statement.frontier {
+        for mark in self.resolved_frontier(seal)?.iter() {
             let through = i64::try_from(mark.sequence).map_err(|_| corrupt())?;
             for row in collect_rows(
                 self.conn

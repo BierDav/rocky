@@ -342,6 +342,16 @@ async fn malformed_forged_or_unauthorized_no_frames_records_are_refused() {
             );
         }
     };
+    let mut mismatched = empty.statement.clone();
+    mismatched
+        .identities
+        .push(crate::replica::checkpoint::CoveredMark {
+            own: 1,
+            author: crate::writer::writer(&keys[0].public_key()),
+            signer: keys[1].public_key(),
+            sequence: 1,
+        });
+    assert!(SignedCheckpoint::sign(mismatched, &keys[0], a_credentials.clone()).is_err());
     let breaks_the_empty_shape = [
         (|s: &mut crate::CheckpointStatement| s.operations = 1) as fn(&mut _),
         |s| s.clock = 1,
@@ -352,10 +362,11 @@ async fn malformed_forged_or_unauthorized_no_frames_records_are_refused() {
         |s| s.custody.superseded = 1,
         |s| s.seal = None,
         |s| {
+            let signer = PrivateKey::new().public_key();
             s.identities = vec![crate::replica::checkpoint::CoveredMark {
                 own: 1,
-                author: rocky_core::WriterId::from_bytes([7; 32]),
-                signer: PrivateKey::new().public_key(),
+                author: crate::writer::writer(&signer),
+                signer,
                 sequence: 1,
             }]
         },

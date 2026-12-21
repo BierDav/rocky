@@ -370,7 +370,7 @@ fn seal_lookups_use_the_index() {
             format: SEAL_FORMAT,
             scope,
             tip: graph.genesis(),
-            frontier: vec![crate::AuthorMark {
+            advances: vec![crate::AuthorMark {
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],
@@ -412,7 +412,7 @@ fn walking_a_long_seal_line_hashes_each_statement_once() {
                 format: SEAL_FORMAT,
                 scope,
                 tip: *tips.last().unwrap(),
-                frontier: vec![crate::AuthorMark {
+                advances: vec![crate::AuthorMark {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
@@ -459,7 +459,7 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
                 format: SEAL_FORMAT,
                 scope,
                 tip,
-                frontier: vec![crate::AuthorMark {
+                advances: vec![crate::AuthorMark {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
@@ -525,7 +525,7 @@ fn an_author_rejoins_only_where_receivers_anchor_its_losing_continuation() {
                 format: SEAL_FORMAT,
                 scope,
                 tip,
-                frontier: vec![crate::AuthorMark {
+                advances: vec![crate::AuthorMark {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
@@ -593,7 +593,7 @@ fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
                     format: SEAL_FORMAT,
                     scope,
                     tip,
-                    frontier: vec![crate::AuthorMark {
+                    advances: vec![crate::AuthorMark {
                         author: rocky_core::WriterId::from_bytes([author; 32]),
                         sequence,
                     }],
@@ -653,7 +653,7 @@ fn replacing_an_earlier_seal_under_an_unchanged_tail_reindexes_it() {
                 format: SEAL_FORMAT,
                 scope,
                 tip,
-                frontier: vec![crate::AuthorMark {
+                advances: vec![crate::AuthorMark {
                     author: rocky_core::WriterId::from_bytes([author; 32]),
                     sequence: 0,
                 }],
@@ -713,7 +713,7 @@ fn replica_seals(scope: Scope, schema: Commitment, owner: &PrivateKey) -> Vec<Si
                         format: SEAL_FORMAT,
                         scope,
                         tip,
-                        frontier: Vec::new(),
+                        advances: Vec::new(),
                         action: SealAction::Continue { schema },
                     },
                     crate::Signer::node(node, credentials).unwrap(),
@@ -790,7 +790,7 @@ fn cached_schemas_follow_seal_precedence_revocations_and_genesis_changes() {
                 format: SEAL_FORMAT,
                 scope,
                 tip,
-                frontier: vec![AuthorMark {
+                advances: vec![AuthorMark {
                     author: rocky_core::WriterId::from_bytes([author; 32]),
                     sequence: 0,
                 }],

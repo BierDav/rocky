@@ -33,6 +33,12 @@ pub enum EarlierEpochWrites {
     Unbased,
 }
 
+struct SealCut {
+    tip: TipId,
+    inherited: BTreeMap<WriterId, u64>,
+    frontier: Vec<AuthorMark>,
+}
+
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn domain_headers(
         &self,
@@ -89,6 +95,9 @@ impl<A: RowApplication> Inner<A> {
         scope: Scope,
         close: bool,
     ) -> Result<Vec<AuthorMark>, Error> {
+        Ok(self.seal_cut(scope, close).await?.frontier)
+    }
+    async fn seal_cut(&self, scope: Scope, close: bool) -> Result<SealCut, Error> {
         if close {
             self.refuse_pruned_close(scope).await?;
         }
@@ -99,15 +108,15 @@ impl<A: RowApplication> Inner<A> {
             .domain_headers_from(scope, self.engine_matches())
             .await?;
         self.fold_marks(&graph, &mut marks, headers)?;
-        self.gap_free_marks(scope, marks, &inherited, close).await
+        self.gap_free_marks(scope, marks, inherited, close).await
     }
     async fn gap_free_marks(
         &self,
         scope: Scope,
         marks: BTreeMap<WriterId, u64>,
-        inherited: &BTreeMap<WriterId, u64>,
+        inherited: BTreeMap<WriterId, u64>,
         close: bool,
-    ) -> Result<Vec<AuthorMark>, Error> {
+    ) -> Result<SealCut, Error> {
         let accounted = self.accounted_positions(scope, close).await?;
         let open = OpenMembers {
             replayed: self.continued_transactions().await?,
@@ -131,7 +140,11 @@ impl<A: RowApplication> Inner<A> {
                 gap_free.insert(author, reach);
             }
         }
-        Ok(into_marks(gap_free))
+        Ok(SealCut {
+            tip: self.workspace.tip,
+            inherited,
+            frontier: into_marks(gap_free),
+        })
     }
     async fn continued_transactions(&self) -> Result<BTreeMap<(WriterId, u64), Membership>, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
@@ -298,14 +311,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         graph: &TipGraph,
     ) -> Result<BTreeMap<WriterId, u64>, Error> {
-        Ok(Self::tip_parent(graph, self.workspace.tip)?
-            .map(|(_, inherited)| {
-                inherited
-                    .iter()
-                    .map(|mark| (mark.author, mark.sequence))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let Some(parent) = graph.parent_seal(self.workspace.tip).map_err(credential)? else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(graph
+            .seal_frontier(parent)
+            .map_err(credential)?
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect())
     }
     fn fold_marks(
         &self,
@@ -322,11 +336,15 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    fn sealed_baseline(&self, graph: &TipGraph) -> Result<Vec<AuthorMark>, Error> {
+    fn sealed_baseline(&self, graph: &TipGraph) -> Result<Arc<[AuthorMark]>, Error> {
         Ok(match graph.seal(self.workspace.tip).map_err(credential)? {
-            Some(seal) => seal.statement.frontier.clone(),
-            None => Self::tip_parent(graph, self.workspace.tip)?
-                .map(|(_, frontier)| frontier)
+            Some(seal) => graph.seal_frontier(seal).map_err(credential)?,
+            None => graph
+                .parent_seal(self.workspace.tip)
+                .map_err(credential)?
+                .map(|seal| graph.seal_frontier(seal))
+                .transpose()
+                .map_err(credential)?
                 .unwrap_or_default(),
         })
     }
@@ -429,10 +447,30 @@ fn covers(frontier: &[AuthorMark], header: &Extensions, author: WriterId) -> boo
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn seal_frontier(&self, scope: Scope, close: bool) -> Result<Vec<AuthorMark>, Error> {
+        Ok(self.seal_cut(scope, close).await?.frontier)
+    }
+    pub async fn seal_advances(
+        &self,
+        scope: Scope,
+        tip: TipId,
+        close: bool,
+    ) -> Result<Vec<AuthorMark>, Error> {
+        let SealCut {
+            tip: observed,
+            inherited,
+            mut frontier,
+        } = self.seal_cut(scope, close).await?;
+        if observed != tip {
+            return Err(Error::Conflict);
+        }
+        frontier.retain(|mark| inherited.get(&mark.author) != Some(&mark.sequence));
+        Ok(frontier)
+    }
+    async fn seal_cut(&self, scope: Scope, close: bool) -> Result<SealCut, Error> {
         {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
             if !inner.engine_matches() {
-                return inner.seal_frontier(scope, close).await;
+                return inner.seal_cut(scope, close).await;
             }
         }
         self.fold_headers(
@@ -447,7 +485,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }
-                inner.gap_free_marks(scope, marks, &inherited, close).await
+                inner.gap_free_marks(scope, marks, inherited, close).await
             },
         )
         .await
@@ -512,8 +550,8 @@ impl<A: RowApplication> Inner<A> {
 
 struct EpochScan {
     graph: Arc<TipGraph>,
-    sealed: Vec<AuthorMark>,
-    bases: BTreeMap<ResourceScope, Option<Vec<AuthorMark>>>,
+    sealed: Arc<[AuthorMark]>,
+    bases: BTreeMap<ResourceScope, Option<Arc<[AuthorMark]>>>,
     found: EarlierEpochWrites,
 }
 
@@ -547,11 +585,8 @@ impl<A: RowApplication> Inner<A> {
                     Some((_, signed)) => match signed.statement.seal {
                         Some(seal) => Some(
                             scan.graph
-                                .seal_by_id(seal)
-                                .map_err(credential)?
-                                .statement
-                                .frontier
-                                .clone(),
+                                .seal_frontier(scan.graph.seal_by_id(seal).map_err(credential)?)
+                                .map_err(credential)?,
                         ),
                         None => None,
                     },

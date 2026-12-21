@@ -19,8 +19,8 @@ Depend on Rocky by git tag. `rocky-sdk` has no networking of its own; add
 
 ```toml
 [dependencies]
-rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.41" }
-rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.41" }
+rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42" }
+rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -570,10 +570,16 @@ The local directory is disposable only for data that another surviving
 replica can supply. A replacement needs the required history or an
 eligible checkpoint. Rocky leaves missing history blocked when it cannot
 verify a recovery source. It never uses elapsed time to authorize discarding
-writes. Replacing a device releases its membership slot, but historical
-authors and revocations still count toward protocol limits. A seal or
-checkpoint frontier holds up to 256 authors and the revocation set holds
-up to 1,024 live statements.
+writes. Replacing a device releases its membership slot. Each seal signs
+only the authors that advanced since its parent. Rocky reconstructs full
+coverage along that exact branch, including authors who have since left.
+A checkpoint still carries every covered log and row identity bound so a
+fresh replica can verify its starting point.
+
+The encoded sizes limit how many authors fit. A tip statement can use
+251 KiB, a signed checkpoint 250 KiB and a peer's log summary for one
+scope 120 KiB. Rocky rejects an oversized record without dropping author
+history. The revocation set holds up to 1,024 live statements.
 
 By default the issuing admin keeps the enrollment authority locally.
 Keep that directory and its advertised route stable. Managed admins can
@@ -1160,10 +1166,10 @@ Rocky's encryption and authorization apply on top of every transport.
 
 ```toml
 [dependencies]
-rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.41" }
+rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42" }
 
 [dev-dependencies]
-rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.41", default-features = false }
+rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.42", default-features = false }
 ```
 
 `rocky-coordinator` adds gap-free counters and admit-once claims to a

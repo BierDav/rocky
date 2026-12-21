@@ -1171,7 +1171,7 @@ async fn a_seal_leaves_out_a_departed_authors_positions_past_a_gap_that_never_ar
     drop(carol);
     let marks_of = |seal: &rocky_credentials::SignedSeal, author| {
         seal.statement
-            .frontier
+            .advances
             .iter()
             .find(|mark| mark.author == author)
             .map(|mark| mark.sequence)
@@ -1248,7 +1248,7 @@ async fn positions_past_a_gap_arrive_in_a_later_seal_once_it_is_filled() {
     );
     let mark_of = |seal: &rocky_credentials::SignedSeal| {
         seal.statement
-            .frontier
+            .advances
             .iter()
             .find(|mark| mark.author == carol_author)
             .map(|mark| mark.sequence)

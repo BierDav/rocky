@@ -2,6 +2,19 @@ use super::*;
 use rocky_credentials::AuthorMark;
 
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) fn encode_seal_anchor(
+        frontier: &[AuthorMark],
+    ) -> Result<Vec<u8>, Error> {
+        let bytes = encode(&frontier)?;
+        if bytes.len() > MAX_SECURE_BYTES {
+            return Err(Error::Quota {
+                resource: "local seal anchor",
+                limit: MAX_SECURE_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
     pub(in crate::replica) async fn seal_anchor(&self, id: i64) -> Result<Vec<AuthorMark>, Error> {
         let records = collect_rows(
             self.conn
@@ -13,7 +26,7 @@ impl<A: RowApplication> Inner<A> {
         )
         .await?;
         match records.first().map(Vec::as_slice) {
-            Some([SqlValue::Blob(bytes)]) => decode(bytes),
+            Some([SqlValue::Blob(bytes)]) => decode_bounded(bytes, MAX_SECURE_BYTES),
             None => Ok(Vec::new()),
             _ => Err(Error::Corrupt("seal anchor".into())),
         }
@@ -50,7 +63,7 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .map(|mark| (mark.author, mark.sequence))
             .collect();
-        for mark in &frontier {
+        for mark in frontier.iter() {
             merged
                 .entry(mark.author)
                 .and_modify(|sequence| *sequence = (*sequence).max(mark.sequence))
@@ -65,7 +78,7 @@ impl<A: RowApplication> Inner<A> {
                 "INSERT OR REPLACE INTO secure_seal_anchors VALUES(?,?)",
                 bindings(vec![
                     SqlValue::Integer(id),
-                    SqlValue::Blob(encode(&frontier)?),
+                    SqlValue::Blob(Self::encode_seal_anchor(&frontier)?),
                 ]),
             )
             .await?;
@@ -75,7 +88,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
         id: i64,
-    ) -> Result<Option<Vec<AuthorMark>>, Error> {
+    ) -> Result<Option<Arc<[AuthorMark]>>, Error> {
         let bounds = collect_rows(self.conn.query(
             "SELECT f.seal FROM secure_seal_bounds b JOIN secure_finalized f ON f.depth=b.depth WHERE b.scope=? AND f.domain=? ORDER BY b.depth DESC LIMIT 1",
             bindings(vec![SqlValue::Integer(id), SqlValue::Blob(encode(&scope.domain)?)]),
@@ -88,13 +101,11 @@ impl<A: RowApplication> Inner<A> {
         let Some(seal) = seal else {
             return Ok(None);
         };
-        let frontier = &self
+        let seal = self
             .graph_for(scope.domain)?
             .seal_by_id(seal)
-            .map_err(credential)?
-            .statement
-            .frontier;
-        Ok(Some(frontier.clone()))
+            .map_err(credential)?;
+        Ok(Some(self.resolved_frontier(seal)?))
     }
     pub(in crate::replica) async fn replay_has_gaps(
         &self,
@@ -115,6 +126,7 @@ impl<A: RowApplication> Inner<A> {
             for mark in self
                 .verified_scope_frontier(scope, id)
                 .await?
+                .as_deref()
                 .into_iter()
                 .flatten()
             {
@@ -131,7 +143,15 @@ impl<A: RowApplication> Inner<A> {
                 &self.custody_scopes(credential_time)?,
             )
             .await?;
-        Ok(!blocking_gaps(seal, &starts, &[(scope, Some(id))], &held, &last, 1).is_empty())
+        Ok(!blocking_gaps(
+            self.resolved_frontier(seal)?.as_ref(),
+            &starts,
+            &[(scope, Some(id))],
+            &held,
+            &last,
+            1,
+        )
+        .is_empty())
     }
     pub(in crate::replica) async fn base_frontiers(
         &self,
@@ -144,7 +164,7 @@ impl<A: RowApplication> Inner<A> {
             let Some(id) = id.filter(|_| held_scopes.contains(scope)) else {
                 continue;
             };
-            for mark in self.base_frontier(domain, id).await? {
+            for mark in self.base_frontier(domain, id).await?.iter() {
                 frontiers.insert((*scope, mark.author), mark.sequence);
             }
         }
@@ -165,20 +185,18 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .any(|mark| mark.author == author && sequence <= mark.sequence))
     }
-    async fn base_frontier(&self, domain: Scope, id: i64) -> Result<Vec<AuthorMark>, Error> {
+    async fn base_frontier(&self, domain: Scope, id: i64) -> Result<Arc<[AuthorMark]>, Error> {
         let Some(base) = self.base_seal(id).await? else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
         if self.path_index(domain, base)?.is_none() {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         }
-        Ok(self
+        let seal = self
             .graph_for(domain)?
             .seal_by_id(base)
-            .map_err(credential)?
-            .statement
-            .frontier
-            .clone())
+            .map_err(credential)?;
+        self.resolved_frontier(seal)
     }
     pub(in crate::replica) async fn seal_starts(
         &self,
@@ -188,8 +206,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<BTreeMap<WriterId, u64>, Error> {
         let mut starts = BTreeMap::<WriterId, u64>::new();
         let previous = previous
-            .into_iter()
-            .flat_map(|seal| seal.statement.frontier.iter().copied());
+            .map(|seal| self.resolved_frontier(seal))
+            .transpose()?
+            .unwrap_or_default();
         let mut covered = Vec::new();
         if let Some(id) = id {
             covered = self.seal_anchor(id).await?;
@@ -202,17 +221,22 @@ impl<A: RowApplication> Inner<A> {
                 && self.path_index(domain, sealed)?.is_some()
             {
                 covered.extend(
-                    self.graph_for(domain)?
-                        .seal_by_id(sealed)
-                        .map_err(credential)?
-                        .statement
-                        .frontier
-                        .iter()
-                        .cloned(),
+                    self.resolved_frontier(
+                        self.graph_for(domain)?
+                            .seal_by_id(sealed)
+                            .map_err(credential)?,
+                    )?
+                    .iter()
+                    .cloned(),
                 );
             }
         }
-        for mark in previous.chain(introduction.iter().copied()).chain(covered) {
+        for mark in previous
+            .iter()
+            .copied()
+            .chain(introduction.iter().copied())
+            .chain(covered)
+        {
             starts
                 .entry(mark.author)
                 .and_modify(|start| *start = (*start).max(mark.sequence.saturating_add(1)))

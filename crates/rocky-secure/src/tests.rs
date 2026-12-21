@@ -98,7 +98,7 @@ pub(crate) async fn seal_main<A: rocky_core::RowApplication>(
             format: SEAL_FORMAT,
             scope: domain,
             tip,
-            frontier: replica.seal_frontier(domain, false).await.unwrap(),
+            advances: replica.seal_frontier(domain, false).await.unwrap(),
             action: SealAction::Continue { schema },
         },
         owner,

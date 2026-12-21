@@ -354,16 +354,16 @@ impl Node {
         let action = SealAction::Continue {
             schema: graph.schema(tip)?,
         };
-        let frontier = self
+        let advances = self
             .replica
-            .seal_frontier(scope, false)
+            .seal_advances(scope, tip, false)
             .await
             .map_err(refused)?;
         signer.endorse(SealStatement {
             format: SEAL_FORMAT,
             scope,
             tip,
-            frontier,
+            advances,
             action,
         })
     }

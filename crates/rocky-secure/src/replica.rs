@@ -146,8 +146,8 @@ pub use admission::MAX_UNCONFIGURED_PEERS;
 pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_FRAME};
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
-    CoveredMark, CustodySummary, LogPosition, MAX_CHECKPOINT_LOGS, MAX_SEALED_OUTCOMES, PruneBlock,
-    PruneReport, PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
+    CoveredMark, CustodySummary, LogPosition, MAX_SEALED_OUTCOMES, PruneBlock, PruneReport,
+    PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
     RetentionPolicy, RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary,
     SignedCheckpoint,
 };

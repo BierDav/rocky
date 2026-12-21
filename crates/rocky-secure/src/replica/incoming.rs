@@ -974,11 +974,12 @@ impl<A: RowApplication> Inner<A> {
         let Ok(seal) = graph.seal_by_id(seal) else {
             return Ok(0);
         };
+        let frontier = graph.seal_frontier(seal).map_err(credential)?;
         Ok(intent
             .base
             .iter()
             .filter(|mark| {
-                seal.statement.frontier.iter().any(|covered| {
+                frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
                 })
             })

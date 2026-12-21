@@ -62,7 +62,7 @@ fn seal(links: &CredentialChain) -> Result<SignedSeal, rocky_credentials::Error>
             format: SEAL_FORMAT,
             scope: scope(1).domain,
             tip: TipId([255; 32]),
-            frontier: (0..=u8::MAX)
+            advances: (0..=u8::MAX)
                 .map(|index| AuthorMark {
                     author: rocky_core::WriterId::from_bytes([index; 32]),
                     sequence: i64::MAX as u64,
@@ -125,18 +125,46 @@ fn tip_pages_fit_the_largest_permitted_eight_link_seal() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn maximal_frontier_batches_are_split_in_both_directions() {
     use crate::replica::roles::{FrontierReply, FrontierState, MAX_FRONTIER_SCOPES};
-    let author = PrivateKey::from_bytes(&[7; 32]).public_key();
+    let mut largest = ScopeFrontier {
+        scope: scope(0),
+        logs: Vec::new(),
+    };
+    let mut logs: Vec<_> = (0..2500u64)
+        .map(|index| {
+            let author = PrivateKey::from_bytes(&rocky_core::commitment(
+                "test.frontier",
+                &index.to_le_bytes(),
+            ))
+            .public_key();
+            FrontierLog {
+                author,
+                held: i64::MAX as u64,
+                applied: i64::MAX as u64,
+            }
+        })
+        .collect();
+    logs.sort_by_key(|log| log.author);
+    largest.logs = logs;
+    assert!(matches!(
+        largest.validate(),
+        Err(Error::Quota {
+            resource: "scope frontier",
+            ..
+        })
+    ));
+    let size = encode(&largest.logs[0]).unwrap().len();
+    let excess = encode(&largest).unwrap().len() - crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES;
+    largest
+        .logs
+        .truncate(largest.logs.len() - excess.div_ceil(size));
+    largest.validate().unwrap();
+    assert!(
+        encode(&largest).unwrap().len() + size > crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES
+    );
     let frontiers: Vec<_> = (0..MAX_FRONTIER_SCOPES)
         .map(|index| ScopeFrontier {
             scope: scope(index as u8),
-            logs: vec![
-                FrontierLog {
-                    author,
-                    held: u64::MAX,
-                    applied: u64::MAX
-                };
-                MAX_CHECKPOINT_LOGS
-            ],
+            logs: largest.logs.clone(),
         })
         .collect();
     let mut remaining = frontiers.as_slice();

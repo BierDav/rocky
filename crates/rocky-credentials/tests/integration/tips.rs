@@ -22,7 +22,7 @@ fn seal(graph: &TipGraph, tip: TipId, sequence: u64, owner: &PrivateKey) -> Sign
             format: SEAL_FORMAT,
             scope: graph.scope,
             tip,
-            frontier: vec![AuthorMark {
+            advances: vec![AuthorMark {
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],
@@ -122,7 +122,7 @@ fn genesis_and_statement_ids_roundtrip_and_refuse_other_formats() {
         assert!(SignedBookmarkMove::from_bytes(&bytes).is_err());
     }
     let mut tampered = signed.clone();
-    tampered.statement.frontier[0].sequence += 1;
+    tampered.statement.advances[0].sequence += 1;
     assert!(
         tampered
             .verify_historic(owner.public_key(), &graph)
@@ -428,7 +428,7 @@ fn schema_changes_are_allowed_but_partial_and_node_authority_and_invalid_frontie
             2
         ],
     ] {
-        statement.frontier = frontier;
+        statement.advances = frontier;
         assert!(SignedSeal::sign(statement.clone(), &owner).is_err());
     }
     let capability = rocky_credentials::Capability {
@@ -1701,4 +1701,83 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
         forked.proposed_cut(&trusted.public_key(), &lanes).is_err(),
         "live forks are never left out: 65 of them refuse the cut"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn sparse_seals_follow_the_signed_parent_through_races_and_openings() {
+    let owner = PrivateKey::from_bytes(&[92; 32]);
+    let mut graph = graph();
+    let genesis = graph.genesis();
+    let a = seal(&graph, genesis, 12, &owner);
+    let b = seal(&graph, genesis, 8, &owner);
+    for parent in [&a, &b] {
+        graph.push_seal(parent.clone());
+    }
+    let mut descendants = Vec::new();
+    for parent in [&a, &b] {
+        let opened = opening(&graph, parent, &owner);
+        let reopened = opened.tip().unwrap();
+        graph.push_opening(opened);
+        for tip in [parent.successor().unwrap().unwrap(), reopened] {
+            let mut statement = seal(&graph, tip, 1, &owner).statement;
+            statement.advances[0].author = rocky_core::WriterId::from_bytes([2; 32]);
+            let child = SignedSeal::sign(statement, &owner).unwrap();
+            child.verify_historic(owner.public_key(), &graph).unwrap();
+            graph.push_seal(child.clone());
+            descendants.push((parent, child));
+        }
+    }
+    for (parent, child) in &descendants {
+        let expected = [parent.statement.advances[0], child.statement.advances[0]];
+        let bytes = child.to_bytes().unwrap();
+        assert_eq!(graph.seal_frontier(child).unwrap().as_ref(), expected);
+        graph.revoked_mut().insert(parent.id().unwrap());
+        assert_eq!(graph.seal_frontier(child).unwrap().as_ref(), expected);
+        assert_eq!(child.to_bytes().unwrap(), bytes);
+        let regression = seal(&graph, child.successor().unwrap().unwrap(), 7, &owner);
+        assert!(
+            regression
+                .verify_historic(owner.public_key(), &graph)
+                .is_err()
+        );
+    }
+    graph.seals_mut().retain(|held| *held != a);
+    assert!(graph.seal_frontier(&descendants[0].1).is_err());
+    assert!(graph.seal_frontier(&descendants[1].1).is_err());
+    assert_eq!(
+        graph.seal_frontier(&descendants[2].1).unwrap()[0].sequence,
+        8
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_seal_can_cover_more_history_than_one_signed_record_can_encode() {
+    let owner = PrivateKey::from_bytes(&[93; 32]);
+    let mut graph = graph();
+    let mut tip = graph.genesis();
+    let mut all = Vec::new();
+    for batch in 0..24u64 {
+        let mut statement = seal(&graph, tip, 0, &owner).statement;
+        statement.advances = (0..300u64)
+            .map(|offset| {
+                let mut key = [0; 32];
+                key[..8].copy_from_slice(&(batch * 300 + offset).to_be_bytes());
+                AuthorMark {
+                    author: rocky_core::WriterId::from_bytes(key),
+                    sequence: offset,
+                }
+            })
+            .collect();
+        all.extend_from_slice(&statement.advances);
+        let child = SignedSeal::sign(statement, &owner).unwrap();
+        tip = child.successor().unwrap().unwrap();
+        graph.push_seal(child);
+    }
+    let mut statement = seal(&graph, tip, 0, &owner).statement;
+    statement.advances.clear();
+    let sparse = SignedSeal::sign(statement.clone(), &owner).unwrap();
+    sparse.verify_historic(owner.public_key(), &graph).unwrap();
+    assert_eq!(graph.seal_frontier(&sparse).unwrap().as_ref(), all);
+    statement.advances = all;
+    assert!(SignedSeal::sign(statement, &owner).is_err());
 }

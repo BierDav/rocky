@@ -94,7 +94,7 @@ pub(super) const STEP_ROWS: usize = 256;
 pub(crate) const STEP_OPERATIONS: usize = 8;
 #[cfg(test)]
 pub(crate) const STEP_ROWS: usize = 16;
-pub const MAX_CHECKPOINT_LOGS: usize = 256;
+const MAX_CHECKPOINT_BYTES: usize = SECURE_MESSAGE_BYTES - 2048;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IdentityMark {
@@ -104,15 +104,43 @@ pub struct IdentityMark {
     pub sequence: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "CoveredPosition")]
 pub struct CoveredMark {
     pub author: WriterId,
-    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub signer: PublicKey,
     pub sequence: u64,
     pub own: u64,
 }
+#[derive(Deserialize)]
+struct CoveredPosition(
+    #[serde(with = "rocky_credentials::decoded_public_key")] PublicKey,
+    u64,
+    u64,
+);
+
+impl From<CoveredPosition> for CoveredMark {
+    fn from(CoveredPosition(signer, sequence, own): CoveredPosition) -> Self {
+        Self {
+            author: writer(&signer),
+            signer,
+            sequence,
+            own,
+        }
+    }
+}
+
+impl Serialize for CoveredMark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.author != writer(&self.signer) {
+            return Err(serde::ser::Error::custom(
+                "checkpoint writer differs from signer",
+            ));
+        }
+        (self.signer, self.sequence, self.own).serialize(serializer)
+    }
+}
+
 impl CoveredMark {
     pub(crate) fn mark(&self) -> IdentityMark {
         IdentityMark {
@@ -130,14 +158,38 @@ impl CoveredMark {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "CheckpointLog")]
 pub struct LogPosition {
-    #[serde(with = "rocky_credentials::decoded_public_key")]
     pub author: PublicKey,
     pub sequence: u64,
     pub hash: Hash,
-    #[serde(deserialize_with = "rocky_core::bounded_clock")]
     pub clock: u64,
+}
+
+#[derive(Deserialize)]
+struct CheckpointLog(
+    #[serde(with = "rocky_credentials::decoded_public_key")] PublicKey,
+    u64,
+    Hash,
+    #[serde(deserialize_with = "rocky_core::bounded_clock")] u64,
+);
+
+impl From<CheckpointLog> for LogPosition {
+    fn from(CheckpointLog(author, sequence, hash, clock): CheckpointLog) -> Self {
+        Self {
+            author,
+            sequence,
+            hash,
+            clock,
+        }
+    }
+}
+
+impl Serialize for LogPosition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.author, self.sequence, self.hash, self.clock).serialize(serializer)
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetSummary {
@@ -237,7 +289,7 @@ impl SealedOutcomes {
         }
     }
 }
-pub(crate) const CHECKPOINT_FORMAT: u32 = 22;
+pub(crate) const CHECKPOINT_FORMAT: u32 = 23;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointStatement {
     pub format: u32,
@@ -443,15 +495,21 @@ impl SignedCheckpoint {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let bytes = encode(self)?;
-        if bytes.len() > MAX_SECURE_FRAME {
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
             return Err(Error::Quota {
                 resource: "encrypted checkpoint statement",
-                limit: MAX_SECURE_FRAME,
+                limit: MAX_CHECKPOINT_BYTES,
             });
         }
         Ok(bytes)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(Error::Quota {
+                resource: "encrypted checkpoint statement",
+                limit: MAX_CHECKPOINT_BYTES,
+            });
+        }
         #[derive(Deserialize)]
         struct Format {
             format: u32,
@@ -478,18 +536,21 @@ impl SignedCheckpoint {
         if statement.format != CHECKPOINT_FORMAT {
             return Err(denied("unsupported checkpoint format"));
         }
-        if statement.identities.len() > MAX_CHECKPOINT_LOGS
-            || statement
-                .identities
-                .windows(2)
-                .any(|pair| pair[0].author >= pair[1].author)
+        self.to_bytes()?;
+        if statement
+            .identities
+            .windows(2)
+            .any(|pair| pair[0].author >= pair[1].author)
             || statement.identities.iter().any(|mark| {
                 mark.own > mark.sequence
                     || mark.author != writer(&mark.signer)
                     || rocky_core::RowIdentity::new(mark.author, mark.sequence).is_err()
             })
             || statement.sequence == 0
-            || statement.frontier.len() > MAX_CHECKPOINT_LOGS
+            || statement
+                .frontier
+                .iter()
+                .any(|log| log.sequence > i64::MAX as u64)
             || statement
                 .frontier
                 .windows(2)
@@ -1069,51 +1130,41 @@ impl<A: RowApplication> Inner<A> {
             pruned_prefix: row.get::<i64>(3)?,
         }))
     }
-    pub(super) async fn logs(
+    pub(super) async fn pruned_logs(&self, scope: i64) -> Result<Vec<(PublicKey, u64)>, Error> {
+        let mut logs = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.pruned_log_page(scope, after, STEP_ROWS).await?;
+            let done = page.len() < STEP_ROWS;
+            after = page.last().map(|(author, _)| *author);
+            logs.extend(page);
+            if done {
+                return Ok(logs);
+            }
+        }
+    }
+
+    async fn pruned_log_page(
         &self,
         scope: i64,
         after: Option<PublicKey>,
-        pruned: bool,
         limit: usize,
-    ) -> Result<Vec<(LogPosition, i64)>, Error> {
-        let records = collect_rows(
-            self.conn
-                .query(
-                    "SELECT author,sequence,hash,clock,pruned_prefix FROM secure_logs WHERE scope=? AND author>? AND pruned_prefix>=? ORDER BY author LIMIT ?",
-                    bindings(vec![
-                        SqlValue::Integer(scope),
-                        SqlValue::Blob(after.map(|key| key.as_bytes().to_vec()).unwrap_or_default()),
-                        SqlValue::Integer(if pruned { 0 } else { -1 }),
-                        SqlValue::Integer(limit as i64),
-                    ]),
-                )
-                .await?,
-        )
-        .await?;
-        records
-            .into_iter()
-            .map(|record| {
-                let [
-                    SqlValue::Blob(author),
-                    SqlValue::Integer(sequence),
-                    SqlValue::Blob(hash),
-                    SqlValue::Integer(clock),
-                    SqlValue::Integer(pruned_prefix),
-                ] = record.as_slice()
-                else {
-                    return Err(Error::Corrupt("log record".into()));
-                };
-                Ok((
-                    LogPosition {
-                        author: key_of(author)?,
-                        sequence: *sequence as u64,
-                        hash: hash_of(hash)?,
-                        clock: stored_clock(*clock)?,
-                    },
-                    *pruned_prefix,
-                ))
-            })
-            .collect()
+    ) -> Result<Vec<(PublicKey, u64)>, Error> {
+        let mut rows = self.conn.query(
+            "SELECT author,pruned_prefix FROM secure_logs WHERE scope=? AND author>? AND pruned_prefix>=0 ORDER BY author LIMIT ?",
+            bindings(vec![
+                SqlValue::Integer(scope),
+                SqlValue::Blob(after.map(|key| key.as_bytes().to_vec()).unwrap_or_default()),
+                SqlValue::Integer(limit as i64),
+            ]),
+        ).await?;
+        let mut logs = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let author = key_of(&row.get::<Vec<u8>>(0)?)?;
+            let prefix = row.get::<i64>(1)? as u64;
+            logs.push((author, prefix));
+        }
+        Ok(logs)
     }
     pub(super) async fn retains(&self, hash: Hash) -> Result<bool, Error> {
         let mut result = self
@@ -1992,12 +2043,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             status.uncovered = *uncovered as u64;
             status.covered = *covered as u64;
         }
-        status.pruned_prefix = inner
-            .logs(id, None, true, MAX_CHECKPOINT_LOGS)
-            .await?
-            .into_iter()
-            .map(|(log, pruned_prefix)| (log.author, pruned_prefix as u64))
-            .collect();
+        status.pruned_prefix = inner.pruned_logs(id).await?;
         Ok(status)
     }
     pub async fn lookup_mutation(&self, handle: Commitment) -> Result<Option<Hash>, Error> {

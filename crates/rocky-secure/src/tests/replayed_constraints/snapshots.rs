@@ -24,7 +24,7 @@ async fn a_seal_snapshot_keeps_the_row_from_before_the_first_transaction_replaye
             format: SEAL_FORMAT,
             scope: c.domain,
             tip,
-            frontier: devices[2]
+            advances: devices[2]
                 .replica
                 .seal_frontier(c.domain, false)
                 .await

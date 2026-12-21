@@ -55,7 +55,7 @@ impl Node {
             format: SEAL_FORMAT,
             scope,
             tip: source,
-            frontier: self.replica.seal_frontier(scope, migrates).await?,
+            advances: self.replica.seal_advances(scope, source, migrates).await?,
             action: if migrates {
                 SealAction::Close
             } else {

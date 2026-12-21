@@ -1,4 +1,3 @@
-use super::checkpoint::MAX_CHECKPOINT_LOGS;
 use super::*;
 use rocky_credentials::PeerId;
 mod restoration;
@@ -14,6 +13,8 @@ pub(crate) const SCHEMA: &[&str] = &[
 ];
 
 pub(crate) const RANGE_FRAMES: usize = 32;
+pub(crate) const MAX_SCOPE_FRONTIER_BYTES: usize =
+    SECURE_MESSAGE_BYTES - crate::network::MAX_PAGE_BYTES - 4096;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ReplicaRole {
@@ -27,10 +28,27 @@ pub struct RoleConfig {
     pub role: ReplicaRole,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "(PublicKey, u64, u64)", into = "(PublicKey, u64, u64)")]
 pub struct FrontierLog {
     pub author: PublicKey,
     pub held: u64,
     pub applied: u64,
+}
+
+impl From<(PublicKey, u64, u64)> for FrontierLog {
+    fn from((author, held, applied): (PublicKey, u64, u64)) -> Self {
+        Self {
+            author,
+            held,
+            applied,
+        }
+    }
+}
+
+impl From<FrontierLog> for (PublicKey, u64, u64) {
+    fn from(log: FrontierLog) -> Self {
+        (log.author, log.held, log.applied)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScopeFrontier {
@@ -42,7 +60,9 @@ impl ScopeFrontier {
         self.logs.iter().find(|log| log.author == author)
     }
     fn held(&self, author: PublicKey) -> u64 {
-        self.log(author).map_or(0, |log| log.held)
+        self.logs
+            .binary_search_by_key(&author, |log| log.author)
+            .map_or(0, |at| self.logs[at].held)
     }
     pub fn lag_behind(&self, other: &Self) -> u64 {
         other
@@ -52,20 +72,25 @@ impl ScopeFrontier {
                 log.applied
                     .saturating_sub(self.log(log.author).map_or(0, |own| own.applied))
             })
-            .sum()
+            .fold(0, u64::saturating_add)
     }
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.logs.len() > MAX_CHECKPOINT_LOGS
-            || self
-                .logs
-                .windows(2)
-                .any(|pair| pair[0].author >= pair[1].author)
+        if self
+            .logs
+            .windows(2)
+            .any(|pair| pair[0].author >= pair[1].author)
             || self
                 .logs
                 .iter()
                 .any(|log| log.applied > log.held || log.held > i64::MAX as u64)
         {
             return Err(denied("invalid scope frontier"));
+        }
+        if encode(self)?.len() > MAX_SCOPE_FRONTIER_BYTES {
+            return Err(Error::Quota {
+                resource: "scope frontier",
+                limit: MAX_SCOPE_FRONTIER_BYTES,
+            });
         }
         Ok(())
     }
@@ -574,8 +599,8 @@ impl<A: RowApplication> Inner<A> {
             voids: vec![],
         };
         if let Some(id) = self.find_scope_id(scope).await? {
-            for (log, pruned_prefix) in self.logs(id, None, true, MAX_CHECKPOINT_LOGS + 1).await? {
-                if request.held(log.author) as i64 <= pruned_prefix {
+            for (author, pruned_prefix) in self.pruned_logs(id).await? {
+                if request.held(author) <= pruned_prefix {
                     page.behind = true;
                     return Ok(page);
                 }

@@ -19,7 +19,7 @@ async fn open_on(
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip: source,
-            frontier: replica.seal_frontier(lineage.domain, false).await.unwrap(),
+            advances: replica.seal_frontier(lineage.domain, false).await.unwrap(),
             action: SealAction::Continue {
                 schema: lineage.app(1).on_engine(engine).manifest().hash(),
             },

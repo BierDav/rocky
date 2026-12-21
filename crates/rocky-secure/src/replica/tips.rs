@@ -6,6 +6,8 @@ use rocky_credentials::{
 };
 use std::collections::BTreeMap;
 
+type SealFrontier = Arc<[rocky_credentials::AuthorMark]>;
+
 pub(crate) const MAX_TIP_STATEMENT_BYTES: usize = SECURE_MESSAGE_BYTES - 1024;
 
 pub(super) fn graph_statements(graph: &TipGraph) -> Vec<TipStatement> {
@@ -155,6 +157,11 @@ struct WritableContext {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn resolved_frontier(&self, seal: &SignedSeal) -> Result<SealFrontier, Error> {
+        self.graph_for(seal.statement.scope)?
+            .seal_frontier(seal)
+            .map_err(credential)
+    }
     pub(crate) fn graph_for(&self, scope: Scope) -> Result<&TipGraph, Error> {
         self.graphs
             .get(&scope)
@@ -284,9 +291,9 @@ impl<A: RowApplication> Inner<A> {
                 } {
                     None => FrameReach::Live,
                     Some(seal)
-                        if seal
-                            .statement
-                            .frontier
+                        if graph
+                            .seal_frontier(seal)
+                            .map_err(credential)?
                             .iter()
                             .any(|m| m.author == author && sequence <= m.sequence) =>
                     {
@@ -317,9 +324,9 @@ impl<A: RowApplication> Inner<A> {
                     FrameReach::Unfollowed
                 });
             };
-            let included = seal
-                .statement
-                .frontier
+            let included = graph
+                .seal_frontier(seal)
+                .map_err(credential)?
                 .iter()
                 .any(|m| m.author == author && sequence <= m.sequence);
             if included
@@ -373,7 +380,7 @@ impl<A: RowApplication> Inner<A> {
         scope: Scope,
         graph: &TipGraph,
         source: TipId,
-    ) -> Result<Vec<Vec<rocky_credentials::AuthorMark>>, Error> {
+    ) -> Result<Vec<SealFrontier>, Error> {
         let Ok(source_line) = graph.line_root(source) else {
             return Ok(Vec::new());
         };
@@ -426,7 +433,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<FramePath, Error> {
         let mut bounds = Vec::new();
         if let Some(seal) = graph.seal(target).map_err(credential)? {
-            bounds.push(seal.statement.frontier.clone());
+            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
         }
         Self::walk_frame_path(graph, source, target, bounds, true)
     }
@@ -437,7 +444,7 @@ impl<A: RowApplication> Inner<A> {
         sequence: u64,
         seal: &rocky_credentials::SignedSeal,
     ) -> Result<bool, Error> {
-        let bounds = vec![seal.statement.frontier.clone()];
+        let bounds = vec![graph.seal_frontier(seal).map_err(credential)?];
         Self::walk_frame_path(graph, source, seal.statement.tip, bounds, false)?
             .admits(author, sequence)
     }
@@ -445,7 +452,7 @@ impl<A: RowApplication> Inner<A> {
         graph: &TipGraph,
         source: TipId,
         target: TipId,
-        bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
+        bounds: Vec<SealFrontier>,
         canonical: bool,
     ) -> Result<FramePath, Error> {
         let anchor = graph.late_anchor(source).map_err(credential)?;
@@ -459,7 +466,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<TargetFramePaths<'_>, Error> {
         let mut bounds = Vec::new();
         if let Some(seal) = graph.seal(target).map_err(credential)? {
-            bounds.push(seal.statement.frontier.clone());
+            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
         }
         let mut positions = BTreeMap::new();
         let walk = Self::walk_back(graph, target, bounds, true, |cursor, bounds| {
@@ -483,7 +490,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<LedgerView, Error> {
         let mut bounds = Vec::new();
         if let Some(seal) = graph.seal(tip).map_err(credential)? {
-            bounds.push(seal.statement.frontier.clone());
+            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
         }
         let mut tips = Vec::new();
         let walk = Self::walk_back(graph, tip, bounds, true, |cursor, bounds| {
@@ -502,9 +509,9 @@ impl<A: RowApplication> Inner<A> {
     fn walk_back(
         graph: &TipGraph,
         target: TipId,
-        mut bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
+        mut bounds: Vec<SealFrontier>,
         canonical: bool,
-        mut reached: impl FnMut(TipId, &[Vec<rocky_credentials::AuthorMark>]) -> bool,
+        mut reached: impl FnMut(TipId, &[SealFrontier]) -> bool,
     ) -> Result<FramePath, Error> {
         let mut cursor = target;
         let mut visited = BTreeSet::new();
@@ -536,7 +543,7 @@ impl<A: RowApplication> Inner<A> {
                     .seal_by_id(opening.statement.seal)
                     .map_err(credential)?;
                 if !Self::migrates(graph, seal, opening)? {
-                    bounds.push(seal.statement.frontier.clone());
+                    bounds.push(graph.seal_frontier(seal).map_err(credential)?);
                 }
                 parent = Some(seal.statement.tip);
             }
@@ -653,10 +660,8 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {
-            for (log, pruned_prefix) in self.logs(id, None, false, MAX_CHECKPOINT_LOGS + 1).await? {
-                if pruned_prefix >= 0 {
-                    starts.insert(log.author, pruned_prefix as u64 + 1);
-                }
+            for (author, prefix) in self.pruned_logs(id).await? {
+                starts.insert(author, prefix + 1);
             }
         }
         let mut logs = Vec::new();
@@ -683,9 +688,6 @@ impl<A: RowApplication> Inner<A> {
                     applied,
                 });
             }
-        }
-        if logs.len() > MAX_CHECKPOINT_LOGS {
-            return Err(denied("logs per scope quota"));
         }
         Ok(ScopeFrontier { scope, logs })
     }
@@ -1282,12 +1284,7 @@ impl<A: RowApplication> Inner<A> {
         }
         result
     }
-    fn common_frontier(
-        &self,
-        scope: Scope,
-        from: TipId,
-        to: TipId,
-    ) -> Result<Vec<rocky_credentials::AuthorMark>, Error> {
+    fn common_frontier(&self, scope: Scope, from: TipId, to: TipId) -> Result<SealFrontier, Error> {
         let graph = self.graph_for(scope)?;
         let mut ancestors = BTreeSet::new();
         let mut cursor = from;
@@ -1304,35 +1301,31 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(graph
                     .seal(cursor)
                     .map_err(credential)?
-                    .map(|seal| seal.statement.frontier.clone())
+                    .map(|seal| graph.seal_frontier(seal))
+                    .transpose()
+                    .map_err(credential)?
                     .unwrap_or_default());
             }
             match Self::tip_parent(graph, cursor)? {
-                Some((parent, frontier)) => {
+                Some((parent, seal)) => {
                     if ancestors.contains(&parent) {
-                        return Ok(frontier);
+                        return graph.seal_frontier(seal).map_err(credential);
                     }
                     cursor = parent;
                 }
                 None => break,
             }
         }
-        Ok(Vec::new())
+        Ok(Arc::default())
     }
     pub(super) fn tip_parent(
         graph: &TipGraph,
         tip: TipId,
-    ) -> Result<Option<(TipId, Vec<rocky_credentials::AuthorMark>)>, Error> {
-        if let Some(seal) = graph.continuing(tip).map_err(credential)? {
-            return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
-        }
-        if let Some(opening) = graph.opening(tip).map_err(credential)? {
-            let seal = graph
-                .seal_by_id(opening.statement.seal)
-                .map_err(credential)?;
-            return Ok(Some((seal.statement.tip, seal.statement.frontier.clone())));
-        }
-        Ok(None)
+    ) -> Result<Option<(TipId, &SignedSeal)>, Error> {
+        Ok(graph
+            .parent_seal(tip)
+            .map_err(credential)?
+            .map(|seal| (seal.statement.tip, seal)))
     }
     async fn replace_compacted_bases_off_path(
         &mut self,
@@ -2362,20 +2355,20 @@ pub(super) enum PathEnd {
 }
 #[derive(PartialEq)]
 pub(super) struct FramePath {
-    bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
+    bounds: Vec<SealFrontier>,
     end: PathEnd,
 }
 pub(super) struct TargetFramePaths<'a> {
     graph: &'a TipGraph,
     target: TipId,
-    bounds: Vec<Vec<rocky_credentials::AuthorMark>>,
+    bounds: Vec<SealFrontier>,
     end: PathEnd,
     positions: BTreeMap<TipId, usize>,
     anchors: BTreeMap<TipId, Option<usize>>,
     cyclic: BTreeMap<TipId, FramePath>,
 }
 pub(super) struct TargetFramePath<'a> {
-    bounds: &'a [Vec<rocky_credentials::AuthorMark>],
+    bounds: &'a [SealFrontier],
     end: PathEnd,
 }
 #[derive(PartialEq)]
@@ -2385,15 +2378,15 @@ pub(super) struct LedgerView {
     seals: Vec<rocky_credentials::SignedSeal>,
 }
 fn admits_bounds(
-    bounds: &[Vec<rocky_credentials::AuthorMark>],
+    bounds: &[SealFrontier],
     end: PathEnd,
     author: WriterId,
     sequence: u64,
 ) -> Result<bool, Error> {
     if !bounds.iter().all(|frontier| {
         frontier
-            .iter()
-            .any(|mark| mark.author == author && sequence <= mark.sequence)
+            .binary_search_by_key(&author, |mark| mark.author)
+            .is_ok_and(|at| sequence <= frontier[at].sequence)
     }) {
         return Ok(false);
     }

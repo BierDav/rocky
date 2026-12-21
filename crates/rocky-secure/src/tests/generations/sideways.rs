@@ -264,7 +264,7 @@ async fn rolled_back(rebuild: Rebuild, removing: bool) {
             format: rocky_credentials::SEAL_FORMAT,
             scope: lineage.domain,
             tip: b,
-            frontier: alice.seal_frontier(lineage.domain, false).await.unwrap(),
+            advances: alice.seal_frontier(lineage.domain, false).await.unwrap(),
             action: SealAction::Close,
         },
         lineage.publisher(),

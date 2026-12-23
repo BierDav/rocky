@@ -220,7 +220,7 @@ impl<A: RowApplication> Inner<A> {
                 break;
             }
         }
-        let voids = self.void_links(id).await?;
+        let voids = self.void_backlinks(id).await?;
         let known: HashSet<Hash> = suffix.frames.keys().copied().collect();
         for frame in suffix.frames.values_mut() {
             let mut reached = HashSet::new();
@@ -232,13 +232,13 @@ impl<A: RowApplication> Inner<A> {
                 if known.contains(&dependency) {
                     frame.dependencies.push(dependency);
                 } else if let Some(before) = voids.get(&dependency) {
-                    work.extend(before);
+                    work.extend(*before);
                 }
             }
         }
         Ok(suffix)
     }
-    async fn void_links(&self, id: i64) -> Result<HashMap<Hash, Vec<Hash>>, Error> {
+    async fn void_backlinks(&self, id: i64) -> Result<HashMap<Hash, Option<Hash>>, Error> {
         let corrupt = || Error::Corrupt("voided position".into());
         let mut links = HashMap::new();
         for row in collect_rows(
@@ -255,15 +255,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(corrupt());
             };
             let header: p2panda_core::Header<Extensions> = decode(header)?;
-            links.insert(
-                checkpoint::hash_of(hash)?,
-                header
-                    .previous
-                    .iter()
-                    .chain(header.backlink.iter())
-                    .copied()
-                    .collect(),
-            );
+            links.insert(checkpoint::hash_of(hash)?, header.backlink);
         }
         Ok(links)
     }

@@ -788,7 +788,10 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
         }
     }
-    async fn voided_header(&self, hash: Hash) -> Result<Option<Header<Extensions>>, Error> {
+    pub(super) async fn voided_header(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<Header<Extensions>>, Error> {
         let mut found = self
             .conn
             .query(
@@ -938,7 +941,16 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if fresh.is_empty() {
-            return Ok(match covered_one {
+            let accepted = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT 1 FROM secure_void_records WHERE digest=?",
+                        [record.digest()?.to_vec()],
+                    )
+                    .await?,
+            )
+            .await?;
+            return Ok(match covered_one && accepted.is_empty() {
                 true => ReceiveStatus::Rejected,
                 false => ReceiveStatus::Duplicate,
             });

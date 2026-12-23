@@ -7,7 +7,7 @@ use rocky_credentials::AuthorMark;
 
 struct Devices<const N: usize> {
     lineage: Lineage,
-    _dir: Scratch,
+    dir: Scratch,
     keys: [PrivateKey; N],
     replicas: Vec<Replica>,
 }
@@ -25,7 +25,7 @@ impl<const N: usize> Devices<N> {
         }
         Self {
             lineage,
-            _dir: dir,
+            dir,
             keys,
             replicas,
         }
@@ -281,7 +281,7 @@ async fn a_write_concurrent_with_a_transaction_orders_the_same_in_every_arrival_
 }
 
 struct RestoredBehindALeftOutEdit {
-    devices: Devices<4>,
+    devices: Devices<5>,
     next_tip: rocky_core::TipId,
 }
 
@@ -290,12 +290,15 @@ impl RestoredBehindALeftOutEdit {
     const INSERTS: usize = 1;
     const EDITS: usize = 2;
     const RESTORED: usize = 3;
+    const BASE: usize = 4;
 
     async fn new() -> Self {
-        let devices = Devices::<4>::following_main().await;
-        insert(&devices.replicas[Self::SEALER], "base", "sealed").await;
+        let devices = Devices::<5>::following_main().await;
+        insert(&devices.replicas[Self::BASE], "base", "sealed").await;
         insert(&devices.replicas[Self::INSERTS], "shared", "from b").await;
-        devices.send(Self::SEALER, Self::EDITS).await;
+        devices.send(Self::BASE, Self::EDITS).await;
+        insert(&devices.replicas[Self::BASE], "base later", "sealed").await;
+        devices.send(Self::BASE, Self::SEALER).await;
         devices.send(Self::INSERTS, Self::EDITS).await;
         devices.send(Self::INSERTS, Self::SEALER).await;
         write(
@@ -328,6 +331,15 @@ impl RestoredBehindALeftOutEdit {
     }
     async fn assert_converged(&self) {
         let devices = &self.devices;
+        assert_eq!(self.restored_waits_for().await, None);
+        assert!(
+            devices
+                .titles(Self::RESTORED)
+                .await
+                .iter()
+                .flatten()
+                .any(|value| *value == text("edited by c"))
+        );
         assert_eq!(
             devices.titles(Self::SEALER).await,
             devices.titles(Self::RESTORED).await
@@ -380,6 +392,120 @@ async fn a_left_out_edit_that_arrives_before_the_insert_it_builds_on_waits_for_i
     case.devices.send(Case::INSERTS, Case::RESTORED).await;
     case.devices.finalize(Case::RESTORED, &[]).await;
     case.assert_converged().await;
+}
+
+#[tokio::test]
+async fn a_revoked_head_inside_the_base_does_not_stand_in_for_a_missing_insert() {
+    type Case = RestoredBehindALeftOutEdit;
+    let case = Case::new().await;
+    let lineage = &case.devices.lineage;
+    let items = lineage.scope("items");
+    let [edits, restored] = [Case::EDITS, Case::RESTORED].map(|at| &case.devices.replicas[at]);
+    assert_eq!(
+        case.devices.send(Case::EDITS, Case::RESTORED).await,
+        [ReceiveStatus::PendingDependencies]
+    );
+    let revoked = compaction::revoked_signers::node_revocation(
+        lineage,
+        &case.devices.keys[Case::BASE],
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    for replica in [edits, restored] {
+        replica.learn_revocations(&revoked).await.unwrap();
+    }
+    let missing = restored.missing_heads(items).await.unwrap();
+    assert_eq!(missing.len(), 2, "the insert and the older covered head");
+    let key = &case.devices.keys[Case::RESTORED];
+    let evidence = edits
+        .revoked_heads(
+            key.public_key(),
+            &lineage.credentials(2, key),
+            items,
+            &missing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(evidence.len(), 1, "only the older head's author is revoked");
+    restored
+        .receive_revoked_heads(items, evidence)
+        .await
+        .unwrap();
+    assert!(
+        restored.replayed_positions().await.unwrap().is_empty(),
+        "the edit still waits for the insert"
+    );
+    case.devices.send(Case::INSERTS, Case::RESTORED).await;
+    case.seal_everything().await;
+    case.assert_converged().await;
+}
+
+#[tokio::test]
+async fn an_edit_received_with_its_insert_applies_in_any_order_of_its_heads() {
+    type Case = RestoredBehindALeftOutEdit;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        let case = Case::new().await;
+        let to_restored = async |author: usize| {
+            frames_by(
+                &case.devices.lineage,
+                (&case.devices.replicas[author], &case.devices.keys[author]),
+                (
+                    &case.devices.replicas[Case::RESTORED],
+                    &case.devices.keys[Case::RESTORED],
+                ),
+            )
+            .await
+        };
+        let (edit, inserted) = (
+            to_restored(Case::EDITS).await,
+            to_restored(Case::INSERTS).await,
+        );
+        let heads = &edit[0].operation_ref().unwrap().header.previous;
+        assert_eq!(heads.len(), 2);
+        if !seen.insert(heads[0] == inserted[0].id().unwrap()) {
+            continue;
+        }
+        let restored = &case.devices.replicas[Case::RESTORED];
+        for status in restored.receive_all([edit, inserted].concat()).await {
+            status.unwrap();
+        }
+        assert_eq!(restored.replayed_positions().await.unwrap().len(), 2);
+        case.seal_everything().await;
+        case.assert_converged().await;
+        if seen.len() == 2 {
+            return;
+        }
+    }
+    panic!("the insert never sorted on both sides of the older head");
+}
+
+#[tokio::test]
+async fn a_device_without_the_key_of_a_left_out_write_does_not_hold_the_seal_back() {
+    type Case = RestoredBehindALeftOutEdit;
+    let mut case = Case::new().await;
+    let restored = case.devices.replicas.remove(Case::RESTORED);
+    drop(restored);
+    let lineage = &case.devices.lineage;
+    let mut config = lineage.config(3, &case.devices.keys[Case::RESTORED]);
+    config
+        .keys
+        .retain(|key| key.scope != lineage.scope("items"));
+    let keyless = lineage
+        .open_with(
+            &case.devices.dir.path().join("d3.db"),
+            config,
+            3,
+            Some(lineage.projection(3)),
+        )
+        .await
+        .unwrap();
+    case.devices.replicas.insert(Case::RESTORED, keyless);
+    for author in [Case::EDITS, Case::INSERTS] {
+        case.devices.send(author, Case::RESTORED).await;
+    }
+    case.seal_everything().await;
+    assert_eq!(case.restored_waits_for().await, None);
 }
 
 #[tokio::test]
@@ -541,5 +667,9 @@ async fn a_void_record_that_starts_inside_a_base_still_voids_the_positions_after
     assert!(matches!(
         joined.receive_voids(&[void(&[&first, &last])]).await[..],
         [Ok(ReceiveStatus::Applied)]
+    ));
+    assert!(matches!(
+        joined.receive_voids(&[void(&[&first, &last])]).await[..],
+        [Ok(ReceiveStatus::Duplicate)]
     ));
 }

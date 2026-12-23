@@ -104,7 +104,6 @@ fn signed() -> SignedCheckpoint {
             left_out: vec![LeftOutLog {
                 author: node.public_key(),
                 through: 5,
-                writer: WriterId::from_bytes([16; 32]),
                 first_write: 9,
             }],
             clock: 7,

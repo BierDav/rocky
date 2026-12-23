@@ -138,7 +138,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.kept_revoked_head(id).await
     }
-    async fn kept_revoked_head(&self, id: Hash) -> Result<Option<RevokedHead>, Error> {
+    pub(super) async fn kept_revoked_head(&self, id: Hash) -> Result<Option<RevokedHead>, Error> {
         let kept = collect_rows(
             self.conn
                 .query(

@@ -54,7 +54,6 @@ impl<A: RowApplication> Inner<A> {
                     entry.insert(LeftOutLog {
                         author: PublicKey::from_bytes(&signer).map_err(|_| corrupt())?,
                         through: log_sequence,
-                        writer,
                         first_write: sequence,
                     });
                 }
@@ -115,6 +114,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(statement) = self.base_statement(id).await? else {
             return Ok(false);
         };
+        let keyed = self.has_scope_key(scope);
         for log in &statement.left_out {
             let first = statement
                 .frontier
@@ -127,10 +127,11 @@ impl<A: RowApplication> Inner<A> {
             let held = collect_rows(
                 self.conn
                     .query(
-                        "SELECT COUNT(DISTINCT log_sequence) FROM secure_position_sources WHERE scope=? AND signer=? AND kind<>2 AND applied=1 AND log_sequence BETWEEN ? AND ?",
+                        "SELECT COUNT(DISTINCT log_sequence) FROM secure_position_sources WHERE scope=? AND signer=? AND kind<>2 AND (?=0 OR pending=0) AND log_sequence BETWEEN ? AND ?",
                         bindings(vec![
                             SqlValue::Blob(encode(&scope)?),
                             SqlValue::Blob(log.author.as_bytes().to_vec()),
+                            SqlValue::Integer(i64::from(keyed)),
                             SqlValue::Integer(first as i64),
                             SqlValue::Integer(log.through as i64),
                         ]),

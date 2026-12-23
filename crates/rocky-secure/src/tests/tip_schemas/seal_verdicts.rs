@@ -351,3 +351,22 @@ async fn a_table_restored_past_a_seal_still_leaves_its_transaction_out_of_that_s
         }
     }
 }
+
+#[tokio::test]
+async fn one_pass_over_two_seals_announces_what_each_of_them_sealed() {
+    let writer = 0;
+    let devices = Devices::<1>::following_main().await;
+    let replica = &devices.replicas[writer];
+    let mut events = replica.observe_tables(None).unwrap();
+    let mut transactions = Vec::new();
+    for row in ["first", "second"] {
+        transactions.push(insert_tagged(replica, row).await);
+        let tip = replica.followed_tip().await;
+        devices.publish(tip, devices.frontier(writer).await).await;
+    }
+    devices.finalize(writer, &[]).await;
+    let announced = events.try_next().unwrap().unwrap().sealed;
+    for transaction in transactions {
+        assert!(announced.contains(&transaction));
+    }
+}

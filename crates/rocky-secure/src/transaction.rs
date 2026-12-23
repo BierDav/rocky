@@ -77,8 +77,8 @@ impl<A: RowApplication> Inner<A> {
             }
             Ok(value) => {
                 self.note_commit().await;
-                let typed_tables_changed = self.touched();
-                if typed_tables_changed && let Err(error) = self.publish_revision().await {
+                let observers_see_a_change = self.touched();
+                if observers_see_a_change && let Err(error) = self.publish_revision().await {
                     self.invalidate_context();
                     return Some(Err(error));
                 }

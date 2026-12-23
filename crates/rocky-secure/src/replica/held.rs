@@ -904,8 +904,13 @@ impl<A: RowApplication> Inner<A> {
             Some(id) => self.log(id, author).await?,
             None => None,
         };
-        let mut fresh = false;
-        for (hash, header, _) in &voided {
+        let covered = |header: &Header<Extensions>| {
+            log.as_ref()
+                .is_some_and(|log| log.sequence >= header.seq_num as i64)
+        };
+        let mut fresh = Vec::new();
+        let mut covered_one = false;
+        for (hash, header, bytes) in &voided {
             let position = collect_rows(
                 self.conn
                     .query(
@@ -926,20 +931,19 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(ReceiveStatus::Rejected);
             }
-            if !voided_here {
-                if log
-                    .as_ref()
-                    .is_some_and(|log| log.sequence >= header.seq_num as i64)
-                {
-                    return Ok(ReceiveStatus::Rejected);
-                }
-                fresh = true;
+            if !voided_here && !covered(header) {
+                fresh.push((*hash, header, bytes));
+            } else if !voided_here {
+                covered_one = true;
             }
         }
-        if !fresh {
-            return Ok(ReceiveStatus::Duplicate);
+        if fresh.is_empty() {
+            return Ok(match covered_one {
+                true => ReceiveStatus::Rejected,
+                false => ReceiveStatus::Duplicate,
+            });
         }
-        for (_, header, _) in &voided {
+        for (_, header, _) in &fresh {
             self.no_frames_intake(header).await?;
         }
         let digest = record.digest()?;
@@ -949,7 +953,7 @@ impl<A: RowApplication> Inner<A> {
                 [digest.to_vec(), encode(record)?],
             )
             .await?;
-        for (hash, header, bytes) in voided {
+        for (hash, header, bytes) in fresh {
             self.conn
                 .execute(
                     "INSERT OR IGNORE INTO secure_voids VALUES(?,?,?,?,?,?)",
@@ -958,13 +962,13 @@ impl<A: RowApplication> Inner<A> {
                         SqlValue::Blob(author.as_bytes().to_vec()),
                         SqlValue::Integer(header.seq_num as i64),
                         SqlValue::Blob(hash.as_bytes().to_vec()),
-                        SqlValue::Blob(bytes),
+                        SqlValue::Blob(bytes.clone()),
                         SqlValue::Blob(digest.to_vec()),
                     ]),
                 )
                 .await?;
-            positions::insert(&self.conn, &header, 1, false, true).await?;
-            self.settle_placement(&header).await?;
+            positions::insert(&self.conn, header, 1, false, true).await?;
+            self.settle_placement(header).await?;
         }
         Ok(ReceiveStatus::Applied)
     }

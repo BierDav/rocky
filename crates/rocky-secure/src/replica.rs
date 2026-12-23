@@ -29,6 +29,8 @@ mod crypto;
 #[cfg(test)]
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(test)]
+#[cfg(test)]
+pub(crate) use compaction::LEFT_OUT_OF_BASE;
 pub(crate) use compaction::UNREADABLE_LEFT_OUT;
 pub(crate) use compaction::UnlistedRepair;
 pub use compaction::{

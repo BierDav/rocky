@@ -884,7 +884,7 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
-        let mut covered_heads = self.covered_heads(&operation.header, payload).await?;
+        let mut covered_heads = None;
         for id in operation
             .header
             .previous
@@ -906,9 +906,15 @@ impl<A: RowApplication> Inner<A> {
                     None => match self.voided_dependency(&operation.header, *id).await? {
                         Some(true) => continue,
                         Some(false) | None
-                            if operation.header.backlink != Some(*id) && covered_heads > 0 =>
+                            if operation.header.backlink != Some(*id)
+                                && self
+                                    .takes_covered_head(
+                                        &mut covered_heads,
+                                        &operation.header,
+                                        payload,
+                                    )
+                                    .await? =>
                         {
-                            covered_heads -= 1;
                             continue;
                         }
                         Some(false) => return Ok(Readiness::Other),
@@ -951,7 +957,20 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         Ok(header.backlink != Some(id) && self.revoked_chain(dependency.chain()?)?)
     }
-    async fn covered_heads(
+    async fn takes_covered_head(
+        &self,
+        remaining: &mut Option<usize>,
+        header: &p2panda_core::Header<Extensions>,
+        payload: Option<&RowPayload>,
+    ) -> Result<bool, Error> {
+        let left = match *remaining {
+            Some(left) => left,
+            None => self.missing_covered_heads(header, payload).await?,
+        };
+        *remaining = Some(left.saturating_sub(1));
+        Ok(left > 0)
+    }
+    async fn missing_covered_heads(
         &self,
         header: &p2panda_core::Header<Extensions>,
         payload: Option<&RowPayload>,
@@ -962,12 +981,15 @@ impl<A: RowApplication> Inner<A> {
         let Some(scope) = self.find_scope_id(header.extensions.scope).await? else {
             return Ok(0);
         };
-        let Some(seal) = self
+        let Some(base) = self
             .checkpoint_record(scope, true)
             .await?
             .and_then(|record| record.signed)
-            .and_then(|signed| signed.statement.seal)
+            .map(|signed| signed.statement)
         else {
+            return Ok(0);
+        };
+        let Some(seal) = base.seal else {
             return Ok(0);
         };
         let graph = self.graph_for(header.extensions.scope.domain)?;
@@ -975,15 +997,39 @@ impl<A: RowApplication> Inner<A> {
             return Ok(0);
         };
         let frontier = graph.seal_frontier(seal).map_err(credential)?;
-        Ok(intent
+        let mut covered: BTreeSet<_> = intent
             .base
             .iter()
             .filter(|mark| {
                 frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
-                })
+                }) && !base
+                    .left_out
+                    .iter()
+                    .any(|log| log.writer == mark.author && log.first_write <= mark.sequence)
             })
-            .count())
+            .copied()
+            .collect();
+        let backlink_is_a_head = intent.base.len() > header.previous.len();
+        let mut in_base = 0;
+        for id in header
+            .previous
+            .iter()
+            .chain(header.backlink.iter().filter(|_| backlink_is_a_head))
+        {
+            if let Some(frame) = self.frame(*id).await? {
+                let extension = &frame.operation_ref()?.header.extensions;
+                if let Some(author) = extension.author(&frame.operation_ref()?.header.public_key) {
+                    covered.remove(&rocky_core::replay::BaseMark {
+                        author,
+                        sequence: extension.author_sequence,
+                    });
+                }
+            } else if self.pruned_dependency(header, *id).await?.is_some() {
+                in_base += 1;
+            }
+        }
+        Ok(covered.len().saturating_sub(in_base))
     }
     async fn pruned_dependency(
         &self,

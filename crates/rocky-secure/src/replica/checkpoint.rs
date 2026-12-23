@@ -324,6 +324,8 @@ pub struct LeftOutLog {
     #[serde(with = "rocky_credentials::decoded_public_key")]
     pub author: PublicKey,
     pub through: u64,
+    pub writer: WriterId,
+    pub first_write: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CheckpointState {
@@ -566,7 +568,7 @@ impl SignedCheckpoint {
             || statement
                 .left_out
                 .iter()
-                .any(|log| log.through > i64::MAX as u64)
+                .any(|log| log.through.max(log.first_write) > i64::MAX as u64)
             || statement
                 .left_out
                 .windows(2)

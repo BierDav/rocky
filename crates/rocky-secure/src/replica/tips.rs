@@ -334,6 +334,14 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(FrameReach::Sealed);
             }
+            if cursor == self.workspace.tip
+                && matches!(
+                    seal.statement.action,
+                    rocky_credentials::SealAction::Continue { .. }
+                )
+            {
+                return Ok(FrameReach::Live);
+            }
             match seal.successor().map_err(credential)? {
                 Some(next) => cursor = next,
                 None => match self.opened_after(scope, seal)? {

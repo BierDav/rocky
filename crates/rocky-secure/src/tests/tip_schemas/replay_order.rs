@@ -126,15 +126,18 @@ async fn a_write_left_out_by_a_seal_survives_when_the_bookmark_arrives_after_fin
     devices.send(b, a).await;
     devices.send(a, c).await;
     devices.send(b, c).await;
-    let tip = devices.replicas[a].followed_tip().await;
-    let seal = sign_seal(lineage, tip, devices.without(&devices.frontier(a).await, b));
-    let moved = bookmark(lineage, Some(tip), seal.successor().unwrap().unwrap());
-    let seal = TipStatement::Seal(seal);
-    devices.finalize(a, std::slice::from_ref(&seal)).await;
-    devices.finalize(a, std::slice::from_ref(&moved)).await;
-    devices.finalize(c, &[seal, moved]).await;
-    assert_eq!(devices.titles(a).await, devices.titles(c).await);
-    assert_eq!(devices.titles(a).await.len(), 2);
+    let without_b = devices.without(&devices.frontier(a).await, b);
+    for _ in ["the write's own tip", "a descendant tip"] {
+        let tip = devices.replicas[a].followed_tip().await;
+        let seal = sign_seal(lineage, tip, without_b.clone());
+        let moved = bookmark(lineage, Some(tip), seal.successor().unwrap().unwrap());
+        let seal = TipStatement::Seal(seal);
+        devices.finalize(a, std::slice::from_ref(&seal)).await;
+        devices.finalize(a, std::slice::from_ref(&moved)).await;
+        devices.finalize(c, &[seal, moved]).await;
+        assert_eq!(devices.titles(a).await, devices.titles(c).await);
+        assert_eq!(devices.titles(a).await.len(), 2);
+    }
     for replica in [a, c] {
         compaction::seal(lineage, &devices.replicas[replica]).await;
         devices.finalize(replica, &[]).await;

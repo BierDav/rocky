@@ -9,8 +9,14 @@ impl<A: RowApplication> Inner<A> {
         reading: &mut Reading,
     ) -> Result<(), Error> {
         let depth = self.seal_depth(domain, seal).await?;
+        let skipped = self
+            .finalized(domain)
+            .await?
+            .last()
+            .is_some_and(|last| depth <= last.depth)
+            .then_some(depth);
         loop {
-            let split = self.split_transactions((seal, depth), changes).await?;
+            let split = self.split_transactions(seal, skipped, changes).await?;
             if split.is_empty() {
                 return Ok(());
             }
@@ -48,7 +54,8 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn split_transactions(
         &self,
-        (seal, depth): (&SignedSeal, i64),
+        seal: &SignedSeal,
+        skipped: Option<i64>,
         changes: &[SealChange],
     ) -> Result<Vec<Vec<u8>>, Error> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
@@ -85,8 +92,11 @@ impl<A: RowApplication> Inner<A> {
                         Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
                             .admits(stored_writer(author)?, last_member)?;
                     held.insert(txn.clone());
-                    if !covers_every_member || self.left_open_elsewhere(txn, depth, changes).await?
-                    {
+                    let left_open = match skipped {
+                        Some(depth) => self.left_open_elsewhere(txn, depth, changes).await?,
+                        None => false,
+                    };
+                    if !covers_every_member || left_open {
                         moved.insert(txn.clone());
                     }
                 }

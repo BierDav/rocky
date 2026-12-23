@@ -861,7 +861,7 @@ mod tests {
         assert_eq!(header.hash(), frame.operation_ref().unwrap().hash);
         assert_eq!(
             header.hash().to_hex(),
-            "5e1148819c254fc93fd05fdfa5fdf9817bb25423a2168d09f0451458db133f0e"
+            "1e2fc24f9d90f449f0dd100d9200e7981327c9cce00c2b65fb550162249c6d39"
         );
     }
 

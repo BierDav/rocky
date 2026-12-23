@@ -305,7 +305,7 @@ impl<A: RowApplication> Inner<A> {
             ),
             None => (0, None),
         };
-        let heads = self.named_heads(scope.domain, heads, backlink)?;
+        let heads = self.named_heads(scope, heads, backlink).await?;
         let mut base = Vec::with_capacity(heads.len());
         let mut previous = BTreeSet::new();
         for (hash, header) in &heads {
@@ -393,21 +393,27 @@ impl<A: RowApplication> Inner<A> {
         Ok(frame)
     }
 
-    fn named_heads(
+    async fn named_heads(
         &self,
-        domain: rocky_core::Scope,
+        scope: ResourceScope,
         mut heads: Vec<(Hash, p2panda_core::Header<Extensions>)>,
         backlink: Option<Hash>,
     ) -> Result<Vec<(Hash, p2panda_core::Header<Extensions>)>, Error> {
-        let sealed = self.inherited_marks(self.graph_for(domain)?)?;
-        heads.retain(|(hash, header)| {
-            Some(*hash) == backlink
-                || !header
-                    .extensions
-                    .author(&header.public_key)
-                    .and_then(|author| sealed.get(&author))
-                    .is_some_and(|through| header.extensions.author_sequence <= *through)
-        });
+        let sealed = self.inherited_marks(self.graph_for(scope.domain)?)?;
+        let covered: BTreeSet<Hash> = heads
+            .iter()
+            .filter(|(hash, header)| {
+                Some(*hash) != backlink
+                    && header
+                        .extensions
+                        .author(&header.public_key)
+                        .and_then(|author| sealed.get(&author))
+                        .is_some_and(|through| header.extensions.author_sequence <= *through)
+            })
+            .map(|(hash, _)| *hash)
+            .collect();
+        let left_out = self.outside_last_cut(scope, &covered).await?;
+        heads.retain(|(hash, _)| !covered.contains(hash) || left_out.contains(hash));
         heads.sort_by_key(|(hash, header)| {
             (
                 Some(*hash) != backlink,

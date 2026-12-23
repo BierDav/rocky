@@ -83,7 +83,6 @@ struct Redo {
     transaction: Commitment,
     members: Vec<(Hash, u16)>,
     order: Order,
-    admitted_before_rewind: BTreeSet<Hash>,
 }
 
 pub(super) type Replaying<'a> = (
@@ -177,12 +176,12 @@ const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHE
 
 pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
 
-type Rewinding = BTreeMap<(Order, i64), (Hash, Commitment, u16, Vec<Undo>, bool)>;
+type Rewinding = BTreeMap<(Order, i64), (Hash, Commitment, u16, Vec<Undo>)>;
 
 struct SealOrder {
     starts: Vec<(i64, Order)>,
     moved: BTreeSet<Hash>,
-    covered: BTreeMap<Hash, i64>,
+    covered: BTreeSet<Hash>,
 }
 
 const REPLAY_CAPTURE: (usize, usize) = (MAX_BUNDLE_ROWS, MAX_BUNDLE_BYTES);
@@ -622,7 +621,7 @@ impl<A: RowApplication> Inner<A> {
             let later = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
+                        "SELECT era,clock,author,sequence,hash,txn,member,undo FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
                         bindings(order_bindings(scope, &from)?),
                     )
                     .await?,
@@ -636,12 +635,10 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(txn),
                     SqlValue::Integer(member),
                     undo,
-                    dropped,
                 ] = row.as_slice()
                 else {
                     return Err(corrupt());
                 };
-                let admitted = !matches!(dropped, SqlValue::Text(reason) if reason == "admission");
                 let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
                 let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
                 let undo = match undo {
@@ -650,10 +647,7 @@ impl<A: RowApplication> Inner<A> {
                     _ => return Err(corrupt()),
                 };
                 if rewound
-                    .insert(
-                        (order, scope),
-                        (hash, transaction, *member as u16, undo, admitted),
-                    )
+                    .insert((order, scope), (hash, transaction, *member as u16, undo))
                     .is_some()
                 {
                     continue;
@@ -689,7 +683,7 @@ impl<A: RowApplication> Inner<A> {
             undo: Vec<Undo>,
         }
         let mut by_txn: BTreeMap<Commitment, RewindGroup> = BTreeMap::new();
-        for ((order, _), (hash, transaction, _, undo, _)) in &rewound {
+        for ((order, _), (hash, transaction, _, undo)) in &rewound {
             by_txn
                 .entry(*transaction)
                 .and_modify(|group| {
@@ -732,7 +726,7 @@ impl<A: RowApplication> Inner<A> {
             self.reset_replay_ledger(id, &based).await?;
         }
         let mut redo: Vec<Redo> = Vec::new();
-        for ((order, _), (hash, transaction, member, _, admitted)) in rewound {
+        for ((order, _), (hash, transaction, member, _)) in rewound {
             let index = match redo.iter().position(|redo| redo.transaction == transaction) {
                 Some(index) => index,
                 None => {
@@ -740,15 +734,11 @@ impl<A: RowApplication> Inner<A> {
                         transaction,
                         members: Vec::new(),
                         order,
-                        admitted_before_rewind: BTreeSet::new(),
                     });
                     redo.len() - 1
                 }
             };
             redo[index].members.push((hash, member));
-            if admitted {
-                redo[index].admitted_before_rewind.insert(hash);
-            }
         }
         Ok(redo)
     }
@@ -1251,7 +1241,6 @@ impl<A: RowApplication> Inner<A> {
 
     pub(super) async fn order_behind_seal(
         &self,
-        domain: rocky_core::Scope,
         cuts: &[(i64, i64)],
         era: i64,
         time: u64,
@@ -1260,7 +1249,7 @@ impl<A: RowApplication> Inner<A> {
             starts,
             moved,
             covered,
-        } = self.seal_order(domain, cuts, &BTreeSet::new(), era).await?;
+        } = self.seal_order(cuts, &BTreeSet::new(), era).await?;
         if starts.is_empty() {
             return Ok(());
         }
@@ -1269,13 +1258,8 @@ impl<A: RowApplication> Inner<A> {
             for redo in &mut redo {
                 if redo.members.iter().any(|(hash, _)| moved.contains(hash)) {
                     redo.order.0 = era;
-                } else if let Some(target) = redo
-                    .members
-                    .iter()
-                    .filter_map(|(hash, _)| covered.get(hash))
-                    .min()
-                {
-                    redo.order.0 = *target;
+                } else if redo.members.iter().any(|(hash, _)| covered.contains(hash)) {
+                    redo.order.0 = era - 1;
                 }
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
@@ -1287,12 +1271,11 @@ impl<A: RowApplication> Inner<A> {
 
     pub(super) async fn seal_order_waits_for_key(
         &self,
-        domain: rocky_core::Scope,
         cuts: &[(i64, i64)],
         left_out: &BTreeSet<Hash>,
         era: i64,
     ) -> Result<bool, Error> {
-        let order = self.seal_order(domain, cuts, left_out, era).await?;
+        let order = self.seal_order(cuts, left_out, era).await?;
         for (hash, ..) in self.rewinding(order.starts).await?.values() {
             if let Some(frame) = self.frame(*hash).await? {
                 let extension = &frame.operation_ref()?.header.extensions;
@@ -1309,7 +1292,6 @@ impl<A: RowApplication> Inner<A> {
 
     async fn seal_order(
         &self,
-        domain: rocky_core::Scope,
         cuts: &[(i64, i64)],
         left_out: &BTreeSet<Hash>,
         era: i64,
@@ -1317,15 +1299,15 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("replayed member".into());
         let mut starts = Vec::new();
         let mut moved = BTreeSet::new();
-        let mut covered = BTreeMap::new();
-        let mut earlier = None;
+        let mut covered = BTreeSet::new();
+        let target = era - 1;
         for (scope, through) in cuts {
-            let first_verified_past = self.first_verified_past(domain, *scope).await?;
+            let bound = self.last_bound(*scope).await?;
             let rows = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era>=? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position<=?) ORDER BY clock,author,sequence",
-                        [*scope, if first_verified_past.is_some() { 0 } else { era }, *scope, *through],
+                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era<>? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence",
+                        [*scope, target, *scope, bound, *through],
                     )
                     .await?,
             )
@@ -1340,28 +1322,11 @@ impl<A: RowApplication> Inner<A> {
                     continue;
                 }
                 let (current, stamp) = order_of(row)?;
-                let mut target = era - 1;
-                if let Some(past) = first_verified_past {
-                    if earlier.is_none() {
-                        earlier = Some(self.finalized_frontiers(domain, era).await?);
-                    }
-                    if let Some((depth, _)) = earlier.iter().flatten().find(|(depth, frontier)| {
-                        *depth > past
-                            && frontier
-                                .get(&stamp.author)
-                                .is_some_and(|through| *through >= stamp.sequence)
-                    }) {
-                        target = target.min(depth - 1);
-                    }
-                    if current == target {
-                        continue;
-                    }
-                }
                 let order = (target.min(current), stamp);
                 if start.as_ref().is_none_or(|start| order < *start) {
                     start = Some(order);
                 }
-                covered.insert(hash, target);
+                covered.insert(hash);
             }
             if let Some(start) = start {
                 starts.push((*scope, start));
@@ -1397,61 +1362,6 @@ impl<A: RowApplication> Inner<A> {
             moved,
             covered,
         })
-    }
-
-    async fn first_verified_past(
-        &self,
-        domain: rocky_core::Scope,
-        id: i64,
-    ) -> Result<Option<i64>, Error> {
-        if !collect_rows(
-            self.conn
-                .query(
-                    "SELECT 1 FROM secure_seal_bounds WHERE scope=? LIMIT 1",
-                    [id],
-                )
-                .await?,
-        )
-        .await?
-        .is_empty()
-        {
-            return Ok(None);
-        }
-        let Some(base) = self.base_seal(id).await? else {
-            return Ok(Some(0));
-        };
-        Ok(Some(
-            self.finalized_seals(domain)
-                .await?
-                .into_iter()
-                .find(|(_, seal)| *seal == base)
-                .map_or(0, |(depth, _)| depth),
-        ))
-    }
-
-    async fn finalized_frontiers(
-        &self,
-        domain: rocky_core::Scope,
-        era: i64,
-    ) -> Result<Vec<(i64, BTreeMap<WriterId, u64>)>, Error> {
-        let graph = self.graph_for(domain)?;
-        let mut frontiers = Vec::new();
-        for (depth, seal) in self.finalized_seals(domain).await? {
-            if depth > era {
-                continue;
-            }
-            let seal = graph.seal_by_id(seal).map_err(credential)?;
-            frontiers.push((
-                depth,
-                graph
-                    .seal_frontier(seal)
-                    .map_err(credential)?
-                    .iter()
-                    .map(|mark| (mark.author, mark.sequence))
-                    .collect(),
-            ));
-        }
-        Ok(frontiers)
     }
 
     pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
@@ -1816,10 +1726,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = match own.admitted_before_rewind.contains(&hash) {
-                    true => self.admitted_frame_authority(&frame, time).ok(),
-                    false => self.verify_frame(&frame, time).ok(),
-                };
+                let grants = self.admitted_frame_authority(&frame, time).ok();
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
@@ -1961,11 +1868,7 @@ impl<A: RowApplication> Inner<A> {
                 let payload = self.row_payload(&frame)?;
                 let grants = match recorded.and_then(|recorded| recorded.get(&hash)) {
                     Some(true) => self.historical_frame_authority(&frame).ok(),
-                    Some(false) => None,
-                    None if redo.admitted_before_rewind.contains(&hash) => {
-                        self.admitted_frame_authority(&frame, time).ok()
-                    }
-                    None => self.verify_frame(&frame, time).ok(),
+                    Some(false) | None => self.admitted_frame_authority(&frame, time).ok(),
                 };
                 opened.push((frame, payload, grants, member));
             }

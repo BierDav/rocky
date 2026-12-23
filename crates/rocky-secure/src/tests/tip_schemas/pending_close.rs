@@ -13,7 +13,7 @@ async fn open(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey) ->
     replica
 }
 
-async fn frames_of(
+pub(super) async fn frames_of(
     lineage: &Lineage,
     source: &Replica,
     (target, target_key): (&Replica, &PrivateKey),
@@ -52,7 +52,7 @@ async fn frames_of(
     frames
 }
 
-async fn frames_by(
+pub(super) async fn frames_by(
     lineage: &Lineage,
     (source, author_key): (&Replica, &PrivateKey),
     target: (&Replica, &PrivateKey),
@@ -64,11 +64,11 @@ async fn frames_by(
         .collect()
 }
 
-fn writer_of(key: &PrivateKey) -> rocky_core::WriterId {
+pub(super) fn writer_of(key: &PrivateKey) -> rocky_core::WriterId {
     crate::writer::writer(&key.public_key())
 }
 
-async fn receive(
+pub(super) async fn receive(
     lineage: &Lineage,
     author: (&Replica, &PrivateKey),
     target: (&Replica, &PrivateKey),

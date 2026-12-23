@@ -65,22 +65,17 @@ async fn a_seal_snapshot_keeps_the_row_from_before_the_first_transaction_replaye
     let last = joined.iter().max_by_key(|frame| position(frame)).unwrap();
     assert_eq!(first.scope().unwrap(), c.scope("members"));
     assert_eq!(last.scope().unwrap(), c.scope("teams"));
-    let clock = match position(&raised).1 < position(first).1 {
-        true => position(last).0,
-        false => position(first).0,
-    };
-    let between = restamped(&raised, &devices[0].node, clock);
-    assert!(position(first) < position(&between) && position(&between) < position(last));
+    let after = restamped(&raised, &devices[0].node, position(last).0 + 1);
 
     let receiver = &devices[2];
-    receiver.receive(std::slice::from_ref(&between)).await;
+    receiver.receive(std::slice::from_ref(&after)).await;
     receiver.receive(&joined).await;
     let teams = |rows: BTreeMap<String, Vec<Vec<SqlValue>>>| rows["teams"].clone();
     let both_renames = teams(receiver.rows(&c).await);
     assert_eq!(
         both_renames[0][0],
         SqlValue::Text("red-joined-raised".into()),
-        "the joined transaction replays first, at its first member"
+        "the joined transaction replays first though it arrived last"
     );
 
     receiver

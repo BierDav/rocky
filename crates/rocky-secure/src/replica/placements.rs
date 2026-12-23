@@ -225,13 +225,9 @@ impl<A: RowApplication> Inner<A> {
                 let Some(chain) = self.find_chain(e.chain).await? else {
                     continue;
                 };
-                if !self.visible_frame(
-                    self.graph_for(domain)?,
-                    e.tip,
-                    request.author,
-                    e.author_sequence,
-                    seal.statement.tip,
-                )? {
+                if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+                    .admits(request.author, e.author_sequence)?
+                {
                     continue;
                 }
                 chain
@@ -327,13 +323,9 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Err(denied("placement outside its request"));
             }
-            if !self.visible_frame(
-                self.graph_for(domain)?,
-                e.tip,
-                request.author,
-                e.author_sequence,
-                seal.statement.tip,
-            )? {
+            if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+                .admits(request.author, e.author_sequence)?
+            {
                 return Err(denied("placement not inside the seal's state"));
             }
             self.sealed_placement_authority(&header, chain.credentials(), request.seal, time)?;

@@ -307,7 +307,7 @@ impl<A: RowApplication> Inner<A> {
                     {
                         FrameReach::Held
                     }
-                    Some(_) => FrameReach::Unfollowed,
+                    Some(_) => FrameReach::Live,
                 },
             );
         }
@@ -431,11 +431,30 @@ impl<A: RowApplication> Inner<A> {
         source: TipId,
         target: TipId,
     ) -> Result<FramePath, Error> {
-        let mut bounds = Vec::new();
-        if let Some(seal) = graph.seal(target).map_err(credential)? {
-            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
-        }
-        Self::walk_frame_path(graph, source, target, bounds, true)
+        Self::walk_frame_path(
+            graph,
+            source,
+            target,
+            Self::closing_bound(graph, target)?,
+            true,
+        )
+    }
+    fn closing_bound(graph: &TipGraph, tip: TipId) -> Result<Vec<SealFrontier>, Error> {
+        graph
+            .seal(tip)
+            .map_err(credential)?
+            .filter(|seal| seal.statement.action == rocky_credentials::SealAction::Close)
+            .map(|seal| graph.seal_frontier(seal).map_err(credential))
+            .into_iter()
+            .collect()
+    }
+    pub(super) fn sealed_frame_path(
+        graph: &TipGraph,
+        source: TipId,
+        seal: &SignedSeal,
+    ) -> Result<FramePath, Error> {
+        let bounds = vec![graph.seal_frontier(seal).map_err(credential)?];
+        Self::walk_frame_path(graph, source, seal.statement.tip, bounds, true)
     }
     pub(super) fn covers_exact(
         graph: &TipGraph,
@@ -464,10 +483,7 @@ impl<A: RowApplication> Inner<A> {
         graph: &TipGraph,
         target: TipId,
     ) -> Result<TargetFramePaths<'_>, Error> {
-        let mut bounds = Vec::new();
-        if let Some(seal) = graph.seal(target).map_err(credential)? {
-            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
-        }
+        let bounds = Self::closing_bound(graph, target)?;
         let mut positions = BTreeMap::new();
         let walk = Self::walk_back(graph, target, bounds, true, |cursor, bounds| {
             positions.insert(cursor, bounds.len());
@@ -488,10 +504,7 @@ impl<A: RowApplication> Inner<A> {
         tip: TipId,
         followed: bool,
     ) -> Result<LedgerView, Error> {
-        let mut bounds = Vec::new();
-        if let Some(seal) = graph.seal(tip).map_err(credential)? {
-            bounds.push(graph.seal_frontier(seal).map_err(credential)?);
-        }
+        let bounds = Self::closing_bound(graph, tip)?;
         let mut tips = Vec::new();
         let walk = Self::walk_back(graph, tip, bounds, true, |cursor, bounds| {
             tips.push((cursor, bounds.len()));

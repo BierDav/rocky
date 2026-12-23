@@ -82,7 +82,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("seal position run".into()));
             };
             let source = TipId(checkpoint::row_of(tip)?);
-            let path = Self::frame_path(graph, source, seal.statement.tip)?;
+            let path = Self::sealed_frame_path(graph, source, seal)?;
             let writer = stored_writer(author)?;
             if *start < 0 || end < start {
                 return Err(Error::Corrupt("seal position run bounds".into()));

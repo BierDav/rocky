@@ -144,6 +144,66 @@ async fn a_seal_frontier_ends_before_a_transaction_whose_later_member_has_not_ar
     );
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_that_ends_inside_a_transaction_leaves_it_out_for_every_holder() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 2] = std::array::from_fn(|_| PrivateKey::new());
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let full = open(&lineage, &dir, "full", &keys[0]).await;
+    follow_main(&lineage, &full).await;
+    insert(&full, "base", "first").await;
+    let transaction = item_and_tag(&full).await;
+    let reader = open(&lineage, &dir, "reader", &keys[1]).await;
+    exchange_graphs(&full, &reader, lineage.domain).await;
+    reader
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    let mut members = Vec::new();
+    for scope in [items, tags] {
+        members.extend(frames_of(&lineage, &full, &reader, &keys[1], scope).await);
+    }
+    let sequence = |frame: &crate::EncryptedFrame| {
+        frame
+            .operation_ref()
+            .unwrap()
+            .header
+            .extensions
+            .author_sequence
+    };
+    members.sort_by_key(sequence);
+    let first_member = &members[1];
+    let read = first_member.scope().unwrap();
+    partial(&reader, &full, read).await;
+    for status in reader
+        .receive_all(
+            members
+                .iter()
+                .filter(|frame| frame.scope().unwrap() == read)
+                .cloned()
+                .collect(),
+        )
+        .await
+    {
+        status.unwrap();
+    }
+    let mut frontier = full.seal_frontier(lineage.domain, false).await.unwrap();
+    frontier[0].sequence = sequence(first_member);
+    let ends_inside = sign_seal(&lineage, full.followed_tip().await, frontier);
+    publish_seal(&lineage, &full, ends_inside).await;
+    exchange_graphs(&full, &reader, lineage.domain).await;
+    let mut placed = Vec::new();
+    for replica in [&full, &reader] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        let status = replica.compaction_status(lineage.domain).await.unwrap();
+        assert!(status.finalized.is_some(), "{status:?}");
+        let ((era, _), sealed) = replica.replayed_positions().await.unwrap()[&transaction];
+        placed.push((era, sealed));
+    }
+    assert_eq!(placed, [(1, false), (1, false)]);
+}
+
 async fn hold_tag_partitions(lineage: &Lineage, replica: &Replica, labels: &[&str]) {
     for (index, label) in labels.iter().enumerate() {
         let (scope, tuple) = lineage.tag_partition(label);

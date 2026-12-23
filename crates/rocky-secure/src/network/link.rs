@@ -1,7 +1,7 @@
 use super::*;
 use tokio::io::{ReadHalf, WriteHalf};
 
-pub(crate) const HANDSHAKE_VERSION: u32 = 41;
+pub(crate) const HANDSHAKE_VERSION: u32 = 42;
 pub const CHANNELS: u16 = 6;
 pub mod channels;
 mod lanes;

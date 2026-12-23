@@ -14,13 +14,35 @@ pub enum PruneBlock {
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::replica) enum Replicas {
-    Others,
-    OnlyThisSince(MembershipRevision, ReliefRequests),
+pub(in crate::replica) enum Pruning {
+    ByPolicy,
+    AsOnlyReplica(MembershipRevision, ReliefRequests),
+    ToRelieve { window: Window, bytes: u64 },
 }
-impl Replicas {
-    pub(in crate::replica) fn alone_at(self, current: MembershipRevision) -> bool {
-        matches!(self, Self::OnlyThisSince(since, _) if since == current)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::replica) enum Window {
+    Kept,
+    Released,
+}
+impl Pruning {
+    fn alone_at(self, current: MembershipRevision) -> bool {
+        matches!(self, Self::AsOnlyReplica(since, _) if since == current)
+    }
+    fn window(self, policy: &RetentionPolicy, current: MembershipRevision) -> usize {
+        match self {
+            Self::ToRelieve {
+                window: Window::Released,
+                ..
+            } => 0,
+            _ if self.alone_at(current) => 0,
+            _ => policy.window,
+        }
+    }
+    fn wanted_bytes(self) -> u64 {
+        match self {
+            Self::ToRelieve { bytes, .. } => bytes,
+            Self::ByPolicy | Self::AsOnlyReplica(..) => u64::MAX,
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +77,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 &self.inner,
             )
             .await?;
-            let step = inner.prune_step(scope, Replicas::Others).await?;
+            let step = inner.prune_step(scope, Pruning::ByPolicy).await?;
             report.pruned += step.pruned;
             report.blocked = step.blocked;
             if !step.more {
@@ -100,7 +122,7 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn prune_step(
         &mut self,
         scope: ResourceScope,
-        replicas: Replicas,
+        pruning: Pruning,
     ) -> Result<PruneStep, Error> {
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoCheckpoint));
@@ -119,8 +141,8 @@ impl<A: RowApplication> Inner<A> {
         let Some(policy) = self.retention_policy(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoPolicy));
         };
-        let alone = replicas.alone_at(self.membership_revision);
-        let window = if alone { 0 } else { policy.window };
+        let alone = pruning.alone_at(self.membership_revision);
+        let window = pruning.window(&policy, self.membership_revision);
         let checkpoint_survives_power_loss = self
             .verified_at
             .get(&id)
@@ -154,7 +176,7 @@ impl<A: RowApplication> Inner<A> {
             let mut step = match bound {
                 Some(bound) => {
                     inner
-                        .prune_applied(scope, id, bound, &policy, alone)
+                        .prune_applied(scope, id, bound, &policy, (alone, pruning.wanted_bytes()))
                         .await?
                 }
                 None => PruneStep {
@@ -178,7 +200,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         bound: i64,
         policy: &RetentionPolicy,
-        alone: bool,
+        (alone, wanted_bytes): (bool, u64),
     ) -> Result<PruneStep, Error> {
         let blob = encode(&scope)?;
         let candidates = collect_rows(
@@ -201,6 +223,9 @@ impl<A: RowApplication> Inner<A> {
         };
         let mut bytes = 0;
         for candidate in candidates {
+            if u64::try_from(bytes).is_ok_and(|freed| freed >= wanted_bytes) {
+                break;
+            }
             let [
                 SqlValue::Blob(hash),
                 SqlValue::Blob(encoded),

@@ -1322,8 +1322,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         const PAGE_FRAMING_BYTES: usize = 2048;
         const PACKAGE_FRAMING_BYTES: usize = 1024;
-        let budget = (byte_quota - PAGE_FRAMING_BYTES)
-            .min(rocky_core::MAX_PAYLOAD_BYTES - PACKAGE_FRAMING_BYTES);
+        let lone_row_budget = byte_quota - PAGE_FRAMING_BYTES;
+        let shared_budget =
+            lone_row_budget.min(rocky_core::MAX_PAYLOAD_BYTES - PACKAGE_FRAMING_BYTES);
+        let overflows = |held_rows: usize, bytes: usize| {
+            held_rows == page_rows
+                || bytes
+                    > match held_rows {
+                        0 => lone_row_budget,
+                        _ => shared_budget,
+                    }
+        };
         let signer = inner.checkpoint_key(&signed);
         let stored = match signer {
             Some(_) => None,
@@ -1403,7 +1412,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         None => fields,
                     };
                     let weight = ROW_OVERHEAD + fields.len();
-                    if plain.rows.len() == page_rows || used + weight > budget {
+                    if overflows(plain.rows.len(), used + weight) {
                         if stored.is_some() {
                             return Err(Error::Corrupt(
                                 "checkpoint page exceeds its signed cut".into(),
@@ -1513,7 +1522,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .as_ref()
                         .map_or(0, |(_, header)| ROW_OVERHEAD + header.len())
                     + set.as_ref().map_or(0, |(_, set)| ROW_OVERHEAD + set.len());
-                if plain.rows.len() == page_rows || used + weight > budget {
+                if overflows(plain.rows.len(), used + weight) {
                     if stored.is_some() {
                         return Err(Error::Corrupt(
                             "checkpoint page exceeds its signed cut".into(),

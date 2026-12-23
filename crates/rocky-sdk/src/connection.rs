@@ -616,6 +616,7 @@ impl State {
         if self.read_only {
             return Err(failure(code::READONLY, "a reader connection cannot write").into());
         }
+        self.node.yield_to_history_relief().await?;
         self.write("BEGIN", Vec::new()).await?;
         let handle: rocky_core::Commitment = rocky_platform::entropy::random();
         let token = crate::TransactionToken::new(self.node.replica.transaction_of(handle));

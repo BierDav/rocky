@@ -682,12 +682,42 @@ in the replica's history, adds to sync traffic and replay work on peers, and
 contributes to cross-scope ordering when one transaction mutates multiple
 scopes.
 
-Retained history is capped at 64 MiB by default. A member device that reaches
-three quarters of the limit raises `AlertKind::HistoryNearLimit` in `status().alerts()`, which also reaches admin
+Retained history is capped at 64 MiB by default. Every device, member or admin,
+relieves its own history once it reaches half the limit, or once it refuses a
+change that would fit within the limit by itself. It compacts at a seal it has
+already finalized and prunes the oldest operations that seal covers and another
+device holds, until a quarter of the limit remains. It first spares the newest
+seal, which a rival may still replace, and the last 256 operations of each
+table or partition; it gives those up only when sparing them leaves the history
+at or above half. A member seals nothing itself, so relief needs an admin that
+seals and a sync that brings the seal and reports what the peers hold. An admin
+that seals routinely also seals for relief, even while a long sync runs. A
+member offline for longer than its limit lasts fails its writes until it syncs
+again.
+
+A device that lacks pruned history needs a checkpoint, and a checkpoint carries
+each row whole. Keep a row below 240 KiB across all its columns; a larger one
+cannot reach such a device.
+
+A relieved member serves its own checkpoint for the history it pruned. Members
+that lag behind import it when its signer may read and write the whole table. An
+admin device does not trust a checkpoint no admin listed: if it lacks history the
+member pruned, its reads are blocked by an `UnlistedCheckpoint` until it syncs
+with another admin device, which needs no approval, or the application calls
+`approve_checkpoint`.
+
+A member device that still reaches three quarters of the limit raises
+`AlertKind::HistoryNearLimit` in `status().alerts()`, which also reaches admin
 devices in its health report, and the alert clears once the history falls below
 half. The device tracks this only while the database stays open; a reopen
-starts over and raises the alert again at three quarters. A write past the cap
-fails with `ErrorKind::HistoryFull`, which is not retryable.
+starts over and raises the alert again at three quarters.
+
+Past three quarters, a write that starts while a sync runs first waits for the
+history to shrink, longer the closer it is to the limit and at most
+`TRANSACTION_TIMEOUT`, 5 seconds. This lets sync catch up with an application
+that writes faster than its devices replicate. A device that is not syncing
+never waits. A write past the cap fails with `ErrorKind::HistoryFull`, which is
+not retryable.
 
 A database's only device, an admin with no issuer, saved contact, invitation
 being redeemed, unexpired invitation redeemed by an unrevoked device, other
@@ -707,9 +737,7 @@ tables. Peers can relay these headers with their credentials. Compaction
 refreshes idle checkpoints once they trail by eight seals and retires positions
 covered across the held tables. Every eight seals a member retires headers
 using verified position coverage. This leaves its imported checkpoints and
-operations intact.
-To recover space for writes it still needs an admin's newer checkpoint or
-compaction with a retention policy.
+operations intact, so it frees no space for writes.
 
 `database.history_usage().await?` measures stored operation bytes, placement
 headers, position records, credentials, signed tip statements and seal images

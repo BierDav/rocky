@@ -29,6 +29,7 @@ mod tip_nodes;
 #[cfg(any(test, feature = "test-support"))]
 mod tip_probes;
 mod tips;
+mod write_pacing;
 use crate::{
     Failure,
     bootstrap_intent::{BootstrapIntent, BootstrapIntentFile, Finished, Imports},
@@ -2619,9 +2620,7 @@ mod error_tests {
         let typed = crate::Error::from_failure(&full);
         assert_eq!(typed.kind(), &crate::ErrorKind::HistoryFull);
         assert!(
-            typed
-                .to_string()
-                .contains("seal and publish a newer checkpoint"),
+            typed.to_string().contains("once an admin device seals"),
             "{typed}"
         );
         assert_eq!(code(full), ("history_full".into(), false));

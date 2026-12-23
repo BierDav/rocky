@@ -149,6 +149,35 @@ pub(super) async fn titles(replica: &Replica) -> Vec<Vec<SqlValue>> {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn rows_as_large_as_one_write_travel_in_checkpoints_and_through_a_relay() {
+    let nearly_a_whole_write = "x".repeat(crate::network::MAX_PAGE_BYTES - 4096);
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let source = open(&lineage, &dir, "source", &keys[0]).await;
+    follow_main(&lineage, &source).await;
+    insert(&source, "a", "small").await;
+    insert(&source, "b", &nearly_a_whole_write).await;
+    insert(&source, "c", "small").await;
+    insert(&source, "d", &nearly_a_whole_write).await;
+    let sealed = seal(&lineage, &source).await.id().unwrap();
+    let report = source.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(sealed), "{report:?}");
+
+    let mut holder = source;
+    for (name, key) in [("relay", &keys[1]), ("reader", &keys[2])] {
+        let next = open(&lineage, &dir, name, key).await;
+        next.publish_tip_statements(&holder.tip_statements(None, 32).await.unwrap())
+            .await
+            .unwrap();
+        next.follow_bookmark(lineage.domain, "main").await.unwrap();
+        import_checkpoint(&lineage, &holder, &next, key, lineage.scope("items")).await;
+        assert_eq!(titles(&next).await, titles(&holder).await);
+        holder = next;
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn compacting_at_a_seal_leaves_only_live_rows_and_survives_reopen() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
@@ -580,7 +609,7 @@ pub(super) async fn import_checkpoint_report(
                 scope,
                 checkpoint,
                 after,
-                64 * 1024,
+                MAX_SECURE_FRAME,
             )
             .await
             .unwrap();
@@ -1269,6 +1298,7 @@ mod partial_reads;
 mod pruned_peers;
 mod readiness;
 mod receipts;
+mod relief;
 mod revoked_signers;
 mod scope_local;
 mod staged_batches;

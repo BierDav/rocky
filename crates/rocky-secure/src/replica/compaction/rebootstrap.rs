@@ -502,10 +502,7 @@ impl<A: RowApplication> Inner<A> {
             Some(id) => self.first_seal_past_missing_left_out(scope, id).await?,
             None => None,
         };
-        let next = match past_missing_left_out {
-            Some(start) => start.min(next),
-            None => next,
-        };
+        let next = past_missing_left_out.unwrap_or(next);
         let Some(seal) = path.get(next) else {
             return Ok(Vec::new());
         };

@@ -495,11 +495,11 @@ async fn a_parent_checkpoint_binding_is_refused_even_with_the_same_version_label
 fn pinned_persisted_and_wire_formats() {
     assert_eq!(
         crate::replica::generation::FILE_IDENTITY,
-        "rocky.encrypted-replica.v74"
+        "rocky.encrypted-replica.v75"
     );
-    assert_eq!(crate::wire::ROW_FORMAT, 21);
+    assert_eq!(crate::wire::ROW_FORMAT, 22);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 23);
-    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 41);
+    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 42);
     assert_eq!(rocky_credentials::CHECKPOINT_RECORD_FORMAT, 4);
     assert_eq!(rocky_credentials::PEER_RPC_VERSION, 15);
 }

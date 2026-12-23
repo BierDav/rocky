@@ -238,7 +238,19 @@ async fn a_write_at_the_history_limit_waits_only_while_a_sync_could_shrink_it()
                 "a write resumes once the history shrinks, though the sync goes on"
             );
             tokio::time::resume();
+
+            cap_history(&only, |written| written).await?;
+            let writer = only.sql_session(SqlOptions::default()).await?;
+            writer.run("BEGIN", Vec::new()).await?;
+            let waiting = only.yield_to_history_relief();
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
             only.sync_state.send_replace(SyncActivityState::Idle);
+            assert!(
+                futures_util::poll!(&mut waiting).is_ready(),
+                "the end of a sync frees a write even while another one holds the replica"
+            );
+            writer.run("ROLLBACK", Vec::new()).await?;
             only.detach().await;
             Ok(())
         })

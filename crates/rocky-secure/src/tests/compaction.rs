@@ -1299,7 +1299,7 @@ mod pruned_peers;
 mod readiness;
 mod receipts;
 mod relief;
-mod revoked_signers;
+pub(super) mod revoked_signers;
 mod scope_local;
 mod staged_batches;
 mod staged_switches;

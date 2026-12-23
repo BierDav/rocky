@@ -1,7 +1,7 @@
 use super::*;
 use checkpoint::LeftOutLog;
 
-pub(super) const LEFT_OUT_OF_BASE: &str =
+pub(crate) const LEFT_OUT_OF_BASE: &str =
     "a seal waits for writes that the seal of the imported checkpoint left out";
 
 impl<A: RowApplication> Inner<A> {
@@ -12,8 +12,14 @@ impl<A: RowApplication> Inner<A> {
         through: i64,
     ) -> Result<Vec<LeftOutLog>, Error> {
         let corrupt = || Error::Corrupt("left out position".into());
+        let own_seal = Some(seal.id().map_err(credential)?);
+        if let Some(base) = self.base_statement(id).await?
+            && base.seal == own_seal
+        {
+            return Ok(base.left_out);
+        }
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut logs = BTreeMap::<[u8; 32], u64>::new();
+        let mut logs = BTreeMap::<[u8; 32], LeftOutLog>::new();
         for row in collect_rows(
             self.conn
                 .query(
@@ -34,36 +40,79 @@ impl<A: RowApplication> Inner<A> {
             else {
                 return Err(corrupt());
             };
-            let covered = Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
-                .admits(
-                    stored_writer(author)?,
-                    u64::try_from(*sequence).map_err(|_| corrupt())?,
-                )?;
-            if covered {
-                let last = logs.entry(checkpoint::row_of(signer)?).or_default();
-                *last = (*last).max(u64::try_from(*log_sequence).map_err(|_| corrupt())?);
+            let writer = stored_writer(author)?;
+            let sequence = u64::try_from(*sequence).map_err(|_| corrupt())?;
+            let log_sequence = u64::try_from(*log_sequence).map_err(|_| corrupt())?;
+            if !Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+                .admits(writer, sequence)?
+            {
+                continue;
+            }
+            let signer = checkpoint::row_of(signer)?;
+            match logs.entry(signer) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(LeftOutLog {
+                        author: PublicKey::from_bytes(&signer).map_err(|_| corrupt())?,
+                        through: log_sequence,
+                        writer,
+                        first_write: sequence,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let log = entry.get_mut();
+                    log.through = log.through.max(log_sequence);
+                    log.first_write = log.first_write.min(sequence);
+                }
             }
         }
-        logs.into_iter()
-            .map(|(author, through)| {
-                Ok(LeftOutLog {
-                    author: PublicKey::from_bytes(&author).map_err(|_| corrupt())?,
-                    through,
-                })
-            })
-            .collect()
+        Ok(logs.into_values().collect())
+    }
+    async fn base_statement(
+        &self,
+        id: i64,
+    ) -> Result<Option<checkpoint::CheckpointStatement>, Error> {
+        Ok(self
+            .checkpoint_record(id, true)
+            .await?
+            .and_then(|record| record.signed)
+            .map(|signed| signed.statement))
+    }
+    pub(super) async fn sealed_by_base(&self, id: i64, seal: &SignedSeal) -> Result<bool, Error> {
+        let domain = seal.statement.scope;
+        let Some(base) = self.base_seal(id).await? else {
+            return Ok(false);
+        };
+        let base = self.path_index(domain, base)?;
+        let seal = self.path_index(domain, seal.id().map_err(credential)?)?;
+        Ok(seal.is_some() && base >= seal)
+    }
+    pub(super) async fn applied_after(
+        &self,
+        id: i64,
+        bound: i64,
+    ) -> Result<BTreeMap<i64, Vec<u8>>, Error> {
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT position,hash FROM secure_applied WHERE scope=? AND position>?",
+                    [id, bound],
+                )
+                .await?,
+        )
+        .await?
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Integer(position), SqlValue::Blob(hash)] => Ok((*position, hash.clone())),
+            _ => Err(Error::Corrupt("left out position".into())),
+        })
+        .collect()
     }
     pub(super) async fn misses_left_out(
         &self,
         scope: ResourceScope,
         id: i64,
     ) -> Result<bool, Error> {
-        let Some(statement) = self
-            .checkpoint_record(id, true)
-            .await?
-            .and_then(|record| record.signed)
-            .map(|signed| signed.statement)
-        else {
+        let Some(statement) = self.base_statement(id).await? else {
             return Ok(false);
         };
         for log in &statement.left_out {
@@ -97,5 +146,17 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn base_for_test(
+        &self,
+        scope: ResourceScope,
+    ) -> Option<checkpoint::CheckpointStatement> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let id = inner.find_scope_id(scope).await.unwrap()?;
+        inner.base_statement(id).await.unwrap()
     }
 }

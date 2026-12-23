@@ -16,7 +16,7 @@ mod history_transition;
 mod incremental;
 mod indexed;
 mod left_out;
-use left_out::LEFT_OUT_OF_BASE;
+pub(crate) use left_out::LEFT_OUT_OF_BASE;
 mod oracle;
 mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
@@ -752,7 +752,9 @@ impl<A: RowApplication> Inner<A> {
                 changed: false,
                 replayed: self.replayed_scope(*scope),
             };
-            if indexed {
+            if self.sealed_by_base(*id, seal).await? {
+                change.excluded = self.applied_after(*id, bound).await?;
+            } else if indexed {
                 (change.through, change.excluded) = self
                     .indexed_seal_cut(*scope, *id, bound, seal, reading)
                     .await?;

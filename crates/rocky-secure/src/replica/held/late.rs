@@ -258,6 +258,9 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         for (frame, payload) in frames {
+            if let Some(record) = payload.verdicts() {
+                self.keep_verdicts(frame, record).await?;
+            }
             let operation = frame.operation_ref()?;
             if !migration {
                 self.conn

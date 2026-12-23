@@ -370,3 +370,69 @@ async fn one_pass_over_two_seals_announces_what_each_of_them_sealed() {
         assert!(announced.contains(&transaction));
     }
 }
+
+#[tokio::test]
+async fn compaction_without_a_log_identity_keeps_the_verdicts_owed() {
+    let devices = Devices::<1>::following_main().await;
+    let lineage = &devices.lineage;
+    let partial = TagsOnly::beside(&devices).await;
+    let full = &devices.replicas[0];
+    let transaction = insert_tagged(full, "shared").await;
+    let tip = devices
+        .publish(full.followed_tip().await, devices.frontier(0).await)
+        .await;
+    partial.pull(lineage, full).await;
+    insert(full, "later", "another seal").await;
+    devices.publish(tip, devices.frontier(0).await).await;
+    full.lose_node_author().await;
+    full.compact(lineage.domain, 0).await.unwrap();
+    full.select_line_node_unchecked(crate::LineNode {
+        credentials: lineage.credentials(3, &devices.keys[0]),
+        key: devices.keys[0].clone(),
+    })
+    .await
+    .unwrap();
+    devices.finalize(0, &[]).await;
+    partial.pull(lineage, full).await;
+    assert_eq!(partial.waiting(lineage).await, None);
+    assert_eq!(
+        partial
+            .replica
+            .transaction_outcome(transaction)
+            .await
+            .unwrap(),
+        APPLIED
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_that_arrives_after_its_tip_closed_still_decides_the_seal() {
+    let devices = Devices::<1>::following_main().await;
+    let lineage = &devices.lineage;
+    let partial = TagsOnly::beside(&devices).await;
+    let full = &devices.replicas[0];
+    let transaction = insert_tagged(full, "shared").await;
+    let covered = devices.frontier(0).await;
+    let tip = devices.publish(full.followed_tip().await, covered).await;
+    partial.pull(lineage, full).await;
+    assert!(partial.waiting(lineage).await.is_some());
+    let mut close = sign_seal(lineage, tip, Vec::new()).statement;
+    close.action = rocky_credentials::SealAction::Close;
+    let close = rocky_credentials::SignedSeal::sign(close, lineage.publisher()).unwrap();
+    partial
+        .replica
+        .receive_tip_statements(&[TipStatement::Seal(close)])
+        .await
+        .unwrap();
+    devices.finalize(0, &[]).await;
+    partial.pull(lineage, full).await;
+    assert_eq!(partial.waiting(lineage).await, None);
+    assert_eq!(
+        partial
+            .replica
+            .transaction_outcome(transaction)
+            .await
+            .unwrap(),
+        APPLIED
+    );
+}

@@ -1645,7 +1645,7 @@ impl<A: RowApplication> Inner<A> {
             }
             valid += 1;
         }
-        let Some(first) = finalized.get(valid) else {
+        if valid == finalized.len() {
             self.conn
                 .execute(
                     "DELETE FROM secure_compaction_lost WHERE domain=?",
@@ -1653,7 +1653,7 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
             return Ok(false);
-        };
+        }
         if let Some(compacted) = finalized[valid..]
             .iter()
             .rev()
@@ -1670,6 +1670,80 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
+        self.reopen_finalized(domain, &finalized, valid, restore)
+            .await
+    }
+    pub(super) async fn reopen_where_a_revoked_author_is_left_out(
+        &mut self,
+        domain: Scope,
+    ) -> Result<(), Error> {
+        let corrupt = || Error::Corrupt("left out revoked write".into());
+        let finalized = self.finalized(domain).await?;
+        let uncompacted = finalized
+            .iter()
+            .rposition(|known| known.compacted)
+            .map_or(0, |last| last + 1);
+        if uncompacted == finalized.len() {
+            return Ok(());
+        }
+        let graph = self.graph_for(domain)?;
+        let mut seals = Vec::new();
+        for known in &finalized[uncompacted..] {
+            match graph.seal_by_id(known.seal) {
+                Ok(seal) => seals.push(seal),
+                Err(_) => return Ok(()),
+            }
+        }
+        let mut first = seals.len();
+        for (scope, id) in self.domain_scopes(domain).await? {
+            if !self.replayed_scope(scope) {
+                continue;
+            }
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND r.dropped IS NOT 'admission'",
+                        [id],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [SqlValue::Blob(header)] = row.as_slice() else {
+                    return Err(corrupt());
+                };
+                let header: p2panda_core::Header<Extensions> = decode(header)?;
+                let frame = &header.extensions;
+                if !self.revoked_chain(&self.stored_chain(frame.chain).await?)? {
+                    continue;
+                }
+                let author = frame.author(&header.public_key).ok_or_else(corrupt)?;
+                for (index, seal) in seals[..first].iter().enumerate() {
+                    if Self::sealed_frame_path(graph, frame.tip, seal)?
+                        .leaves_out(author, frame.author_sequence)?
+                    {
+                        first = index;
+                        break;
+                    }
+                }
+            }
+        }
+        if first < seals.len() {
+            self.reopen_finalized(domain, &finalized, uncompacted + first, true)
+                .await?;
+        }
+        Ok(())
+    }
+    async fn reopen_finalized(
+        &mut self,
+        domain: Scope,
+        finalized: &[Finalized],
+        valid: usize,
+        restore: bool,
+    ) -> Result<bool, Error> {
+        let Some(first) = finalized.get(valid) else {
+            return Ok(false);
+        };
         self.conn
             .execute(
                 "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
@@ -1683,6 +1757,7 @@ impl<A: RowApplication> Inner<A> {
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
+                self.forget_seal_rows(id, 0).await?;
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(
                     self.conn

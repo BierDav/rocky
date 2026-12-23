@@ -109,7 +109,7 @@ impl<A: RowApplication> Inner<A> {
             })
             .await?;
         for redo in &mut redo {
-            redo.members.retain(|(hash, _)| !own.contains(hash));
+            redo.members.retain(|known| !own.contains(&known.hash));
         }
         redo.retain(|redo| !redo.members.is_empty());
         Ok(LinkedReplay(redo))
@@ -120,8 +120,7 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, Rules::UNPUBLISHED)
-                .await?;
+            self.redo_under(redo, time, Rules::UNPUBLISHED).await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1249,7 +1248,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         let stated = self.sealed_without_deciding(&scopes).await?;
-        let mut recorded = BTreeMap::new();
+        let mut admitted = BTreeSet::new();
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
             for record in collect_rows(
@@ -1267,8 +1266,9 @@ impl<A: RowApplication> Inner<A> {
                     return Err(corrupt());
                 };
                 let hash = super::super::checkpoint::hash_of(bytes)?;
-                let admitted = !matches!(dropped, SqlValue::Text(reason) if reason == "admission");
-                recorded.insert(hash, admitted);
+                if admitted_before(dropped) {
+                    admitted.insert(hash);
+                }
                 if *after != 0 && !kept_members.contains(&hash) {
                     self.conn
                         .execute(
@@ -1298,7 +1298,12 @@ impl<A: RowApplication> Inner<A> {
         }
         members.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let mut redo: Vec<Redo> = Vec::new();
-        for (order, _, transaction, member) in members {
+        for (order, _, transaction, (hash, member)) in members {
+            let member = RedoMember {
+                hash,
+                member,
+                admitted: admitted.contains(&hash),
+            };
             match redo.iter_mut().find(|redo| redo.transaction == transaction) {
                 Some(redo) => redo.members.push(member),
                 None => redo.push(Redo {
@@ -1313,8 +1318,7 @@ impl<A: RowApplication> Inner<A> {
             hints_from_era: i64::MIN,
             publishes: publish_outcomes,
         };
-        self.redo_recorded(redo, time, Some(&recorded), rules)
-            .await?;
+        self.redo_under(redo, time, rules).await?;
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;
         }

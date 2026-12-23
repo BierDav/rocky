@@ -619,6 +619,40 @@ async fn a_sealed_write_whose_author_was_revoked_here_waits_for_a_listed_checkpo
 }
 
 #[tokio::test]
+async fn a_write_accepted_before_its_author_was_revoked_survives_a_replay() {
+    let (inserts, edits, late) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    devices.send(inserts, edits).await;
+    devices.send(inserts, late).await;
+    insert(&devices.replicas[inserts], "concurrent", "arrives late").await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, late).await;
+    devices.replicas[late]
+        .learn_revocations(&compaction::revoked_signers::node_revocation(
+            &devices.lineage,
+            &devices.keys[edits],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    devices.send(inserts, late).await;
+    assert_eq!(
+        devices.titles(late).await,
+        [
+            vec![text("concurrent"), text("arrives late")],
+            vec![text("shared"), text("edited")],
+        ],
+        "the late insert replays the edit after it, which was accepted before the revocation"
+    );
+}
+
+#[tokio::test]
 async fn a_write_after_a_seal_builds_on_what_that_seal_left_out() {
     let (a, b, c) = (0, 1, 2);
     let devices = Devices::<3>::following_main().await;

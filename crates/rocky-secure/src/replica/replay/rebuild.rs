@@ -1334,9 +1334,13 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<StatedOutcomes, Error> {
         let mut stated = StatedOutcomes::new();
         for (id, scope) in scopes {
-            let holds_every_linked_table = self
-                .linked_tables_held(*scope)?
-                .is_some_and(|linked| linked.iter().all(|scope| self.has_scope_key(*scope)));
+            let mut holds_every_linked_table = false;
+            if let Some(linked) = self.linked_tables_held(*scope)? {
+                holds_every_linked_table = true;
+                for scope in linked {
+                    holds_every_linked_table &= self.holds_rows(scope).await?;
+                }
+            }
             for row in collect_rows(
                 self.conn
                     .query(

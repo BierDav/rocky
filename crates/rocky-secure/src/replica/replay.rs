@@ -1535,6 +1535,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         intents: &[Replaying<'_>],
         deferred_all: bool,
+        stated_applied: bool,
     ) -> Result<(Vec<Replayed>, Option<Dropped>), Error> {
         let mut replayed = Vec::with_capacity(intents.len());
         for (frame, intent, grants, _) in intents {
@@ -1542,6 +1543,9 @@ impl<A: RowApplication> Inner<A> {
                 Ok(changed) => replayed.push(changed),
                 Err(reason) => return Ok((replayed, Some(reason))),
             }
+        }
+        if stated_applied {
+            return Ok((replayed, None));
         }
         let mut written = Vec::new();
         for row in replayed.iter().flat_map(|replayed| &replayed.written) {
@@ -1581,10 +1585,13 @@ impl<A: RowApplication> Inner<A> {
         intents: &[Replaying<'_>],
         deferred_all: bool,
         check_unsettled: bool,
+        stated_applied: bool,
     ) -> Result<(Vec<Replayed>, Option<Dropped>, bool), Error> {
         self.conn.execute("SAVEPOINT intents", ()).await?;
         let outcome = async {
-            let (mut replayed, dropped) = self.replay_intents(intents, deferred_all).await?;
+            let (mut replayed, dropped) = self
+                .replay_intents(intents, deferred_all, stated_applied)
+                .await?;
             let mut withheld = false;
             if dropped.is_some() {
                 self.conn.execute("ROLLBACK TO intents", ()).await?;
@@ -1613,11 +1620,15 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    async fn unsettled_fk_drop(&self, intents: &[Replaying<'_>]) -> Result<bool, Error> {
+    async fn unsettled_fk_drop(
+        &self,
+        intents: &[Replaying<'_>],
+        stated_applied: bool,
+    ) -> Result<bool, Error> {
         let (_, deferred_drop) = self
             .deferring_foreign_keys(async || {
                 self.conn.execute("SAVEPOINT intents_fk", ()).await?;
-                let res = self.replay_intents(intents, true).await;
+                let res = self.replay_intents(intents, true, stated_applied).await;
                 let rb = self.conn.execute("ROLLBACK TO intents_fk", ()).await;
                 let rel = self.conn.execute("RELEASE intents_fk", ()).await;
                 self.clear_applied_cache();
@@ -1680,6 +1691,7 @@ impl<A: RowApplication> Inner<A> {
                     return Ok(());
                 }
             }
+            let stated_applied = stated.is_some();
             let deferring = self.is_deferring_foreign_keys().await?;
             let defer = intents.len() > 1 || deferring;
             let check_unsettled =
@@ -1687,13 +1699,24 @@ impl<A: RowApplication> Inner<A> {
             let (replayed, mut dropped, mut withheld) = match defer {
                 true => {
                     self.deferring_foreign_keys(async || {
-                        Box::pin(self.run_intents_in_savepoint(intents, true, check_unsettled))
-                            .await
+                        Box::pin(self.run_intents_in_savepoint(
+                            intents,
+                            true,
+                            check_unsettled,
+                            stated_applied,
+                        ))
+                        .await
                     })
                     .await?
                 }
                 false => {
-                    Box::pin(self.run_intents_in_savepoint(intents, false, check_unsettled)).await?
+                    Box::pin(self.run_intents_in_savepoint(
+                        intents,
+                        false,
+                        check_unsettled,
+                        stated_applied,
+                    ))
+                    .await?
                 }
             };
             if !defer
@@ -1702,7 +1725,7 @@ impl<A: RowApplication> Inner<A> {
                     violated: Some(ref violated),
                 }) = dropped
                 && violated.contains("FOREIGN KEY")
-                && Box::pin(self.unsettled_fk_drop(intents)).await?
+                && Box::pin(self.unsettled_fk_drop(intents, stated_applied)).await?
             {
                 dropped = None;
                 withheld = true;

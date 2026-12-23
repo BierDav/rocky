@@ -369,11 +369,13 @@ impl<A: RowApplication> Inner<A> {
             Some(id) => self.base_seal(id).await?,
             None => None,
         };
-        let anchored = match id {
-            Some(id) if self.has_scope_key(scope) => self.has_seal_anchor(id).await?,
+        let anchor_is_only_proof = match id {
+            Some(id) if base.is_none() && self.has_scope_key(scope) => {
+                self.has_seal_anchor(id).await?
+            }
             _ => false,
         };
-        let missing = if unknown || anchored {
+        let missing = if unknown || anchor_is_only_proof {
             match (id, self.path_seals(domain)?.last()) {
                 (Some(id), Some(seal)) => {
                     self.replay_has_gaps(scope, id, seal, plan.credential_time)
@@ -396,7 +398,7 @@ impl<A: RowApplication> Inner<A> {
             false
         };
         let needed = unknown
-            || (anchored && missing)
+            || (anchor_is_only_proof && missing)
             || match base {
                 Some(seal) => !path.contains(&seal),
                 None => pruned,

@@ -1,0 +1,351 @@
+use super::*;
+
+struct Pair {
+    lineage: Lineage,
+    _dir: Scratch,
+    keys: [PrivateKey; 2],
+    publisher: Replica,
+    member: Replica,
+}
+
+impl Pair {
+    async fn new() -> Self {
+        let lineage = Lineage::new();
+        let dir = Scratch::new().await;
+        let keys = [PrivateKey::new(), PrivateKey::new()];
+        let publisher = open(&lineage, &dir, "publisher", &keys[0]).await;
+        let member = open(&lineage, &dir, "member", &keys[1]).await;
+        follow_main(&lineage, &publisher).await;
+        sync(&lineage, &publisher, &member, &keys[1]).await;
+        member
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+        let pair = Self {
+            lineage,
+            _dir: dir,
+            keys,
+            publisher,
+            member,
+        };
+        pair.keep_a_window_of(0).await;
+        pair
+    }
+    fn items(&self) -> ResourceScope {
+        self.lineage.scope("items")
+    }
+    async fn pull(&self) {
+        sync(&self.lineage, &self.publisher, &self.member, &self.keys[1]).await;
+    }
+    async fn try_pull(&self) -> Result<(), Error> {
+        let scope = self.items();
+        let credentials = self.lineage.credentials(3, &self.keys[1]);
+        self.publisher
+            .admit_peer(
+                self.keys[1].public_key(),
+                &credentials,
+                self.member.followed_tip().await,
+            )
+            .await?;
+        let mut after = None;
+        loop {
+            let frontier = self.member.frontier(scope).await?;
+            let page = self
+                .publisher
+                .range_page(
+                    self.keys[1].public_key(),
+                    &credentials,
+                    &frontier,
+                    after,
+                    MAX_SECURE_FRAME,
+                )
+                .await?;
+            for status in self.member.receive_all(page.frames).await {
+                status?;
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+    async fn publisher_holds_what_it_sent(&self) {
+        let credentials = self.lineage.credentials(3, &self.keys[0]);
+        self.member
+            .admit_peer(
+                self.keys[0].public_key(),
+                &credentials,
+                self.publisher.followed_tip().await,
+            )
+            .await
+            .unwrap();
+        self.member
+            .acknowledge_frontier(
+                self.keys[0].public_key(),
+                &credentials,
+                &self.publisher.frontier(self.items()).await.unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    async fn limit_member_to(&self, hard_bytes: u64) {
+        self.member
+            .set_retention_limits(crate::RetentionLimits {
+                hard_bytes: usize::try_from(hard_bytes).unwrap(),
+                ..crate::RetentionLimits::default()
+            })
+            .await
+            .unwrap();
+    }
+    async fn half_full(&self) {
+        self.limit_member_to(self.budgeted_bytes().await * 2).await;
+    }
+    async fn budgeted_bytes(&self) -> u64 {
+        self.member.retention_usage().await.unwrap().budgeted_bytes
+    }
+    async fn relieve(&self) -> crate::CompactReport {
+        self.member
+            .relieve_history(self.lineage.domain, self.member.relief_requests().await)
+            .await
+            .unwrap()
+    }
+    async fn keep_a_window_of(&self, window: usize) {
+        self.member
+            .set_retention_policy(
+                self.items(),
+                crate::RetentionPolicy {
+                    copies: 1,
+                    window,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    async fn write_and_seal(&self, prefix: &str) -> Commitment {
+        churn(&self.publisher, RIVAL_CHURN, prefix).await;
+        let sealed = seal(&self.lineage, &self.publisher).await.id().unwrap();
+        self.pull().await;
+        self.member
+            .finalize_path(self.lineage.domain)
+            .await
+            .unwrap();
+        sealed
+    }
+}
+
+fn sole_copies(report: &crate::CompactReport) -> usize {
+    report
+        .blocked
+        .iter()
+        .filter(|(_, block)| matches!(block, PruneBlock::SoleCopy { .. }))
+        .count()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_member_half_full_compacts_at_a_finalized_seal_and_prunes_once_a_peer_holds_the_history()
+{
+    let pair = Pair::new().await;
+    insert(&pair.publisher, "x", "kept").await;
+    let sealed = pair.write_and_seal("c").await;
+
+    let report = pair.relieve().await;
+    assert_eq!(
+        report.compacted, None,
+        "far below its limit a member keeps its history and serves no checkpoint of its own"
+    );
+    assert_eq!(report.pruned, 0);
+
+    pair.half_full().await;
+    let report = pair.relieve().await;
+    assert_eq!(report.compacted, Some(sealed));
+    assert_eq!(
+        report.pruned, 0,
+        "no peer is known to hold the history yet: {report:?}"
+    );
+    assert_eq!(sole_copies(&report), 1, "{report:?}");
+
+    let before = pair.budgeted_bytes().await;
+    pair.publisher_holds_what_it_sent().await;
+    let report = pair.relieve().await;
+    assert!(
+        report.pruned > 0,
+        "a blocked prune retries without a new seal: {report:?}"
+    );
+    assert!(report.blocked.is_empty(), "{report:?}");
+    let relieved = pair.budgeted_bytes().await;
+    assert!(
+        relieved * 2 <= before && relieved > 0,
+        "relief keeps the newest history up to a quarter of the limit: {relieved} of {before}"
+    );
+
+    let report = pair.relieve().await;
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.compacted, Some(sealed));
+    pair.member.audit(pair.items()).await.unwrap();
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_full_member_syncs_again_after_relief_prunes_behind_a_finalized_seal() {
+    let pair = Pair::new().await;
+    insert(&pair.publisher, "x", "kept").await;
+    pair.write_and_seal("c").await;
+    pair.limit_member_to(pair.budgeted_bytes().await).await;
+    insert(&pair.publisher, "y", "after the seal").await;
+    assert!(
+        matches!(pair.try_pull().await, Err(Error::HistoryFull)),
+        "the member is at its limit"
+    );
+    assert!(
+        pair.member
+            .retention_usage()
+            .await
+            .unwrap()
+            .relief_requested
+    );
+
+    pair.publisher_holds_what_it_sent().await;
+    let report = pair.relieve().await;
+    assert!(report.pruned > 0, "{report:?}");
+    assert!(
+        !pair
+            .member
+            .retention_usage()
+            .await
+            .unwrap()
+            .relief_requested
+    );
+    pair.try_pull().await.unwrap();
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+    assert_eq!(
+        titles(&pair.member).await,
+        vec![
+            vec![text("x"), text("kept")],
+            vec![text("y"), text("after the seal")]
+        ]
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relief_compacts_at_the_newest_seal_only_when_an_older_one_frees_too_little() {
+    let pair = Pair::new().await;
+    let older = pair.write_and_seal("a").await;
+    insert(&pair.publisher, "x", "kept").await;
+    let newest = seal(&pair.lineage, &pair.publisher).await.id().unwrap();
+    pair.pull().await;
+    pair.member
+        .finalize_path(pair.lineage.domain)
+        .await
+        .unwrap();
+    pair.publisher_holds_what_it_sent().await;
+    pair.half_full().await;
+    let report = pair.relieve().await;
+    assert!(report.pruned > 0, "{report:?}");
+    assert_eq!(
+        (report.finalized, report.compacted),
+        (Some(newest), Some(older)),
+        "a rival of the newest seal costs the member no rebootstrap"
+    );
+
+    let grown = pair.write_and_seal("c").await;
+    pair.publisher_holds_what_it_sent().await;
+    pair.limit_member_to(pair.budgeted_bytes().await).await;
+    let report = pair.relieve().await;
+    assert_eq!(report.compacted, Some(grown), "{report:?}");
+    pair.member.audit(pair.items()).await.unwrap();
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relief_releases_the_retention_window_only_when_keeping_it_frees_too_little() {
+    let pair = Pair::new().await;
+    pair.write_and_seal("a").await;
+    pair.publisher_holds_what_it_sent().await;
+    pair.half_full().await;
+    let operations = scalar(&pair.member, "SELECT count(*) FROM secure_applied").await;
+    let window = usize::try_from(operations * 3 / 4).unwrap();
+    pair.keep_a_window_of(window).await;
+    pair.relieve().await;
+    let kept = scalar(&pair.member, "SELECT count(*) FROM secure_applied").await;
+    assert_eq!(
+        kept,
+        i64::try_from(window).unwrap(),
+        "the window stays once pruning behind it leaves less than half the limit"
+    );
+
+    pair.half_full().await;
+    let report = pair.relieve().await;
+    assert!(
+        report.pruned > 0,
+        "a window that alone fills half the limit is released: {report:?}"
+    );
+    pair.member.audit(pair.items()).await.unwrap();
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_member_whose_compacted_seal_loses_waits_for_its_rebootstrap_and_then_compacts_again() {
+    let pair = Pair::new().await;
+    let domain = pair.lineage.domain;
+    let scope = pair.items();
+    insert(&pair.publisher, "x", "kept").await;
+    churn(&pair.publisher, RIVAL_CHURN, "c").await;
+    insert(&pair.publisher, "y", "late").await;
+    let sealed = rivalled_seal(&pair.lineage, &pair.publisher).await;
+    pair.pull().await;
+    pair.member.finalize_path(domain).await.unwrap();
+    pair.publisher_holds_what_it_sent().await;
+    pair.half_full().await;
+    let report = pair.relieve().await;
+    assert_eq!(report.compacted, Some(sealed.id().unwrap()));
+    assert!(report.pruned > 0, "{report:?}");
+
+    let (winner, statements) = rival(&pair.lineage, &sealed);
+    pair.publisher
+        .receive_tip_statements(&statements)
+        .await
+        .unwrap();
+    pair.member
+        .receive_tip_statements(&statements)
+        .await
+        .unwrap();
+    let status = pair.member.compaction_status(domain).await.unwrap();
+    assert_eq!(status.rebootstrap, Some(sealed.id().unwrap()));
+
+    let retained = pair.budgeted_bytes().await;
+    let report = pair.relieve().await;
+    assert!(
+        report.waiting.is_some(),
+        "a lost compaction is left to the rebootstrap: {report:?}"
+    );
+    assert_eq!(report.pruned, 0);
+    assert_eq!(pair.budgeted_bytes().await, retained);
+
+    let tags = pair.lineage.scope("tags");
+    pair.member.replay_at_seals(tags, false).await.unwrap();
+    let keep_what_it_holds = true;
+    pair.member
+        .replay_at_seals(scope, keep_what_it_holds)
+        .await
+        .unwrap();
+    pair.pull().await;
+    pair.member.restored(scope).await.unwrap();
+    assert!(pair.member.finish_seal_rebootstrap(domain).await.unwrap());
+    assert_eq!(
+        pair.member
+            .compaction_status(domain)
+            .await
+            .unwrap()
+            .rebootstrap,
+        None
+    );
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+
+    pair.member.finalize_path(domain).await.unwrap();
+    pair.half_full().await;
+    let report = pair.relieve().await;
+    assert_eq!(report.waiting, None, "{report:?}");
+    assert_eq!(report.compacted, Some(winner.id().unwrap()));
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+}

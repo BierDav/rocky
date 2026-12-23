@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 pub enum RoutineSealing {
     /// Seals once this many replayed transactions wait unsealed, or once retained history reaches a
     /// quarter of its hard limit; each live-linked admin with a lower node key adds 32 transactions.
+    /// At half the limit the live-linked admin with the lowest node key also seals during a sync.
     After(NonZeroU64),
     /// Never seals routinely, so the application must call `Database::seal` regularly or members
     /// cannot compact; Rocky still seals to relieve the database's only device, for writes from an

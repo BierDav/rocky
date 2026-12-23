@@ -910,9 +910,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let late = || -> Result<bool, Error> {
                     let operation = frame.operation_ref()?;
                     Ok(operation.header.extensions.tip != inner.workspace.tip
-                        && inner.row_payload(frame).is_ok_and(|payload| {
-                            payload.intent().is_some() || payload.is_record()
-                        }))
+                        && inner
+                            .row_payload(frame)
+                            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
                 };
                 match inner.frame_reach(frame)? {
                     tips::FrameReach::Held => {}

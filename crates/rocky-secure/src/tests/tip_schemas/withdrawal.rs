@@ -374,14 +374,10 @@ async fn insert_handled(replica: &Replica, handle: Commitment, key: &str) -> Res
     Ok(())
 }
 async fn outcomes(replica: &Replica) -> i64 {
-    let counted = stored(
-        replica,
-        "SELECT (SELECT COUNT(*) FROM secure_outcomes)+(SELECT COUNT(DISTINCT txn) FROM secure_outcome_members)",
-    )
-    .await;
+    let counted = stored(replica, "SELECT COUNT(*) FROM secure_outcomes").await;
     match counted.as_slice() {
         [row] => match row.as_slice() {
-            [SqlValue::Integer(count)] => *count / 2,
+            [SqlValue::Integer(count)] => *count,
             other => panic!("outcome count {other:?}"),
         },
         other => panic!("outcome count {other:?}"),

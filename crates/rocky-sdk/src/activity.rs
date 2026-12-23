@@ -103,9 +103,6 @@ pub enum ActivityKind {
     MemberSealFailed {
         error: String,
     },
-    ReplayedAwaitingOutcomes {
-        transactions: usize,
-    },
     RoutineSealFailed {
         error: String,
     },
@@ -281,23 +278,24 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn started(scopes: usize) -> ActivityKind {
+        ActivityKind::BootstrapStarted {
+            peer: PublicKey::from_bytes(&[0; 32]).unwrap(),
+            scopes,
+        }
+    }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn pages_are_ordered_bounded_and_resume_after_the_token() {
         let activity = Activity::new();
-        for transactions in 0..(KEPT + 10) {
-            activity.record(ActivityKind::ReplayedAwaitingOutcomes { transactions });
+        for scopes in 0..(KEPT + 10) {
+            activity.record(started(scopes));
         }
         let first = activity.after(0);
         assert_eq!(first.events.len(), PAGE);
-        assert_eq!(
-            first.events[0].detail,
-            ActivityKind::ReplayedAwaitingOutcomes { transactions: 10 }
-        );
+        assert_eq!(first.events[0].detail, started(10));
         assert_eq!(
             activity.after(first.token).events[0].detail,
-            ActivityKind::ReplayedAwaitingOutcomes {
-                transactions: 10 + PAGE
-            }
+            started(10 + PAGE)
         );
         let (_, mut closing) = watch::channel(false);
         let last = (KEPT + 10) as u64;
@@ -310,9 +308,9 @@ mod tests {
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_repeated_event_is_kept_once() {
         let activity = Activity::new();
-        activity.record_changed(ActivityKind::ReplayedAwaitingOutcomes { transactions: 2 });
-        activity.record_changed(ActivityKind::ReplayedAwaitingOutcomes { transactions: 2 });
-        activity.record_changed(ActivityKind::ReplayedAwaitingOutcomes { transactions: 1 });
+        activity.record_changed(started(2));
+        activity.record_changed(started(2));
+        activity.record_changed(started(1));
         assert_eq!(activity.after(0).events.len(), 2);
     }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

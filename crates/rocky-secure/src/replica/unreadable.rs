@@ -15,7 +15,7 @@ const SCOPE_RECORDS: [&str; 7] = [
     "secure_rebuild_scopes",
 ];
 
-const UNSCOPED_RECORDS: [&str; 7] = [
+const UNSCOPED_RECORDS: [&str; 6] = [
     "secure_held",
     "secure_held_resolved",
     "secure_outcomes",

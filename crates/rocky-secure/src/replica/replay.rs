@@ -64,6 +64,7 @@ pub(super) struct Replayed {
     written: Vec<Written>,
 }
 
+#[derive(Clone)]
 pub(super) struct Dropped {
     pub(super) reason: DropReason,
     pub(super) violated: Option<String>,
@@ -78,6 +79,26 @@ impl From<DropReason> for Dropped {
 }
 
 pub(super) type Order = (i64, Stamp);
+pub(super) type StatedOutcomes = BTreeMap<Commitment, Option<Dropped>>;
+
+#[derive(Clone, Copy)]
+struct Rules<'a> {
+    stated: Option<&'a StatedOutcomes>,
+    hints_from_era: i64,
+    publishes: bool,
+}
+
+impl Rules<'_> {
+    const ARRIVAL: Self = Self {
+        stated: None,
+        hints_from_era: i64::MIN,
+        publishes: true,
+    };
+    const UNPUBLISHED: Self = Self {
+        publishes: false,
+        ..Self::ARRIVAL
+    };
+}
 
 struct Redo {
     transaction: Commitment,
@@ -526,7 +547,7 @@ struct SetAside<'a> {
 fn set_aside_name(name: &str) -> String {
     format!("secure_rebuild_{name}")
 }
-fn reason_named(name: &str) -> Result<DropReason, Error> {
+pub(super) fn reason_named(name: &str) -> Result<DropReason, Error> {
     Ok(match name {
         "constraint" => DropReason::Constraint,
         "admission" => DropReason::Admission,
@@ -538,7 +559,7 @@ fn reason_named(name: &str) -> Result<DropReason, Error> {
 }
 
 impl<A: RowApplication> Inner<A> {
-    async fn linked_scopes(&self, scope: i64) -> Result<Vec<i64>, Error> {
+    pub(super) async fn linked_scopes(&self, scope: i64) -> Result<Vec<i64>, Error> {
         self.linked_scopes_of(self.scope_of_id(scope).await?).await
     }
     async fn scope_of_id(&self, id: i64) -> Result<ResourceScope, Error> {
@@ -1254,13 +1275,14 @@ impl<A: RowApplication> Inner<A> {
         &self,
         cuts: &[(i64, i64)],
         era: i64,
+        stated: &StatedOutcomes,
         time: u64,
     ) -> Result<(), Error> {
         let SealOrder {
             starts,
             moved,
             covered,
-        } = self.seal_order(cuts, &BTreeSet::new(), era).await?;
+        } = self.seal_order(cuts, &BTreeSet::new(), era, stated).await?;
         if starts.is_empty() {
             return Ok(());
         }
@@ -1274,7 +1296,12 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
-            Box::pin(self.redo(redo, time)).await?;
+            let rules = Rules {
+                stated: Some(stated),
+                hints_from_era: era,
+                publishes: false,
+            };
+            Box::pin(self.redo_recorded(redo, time, None, rules)).await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1285,8 +1312,9 @@ impl<A: RowApplication> Inner<A> {
         cuts: &[(i64, i64)],
         left_out: &BTreeSet<Hash>,
         era: i64,
+        stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
-        let order = self.seal_order(cuts, left_out, era).await?;
+        let order = self.seal_order(cuts, left_out, era, stated).await?;
         for (hash, ..) in self.rewinding(order.starts).await?.values() {
             if let Some(frame) = self.frame(*hash).await? {
                 let extension = &frame.operation_ref()?.header.extensions;
@@ -1306,6 +1334,7 @@ impl<A: RowApplication> Inner<A> {
         cuts: &[(i64, i64)],
         left_out: &BTreeSet<Hash>,
         era: i64,
+        stated: &StatedOutcomes,
     ) -> Result<SealOrder, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
         let mut starts = Vec::new();
@@ -1368,6 +1397,12 @@ impl<A: RowApplication> Inner<A> {
                 moved.insert(hash);
             }
         }
+        for (scope, order) in self.replayed_against_statement(cuts, stated).await? {
+            match starts.iter_mut().find(|(known, _)| *known == scope) {
+                Some((_, start)) => *start = order.min(start.clone()),
+                None => starts.push((scope, order)),
+            }
+        }
         Ok(SealOrder {
             starts,
             moved,
@@ -1375,8 +1410,42 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
+    async fn replayed_against_statement(
+        &self,
+        cuts: &[(i64, i64)],
+        stated: &StatedOutcomes,
+    ) -> Result<Vec<(i64, Order)>, Error> {
+        let mut differing = Vec::new();
+        for (transaction, outcome) in stated {
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT era,clock,author,sequence,dropped,scope FROM secure_replayed WHERE txn=? AND sealed=0",
+                        [transaction.to_vec()],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let [.., dropped, SqlValue::Integer(scope)] = row.as_slice() else {
+                    return Err(Error::Corrupt("replayed member".into()));
+                };
+                let recorded = match dropped {
+                    SqlValue::Text(reason) => Some(reason_named(reason)?),
+                    _ => None,
+                };
+                if recorded != outcome.as_ref().map(|dropped| dropped.reason)
+                    && cuts.iter().any(|(cut, _)| cut == scope)
+                {
+                    differing.push((*scope, order_of(&row)?));
+                }
+            }
+        }
+        Ok(differing)
+    }
+
     pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
-        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2) AND (members=1 OR members=(SELECT COUNT(*) FROM secure_outcome_members m WHERE m.txn=secure_replayed.txn))";
+        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
             for row in collect_rows(
                 self.conn
@@ -1527,10 +1596,24 @@ impl<A: RowApplication> Inner<A> {
         intents: &'a [Replaying<'a>],
         era: Option<i64>,
         time: u64,
-        publish_outcomes: bool,
+        rules: Rules<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
-            if members > 1 {
+            let stated = rules.stated.and_then(|stated| stated.get(&transaction));
+            if let Some(Some(dropped)) = stated {
+                for (frame, .., member) in intents {
+                    self.record_replayed(
+                        frame,
+                        (transaction, *member, members),
+                        Some(dropped),
+                        &[],
+                        era,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+            if members > 1 && stated.is_none() {
                 let held: Vec<u16> = intents.iter().map(|(.., member)| *member).collect();
                 let removed = match intents.first() {
                     Some((frame, ..)) => self.names_removed_table(frame)?,
@@ -1538,7 +1621,10 @@ impl<A: RowApplication> Inner<A> {
                 };
                 let remote = match removed {
                     true => Some(DropReason::Schema),
-                    false => self.remote_drop(transaction, &held).await?,
+                    false if era.is_none_or(|era| era >= rules.hints_from_era) => {
+                        self.remote_drop(transaction, &held).await?
+                    }
+                    false => None,
                 };
                 if let Some(reason) = remote {
                     for (frame, .., member) in intents {
@@ -1615,7 +1701,7 @@ impl<A: RowApplication> Inner<A> {
                     self.touch(&table.sql_name);
                 }
             }
-            if members > 1 && publish_outcomes {
+            if members > 1 && rules.publishes {
                 let mut others = Vec::new();
                 for record in collect_rows(
                     self.conn
@@ -1719,7 +1805,7 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let Some(own) = own else {
-                Box::pin(self.replay_transaction(transaction, intents, era, time, true)).await?;
+                Box::pin(self.replay_transaction(transaction, intents, era, time, Rules::ARRIVAL)).await?;
                 Box::pin(self.redo(redo, time)).await?;
                 return self.withhold_and_mark_rederive().await;
             };
@@ -1768,7 +1854,7 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
-            Box::pin(self.replay_transaction(transaction, &joined, era, time, true)).await?;
+            Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL)).await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -1847,14 +1933,14 @@ impl<A: RowApplication> Inner<A> {
         redo: Vec<Redo>,
         time: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + '_>> {
-        Box::pin(async move { self.redo_recorded(redo, time, None, true).await })
+        Box::pin(async move { self.redo_recorded(redo, time, None, Rules::ARRIVAL).await })
     }
     async fn redo_recorded(
         &self,
         redo: Vec<Redo>,
         time: u64,
         recorded: Option<&BTreeMap<Hash, bool>>,
-        publish_outcomes: bool,
+        rules: Rules<'_>,
     ) -> Result<(), Error> {
         for (index, redo) in redo.into_iter().enumerate() {
             #[cfg(any(test, feature = "qualification"))]
@@ -1915,7 +2001,7 @@ impl<A: RowApplication> Inner<A> {
                     (*frame, *intent, grants.as_deref().unwrap_or(&[]), *member)
                 })
                 .collect();
-            Box::pin(self.replay_transaction(transaction, &intents, era, time, publish_outcomes))
+            Box::pin(self.replay_transaction(transaction, &intents, era, time, rules))
                 .await?;
         }
         Ok(())

@@ -340,7 +340,6 @@ impl<A: RowApplication> Inner<A> {
         for (scope, id) in scopes {
             if self.replayed_scope(*scope)
                 && self.has_scope_key(*scope)
-                && !self.leaves_open(*id, depth).await?
             {
                 decided.push((*scope, *id));
             }

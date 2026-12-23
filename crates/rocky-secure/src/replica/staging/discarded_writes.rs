@@ -17,7 +17,6 @@ pub(in crate::replica) const FRAME_RECORDS: [&str; 12] = [
 
 const OUTCOME_RECORDS: [&str; 3] = [
     "secure_outcomes",
-    "secure_outcome_members",
     "secure_outcome_divergence",
 ];
 

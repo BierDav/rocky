@@ -675,7 +675,7 @@ impl<A: RowApplication> Inner<A> {
             }
             self.conn.execute("SAVEPOINT pending", ()).await?;
             let materialized = match &payload {
-                Ok(payload) if payload.outcome().is_some() => Ok((Vec::new(), Default::default())),
+                Ok(payload) if payload.is_record() => Ok((Vec::new(), Default::default())),
                 Ok(payload) => {
                     self.materialize(frame, payload.writes(), &grants, Some(payload))
                         .await
@@ -690,6 +690,9 @@ impl<A: RowApplication> Inner<A> {
                         {
                             self.reject(operation.hash).await?;
                             return Ok(Outcome::Rejected(divergence));
+                        }
+                        if let Some(record) = payload.as_ref().ok().and_then(RowPayload::verdicts) {
+                            self.keep_verdicts(frame, record).await?;
                         }
                         self.record_key(key).await?;
                         self.write_materialized(frame, rows, admission, payload.as_ref().ok())

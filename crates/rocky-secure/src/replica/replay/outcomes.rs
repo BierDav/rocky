@@ -268,6 +268,7 @@ impl<A: RowApplication> Inner<A> {
                 && self.ensure_tip_writable(scope.domain).is_ok()
                 && self.holds(scope).await?
                 && !self.own_pending(scope, node).await?
+                && !self.catches_up_own_log(scope, node).await?
             {
                 logs.push((scope, id));
             }

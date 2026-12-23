@@ -373,17 +373,11 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    pub(super) async fn admit_lane(
+    async fn lanes_blocking(
         &self,
         scope: ResourceScope,
         author: PublicKey,
-    ) -> Result<(), Error> {
-        if self.lanes().ready.contains(&author) {
-            return self.take_lane(scope, author).await;
-        }
-        if let Some(superseded) = self.retired(author).await? {
-            return Err(Error::Application(Box::new(superseded)));
-        }
+    ) -> Result<Vec<Blocker>, Error> {
         let mut blockers = Vec::new();
         if self.awaiting_frontiers().await?.contains(&scope) {
             blockers.push(lane_blocker(
@@ -410,6 +404,33 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
+        Ok(blockers)
+    }
+    pub(super) async fn catches_up_own_log(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<bool, Error> {
+        if let Some(guard) = self.restoration_guard(scope).await?
+            && !self.restoration_complete(scope, guard).await?
+        {
+            return Ok(true);
+        }
+        Ok(!self.lanes().ready.contains(&author)
+            && !self.lanes_blocking(scope, author).await?.is_empty())
+    }
+    pub(super) async fn admit_lane(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<(), Error> {
+        if self.lanes().ready.contains(&author) {
+            return self.take_lane(scope, author).await;
+        }
+        if let Some(superseded) = self.retired(author).await? {
+            return Err(Error::Application(Box::new(superseded)));
+        }
+        let blockers = self.lanes_blocking(scope, author).await?;
         blockers::refuse(blockers)?;
         if !self.unconfirmed().await? {
             self.lanes().ready.insert(author);

@@ -54,12 +54,16 @@ impl<const N: usize> Devices<N> {
         }
         next
     }
-    async fn import_base(&self, source: usize, target: usize) {
+    async fn list_bases(&self, source: usize, target: usize) {
         let sealer = &self.replicas[source];
         sealer.compact(self.lineage.domain, 0).await.unwrap();
         compaction::list_checkpoints(&self.lineage, sealer).await;
         let listed = sealer.tip_statements(None, 32).await.unwrap();
         self.finalize(target, &listed).await;
+    }
+    async fn import_base(&self, source: usize, target: usize) {
+        self.list_bases(source, target).await;
+        let sealer = &self.replicas[source];
         for table in ["items", "tags"] {
             compaction::import_checkpoint(
                 &self.lineage,
@@ -322,6 +326,41 @@ impl RestoredBehindALeftOutEdit {
         self.devices.finalize(Self::SEALER, &[]).await;
         self.devices.finalize(Self::RESTORED, &[]).await;
     }
+    async fn restored_loses_the_items_key(&mut self) -> crate::KeyMaterial {
+        let lineage = &self.devices.lineage;
+        let items = lineage.scope("items");
+        let mut config = lineage.config(3, &self.devices.keys[Self::RESTORED]);
+        let key = config
+            .keys
+            .iter()
+            .find(|key| key.scope == items)
+            .cloned()
+            .unwrap();
+        config.keys.retain(|key| key.scope != items);
+        drop(self.devices.replicas.remove(Self::RESTORED));
+        let keyless = lineage
+            .open_with(
+                &self.devices.dir.path().join("d3.db"),
+                config,
+                3,
+                Some(lineage.projection(3)),
+            )
+            .await
+            .unwrap();
+        self.devices.replicas.insert(Self::RESTORED, keyless);
+        key
+    }
+    async fn restored_learns_the_editor_is_revoked(&self) {
+        self.devices.replicas[Self::RESTORED]
+            .learn_revocations(&compaction::revoked_signers::node_revocation(
+                &self.devices.lineage,
+                &self.devices.keys[Self::EDITS],
+                rocky_credentials::RevocationMode::Lost,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+    }
     async fn restored_waits_for(&self) -> Option<String> {
         self.devices.replicas[Self::RESTORED]
             .compaction_status(self.devices.lineage.domain)
@@ -500,18 +539,8 @@ async fn an_edit_received_with_its_insert_applies_in_any_order_of_its_heads() {
 async fn a_left_out_write_whose_author_was_revoked_here_waits_for_a_listed_checkpoint() {
     type Case = RestoredBehindALeftOutEdit;
     let case = Case::new().await;
-    let lineage = &case.devices.lineage;
-    let restored = &case.devices.replicas[Case::RESTORED];
     case.devices.send(Case::EDITS, Case::RESTORED).await;
-    restored
-        .learn_revocations(&compaction::revoked_signers::node_revocation(
-            lineage,
-            &case.devices.keys[Case::EDITS],
-            rocky_credentials::RevocationMode::Lost,
-            Vec::new(),
-        ))
-        .await
-        .unwrap();
+    case.restored_learns_the_editor_is_revoked().await;
     case.devices.send(Case::INSERTS, Case::RESTORED).await;
     case.seal_everything().await;
     assert_eq!(
@@ -584,28 +613,181 @@ async fn a_write_after_a_seal_builds_on_what_that_seal_left_out() {
 async fn a_device_without_the_key_of_a_left_out_write_does_not_hold_the_seal_back() {
     type Case = RestoredBehindALeftOutEdit;
     let mut case = Case::new().await;
-    let restored = case.devices.replicas.remove(Case::RESTORED);
-    drop(restored);
-    let lineage = &case.devices.lineage;
-    let mut config = lineage.config(3, &case.devices.keys[Case::RESTORED]);
-    config
-        .keys
-        .retain(|key| key.scope != lineage.scope("items"));
-    let keyless = lineage
-        .open_with(
-            &case.devices.dir.path().join("d3.db"),
-            config,
-            3,
-            Some(lineage.projection(3)),
-        )
-        .await
-        .unwrap();
-    case.devices.replicas.insert(Case::RESTORED, keyless);
+    case.restored_loses_the_items_key().await;
     for author in [Case::EDITS, Case::INSERTS] {
         case.devices.send(author, Case::RESTORED).await;
     }
     case.seal_everything().await;
     assert_eq!(case.restored_waits_for().await, None);
+}
+
+#[tokio::test]
+async fn a_refused_left_out_write_found_after_its_key_returns_is_replaced_from_a_listed_checkpoint()
+{
+    type Case = RestoredBehindALeftOutEdit;
+    let mut case = Case::new().await;
+    let key = case.restored_loses_the_items_key().await;
+    for author in [Case::EDITS, Case::INSERTS] {
+        case.devices.send(author, Case::RESTORED).await;
+    }
+    case.seal_everything().await;
+    case.restored_learns_the_editor_is_revoked().await;
+    let devices = &case.devices;
+    let lineage = &devices.lineage;
+    let items = lineage.scope("items");
+    let restored = &devices.replicas[Case::RESTORED];
+    restored.install_key(key).await.unwrap();
+    restored.recover_locally().await.unwrap();
+    devices.finalize(Case::RESTORED, &[]).await;
+    assert_eq!(
+        case.restored_waits_for().await.as_deref(),
+        Some(crate::replica::LEFT_OUT_OF_BASE)
+    );
+    assert!(
+        restored
+            .listed_replacements(items)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the checkpoint already imported cannot clear the wait"
+    );
+    devices.list_bases(Case::SEALER, Case::RESTORED).await;
+    assert_eq!(restored.listed_replacements(items).await.unwrap().len(), 1);
+    let end = |device: usize| {
+        let key = &devices.keys[device];
+        (
+            &devices.replicas[device],
+            key.clone(),
+            lineage.credentials(3, key),
+        )
+    };
+    let (mut client, server) =
+        crate::network::link::testing::sessions(end(Case::RESTORED), end(Case::SEALER))
+            .await
+            .unwrap();
+    tokio::join!(
+        async {
+            assert!(client.replace_with_listed(restored, items).await.unwrap());
+            client.close().await.unwrap();
+        },
+        compaction::pruned_peers::serve(server, &devices.replicas[Case::SEALER])
+    );
+    devices.finalize(Case::RESTORED, &[]).await;
+    assert_eq!(case.restored_waits_for().await, None);
+    assert_eq!(
+        devices.titles(Case::SEALER).await,
+        devices.titles(Case::RESTORED).await
+    );
+}
+
+#[tokio::test]
+async fn a_write_names_the_uncovered_head_it_builds_on_before_the_newer_covered_ones() {
+    let (sealer, inserts, edits) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "from b").await;
+    let uncovered = frames_by(
+        &devices.lineage,
+        (&devices.replicas[inserts], &devices.keys[inserts]),
+        (&devices.replicas[edits], &devices.keys[edits]),
+    )
+    .await;
+    let insert_hash = uncovered[0].operation_ref().unwrap().hash;
+    devices.send(inserts, edits).await;
+    crowd_out_older_heads(
+        &devices.lineage,
+        &devices.replicas[sealer],
+        &devices.keys[sealer],
+        crate::wire::MAX_PREVIOUS,
+    )
+    .await;
+    let newer = frames_of(
+        &devices.lineage,
+        &devices.replicas[sealer],
+        (&devices.replicas[edits], &devices.keys[edits]),
+    )
+    .await;
+    for status in devices.replicas[edits].receive_all(newer).await {
+        status.unwrap();
+    }
+    assert_eq!(
+        compaction::scalar(
+            &devices.replicas[edits],
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        0
+    );
+    let tip = devices.replicas[sealer].followed_tip().await;
+    devices.publish(tip, devices.frontier(sealer).await).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited by c' WHERE key='shared'",
+    )
+    .await;
+    let edit = frames_by(
+        &devices.lineage,
+        (&devices.replicas[edits], &devices.keys[edits]),
+        (&devices.replicas[sealer], &devices.keys[sealer]),
+    )
+    .await;
+    assert!(
+        edit[0]
+            .operation_ref()
+            .unwrap()
+            .header
+            .previous
+            .contains(&insert_hash)
+    );
+    assert_eq!(
+        devices.send(edits, sealer).await,
+        vec![ReceiveStatus::PendingDependencies],
+        "the edit waits for the insert it changes"
+    );
+}
+
+#[tokio::test]
+async fn an_imported_base_does_not_seal_the_outcome_of_an_edit_it_leaves_out() {
+    type Case = RestoredBehindALeftOutEdit;
+    let case = Case::new().await;
+    let items = case.devices.lineage.scope("items");
+    let base = case.devices.replicas[Case::RESTORED]
+        .base_for_test(items)
+        .await
+        .unwrap();
+    let editor = writer_of(&case.devices.keys[Case::EDITS]);
+    let inner = case.devices.replicas[Case::EDITS]
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    let own_edit = format!(
+        "author=x'{}'",
+        p2panda_core::Hash::from_bytes(*editor.as_bytes()).to_hex()
+    );
+    inner
+        .conn
+        .execute(
+            format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE {own_edit}"),
+            (),
+        )
+        .await
+        .unwrap();
+    let kept = async |columns: &str| {
+        crate::storage::rows(
+            &inner.conn,
+            &format!("SELECT {columns} FROM secure_kept_outcomes WHERE {own_edit}"),
+        )
+        .await
+        .unwrap()
+    };
+    let [scope] = kept("scope").await.try_into().unwrap();
+    let [SqlValue::Integer(id)] = scope[..] else {
+        panic!("one scope id");
+    };
+    inner.cover_kept(items, id, &base).await.unwrap();
+    assert_eq!(
+        kept("sealed,based").await,
+        vec![vec![SqlValue::Integer(0), SqlValue::Integer(0)]]
+    );
 }
 
 #[tokio::test]

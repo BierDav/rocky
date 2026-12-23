@@ -999,10 +999,7 @@ impl<A: RowApplication> Inner<A> {
             .filter(|mark| {
                 frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
-                }) && !base.left_out.iter().any(|log| {
-                    crate::writer::writer(&log.author) == mark.author
-                        && log.first_write <= mark.sequence
-                })
+                }) && !base.leaves_out(mark.author, mark.sequence)
             })
             .copied()
             .collect();

@@ -4,12 +4,62 @@ use checkpoint::LeftOutLog;
 pub(crate) const LEFT_OUT_OF_BASE: &str =
     "a seal waits for writes that the seal of the imported checkpoint left out";
 
+#[derive(Clone, Default)]
+pub(super) struct LeftOutLogs(BTreeMap<[u8; 32], LeftOutLog>);
+
+impl LeftOutLogs {
+    pub(super) fn add(&mut self, author: PublicKey, log_sequence: u64, author_sequence: u64) {
+        self.0
+            .entry(*author.as_bytes())
+            .and_modify(|log| {
+                log.through = log.through.max(log_sequence);
+                log.first_write = log.first_write.min(author_sequence);
+            })
+            .or_insert(LeftOutLog {
+                author,
+                through: log_sequence,
+                first_write: author_sequence,
+            });
+    }
+}
+
+pub(super) struct SealCoverage<'a> {
+    graph: &'a rocky_credentials::TipGraph,
+    seal: &'a SignedSeal,
+    paths: BTreeMap<TipId, tips::FramePath>,
+}
+
+impl<'a> SealCoverage<'a> {
+    pub(super) fn new(graph: &'a rocky_credentials::TipGraph, seal: &'a SignedSeal) -> Self {
+        Self {
+            graph,
+            seal,
+            paths: BTreeMap::new(),
+        }
+    }
+    pub(super) fn covers<A: RowApplication>(
+        &mut self,
+        tip: TipId,
+        author: WriterId,
+        sequence: u64,
+    ) -> Result<bool, Error> {
+        let path = match self.paths.entry(tip) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(Inner::<A>::sealed_frame_path(self.graph, tip, self.seal)?)
+            }
+        };
+        path.admits(author, sequence)
+    }
+}
+
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn left_out_logs(
         &self,
         id: i64,
         seal: &SignedSeal,
         through: i64,
+        history: Option<&history_transition::PreparedHistory>,
     ) -> Result<Vec<LeftOutLog>, Error> {
         let corrupt = || Error::Corrupt("left out position".into());
         let own_seal = Some(seal.id().map_err(credential)?);
@@ -18,18 +68,25 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(base.left_out);
         }
-        let graph = self.graph_for(seal.statement.scope)?;
-        let mut logs = BTreeMap::<[u8; 32], LeftOutLog>::new();
-        for row in collect_rows(
+        let (mut logs, after) = history.map_or_else(
+            || (LeftOutLogs::default(), through),
+            |history| (history.left_out.clone(), history.last.max(through)),
+        );
+        let mut coverage = SealCoverage::new(self.graph_for(seal.statement.scope)?, seal);
+        let positions = collect_rows(
             self.conn
                 .query(
                     "SELECT p.signer,p.tip,p.author,p.sequence,p.log_sequence FROM secure_applied a JOIN secure_position_sources p ON p.hash=a.hash AND p.kind=0 WHERE a.scope=? AND a.position>?",
-                    [id, through],
+                    [id, after],
                 )
                 .await?,
         )
-        .await?
-        {
+        .await?;
+        #[cfg(any(test, feature = "qualification"))]
+        self.flusher
+            .measurements
+            .work(lock::WorkUnit::LeftOutPosition, positions.len() as u64);
+        for row in positions {
             let [
                 SqlValue::Blob(signer),
                 SqlValue::Blob(tip),
@@ -42,29 +99,30 @@ impl<A: RowApplication> Inner<A> {
             };
             let writer = stored_writer(author)?;
             let sequence = u64::try_from(*sequence).map_err(|_| corrupt())?;
-            let log_sequence = u64::try_from(*log_sequence).map_err(|_| corrupt())?;
-            if !Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
-                .admits(writer, sequence)?
-            {
-                continue;
-            }
-            let signer = checkpoint::row_of(signer)?;
-            match logs.entry(signer) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(LeftOutLog {
-                        author: PublicKey::from_bytes(&signer).map_err(|_| corrupt())?,
-                        through: log_sequence,
-                        first_write: sequence,
-                    });
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let log = entry.get_mut();
-                    log.through = log.through.max(log_sequence);
-                    log.first_write = log.first_write.min(sequence);
-                }
+            if coverage.covers::<A>(TipId(checkpoint::row_of(tip)?), writer, sequence)? {
+                let signer =
+                    PublicKey::from_bytes(&checkpoint::row_of(signer)?).map_err(|_| corrupt())?;
+                logs.add(
+                    signer,
+                    u64::try_from(*log_sequence).map_err(|_| corrupt())?,
+                    sequence,
+                );
             }
         }
-        Ok(logs.into_values().collect())
+        Ok(logs.0.into_values().collect())
+    }
+    pub(super) async fn first_seal_past_missing_left_out(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<Option<usize>, Error> {
+        if !self.misses_left_out(scope, id).await? {
+            return Ok(None);
+        }
+        let Some(base) = self.base_seal(id).await? else {
+            return Ok(None);
+        };
+        Ok(self.path_index(scope.domain, base)?.map(|base| base + 1))
     }
     async fn base_statement(
         &self,

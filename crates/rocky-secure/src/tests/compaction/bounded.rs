@@ -106,6 +106,9 @@ async fn base_metadata_preparation_is_bounded_per_acquisition() {
     populate(&replica, Replica::BASE_TRANSITION_ROWS * 2 + 3).await;
     seal(&lineage, &replica).await;
     replica.finalize_path(lineage.domain).await.unwrap();
+    for index in 0..=Replica::BASE_TRANSITION_ROWS {
+        insert(&replica, &format!("after the seal {index}"), "unsealed").await;
+    }
     let measurements = replica.lock_measurements();
     measurements.start();
     replica.compact(lineage.domain, 0).await.unwrap();
@@ -125,6 +128,7 @@ async fn base_metadata_preparation_is_bounded_per_acquisition() {
                     | "transition_identity_record"
                     | "transition_ledger_record"
                     | "transition_outcome_record"
+                    | "left_out_position"
             ) {
                 assert!(
                     samples

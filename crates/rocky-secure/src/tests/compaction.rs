@@ -1295,7 +1295,7 @@ mod open_members;
 mod own;
 mod own_frames;
 mod partial_reads;
-mod pruned_peers;
+pub(super) mod pruned_peers;
 mod readiness;
 mod receipts;
 mod relief;

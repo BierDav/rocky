@@ -341,6 +341,11 @@ impl CheckpointStatement {
     pub fn no_frames(&self) -> bool {
         self.state == CheckpointState::NoFrames
     }
+    pub(crate) fn leaves_out(&self, author: rocky_core::WriterId, author_sequence: u64) -> bool {
+        self.left_out.iter().any(|log| {
+            crate::writer::writer(&log.author) == author && log.first_write <= author_sequence
+        })
+    }
     fn canonical_no_frames(&self) -> Result<bool, Error> {
         let empty = Sets::new();
         Ok(self.seal.is_some()

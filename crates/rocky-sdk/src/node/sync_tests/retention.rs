@@ -221,6 +221,24 @@ async fn a_write_at_the_history_limit_waits_only_while_a_sync_could_shrink_it()
             }
             only.sync_state.send_replace(SyncActivityState::Idle);
             waiting.await?;
+
+            only.sync_state.send_replace(SyncActivityState::Syncing);
+            let waiting = only.yield_to_history_relief();
+            tokio::pin!(waiting);
+            assert!(
+                futures_util::poll!(&mut waiting).is_pending(),
+                "a history at its limit pauses the write"
+            );
+            cap_history(&only, |written| written * 2).await?;
+            tokio::time::pause();
+            let shrunk = tokio::time::Instant::now();
+            waiting.await?;
+            assert!(
+                shrunk.elapsed() < crate::TRANSACTION_TIMEOUT / 2,
+                "a write resumes once the history shrinks, though the sync goes on"
+            );
+            tokio::time::resume();
+            only.sync_state.send_replace(SyncActivityState::Idle);
             only.detach().await;
             Ok(())
         })

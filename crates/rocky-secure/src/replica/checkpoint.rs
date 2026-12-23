@@ -2022,7 +2022,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         })
     }
     pub async fn retention_usage(&self) -> Result<RetentionUsage, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = self.inner.lock(crate::replica::Class::Interactive).await;
         Ok(RetentionUsage {
             budgeted_bytes: inner.budgeted_bytes().await?,
             hard_bytes: inner.limits.hard_bytes as u64,

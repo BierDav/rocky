@@ -1,6 +1,7 @@
 use super::*;
 
 const LONGEST_PAUSE: Duration = crate::TRANSACTION_TIMEOUT;
+const USAGE_RECHECK: Duration = Duration::from_millis(50);
 
 fn pause_before_write(usage: rocky_secure::RetentionUsage) -> Duration {
     let unpaced = usage.hard_bytes / 4 * 3;
@@ -12,10 +13,8 @@ fn pause_before_write(usage: rocky_secure::RetentionUsage) -> Duration {
 impl Node {
     pub(crate) async fn yield_to_history_relief(&self) -> Result<(), Failure> {
         let mut activity = self.sync_state.subscribe();
-        let mut revisions = self.replica.observe_revision();
         let started = rocky_platform::time::Instant::now();
         while *activity.borrow_and_update() != SyncActivityState::Idle {
-            revisions.borrow_and_update();
             let pause = pause_before_write(self.replica.retention_usage().await?);
             let Some(left) = pause
                 .checked_sub(started.elapsed())
@@ -25,8 +24,7 @@ impl Node {
             };
             tokio::select! {
                 changed = activity.changed() => if changed.is_err() { break },
-                changed = revisions.changed() => if changed.is_err() { break },
-                () = rocky_platform::time::sleep(left) => break,
+                () = rocky_platform::time::sleep(left.min(USAGE_RECHECK)) => {}
             }
         }
         Ok(())

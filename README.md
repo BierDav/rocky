@@ -689,7 +689,11 @@ already finalized and prunes the oldest operations that seal covers and another
 device holds, until a quarter of the limit remains. It first spares the newest
 seal, which a rival may still replace, and the last 256 operations of each
 table or partition; it gives those up only when sparing them leaves the history
-at or above half. A member seals nothing itself, so relief needs an admin that
+at or above half. An admin that was offline can still bring an older seal that wins
+over one the other devices already pruned behind. Writes only the losing seal
+covered are then lost, and their author's table stays blocked by a
+`RestorationGuard`, so let every admin device sync before the others write half
+their limit. A member seals nothing itself, so relief needs an admin that
 seals and a sync that brings the seal and reports what the peers hold. An admin
 that seals routinely also seals for relief, even while a long sync runs. A
 member offline for longer than its limit lasts fails its writes until it syncs

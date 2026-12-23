@@ -100,9 +100,14 @@ impl Rules<'_> {
     };
 }
 
+struct RedoMember {
+    hash: Hash,
+    member: u16,
+    admitted: bool,
+}
 struct Redo {
     transaction: Commitment,
-    members: Vec<(Hash, u16)>,
+    members: Vec<RedoMember>,
     order: Order,
 }
 
@@ -197,7 +202,16 @@ const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHE
 
 pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
 
-type Rewinding = BTreeMap<(Order, i64), (Hash, Commitment, u16, Vec<Undo>)>;
+struct Rewound {
+    transaction: Commitment,
+    member: RedoMember,
+    undo: Vec<Undo>,
+}
+type Rewinding = BTreeMap<(Order, i64), Rewound>;
+
+fn admitted_before(dropped: &SqlValue) -> bool {
+    !matches!(dropped, SqlValue::Text(reason) if reason == "admission")
+}
 
 struct SealOrder {
     starts: Vec<(i64, Order)>,
@@ -653,7 +667,7 @@ impl<A: RowApplication> Inner<A> {
             let later = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash,txn,member,undo FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
+                        "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
                         bindings(order_bindings(scope, &from)?),
                     )
                     .await?,
@@ -667,6 +681,7 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(txn),
                     SqlValue::Integer(member),
                     undo,
+                    dropped,
                 ] = row.as_slice()
                 else {
                     return Err(corrupt());
@@ -679,7 +694,18 @@ impl<A: RowApplication> Inner<A> {
                     _ => return Err(corrupt()),
                 };
                 if rewound
-                    .insert((order, scope), (hash, transaction, *member as u16, undo))
+                    .insert(
+                        (order, scope),
+                        Rewound {
+                            transaction,
+                            member: RedoMember {
+                                hash,
+                                member: *member as u16,
+                                admitted: admitted_before(dropped),
+                            },
+                            undo,
+                        },
+                    )
                     .is_some()
                 {
                     continue;
@@ -715,19 +741,20 @@ impl<A: RowApplication> Inner<A> {
             undo: Vec<Undo>,
         }
         let mut by_txn: BTreeMap<Commitment, RewindGroup> = BTreeMap::new();
-        for ((order, _), (hash, transaction, _, undo)) in &rewound {
+        for ((order, _), rewound) in &rewound {
+            let (hash, undo) = (rewound.member.hash, &rewound.undo);
             by_txn
-                .entry(*transaction)
+                .entry(rewound.transaction)
                 .and_modify(|group| {
                     if *order < group.order {
                         group.order = order.clone();
                     }
-                    group.hashes.push(*hash);
+                    group.hashes.push(hash);
                     group.undo.extend(undo.iter().cloned());
                 })
                 .or_insert_with(|| RewindGroup {
                     order: order.clone(),
-                    hashes: vec![*hash],
+                    hashes: vec![hash],
                     undo: undo.clone(),
                 });
         }
@@ -758,7 +785,15 @@ impl<A: RowApplication> Inner<A> {
             self.reset_replay_ledger(id, &based).await?;
         }
         let mut redo: Vec<Redo> = Vec::new();
-        for ((order, _), (hash, transaction, member, _)) in rewound {
+        for (
+            (order, _),
+            Rewound {
+                transaction,
+                member,
+                ..
+            },
+        ) in rewound
+        {
             let index = match redo.iter().position(|redo| redo.transaction == transaction) {
                 Some(index) => index,
                 None => {
@@ -770,7 +805,7 @@ impl<A: RowApplication> Inner<A> {
                     redo.len() - 1
                 }
             };
-            redo[index].members.push((hash, member));
+            redo[index].members.push(member);
         }
         Ok(redo)
     }
@@ -1289,9 +1324,13 @@ impl<A: RowApplication> Inner<A> {
         self.deferring_foreign_keys(async || {
             let mut redo = self.rewind(starts).await?;
             for redo in &mut redo {
-                if redo.members.iter().any(|(hash, _)| moved.contains(hash)) {
+                if redo.members.iter().any(|known| moved.contains(&known.hash)) {
                     redo.order.0 = era;
-                } else if redo.members.iter().any(|(hash, _)| covered.contains(hash)) {
+                } else if redo
+                    .members
+                    .iter()
+                    .any(|known| covered.contains(&known.hash))
+                {
                     redo.order.0 = era - 1;
                 }
             }
@@ -1301,7 +1340,7 @@ impl<A: RowApplication> Inner<A> {
                 hints_from_era: era,
                 publishes: false,
             };
-            Box::pin(self.redo_recorded(redo, time, None, rules)).await?;
+            Box::pin(self.redo_under(redo, time, rules)).await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1315,7 +1354,8 @@ impl<A: RowApplication> Inner<A> {
         stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
         let order = self.seal_order(cuts, left_out, era, stated).await?;
-        for (hash, ..) in self.rewinding(order.starts).await?.values() {
+        for Rewound { member, .. } in self.rewinding(order.starts).await?.values() {
+            let hash = &member.hash;
             if let Some(frame) = self.frame(*hash).await? {
                 let extension = &frame.operation_ref()?.header.extensions;
                 if self
@@ -1811,7 +1851,12 @@ impl<A: RowApplication> Inner<A> {
                 return self.withhold_and_mark_rederive().await;
             };
             let mut opened = Vec::with_capacity(own.members.len());
-            for (hash, member) in own.members {
+            for RedoMember {
+                hash,
+                member,
+                admitted,
+            } in own.members
+            {
                 let frame = self
                     .frame(hash)
                     .await?
@@ -1824,7 +1869,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = self.admitted_frame_authority(&frame, time).ok();
+                let grants = self.replay_authority(&frame, admitted, time);
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
@@ -1935,15 +1980,20 @@ impl<A: RowApplication> Inner<A> {
         redo: Vec<Redo>,
         time: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + '_>> {
-        Box::pin(async move { self.redo_recorded(redo, time, None, Rules::ARRIVAL).await })
+        Box::pin(async move { self.redo_under(redo, time, Rules::ARRIVAL).await })
     }
-    async fn redo_recorded(
+    fn replay_authority(
         &self,
-        redo: Vec<Redo>,
+        frame: &EncryptedFrame,
+        admitted_before: bool,
         time: u64,
-        recorded: Option<&BTreeMap<Hash, bool>>,
-        rules: Rules<'_>,
-    ) -> Result<(), Error> {
+    ) -> Option<Vec<rocky_core::ResourceGrant>> {
+        match admitted_before {
+            true => self.historical_frame_authority(frame).ok(),
+            false => self.admitted_frame_authority(frame, time).ok(),
+        }
+    }
+    async fn redo_under(&self, redo: Vec<Redo>, time: u64, rules: Rules<'_>) -> Result<(), Error> {
         for (index, redo) in redo.into_iter().enumerate() {
             #[cfg(any(test, feature = "qualification"))]
             if index > 0 {
@@ -1952,7 +2002,12 @@ impl<A: RowApplication> Inner<A> {
             #[cfg(not(any(test, feature = "qualification")))]
             let _ = index;
             let mut opened = Vec::with_capacity(redo.members.len());
-            for (hash, member) in redo.members {
+            for RedoMember {
+                hash,
+                member,
+                admitted,
+            } in redo.members
+            {
                 let frame = self
                     .frame(hash)
                     .await?
@@ -1965,10 +2020,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = match recorded.and_then(|recorded| recorded.get(&hash)) {
-                    Some(true) => self.historical_frame_authority(&frame).ok(),
-                    Some(false) | None => self.admitted_frame_authority(&frame, time).ok(),
-                };
+                let grants = self.replay_authority(&frame, admitted, time);
                 opened.push((frame, payload, grants, member));
             }
             let mut intents = Vec::with_capacity(opened.len());

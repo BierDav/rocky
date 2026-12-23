@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::RevokedHead;
 
 const NOTED: usize = 4096;
 
@@ -675,7 +676,7 @@ impl<A: RowApplication> Inner<A> {
             }
             self.conn.execute("SAVEPOINT pending", ()).await?;
             let materialized = match &payload {
-                Ok(payload) if payload.outcome().is_some() => Ok((Vec::new(), Default::default())),
+                Ok(payload) if payload.is_record() => Ok((Vec::new(), Default::default())),
                 Ok(payload) => {
                     self.materialize(frame, payload.writes(), &grants, Some(payload))
                         .await
@@ -690,6 +691,9 @@ impl<A: RowApplication> Inner<A> {
                         {
                             self.reject(operation.hash).await?;
                             return Ok(Outcome::Rejected(divergence));
+                        }
+                        if let Some(record) = payload.as_ref().ok().and_then(RowPayload::verdicts) {
+                            self.keep_verdicts(frame, record).await?;
                         }
                         self.record_key(key).await?;
                         self.write_materialized(frame, rows, admission, payload.as_ref().ok())
@@ -779,6 +783,13 @@ impl<A: RowApplication> Inner<A> {
         })
     }
     pub(super) async fn reject(&self, hash: Hash) -> Result<(), Error> {
+        if let Some(frame) = self.frame(hash).await?
+            && self.refused_on_arrival(&frame)?
+        {
+            self.forget_refused(hash, &frame).await?;
+            self.note_settled(hash);
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE secure_operations SET status='rejected' WHERE hash=?",
@@ -786,6 +797,39 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         self.note_settled(hash);
+        Ok(())
+    }
+    fn refused_on_arrival(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        Ok(self
+            .verify_header_authority(
+                &frame.operation_ref()?.header,
+                frame.chain()?.credentials(),
+                now()?,
+            )
+            .is_err())
+    }
+    async fn forget_refused(&self, hash: Hash, frame: &EncryptedFrame) -> Result<(), Error> {
+        let chain = frame.chain()?;
+        if self.revoked_chain(chain)? {
+            self.keep_revoked_head(
+                hash,
+                frame.operation_ref()?.header.extensions.scope,
+                &RevokedHead::new(frame.header_bytes().to_vec(), chain.clone()),
+            )
+            .await?;
+        }
+        self.conn
+            .execute(
+                "UPDATE secure_retained SET records=records-1,bytes=bytes-(SELECT LENGTH(header)+LENGTH(body) FROM secure_operations WHERE hash=?)",
+                [hash.as_bytes().to_vec()],
+            )
+            .await?;
+        self.conn
+            .execute(
+                "DELETE FROM secure_operations WHERE hash=?",
+                [hash.as_bytes().to_vec()],
+            )
+            .await?;
         Ok(())
     }
     pub(super) async fn dependencies_ready(

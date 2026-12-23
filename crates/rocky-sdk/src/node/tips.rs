@@ -402,7 +402,6 @@ impl Node {
                 "the followed bookmark no longer points to the observed tip",
             ));
         }
-        self.replica.publish_missing_outcomes().await?;
         let seal = self.seal_statement(&signer, scope, tip).await?;
         let mut statements = vec![TipStatement::Seal(seal.clone())];
         let successor = seal.successor()?;

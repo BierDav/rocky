@@ -37,27 +37,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
-    pub(in crate::replica) async fn leaves_open(&self, id: i64, depth: i64) -> Result<bool, Error> {
-        let mut scopes = self.linked_scopes(id).await?;
-        scopes.push(id);
-        for scope in scopes {
-            if !collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash JOIN secure_seal_bounds b ON b.scope=r.scope AND b.depth=?2 WHERE r.scope=?1 AND r.sealed=0 AND a.position<=b.position LIMIT 1",
-                        [scope, depth],
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     pub(in crate::replica) async fn sealed_outcomes(
         &self,
         id: i64,
@@ -314,6 +293,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<ReplayedPrefixHorizon>, Error> {
         let corrupt = || Error::Corrupt("replayed horizon".into());
         let mut era = self.open_era(scope.domain).await?;
+        if let Some(unstated) = self.oldest_unstated_era(scope.domain).await? {
+            era = era.min(unstated);
+        }
         let mut group = self.linked_scopes(id).await?;
         group.push(id);
         for member in group {

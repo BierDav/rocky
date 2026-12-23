@@ -100,7 +100,7 @@ impl<A: RowApplication> Inner<A> {
             if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
                 return Err(denied("held change requires a readable held scope"));
             }
-            if payload.outcome().is_some() {
+            if payload.is_record() {
                 continue;
             }
             if let Some(intent) = payload.intent() {
@@ -258,6 +258,9 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         for (frame, payload) in frames {
+            if let Some(record) = payload.verdicts() {
+                self.keep_verdicts(frame, record).await?;
+            }
             let operation = frame.operation_ref()?;
             if !migration {
                 self.conn
@@ -269,7 +272,7 @@ impl<A: RowApplication> Inner<A> {
                             SqlValue::Blob(encode(&operation.header.extensions.scope)?),
                             SqlValue::Blob(encode(frame)?),
                             SqlValue::Integer(i64::from(
-                                payload.intent().is_some() || payload.outcome().is_some(),
+                                payload.intent().is_some() || payload.is_record(),
                             )),
                         ]),
                     )
@@ -910,9 +913,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let late = || -> Result<bool, Error> {
                     let operation = frame.operation_ref()?;
                     Ok(operation.header.extensions.tip != inner.workspace.tip
-                        && inner.row_payload(frame).is_ok_and(|payload| {
-                            payload.intent().is_some() || payload.outcome().is_some()
-                        }))
+                        && inner
+                            .row_payload(frame)
+                            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
                 };
                 match inner.frame_reach(frame)? {
                     tips::FrameReach::Held => {}

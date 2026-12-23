@@ -46,7 +46,7 @@ impl Extensions {
     }
 }
 
-pub(crate) const ROW_FORMAT: u8 = 22;
+pub(crate) const ROW_FORMAT: u8 = 23;
 pub(crate) const MAX_PREVIOUS: usize = 64;
 pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chain is unknown";
 
@@ -472,6 +472,7 @@ struct BundleBody {
     writes: Vec<RowWrite>,
     intent: Option<rocky_core::replay::Intent>,
     outcome: Option<rocky_core::replay::OutcomeRecord>,
+    verdicts: Option<rocky_core::replay::SealVerdicts>,
 }
 #[derive(Serialize, Deserialize)]
 struct WitnessBody {
@@ -491,6 +492,7 @@ pub(crate) struct RowPayload {
     writes: Vec<RowWrite>,
     intent: Option<rocky_core::replay::Intent>,
     outcome: Option<rocky_core::replay::OutcomeRecord>,
+    verdicts: Option<rocky_core::replay::SealVerdicts>,
     creations: Vec<(Commitment, Commitment)>,
 }
 impl RowPayload {
@@ -611,6 +613,7 @@ impl RowPayload {
             writes: changes.iter().cloned().map(RowWrite::changed).collect(),
             intent: None,
             outcome: None,
+            verdicts: None,
         })
     }
     pub(crate) fn intent_bundle(
@@ -625,6 +628,7 @@ impl RowPayload {
             writes: Vec::new(),
             intent: Some(intent),
             outcome: None,
+            verdicts: None,
         })
     }
     pub(crate) fn outcome_record(
@@ -638,6 +642,21 @@ impl RowPayload {
             writes: Vec::new(),
             intent: None,
             outcome: Some(record),
+            verdicts: None,
+        })
+    }
+    pub(crate) fn seal_verdicts(
+        record: rocky_core::replay::SealVerdicts,
+    ) -> Result<Vec<u8>, Error> {
+        encode(&BundleBody {
+            version: 5,
+            proofs: BTreeMap::new(),
+            carried: BTreeMap::new(),
+            membership: None,
+            writes: Vec::new(),
+            intent: None,
+            outcome: None,
+            verdicts: Some(record),
         })
     }
     pub(crate) fn bundle(membership: Membership, writes: Vec<RowWrite>) -> Result<Vec<u8>, Error> {
@@ -649,6 +668,7 @@ impl RowPayload {
             writes,
             intent: None,
             outcome: None,
+            verdicts: None,
         })
     }
     pub(crate) fn witness(
@@ -691,6 +711,12 @@ impl RowPayload {
     }
     pub(crate) fn outcome(&self) -> Option<&rocky_core::replay::OutcomeRecord> {
         self.outcome.as_ref()
+    }
+    pub(crate) fn verdicts(&self) -> Option<&rocky_core::replay::SealVerdicts> {
+        self.verdicts.as_ref()
+    }
+    pub(crate) fn is_record(&self) -> bool {
+        self.outcome.is_some() || self.verdicts.is_some()
     }
     pub(crate) fn into_writes(self) -> Vec<RowWrite> {
         self.writes
@@ -835,7 +861,7 @@ mod tests {
         assert_eq!(header.hash(), frame.operation_ref().unwrap().hash);
         assert_eq!(
             header.hash().to_hex(),
-            "5e1148819c254fc93fd05fdfa5fdf9817bb25423a2168d09f0451458db133f0e"
+            "1e2fc24f9d90f449f0dd100d9200e7981327c9cce00c2b65fb550162249c6d39"
         );
     }
 

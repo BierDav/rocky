@@ -205,6 +205,9 @@ impl<A: RowApplication> Inner<A> {
     pub(crate) async fn holds(&self, scope: ResourceScope) -> Result<bool, Error> {
         Ok(self.subscribed(scope).await? || self.role().await?.role == ReplicaRole::Full)
     }
+    pub(in crate::replica) async fn holds_rows(&self, scope: ResourceScope) -> Result<bool, Error> {
+        Ok(self.has_scope_key(scope) && self.holds(scope).await?)
+    }
     async fn restoration_guard(
         &self,
         scope: ResourceScope,

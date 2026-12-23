@@ -33,6 +33,8 @@ pub(crate) use compaction::LEFT_OUT_OF_BASE;
 #[cfg(test)]
 pub(crate) use compaction::UNREADABLE_LEFT_OUT;
 pub(crate) use compaction::UnlistedRepair;
+#[cfg(test)]
+pub(crate) use compaction::VERDICT_WAITS;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
@@ -531,6 +533,7 @@ pub(super) struct Inner<A> {
     verified_at: BTreeMap<i64, u64>,
     pub(super) known_peers: admission::KnownPeers,
     finalization_observation: blockers::FinalizationObservation,
+    verdict_waits: BTreeMap<rocky_core::Scope, BTreeMap<ResourceScope, Commitment>>,
     checkpoint_exports: checkpoint::ExportLeases,
     #[cfg(any(test, feature = "test-support"))]
     checkpoint_export_change: Option<tokio::sync::oneshot::Sender<()>>,
@@ -844,6 +847,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::SCHEMA,
         compaction::TRANSITION_SCHEMA,
         compaction::HISTORY_SCHEMA,
+        compaction::VERDICT_SCHEMA,
         roles::SCHEMA,
         keys::SCHEMA,
         chains::SCHEMA,
@@ -1270,6 +1274,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             verified_at: BTreeMap::new(),
             known_peers: Default::default(),
             finalization_observation: Default::default(),
+            verdict_waits: BTreeMap::new(),
             checkpoint_exports: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             checkpoint_export_change: None,

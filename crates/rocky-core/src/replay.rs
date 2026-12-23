@@ -133,6 +133,37 @@ impl OutcomeRecord {
     }
 }
 
+pub const MAX_SEAL_VERDICTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealVerdict {
+    Applied,
+    Dropped(DropReason),
+    LeftOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealVerdicts {
+    #[serde(with = "crate::byte_arrays::one")]
+    pub seal: crate::Commitment,
+    pub engine: String,
+    #[serde(with = "crate::byte_arrays::keys")]
+    pub verdicts: std::collections::BTreeMap<crate::Commitment, SealVerdict>,
+}
+
+impl SealVerdicts {
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.verdicts.is_empty() || self.verdicts.len() > MAX_SEAL_VERDICTS {
+            return Err("seal verdicts");
+        }
+        if self.engine.is_empty() || self.engine.len() > 64 {
+            return Err("seal verdict engine");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

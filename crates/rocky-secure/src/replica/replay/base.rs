@@ -333,15 +333,11 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn take_seal_rows(
         &self,
         seal: Commitment,
-        depth: i64,
         scopes: &[(ResourceScope, i64)],
     ) -> Result<(), Error> {
         let mut decided = Vec::new();
         for (scope, id) in scopes {
-            if self.replayed_scope(*scope)
-                && self.has_scope_key(*scope)
-                && !self.leaves_open(*id, depth).await?
-            {
+            if self.replayed_scope(*scope) && self.has_scope_key(*scope) {
                 decided.push((*scope, *id));
             }
         }

@@ -149,7 +149,7 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn base_for_test(
         &self,

@@ -378,8 +378,13 @@ async fn a_peer_that_rebuilds_and_finalizes_a_close_before_switching_keeps_the_e
     .await;
 }
 
-async fn crowd_out_older_heads(lineage: &Lineage, replica: &Replica, own: &PrivateKey) {
-    for index in 0..crate::wire::MAX_PREVIOUS - 1 {
+pub(super) async fn crowd_out_older_heads(
+    lineage: &Lineage,
+    replica: &Replica,
+    own: &PrivateKey,
+    authors: usize,
+) {
+    for index in 0..authors {
         let key = PrivateKey::new();
         replica
             .select_line_node_unchecked(crate::LineNode {
@@ -426,7 +431,7 @@ async fn an_edit_built_on_a_waiting_edit_follows_it_into_the_successor() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let [(a, a_key), (b, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
-    crowd_out_older_heads(&lineage, &a, &a_key).await;
+    crowd_out_older_heads(&lineage, &a, &a_key, crate::wire::MAX_PREVIOUS - 1).await;
     let d_key = PrivateKey::new();
     let d = open(&lineage, &dir, "d", &d_key).await;
     let insert = only(frames_by(&lineage, (&b, &b_key), (&a, &a_key)).await);

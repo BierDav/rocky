@@ -443,9 +443,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let Some(seal) = base.seal else {
             return Ok(false);
         };
-        if base.left_out.iter().any(|log| {
-            crate::writer::writer(&log.author) == stamp.author && log.first_write <= stamp.sequence
-        }) {
+        if base.leaves_out(stamp.author, stamp.sequence) {
             return Ok(false);
         }
         let path = inner.path_seals(scope.domain)?;

@@ -29,6 +29,8 @@ pub(crate) const SCHEMA: &[&str] = &[
 pub(super) struct PreparedHistory {
     token: Commitment,
     pub(super) through: i64,
+    pub(super) last: i64,
+    pub(super) left_out: left_out::LeftOutLogs,
     pub(super) frontier: BTreeMap<PublicKey, LogPosition>,
     pub(super) operations: u64,
     pub(super) identities: Vec<checkpoint::CoveredMark>,
@@ -37,7 +39,7 @@ pub(super) struct PreparedHistory {
 
 pub(super) struct HistoryWork {
     prepared: PreparedHistory,
-    last: i64,
+    seal: SignedSeal,
     after: i64,
     identities: bool,
     marks: identity::IdentityLedger,
@@ -129,6 +131,8 @@ impl<A: RowApplication> Inner<A> {
             prepared: PreparedHistory {
                 token,
                 through,
+                last,
+                left_out: left_out::LeftOutLogs::default(),
                 frontier,
                 operations: base
                     .and_then(|record| record.signed.as_ref())
@@ -142,7 +146,11 @@ impl<A: RowApplication> Inner<A> {
                     },
                 },
             },
-            last,
+            seal: self
+                .graph_for(scope.domain)?
+                .seal_by_id(target.seal)
+                .map_err(credential)?
+                .clone(),
             after: position,
             identities: false,
             marks: identity::IdentityLedger::seeded(
@@ -202,7 +210,7 @@ impl<A: RowApplication> Inner<A> {
         self.validate_base_history(id, &work.prepared).await?;
         let records = collect_rows(self.conn.query(
             "SELECT a.position,a.hash,o.header,o.body,EXISTS(SELECT 1 FROM secure_ack k WHERE k.hash=a.hash) FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=? ORDER BY a.position LIMIT ?",
-            [id, work.after, if work.identities { work.last } else { work.prepared.through }, base_transition::BASE_ROWS as i64],
+            [id, work.after, if work.identities { work.prepared.last } else { work.prepared.through }, base_transition::BASE_ROWS as i64],
         ).await?).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.flusher.measurements.work(
@@ -213,6 +221,8 @@ impl<A: RowApplication> Inner<A> {
             },
             records.len() as u64,
         );
+        let mut coverage =
+            left_out::SealCoverage::new(self.graph_for(work.seal.statement.scope)?, &work.seal);
         for record in &records {
             let [
                 SqlValue::Integer(position),
@@ -252,6 +262,18 @@ impl<A: RowApplication> Inner<A> {
                     work.sole.update(&(hash.len() as u64).to_le_bytes());
                     work.sole.update(hash);
                 }
+            } else if let Some(author) = decoded.extensions.author(&decoded.public_key)
+                && coverage.covers::<A>(
+                    decoded.extensions.tip,
+                    author,
+                    decoded.extensions.author_sequence,
+                )?
+            {
+                work.prepared.left_out.add(
+                    decoded.public_key,
+                    decoded.seq_num,
+                    decoded.extensions.author_sequence,
+                );
             }
             if work
                 .prepared

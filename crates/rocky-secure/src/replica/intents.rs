@@ -417,6 +417,7 @@ impl<A: RowApplication> Inner<A> {
         heads.sort_by_key(|(hash, header)| {
             (
                 Some(*hash) != backlink,
+                covered.contains(hash),
                 std::cmp::Reverse(header.timestamp),
                 *hash,
             )

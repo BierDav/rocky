@@ -564,6 +564,61 @@ async fn a_left_out_write_whose_author_was_revoked_here_waits_for_a_listed_check
 }
 
 #[tokio::test]
+async fn a_sealed_write_whose_author_was_revoked_here_waits_for_a_listed_checkpoint() {
+    let (inserts, edits, sealer, late) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    devices.send(inserts, edits).await;
+    devices.send(inserts, sealer).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, sealer).await;
+    assert_eq!(
+        devices.send(edits, late).await,
+        [ReceiveStatus::PendingDependencies]
+    );
+    devices.replicas[late]
+        .learn_revocations(&compaction::revoked_signers::node_revocation(
+            &devices.lineage,
+            &devices.keys[edits],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    devices.send(inserts, late).await;
+    let covered = devices.frontier(sealer).await;
+    let editor = writer_of(&devices.keys[edits]);
+    assert!(
+        devices
+            .frontier(late)
+            .await
+            .iter()
+            .all(|mark| mark.author != editor),
+        "a device can't seal a write it refused"
+    );
+    devices
+        .publish(devices.replicas[sealer].followed_tip().await, covered)
+        .await;
+    devices.finalize(sealer, &[]).await;
+    devices.finalize(late, &[]).await;
+    let waiting = devices.replicas[late]
+        .compaction_status(devices.lineage.domain)
+        .await
+        .unwrap()
+        .waiting;
+    assert!(
+        waiting.is_some_and(|reason| reason.contains("missing frames")),
+        "the seal covers the edit that is refused here"
+    );
+    devices.import_base(sealer, late).await;
+    assert_eq!(devices.titles(sealer).await, devices.titles(late).await);
+}
+
+#[tokio::test]
 async fn a_write_after_a_seal_builds_on_what_that_seal_left_out() {
     let (a, b, c) = (0, 1, 2);
     let devices = Devices::<3>::following_main().await;
@@ -710,6 +765,63 @@ async fn a_table_ahead_of_the_next_seal_is_not_offered_the_checkpoint_it_already
         1
     );
     assert!(joining.listed_replacements(items).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_write_waiting_for_its_key_is_not_offered_the_checkpoint_already_installed() {
+    let (sealer, joining) = (0, 1);
+    let mut devices = Devices::<2>::following_main().await;
+    let items = devices.lineage.scope("items");
+    insert(&devices.replicas[sealer], "sealed", "in the base").await;
+    identity_insert(
+        &session(&devices.replicas[sealer]).await,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![text("tag"), text("not pulled yet")],
+    )
+    .await
+    .unwrap();
+    let frontier = devices.frontier(sealer).await;
+    devices
+        .publish(devices.replicas[sealer].followed_tip().await, frontier)
+        .await;
+    devices.finalize(sealer, &[]).await;
+    devices.list_bases(sealer, joining).await;
+    compaction::import_checkpoint(
+        &devices.lineage,
+        &devices.replicas[sealer],
+        &devices.replicas[joining],
+        &devices.keys[joining],
+        items,
+    )
+    .await;
+    let mut config = devices.lineage.config(3, &devices.keys[joining]);
+    config.keys.retain(|key| key.scope != items);
+    drop(devices.replicas.remove(joining));
+    let keyless = devices
+        .lineage
+        .open_with(
+            &devices.dir.path().join(format!("d{joining}.db")),
+            config,
+            3,
+            Some(devices.lineage.projection(3)),
+        )
+        .await
+        .unwrap();
+    devices.replicas.insert(joining, keyless);
+    insert(&devices.replicas[sealer], "later", "after the seal").await;
+    let end = |device: usize| (&devices.replicas[device], &devices.keys[device]);
+    let mut later = frames_by(&devices.lineage, end(sealer), end(joining)).await;
+    later.retain(|frame| frame.operation_ref().unwrap().header.extensions.scope == items);
+    for status in devices.replicas[joining].receive_all(later).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::MissingKey);
+    }
+    assert!(
+        devices.replicas[joining]
+            .listed_replacements(items)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

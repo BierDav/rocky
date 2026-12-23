@@ -93,18 +93,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let mut inner = self.inner.lock(Class::Background).await;
             transaction!(inner, |inner| {
                 for (id, head) in &heads {
-                    inner
-                        .conn
-                        .execute(
-                            "INSERT INTO secure_revoked_heads VALUES(?,?,?,?) ON CONFLICT(hash) DO NOTHING",
-                            bindings(vec![
-                                SqlValue::Blob(id.as_bytes().to_vec()),
-                                SqlValue::Blob(encode(&scope)?),
-                                SqlValue::Blob(head.header_bytes().to_vec()),
-                                SqlValue::Blob(encode(head.chain().credentials())?),
-                            ]),
-                        )
-                        .await?;
+                    inner.keep_revoked_head(*id, scope, head).await?;
                 }
                 Ok(())
             })?;
@@ -119,6 +108,25 @@ impl<A: RowApplication> Inner<A> {
             .revocations
             .ends_chain(chain.credentials())
             .map_err(credential)
+    }
+    pub(super) async fn keep_revoked_head(
+        &self,
+        id: Hash,
+        scope: ResourceScope,
+        head: &RevokedHead,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO secure_revoked_heads VALUES(?,?,?,?) ON CONFLICT(hash) DO NOTHING",
+                bindings(vec![
+                    SqlValue::Blob(id.as_bytes().to_vec()),
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Blob(head.header_bytes().to_vec()),
+                    SqlValue::Blob(encode(head.chain().credentials())?),
+                ]),
+            )
+            .await?;
+        Ok(())
     }
     async fn revoked_head(&self, id: Hash) -> Result<Option<RevokedHead>, Error> {
         let stored = collect_rows(

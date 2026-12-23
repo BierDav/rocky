@@ -122,18 +122,22 @@ impl<A: RowApplication> Inner<A> {
                 placed.insert(change.id);
             }
         }
+        let already_finalized = self
+            .finalized(seal.statement.scope)
+            .await?
+            .last()
+            .is_some_and(|last| depth <= last.depth);
         let mut decided = BTreeSet::new();
         'scopes: for change in changes.iter().filter(|change| placed.contains(&change.id)) {
             let Some(linked) = self.linked_tables_held(change.scope)? else {
                 continue;
             };
             for scope in linked {
-                if !self.holds_rows(scope).await?
-                    || self
-                        .find_scope_id(scope)
-                        .await?
-                        .is_some_and(|id| !placed.contains(&id))
-                {
+                let undecided = match self.find_scope_id(scope).await? {
+                    Some(id) => !placed.contains(&id),
+                    None => already_finalized,
+                };
+                if undecided || !self.holds_rows(scope).await? {
                     continue 'scopes;
                 }
             }
@@ -514,6 +518,15 @@ impl<A: RowApplication> Inner<A> {
         let seal_id = seal.id().map_err(credential)?;
         for (scope, id) in self.domain_scopes_at(domain, time).await? {
             if !self.replayed_scope(scope) {
+                continue;
+            }
+            let finalized_here = self.sealed_by_base(id, seal).await?
+                || self
+                    .seal_bounds(id)
+                    .await?
+                    .iter()
+                    .any(|(sealed, _)| *sealed == depth);
+            if !finalized_here {
                 continue;
             }
             let log = self.verdict_log(scope, node, time).await?;

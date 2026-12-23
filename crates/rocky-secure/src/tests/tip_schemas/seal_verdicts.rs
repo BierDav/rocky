@@ -191,6 +191,91 @@ async fn a_finalized_losing_seal_does_not_decide_a_transaction_at_the_winning_on
 }
 
 #[tokio::test]
+async fn an_older_record_under_this_devices_own_key_does_not_change_what_a_seal_decides() {
+    let (author, writer) = (0, 1);
+    let devices = Devices::<2>::following_main().await;
+    let lineage = &devices.lineage;
+    let own_key = &devices.keys[author];
+    let partial = TagsOnly::beside(&devices).await;
+    insert(&devices.replicas[writer], "shared", "from b").await;
+    let transaction = insert_tagged(&devices.replicas[author], "shared").await;
+    let restored = compaction::open(lineage, &devices.dir, "restored", own_key).await;
+    compaction::follow_main(lineage, &restored).await;
+    let everything_was_seen = async || {
+        let peer = &devices.replicas[writer];
+        let (node, credentials) = {
+            let inner = peer.inner.lock(crate::replica::Class::Background).await;
+            (
+                inner.config.node.public_key(),
+                inner.config.credentials.clone(),
+            )
+        };
+        for table in ["items", "tags"] {
+            let known = devices.replicas[author]
+                .frontier(lineage.scope(table))
+                .await
+                .unwrap();
+            restored
+                .acknowledge_frontier(node, &credentials, &known)
+                .await
+                .unwrap();
+        }
+    };
+    everything_was_seen().await;
+    receive(
+        lineage,
+        (&devices.replicas[author], own_key),
+        (&restored, own_key),
+    )
+    .await;
+    devices.send(writer, author).await;
+    let older_records = frames_by(
+        lineage,
+        (&devices.replicas[author], own_key),
+        (&restored, own_key),
+    )
+    .await;
+    let conflicting = frames_by(
+        lineage,
+        (&devices.replicas[writer], &devices.keys[writer]),
+        (&restored, own_key),
+    )
+    .await;
+    assert!(
+        !older_records.is_empty(),
+        "the author recorded the conflict"
+    );
+    let seal = sign_seal(
+        lineage,
+        restored.followed_tip().await,
+        restored.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let tip = restored.followed_tip().await;
+    restored
+        .receive_tip_statements(&[
+            TipStatement::Seal(seal.clone()),
+            bookmark(lineage, Some(tip), seal.successor().unwrap().unwrap()),
+        ])
+        .await
+        .unwrap();
+    everything_was_seen().await;
+    for frames in [older_records, conflicting] {
+        for status in restored.receive_all(frames).await {
+            status.unwrap();
+        }
+    }
+    restored.finalize_path(lineage.domain).await.unwrap();
+    partial.pull(lineage, &restored).await;
+    assert_eq!(partial.waiting(lineage).await, None);
+    for replica in [&restored, &partial.replica] {
+        assert_eq!(
+            replica.transaction_outcome(transaction).await.unwrap(),
+            APPLIED
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_table_restored_past_a_seal_still_leaves_its_transaction_out_of_that_seal() {
     let (sealer, tagger, editor, rival, restored) = (0, 1, 2, 3, 4);
     let devices = Devices::<5>::following_main().await;

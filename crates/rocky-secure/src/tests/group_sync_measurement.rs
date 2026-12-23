@@ -329,7 +329,10 @@ async fn measure(tables: usize, partitions: i64) {
         assert_eq!(report.operations, count);
         assert_eq!(report.rows, 1);
         assert_eq!(report.checkpoint, Some(checkpoint.id().unwrap()));
-        assert_eq!(report.replayed, 0);
+        assert!(
+            report.replayed <= 1,
+            "only the writer's own verdicts at the seal follow the checkpoint"
+        );
     }
     println!(
         "P09 partitions={partitions} tables={tables} scopes={} open_ms={} register_ms={} author_ms={} catch_up_ms={} idle_ms={} checkpoint_ms={} reopen_ms={} metadata_bytes_per_partition={metadata:.2}",

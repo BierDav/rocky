@@ -2,7 +2,7 @@ use super::*;
 use crate::CrashPoint;
 use rocky_credentials::{BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, SignedBookmarkMove};
 
-async fn follow_main(f: &Fixture, replica: &EncryptedReplica<TypedRows>) {
+pub(super) async fn follow_main(f: &Fixture, replica: &EncryptedReplica<TypedRows>) {
     let created = TipStatement::Bookmark(
         SignedBookmarkMove::sign(
             BookmarkMoveStatement {

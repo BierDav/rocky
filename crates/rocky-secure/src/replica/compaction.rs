@@ -15,6 +15,8 @@ pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
 mod indexed;
+mod left_out;
+use left_out::LEFT_OUT_OF_BASE;
 mod oracle;
 mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
@@ -635,6 +637,11 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                     *scope,
                 ))));
+            }
+            if let Some(id) = id
+                && self.misses_left_out(*scope, *id).await?
+            {
+                return Ok(Some(FinalizationWait::peer(LEFT_OUT_OF_BASE.into())));
             }
             let previous = if unverified.contains(scope) {
                 None
@@ -1799,6 +1806,7 @@ impl<A: RowApplication> Inner<A> {
             previous: previous.map(|(_, signed)| signed.id()).transpose()?,
             clock: frontier.iter().map(|log| log.clock).max().unwrap_or(0),
             frontier,
+            left_out: self.left_out_logs(id, seal, through).await?,
             operations,
             rows: sets.rows_summary(),
             tombstones: 0,
@@ -2144,6 +2152,7 @@ impl<A: RowApplication> Inner<A> {
                 .transpose()?,
             clock: frontier.iter().map(|log| log.clock).max().unwrap_or(0),
             frontier,
+            left_out: self.left_out_logs(id, seal, through).await?,
             operations,
             rows: sets.rows_summary(),
             tombstones: sets.tombstones,

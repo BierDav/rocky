@@ -15,6 +15,8 @@ pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
 mod indexed;
+mod left_out;
+pub(crate) use left_out::LEFT_OUT_OF_BASE;
 mod oracle;
 mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
@@ -636,6 +638,11 @@ impl<A: RowApplication> Inner<A> {
                     *scope,
                 ))));
             }
+            if let Some(id) = id
+                && self.misses_left_out(*scope, *id).await?
+            {
+                return Ok(Some(FinalizationWait::peer(LEFT_OUT_OF_BASE.into())));
+            }
             let previous = if unverified.contains(scope) {
                 None
             } else {
@@ -745,7 +752,9 @@ impl<A: RowApplication> Inner<A> {
                 changed: false,
                 replayed: self.replayed_scope(*scope),
             };
-            if indexed {
+            if self.sealed_by_base(*id, seal).await? {
+                change.excluded = self.applied_after(*id, bound).await?;
+            } else if indexed {
                 (change.through, change.excluded) = self
                     .indexed_seal_cut(*scope, *id, bound, seal, reading)
                     .await?;
@@ -1799,6 +1808,7 @@ impl<A: RowApplication> Inner<A> {
             previous: previous.map(|(_, signed)| signed.id()).transpose()?,
             clock: frontier.iter().map(|log| log.clock).max().unwrap_or(0),
             frontier,
+            left_out: self.left_out_logs(id, seal, through, history).await?,
             operations,
             rows: sets.rows_summary(),
             tombstones: 0,
@@ -2144,6 +2154,7 @@ impl<A: RowApplication> Inner<A> {
                 .transpose()?,
             clock: frontier.iter().map(|log| log.clock).max().unwrap_or(0),
             frontier,
+            left_out: self.left_out_logs(id, seal, through, None).await?,
             operations,
             rows: sets.rows_summary(),
             tombstones: sets.tombstones,

@@ -289,7 +289,7 @@ impl SealedOutcomes {
         }
     }
 }
-pub(crate) const CHECKPOINT_FORMAT: u32 = 23;
+pub(crate) const CHECKPOINT_FORMAT: u32 = 24;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointStatement {
     pub format: u32,
@@ -308,6 +308,7 @@ pub struct CheckpointStatement {
     #[serde(with = "rocky_core::byte_arrays::one")]
     pub previous: Option<Commitment>,
     pub frontier: Vec<LogPosition>,
+    pub left_out: Vec<LeftOutLog>,
     #[serde(deserialize_with = "rocky_core::bounded_clock")]
     pub clock: u64,
     pub operations: u64,
@@ -317,6 +318,13 @@ pub struct CheckpointStatement {
     pub handles: SetSummary,
     pub custody: CustodySummary,
     pub outcomes: SealedOutcomes,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftOutLog {
+    #[serde(with = "rocky_credentials::decoded_public_key")]
+    pub author: PublicKey,
+    pub through: u64,
+    pub first_write: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CheckpointState {
@@ -333,11 +341,17 @@ impl CheckpointStatement {
     pub fn no_frames(&self) -> bool {
         self.state == CheckpointState::NoFrames
     }
+    pub(crate) fn leaves_out(&self, author: rocky_core::WriterId, author_sequence: u64) -> bool {
+        self.left_out.iter().any(|log| {
+            crate::writer::writer(&log.author) == author && log.first_write <= author_sequence
+        })
+    }
     fn canonical_no_frames(&self) -> Result<bool, Error> {
         let empty = Sets::new();
         Ok(self.seal.is_some()
             && self.operations == 0
             && self.frontier.is_empty()
+            && self.left_out.is_empty()
             && self.clock == 0
             && self.identities.is_empty()
             && self.rows == empty.rows_summary()
@@ -553,6 +567,14 @@ impl SignedCheckpoint {
                 .any(|log| log.sequence > i64::MAX as u64)
             || statement
                 .frontier
+                .windows(2)
+                .any(|pair| pair[0].author >= pair[1].author)
+            || statement
+                .left_out
+                .iter()
+                .any(|log| log.through.max(log.first_write) > i64::MAX as u64)
+            || statement
+                .left_out
                 .windows(2)
                 .any(|pair| pair[0].author >= pair[1].author)
             || !self.node.verify(&self.signing_bytes()?, &self.signature)

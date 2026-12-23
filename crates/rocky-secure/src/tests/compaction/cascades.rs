@@ -2124,6 +2124,7 @@ async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
         previous: None,
         frontier: Vec::new(),
         clock: 0,
+        left_out: vec![],
         operations: 0,
         rows: empty_summary,
         tombstones: 0,

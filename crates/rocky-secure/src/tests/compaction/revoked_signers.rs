@@ -24,7 +24,7 @@ fn listing_cut(identity: &PrivateKey, record: &SignedCheckpointRecord) -> Cut {
     }
 }
 
-fn node_revocation(
+pub(in crate::tests) fn node_revocation(
     lineage: &Lineage,
     node: &PrivateKey,
     mode: RevocationMode,

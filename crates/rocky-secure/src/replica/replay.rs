@@ -432,9 +432,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let Some(id) = inner.find_scope_id(scope).await? else {
             return Ok(false);
         };
-        let Some(seal) = inner.base_seal(id).await? else {
+        let Some(base) = inner
+            .checkpoint_record(id, true)
+            .await?
+            .and_then(|record| record.signed)
+            .map(|signed| signed.statement)
+        else {
             return Ok(false);
         };
+        let Some(seal) = base.seal else {
+            return Ok(false);
+        };
+        if base.leaves_out(stamp.author, stamp.sequence) {
+            return Ok(false);
+        }
         let path = inner.path_seals(scope.domain)?;
         let Some(seal) = path
             .iter()

@@ -146,10 +146,10 @@ pub use admission::MAX_UNCONFIGURED_PEERS;
 pub use bundle::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, ROWS_PER_FRAME};
 pub use checkpoint::{
     AuditReport, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
-    CoveredMark, CustodySummary, HistoryUsage, LogPosition, MAX_SEALED_OUTCOMES, PruneBlock,
-    PruneReport, PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged, RetentionLimits,
-    RetentionPolicy, RetentionUsage, SealedOutcome, SealedOutcomes, SealedTransaction, SetSummary,
-    SignedCheckpoint,
+    CoveredMark, CustodySummary, HistoryUsage, LeftOutLog, LogPosition, MAX_SEALED_OUTCOMES,
+    PruneBlock, PruneReport, PrunedPage, RebootstrapReport, ReliefRequests, ReplicaDiverged,
+    RetentionLimits, RetentionPolicy, RetentionUsage, SealedOutcome, SealedOutcomes,
+    SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
 pub(crate) use held::HeldWalk;

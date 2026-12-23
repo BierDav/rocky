@@ -142,6 +142,7 @@ impl<A: RowApplication> Inner<A> {
                 + 1,
             previous: previous.as_ref().map(SignedCheckpoint::id).transpose()?,
             frontier: Vec::new(),
+            left_out: Vec::new(),
             clock: 0,
             operations: 0,
             rows: empty.rows_summary(),

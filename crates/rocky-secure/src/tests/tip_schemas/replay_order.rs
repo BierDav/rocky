@@ -246,3 +246,81 @@ async fn a_write_concurrent_with_a_transaction_orders_the_same_in_every_arrival_
         devices.titles(sees_b_first).await
     );
 }
+
+#[tokio::test]
+async fn a_base_whose_seal_left_an_edit_out_waits_for_it_before_the_next_seal() {
+    let (a, b, c, joins) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    let lineage = &devices.lineage;
+    let publish = async |tip, frontier| {
+        let seal = sign_seal(lineage, tip, frontier);
+        let next = seal.successor().unwrap().unwrap();
+        let statements = [TipStatement::Seal(seal), bookmark(lineage, Some(tip), next)];
+        for replica in &devices.replicas {
+            replica.receive_tip_statements(&statements).await.unwrap();
+        }
+        next
+    };
+    insert(&devices.replicas[a], "base", "sealed").await;
+    insert(&devices.replicas[b], "shared", "from b").await;
+    devices.send(b, c).await;
+    devices.send(b, a).await;
+    write(
+        &devices.replicas[c],
+        "UPDATE items SET title='edited by c' WHERE key='shared'",
+    )
+    .await;
+    devices.send(c, a).await;
+    let first = devices.frontier(a).await;
+    let tip = devices.replicas[a].followed_tip().await;
+    let tip = publish(tip, devices.without(&first, b)).await;
+    devices.finalize(a, &[]).await;
+    devices.replicas[a]
+        .compact(lineage.domain, 0)
+        .await
+        .unwrap();
+    compaction::list_checkpoints(lineage, &devices.replicas[a]).await;
+    let listed = devices.replicas[a].tip_statements(None, 32).await.unwrap();
+    devices.finalize(joins, &listed).await;
+    for table in ["items", "tags"] {
+        compaction::import_checkpoint(
+            lineage,
+            &devices.replicas[a],
+            &devices.replicas[joins],
+            &devices.keys[joins],
+            lineage.scope(table),
+        )
+        .await;
+    }
+    devices.send(b, joins).await;
+    let full = devices.frontier(a).await;
+    publish(tip, full).await;
+    devices.finalize(a, &[]).await;
+    devices.finalize(joins, &[]).await;
+    let status = devices.replicas[joins]
+        .compaction_status(lineage.domain)
+        .await
+        .unwrap();
+    assert!(
+        status
+            .waiting
+            .as_ref()
+            .is_some_and(|reason| reason.contains("left out")),
+        "the second seal covers the edit that has not arrived: {status:?}"
+    );
+
+    devices.send(c, joins).await;
+    devices.finalize(joins, &[]).await;
+    assert_eq!(devices.titles(a).await, devices.titles(joins).await);
+    let placed = async |replica: usize| {
+        devices.replicas[replica]
+            .replayed_positions()
+            .await
+            .unwrap()
+    };
+    let (full, joined) = (placed(a).await, placed(joins).await);
+    assert!(!joined.is_empty());
+    for (transaction, position) in joined {
+        assert_eq!(full[&transaction], position);
+    }
+}

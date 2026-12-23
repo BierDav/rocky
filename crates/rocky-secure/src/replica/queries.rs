@@ -259,11 +259,11 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     pub(crate) fn touched(&self) -> bool {
-        self.workspace
-            .queries
-            .touched
-            .lock()
-            .is_ok_and(|touched| !touched.tables.is_empty())
+        self.workspace.queries.touched.lock().is_ok_and(|touched| {
+            !touched.tables.is_empty()
+                || !touched.outcomes.sealed.is_empty()
+                || !touched.outcomes.dropped.is_empty()
+        })
     }
     pub(super) fn announce(&self) {
         let Ok(mut touched) = self.workspace.queries.touched.lock() else {

@@ -610,18 +610,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
             scope,
             |inner| {
                 let graph = inner.scope_graph(scope)?;
-                Ok((inner.sealed_baseline(&graph)?, graph, 0))
+                Ok((inner.sealed_baseline(&graph)?, graph, None, 0))
             },
-            async |inner, (baseline, graph, operations), headers| {
+            async |inner, (baseline, graph, verdict_frames, operations), headers| {
+                let verdict_frames = match verdict_frames {
+                    Some(known) => known,
+                    None => verdict_frames.insert(inner.verdict_frames().await?),
+                };
                 for header in headers {
                     let author = header.author.ok_or_else(|| denied("node author missing"))?;
-                    if !covers(baseline, &header, author) && inner.visible_header(graph, &header)? {
+                    let writes = !verdict_frames.contains(&(author, header.author_sequence));
+                    if writes
+                        && !covers(baseline, &header, author)
+                        && inner.visible_header(graph, &header)?
+                    {
                         *operations += 1;
                     }
                 }
                 Ok(())
             },
-            async |inner, (_, _, operations_since_seal)| {
+            async |inner, (_, _, _, operations_since_seal)| {
                 Ok(TipObservation {
                     bookmark: inner
                         .workspace

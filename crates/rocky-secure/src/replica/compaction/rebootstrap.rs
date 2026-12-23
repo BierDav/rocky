@@ -89,6 +89,14 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(listed)
     }
+    async fn first_seal_past_base(&self, domain: Scope, id: i64) -> Result<usize, Error> {
+        Ok(match self.base_seal(id).await? {
+            Some(base) => self
+                .path_index(domain, base)?
+                .map_or(0, |installed| installed + 1),
+            None => 0,
+        })
+    }
     async fn base_precedes(
         &self,
         id: Option<i64>,
@@ -502,13 +510,29 @@ impl<A: RowApplication> Inner<A> {
             Some(id) => self.first_seal_past_missing_left_out(scope, id).await?,
             None => None,
         };
-        let next = past_missing_left_out.unwrap_or(next);
+        let verdict_wait = match self
+            .verdict_waits
+            .get(&domain)
+            .and_then(|waits| waits.get(&scope))
+        {
+            Some(seal) => self.path_index(domain, *seal)?,
+            None => None,
+        };
+        let waits_past_its_base = past_missing_left_out.or(verdict_wait);
+        let waits_for_key = waits_past_its_base.is_none() && self.waits_for_key(scope).await?;
+        let next = match (waits_past_its_base, id) {
+            (Some(start), _) => start,
+            (None, Some(id)) if waits_for_key => {
+                next.max(self.first_seal_past_base(domain, id).await?)
+            }
+            _ => next,
+        };
         let Some(seal) = path.get(next) else {
             return Ok(Vec::new());
         };
         let previous = next.checked_sub(1).and_then(|index| path.get(index));
-        if past_missing_left_out.is_none()
-            && !self.waits_for_key(scope).await?
+        if waits_past_its_base.is_none()
+            && !waits_for_key
             && self
                 .seal_coverage_waits_with_unverified(domain, seal, previous, &[held], None, time)
                 .await?

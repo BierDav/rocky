@@ -1275,7 +1275,12 @@ async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched(
         replica.checkpoint(tags).await.unwrap().to_bytes().unwrap(),
         before.to_bytes().unwrap()
     );
-    assert_eq!(observer.try_next().unwrap(), None);
+    assert!(
+        observer
+            .try_next()
+            .unwrap()
+            .is_none_or(|change| change.tables.is_empty())
+    );
     let rows = session.run("SELECT label FROM tags", vec![]).await.unwrap();
     assert_eq!(rows.rows, vec![vec![text("kept")]]);
 }

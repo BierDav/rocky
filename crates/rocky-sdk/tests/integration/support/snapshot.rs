@@ -431,7 +431,6 @@ impl Snapshot for sdk::ActivityPage {
                 sdk::ActivityKind::BootstrapStarted { peer, scopes } => json!({"kind":"bootstrap_started","peer":peer,"scopes":scopes}),
                 sdk::ActivityKind::BootstrapFinished { peer } => json!({"kind":"bootstrap_finished","peer":peer}),
                 sdk::ActivityKind::MemberSealFailed { error } => json!({"kind":"member_seal_failed","error":error}),
-                sdk::ActivityKind::ReplayedAwaitingOutcomes { transactions } => json!({"kind":"replayed_awaiting_outcomes","transactions":transactions}),
                 sdk::ActivityKind::RoutineSealFailed { error } => json!({"kind":"routine_seal_failed","error":error}),
                 sdk::ActivityKind::RightsChangeFailed { error } => json!({"kind":"rights_change_failed","error":error}),
                 sdk::ActivityKind::LocalRecoveryFailed { error } => json!({"kind":"local_recovery_failed","error":error}),

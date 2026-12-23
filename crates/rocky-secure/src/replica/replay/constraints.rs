@@ -239,6 +239,8 @@ enum Check<'a> {
     },
     Assertion {
         name: &'a str,
+        tables: &'a [String],
+        partition: &'a [SqlValue],
         sql: String,
         params: Vec<SqlValue>,
     },
@@ -349,6 +351,8 @@ fn replayed_checks<'a>(
             })?;
             checks.push(Check::Assertion {
                 name: assertion.name(),
+                tables,
+                partition,
                 sql: checked.sql,
                 params: checked.params,
             });
@@ -371,6 +375,13 @@ impl<A: RowApplication> Inner<A> {
         let mut settled = SettledScopes::new();
         let mut violated = Vec::new();
         for check in &checks {
+            if let Check::Assertion {
+                tables, partition, ..
+            } = check
+                && !self.holds_rows_of(tables, partition).await?
+            {
+                continue;
+            }
             match self.evaluate(check, &mut settled).await? {
                 Evaluated::Overflow => {
                     return Ok(Some(format!(
@@ -403,6 +414,39 @@ impl<A: RowApplication> Inner<A> {
             .zip(before)
             .find(|((_, after), before)| after.iter().any(|row| !before.contains(row)))
             .map(|((check, _), _)| check.failure()))
+    }
+
+    async fn holds_rows_of(
+        &self,
+        tables: &[String],
+        partition: &[SqlValue],
+    ) -> Result<bool, Error> {
+        let corrupt = || Error::Corrupt("assertion table".into());
+        let typed = self.workspace.typed.as_ref().ok_or_else(corrupt)?;
+        let schema = typed.rows.schema();
+        for name in tables {
+            let projected = typed.by_name(name).ok_or_else(corrupt)?;
+            let logical = schema.table(name).ok_or_else(corrupt)?;
+            let scope = if logical.partition_by.is_empty() {
+                Some(projected.scope)
+            } else {
+                let mut registered = None;
+                for (scope, tuple) in &self.partitions {
+                    if scope.table == projected.scope.table
+                        && super::super::partition::partition_values(schema, logical, tuple)?
+                            == partition
+                    {
+                        registered = Some(*scope);
+                    }
+                }
+                registered
+            };
+            match scope {
+                Some(scope) if self.holds_rows(scope).await? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     async fn before_the_transaction<T>(

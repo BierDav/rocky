@@ -109,7 +109,7 @@ impl<A: RowApplication> Inner<A> {
             })
             .await?;
         for redo in &mut redo {
-            redo.members.retain(|(hash, _)| !own.contains(hash));
+            redo.members.retain(|known| !own.contains(&known.hash));
         }
         redo.retain(|redo| !redo.members.is_empty());
         Ok(LinkedReplay(redo))
@@ -120,7 +120,7 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, false).await?;
+            self.redo_under(redo, time, Rules::UNPUBLISHED).await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1247,7 +1247,8 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        let mut recorded = BTreeMap::new();
+        let stated = self.sealed_without_deciding(&scopes).await?;
+        let mut admitted = BTreeSet::new();
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
             for record in collect_rows(
@@ -1265,8 +1266,9 @@ impl<A: RowApplication> Inner<A> {
                     return Err(corrupt());
                 };
                 let hash = super::super::checkpoint::hash_of(bytes)?;
-                let admitted = !matches!(dropped, SqlValue::Text(reason) if reason == "admission");
-                recorded.insert(hash, admitted);
+                if admitted_before(dropped) {
+                    admitted.insert(hash);
+                }
                 if *after != 0 && !kept_members.contains(&hash) {
                     self.conn
                         .execute(
@@ -1296,7 +1298,12 @@ impl<A: RowApplication> Inner<A> {
         }
         members.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let mut redo: Vec<Redo> = Vec::new();
-        for (order, _, transaction, member) in members {
+        for (order, _, transaction, (hash, member)) in members {
+            let member = RedoMember {
+                hash,
+                member,
+                admitted: admitted.contains(&hash),
+            };
             match redo.iter_mut().find(|redo| redo.transaction == transaction) {
                 Some(redo) => redo.members.push(member),
                 None => redo.push(Redo {
@@ -1306,8 +1313,12 @@ impl<A: RowApplication> Inner<A> {
                 }),
             }
         }
-        self.redo_recorded(redo, time, Some(&recorded), publish_outcomes)
-            .await?;
+        let rules = Rules {
+            stated: Some(&stated),
+            hints_from_era: i64::MIN,
+            publishes: publish_outcomes,
+        };
+        self.redo_under(redo, time, rules).await?;
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;
         }
@@ -1315,6 +1326,53 @@ impl<A: RowApplication> Inner<A> {
             self.seal_replayed(id, bound).await?;
         }
         Ok(BTreeSet::new())
+    }
+
+    async fn sealed_without_deciding(
+        &self,
+        scopes: &[(i64, ResourceScope)],
+    ) -> Result<StatedOutcomes, Error> {
+        let mut stated = StatedOutcomes::new();
+        for (id, scope) in scopes {
+            let mut holds_every_linked_table = false;
+            if let Some(linked) = self.linked_tables_held(*scope)? {
+                holds_every_linked_table = true;
+                for scope in linked {
+                    holds_every_linked_table &= self.holds_rows(scope).await?;
+                }
+            }
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT txn,dropped,violated FROM secure_replayed r WHERE scope=?1 AND sealed=1 AND (?2=0 OR members>(SELECT COUNT(*) FROM secure_replayed held WHERE held.txn=r.txn))",
+                        [*id, i64::from(holds_every_linked_table)],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let (transaction, dropped) = match row.as_slice() {
+                    [SqlValue::Blob(transaction), SqlValue::Null, _] => (transaction, None),
+                    [
+                        SqlValue::Blob(transaction),
+                        SqlValue::Text(reason),
+                        violated,
+                    ] => (
+                        transaction,
+                        Some(Dropped {
+                            reason: reason_named(reason)?,
+                            violated: match violated {
+                                SqlValue::Text(violated) => Some(violated.clone()),
+                                _ => None,
+                            },
+                        }),
+                    ),
+                    _ => return Err(Error::Corrupt("sealed outcome".into())),
+                };
+                stated.insert(super::super::checkpoint::row_of(transaction)?, dropped);
+            }
+        }
+        Ok(stated)
     }
 
     async fn linked_components(

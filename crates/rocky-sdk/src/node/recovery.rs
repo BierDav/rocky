@@ -294,14 +294,6 @@ impl Node {
             if routine_due {
                 self.seal_observed(scope, observed).await?;
             }
-            let awaiting = self.replica.awaiting_outcomes().await?;
-            if !awaiting.is_empty() {
-                self.activity.record_changed(
-                    crate::activity::ActivityKind::ReplayedAwaitingOutcomes {
-                        transactions: awaiting.len(),
-                    },
-                );
-            }
             Ok::<_, Failure>(None)
         }
         .await;

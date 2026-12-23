@@ -1,19 +1,21 @@
-use super::super::compaction::{self, Replica, bookmark, follow_main, insert, sign_seal, titles};
+use super::super::compaction::{
+    self, Replica, bookmark, follow_main, insert, scalar, sign_seal, titles,
+};
 use super::super::generations::{identity_insert, text, write};
 use super::pending_close::*;
 use super::*;
 use rocky_core::SqlValue;
 use rocky_credentials::AuthorMark;
 
-struct Devices<const N: usize> {
-    lineage: Lineage,
-    dir: Scratch,
-    keys: [PrivateKey; N],
-    replicas: Vec<Replica>,
+pub(super) struct Devices<const N: usize> {
+    pub(super) lineage: Lineage,
+    pub(super) dir: Scratch,
+    pub(super) keys: [PrivateKey; N],
+    pub(super) replicas: Vec<Replica>,
 }
 
 impl<const N: usize> Devices<N> {
-    async fn following_main() -> Self {
+    pub(super) async fn following_main() -> Self {
         let lineage = Lineage::new();
         let dir = Scratch::new().await;
         let keys: [PrivateKey; N] = std::array::from_fn(|_| PrivateKey::new());
@@ -30,7 +32,7 @@ impl<const N: usize> Devices<N> {
             replicas,
         }
     }
-    async fn send(&self, author: usize, target: usize) -> Vec<ReceiveStatus> {
+    pub(super) async fn send(&self, author: usize, target: usize) -> Vec<ReceiveStatus> {
         receive(
             &self.lineage,
             (&self.replicas[author], &self.keys[author]),
@@ -38,7 +40,7 @@ impl<const N: usize> Devices<N> {
         )
         .await
     }
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         tip: rocky_core::TipId,
         frontier: Vec<AuthorMark>,
@@ -54,14 +56,14 @@ impl<const N: usize> Devices<N> {
         }
         next
     }
-    async fn list_bases(&self, source: usize, target: usize) {
+    pub(super) async fn list_bases(&self, source: usize, target: usize) {
         let sealer = &self.replicas[source];
         sealer.compact(self.lineage.domain, 0).await.unwrap();
         compaction::list_checkpoints(&self.lineage, sealer).await;
         let listed = sealer.tip_statements(None, 32).await.unwrap();
         self.finalize(target, &listed).await;
     }
-    async fn import_base(&self, source: usize, target: usize) {
+    pub(super) async fn import_base(&self, source: usize, target: usize) {
         self.list_bases(source, target).await;
         let sealer = &self.replicas[source];
         for table in ["items", "tags"] {
@@ -75,25 +77,25 @@ impl<const N: usize> Devices<N> {
             .await;
         }
     }
-    async fn frontier(&self, replica: usize) -> Vec<AuthorMark> {
+    pub(super) async fn frontier(&self, replica: usize) -> Vec<AuthorMark> {
         self.replicas[replica]
             .seal_frontier(self.lineage.domain, false)
             .await
             .unwrap()
     }
-    fn without(&self, frontier: &[AuthorMark], author: usize) -> Vec<AuthorMark> {
+    pub(super) fn without(&self, frontier: &[AuthorMark], author: usize) -> Vec<AuthorMark> {
         frontier
             .iter()
             .filter(|mark| mark.author != writer_of(&self.keys[author]))
             .cloned()
             .collect()
     }
-    async fn finalize(&self, replica: usize, statements: &[TipStatement]) {
+    pub(super) async fn finalize(&self, replica: usize, statements: &[TipStatement]) {
         let replica = &self.replicas[replica];
         replica.receive_tip_statements(statements).await.unwrap();
         replica.finalize_path(self.lineage.domain).await.unwrap();
     }
-    async fn titles(&self, replica: usize) -> Vec<Vec<SqlValue>> {
+    pub(super) async fn titles(&self, replica: usize) -> Vec<Vec<SqlValue>> {
         titles(&self.replicas[replica]).await
     }
 }
@@ -564,6 +566,328 @@ async fn a_left_out_write_whose_author_was_revoked_here_waits_for_a_listed_check
 }
 
 #[tokio::test]
+async fn a_sealed_write_whose_author_was_revoked_here_waits_for_a_listed_checkpoint() {
+    let (inserts, edits, sealer, late) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    devices.send(inserts, edits).await;
+    devices.send(inserts, sealer).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, sealer).await;
+    assert_eq!(
+        devices.send(edits, late).await,
+        [ReceiveStatus::PendingDependencies]
+    );
+    devices.replicas[late]
+        .learn_revocations(&compaction::revoked_signers::node_revocation(
+            &devices.lineage,
+            &devices.keys[edits],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    devices.send(inserts, late).await;
+    let covered = devices.frontier(sealer).await;
+    let editor = writer_of(&devices.keys[edits]);
+    assert!(
+        devices
+            .frontier(late)
+            .await
+            .iter()
+            .all(|mark| mark.author != editor),
+        "a device can't seal a write it refused"
+    );
+    devices.replicas[late]
+        .audit(devices.lineage.scope("items"))
+        .await
+        .unwrap();
+    devices
+        .publish(devices.replicas[sealer].followed_tip().await, covered)
+        .await;
+    devices.finalize(sealer, &[]).await;
+    devices.finalize(late, &[]).await;
+    let waiting = devices.replicas[late]
+        .compaction_status(devices.lineage.domain)
+        .await
+        .unwrap()
+        .waiting;
+    assert!(
+        waiting.is_some_and(|reason| reason.contains("missing frames")),
+        "the seal covers the edit that is refused here"
+    );
+    devices.import_base(sealer, late).await;
+    assert_eq!(devices.titles(sealer).await, devices.titles(late).await);
+}
+
+#[tokio::test]
+async fn a_write_accepted_before_its_author_was_revoked_survives_a_replay() {
+    let (inserts, edits, late) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    devices.send(inserts, edits).await;
+    devices.send(inserts, late).await;
+    insert(&devices.replicas[inserts], "concurrent", "arrives late").await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, late).await;
+    devices.replicas[late]
+        .learn_revocations(&compaction::revoked_signers::node_revocation(
+            &devices.lineage,
+            &devices.keys[edits],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    devices.send(inserts, late).await;
+    assert_eq!(
+        devices.titles(late).await,
+        [
+            vec![text("concurrent"), text("arrives late")],
+            vec![text("shared"), text("edited")],
+        ],
+        "the late insert replays the edit after it, which was accepted before the revocation"
+    );
+}
+
+#[tokio::test]
+async fn a_seal_alone_decides_whether_a_revoked_authors_accepted_write_stays() {
+    let (inserts, edits, accepted, never_saw) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    for target in [edits, accepted, never_saw] {
+        devices.send(inserts, target).await;
+    }
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, accepted).await;
+    let covering_the_edit = devices.frontier(accepted).await;
+    for replica in [accepted, never_saw] {
+        devices.replicas[replica]
+            .learn_revocations(&compaction::revoked_signers::node_revocation(
+                &devices.lineage,
+                &devices.keys[edits],
+                rocky_credentials::RevocationMode::Lost,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+    }
+    let without_the_edit = devices.frontier(never_saw).await;
+    let tip = devices
+        .publish(
+            devices.replicas[accepted].followed_tip().await,
+            without_the_edit,
+        )
+        .await;
+    for replica in [accepted, never_saw] {
+        devices.finalize(replica, &[]).await;
+        assert_eq!(
+            devices.titles(replica).await,
+            [vec![text("shared"), text("inserted")]],
+            "no device keeps an edit that others can never receive"
+        );
+    }
+    devices.publish(tip, covering_the_edit).await;
+    devices.finalize(accepted, &[]).await;
+    assert_eq!(
+        devices.titles(accepted).await,
+        [vec![text("shared"), text("edited")]],
+        "a device that accepted the edit seals it like the device that covered it"
+    );
+}
+
+async fn revoke<const N: usize>(devices: &Devices<N>, node: usize, learners: &[usize]) {
+    let revocations = compaction::revoked_signers::node_revocation(
+        &devices.lineage,
+        &devices.keys[node],
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    for learner in learners {
+        devices.replicas[*learner]
+            .learn_revocations(&revocations)
+            .await
+            .unwrap();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HolderLearns {
+    BeforeTheSeal,
+    AfterTheSeal,
+    WhileItsBaseIsPrepared,
+}
+
+async fn a_seal_covers_a_write_built_on_a_revoked_one(learns: HolderLearns) {
+    let (admin, edits, holder, informed) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    let items = devices.lineage.scope("items");
+    insert(&devices.replicas[admin], "shared", "inserted").await;
+    for target in [edits, holder, informed] {
+        devices.send(admin, target).await;
+    }
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    for target in [holder, informed] {
+        devices.send(edits, target).await;
+    }
+    write(
+        &devices.replicas[holder],
+        "UPDATE items SET title='by the holder' WHERE key='shared'",
+    )
+    .await;
+    write(
+        &devices.replicas[admin],
+        "UPDATE items SET title='by the admin, later' WHERE key='shared'",
+    )
+    .await;
+    devices.send(admin, holder).await;
+    devices.send(holder, informed).await;
+    revoke(&devices, edits, &[admin, informed]).await;
+    if learns == HolderLearns::BeforeTheSeal {
+        revoke(&devices, edits, &[holder]).await;
+    }
+    devices.send(holder, admin).await;
+    let missing = devices.replicas[admin].missing_heads(items).await.unwrap();
+    let evidence = devices.replicas[informed]
+        .revoked_heads(
+            devices.keys[admin].public_key(),
+            &devices.lineage.credentials(2, &devices.keys[admin]),
+            items,
+            &missing,
+        )
+        .await
+        .unwrap();
+    devices.replicas[admin]
+        .receive_revoked_heads(items, evidence)
+        .await
+        .unwrap();
+    let frontier = devices.frontier(admin).await;
+    let holder_writes = writer_of(&devices.keys[holder]);
+    assert!(
+        frontier.iter().any(|mark| mark.author == holder_writes),
+        "the seal covers the write that builds on the revoked one"
+    );
+    devices
+        .publish(devices.replicas[admin].followed_tip().await, frontier)
+        .await;
+    for replica in [admin, holder] {
+        devices.finalize(replica, &[]).await;
+    }
+    match learns {
+        HolderLearns::BeforeTheSeal => {}
+        HolderLearns::AfterTheSeal => revoke(&devices, edits, &[holder]).await,
+        HolderLearns::WhileItsBaseIsPrepared => {
+            let replica = &devices.replicas[holder];
+            let (first, resume_first) = replica.pause_base_prepare().await;
+            let (compacted, ()) = tokio::join!(replica.compact(devices.lineage.domain, 0), async {
+                first.await.unwrap();
+                let (second, resume_second) = replica.pause_base_prepare().await;
+                resume_first.send(()).unwrap();
+                second.await.unwrap();
+                revoke(&devices, edits, &[holder]).await;
+                resume_second.send(()).unwrap();
+            });
+            assert!(matches!(compacted, Err(crate::Error::Conflict)));
+        }
+    }
+    devices.finalize(holder, &[]).await;
+    assert_eq!(devices.titles(admin).await, devices.titles(holder).await);
+    let unsealed = "SELECT count(*) FROM secure_replayed WHERE sealed=0 AND dropped IS NULL";
+    for replica in [admin, holder] {
+        assert_eq!(scalar(&devices.replicas[replica], unsealed).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_covered_write_is_sealed_although_it_builds_on_a_revoked_authors_write() {
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::BeforeTheSeal).await;
+}
+
+#[tokio::test]
+async fn a_revocation_learned_after_a_seal_finalizes_that_seal_again() {
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::AfterTheSeal).await;
+}
+
+#[tokio::test]
+async fn a_revocation_learned_while_a_base_is_prepared_drops_that_base() {
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::WhileItsBaseIsPrepared).await;
+}
+
+#[tokio::test]
+async fn a_device_without_its_keys_learns_a_revocation_that_reopens_a_seal() {
+    let (inserts, edits, holder) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    for target in [edits, holder] {
+        devices.send(inserts, target).await;
+    }
+    let without_the_edit = devices.frontier(inserts).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, holder).await;
+    devices
+        .publish(
+            devices.replicas[inserts].followed_tip().await,
+            without_the_edit,
+        )
+        .await;
+    devices.finalize(holder, &[]).await;
+    devices.replicas[holder].logout().await;
+    revoke(&devices, edits, &[holder]).await;
+}
+
+#[tokio::test]
+async fn a_revocation_learned_after_the_seal_leaves_the_same_rows() {
+    let (inserts, edits, before, after) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    for target in [edits, before, after] {
+        devices.send(inserts, target).await;
+    }
+    let without_the_edit = devices.frontier(inserts).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    for target in [before, after] {
+        devices.send(edits, target).await;
+    }
+    revoke(&devices, edits, &[before]).await;
+    devices
+        .publish(
+            devices.replicas[inserts].followed_tip().await,
+            without_the_edit,
+        )
+        .await;
+    for replica in [before, after] {
+        devices.finalize(replica, &[]).await;
+    }
+    revoke(&devices, edits, &[after]).await;
+    devices.finalize(after, &[]).await;
+    assert_eq!(devices.titles(before).await, devices.titles(after).await);
+}
+
+#[tokio::test]
 async fn a_write_after_a_seal_builds_on_what_that_seal_left_out() {
     let (a, b, c) = (0, 1, 2);
     let devices = Devices::<3>::following_main().await;
@@ -710,6 +1034,63 @@ async fn a_table_ahead_of_the_next_seal_is_not_offered_the_checkpoint_it_already
         1
     );
     assert!(joining.listed_replacements(items).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_write_waiting_for_its_key_is_not_offered_the_checkpoint_already_installed() {
+    let (sealer, joining) = (0, 1);
+    let mut devices = Devices::<2>::following_main().await;
+    let items = devices.lineage.scope("items");
+    insert(&devices.replicas[sealer], "sealed", "in the base").await;
+    identity_insert(
+        &session(&devices.replicas[sealer]).await,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![text("tag"), text("not pulled yet")],
+    )
+    .await
+    .unwrap();
+    let frontier = devices.frontier(sealer).await;
+    devices
+        .publish(devices.replicas[sealer].followed_tip().await, frontier)
+        .await;
+    devices.finalize(sealer, &[]).await;
+    devices.list_bases(sealer, joining).await;
+    compaction::import_checkpoint(
+        &devices.lineage,
+        &devices.replicas[sealer],
+        &devices.replicas[joining],
+        &devices.keys[joining],
+        items,
+    )
+    .await;
+    let mut config = devices.lineage.config(3, &devices.keys[joining]);
+    config.keys.retain(|key| key.scope != items);
+    drop(devices.replicas.remove(joining));
+    let keyless = devices
+        .lineage
+        .open_with(
+            &devices.dir.path().join(format!("d{joining}.db")),
+            config,
+            3,
+            Some(devices.lineage.projection(3)),
+        )
+        .await
+        .unwrap();
+    devices.replicas.insert(joining, keyless);
+    insert(&devices.replicas[sealer], "later", "after the seal").await;
+    let end = |device: usize| (&devices.replicas[device], &devices.keys[device]);
+    let mut later = frames_by(&devices.lineage, end(sealer), end(joining)).await;
+    later.retain(|frame| frame.operation_ref().unwrap().header.extensions.scope == items);
+    for status in devices.replicas[joining].receive_all(later).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::MissingKey);
+    }
+    assert!(
+        devices.replicas[joining]
+            .listed_replacements(items)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

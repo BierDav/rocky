@@ -31,6 +31,7 @@ struct Bundle {
     writes: Vec<Write>,
     intent: Option<rocky_core::replay::Intent>,
     outcome: Option<rocky_core::replay::OutcomeRecord>,
+    verdicts: Option<rocky_core::replay::SealVerdicts>,
 }
 
 pub(super) fn charge_publication(bytes: &[u8], used: &mut usize) -> Result<(), Error> {
@@ -189,6 +190,7 @@ pub(super) fn compact(
             writes,
             intent: body.intent,
             outcome: body.outcome,
+            verdicts: body.verdicts,
         })?,
         creations: envelope.creations,
     })
@@ -221,15 +223,21 @@ pub(super) fn expand(
         }
         intent.check().map_err(denied)?;
     }
-    if let Some(outcome) = &body.outcome {
-        if !body.writes.is_empty()
+    if body.outcome.is_some() || body.verdicts.is_some() {
+        let carries_more = !body.writes.is_empty()
             || body.membership.is_some()
             || body.intent.is_some()
             || !body.carried.is_empty()
-        {
-            return Err(denied("an outcome frame carries more than its record"));
+            || (body.outcome.is_some() && body.verdicts.is_some());
+        if carries_more {
+            return Err(denied("a record frame carries more than its record"));
         }
+    }
+    if let Some(outcome) = &body.outcome {
         outcome.check().map_err(denied)?;
+    }
+    if let Some(verdicts) = &body.verdicts {
+        verdicts.check().map_err(denied)?;
     }
     let fields = definition
         .field_ordinals(scope.table)
@@ -331,6 +339,7 @@ pub(super) fn expand(
         writes,
         intent: body.intent,
         outcome: body.outcome,
+        verdicts: body.verdicts,
         creations: envelope.creations,
     })
 }

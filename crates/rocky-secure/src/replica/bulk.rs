@@ -110,9 +110,9 @@ impl<A: RowApplication> Inner<A> {
             descriptor,
         }))
     }
-    pub(super) fn is_outcome_record(&self, frame: &EncryptedFrame) -> bool {
+    pub(super) fn is_record_frame(&self, frame: &EncryptedFrame) -> bool {
         self.row_payload(frame)
-            .is_ok_and(|payload| payload.outcome().is_some())
+            .is_ok_and(|payload| payload.is_record())
     }
     pub(super) async fn check_migration_frame(
         &self,
@@ -129,7 +129,7 @@ impl<A: RowApplication> Inner<A> {
                 {
                     return Err(denied("migration inclusion proof missing"));
                 }
-            } else if !self.is_outcome_record(frame) {
+            } else if !self.is_record_frame(frame) {
                 let graph = self.graph_for(op.header.extensions.scope.domain)?;
                 if let Some(opening) = graph.openings().iter().find(|o| o.tip().ok() == Some(tip)) {
                     let parent = graph

@@ -4,17 +4,6 @@ use rocky_core::replay::{DropReason, TransactionOutcome};
 #[cfg(not(target_family = "wasm"))]
 mod convergence;
 
-async fn lose_outcome_records(replica: &EncryptedReplica<TypedRows>) {
-    let inner = replica.inner.lock(crate::replica::Class::Background).await;
-    for table in ["secure_outcomes", "secure_outcome_members"] {
-        inner
-            .conn
-            .execute(&format!("DELETE FROM {table}"), ())
-            .await
-            .unwrap();
-    }
-}
-
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn revoking_a_partition_preserves_a_saved_line_authors_drop_after_reopen() {
     let root = Scratch::new().await;
@@ -332,67 +321,6 @@ async fn a_partial_holder_drops_its_member_when_a_full_holders_record_says_so() 
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_seal_covers_a_transaction_once_every_member_has_a_record() {
-    let root = rocky_platform::fs::Scratch::new().await;
-    let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
-    let (w, r) = (PrivateKey::new(), PrivateKey::new());
-    let writer = f
-        .open(
-            &root.path().join("w.sqlite"),
-            w.clone(),
-            f.grant(None, &all()),
-        )
-        .await;
-    let partial = f
-        .open(
-            &root.path().join("r.sqlite"),
-            r.clone(),
-            f.grant(Some(&["A"]), &all()),
-        )
-        .await;
-    f.key(&writer, "A", [1; 32]).await;
-    f.key(&writer, "B", [2; 32]).await;
-    f.key(&partial, "A", [1; 32]).await;
-    let both = insert(&f, &writer, &["A", "B"], &[("A", "a", 1), ("B", "b", 1)], 1).await;
-    let [record] = records(&f, &writer, &w, "A")
-        .await
-        .try_into()
-        .expect("the author records its transaction in every member's log at commit");
-    let member = both
-        .iter()
-        .find(|frame| frame.scope().unwrap() == f.scope("A"))
-        .unwrap()
-        .clone();
-    assert_eq!(
-        partial.receive(member).await.unwrap(),
-        ReceiveStatus::Applied
-    );
-    partial.seal_replayed_for_test(f.scope("A")).await.unwrap();
-    assert_eq!(
-        partial.unsealed_replayed_transactions().await.unwrap(),
-        1,
-        "only A's own record names its member; B has none here yet"
-    );
-    assert_eq!(
-        partial.receive(record).await.unwrap(),
-        ReceiveStatus::Applied
-    );
-    partial.seal_replayed_for_test(f.scope("A")).await.unwrap();
-    assert_eq!(partial.unsealed_replayed_transactions().await.unwrap(), 0);
-
-    lose_outcome_records(&writer).await;
-    writer.publish_missing_outcomes().await.unwrap();
-    assert_eq!(
-        records(&f, &writer, &w, "A").await.len(),
-        2,
-        "a replica holding the transaction whole fills in a lost record"
-    );
-    assert_eq!(records(&f, &writer, &w, "B").await.len(), 2);
-    writer.publish_missing_outcomes().await.unwrap();
-    assert_eq!(records(&f, &writer, &w, "A").await.len(), 2);
-}
-
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_rewind_waits_for_its_partition_keys_and_records_only_changed_outcomes() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
@@ -646,15 +574,5 @@ async fn a_transaction_after_more_authors_than_a_record_has_members_still_commit
     {
         assert_eq!(status.unwrap(), ReceiveStatus::Applied);
     }
-    lose_outcome_records(&writer).await;
-    writer
-        .publish_missing_outcomes()
-        .await
-        .expect("a seal's outcome step publishes records past the member bound");
-    assert_eq!(
-        records(&f, &writer, &w, "A").await.len(),
-        2,
-        "the backfill publishes a record again"
-    );
     assert_eq!(keys(&f, &reader, &["A", "B"]).await.len(), authors + 2);
 }

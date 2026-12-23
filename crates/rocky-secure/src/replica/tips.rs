@@ -847,8 +847,12 @@ impl<A: RowApplication> Inner<A> {
         if changed {
             self.invalidate_context();
         }
-        if changed && let Some((scope, _)) = self.workspace.followed.clone() {
-            self.revalidate_finalized(scope, true).await?;
+        if let Some((scope, _)) = self.workspace.followed.clone() {
+            if changed {
+                self.revalidate_finalized(scope, true).await?;
+            }
+            self.reopen_where_a_revoked_author_is_left_out(scope)
+                .await?;
         }
         if changed {
             for domain in self.graphs.keys().copied().collect::<Vec<_>>() {
@@ -2420,6 +2424,9 @@ fn admits_bounds(
 impl FramePath {
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
         admits_bounds(&self.bounds, self.end, author, sequence)
+    }
+    pub(super) fn leaves_out(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
+        Ok(self.end == PathEnd::Visible && !self.admits(author, sequence)?)
     }
 }
 impl TargetFramePaths<'_> {

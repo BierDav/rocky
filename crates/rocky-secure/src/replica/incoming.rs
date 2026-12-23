@@ -820,6 +820,12 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
+                "UPDATE secure_retained SET records=records-1,bytes=bytes-(SELECT LENGTH(header)+LENGTH(body) FROM secure_operations WHERE hash=?)",
+                [hash.as_bytes().to_vec()],
+            )
+            .await?;
+        self.conn
+            .execute(
                 "DELETE FROM secure_operations WHERE hash=?",
                 [hash.as_bytes().to_vec()],
             )

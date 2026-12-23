@@ -1333,6 +1333,10 @@ impl<A: RowApplication> Inner<A> {
                 {
                     redo.order.0 = era - 1;
                 }
+                let sealed = redo.order.0 < era;
+                for member in &mut redo.members {
+                    member.admitted = sealed;
+                }
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
             let rules = Rules {
@@ -1386,7 +1390,7 @@ impl<A: RowApplication> Inner<A> {
             let rows = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND era<>? AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence",
+                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND (era<>? OR dropped='admission') AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence",
                         [*scope, target, *scope, bound, *through],
                     )
                     .await?,

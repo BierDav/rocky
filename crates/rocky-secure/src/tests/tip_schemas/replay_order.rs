@@ -600,6 +600,10 @@ async fn a_sealed_write_whose_author_was_revoked_here_waits_for_a_listed_checkpo
             .all(|mark| mark.author != editor),
         "a device can't seal a write it refused"
     );
+    devices.replicas[late]
+        .audit(devices.lineage.scope("items"))
+        .await
+        .unwrap();
     devices
         .publish(devices.replicas[sealer].followed_tip().await, covered)
         .await;
@@ -649,6 +653,56 @@ async fn a_write_accepted_before_its_author_was_revoked_survives_a_replay() {
             vec![text("shared"), text("edited")],
         ],
         "the late insert replays the edit after it, which was accepted before the revocation"
+    );
+}
+
+#[tokio::test]
+async fn a_seal_alone_decides_whether_a_revoked_authors_accepted_write_stays() {
+    let (inserts, edits, accepted, never_saw) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    for target in [edits, accepted, never_saw] {
+        devices.send(inserts, target).await;
+    }
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, accepted).await;
+    let covering_the_edit = devices.frontier(accepted).await;
+    for replica in [accepted, never_saw] {
+        devices.replicas[replica]
+            .learn_revocations(&compaction::revoked_signers::node_revocation(
+                &devices.lineage,
+                &devices.keys[edits],
+                rocky_credentials::RevocationMode::Lost,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+    }
+    let without_the_edit = devices.frontier(never_saw).await;
+    let tip = devices
+        .publish(
+            devices.replicas[accepted].followed_tip().await,
+            without_the_edit,
+        )
+        .await;
+    for replica in [accepted, never_saw] {
+        devices.finalize(replica, &[]).await;
+        assert_eq!(
+            devices.titles(replica).await,
+            [vec![text("shared"), text("inserted")]],
+            "no device keeps an edit that others can never receive"
+        );
+    }
+    devices.publish(tip, covering_the_edit).await;
+    devices.finalize(accepted, &[]).await;
+    assert_eq!(
+        devices.titles(accepted).await,
+        [vec![text("shared"), text("edited")]],
+        "a device that accepted the edit seals it like the device that covered it"
     );
 }
 

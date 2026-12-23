@@ -46,7 +46,7 @@ impl Extensions {
     }
 }
 
-pub(crate) const ROW_FORMAT: u8 = 22;
+pub(crate) const ROW_FORMAT: u8 = 23;
 pub(crate) const MAX_PREVIOUS: usize = 64;
 pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chain is unknown";
 

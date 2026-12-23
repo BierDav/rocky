@@ -85,6 +85,43 @@ impl<A: RowApplication> Inner<A> {
         let seal = self.path_index(domain, seal.id().map_err(credential)?)?;
         Ok(seal.is_some() && base >= seal)
     }
+    pub(in crate::replica) async fn outside_last_cut(
+        &self,
+        scope: ResourceScope,
+        applied: &BTreeSet<Hash>,
+    ) -> Result<BTreeSet<Hash>, Error> {
+        if applied.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let id = self.scope_id(scope).await?;
+        let mut params = vec![
+            SqlValue::Integer(id),
+            SqlValue::Integer(self.last_bound(id).await?),
+        ];
+        params.extend(
+            applied
+                .iter()
+                .map(|hash| SqlValue::Blob(hash.as_bytes().to_vec())),
+        );
+        collect_rows(
+            self.conn
+                .query(
+                    format!(
+                        "SELECT hash FROM secure_applied WHERE scope=? AND position>? AND hash IN ({})",
+                        vec!["?"; applied.len()].join(",")
+                    ),
+                    bindings(params),
+                )
+                .await?,
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(hash)] => checkpoint::hash_of(hash),
+            _ => Err(Error::Corrupt("applied head".into())),
+        })
+        .collect()
+    }
     pub(super) async fn applied_after(
         &self,
         id: i64,
@@ -127,7 +164,7 @@ impl<A: RowApplication> Inner<A> {
             let held = collect_rows(
                 self.conn
                     .query(
-                        "SELECT COUNT(DISTINCT log_sequence) FROM secure_position_sources WHERE scope=? AND signer=? AND kind<>2 AND (?=0 OR pending=0) AND log_sequence BETWEEN ? AND ?",
+                        "SELECT COUNT(DISTINCT log_sequence) FROM secure_position_sources WHERE scope=? AND signer=? AND kind<>2 AND (?=0 OR applied=1) AND log_sequence BETWEEN ? AND ?",
                         bindings(vec![
                             SqlValue::Blob(encode(&scope)?),
                             SqlValue::Blob(log.author.as_bytes().to_vec()),

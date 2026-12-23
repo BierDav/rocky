@@ -329,6 +329,21 @@ impl RestoredBehindALeftOutEdit {
             .unwrap()
             .waiting
     }
+    async fn base_covers_the_edit(&self) -> bool {
+        let positions = self.devices.replicas[Self::SEALER]
+            .replayed_positions()
+            .await
+            .unwrap();
+        let editor = writer_of(&self.devices.keys[Self::EDITS]);
+        let ((_, edit), _) = positions
+            .values()
+            .find(|((_, stamp), _)| stamp.author == editor)
+            .unwrap();
+        self.devices.replicas[Self::RESTORED]
+            .base_covers(self.devices.lineage.scope("items"), edit)
+            .await
+            .unwrap()
+    }
     async fn assert_converged(&self) {
         let devices = &self.devices;
         assert_eq!(self.restored_waits_for().await, None);
@@ -368,6 +383,7 @@ async fn a_base_whose_seal_left_an_edit_out_waits_for_it_before_the_next_seal() 
         case.restored_waits_for().await.as_deref(),
         Some(crate::replica::LEFT_OUT_OF_BASE)
     );
+    assert!(!case.base_covers_the_edit().await);
     case.devices.send(Case::EDITS, Case::RESTORED).await;
     case.devices.finalize(Case::RESTORED, &[]).await;
     case.assert_converged().await;
@@ -478,6 +494,90 @@ async fn an_edit_received_with_its_insert_applies_in_any_order_of_its_heads() {
         }
     }
     panic!("the insert never sorted on both sides of the older head");
+}
+
+#[tokio::test]
+async fn a_left_out_write_whose_author_was_revoked_here_waits_for_a_listed_checkpoint() {
+    type Case = RestoredBehindALeftOutEdit;
+    let case = Case::new().await;
+    let lineage = &case.devices.lineage;
+    let restored = &case.devices.replicas[Case::RESTORED];
+    case.devices.send(Case::EDITS, Case::RESTORED).await;
+    restored
+        .learn_revocations(&compaction::revoked_signers::node_revocation(
+            lineage,
+            &case.devices.keys[Case::EDITS],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    case.devices.send(Case::INSERTS, Case::RESTORED).await;
+    case.seal_everything().await;
+    assert_eq!(
+        case.restored_waits_for().await.as_deref(),
+        Some(crate::replica::LEFT_OUT_OF_BASE),
+        "the full device sealed the edit that is refused here"
+    );
+    case.devices.import_base(Case::SEALER, Case::RESTORED).await;
+    assert_eq!(case.restored_waits_for().await, None);
+    assert_eq!(
+        case.devices.titles(Case::SEALER).await,
+        case.devices.titles(Case::RESTORED).await
+    );
+}
+
+#[tokio::test]
+async fn a_write_after_a_seal_builds_on_what_that_seal_left_out() {
+    let (a, b, c) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[a], "shared", "from a").await;
+    devices.send(a, c).await;
+    let tag = async |replica: &Replica, key: &str, transaction: &[&str]| {
+        let sql = session(replica).await;
+        sql.run("BEGIN", vec![]).await.unwrap();
+        for statement in transaction {
+            sql.run(statement, vec![]).await.unwrap();
+        }
+        identity_insert(
+            &sql,
+            "INSERT INTO tags(key,label) VALUES(?,?)",
+            vec![text(key), text("tag")],
+        )
+        .await
+        .unwrap();
+        sql.run("COMMIT", vec![]).await.unwrap();
+    };
+    tag(&devices.replicas[b], "uncovered", &[]).await;
+    devices.send(b, c).await;
+    devices.send(b, a).await;
+    tag(
+        &devices.replicas[c],
+        "covered",
+        &["UPDATE items SET title='from c' WHERE key='shared'"],
+    )
+    .await;
+    devices.send(c, a).await;
+    let seal = async |tip| {
+        let frontier = devices.without(&devices.frontier(a).await, b);
+        let next = devices.publish(tip, frontier).await;
+        devices.finalize(a, &[]).await;
+        next
+    };
+    let tip = seal(devices.replicas[a].followed_tip().await).await;
+    let last_title = async || devices.titles(a).await[0].last().cloned();
+    assert_eq!(last_title().await, Some(text("from c")));
+    write(
+        &devices.replicas[a],
+        "UPDATE items SET title='last' WHERE key='shared'",
+    )
+    .await;
+    seal(tip).await;
+    assert_eq!(
+        last_title().await,
+        Some(text("last")),
+        "the edit made after seeing c's transaction still wins"
+    );
 }
 
 #[tokio::test]

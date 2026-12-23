@@ -2,12 +2,10 @@ use super::*;
 use rocky_core::replay::{BaseMark, OutcomeRecord};
 
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
-const OUTCOME_MEMBERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_members(txn BLOB NOT NULL,member INTEGER NOT NULL,PRIMARY KEY(txn,member)) WITHOUT ROWID";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
 pub(in crate::replica) const SCHEMA: &[&str] = &[
     OUTCOMES_TABLE,
-    OUTCOME_MEMBERS_TABLE,
     OUTCOME_DIVERGENCE_TABLE,
 ];
 
@@ -19,7 +17,7 @@ pub struct OutcomeDivergence {
     pub refused: String,
 }
 
-fn engine() -> String {
+pub(in crate::replica) fn engine() -> String {
     format!(
         "rocky-secure {} {}",
         env!("CARGO_PKG_VERSION"),
@@ -209,17 +207,6 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        for (member, _) in &record.replayed {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO secure_outcome_members VALUES(?,?)",
-                    bindings(vec![
-                        SqlValue::Blob(record.transaction.to_vec()),
-                        SqlValue::Integer(i64::from(*member)),
-                    ]),
-                )
-                .await?;
-        }
         Ok(())
     }
 
@@ -280,7 +267,11 @@ impl<A: RowApplication> Inner<A> {
                         .iter()
                         .any(|right| grant.rights.contains(right))
             });
-            if writes && self.holds(scope).await? && !self.own_pending(scope, node).await? {
+            if writes
+                && self.ensure_tip_writable(scope.domain).is_ok()
+                && self.holds(scope).await?
+                && !self.own_pending(scope, node).await?
+            {
                 logs.push((scope, id));
             }
         }
@@ -324,7 +315,7 @@ impl<A: RowApplication> Inner<A> {
         self.sign_outcome(&record, &logs, node, time).await
     }
 
-    async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {
+    pub(in crate::replica) async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {
         Ok(!collect_rows(
             self.conn
                 .query(
@@ -348,11 +339,36 @@ impl<A: RowApplication> Inner<A> {
         for (scope, id) in logs {
             let tip = self.author_tip(*scope, *id, node).await?;
             let frame = self
-                .author_outcome_frame((*scope, tip), time, record)
+                .author_record_frame(
+                    (*scope, tip),
+                    time,
+                    RowPayload::outcome_record(record.clone())?,
+                )
                 .await?;
             sequence = frame.operation_ref()?.header.extensions.author_sequence;
         }
         self.store_outcome(node.as_bytes(), sequence, record).await
+    }
+
+    pub(in crate::replica) async fn note_outcome_divergence(
+        &self,
+        transaction: Commitment,
+        publisher: PublicKey,
+        stored: &str,
+        refused: &str,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO secure_outcome_divergence VALUES(?,?,?,?)",
+                bindings(vec![
+                    SqlValue::Blob(transaction.to_vec()),
+                    SqlValue::Blob(publisher.as_bytes().to_vec()),
+                    SqlValue::Text(stored.into()),
+                    SqlValue::Text(refused.into()),
+                ]),
+            )
+            .await?;
+        Ok(())
     }
 
     pub(in crate::replica) async fn apply_outcome(
@@ -382,17 +398,13 @@ impl<A: RowApplication> Inner<A> {
                 refused = %record.engine,
                 "divergent outcome records"
             );
-            self.conn
-                .execute(
-                    "INSERT OR REPLACE INTO secure_outcome_divergence VALUES(?,?,?,?)",
-                    bindings(vec![
-                        SqlValue::Blob(record.transaction.to_vec()),
-                        SqlValue::Blob(publisher.as_bytes().to_vec()),
-                        SqlValue::Text(other.engine.clone()),
-                        SqlValue::Text(record.engine.clone()),
-                    ]),
-                )
-                .await?;
+            self.note_outcome_divergence(
+                record.transaction,
+                publisher,
+                &other.engine,
+                &record.engine,
+            )
+            .await?;
             return Ok(Err(format!(
                 "divergent outcome records for one transaction: {} and {}",
                 other.engine, record.engine
@@ -523,87 +535,5 @@ impl<A: RowApplication> EncryptedReplica<A> {
             _ => Err(corrupt()),
         })
         .collect()
-    }
-
-    pub async fn publish_missing_outcomes(&self) -> Result<(), Error> {
-        let mut inner = self.inner.lock(Class::Background).await;
-        let time = now()?;
-        transaction!(inner, |inner| {
-            inner.publish_missing_outcomes(time).await
-        })
-    }
-
-    pub async fn awaiting_outcomes(&self) -> Result<Vec<Commitment>, Error> {
-        let inner = self.inner.lock(Class::Background).await;
-        collect_rows(
-            inner
-                .conn
-                .query(
-                    "SELECT DISTINCT r.txn FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash JOIN secure_seal_bounds b ON b.scope=r.scope AND a.position<=b.position WHERE r.sealed=0 ORDER BY r.txn",
-                    (),
-                )
-                .await?,
-        )
-        .await?
-        .into_iter()
-        .map(|row| match row.as_slice() {
-            [SqlValue::Blob(txn)] => txn
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Corrupt("replayed transaction".into())),
-            _ => Err(Error::Corrupt("replayed transaction".into())),
-        })
-        .collect()
-    }
-}
-
-impl<A: RowApplication> Inner<A> {
-    async fn publish_missing_outcomes(&self, time: u64) -> Result<(), Error> {
-        let corrupt = || Error::Corrupt("replayed member".into());
-        let open = collect_rows(
-            self.conn
-                .query(
-                    "SELECT txn FROM secure_replayed r WHERE sealed=0 AND members>1 GROUP BY txn HAVING COUNT(*)=MAX(members) AND (SELECT COUNT(*) FROM secure_outcome_members m WHERE m.txn=r.txn)<MAX(members)",
-                    (),
-                )
-                .await?,
-        )
-        .await?;
-        for row in open {
-            let [SqlValue::Blob(txn)] = row.as_slice() else {
-                return Err(corrupt());
-            };
-            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-            let mut frames = Vec::new();
-            let mut dropped = None;
-            for member in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
-                        [txn.clone()],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Blob(hash), SqlValue::Integer(index), reason] = member.as_slice()
-                else {
-                    return Err(corrupt());
-                };
-                let hash = Hash::try_from(hash.as_slice()).map_err(|_| corrupt())?;
-                let frame = self.frame(hash).await?.ok_or_else(corrupt)?;
-                if let SqlValue::Text(reason) = reason {
-                    dropped = Some(reason_named(reason)?);
-                }
-                frames.push((frame, *index as u16));
-            }
-            let held: Vec<_> = frames
-                .iter()
-                .map(|(frame, index)| (frame, *index))
-                .collect();
-            self.publish_outcome(transaction, &held, dropped, time)
-                .await?;
-        }
-        Ok(())
     }
 }

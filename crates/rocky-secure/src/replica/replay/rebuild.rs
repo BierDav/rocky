@@ -120,7 +120,8 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         self.deferring_foreign_keys(async || {
-            self.redo_recorded(redo, time, None, false).await?;
+            self.redo_recorded(redo, time, None, Rules::UNPUBLISHED)
+                .await?;
             self.withhold_and_mark_rederive().await
         })
         .await
@@ -1247,6 +1248,7 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
+        let stated = self.sealed_without_deciding(&scopes).await?;
         let mut recorded = BTreeMap::new();
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
@@ -1306,7 +1308,12 @@ impl<A: RowApplication> Inner<A> {
                 }),
             }
         }
-        self.redo_recorded(redo, time, Some(&recorded), publish_outcomes)
+        let rules = Rules {
+            stated: Some(&stated),
+            hints_from_era: i64::MIN,
+            publishes: publish_outcomes,
+        };
+        self.redo_recorded(redo, time, Some(&recorded), rules)
             .await?;
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;
@@ -1315,6 +1322,49 @@ impl<A: RowApplication> Inner<A> {
             self.seal_replayed(id, bound).await?;
         }
         Ok(BTreeSet::new())
+    }
+
+    async fn sealed_without_deciding(
+        &self,
+        scopes: &[(i64, ResourceScope)],
+    ) -> Result<StatedOutcomes, Error> {
+        let mut stated = StatedOutcomes::new();
+        for (id, scope) in scopes {
+            let holds_every_linked_table = self
+                .linked_tables_held(*scope)?
+                .is_some_and(|linked| linked.iter().all(|scope| self.has_scope_key(*scope)));
+            for row in collect_rows(
+                self.conn
+                    .query(
+                        "SELECT txn,dropped,violated FROM secure_replayed r WHERE scope=?1 AND sealed=1 AND (?2=0 OR members>(SELECT COUNT(*) FROM secure_replayed held WHERE held.txn=r.txn))",
+                        [*id, i64::from(holds_every_linked_table)],
+                    )
+                    .await?,
+            )
+            .await?
+            {
+                let (transaction, dropped) = match row.as_slice() {
+                    [SqlValue::Blob(transaction), SqlValue::Null, _] => (transaction, None),
+                    [
+                        SqlValue::Blob(transaction),
+                        SqlValue::Text(reason),
+                        violated,
+                    ] => (
+                        transaction,
+                        Some(Dropped {
+                            reason: reason_named(reason)?,
+                            violated: match violated {
+                                SqlValue::Text(violated) => Some(violated.clone()),
+                                _ => None,
+                            },
+                        }),
+                    ),
+                    _ => return Err(Error::Corrupt("sealed outcome".into())),
+                };
+                stated.insert(super::super::checkpoint::row_of(transaction)?, dropped);
+            }
+        }
+        Ok(stated)
     }
 
     async fn linked_components(

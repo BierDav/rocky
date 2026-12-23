@@ -306,7 +306,7 @@ impl<A: RowApplication> Inner<A> {
             reading.met_unreadable = true;
             return Ok(reading.unreadable == Unreadable::Holds);
         }
-        Ok(!self.is_outcome_record(&frame))
+        Ok(!self.is_record_frame(&frame))
     }
     async fn applied_rows_here(&self, hash: Hash) -> Result<bool, Error> {
         Ok(!collect_rows(

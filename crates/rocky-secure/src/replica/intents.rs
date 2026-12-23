@@ -239,11 +239,11 @@ impl<A: RowApplication> Inner<A> {
         Ok(queried)
     }
 
-    pub(super) async fn author_outcome_frame(
+    pub(super) async fn author_record_frame(
         &self,
         log: (ResourceScope, Option<checkpoint::Log>),
         time: u64,
-        record: &rocky_core::replay::OutcomeRecord,
+        record: Vec<u8>,
     ) -> Result<EncryptedFrame, Error> {
         let names_only_its_own_log = Vec::new();
         let observed = self
@@ -252,7 +252,7 @@ impl<A: RowApplication> Inner<A> {
             .max(log.1.as_ref().map_or(0, |log| log.clock));
         let clock = next_clock(observed)?;
         self.author_log_frame(log, (clock, time), names_only_its_own_log, |_, _| {
-            RowPayload::outcome_record(record.clone())
+            Ok(record)
         })
         .await
     }

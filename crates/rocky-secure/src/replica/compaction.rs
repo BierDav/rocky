@@ -440,7 +440,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    async fn last_bound(&self, id: i64) -> Result<i64, Error> {
+    pub(super) async fn last_bound(&self, id: i64) -> Result<i64, Error> {
         if let Some((_, position)) = self.seal_bounds(id).await?.last() {
             return Ok(*position);
         }
@@ -776,13 +776,9 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if self.visible_frame(
-                        graph,
-                        e.tip,
-                        author,
-                        e.author_sequence,
-                        seal.statement.tip,
-                    )? {
+                    if Self::sealed_frame_path(graph, e.tip, seal)?
+                        .admits(author, e.author_sequence)?
+                    {
                         change.through = *position;
                     } else {
                         change.excluded.insert(*position, hash.clone());
@@ -797,7 +793,8 @@ impl<A: RowApplication> Inner<A> {
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(&mut changes, reading).await?;
+        self.keep_transactions_whole(domain, seal, &mut changes, reading)
+            .await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
             if !change.changed && !change.replayed {
@@ -811,6 +808,8 @@ impl<A: RowApplication> Inner<A> {
         Ok(changes)
     }
 }
+
+type SkippedCut = (SignedSeal, Vec<(ResourceScope, Option<i64>)>);
 
 struct SealChange {
     scope: ResourceScope,
@@ -916,9 +915,15 @@ fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> O
 
 impl<A: RowApplication> Inner<A> {
     async fn seal_depth(&self, domain: Scope, seal: &SignedSeal) -> Result<i64, Error> {
-        if let Some(depth) = self
-            .finalized_depth(domain, seal.id().map_err(credential)?)
+        let id = seal.id().map_err(credential)?;
+        if let Some(depth) = self.finalized_depth(domain, id).await? {
+            return Ok(depth);
+        }
+        if let Some((depth, _)) = self
+            .finalized_seals(domain)
             .await?
+            .into_iter()
+            .find(|(_, known)| *known == id)
         {
             return Ok(depth);
         }
@@ -1101,23 +1106,30 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO secure_finalized VALUES(?,?,?,0)",
-                bindings(vec![
-                    SqlValue::Blob(encode(&domain)?),
-                    SqlValue::Integer(depth),
-                    SqlValue::Blob(seal.id().map_err(credential)?.to_vec()),
-                ]),
-            )
-            .await?;
+        let before_known_seals = self
+            .finalized(domain)
+            .await?
+            .first()
+            .is_some_and(|oldest| depth < oldest.depth);
+        if !before_known_seals {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_finalized VALUES(?,?,?,0)",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&domain)?),
+                        SqlValue::Integer(depth),
+                        SqlValue::Blob(seal.id().map_err(credential)?.to_vec()),
+                    ]),
+                )
+                .await?;
+        }
         let cuts: Vec<_> = changes
             .iter()
             .filter(|change| change.replayed)
             .map(|change| (change.id, change.through))
             .collect();
         let seal_id = seal.id().map_err(credential)?;
-        self.order_behind_seal(domain, &cuts, depth, credential_time)
+        self.order_behind_seal(&cuts, depth, credential_time)
             .await?;
         for change in &changes {
             self.conn
@@ -1130,7 +1142,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let taken: Vec<_> = changes
             .iter()
-            .filter(|change| change.replayed)
+            .filter(|change| change.replayed && !before_known_seals)
             .map(|change| (change.scope, change.id))
             .collect();
         self.take_seal_rows(seal_id, depth, &taken).await?;
@@ -1248,6 +1260,19 @@ impl<A: RowApplication> Inner<A> {
             if self.compaction_lost(domain).await?.is_some() {
                 return Ok((count, Some("the compacted seal lost a race".into())));
             }
+            if let Some((seal, behind)) = self.next_skipped_cut(domain, credential_time).await? {
+                if let Some(wait) = self
+                    .finalization_wait(domain, &seal, None, &behind, credential_time)
+                    .await?
+                {
+                    return Ok((count, Some(wait.reason.message())));
+                }
+                transaction!(self, |inner| inner
+                    .finalize_seal(domain, &seal, &behind, credential_time)
+                    .await)?;
+                count += 1;
+                continue;
+            }
             let path = self.path_seals(domain)?;
             let finalized = self.finalized(domain).await?;
             let Some(start) = offset(&path, &finalized) else {
@@ -1306,6 +1331,84 @@ impl<A: RowApplication> Inner<A> {
             count += 1;
         }
     }
+    async fn next_skipped_cut(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<Option<SkippedCut>, Error> {
+        let mut behind = Vec::new();
+        for (scope, id) in self.unverified_scopes_at(domain, credential_time).await? {
+            if let Some(id) = id
+                && self.replayed_scope(scope)
+                && !self.base_off_path(scope, id).await?
+            {
+                behind.push((scope, id));
+            }
+        }
+        if behind.is_empty() {
+            return Ok(None);
+        }
+        let seals = self.finalized_seals(domain).await?;
+        let graph = self.graph_for(domain)?;
+        let mut first: Option<(i64, SkippedCut)> = None;
+        for (scope, id) in behind {
+            let uncovered = self.uncovered_marks(id).await?;
+            if uncovered.is_empty() {
+                continue;
+            }
+            let base = self.base_seal(id).await?;
+            let covered = seals
+                .iter()
+                .filter(|(_, seal)| Some(*seal) == base)
+                .map(|(depth, _)| *depth)
+                .chain(self.seal_bounds(id).await?.last().map(|(depth, _)| *depth))
+                .max()
+                .unwrap_or(0);
+            for (depth, seal) in seals.iter().filter(|(depth, _)| *depth > covered) {
+                if first.as_ref().is_some_and(|(first, _)| first < depth) {
+                    break;
+                }
+                let seal = graph.seal_by_id(*seal).map_err(credential)?;
+                let covers_one = self.resolved_frontier(seal)?.iter().any(|mark| {
+                    uncovered
+                        .get(&mark.author)
+                        .is_some_and(|earliest| *earliest <= mark.sequence)
+                });
+                if !covers_one || self.deferred_at(scope, seal).await? {
+                    continue;
+                }
+                match &mut first {
+                    Some((first, (_, scopes))) if first == depth => {
+                        scopes.push((scope, Some(id)));
+                    }
+                    _ => first = Some((*depth, (seal.clone(), vec![(scope, Some(id))]))),
+                }
+                break;
+            }
+        }
+        Ok(first.map(|(_, cut)| cut))
+    }
+    async fn uncovered_marks(&self, id: i64) -> Result<BTreeMap<WriterId, u64>, Error> {
+        let corrupt = || Error::Corrupt("uncovered position".into());
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT p.author,MIN(p.sequence) FROM secure_applied a JOIN secure_position_sources p ON p.hash=a.hash AND p.kind=0 WHERE a.scope=? AND a.position>? GROUP BY p.author",
+                    [id, self.last_bound(id).await?],
+                )
+                .await?,
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(author), SqlValue::Integer(sequence)] => Ok((
+                stored_writer(author)?,
+                u64::try_from(*sequence).map_err(|_| corrupt())?,
+            )),
+            _ => Err(corrupt()),
+        })
+        .collect()
+    }
     async fn waits_for_key(&self, scope: ResourceScope) -> Result<bool, Error> {
         let blob = encode(&scope)?;
         for (hash, reason) in &self.waits {
@@ -1332,6 +1435,11 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<FinalizationWait>, Error> {
         if let Some(reason) = self.rederive_waits(domain).await? {
             return Ok(Some(FinalizationWait::peer(reason)));
+        }
+        if let Some((seal, behind)) = self.next_skipped_cut(domain, now()?).await? {
+            return self
+                .finalization_wait(domain, &seal, None, &behind, now()?)
+                .await;
         }
         let finalized = self.finalized(domain).await?;
         let path = self.path_seals(domain)?;

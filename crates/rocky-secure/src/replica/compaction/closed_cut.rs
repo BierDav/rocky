@@ -3,11 +3,20 @@ use super::*;
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn keep_transactions_whole(
         &self,
+        domain: Scope,
+        seal: &SignedSeal,
         changes: &mut [SealChange],
         reading: &mut Reading,
     ) -> Result<(), Error> {
+        let depth = self.seal_depth(domain, seal).await?;
+        let skipped = self
+            .finalized(domain)
+            .await?
+            .last()
+            .is_some_and(|last| depth <= last.depth)
+            .then_some(depth);
         loop {
-            let split = self.split_transactions(changes).await?;
+            let split = self.split_transactions(seal, skipped, changes).await?;
             if split.is_empty() {
                 return Ok(());
             }
@@ -43,21 +52,51 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
-    async fn split_transactions(&self, changes: &[SealChange]) -> Result<Vec<Vec<u8>>, Error> {
+    async fn split_transactions(
+        &self,
+        seal: &SignedSeal,
+        skipped: Option<i64>,
+        changes: &[SealChange],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let corrupt = || Error::Corrupt("seal transaction position".into());
+        let graph = self.graph_for(seal.statement.scope)?;
         let mut held = BTreeSet::new();
         let mut moved = BTreeSet::new();
         for change in changes.iter().filter(|change| change.replayed) {
             let mut after = change.bound;
             loop {
-                let rows = collect_rows(self.conn.query("SELECT a.position,r.txn FROM secure_applied a JOIN secure_replayed r ON r.hash=a.hash WHERE a.scope=? AND a.position>? AND r.sealed=0 AND r.members>1 ORDER BY a.position LIMIT ?", [change.id, after, STEP_OPERATIONS as i64]).await?).await?;
+                let rows = collect_rows(self.conn.query("SELECT a.position,r.txn,r.author,r.sequence,r.member,r.members,p.tip FROM secure_applied a JOIN secure_replayed r ON r.hash=a.hash JOIN secure_position_sources p ON p.hash=a.hash AND p.kind=0 WHERE a.scope=? AND a.position>? AND r.sealed=0 AND r.members>1 ORDER BY a.position LIMIT ?", [change.id, after, STEP_OPERATIONS as i64]).await?).await?;
                 for row in &rows {
-                    let [SqlValue::Integer(position), SqlValue::Blob(txn)] = row.as_slice() else {
-                        return Err(Error::Corrupt("seal transaction position".into()));
+                    let [
+                        SqlValue::Integer(position),
+                        SqlValue::Blob(txn),
+                        SqlValue::Blob(author),
+                        SqlValue::Integer(sequence),
+                        SqlValue::Integer(member),
+                        SqlValue::Integer(members),
+                        SqlValue::Blob(tip),
+                    ] = row.as_slice()
+                    else {
+                        return Err(corrupt());
                     };
                     after = *position;
-                    if change.holds(*position) {
-                        held.insert(txn.clone());
-                    } else {
+                    if !change.holds(*position) {
+                        moved.insert(txn.clone());
+                        continue;
+                    }
+                    let last_member = sequence
+                        .checked_add(members - 1 - member)
+                        .and_then(|last| u64::try_from(last).ok())
+                        .ok_or_else(corrupt)?;
+                    let covers_every_member =
+                        Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+                            .admits(stored_writer(author)?, last_member)?;
+                    held.insert(txn.clone());
+                    let left_open = match skipped {
+                        Some(depth) => self.left_open_elsewhere(txn, depth, changes).await?,
+                        None => false,
+                    };
+                    if !covers_every_member || left_open {
                         moved.insert(txn.clone());
                     }
                 }
@@ -67,6 +106,31 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(held.intersection(&moved).cloned().collect())
+    }
+    async fn left_open_elsewhere(
+        &self,
+        txn: &[u8],
+        depth: i64,
+        changes: &[SealChange],
+    ) -> Result<bool, Error> {
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT scope FROM secure_replayed WHERE txn=? AND era>=?",
+                    bindings(vec![SqlValue::Blob(txn.to_vec()), SqlValue::Integer(depth)]),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Integer(scope)] = row.as_slice() else {
+                return Err(Error::Corrupt("seal transaction member".into()));
+            };
+            if !changes.iter().any(|change| change.id == *scope) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(super) async fn last_included(
         &self,
@@ -294,7 +358,7 @@ impl<A: RowApplication> Inner<A> {
             .collect::<Result<_, _>>()?;
         let depth = self.seal_depth(domain, seal).await?;
         Ok(self
-            .seal_order_waits_for_key(domain, &cuts, &left_out, depth)
+            .seal_order_waits_for_key(&cuts, &left_out, depth)
             .await?
             .then(|| super::super::replay::KEY_WAITS.into()))
     }

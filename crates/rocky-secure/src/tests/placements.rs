@@ -327,7 +327,11 @@ async fn reader_coverage(keyless: bool) {
         reopened.settle().await.unwrap();
         reopened.finalize_path(lineage.domain).await.unwrap();
         assert_eq!(
-            scalar(&reopened, "SELECT max(position) FROM secure_seal_bounds").await,
+            scalar(
+                &reopened,
+                "SELECT count(*) FROM secure_applied WHERE position<=(SELECT max(position) FROM secure_seal_bounds)"
+            )
+            .await,
             2
         );
         assert_eq!(

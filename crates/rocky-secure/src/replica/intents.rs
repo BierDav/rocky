@@ -188,11 +188,55 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn author_intent_frame(
         &self,
         log: (ResourceScope, Option<checkpoint::Log>),
+        clock: u64,
         time: u64,
         payload: impl FnOnce(u64, Vec<BaseMark>) -> Result<Vec<u8>, Error>,
     ) -> Result<EncryptedFrame, Error> {
         let heads = self.applied_heads(log.0).await?;
-        self.author_log_frame(log, time, heads, payload).await
+        self.author_log_frame(log, (clock, time), heads, payload)
+            .await
+    }
+
+    pub(super) async fn transaction_clock(
+        &self,
+        logs: &[(ResourceScope, Option<&checkpoint::Log>)],
+    ) -> Result<u64, Error> {
+        let mut observed = self.latest_replayed_clock().await?;
+        for (scope, tip) in logs {
+            observed = observed.max(tip.map_or(0, |log| log.clock));
+            for (_, header) in self.applied_heads(*scope).await? {
+                observed = observed.max(header.timestamp);
+            }
+        }
+        next_clock(observed)
+    }
+
+    async fn latest_replayed_clock(&self) -> Result<u64, Error> {
+        let cached = *self
+            .latest_replayed_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(clock) = cached {
+            return Ok(clock);
+        }
+        let queried = match collect_rows(
+            self.conn
+                .query("SELECT COALESCE(MAX(clock),0) FROM secure_replayed", ())
+                .await?,
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+        {
+            Some([SqlValue::Integer(clock)]) => u64::try_from(*clock).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Corrupt("replayed clock".into()))?;
+        *self
+            .latest_replayed_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(queried);
+        Ok(queried)
     }
 
     pub(super) async fn author_outcome_frame(
@@ -202,7 +246,12 @@ impl<A: RowApplication> Inner<A> {
         record: &rocky_core::replay::OutcomeRecord,
     ) -> Result<EncryptedFrame, Error> {
         let names_only_its_own_log = Vec::new();
-        self.author_log_frame(log, time, names_only_its_own_log, |_, _| {
+        let observed = self
+            .latest_replayed_clock()
+            .await?
+            .max(log.1.as_ref().map_or(0, |log| log.clock));
+        let clock = next_clock(observed)?;
+        self.author_log_frame(log, (clock, time), names_only_its_own_log, |_, _| {
             RowPayload::outcome_record(record.clone())
         })
         .await
@@ -211,7 +260,7 @@ impl<A: RowApplication> Inner<A> {
     async fn author_log_frame(
         &self,
         (scope, tip): (ResourceScope, Option<checkpoint::Log>),
-        time: u64,
+        (clock, time): (u64, u64),
         heads: Vec<(Hash, p2panda_core::Header<Extensions>)>,
         payload: impl FnOnce(u64, Vec<BaseMark>) -> Result<Vec<u8>, Error>,
     ) -> Result<EncryptedFrame, Error> {
@@ -246,20 +295,16 @@ impl<A: RowApplication> Inner<A> {
             .find(|key| key.scope == scope)
             .ok_or_else(|| denied("author needs an authorized row key"))?;
         self.admit_author(scope, signing_key.public_key()).await?;
-        let (sequence, backlink, mut clock) = match tip {
+        let (sequence, backlink) = match tip {
             Some(log) => (
                 (log.sequence as u64)
                     .checked_add(1)
                     .filter(|seq| *seq <= i64::MAX as u64)
                     .ok_or_else(|| denied("author counter exhausted"))?,
                 Some(log.hash),
-                log.clock,
             ),
-            None => (0, None, 0),
+            None => (0, None),
         };
-        for (_, header) in &heads {
-            clock = clock.max(header.timestamp);
-        }
         let heads = self.named_heads(scope.domain, heads, backlink)?;
         let mut base = Vec::with_capacity(heads.len());
         let mut previous = BTreeSet::new();
@@ -276,36 +321,6 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         base.sort();
-        let latest_replayed_clock = {
-            let cached = *self
-                .latest_replayed_clock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match cached {
-                Some(clock) => clock,
-                None => {
-                    let queried = match collect_rows(
-                        self.conn
-                            .query("SELECT COALESCE(MAX(clock),0) FROM secure_replayed", ())
-                            .await?,
-                    )
-                    .await?
-                    .first()
-                    .map(Vec::as_slice)
-                    {
-                        Some([SqlValue::Integer(clock)]) => u64::try_from(*clock).ok(),
-                        _ => None,
-                    }
-                    .ok_or_else(|| Error::Corrupt("replayed clock".into()))?;
-                    *self
-                        .latest_replayed_clock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(queried);
-                    queried
-                }
-            }
-        };
-        let clock = next_clock(clock.max(latest_replayed_clock))?;
         let author_sequence = self
             .reserve_author_sequence(signing_key.public_key())
             .await?;

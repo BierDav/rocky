@@ -36,8 +36,8 @@ pub(super) struct ReplayRequest {
 }
 pub use audit::{AuditReport, ReplicaDiverged};
 use p2panda_core::Signature;
-pub(super) use prune::Replicas;
 pub use prune::{PruneBlock, PruneReport};
+pub(super) use prune::{Pruning, Window};
 use rocky_credentials::DAY;
 use std::borrow::Cow;
 pub(super) use transfer::ExportLeases;
@@ -651,6 +651,14 @@ pub struct RetentionUsage {
     pub budgeted_bytes: u64,
     pub hard_bytes: u64,
     pub relief_requested: bool,
+}
+pub(in crate::replica) fn relief_due_at(hard_bytes: u64) -> u64 {
+    hard_bytes / 2
+}
+impl RetentionUsage {
+    pub fn relief_due(&self) -> bool {
+        self.relief_requested || self.budgeted_bytes >= relief_due_at(self.hard_bytes)
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HistoryUsage {
@@ -2014,7 +2022,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         })
     }
     pub async fn retention_usage(&self) -> Result<RetentionUsage, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = self.inner.lock(crate::replica::Class::Interactive).await;
         Ok(RetentionUsage {
             budgeted_bytes: inner.budgeted_bytes().await?,
             hard_bytes: inner.limits.hard_bytes as u64,

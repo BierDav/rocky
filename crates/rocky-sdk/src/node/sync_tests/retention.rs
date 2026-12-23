@@ -19,7 +19,7 @@ async fn limit_to_three_quarters_full(node: &Node) -> Result<(), Failure> {
 }
 
 #[tokio::test]
-async fn a_member_near_its_history_limit_alerts_and_refuses_writes_until_a_checkpoint_prunes_it()
+async fn a_full_member_alerts_and_refuses_writes_until_an_admins_seal_lets_it_prune()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -92,16 +92,166 @@ async fn a_member_near_its_history_limit_alerts_and_refuses_writes_until_a_check
             member.sync(&*transport).await?;
             admin.seal_for_members().await?;
             member.sync(&*transport).await?;
-            member.replica.compact(member.domain().scope, 0).await?;
+            member.recover_locally().await?;
             let usage = member.replica.retention_usage().await?;
             assert!(
                 usage.budgeted_bytes * 2 < usage.hard_bytes,
-                "the admin's checkpoint prunes the member's history below half: {usage:?}"
+                "the admin's seal lets the member prune its history below half: {usage:?}"
             );
             assert!(!near_limit(&member.observed_status().await?.alerts));
             add(&member, 99).await?;
             admin.detach().await;
             member.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+async fn retain_by_default(node: &Node) -> Result<(), Failure> {
+    let settings = node.settings_snapshot().await;
+    crate::database::retain(&node.replica, &settings, &node.domain()).await
+}
+
+#[tokio::test]
+async fn members_keep_writing_past_their_history_limit_while_an_admin_seals() -> Result<(), Failure>
+{
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            admin.follow_main().await?;
+            let full = || Some((&admin, crate::Access::Full));
+            let first = enrolled(&root.path().join("b"), &hub, "b", full()).await?;
+            let second = enrolled(&root.path().join("c"), &hub, "c", full()).await?;
+            let members = [&first, &second];
+            for node in [&admin, &first, &second] {
+                retain_by_default(node).await?;
+            }
+            const ROUNDS: i64 = 12;
+            const ROUND_WRITES: i64 = 12;
+            let mut key = 0;
+            let mut hard_bytes = None;
+            let mut written_bytes = 0;
+            for _ in 0..ROUNDS {
+                for member in members {
+                    let before = member.replica.retention_usage().await?.budgeted_bytes;
+                    for _ in 0..ROUND_WRITES {
+                        add_numbered(member, key).await?;
+                        key += 1;
+                    }
+                    let after = member.replica.retention_usage().await?.budgeted_bytes;
+                    written_bytes += after - before;
+                    let hard_bytes = match hard_bytes {
+                        Some(hard_bytes) => hard_bytes,
+                        None => *hard_bytes.insert((after - before) * 8),
+                    };
+                    let limits = member.replica.retention_limits().await;
+                    member
+                        .replica
+                        .set_retention_limits(rocky_secure::RetentionLimits {
+                            hard_bytes: usize::try_from(hard_bytes)?,
+                            ..limits
+                        })
+                        .await?;
+                    member
+                        .sync(&*change_driven::transport(member).await?)
+                        .await?;
+                }
+                admin.seal_for_members().await?;
+                for member in members {
+                    member
+                        .sync(&*change_driven::transport(member).await?)
+                        .await?;
+                    member.recover_locally().await?;
+                    let usage = member.replica.retention_usage().await?;
+                    assert!(
+                        usage.budgeted_bytes * 2 < usage.hard_bytes,
+                        "relief keeps a member below half its limit: {usage:?}"
+                    );
+                }
+            }
+            let hard_bytes = hard_bytes.ok_or("the members wrote")?;
+            assert!(
+                written_bytes > 2 * hard_bytes,
+                "the members wrote {written_bytes} bytes against a limit of {hard_bytes}"
+            );
+            admin
+                .sync(&*change_driven::transport(&admin).await?)
+                .await?;
+            let every_row = "SELECT key,title FROM items ORDER BY key";
+            let expected = read_rows(&admin, every_row).await?;
+            assert_eq!(expected.len(), usize::try_from(key)?);
+            for member in members {
+                assert_eq!(read_rows(member, every_row).await?, expected);
+                assert!(!near_limit(&member.observed_status().await?.alerts));
+            }
+            for node in [&admin, &first, &second] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_write_at_the_history_limit_waits_only_while_a_sync_could_shrink_it()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            only.follow_main().await?;
+            write_then_cap_history(&only, |written| written).await?;
+            only.yield_to_history_relief().await?;
+
+            only.sync_state.send_replace(SyncActivityState::Syncing);
+            let waiting = only.yield_to_history_relief();
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                yielded = &mut waiting => return Err(format!("the write did not wait: {yielded:?}").into()),
+                looked = async {
+                    for _ in 0..32 {
+                        only.replica.retention_usage().await?;
+                    }
+                    Ok::<_, Failure>(())
+                } => looked?,
+            }
+            only.sync_state.send_replace(SyncActivityState::Idle);
+            waiting.await?;
+
+            only.sync_state.send_replace(SyncActivityState::Syncing);
+            let waiting = only.yield_to_history_relief();
+            tokio::pin!(waiting);
+            assert!(
+                futures_util::poll!(&mut waiting).is_pending(),
+                "a history at its limit pauses the write"
+            );
+            cap_history(&only, |written| written * 2).await?;
+            tokio::time::pause();
+            let shrunk = tokio::time::Instant::now();
+            waiting.await?;
+            assert!(
+                shrunk.elapsed() < crate::TRANSACTION_TIMEOUT / 2,
+                "a write resumes once the history shrinks, though the sync goes on"
+            );
+            tokio::time::resume();
+
+            cap_history(&only, |written| written).await?;
+            let writer = only.sql_session(SqlOptions::default()).await?;
+            writer.run("BEGIN", Vec::new()).await?;
+            let waiting = only.yield_to_history_relief();
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            only.sync_state.send_replace(SyncActivityState::Idle);
+            assert!(
+                futures_util::poll!(&mut waiting).is_ready(),
+                "the end of a sync frees a write even while another one holds the replica"
+            );
+            writer.run("ROLLBACK", Vec::new()).await?;
+            only.detach().await;
             Ok(())
         })
         .await
@@ -194,9 +344,7 @@ async fn the_only_device_relieves_a_full_history_of_fewer_operations_than_its_re
             let hub = Arc::new(Hub::default());
             let only = enrolled(&root.path().join("a"), &hub, "a", None).await?;
             only.follow_main().await?;
-            let settings = only.settings_snapshot().await;
-            crate::database::retain(&only.replica, &settings, &only.domain()).await?;
-            drop(settings);
+            retain_by_default(&only).await?;
             let mut window = usize::MAX;
             for scope in only.app_scopes() {
                 let policy = only

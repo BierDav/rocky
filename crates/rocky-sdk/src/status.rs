@@ -699,8 +699,8 @@ pub enum AlertKind {
     },
     /// This member device's retained history reached three quarters of its limit, and the alert
     /// holds until the history falls below half while the database stays open, with no state kept
-    /// across a reopen. An admin device must seal and publish a newer checkpoint, and this device
-    /// frees space once it installs that checkpoint or compacts.
+    /// across a reopen. The device frees space on its own once an admin device sealed the history
+    /// and a sync showed that another device holds it.
     HistoryNearLimit {
         /// The limit in bytes, `RetentionLimits::hard_bytes`; writes fail with `HistoryFull` past it.
         hard_bytes: u64,

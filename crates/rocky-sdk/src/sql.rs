@@ -493,7 +493,8 @@ impl Database {
         Ok(Rows::from_page(source, 1, page))
     }
     /// Runs `body` as one write transaction: it commits when `body` returns `Ok` and rolls back
-    /// when it returns `Err` or the future is dropped.
+    /// when it returns `Err` or the future is dropped. While a sync runs and retained history is past
+    /// three quarters of its limit, it first waits up to `TRANSACTION_TIMEOUT` for history to shrink.
     pub async fn write<T, E>(
         &self,
         body: impl AsyncFnOnce(&mut Transaction) -> Result<T, E>,

@@ -5,6 +5,7 @@ use rocky_secure::EarlierEpochWrites;
 const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
 const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
+const OPERATIONS_WORTH_A_RELIEF_SEAL: u64 = 64;
 
 fn routine_seal_thresholds(base: std::num::NonZeroU64, rank: u64, hard_bytes: u64) -> (u64, u64) {
     let transactions = base
@@ -16,6 +17,16 @@ fn routine_seal_thresholds(base: std::num::NonZeroU64, rank: u64, hard_bytes: u6
             .unwrap_or(base_bytes),
     );
     (transactions, bytes)
+}
+
+fn pruned(
+    relief: Result<rocky_secure::CompactReport, rocky_secure::Error>,
+) -> Result<bool, Failure> {
+    match relief {
+        Ok(report) => Ok(report.pruned > 0),
+        Err(rocky_secure::Error::Conflict) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
@@ -38,28 +49,75 @@ impl Node {
         }
         recovered?;
         self.follow_main_when_held().await?;
-        self.relieve_history_alone().await?;
+        self.relieve_history().await?;
         self.blockers().await
     }
-    async fn relieve_history_alone(&self) -> Result<(), Failure> {
+    async fn relieve_history(&self) -> Result<(), Failure> {
         let relieving = self.replica.relief_requests().await;
-        if !self.history_relief_due().await? {
+        let usage = self.replica.retention_usage().await?;
+        if !usage.relief_due() {
             return Ok(());
         }
+        let relieved = match self.only_device().await? {
+            Some(_) => self.relieve_history_alone(relieving).await?,
+            None => self.relieve_shared_history(relieving).await?,
+        };
+        if relieved && usage.relief_requested {
+            self.reset_retry(None);
+            self.wake_sync();
+        }
+        Ok(())
+    }
+    async fn relieve_history_alone(
+        &self,
+        relieving: rocky_secure::ReliefRequests,
+    ) -> Result<bool, Failure> {
         self.seal_written().await?;
-        let scope = self.domain().scope;
         let Some(alone_since) = self.only_device().await? else {
-            return Ok(());
+            return Ok(false);
         };
         self.before_relief_prunes().await?;
-        match self
-            .replica
-            .compact_as_only_replica(scope, alone_since, relieving)
-            .await
+        pruned(
+            self.replica
+                .compact_as_only_replica(self.domain().scope, alone_since, relieving)
+                .await,
+        )
+    }
+    async fn relieve_shared_history(
+        &self,
+        relieving: rocky_secure::ReliefRequests,
+    ) -> Result<bool, Failure> {
+        if self.replica.followed_bookmark().await.is_none()
+            || !self.replica.device_credential_valid().await
         {
-            Ok(_) | Err(rocky_secure::Error::Conflict) => Ok(()),
-            Err(error) => Err(error.into()),
+            return Ok(false);
         }
+        if self.relief_seal_due().await?
+            && let Err(error) = self.seal_written().await
+        {
+            self.activity
+                .record_changed(crate::activity::ActivityKind::RoutineSealFailed {
+                    error: error.to_string(),
+                });
+        }
+        self.finalize_seals().await;
+        let scope = self.domain().scope;
+        let relieved = pruned(self.replica.relieve_history(scope, relieving).await)?;
+        self.list_checkpoints(scope).await?;
+        Ok(relieved)
+    }
+    async fn relief_seal_due(&self) -> Result<bool, Failure> {
+        if self.routine_sealing == crate::RoutineSealing::Manual
+            || self.settings.lock().await.admin_links().is_none()
+        {
+            return Ok(false);
+        }
+        let observed = self.replica.tip_observation(self.domain().scope).await?;
+        if observed.operations_since_seal < OPERATIONS_WORTH_A_RELIEF_SEAL {
+            return Ok(false);
+        }
+        let own = Settings::node_key(&self.vault)?.public_key();
+        Ok(self.live_lower_admins(own).await == 0)
     }
     #[cfg(not(test))]
     async fn before_relief_prunes(&self) -> Result<(), Failure> {
@@ -78,11 +136,7 @@ impl Node {
         }
     }
     async fn history_needs_relief(&self) -> Result<bool, Failure> {
-        let usage = self.replica.retention_usage().await?;
-        Ok(usage.relief_requested || usage.budgeted_bytes >= usage.hard_bytes / 2)
-    }
-    async fn history_relief_due(&self) -> Result<bool, Failure> {
-        Ok(self.history_needs_relief().await? && self.only_device().await?.is_some())
+        Ok(self.replica.retention_usage().await?.relief_due())
     }
     async fn relief_waits_on_redemption(&self, live_at: u64) -> Result<Option<Duration>, Failure> {
         if !self.history_needs_relief().await? {
@@ -393,7 +447,7 @@ impl Node {
                     () = &mut tick, if local => break,
                     () = &mut due, if clock.is_some() => break,
                 }
-                if self.history_relief_due().await.unwrap_or(false)
+                if self.history_needs_relief().await.unwrap_or(false)
                     || (redemption_wake.is_none()
                         && self
                             .relief_waits_on_redemption(now().unwrap_or(u64::MAX))

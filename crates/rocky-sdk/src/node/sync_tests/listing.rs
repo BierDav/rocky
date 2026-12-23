@@ -265,6 +265,120 @@ async fn an_admin_behind_a_pruned_worker_approves_the_checkpoint_its_blocker_nam
         .await
 }
 
+struct Relieved {
+    _root: tempfile::TempDir,
+    a: Arc<Node>,
+    admin: Arc<Node>,
+    worker: Arc<Node>,
+}
+
+const WRITES_BEFORE_THE_RELIEVED_SEAL: i64 = 80;
+const PULLED_AS_FRAMES: usize = 32;
+
+impl Relieved {
+    async fn while_the_admin_misses(missed: i64) -> Result<Self, Failure> {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let schema = Schema::parse(SCHEMA)?;
+        let (a, key) = owned(&root.path().join("a"), &hub, &schema).await?;
+        a.follow_main().await?;
+        let full = || Some((&a, crate::Access::Full));
+        let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
+        let worker = enrolled(&root.path().join("worker"), &hub, "worker", full()).await?;
+        promote(&a, &key, &admin).await?;
+        for handle in 1..=WRITES_BEFORE_THE_RELIEVED_SEAL - missed {
+            add_numbered(&a, handle).await?;
+        }
+        for node in [&admin, &worker] {
+            joined(node, &a).await?;
+            let (peer, contact) = contact_of(node, &a).await?;
+            exchange(node, (peer, &contact)).await?;
+        }
+        let (peer, contact) = contact_of(&worker, &a).await?;
+        let while_admin_is_away: Vec<_> = (WRITES_BEFORE_THE_RELIEVED_SEAL - missed + 1
+            ..=WRITES_BEFORE_THE_RELIEVED_SEAL)
+            .collect();
+        for batch in while_admin_is_away.chunks(PULLED_AS_FRAMES) {
+            for handle in batch {
+                add_numbered(&a, *handle).await?;
+            }
+            exchange(&worker, (peer, &contact)).await?;
+        }
+        a.seal_for_members().await?;
+        exchange(&worker, (peer, &contact)).await?;
+        worker.finalize_seals().await;
+        let settings = worker.settings_snapshot().await;
+        crate::database::retain(&worker.replica, &settings, &worker.domain()).await?;
+        drop(settings);
+        let usage = worker.replica.retention_usage().await?;
+        let limits = worker.replica.retention_limits().await;
+        worker
+            .replica
+            .set_retention_limits(rocky_secure::RetentionLimits {
+                hard_bytes: usize::try_from(usage.budgeted_bytes)?,
+                ..limits
+            })
+            .await?;
+        worker.recover_locally().await?;
+        assert!(worker.replica.retention_usage().await?.budgeted_bytes * 2 < usage.budgeted_bytes);
+        let (peer, contact) = contact_of(&a, &worker).await?;
+        exchange(&admin, (peer, &contact)).await?;
+        Ok(Self {
+            _root: root,
+            a,
+            admin,
+            worker,
+        })
+    }
+    async fn admin_holds_every_row(&self) -> Result<(), Failure> {
+        assert_eq!(unlisted(&self.admin.blockers().await?), vec![]);
+        assert_eq!(
+            count(&self.admin, "items").await?,
+            vec![vec![SqlValue::Integer(WRITES_BEFORE_THE_RELIEVED_SEAL)]]
+        );
+        Ok(())
+    }
+    async fn detach(&self) {
+        for node in [&self.a, &self.admin, &self.worker] {
+            node.detach().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admin_catches_up_from_a_relieved_worker_by_the_frames_relief_kept()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let relieved = Relieved::while_the_admin_misses(8).await?;
+            relieved.admin_holds_every_row().await?;
+            relieved.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn an_admin_missing_more_than_a_relieved_worker_kept_recovers_at_another_admin_unapproved()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let relieved = Relieved::while_the_admin_misses(70).await?;
+            let waiting = unlisted(&relieved.admin.blockers().await?);
+            assert_eq!(
+                waiting.len(),
+                1,
+                "the worker's checkpoint waits for an approval: {waiting:?}"
+            );
+            let (peer, contact) = contact_of(&relieved.admin, &relieved.a).await?;
+            exchange(&relieved.admin, (peer, &contact)).await?;
+            relieved.admin_holds_every_row().await?;
+            relieved.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 #[tokio::test]
 async fn a_held_back_import_lets_an_admin_s_bootstrap_finish_without_counting_a_failure()
 -> Result<(), Failure> {

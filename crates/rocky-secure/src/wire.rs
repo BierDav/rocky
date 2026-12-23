@@ -713,7 +713,7 @@ impl EncryptedPackage {
         key: &[u8; 32],
         bytes: &[u8],
     ) -> Result<Self, Error> {
-        if !generation.valid() || bytes.len() > rocky_core::MAX_PAYLOAD_BYTES {
+        if !generation.valid() || bytes.len() > MAX_SECURE_FRAME {
             return Err(denied("package quota/generation"));
         }
         let encrypted = encrypt(key, &encode(&(scope, generation, &kind))?, bytes)?;

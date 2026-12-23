@@ -52,8 +52,8 @@ pub enum ErrorKind {
     /// Storage is over its quota.
     Quota,
     /// This device's retained history reached `RetentionLimits::hard_bytes`, so a retry fails until
-    /// space frees. An admin device must seal and publish a newer checkpoint, and this device frees
-    /// space once it installs that checkpoint or compacts.
+    /// space frees. The device frees space on its own once an admin device sealed the history and a
+    /// sync showed that another device holds it.
     HistoryFull,
     /// SQLite or Rocky refused a statement.
     Sql {
@@ -444,7 +444,7 @@ impl Error {
     pub(crate) fn history_full() -> Self {
         Self::new(
             ErrorKind::HistoryFull,
-            "this device's retained history reached RetentionLimits::hard_bytes: an admin device must seal and publish a newer checkpoint, and writes resume once this device installs it or compacts",
+            "this device's retained history reached RetentionLimits::hard_bytes: writes resume once an admin device seals and this device syncs with one that holds its history",
         )
     }
 

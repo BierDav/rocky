@@ -365,10 +365,15 @@ async fn relief_at_an_older_seal_finishes_before_another_compaction_starts() {
 
     let (reached, resume) = pair.member.pause_base_prepare().await;
     let relief = pair.relieve();
-    let compaction = pair.member.compact(domain, 0);
     let during_relief = async {
         reached.await.unwrap();
+        let compaction = pair.member.compact(domain, 0);
+        tokio::pin!(compaction);
         for _ in 0..LOCK_TURNS_A_COMPACTION_COULD_TAKE {
+            let polled = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(compaction.as_mut().poll(context).is_pending())
+            });
+            assert!(polled.await, "the second compaction waits for the first");
             let preparing = select_blob(
                 &pair.member,
                 "SELECT DISTINCT seal FROM secure_base_transition",
@@ -382,8 +387,9 @@ async fn relief_at_an_older_seal_finishes_before_another_compaction_starts() {
             rocky_platform::task::yield_now().await;
         }
         resume.send(()).unwrap();
+        compaction.await
     };
-    let (_, report, ()) = tokio::join!(relief, compaction, during_relief);
+    let (_, report) = tokio::join!(relief, during_relief);
     assert_eq!(report.unwrap().compacted, Some(newest));
     pair.member.audit(pair.items()).await.unwrap();
     assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);

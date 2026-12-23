@@ -13,21 +13,27 @@ fn pause_before_write(usage: rocky_secure::RetentionUsage) -> Duration {
 impl Node {
     pub(crate) async fn yield_to_history_relief(&self) -> Result<(), Failure> {
         let mut activity = self.sync_state.subscribe();
-        let started = rocky_platform::time::Instant::now();
-        while *activity.borrow_and_update() != SyncActivityState::Idle {
-            let pause = pause_before_write(self.replica.retention_usage().await?);
-            let Some(left) = pause
-                .checked_sub(started.elapsed())
-                .filter(|left| !left.is_zero())
-            else {
-                break;
-            };
-            tokio::select! {
-                changed = activity.changed() => if changed.is_err() { break },
-                () = rocky_platform::time::sleep(left.min(USAGE_RECHECK)) => {}
-            }
+        let sync_ends = async {
+            let ended = activity.wait_for(|state| *state == SyncActivityState::Idle);
+            let _: Result<(), _> = ended.await.map(drop);
+        };
+        tokio::select! {
+            biased;
+            () = sync_ends => Ok(()),
+            paced = self.wait_out_pause() => paced,
+            () = rocky_platform::time::sleep(LONGEST_PAUSE) => Ok(()),
         }
-        Ok(())
+    }
+    async fn wait_out_pause(&self) -> Result<(), Failure> {
+        let started = rocky_platform::time::Instant::now();
+        loop {
+            let pause = pause_before_write(self.replica.retention_usage().await?);
+            let left = pause.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            rocky_platform::time::sleep(left.min(USAGE_RECHECK)).await;
+        }
     }
 }
 

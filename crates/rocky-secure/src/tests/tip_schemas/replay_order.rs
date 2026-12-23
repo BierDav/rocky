@@ -5,15 +5,15 @@ use super::*;
 use rocky_core::SqlValue;
 use rocky_credentials::AuthorMark;
 
-struct Devices<const N: usize> {
-    lineage: Lineage,
-    dir: Scratch,
-    keys: [PrivateKey; N],
-    replicas: Vec<Replica>,
+pub(super) struct Devices<const N: usize> {
+    pub(super) lineage: Lineage,
+    pub(super) dir: Scratch,
+    pub(super) keys: [PrivateKey; N],
+    pub(super) replicas: Vec<Replica>,
 }
 
 impl<const N: usize> Devices<N> {
-    async fn following_main() -> Self {
+    pub(super) async fn following_main() -> Self {
         let lineage = Lineage::new();
         let dir = Scratch::new().await;
         let keys: [PrivateKey; N] = std::array::from_fn(|_| PrivateKey::new());
@@ -30,7 +30,7 @@ impl<const N: usize> Devices<N> {
             replicas,
         }
     }
-    async fn send(&self, author: usize, target: usize) -> Vec<ReceiveStatus> {
+    pub(super) async fn send(&self, author: usize, target: usize) -> Vec<ReceiveStatus> {
         receive(
             &self.lineage,
             (&self.replicas[author], &self.keys[author]),
@@ -38,7 +38,7 @@ impl<const N: usize> Devices<N> {
         )
         .await
     }
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         tip: rocky_core::TipId,
         frontier: Vec<AuthorMark>,
@@ -54,14 +54,14 @@ impl<const N: usize> Devices<N> {
         }
         next
     }
-    async fn list_bases(&self, source: usize, target: usize) {
+    pub(super) async fn list_bases(&self, source: usize, target: usize) {
         let sealer = &self.replicas[source];
         sealer.compact(self.lineage.domain, 0).await.unwrap();
         compaction::list_checkpoints(&self.lineage, sealer).await;
         let listed = sealer.tip_statements(None, 32).await.unwrap();
         self.finalize(target, &listed).await;
     }
-    async fn import_base(&self, source: usize, target: usize) {
+    pub(super) async fn import_base(&self, source: usize, target: usize) {
         self.list_bases(source, target).await;
         let sealer = &self.replicas[source];
         for table in ["items", "tags"] {
@@ -75,25 +75,25 @@ impl<const N: usize> Devices<N> {
             .await;
         }
     }
-    async fn frontier(&self, replica: usize) -> Vec<AuthorMark> {
+    pub(super) async fn frontier(&self, replica: usize) -> Vec<AuthorMark> {
         self.replicas[replica]
             .seal_frontier(self.lineage.domain, false)
             .await
             .unwrap()
     }
-    fn without(&self, frontier: &[AuthorMark], author: usize) -> Vec<AuthorMark> {
+    pub(super) fn without(&self, frontier: &[AuthorMark], author: usize) -> Vec<AuthorMark> {
         frontier
             .iter()
             .filter(|mark| mark.author != writer_of(&self.keys[author]))
             .cloned()
             .collect()
     }
-    async fn finalize(&self, replica: usize, statements: &[TipStatement]) {
+    pub(super) async fn finalize(&self, replica: usize, statements: &[TipStatement]) {
         let replica = &self.replicas[replica];
         replica.receive_tip_statements(statements).await.unwrap();
         replica.finalize_path(self.lineage.domain).await.unwrap();
     }
-    async fn titles(&self, replica: usize) -> Vec<Vec<SqlValue>> {
+    pub(super) async fn titles(&self, replica: usize) -> Vec<Vec<SqlValue>> {
         titles(&self.replicas[replica]).await
     }
 }

@@ -410,7 +410,9 @@ async fn no_seal_finalizes_while_rows_wait_to_be_derived_again() {
             .is_some_and(|waiting| waiting.contains("derived again")),
         "{status:?}"
     );
-    sync_scope(&lineage, &a, &b, &key, lineage.scope("items")).await;
+    for table in ["items", "tags"] {
+        sync_scope(&lineage, &a, &b, &key, lineage.scope(table)).await;
+    }
     b.settle().await.unwrap();
     assert_eq!(tags(&b).await, expected);
     assert!(b.finalize_arrived(lineage.domain).await.unwrap() > 0);

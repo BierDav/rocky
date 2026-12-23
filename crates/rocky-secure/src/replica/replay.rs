@@ -1805,7 +1805,8 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let Some(own) = own else {
-                Box::pin(self.replay_transaction(transaction, intents, era, time, Rules::ARRIVAL)).await?;
+                Box::pin(self.replay_transaction(transaction, intents, era, time, Rules::ARRIVAL))
+                    .await?;
                 Box::pin(self.redo(redo, time)).await?;
                 return self.withhold_and_mark_rederive().await;
             };
@@ -1854,7 +1855,8 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
-            Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL)).await?;
+            Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL))
+                .await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -2001,8 +2003,7 @@ impl<A: RowApplication> Inner<A> {
                     (*frame, *intent, grants.as_deref().unwrap_or(&[]), *member)
                 })
                 .collect();
-            Box::pin(self.replay_transaction(transaction, &intents, era, time, rules))
-                .await?;
+            Box::pin(self.replay_transaction(transaction, &intents, era, time, rules)).await?;
         }
         Ok(())
     }

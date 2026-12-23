@@ -16,8 +16,14 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             let state = self.take_oracle_state();
             let result = async {
-                self.finalize_seal_impl(domain, seal, scopes, false, credential_time)
-                    .await?;
+                self.finalize_seal_impl(
+                    domain,
+                    seal,
+                    scopes,
+                    (false, Finalizing::Sealing),
+                    credential_time,
+                )
+                .await?;
                 self.finalization_snapshot().await
             }
             .await;
@@ -34,8 +40,14 @@ impl<A: RowApplication> Inner<A> {
         };
         #[cfg(test)]
         let started = web_time::Instant::now();
-        self.finalize_seal_impl(domain, seal, scopes, true, credential_time)
-            .await?;
+        self.finalize_seal_impl(
+            domain,
+            seal,
+            scopes,
+            (true, Finalizing::Sealing),
+            credential_time,
+        )
+        .await?;
         #[cfg(test)]
         if self.fail_before_commit > 0 {
             self.fail_before_commit -= 1;

@@ -15,10 +15,7 @@ pub(in crate::replica) const FRAME_RECORDS: [&str; 12] = [
     "secure_operations",
 ];
 
-const OUTCOME_RECORDS: [&str; 3] = [
-    "secure_outcomes",
-    "secure_outcome_divergence",
-];
+const OUTCOME_RECORDS: [&str; 2] = ["secure_outcomes", "secure_outcome_divergence"];
 
 const WRITTEN_SCOPE_RECORDS: [&str; 10] = [
     "secure_identity_partitions",

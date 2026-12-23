@@ -4,10 +4,7 @@ use rocky_core::replay::{BaseMark, OutcomeRecord};
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
-pub(in crate::replica) const SCHEMA: &[&str] = &[
-    OUTCOMES_TABLE,
-    OUTCOME_DIVERGENCE_TABLE,
-];
+pub(in crate::replica) const SCHEMA: &[&str] = &[OUTCOMES_TABLE, OUTCOME_DIVERGENCE_TABLE];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeDivergence {
@@ -315,7 +312,11 @@ impl<A: RowApplication> Inner<A> {
         self.sign_outcome(&record, &logs, node, time).await
     }
 
-    pub(in crate::replica) async fn own_pending(&self, scope: ResourceScope, node: PublicKey) -> Result<bool, Error> {
+    pub(in crate::replica) async fn own_pending(
+        &self,
+        scope: ResourceScope,
+        node: PublicKey,
+    ) -> Result<bool, Error> {
         Ok(!collect_rows(
             self.conn
                 .query(

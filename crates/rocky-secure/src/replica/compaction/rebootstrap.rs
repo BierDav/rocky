@@ -502,12 +502,21 @@ impl<A: RowApplication> Inner<A> {
             Some(id) => self.first_seal_past_missing_left_out(scope, id).await?,
             None => None,
         };
-        let next = past_missing_left_out.unwrap_or(next);
+        let verdict_wait = match self
+            .verdict_waits
+            .get(&domain)
+            .and_then(|waits| waits.get(&scope))
+        {
+            Some(seal) => self.path_index(domain, *seal)?,
+            None => None,
+        };
+        let waits_past_its_base = past_missing_left_out.or(verdict_wait);
+        let next = waits_past_its_base.unwrap_or(next);
         let Some(seal) = path.get(next) else {
             return Ok(Vec::new());
         };
         let previous = next.checked_sub(1).and_then(|index| path.get(index));
-        if past_missing_left_out.is_none()
+        if waits_past_its_base.is_none()
             && !self.waits_for_key(scope).await?
             && self
                 .seal_coverage_waits_with_unverified(domain, seal, previous, &[held], None, time)

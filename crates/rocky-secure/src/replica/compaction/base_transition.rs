@@ -65,16 +65,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn retake_seal_rows(&self, scope: ResourceScope, seal: Commitment) {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await.unwrap().unwrap();
-        let depth = inner
-            .finalized(scope.domain)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|record| record.seal == seal)
-            .unwrap()
-            .depth;
         transaction!(inner, |inner| inner
-            .take_seal_rows(seal, depth, &[(scope, id)])
+            .take_seal_rows(seal, &[(scope, id)])
             .await)
         .unwrap();
     }

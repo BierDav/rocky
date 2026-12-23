@@ -9,6 +9,8 @@ mod pending_close;
 #[cfg(not(target_family = "wasm"))]
 mod replay_order;
 #[cfg(not(target_family = "wasm"))]
+mod seal_verdicts;
+#[cfg(not(target_family = "wasm"))]
 mod source_availability;
 pub(in crate::tests) mod source_validation;
 mod staging;

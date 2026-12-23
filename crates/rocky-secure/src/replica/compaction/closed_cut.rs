@@ -61,7 +61,8 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
         let graph = self.graph_for(seal.statement.scope)?;
         let mut held = BTreeSet::new();
-        let mut moved = BTreeSet::new();
+        let depth = self.seal_depth(seal.statement.scope, seal).await?;
+        let mut moved = self.left_out_by_statement(seal, depth, changes).await?;
         for change in changes.iter().filter(|change| change.replayed) {
             let mut after = change.bound;
             loop {
@@ -363,7 +364,7 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: &SignedSeal,
         scopes: &[(ResourceScope, Option<i64>)],
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<FinalizationWait>, Error> {
         let mut materialized = Vec::new();
         for (scope, id) in scopes {
             if let Some(id) = id
@@ -376,7 +377,7 @@ impl<A: RowApplication> Inner<A> {
             .settled_seal_changes(domain, seal, &materialized, true)
             .await?
         else {
-            return Ok(Some(UNREADABLE_LEFT_OUT.into()));
+            return Ok(Some(FinalizationWait::peer(UNREADABLE_LEFT_OUT.into())));
         };
         let replayed = changes.iter().filter(|change| change.replayed);
         let cuts: Vec<_> = replayed
@@ -388,10 +389,16 @@ impl<A: RowApplication> Inner<A> {
             .map(|hash| checkpoint::hash_of(hash))
             .collect::<Result<_, _>>()?;
         let depth = self.seal_depth(domain, seal).await?;
-        Ok(self
-            .seal_order_waits_for_key(&cuts, &left_out, depth)
+        let settlement = self.settle(domain, seal, &changes).await?;
+        if self
+            .seal_order_waits_for_key(&cuts, &left_out, depth, &settlement.stated)
             .await?
-            .then(|| super::super::replay::KEY_WAITS.into()))
+        {
+            return Ok(Some(FinalizationWait::peer(
+                super::super::replay::KEY_WAITS.into(),
+            )));
+        }
+        Ok(settlement.wait())
     }
 }
 
@@ -430,7 +437,7 @@ struct SuffixFrame {
 }
 
 impl SealChange {
-    fn holds(&self, position: i64) -> bool {
+    pub(super) fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
     }
     fn cut(&self) -> (i64, i64, Vec<i64>) {

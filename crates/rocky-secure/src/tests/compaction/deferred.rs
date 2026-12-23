@@ -50,7 +50,7 @@ async fn a_keyless_scope_without_covered_payload_has_a_truthful_zero_bound() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn deferred_intermediate_seals_are_never_signed_from_an_earlier_empty_base() {
+async fn a_deferred_intermediate_seal_is_signed_from_its_own_rows_not_an_earlier_empty_base() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let keys = [PrivateKey::new(), PrivateKey::new()];
@@ -72,7 +72,7 @@ async fn deferred_intermediate_seals_are_never_signed_from_an_earlier_empty_base
     insert(&a, "one", "one").await;
     let frames = crate::tests::stored_frames(&a, "SELECT header,body FROM secure_operations").await;
     let intermediate = seal(&lineage, &a).await.id().unwrap();
-    let last = seal(&lineage, &a).await.id().unwrap();
+    seal(&lineage, &a).await;
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
     for frame in frames {
         b.receive(frame).await.unwrap();
@@ -101,27 +101,31 @@ async fn deferred_intermediate_seals_are_never_signed_from_an_earlier_empty_base
     )
     .await
     .unwrap();
-    assert!(
-        b.seal_checkpoint_offer(
+    let offered = b
+        .seal_checkpoint_offer(
             keys[0].public_key(),
             &lineage.credentials(3, &keys[0]),
             lineage.scope("items"),
-            intermediate
+            intermediate,
         )
         .await
         .unwrap()
-        .is_none()
-    );
-    assert!(
-        b.unlisted_checkpoints(lineage.domain)
-            .await
-            .unwrap()
-            .iter()
-            .all(|record| record.table != lineage.scope("items") || record.seal != intermediate)
-    );
+        .expect("the scope was finalized at the intermediate seal once its key arrived");
+    a.compact(lineage.domain, 1).await.unwrap();
+    let authored = a.checkpoint(lineage.scope("items")).await.unwrap();
+    for checkpoint in [&offered, &authored] {
+        assert_eq!(checkpoint.statement.seal, Some(intermediate));
+        assert_eq!(checkpoint.statement.operations, 1);
+        assert_eq!(checkpoint.statement.rows.count, 1);
+    }
+    assert_eq!(offered.statement.rows, authored.statement.rows);
     b.compact(lineage.domain, 0).await.unwrap();
     let signed = b.checkpoint(lineage.scope("items")).await.unwrap();
-    assert_eq!(signed.statement.seal, Some(last));
+    assert_eq!(
+        signed.statement.seal,
+        Some(intermediate),
+        "nothing changed up to the last seal, so its base stays"
+    );
     assert_eq!(signed.statement.operations, 1);
     assert_eq!(signed.statement.rows.count, 1);
 }

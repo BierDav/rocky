@@ -284,6 +284,12 @@ impl<A: RowApplication> Inner<A> {
                 &encode(&(opening.sequence, opening.author))?,
             )?);
         }
+        let intent_logs: Vec<_> = frames
+            .iter()
+            .filter(|(_, frame)| matches!(frame, Frame::Intent(..)))
+            .map(|(scope, _)| (*scope, tips.get(scope).and_then(Option::as_ref)))
+            .collect();
+        let shared_clock = self.transaction_clock(&intent_logs).await?;
         let mut routed = self.route_dependencies(dependencies, &plan).await?;
         let mut authored = Vec::with_capacity(count);
         let mut replayed = Vec::new();
@@ -309,6 +315,7 @@ impl<A: RowApplication> Inner<A> {
                     let frame = self
                         .author_intent_frame(
                             (opening.scope, tips.remove(&opening.scope).flatten()),
+                            shared_clock,
                             time,
                             |sequence, base| {
                                 if sequence != opening.sequence {

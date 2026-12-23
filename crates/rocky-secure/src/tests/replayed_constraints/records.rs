@@ -56,7 +56,7 @@ async fn an_outcome_record_names_no_frame_of_another_author() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_frame_stamped_between_a_transactions_members_replays_after_it_in_either_arrival_order() {
+async fn a_frame_stamped_like_a_transaction_orders_the_same_in_either_arrival_order() {
     let c = Constrained::new();
     let root = rocky_platform::fs::Scratch::new().await;
     let (mut devices, ids, _) = devices(&c, root.path(), 4, &[RED]).await;
@@ -87,32 +87,42 @@ async fn a_frame_stamped_between_a_transactions_members_replays_after_it_in_eith
     let last = shrink.iter().max_by_key(|frame| position(frame)).unwrap();
     assert_eq!(first.scope().unwrap(), c.scope("members"));
     assert_eq!(last.scope().unwrap(), c.scope("teams"));
-    let clock = match position(&joined).1 < position(first).1 {
-        true => position(last).0,
-        false => position(first).0,
-    };
-    let between = restamped(&joined, &devices[0].node, clock);
-    assert!(position(first) < position(&between) && position(&between) < position(last));
+    assert_eq!(
+        position(first).0,
+        position(last).0,
+        "members share one clock, so no other author's frame orders between them"
+    );
+    let transaction_precedes_join = position(first).1 < position(&joined).1;
+    let same_clock = restamped(&joined, &devices[0].node, position(first).0);
 
     let (earlier, later) = (&devices[2], &devices[3]);
-    earlier.receive(std::slice::from_ref(&between)).await;
+    earlier.receive(std::slice::from_ref(&same_clock)).await;
     earlier.receive(&shrink).await;
     later.receive(&shrink).await;
-    later.receive(std::slice::from_ref(&between)).await;
+    later.receive(std::slice::from_ref(&same_clock)).await;
+    let (first_to_replay, constrained) = match transaction_precedes_join {
+        true => (
+            c.transaction(&shrink),
+            c.transaction(std::slice::from_ref(&same_clock)),
+        ),
+        false => (
+            c.transaction(std::slice::from_ref(&same_clock)),
+            c.transaction(&shrink),
+        ),
+    };
     for device in [earlier, later] {
         assert_eq!(
             device
                 .replica
-                .transaction_outcome(c.transaction(&shrink))
+                .transaction_outcome(first_to_replay)
                 .await
                 .unwrap(),
-            Some(TransactionOutcome::Applied { sealed: false }),
-            "the shrink's first member precedes the second member's join"
+            Some(TransactionOutcome::Applied { sealed: false })
         );
         assert!(matches!(
             device
                 .replica
-                .transaction_outcome(c.transaction(std::slice::from_ref(&between)))
+                .transaction_outcome(constrained)
                 .await
                 .unwrap(),
             Some(TransactionOutcome::Dropped {

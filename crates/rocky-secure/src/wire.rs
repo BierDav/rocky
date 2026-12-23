@@ -46,7 +46,7 @@ impl Extensions {
     }
 }
 
-pub(crate) const ROW_FORMAT: u8 = 21;
+pub(crate) const ROW_FORMAT: u8 = 22;
 pub(crate) const MAX_PREVIOUS: usize = 64;
 pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chain is unknown";
 
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(header.hash(), frame.operation_ref().unwrap().hash);
         assert_eq!(
             header.hash().to_hex(),
-            "917cf5adb55ba82ee2af0f04ebc48d96e3f2ff2eb6e8e7190941ececa8fbe17b"
+            "5e1148819c254fc93fd05fdfa5fdf9817bb25423a2168d09f0451458db133f0e"
         );
     }
 

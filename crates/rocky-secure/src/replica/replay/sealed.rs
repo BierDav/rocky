@@ -280,6 +280,9 @@ impl<A: RowApplication> Inner<A> {
                 else {
                     return Err(corrupt());
                 };
+                if statement.leaves_out(mark.author, *sequence as u64) {
+                    continue;
+                }
                 let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
                 let stamp = Stamp {
                     clock: stored_clock(*clock)?,

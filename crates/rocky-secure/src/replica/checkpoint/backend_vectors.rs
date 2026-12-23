@@ -101,6 +101,11 @@ fn signed() -> SignedCheckpoint {
                 hash: Hash::from_bytes([15; 32]),
                 clock: 7,
             }],
+            left_out: vec![LeftOutLog {
+                author: node.public_key(),
+                through: 5,
+                first_write: 9,
+            }],
             clock: 7,
             operations: 4,
             rows: sets.rows_summary(),

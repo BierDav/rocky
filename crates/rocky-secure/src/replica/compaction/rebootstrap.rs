@@ -498,11 +498,17 @@ impl<A: RowApplication> Inner<A> {
                     .await;
             }
         }
+        let past_missing_left_out = match id {
+            Some(id) => self.first_seal_past_missing_left_out(scope, id).await?,
+            None => None,
+        };
+        let next = past_missing_left_out.unwrap_or(next);
         let Some(seal) = path.get(next) else {
             return Ok(Vec::new());
         };
         let previous = next.checked_sub(1).and_then(|index| path.get(index));
-        if !self.waits_for_key(scope).await?
+        if past_missing_left_out.is_none()
+            && !self.waits_for_key(scope).await?
             && self
                 .seal_coverage_waits_with_unverified(domain, seal, previous, &[held], None, time)
                 .await?

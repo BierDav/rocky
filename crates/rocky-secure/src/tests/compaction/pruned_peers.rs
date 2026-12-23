@@ -4,7 +4,7 @@ use crate::network::{self, NativeSession};
 
 const QUOTA: usize = MAX_SECURE_FRAME / 2;
 
-async fn serve(mut session: NativeSession, source: &Replica) {
+pub(in crate::tests) async fn serve(mut session: NativeSession, source: &Replica) {
     while session.serve_once(source).await.is_ok() {}
 }
 

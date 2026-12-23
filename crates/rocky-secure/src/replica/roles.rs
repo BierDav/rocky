@@ -208,7 +208,7 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn holds_rows(&self, scope: ResourceScope) -> Result<bool, Error> {
         Ok(self.has_scope_key(scope) && self.holds(scope).await?)
     }
-    async fn restoration_guard(
+    pub(super) async fn restoration_guard(
         &self,
         scope: ResourceScope,
     ) -> Result<Option<(i64, Option<Hash>)>, Error> {
@@ -256,7 +256,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    async fn restoration_complete(
+    pub(super) async fn restoration_complete(
         &self,
         scope: ResourceScope,
         (sequence, hash): (i64, Option<Hash>),

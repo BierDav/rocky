@@ -635,13 +635,14 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             if let Some(id) = id {
-                let state = self.base_seal(*id).await?;
-                if let Some(base) = state
-                    && self.path_index(domain, base)? >= at
-                {
+                let based_at = match self.base_seal(*id).await? {
+                    Some(base) => self.path_index(domain, base)?,
+                    None => None,
+                };
+                if based_at.is_some() && based_at >= at {
                     continue;
                 }
-                if state.is_none() && self.has_pruned_prefix(*scope).await? {
+                if based_at.is_none() && self.has_pruned_prefix(*scope).await? {
                     return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                         *scope,
                     ))));
@@ -1354,44 +1355,8 @@ impl<A: RowApplication> Inner<A> {
             };
             let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
-                let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
-                unverified.retain(|(scope, _)| !held_back.contains(scope));
-                if !unverified.is_empty()
-                    && let Some(known) = finalized.last()
-                {
-                    let seal = self
-                        .graph_for(domain)?
-                        .seal_by_id(known.seal)
-                        .map_err(credential)?
-                        .clone();
-                    if let Some(wait) = self
-                        .finalization_wait(domain, &seal, None, &unverified, credential_time)
-                        .await?
-                    {
-                        self.answer_verdict_wait(
-                            &seal,
-                            &wait,
-                            &unverified,
-                            &mut progress,
-                            credential_time,
-                        )
-                        .await?;
-                        return Ok(progress.waits(wait.reason.message()));
-                    }
-                    transaction!(self, |inner| inner
-                        .finalize_seal(domain, &seal, &unverified, credential_time)
-                        .await)?;
-                    let verified_a_scope = self
-                        .unverified_scopes_at(domain, credential_time)
-                        .await?
-                        .iter()
-                        .filter(|(scope, _)| !held_back.contains(scope))
-                        .count()
-                        < unverified.len();
-                    if verified_a_scope {
-                        progress.finalized += 1;
-                    }
-                }
+                self.prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
+                    .await?;
                 return Ok(progress);
             };
             let previous = next
@@ -1406,6 +1371,12 @@ impl<A: RowApplication> Inner<A> {
             {
                 self.answer_verdict_wait(&seal, &wait, &scopes, &mut progress, credential_time)
                     .await?;
+                if self
+                    .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
+                    .await?
+                {
+                    continue;
+                }
                 return Ok(progress.waits(wait.reason.message()));
             }
             self.cut_wal().await;
@@ -1418,6 +1389,46 @@ impl<A: RowApplication> Inner<A> {
             }
             progress.finalized += 1;
         }
+    }
+    async fn prove_at_last_finalized(
+        &mut self,
+        domain: Scope,
+        held_back: &BTreeSet<ResourceScope>,
+        progress: &mut FinalizationProgress,
+        credential_time: u64,
+    ) -> Result<bool, Error> {
+        let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
+        unverified.retain(|(scope, _)| !held_back.contains(scope));
+        let finalized = self.finalized(domain).await?;
+        let (false, Some(last)) = (unverified.is_empty(), finalized.last()) else {
+            return Ok(false);
+        };
+        let seal = self
+            .graph_for(domain)?
+            .seal_by_id(last.seal)
+            .map_err(credential)?
+            .clone();
+        if let Some(wait) = self
+            .finalization_wait(domain, &seal, None, &unverified, credential_time)
+            .await?
+        {
+            self.answer_verdict_wait(&seal, &wait, &unverified, progress, credential_time)
+                .await?;
+            progress.waiting = Some(wait.reason.message());
+            return Ok(false);
+        }
+        transaction!(self, |inner| inner
+            .finalize_seal(domain, &seal, &unverified, credential_time)
+            .await)?;
+        let proven = self
+            .unverified_scopes_at(domain, credential_time)
+            .await?
+            .iter()
+            .filter(|(scope, _)| !held_back.contains(scope))
+            .count()
+            < unverified.len();
+        progress.finalized += usize::from(proven);
+        Ok(proven)
     }
     async fn answer_verdict_wait(
         &mut self,

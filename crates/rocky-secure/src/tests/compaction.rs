@@ -1294,6 +1294,7 @@ mod cascades;
 mod deferred;
 mod eligibility;
 mod identities;
+mod lost_bases;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;
 mod open_members;

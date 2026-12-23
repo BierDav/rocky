@@ -18,6 +18,8 @@ mod orphans;
 mod records;
 mod restrictions;
 mod snapshots;
+#[cfg(not(target_family = "wasm"))]
+mod unheld_child;
 
 fn definition() -> serde_json::Value {
     serde_json::json!({

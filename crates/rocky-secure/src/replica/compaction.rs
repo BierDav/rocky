@@ -1757,6 +1757,12 @@ impl<A: RowApplication> Inner<A> {
         let open = finalized[..valid].last().map_or(0, |known| known.depth);
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_base_transition WHERE scope=? AND seal NOT IN (SELECT seal FROM secure_finalized)",
+                        [id],
+                    )
+                    .await?;
                 self.forget_seal_rows(id, 0).await?;
                 reopened |= self.join_open_era(id, open).await?;
                 reopened |= !collect_rows(
@@ -1793,9 +1799,16 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if reopened && restore {
-            self.replay_from_frames(now()?)
-                .await?
-                .map_err(|broken| broken.refuses(Rebuilding::LostSeal))?;
+            match self.replay_from_frames(now()?).await {
+                Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => {
+                    for (scope, id) in self.domain_scopes(domain).await? {
+                        if self.replayed_scope(scope) {
+                            self.mark_rederive(Some(id)).await?;
+                        }
+                    }
+                }
+                replayed => replayed?.map_err(|broken| broken.refuses(Rebuilding::LostSeal))?,
+            }
         }
         Ok(reopened)
     }

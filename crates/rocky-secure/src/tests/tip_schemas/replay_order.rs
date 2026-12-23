@@ -723,7 +723,14 @@ async fn revoke<const N: usize>(devices: &Devices<N>, node: usize, learners: &[u
     }
 }
 
-async fn a_seal_covers_a_write_built_on_a_revoked_one(holder_learns_before_the_seal: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HolderLearns {
+    BeforeTheSeal,
+    AfterTheSeal,
+    WhileItsBaseIsPrepared,
+}
+
+async fn a_seal_covers_a_write_built_on_a_revoked_one(learns: HolderLearns) {
     let (admin, edits, holder, informed) = (0, 1, 2, 3);
     let devices = Devices::<4>::following_main().await;
     let items = devices.lineage.scope("items");
@@ -752,7 +759,7 @@ async fn a_seal_covers_a_write_built_on_a_revoked_one(holder_learns_before_the_s
     devices.send(admin, holder).await;
     devices.send(holder, informed).await;
     revoke(&devices, edits, &[admin, informed]).await;
-    if holder_learns_before_the_seal {
+    if learns == HolderLearns::BeforeTheSeal {
         revoke(&devices, edits, &[holder]).await;
     }
     devices.send(holder, admin).await;
@@ -782,10 +789,24 @@ async fn a_seal_covers_a_write_built_on_a_revoked_one(holder_learns_before_the_s
     for replica in [admin, holder] {
         devices.finalize(replica, &[]).await;
     }
-    if !holder_learns_before_the_seal {
-        revoke(&devices, edits, &[holder]).await;
-        devices.finalize(holder, &[]).await;
+    match learns {
+        HolderLearns::BeforeTheSeal => {}
+        HolderLearns::AfterTheSeal => revoke(&devices, edits, &[holder]).await,
+        HolderLearns::WhileItsBaseIsPrepared => {
+            let replica = &devices.replicas[holder];
+            let (first, resume_first) = replica.pause_base_prepare().await;
+            let (compacted, ()) = tokio::join!(replica.compact(devices.lineage.domain, 0), async {
+                first.await.unwrap();
+                let (second, resume_second) = replica.pause_base_prepare().await;
+                resume_first.send(()).unwrap();
+                second.await.unwrap();
+                revoke(&devices, edits, &[holder]).await;
+                resume_second.send(()).unwrap();
+            });
+            assert!(matches!(compacted, Err(crate::Error::Conflict)));
+        }
     }
+    devices.finalize(holder, &[]).await;
     assert_eq!(devices.titles(admin).await, devices.titles(holder).await);
     let unsealed = "SELECT count(*) FROM secure_replayed WHERE sealed=0 AND dropped IS NULL";
     for replica in [admin, holder] {
@@ -795,12 +816,43 @@ async fn a_seal_covers_a_write_built_on_a_revoked_one(holder_learns_before_the_s
 
 #[tokio::test]
 async fn a_covered_write_is_sealed_although_it_builds_on_a_revoked_authors_write() {
-    a_seal_covers_a_write_built_on_a_revoked_one(true).await;
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::BeforeTheSeal).await;
 }
 
 #[tokio::test]
 async fn a_revocation_learned_after_a_seal_finalizes_that_seal_again() {
-    a_seal_covers_a_write_built_on_a_revoked_one(false).await;
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::AfterTheSeal).await;
+}
+
+#[tokio::test]
+async fn a_revocation_learned_while_a_base_is_prepared_drops_that_base() {
+    a_seal_covers_a_write_built_on_a_revoked_one(HolderLearns::WhileItsBaseIsPrepared).await;
+}
+
+#[tokio::test]
+async fn a_device_without_its_keys_learns_a_revocation_that_reopens_a_seal() {
+    let (inserts, edits, holder) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    insert(&devices.replicas[inserts], "shared", "inserted").await;
+    for target in [edits, holder] {
+        devices.send(inserts, target).await;
+    }
+    let without_the_edit = devices.frontier(inserts).await;
+    write(
+        &devices.replicas[edits],
+        "UPDATE items SET title='edited' WHERE key='shared'",
+    )
+    .await;
+    devices.send(edits, holder).await;
+    devices
+        .publish(
+            devices.replicas[inserts].followed_tip().await,
+            without_the_edit,
+        )
+        .await;
+    devices.finalize(holder, &[]).await;
+    devices.replicas[holder].logout().await;
+    revoke(&devices, edits, &[holder]).await;
 }
 
 #[tokio::test]

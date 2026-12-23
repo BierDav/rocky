@@ -480,7 +480,7 @@ impl<A: RowApplication> Inner<A> {
     async fn verdict_log(
         &self,
         scope: ResourceScope,
-        node: PublicKey,
+        node: Option<PublicKey>,
         time: u64,
     ) -> Result<VerdictLog, Error> {
         let writes = self.local_grants(time)?.iter().any(|grant| {
@@ -492,9 +492,9 @@ impl<A: RowApplication> Inner<A> {
         if !writes || !self.has_scope_key(scope) || !self.holds(scope).await? {
             return Ok(VerdictLog::NotOurs);
         }
-        Ok(match self.own_pending(scope, node).await? {
-            true => VerdictLog::BusyForNow,
-            false => VerdictLog::Open,
+        Ok(match node {
+            Some(node) if !self.own_pending(scope, node).await? => VerdictLog::Open,
+            _ => VerdictLog::BusyForNow,
         })
     }
     async fn owed_verdicts(
@@ -506,13 +506,10 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<OwedVerdicts, Error> {
         let corrupt = || Error::Corrupt("sealed outcome".into());
         let mut owed = OwedVerdicts::default();
-        let Some(node) = self
+        let node = self
             .node_author
             .as_ref()
-            .map(|author| author.key.public_key())
-        else {
-            return Ok(owed);
-        };
+            .map(|author| author.key.public_key());
         let graph = self.graph_for(domain)?;
         let seal_id = seal.id().map_err(credential)?;
         for (scope, id) in self.domain_scopes_at(domain, time).await? {
@@ -810,13 +807,10 @@ impl<A: RowApplication> Inner<A> {
         changes: &[SealChange],
         time: u64,
     ) -> Result<bool, Error> {
-        let Some(node) = self
+        let node = self
             .node_author
             .as_ref()
-            .map(|author| author.key.public_key())
-        else {
-            return Ok(false);
-        };
+            .map(|author| author.key.public_key());
         let seal_id = seal.id().map_err(credential)?;
         for change in changes.iter().filter(|change| change.replayed) {
             if !matches!(

@@ -567,6 +567,65 @@ async fn insert_with_tag(replica: &Replica, row: &str) {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_finalized_while_the_log_is_read_only_is_stated_after_the_switch() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let device = open(&lineage, &dir, "a", &key).await;
+    insert_with_tag(&device, "shared").await;
+    let stage = close_covering(&lineage, &device, &[]).await;
+    device
+        .receive_tip_statements(&stage.statements)
+        .await
+        .unwrap();
+    let frames = "SELECT count(*) FROM secure_operations";
+    let unstated = "SELECT count(*) FROM secure_unstated_seals";
+    let verdicts = "SELECT count(*) FROM secure_seal_verdicts";
+    let written = scalar(&device, frames).await;
+    finalizes_without_waiting(&lineage, &device).await;
+    assert_eq!(
+        scalar(
+            &device,
+            "SELECT count(*) FROM secure_replayed WHERE sealed=1"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        (
+            scalar(&device, frames).await,
+            scalar(&device, unstated).await
+        ),
+        (written, 1),
+        "the seal is final although this device can't write its verdicts yet"
+    );
+    switch_to(&lineage, &device, &key, &stage).await;
+    device.lose_node_author().await;
+    finalizes_without_waiting(&lineage, &device).await;
+    assert_eq!(
+        scalar(&device, unstated).await,
+        1,
+        "a device without its log identity still owes the verdicts"
+    );
+    device
+        .select_line_node_unchecked(crate::LineNode {
+            credentials: lineage.credentials(3, &key),
+            key,
+        })
+        .await
+        .unwrap();
+    finalizes_without_waiting(&lineage, &device).await;
+    assert_eq!(
+        (
+            scalar(&device, unstated).await,
+            scalar(&device, verdicts).await
+        ),
+        (0, 2),
+        "both tables learn the verdict once the device follows the new tip"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

@@ -129,6 +129,7 @@ impl<A: RowApplication> Inner<A> {
             };
             for scope in linked {
                 if !self.has_scope_key(scope)
+                    || !self.holds(scope).await?
                     || self
                         .find_scope_id(scope)
                         .await?

@@ -436,3 +436,45 @@ async fn a_verdict_that_arrives_after_its_tip_closed_still_decides_the_seal() {
         APPLIED
     );
 }
+
+#[tokio::test]
+async fn a_device_missing_the_key_of_one_member_does_not_decide_the_transaction_alone() {
+    let (full, writer, keyless) = (0, 1, 2);
+    let devices = Devices::<3>::following_main().await;
+    let lineage = &devices.lineage;
+    let items = lineage.scope("items");
+    insert(&devices.replicas[writer], "shared", "from b").await;
+    let transaction = insert_tagged(&devices.replicas[full], "shared").await;
+    let without_the_writer = devices.frontier(full).await;
+    for author in [writer, full] {
+        devices.send(author, keyless).await;
+    }
+    let key = lineage
+        .config(3, &devices.keys[keyless])
+        .keys
+        .into_iter()
+        .find(|key| key.scope == items)
+        .unwrap();
+    devices.replicas[keyless].forget_key(items).await;
+    devices
+        .publish(
+            devices.replicas[full].followed_tip().await,
+            without_the_writer,
+        )
+        .await;
+    for replica in [full, keyless] {
+        devices.finalize(replica, &[]).await;
+    }
+    devices.replicas[keyless].install_key(key).await.unwrap();
+    devices.send(full, keyless).await;
+    devices.finalize(keyless, &[]).await;
+    for replica in [full, keyless] {
+        assert_eq!(
+            devices.replicas[replica]
+                .transaction_outcome(transaction)
+                .await
+                .unwrap(),
+            APPLIED
+        );
+    }
+}

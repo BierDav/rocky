@@ -219,10 +219,16 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(left_out)
     }
-    async fn holds_split_transaction(&self) -> Result<bool, Error> {
+    async fn splits_a_transaction(&self, changes: &[SealChange]) -> Result<bool, Error> {
+        let taking_part = changes
+            .iter()
+            .filter(|change| change.replayed)
+            .map(|change| change.id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         Ok(!rows(
             &self.conn,
-            "SELECT 1 FROM secure_replayed WHERE sealed=0 AND members>1 GROUP BY txn HAVING COUNT(*)<MAX(members) LIMIT 1",
+            &format!("SELECT 1 FROM secure_replayed WHERE sealed=0 AND members>1 GROUP BY txn HAVING SUM(scope IN ({taking_part}))<MAX(members) LIMIT 1"),
         )
         .await?
         .is_empty())
@@ -301,7 +307,7 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .filter(|change| change.replayed)
             .all(|change| decided.contains(&change.id))
-            && !self.holds_split_transaction().await?
+            && !self.splits_a_transaction(changes).await?
         {
             return Ok(settlement);
         }

@@ -324,7 +324,6 @@ pub struct LeftOutLog {
     #[serde(with = "rocky_credentials::decoded_public_key")]
     pub author: PublicKey,
     pub through: u64,
-    pub writer: WriterId,
     pub first_write: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

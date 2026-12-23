@@ -903,24 +903,32 @@ impl<A: RowApplication> Inner<A> {
                         continue;
                     }
                     None if self.revoked_evidence(&operation.header, *id).await? => continue,
-                    None => match self.voided_dependency(&operation.header, *id).await? {
-                        Some(true) => continue,
-                        Some(false) | None
-                            if operation.header.backlink != Some(*id)
-                                && self
-                                    .takes_covered_head(
-                                        &mut covered_heads,
-                                        &operation.header,
-                                        payload,
-                                    )
-                                    .await? =>
-                        {
+                    None => {
+                        let voided = self.voided_dependency(&operation.header, *id).await?;
+                        if voided == Some(true) {
                             continue;
                         }
-                        Some(false) => return Ok(Readiness::Other),
-                        None if retirable.contains(id) => return Ok(Readiness::Other),
-                        None => return Ok(Readiness::Dependency(*id)),
-                    },
+                        let covered = match &mut covered_heads {
+                            Some(covered) => covered,
+                            unread => {
+                                unread.insert(self.covered_heads(&operation.header, payload).await?)
+                            }
+                        };
+                        let stands_in = match operation.header.backlink == Some(*id) {
+                            true => StandsIn::No,
+                            false => covered.stands_in_for(voided.is_some(), *id),
+                        };
+                        match (stands_in, voided) {
+                            (StandsIn::Yes, _) => continue,
+                            (StandsIn::ForAnother, _) | (StandsIn::No, Some(_)) => {
+                                return Ok(Readiness::Other);
+                            }
+                            (StandsIn::No, None) if retirable.contains(id) => {
+                                return Ok(Readiness::Other);
+                            }
+                            (StandsIn::No, None) => return Ok(Readiness::Dependency(*id)),
+                        }
+                    }
                 }
             };
             let predecessor = dependency.operation_ref()?;
@@ -957,29 +965,17 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         Ok(header.backlink != Some(id) && self.revoked_chain(dependency.chain()?)?)
     }
-    async fn takes_covered_head(
-        &self,
-        remaining: &mut Option<usize>,
-        header: &p2panda_core::Header<Extensions>,
-        payload: Option<&RowPayload>,
-    ) -> Result<bool, Error> {
-        let left = match *remaining {
-            Some(left) => left,
-            None => self.missing_covered_heads(header, payload).await?,
-        };
-        *remaining = Some(left.saturating_sub(1));
-        Ok(left > 0)
-    }
-    async fn missing_covered_heads(
+    async fn covered_heads(
         &self,
         header: &p2panda_core::Header<Extensions>,
         payload: Option<&RowPayload>,
-    ) -> Result<usize, Error> {
+    ) -> Result<CoveredHeads, Error> {
+        let mut heads = CoveredHeads::default();
         let Some(intent) = payload.and_then(RowPayload::intent) else {
-            return Ok(0);
+            return Ok(heads);
         };
         let Some(scope) = self.find_scope_id(header.extensions.scope).await? else {
-            return Ok(0);
+            return Ok(heads);
         };
         let Some(base) = self
             .checkpoint_record(scope, true)
@@ -987,14 +983,14 @@ impl<A: RowApplication> Inner<A> {
             .and_then(|record| record.signed)
             .map(|signed| signed.statement)
         else {
-            return Ok(0);
+            return Ok(heads);
         };
         let Some(seal) = base.seal else {
-            return Ok(0);
+            return Ok(heads);
         };
         let graph = self.graph_for(header.extensions.scope.domain)?;
         let Ok(seal) = graph.seal_by_id(seal) else {
-            return Ok(0);
+            return Ok(heads);
         };
         let frontier = graph.seal_frontier(seal).map_err(credential)?;
         let mut covered: BTreeSet<_> = intent
@@ -1003,33 +999,50 @@ impl<A: RowApplication> Inner<A> {
             .filter(|mark| {
                 frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
-                }) && !base
-                    .left_out
-                    .iter()
-                    .any(|log| log.writer == mark.author && log.first_write <= mark.sequence)
+                }) && !base.left_out.iter().any(|log| {
+                    crate::writer::writer(&log.author) == mark.author
+                        && log.first_write <= mark.sequence
+                })
             })
             .copied()
             .collect();
         let backlink_is_a_head = intent.base.len() > header.previous.len();
-        let mut in_base = 0;
+        let mut stubbed = 0;
         for id in header
             .previous
             .iter()
             .chain(header.backlink.iter().filter(|_| backlink_is_a_head))
         {
-            if let Some(frame) = self.frame(*id).await? {
-                let extension = &frame.operation_ref()?.header.extensions;
-                if let Some(author) = extension.author(&frame.operation_ref()?.header.public_key) {
-                    covered.remove(&rocky_core::replay::BaseMark {
+            if let Some(head) = self.known_header(*id).await? {
+                if let Some(author) = head.extensions.author(&head.public_key)
+                    && covered.remove(&rocky_core::replay::BaseMark {
                         author,
-                        sequence: extension.author_sequence,
-                    });
+                        sequence: head.extensions.author_sequence,
+                    })
+                {
+                    heads.named.insert(*id);
                 }
             } else if self.pruned_dependency(header, *id).await?.is_some() {
-                in_base += 1;
+                stubbed += 1;
             }
         }
-        Ok(covered.len().saturating_sub(in_base))
+        heads.unnamed = covered.len().saturating_sub(stubbed);
+        Ok(heads)
+    }
+    async fn known_header(
+        &self,
+        id: Hash,
+    ) -> Result<Option<p2panda_core::Header<Extensions>>, Error> {
+        if let Some(frame) = self.frame(id).await? {
+            return Ok(Some(frame.operation()?.header));
+        }
+        if let Some(voided) = self.voided_header(id).await? {
+            return Ok(Some(voided));
+        }
+        self.kept_revoked_head(id)
+            .await?
+            .map(|head| head.verify())
+            .transpose()
     }
     async fn pruned_dependency(
         &self,
@@ -1102,6 +1115,39 @@ pub(super) enum Outcome {
     Waiting(WaitReason),
     Blocked(Hash),
     Ahead(u64),
+}
+
+enum StandsIn {
+    Yes,
+    ForAnother,
+    No,
+}
+
+#[derive(Default)]
+struct CoveredHeads {
+    named: BTreeSet<Hash>,
+    unnamed: usize,
+    spent: bool,
+}
+
+impl CoveredHeads {
+    fn stands_in_for(&mut self, header_known: bool, id: Hash) -> StandsIn {
+        if self.named.contains(&id) {
+            return StandsIn::Yes;
+        }
+        if header_known {
+            return StandsIn::No;
+        }
+        if self.unnamed > 0 {
+            self.unnamed -= 1;
+            self.spent = true;
+            return StandsIn::Yes;
+        }
+        match self.spent {
+            true => StandsIn::ForAnother,
+            false => StandsIn::No,
+        }
+    }
 }
 
 type Head = (i64, Vec<u8>, Vec<u8>, Vec<u8>);

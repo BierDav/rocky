@@ -77,6 +77,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         domain: Scope,
         relieving: ReliefRequests,
     ) -> Result<CompactReport, Error> {
+        let _alone = self.one_compaction.lock().await;
         let mut inner = self.inner.lock(Class::Background).await;
         inner.graph_for(domain)?;
         let credential_time = now()?;

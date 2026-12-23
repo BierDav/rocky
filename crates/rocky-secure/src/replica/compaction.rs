@@ -2385,6 +2385,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         keep: usize,
         pruning: Pruning,
     ) -> Result<CompactReport, Error> {
+        let _alone = self.one_compaction.lock().await;
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let credential_time = now()?;

@@ -761,6 +761,7 @@ type LocalSelectors = ((u64, u64), Selectors);
 pub struct EncryptedReplica<A> {
     pub(super) inner: Arc<ReplicaLock<Inner<A>>>,
     queue: Arc<group::Queue>,
+    pub(super) one_compaction: Arc<tokio::sync::Mutex<()>>,
     revisions: watch::Receiver<u64>,
     node: PublicKey,
     lease_clock: sql::LeaseClock,
@@ -774,6 +775,7 @@ impl<A> Clone for EncryptedReplica<A> {
         Self {
             inner: self.inner.clone(),
             queue: self.queue.clone(),
+            one_compaction: self.one_compaction.clone(),
             revisions: self.revisions.clone(),
             node: self.node,
             lease_clock: self.lease_clock.clone(),
@@ -1521,6 +1523,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 flusher.measurements.clone(),
             )),
             queue: Arc::default(),
+            one_compaction: Arc::default(),
             revisions,
             node,
             lease_clock,

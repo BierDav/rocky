@@ -349,3 +349,55 @@ async fn a_member_whose_compacted_seal_loses_waits_for_its_rebootstrap_and_then_
     assert_eq!(report.compacted, Some(winner.id().unwrap()));
     assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relief_at_an_older_seal_finishes_before_another_compaction_starts() {
+    const LOCK_TURNS_A_COMPACTION_COULD_TAKE: usize = 64;
+    let pair = Pair::new().await;
+    let domain = pair.lineage.domain;
+    for key in 0..Replica::BASE_TRANSITION_ROWS * 2 {
+        insert(&pair.publisher, &format!("k{key:04}"), "sealed").await;
+    }
+    let older = pair.write_and_seal("a").await;
+    let newest = pair.write_and_seal("b").await;
+    pair.publisher_holds_what_it_sent().await;
+    pair.half_full().await;
+
+    let (reached, resume) = pair.member.pause_base_prepare().await;
+    let relief = pair.relieve();
+    let compaction = pair.member.compact(domain, 0);
+    let during_relief = async {
+        reached.await.unwrap();
+        for _ in 0..LOCK_TURNS_A_COMPACTION_COULD_TAKE {
+            let preparing = select_blob(
+                &pair.member,
+                "SELECT DISTINCT seal FROM secure_base_transition",
+            )
+            .await;
+            assert_eq!(
+                preparing,
+                vec![older],
+                "a second compaction discards the progress of the first"
+            );
+            rocky_platform::task::yield_now().await;
+        }
+        resume.send(()).unwrap();
+    };
+    let (_, report, ()) = tokio::join!(relief, compaction, during_relief);
+    assert_eq!(report.unwrap().compacted, Some(newest));
+    pair.member.audit(pair.items()).await.unwrap();
+    assert_eq!(titles(&pair.member).await, titles(&pair.publisher).await);
+}
+
+async fn select_blob(replica: &Replica, sql: &str) -> Vec<Commitment> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    crate::storage::rows(&inner.conn, sql)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(seal)] => seal.as_slice().try_into().unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}

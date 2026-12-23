@@ -299,6 +299,13 @@ impl RestoredBehindALeftOutEdit {
     async fn new() -> Self {
         let devices = Devices::<5>::following_main().await;
         insert(&devices.replicas[Self::BASE], "base", "sealed").await;
+        identity_insert(
+            &session(&devices.replicas[Self::BASE]).await,
+            "INSERT INTO tags(key,label) VALUES(?,?)",
+            vec![text("base"), text("sealed")],
+        )
+        .await
+        .unwrap();
         insert(&devices.replicas[Self::INSERTS], "shared", "from b").await;
         devices.send(Self::BASE, Self::EDITS).await;
         insert(&devices.replicas[Self::BASE], "base later", "sealed").await;
@@ -678,6 +685,31 @@ async fn a_refused_left_out_write_found_after_its_key_returns_is_replaced_from_a
         devices.titles(Case::SEALER).await,
         devices.titles(Case::RESTORED).await
     );
+}
+
+#[tokio::test]
+async fn a_table_ahead_of_the_next_seal_is_not_offered_the_checkpoint_it_already_has() {
+    type Case = RestoredBehindALeftOutEdit;
+    let case = Case::new().await;
+    let lineage = &case.devices.lineage;
+    let items = lineage.scope("items");
+    let sealer = &case.devices.replicas[Case::SEALER];
+    let key = PrivateKey::new();
+    let joining = compaction::open(lineage, &case.devices.dir, "joining", &key).await;
+    follow_main(lineage, &joining).await;
+    joining
+        .receive_tip_statements(&sealer.tip_statements(None, 32).await.unwrap())
+        .await
+        .unwrap();
+    compaction::import_checkpoint(lineage, sealer, &joining, &key, items).await;
+    joining.finalize_path(lineage.domain).await.unwrap();
+    let status = joining.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(status.finalized, None, "the tags of the seal are missing");
+    assert_eq!(
+        joining.base_for_test(items).await.unwrap().left_out.len(),
+        1
+    );
+    assert!(joining.listed_replacements(items).await.unwrap().is_empty());
 }
 
 #[tokio::test]

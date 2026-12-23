@@ -1191,7 +1191,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.note_unfollowed_verdicts(seal_id, &settlement).await?;
         if !before_known_seals {
-            self.owe_verdicts(domain, depth).await?;
+            self.owe_verdicts(domain, depth, seal_id).await?;
         }
         let taken: Vec<_> = changes
             .iter()

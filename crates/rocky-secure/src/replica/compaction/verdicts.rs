@@ -3,7 +3,7 @@ use super::*;
 use rocky_core::replay::{MAX_SEAL_VERDICTS, SealVerdict, SealVerdicts};
 
 const VERDICTS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_verdicts(seal BLOB NOT NULL,txn BLOB NOT NULL,hash BLOB NOT NULL,scope BLOB NOT NULL,publisher BLOB NOT NULL,verdict BLOB NOT NULL,engine TEXT NOT NULL,PRIMARY KEY(seal,txn,hash)) WITHOUT ROWID";
-const UNSTATED: &str = "CREATE TABLE IF NOT EXISTS secure_unstated_seals(domain BLOB NOT NULL,depth INTEGER NOT NULL,PRIMARY KEY(domain,depth)) WITHOUT ROWID";
+const UNSTATED: &str = "CREATE TABLE IF NOT EXISTS secure_unstated_seals(domain BLOB NOT NULL,depth INTEGER NOT NULL,seal BLOB NOT NULL,PRIMARY KEY(domain,depth)) WITHOUT ROWID";
 pub(in crate::replica) const SCHEMA: &[&str] = &[
     VERDICTS,
     UNSTATED,
@@ -128,8 +128,7 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             };
             for scope in linked {
-                if !self.has_scope_key(scope)
-                    || !self.holds(scope).await?
+                if !self.holds_rows(scope).await?
                     || self
                         .find_scope_id(scope)
                         .await?
@@ -490,7 +489,7 @@ impl<A: RowApplication> Inner<A> {
                     .iter()
                     .any(|right| grant.rights.contains(right))
         });
-        if !writes || !self.has_scope_key(scope) || !self.holds(scope).await? {
+        if !writes || !self.holds_rows(scope).await? {
             return Ok(VerdictLog::NotOurs);
         }
         Ok(match node {
@@ -635,13 +634,19 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(stated)
     }
-    pub(super) async fn owe_verdicts(&self, domain: Scope, depth: i64) -> Result<(), Error> {
+    pub(super) async fn owe_verdicts(
+        &self,
+        domain: Scope,
+        depth: i64,
+        seal: Commitment,
+    ) -> Result<(), Error> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO secure_unstated_seals VALUES(?,?)",
+                "INSERT OR REPLACE INTO secure_unstated_seals VALUES(?,?,?)",
                 bindings(vec![
                     SqlValue::Blob(encode(&domain)?),
                     SqlValue::Integer(depth),
+                    SqlValue::Blob(seal.to_vec()),
                 ]),
             )
             .await?;
@@ -666,11 +671,11 @@ impl<A: RowApplication> Inner<A> {
         })
         .collect()
     }
-    async fn unstated_seals(&self, domain: Scope) -> Result<Vec<i64>, Error> {
+    async fn unstated_seals(&self, domain: Scope) -> Result<Vec<(i64, Commitment)>, Error> {
         collect_rows(
             self.conn
                 .query(
-                    "SELECT depth FROM secure_unstated_seals WHERE domain=? ORDER BY depth",
+                    "SELECT depth,seal FROM secure_unstated_seals WHERE domain=? ORDER BY depth",
                     [encode(&domain)?],
                 )
                 .await?,
@@ -678,7 +683,9 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .iter()
         .map(|row| match row.as_slice() {
-            [SqlValue::Integer(depth)] => Ok(*depth),
+            [SqlValue::Integer(depth), SqlValue::Blob(seal)] => {
+                Ok((*depth, checkpoint::row_of(seal)?))
+            }
             _ => Err(Error::Corrupt("unstated seal".into())),
         })
         .collect()
@@ -691,7 +698,7 @@ impl<A: RowApplication> Inner<A> {
             .unstated_seals(domain)
             .await?
             .first()
-            .map(|depth| depth - 1))
+            .map(|(depth, _)| depth - 1))
     }
     pub(super) async fn state_finalized_verdicts(
         &mut self,
@@ -699,9 +706,9 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<bool, Error> {
         let mut stated = false;
-        for depth in self.unstated_seals(domain).await? {
+        for (depth, seal) in self.unstated_seals(domain).await? {
             let result = transaction!(self, |inner| {
-                inner.state_verdicts_at(domain, depth, time).await
+                inner.state_verdicts_at(domain, (depth, seal), time).await
             });
             match result {
                 Ok(published) => stated |= published,
@@ -713,21 +720,26 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(stated)
     }
-    async fn state_verdicts_at(&self, domain: Scope, depth: i64, time: u64) -> Result<bool, Error> {
-        let finalized = self
-            .finalized(domain)
-            .await?
-            .into_iter()
-            .find(|known| known.depth == depth);
-        let owed = match &finalized {
-            Some(known) => {
-                let seal = self
-                    .graph_for(domain)?
-                    .seal_by_id(known.seal)
-                    .map_err(credential)?;
-                self.owed_verdicts(domain, seal, depth, time).await?
-            }
-            None => OwedVerdicts::default(),
+    async fn state_verdicts_at(
+        &self,
+        domain: Scope,
+        (depth, seal): (i64, Commitment),
+        time: u64,
+    ) -> Result<bool, Error> {
+        let still_final = self.path_index(domain, seal)?.is_some()
+            && self
+                .finalized(domain)
+                .await?
+                .last()
+                .is_some_and(|last| last.depth >= depth);
+        let owed = if still_final {
+            let signed = self
+                .graph_for(domain)?
+                .seal_by_id(seal)
+                .map_err(credential)?;
+            self.owed_verdicts(domain, signed, depth, time).await?
+        } else {
+            OwedVerdicts::default()
         };
         if !owed.by_scope.is_empty() {
             self.ensure_tip_writable(domain)?;
@@ -743,10 +755,7 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        match finalized {
-            Some(known) => self.state_verdicts(known.seal, owed, time).await,
-            None => Ok(false),
-        }
+        self.state_verdicts(seal, owed, time).await
     }
     pub(super) async fn state_verdicts_decided_early(
         &mut self,

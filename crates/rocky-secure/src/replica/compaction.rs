@@ -1,5 +1,5 @@
 use super::checkpoint::{
-    CHECKPOINT_FORMAT, CheckpointStatement, LogPosition, Overlay, PruneBlock, Replicas,
+    CHECKPOINT_FORMAT, CheckpointStatement, LogPosition, Overlay, PruneBlock, Pruning,
     STEP_OPERATIONS, STEP_ROWS, SetSummary, Sets,
 };
 use super::*;
@@ -21,6 +21,7 @@ pub(super) use indexed::check_schema as check_incremental_schema;
 mod readiness;
 pub(super) use readiness::TableIntroductions;
 mod rebootstrap;
+mod relief;
 mod unlisted;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
 pub use unlisted::UnlistedCandidate;
@@ -2187,7 +2188,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
     }
     pub async fn compact(&self, domain: Scope, keep: usize) -> Result<CompactReport, Error> {
-        self.compact_for(domain, keep, Replicas::Others).await
+        self.compact_for(domain, keep, Pruning::ByPolicy).await
     }
     pub async fn compact_as_only_replica(
         &self,
@@ -2195,14 +2196,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
         alone_since: MembershipRevision,
         relieving: ReliefRequests,
     ) -> Result<CompactReport, Error> {
-        self.compact_for(domain, 0, Replicas::OnlyThisSince(alone_since, relieving))
+        self.compact_for(domain, 0, Pruning::AsOnlyReplica(alone_since, relieving))
             .await
     }
     async fn compact_for(
         &self,
         domain: Scope,
         keep: usize,
-        replicas: Replicas,
+        pruning: Pruning,
     ) -> Result<CompactReport, Error> {
         let span = tracing::debug_span!(
             "compact",
@@ -2211,7 +2212,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             outcome = tracing::field::Empty
         );
         let result = tracing::Instrument::instrument(
-            self.compact_inner(domain, keep, replicas),
+            self.compact_inner(domain, keep, pruning),
             span.clone(),
         )
         .await;
@@ -2382,8 +2383,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         domain: Scope,
         keep: usize,
-        replicas: Replicas,
+        pruning: Pruning,
     ) -> Result<CompactReport, Error> {
+        let _alone = self.one_compaction.lock().await;
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         let credential_time = now()?;
@@ -2444,7 +2446,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         for (scope, _) in inner.domain_scopes_at(domain, credential_time).await? {
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
-                let step = inner.prune_step(scope, replicas).await?;
+                let step = inner.prune_step(scope, pruning).await?;
                 report.pruned += step.pruned;
                 if step.more {
                     continue;
@@ -2458,7 +2460,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 break;
             }
         }
-        if let Replicas::OnlyThisSince(since, relieving) = replicas
+        if let Pruning::AsOnlyReplica(since, relieving) = pruning
             && since == inner.membership_revision
         {
             inner.relieved = inner.relieved.max(relieving);

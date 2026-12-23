@@ -206,7 +206,7 @@ impl Node {
                         tracing::warn!(
                             retained = usage.budgeted_bytes,
                             limit = usage.hard_bytes,
-                            "retained history nears its limit: an admin device must publish a newer compacted checkpoint"
+                            "retained history nears its limit: this device prunes it once an admin device seals it and a peer holds it"
                         );
                         self.status_time()
                             .ok()

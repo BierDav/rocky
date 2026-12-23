@@ -259,6 +259,22 @@ async fn reader_coverage(keyless: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(forwarded.id().unwrap(), checkpoint);
+        assert_eq!(
+            scalar(&reader.1, "SELECT count(*) FROM secure_seal_anchors").await,
+            1
+        );
+        insert(&alice, "b", "two").await;
+        let newest = seal(&lineage, &alice).await.id().unwrap();
+        crate::tests::exchange_graphs(&alice, &reader.1, lineage.domain).await;
+        assert_eq!(
+            reader.1.seal_rebootstraps(lineage.domain).await.unwrap(),
+            [],
+            "a reader that only lags behind the newest seal stays readable after it retired headers"
+        );
+        sync(&lineage, &alice, &reader.1, &reader.0).await;
+        reader.1.finalize_path(lineage.domain).await.unwrap();
+        let status = reader.1.compaction_status(lineage.domain).await.unwrap();
+        assert_eq!(status.finalized, Some(newest));
     } else {
         assert!(
             reader

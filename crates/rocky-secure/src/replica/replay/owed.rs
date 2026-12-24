@@ -7,36 +7,69 @@ use std::collections::btree_map::Entry;
 const OWED_PER_LOCK: usize = 8;
 const RECORDS_PER_READ: i64 = 64;
 
-pub(crate) struct OwedOutcomes {
-    any: AtomicBool,
-    logs_that_state_all: std::sync::Mutex<BTreeSet<i64>>,
+pub(crate) struct OwedOutcomes(std::sync::Mutex<Owed>);
+
+struct Owed {
+    any: bool,
+    checked_for: Option<PublicKey>,
+    logs_that_state_all: BTreeSet<i64>,
 }
 
 impl OwedOutcomes {
     pub(in crate::replica) fn unknown_since_the_start() -> Self {
-        Self {
-            any: AtomicBool::new(true),
-            logs_that_state_all: Default::default(),
-        }
+        Self(std::sync::Mutex::new(Owed {
+            any: true,
+            checked_for: None,
+            logs_that_state_all: BTreeSet::new(),
+        }))
     }
-    pub(crate) fn any(&self) -> bool {
-        self.any.load(Ordering::Relaxed)
-    }
-    fn logs_that_state_all(&self) -> std::sync::MutexGuard<'_, BTreeSet<i64>> {
-        self.logs_that_state_all
+    fn owed(&self) -> std::sync::MutexGuard<'_, Owed> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    #[cfg(test)]
+    pub(crate) fn any(&self) -> bool {
+        self.owed().any
+    }
     pub(super) fn owe(&self, logs: &BTreeSet<i64>) {
-        self.logs_that_state_all().retain(|log| !logs.contains(log));
-        self.any.store(true, Ordering::Relaxed);
+        let mut owed = self.owed();
+        owed.logs_that_state_all.retain(|log| !logs.contains(log));
+        owed.any = true;
     }
     pub(super) fn look_again(&self) {
-        self.any.store(true, Ordering::Relaxed);
+        self.owed().any = true;
     }
-    fn owe_in_every_log(&self) {
-        self.logs_that_state_all().clear();
-        self.any.store(true, Ordering::Relaxed);
+    pub(super) fn look_again_unless_all_state(&self, logs: impl IntoIterator<Item = i64>) {
+        let mut owed = self.owed();
+        let known = &owed.logs_that_state_all;
+        if logs.into_iter().any(|log| !known.contains(&log)) {
+            owed.any = true;
+        }
+    }
+    pub(in crate::replica) fn owe_in_every_log(&self) {
+        let mut owed = self.owed();
+        owed.logs_that_state_all.clear();
+        owed.any = true;
+    }
+    fn start_looking(&self, node: PublicKey) -> Option<BTreeSet<i64>> {
+        let mut owed = self.owed();
+        if owed.checked_for != Some(node) {
+            owed.checked_for = Some(node);
+            owed.logs_that_state_all.clear();
+        } else if !owed.any {
+            return None;
+        }
+        owed.any = false;
+        Some(owed.logs_that_state_all.clone())
+    }
+    fn stop_looking(&self, logs_that_state_all: BTreeSet<i64>, waits: bool) {
+        let mut owed = self.owed();
+        let asked_to_look_again_meanwhile = owed.any;
+        if !asked_to_look_again_meanwhile {
+            owed.logs_that_state_all.extend(logs_that_state_all);
+            owed.any = waits;
+        }
     }
 }
 
@@ -75,12 +108,14 @@ impl<A: RowApplication> Inner<A> {
         let Some(node) = self.signing_node() else {
             return Ok(Vec::new());
         };
-        if !self.owed_outcomes.any() || self.rederives_later().await? {
+        if self.rederives_later().await? {
             return Ok(Vec::new());
         }
+        let Some(state_all) = self.owed_outcomes.start_looking(node) else {
+            return Ok(Vec::new());
+        };
         let decided = self.decided_transactions(node).await?;
         let grants = self.local_grants(time)?;
-        let state_all = self.owed_outcomes.logs_that_state_all().clone();
         let mut owed = BTreeMap::<Commitment, BTreeSet<i64>>::new();
         let mut ready = BTreeSet::new();
         let mut waits = false;
@@ -132,8 +167,7 @@ impl<A: RowApplication> Inner<A> {
             }
             proven
         });
-        self.owed_outcomes.logs_that_state_all().extend(ready);
-        self.owed_outcomes.any.store(waits, Ordering::Relaxed);
+        self.owed_outcomes.stop_looking(ready, waits);
         Ok(owed
             .into_iter()
             .map(|(transaction, stated_except_in)| OwedOutcome {
@@ -356,8 +390,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
         let (owed, unfinished) = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            let owed = inner.take_owed_outcomes(time).await?;
-            (owed, OwedUntilFinished(Some(inner.owed_outcomes.clone())))
+            let unfinished = OwedUntilFinished(Some(inner.owed_outcomes.clone()));
+            (inner.take_owed_outcomes(time).await?, unfinished)
         };
         let mut failed = None;
         for step in owed.chunks(OWED_PER_LOCK) {
@@ -383,5 +417,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         unfinished.finish();
         failed.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_dropped_while_another_one_looks_is_not_overlooked() {
+        let node = p2panda_core::PrivateKey::new().public_key();
+        let owed = Arc::new(OwedOutcomes::unknown_since_the_start());
+        assert_eq!(owed.start_looking(node), Some(BTreeSet::new()));
+        owed.stop_looking([1, 2].into(), false);
+        assert_eq!(owed.start_looking(node), None);
+        owed.look_again();
+        assert_eq!(owed.start_looking(node), Some([1, 2].into()));
+        drop(OwedUntilFinished(Some(owed.clone())));
+        owed.stop_looking([1, 2].into(), false);
+        assert_eq!(owed.start_looking(node), Some(BTreeSet::new()));
     }
 }

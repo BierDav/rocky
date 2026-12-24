@@ -138,6 +138,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.node_author = previous_author;
             return Err(error);
         }
+        inner.owed_outcomes.owe_in_every_log();
         inner.lose_keys(|key| !grants.iter().any(|grant| readable_grant(grant, key.scope)));
         inner.forget_unreadable_by_credentials().await
     }

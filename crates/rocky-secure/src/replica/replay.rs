@@ -10,6 +10,7 @@ mod deferral;
 mod import_order;
 pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
+pub(super) mod owed;
 mod rebuild;
 mod references;
 mod restrictions;
@@ -1677,7 +1678,7 @@ impl<A: RowApplication> Inner<A> {
                 let remote = match removed {
                     true => Some(DropReason::Schema),
                     false if era.is_none_or(|era| era >= rules.hints_from_era) => {
-                        self.remote_drop(transaction, &held).await?
+                        self.followed_drop(transaction, &held).await?
                     }
                     false => None,
                 };
@@ -1767,6 +1768,9 @@ impl<A: RowApplication> Inner<A> {
                 {
                     self.touch(&table.sql_name);
                 }
+            }
+            if members > 1 && !rules.publishes {
+                self.owed_outcomes.look_again();
             }
             if members > 1 && rules.publishes {
                 let mut others = Vec::new();

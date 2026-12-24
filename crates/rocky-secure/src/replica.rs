@@ -14,6 +14,7 @@ pub(crate) use lock::{Class, Guard, ReplicaLock};
 pub use lock::{HolderMeasurements, Measurements, with_measurement_connection};
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use wal::{Hold, Passive};
+mod applied_before;
 mod apply;
 mod author;
 mod authority;
@@ -849,6 +850,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::HISTORY_SCHEMA,
         compaction::VERDICT_SCHEMA,
         roles::SCHEMA,
+        applied_before::SCHEMA,
         keys::SCHEMA,
         chains::SCHEMA,
         publication::SCHEMA,

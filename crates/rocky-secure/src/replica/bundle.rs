@@ -856,7 +856,7 @@ impl<A: RowApplication> Inner<A> {
         if !self.member_opens(frame)? {
             return Ok(Err(WaitReason::OpeningKey));
         }
-        let grants = self.verify_frame(frame, time)?;
+        let grants = self.applying_authority(frame, time).await?;
         let payload = self.membership_of(frame, index, expected)?;
         if !self
             .own_chain_ready(&frame.operation_ref()?.header, bundle)

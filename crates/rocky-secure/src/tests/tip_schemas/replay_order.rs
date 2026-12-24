@@ -1500,6 +1500,137 @@ async fn a_write_built_on_one_behind_an_authors_gap_orders_the_same_on_every_dev
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Learns {
+    BetweenTheSeals,
+    AfterTheCoveringSeal,
+    AfterTheBase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondSeal {
+    CoversTheWrite,
+    AbandonsIt,
+    LeavesItOut,
+}
+
+async fn a_revocation_around_a_base_leaves_the_same_rows(
+    [sealer_learns, importer_learns, plain_learns]: [Learns; 3],
+    second_seal: SecondSeal,
+) {
+    let base_covers_the_write = second_seal == SecondSeal::CoversTheWrite;
+    let (sealer, revoked, importer, plain) = (0, 1, 2, 3);
+    let readers = [sealer, importer, plain];
+    let learns = [
+        (sealer, sealer_learns),
+        (importer, importer_learns),
+        (plain, plain_learns),
+    ];
+    let context = format!("{learns:?}, {second_seal:?}");
+    let devices = Devices::<4>::following_main().await;
+    let edit = async |device: usize, mark: &str| {
+        let sql = format!("UPDATE items SET title=title||'{mark}' WHERE key='shared'");
+        write(&devices.replicas[device], &sql).await;
+    };
+    let learn = async |now: Learns| {
+        for (device, when) in learns {
+            if when == now {
+                revoke(&devices, revoked, &[device]).await;
+            }
+        }
+    };
+    let send_to_all = async |source: usize| {
+        for target in readers {
+            if target != source {
+                devices.send(source, target).await;
+            }
+        }
+    };
+    let finalize_all = async || {
+        for device in readers {
+            devices.finalize(device, &[]).await;
+        }
+    };
+    insert(&devices.replicas[sealer], "shared", "inserted").await;
+    devices.send(sealer, revoked).await;
+    send_to_all(sealer).await;
+    edit(revoked, "<revoked>").await;
+    send_to_all(revoked).await;
+    let left_out = devices.without(&devices.frontier(sealer).await, revoked);
+    let tip = devices.replicas[sealer].followed_tip().await;
+    let tip = devices.publish(tip, left_out).await;
+    finalize_all().await;
+    learn(Learns::BetweenTheSeals).await;
+    edit(plain, "<plain>").await;
+    send_to_all(plain).await;
+    let mut covering = devices.frontier(sealer).await;
+    covering.retain(|mark| mark.author != writer_of(&devices.keys[revoked]));
+    if base_covers_the_write {
+        covering.push(AuthorMark {
+            author: writer_of(&devices.keys[revoked]),
+            sequence: 0,
+        });
+    }
+    covering.sort_by_key(|mark| mark.author);
+    let contents = crate::SealContents {
+        advances: covering,
+        abandoned: match second_seal {
+            SecondSeal::AbandonsIt => vec![AuthorMark {
+                author: writer_of(&devices.keys[revoked]),
+                sequence: 0,
+            }],
+            SecondSeal::CoversTheWrite | SecondSeal::LeavesItOut => Vec::new(),
+        },
+    };
+    let tip = devices.publish_contents(tip, contents).await;
+    finalize_all().await;
+    learn(Learns::AfterTheCoveringSeal).await;
+    finalize_all().await;
+    devices.import_base(sealer, importer).await;
+    learn(Learns::AfterTheBase).await;
+    finalize_all().await;
+    let titles = async |when: &str| {
+        let expected = devices.titles(plain).await;
+        for device in [sealer, importer] {
+            let found = devices.titles(device).await;
+            assert_eq!(found, expected, "device {device} {when}, {context}");
+        }
+    };
+    titles("after the revocation").await;
+    let [title] = devices.titles(plain).await.try_into().unwrap();
+    let kept = matches!(&title[1], SqlValue::Text(title) if title.contains("<revoked>"));
+    assert_eq!(kept, base_covers_the_write, "{context}");
+    edit(importer, "<importer>").await;
+    send_to_all(importer).await;
+    titles("after a later write").await;
+    devices.publish(tip, devices.frontier(sealer).await).await;
+    finalize_all().await;
+    titles("after a later seal").await;
+}
+
+#[tokio::test]
+async fn a_revocation_learned_around_a_base_leaves_the_same_rows_on_every_device() {
+    const WHEN: [Learns; 3] = [
+        Learns::BetweenTheSeals,
+        Learns::AfterTheCoveringSeal,
+        Learns::AfterTheBase,
+    ];
+    for sealer in WHEN {
+        for importer in WHEN {
+            for plain in WHEN {
+                for second_seal in [
+                    SecondSeal::CoversTheWrite,
+                    SecondSeal::AbandonsIt,
+                    SecondSeal::LeavesItOut,
+                ] {
+                    let learns = [sealer, importer, plain];
+                    a_revocation_around_a_base_leaves_the_same_rows(learns, second_seal).await;
+                }
+            }
+        }
+    }
+}
+
 async fn unsealed_edits<const N: usize>(devices: &Devices<N>, device: usize) -> usize {
     let order = effective_order(devices, device).await;
     let open = order.iter().filter(|row| row[4] == SqlValue::Integer(0));
@@ -1765,6 +1896,61 @@ async fn an_edit_behind_an_abandoned_write_still_waits_for_an_active_authors_old
         devices.titles(refuser).await,
         [vec![text("shared"), text("inserted<active><plain>")]]
     );
+}
+
+#[tokio::test]
+async fn a_covered_write_of_a_removed_author_survives_every_later_replay() {
+    let (sealer, removed, replays, imports) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
+    let kept = [vec![text("shared"), text("inserted<removed>")]];
+    insert(&devices.replicas[sealer], "shared", "inserted").await;
+    for target in [removed, replays, imports] {
+        devices.send(sealer, target).await;
+    }
+    write(&devices.replicas[removed], EDITED_BY_THE_REMOVED).await;
+    for target in [sealer, replays, imports] {
+        devices.send(removed, target).await;
+    }
+    let covering = devices.frontier(sealer).await;
+    let tip = devices.replicas[sealer].followed_tip().await;
+    let tip = devices
+        .publish(tip, devices.without(&covering, removed))
+        .await;
+    for device in [sealer, replays, imports] {
+        devices.finalize(device, &[]).await;
+    }
+    devices.replicas[replays]
+        .compact(devices.lineage.domain, 0)
+        .await
+        .unwrap();
+    devices.list_bases(sealer, imports).await;
+    devices.publish(tip, covering).await;
+    for device in [replays, imports] {
+        devices.finalize(device, &[]).await;
+    }
+    revoke(&devices, removed, &[sealer, replays, imports]).await;
+    for device in [replays, imports] {
+        assert_eq!(devices.titles(device).await, kept, "device {device}");
+        devices.replicas[device]
+            .audit(devices.lineage.scope("items"))
+            .await
+            .unwrap();
+        assert_eq!(devices.titles(device).await, kept, "device {device}");
+    }
+    for table in ["items", "tags"] {
+        compaction::import_checkpoint(
+            &devices.lineage,
+            &devices.replicas[sealer],
+            &devices.replicas[imports],
+            &devices.keys[imports],
+            devices.lineage.scope(table),
+        )
+        .await;
+    }
+    devices.finalize(imports, &[]).await;
+    let status = devices.replicas[imports].compaction_status(devices.lineage.domain);
+    assert_eq!(status.await.unwrap().waiting, None);
+    assert_eq!(devices.titles(imports).await, kept, "after an older base");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1070,6 +1070,162 @@ async fn a_sync_whose_link_loses_a_crossed_dial_continues_on_the_winning_link()
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn rows_cut_off_by_a_crossed_dial_move_at_once_on_the_winning_link() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Full)),
+            )
+            .await?;
+            targets(&a, std::slice::from_ref(&b)).await?;
+            targets(&b, std::slice::from_ref(&a)).await?;
+            let ka = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let kb = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let (lower, higher, lower_key, higher_key, higher_address) = if ka < kb {
+                (&a, &b, ka, kb, "memory:b")
+            } else {
+                (&b, &a, kb, ka, "memory:a")
+            };
+            let low_service = lower.current().ok_or("service")?;
+            let high_service = higher.current().ok_or("service")?;
+            let high_contact = higher.settings.lock().await.peers[&lower_key].clone();
+            add(higher, 1).await?;
+            let (rows_arrive, resume) = lower.replica.gate_next_receive().await;
+            let crossing = async {
+                rows_arrive.await?;
+                assert_eq!(high_service.live.dialed(lower_key), Some(true));
+                let stream = low_service
+                    .transport
+                    .connect(higher_address, Protocol::Link, None)
+                    .await?;
+                let low_settings = lower.settings.lock().await.clone();
+                lower
+                    .admit_link(
+                        low_service.clone(),
+                        stream,
+                        Some(rocky_secure::PeerId::of(higher_key)),
+                        low_settings,
+                        None,
+                    )
+                    .await?;
+                until(|| high_service.live.dialed(lower_key) == Some(false)).await;
+                let _ = resume.send(());
+                Ok::<_, Failure>(())
+            };
+            let started = tokio::time::Instant::now();
+            let (exchanged, crossed) = tokio::join!(
+                higher.reconcile(&*high_service.transport, lower_key, &high_contact, false),
+                crossing
+            );
+            crossed?;
+            let exchanged = exchanged?;
+            assert_eq!(
+                exchanged.work,
+                PeerWork::Done,
+                "the cut off rows wait for a retry: {:?}",
+                exchanged.transfer
+            );
+            assert_eq!(rows(lower).await?, ["1"]);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+async fn let_every_task_run() {
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn completing_link(from: &Node, to: &Node) -> Result<link::Admitted, Failure> {
+    let expected = PrivateKey::from_bytes(&to.vault.get("node")?).public_key();
+    let address = transport(to).await?.address().await?.ok_or("address")?;
+    let stream = transport(from)
+        .await?
+        .connect(&address, Protocol::Link, Some(from.domain().scope))
+        .await?;
+    let local = PrivateKey::from_bytes(&from.vault.get("node")?);
+    let peer = local.public_key();
+    let completing = link::Link::open(
+        stream,
+        &from.replica,
+        local,
+        from.settings.lock().await.credentials.clone(),
+        Some(rocky_secure::PeerId::of(expected)),
+    )
+    .await?;
+    let service = to.current().ok_or("service")?;
+    until(|| service.live.accepts(peer)).await;
+    Ok(completing)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_link_closes_only_after_its_replacement_is_settled() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let (a_service, b_service) =
+                (a.current().ok_or("service")?, b.current().ok_or("service")?);
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let replaced = a_service.live.id(peer);
+            let replacement = completing_link(&b, &a).await?;
+            b_service.live.close(link::CloseReason::Duplicate);
+            until(|| !a_service.live.contains(peer)).await;
+            let_every_task_run().await;
+            assert_eq!(a_service.live.id(peer), replaced);
+            assert_eq!(
+                a_service.live.status(peer).state,
+                crate::LinkState::Closing,
+                "the peer looks unlinked while its replacement link is completing"
+            );
+            drop(replacement);
+            until(|| a_service.live.id(peer) != replaced).await;
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_does_not_wait_for_a_peer_that_never_completes_its_replacement_link()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let (a_service, b_service) =
+                (a.current().ok_or("service")?, b.current().ok_or("service")?);
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let never_completed = completing_link(&b, &a).await?;
+            b_service.live.close(link::CloseReason::Duplicate);
+            until(|| !a_service.live.contains(peer)).await;
+            let_every_task_run().await;
+            let before = tokio::time::Instant::now();
+            start(&a, false).await?;
+            assert!(before.elapsed() < Duration::from_secs(1));
+            assert_eq!(a_service.live.len(), 0);
+            drop(never_completed);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
 struct EofLinks(Arc<dyn Transport>);
 impl Transport for EofLinks {
     fn request<'a>(
@@ -2314,6 +2470,8 @@ async fn a_stalled_peer_does_not_hold_publication_to_another() -> Result<(), Fai
             for node in [&b, &c] {
                 targets(node, std::slice::from_ref(&a)).await?;
             }
+            let only_the_publisher_reaches_either = true;
+            hub.set_down("b", "c", only_the_publisher_reaches_either);
             for node in [&a, &b, &c] {
                 start(node, true).await?;
             }
@@ -2326,14 +2484,8 @@ async fn a_stalled_peer_does_not_hold_publication_to_another() -> Result<(), Fai
                 b.current().ok_or("service")?,
                 c.current().ok_or("service")?,
             );
-            let publisher = a.replica.node_key();
             let intakes = |service: &Link| -> usize {
-                service
-                    .live
-                    .handle(publisher)
-                    .expect("the link with the publisher stays open")
-                    .traffic()
-                    .intakes
+                service.live.traffic().iter().map(|t| t.intakes).sum()
             };
             let (b_before, c_before) = (intakes(&b_service), intakes(&c_service));
             let gate = Arc::new(Semaphore::new(0));
@@ -2461,6 +2613,45 @@ async fn a_link_either_side_closes_on_purpose_ends_with_its_reason_and_not_as_a_
             b.detach().await;
             Ok(())
         })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sync_waits_for_the_link_its_peer_is_completing_instead_of_dialing_too()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            for node in [&a, &b] {
+                start(node, false).await?;
+            }
+            let service = a.current().ok_or("service")?;
+            until(|| service.live.len() == 0).await;
+            let completing = completing_link(&b, &a).await?;
+            let before = hub.dials_to("b");
+            let own = transport(&a).await?;
+            let mut syncing = std::pin::pin!(a.sync(&*own));
+            for _ in 0..1000 {
+                tokio::select! {
+                    biased;
+                    _ = &mut syncing => return Err("the sync did not wait".into()),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            assert_eq!(hub.dials_to("b"), before);
+            drop(completing);
+            syncing.await?;
+            assert_eq!(
+                hub.dials_to("b"),
+                before + 1,
+                "it dials once the peer gave up"
+            );
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
         .await
 }
 

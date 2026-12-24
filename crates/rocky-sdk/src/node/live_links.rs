@@ -58,6 +58,7 @@ pub(super) struct Registry {
     pub(super) publishing: Mutex<()>,
     entries: std::sync::Mutex<BTreeMap<PublicKey, Entry>>,
     opening: std::sync::Mutex<BTreeMap<PublicKey, usize>>,
+    accepting: std::sync::Mutex<BTreeMap<PublicKey, usize>>,
     next: AtomicU64,
     events: watch::Sender<()>,
     #[cfg(test)]
@@ -80,6 +81,7 @@ impl Default for Registry {
             publishing: Mutex::new(()),
             entries: Default::default(),
             opening: Default::default(),
+            accepting: Default::default(),
             next: AtomicU64::new(0),
             events: watch::channel(()).0,
             #[cfg(test)]
@@ -118,6 +120,27 @@ impl Drop for Opening<'_> {
         }
         drop(opening);
         self.node.link_status_changed();
+    }
+}
+struct Accepting<'a> {
+    registry: &'a Registry,
+    peer: PublicKey,
+}
+impl Drop for Accepting<'_> {
+    fn drop(&mut self) {
+        let mut accepting = self
+            .registry
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = accepting.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                accepting.remove(&self.peer);
+            }
+        }
+        drop(accepting);
+        self.registry.events.send_replace(());
     }
 }
 pub(super) struct HeldLink {
@@ -361,6 +384,32 @@ impl Registry {
         }
     }
 
+    fn accepting(&self, peer: PublicKey) -> Accepting<'_> {
+        *self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(peer)
+            .or_default() += 1;
+        Accepting {
+            registry: self,
+            peer,
+        }
+    }
+    pub(super) fn accepts(&self, peer: PublicKey) -> bool {
+        self.accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&peer)
+    }
+    async fn replacement_settled(&self, peer: PublicKey) {
+        let mut events = self.events.subscribe();
+        while self.accepts(peer) {
+            if events.changed().await.is_err() {
+                return;
+            }
+        }
+    }
     pub async fn usable_link_or_dial_slot(
         &self,
         peer: PublicKey,
@@ -378,6 +427,7 @@ impl Registry {
                             if automatic
                                 || (!entry.persistent && !entry.dialed)
                                 || entry.draining_short() => {}
+                        _ if self.accepts(peer) => {}
                         _ => return Ok(None),
                     }
                 }
@@ -385,7 +435,13 @@ impl Registry {
             }
         })
         .await
-        .map_err(|_| "previous link did not finish")?
+        .unwrap_or_else(|_| {
+            let the_peer_stalls_its_own_link = self.accepts(peer);
+            match the_peer_stalls_its_own_link {
+                true => Ok(None),
+                false => Err("previous link did not finish".into()),
+            }
+        })
     }
 
     pub fn inbound_short(&self, peer: PublicKey) -> bool {
@@ -713,6 +769,9 @@ impl Node {
             Err(error) => return Err(admission_failure(error)),
             Ok(admitted) => admitted,
         };
+        let accepting = expected
+            .is_none()
+            .then(|| service.live.accepting(admitted.peer));
         self.observe_peer_clock(admitted.peer, admitted.clock_offset);
         if !self.online.load(Ordering::SeqCst)
             || *service.stage.borrow() != Stage::Open
@@ -861,6 +920,7 @@ impl Node {
                 true
             }
         };
+        drop(accepting);
         if !accepted {
             let _ = opened
                 .writer
@@ -914,6 +974,7 @@ impl Node {
         self.link_status_changed();
         let node = self.clone();
         let closing = close.clone();
+        let mut asked_to_close = close.subscribe();
         let released_rx = released.subscribe();
         let changed_tx = changed.clone();
         let running = self.signed(async move {
@@ -933,6 +994,14 @@ impl Node {
                 )
                 .await;
             node.link_ended(peer);
+            if matches!(result, Ok(CloseReason::Duplicate)) {
+                let mut stage = service.stage.subscribe();
+                tokio::select! {
+                    _ = stage.wait_for(|stage| *stage != Stage::Open) => {}
+                    _ = asked_to_close.wait_for(Option::is_some) => {}
+                    () = service.live.replacement_settled(peer) => {}
+                }
+            }
             let still_open = *service.stage.borrow() == Stage::Open;
             let authority_close = matches!(result, Ok(CloseReason::Authority));
             let redial_authority = authority_close

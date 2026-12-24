@@ -2007,9 +2007,9 @@ impl Node {
             .reconcile_observed(transport, peer, contact, automatic)
             .await;
         if let Ok(Exchanged { transfer, .. }) = &mut result
-            && let Some(partial) = self.observations.partial_transfer(&peer.to_hex())
+            && let Some(cut_off) = self.observations.partial_transfer(&peer.to_hex())
         {
-            transfer.extend(partial);
+            transfer.add_moved_before_the_link_ended(cut_off);
         }
         if let Ok(Exchanged { transfer, .. }) = &result {
             let mut failures = self

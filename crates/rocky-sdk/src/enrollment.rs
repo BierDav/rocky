@@ -3464,6 +3464,11 @@ impl Settings {
             .filter(|_| !self.resolved_refs.contains(&id))
             .map(|entry| &entry.contact)
     }
+    pub(crate) fn awaits_an_issuer(&self) -> bool {
+        self.contact_refs
+            .iter()
+            .any(|(id, entry)| entry.issuer && !self.resolved_refs.contains(id))
+    }
     pub(crate) fn unresolved_contacts(&self) -> Vec<(rocky_credentials::PeerId, Contact)> {
         self.contact_refs
             .iter()

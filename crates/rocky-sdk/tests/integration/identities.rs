@@ -317,6 +317,40 @@ async fn one_root_phrase_restores_the_owner_and_no_identity_key_is_persisted() -
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_device_linked_through_one_that_just_reopened_still_reaches_the_issuer()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let owner = Device::create(
+        &root.path().join("owner"),
+        Some(Network::Owned(hub.connector("owner"))),
+    )
+    .await?;
+    let key = IdentityKey::generate();
+    let identity = || Arc::new(identity_key(identity_secret(&key)));
+    let without_a_sync_of_its_own = rocky_sdk::SyncMode::Manual;
+    let config = open(&root.path().join("first"), &hub, "first", None)
+        .sync(without_a_sync_of_its_own)
+        .identity(identity());
+    let joined = config.clone().join(&owner.invite().await).await?;
+    let contact = joined.contact().await?.uri;
+    joined.close().await?;
+    let reopened = config.open().await?;
+    let second = common::link(
+        open(&root.path().join("second"), &hub, "second", None).sync(without_a_sync_of_its_own),
+        identity(),
+        &contact,
+        &reopened,
+    )
+    .await?;
+    reopened.close().await?;
+    second.renew().await?;
+    second.close().await?;
+    owner.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_joined_generated_identity_reopens_from_its_phrase_and_links_after_restart()
 -> Result<(), Failure> {
     let root = tempfile::tempdir()?;

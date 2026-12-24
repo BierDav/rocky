@@ -111,6 +111,7 @@ async fn an_additive_sql_delete_covers_every_live_row_and_preserves_the_other_pa
             scope: f.domain,
             tip: source,
             advances: a.seal_frontier(f.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: app.manifest().hash(),
             },

@@ -156,14 +156,20 @@ impl<A: RowApplication> Inner<A> {
                 .await?,
         )
         .await?;
-        match kept.first().map(Vec::as_slice) {
-            Some([SqlValue::Blob(header), SqlValue::Blob(chain)]) => Ok(Some(RevokedHead::new(
-                header.clone(),
-                Chain::from_bytes(chain)?,
-            ))),
-            Some(_) => Err(Error::Corrupt("revoked head".into())),
-            None => Ok(None),
-        }
+        kept.first().map(|row| Self::stored_head(row)).transpose()
+    }
+    pub(super) async fn kept_revoked_heads(&self) -> Result<Vec<RevokedHead>, Error> {
+        rows(&self.conn, "SELECT header,chain FROM secure_revoked_heads")
+            .await?
+            .iter()
+            .map(|row| Self::stored_head(row))
+            .collect()
+    }
+    fn stored_head(row: &[SqlValue]) -> Result<RevokedHead, Error> {
+        let [SqlValue::Blob(header), SqlValue::Blob(chain)] = row else {
+            return Err(Error::Corrupt("revoked head".into()));
+        };
+        Ok(RevokedHead::new(header.clone(), Chain::from_bytes(chain)?))
     }
     pub(super) async fn revoked_evidence(
         &self,

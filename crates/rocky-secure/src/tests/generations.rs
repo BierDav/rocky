@@ -146,6 +146,7 @@ impl Lineage {
                 scope: self.domain,
                 tip: source,
                 advances: replica.seal_frontier(self.domain, false).await?,
+                abandoned: Vec::new(),
                 action: rocky_credentials::SealAction::Continue {
                     schema: self.definition(version).hash(),
                 },

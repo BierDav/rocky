@@ -851,7 +851,7 @@ impl<A: RowApplication> Inner<A> {
             if changed {
                 self.revalidate_finalized(scope, true).await?;
             }
-            self.reopen_where_a_revoked_author_is_left_out(scope)
+            self.drop_left_out_writes_of_revoked_authors(scope, now()?)
                 .await?;
         }
         if changed {
@@ -2425,8 +2425,8 @@ impl FramePath {
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
         admits_bounds(&self.bounds, self.end, author, sequence)
     }
-    pub(super) fn leaves_out(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
-        Ok(self.end == PathEnd::Visible && !self.admits(author, sequence)?)
+    pub(super) fn reaches_source(&self) -> bool {
+        self.end == PathEnd::Visible
     }
 }
 impl TargetFramePaths<'_> {

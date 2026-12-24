@@ -577,7 +577,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn linked_scopes(&self, scope: i64) -> Result<Vec<i64>, Error> {
         self.linked_scopes_of(self.scope_of_id(scope).await?).await
     }
-    async fn scope_of_id(&self, id: i64) -> Result<ResourceScope, Error> {
+    pub(super) async fn scope_of_id(&self, id: i64) -> Result<ResourceScope, Error> {
         let stored = collect_rows(
             self.conn
                 .query("SELECT scope FROM secure_scope_state WHERE id=?", [id])
@@ -1359,7 +1359,11 @@ impl<A: RowApplication> Inner<A> {
         stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
         let order = self.seal_order(cuts, left_out, era, stated).await?;
-        for Rewound { member, .. } in self.rewinding(order.starts).await?.values() {
+        self.lacks_a_key(&self.rewinding(order.starts).await?).await
+    }
+
+    async fn lacks_a_key(&self, rewound: &Rewinding) -> Result<bool, Error> {
+        for Rewound { member, .. } in rewound.values() {
             let hash = &member.hash;
             if let Some(frame) = self.frame(*hash).await? {
                 let extension = &frame.operation_ref()?.header.extensions;
@@ -1875,18 +1879,19 @@ impl<A: RowApplication> Inner<A> {
             let after = redo.split_off(redo.partition_point(|redo| redo.order < position));
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
-            let Some(own) = own else {
-                Box::pin(self.replay_transaction(transaction, intents, era, time, Rules::ARRIVAL))
-                    .await?;
-                Box::pin(self.redo(redo, time)).await?;
-                return self.withhold_and_mark_rederive().await;
-            };
-            let mut opened = Vec::with_capacity(own.members.len());
+            let mut admitted = true;
+            for (frame, ..) in intents {
+                let header = &frame.operation_ref()?.header;
+                let open = self.open_era(header.extensions.scope.domain).await?;
+                admitted &= !self.left_out_for_good(header, open).await?;
+            }
+            let own = own.map_or_else(Vec::new, |own| own.members);
+            let mut opened = Vec::with_capacity(own.len());
             for RedoMember {
                 hash,
                 member,
                 admitted,
-            } in own.members
+            } in own
             {
                 let frame = self
                     .frame(hash)
@@ -1904,7 +1909,7 @@ impl<A: RowApplication> Inner<A> {
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
-            let admitted = opened.iter().all(|(.., grants, _)| grants.is_some());
+            admitted &= opened.iter().all(|(.., grants, _)| grants.is_some());
             for (frame, payload, grants, member) in &opened {
                 let intent = payload
                     .intent()
@@ -1933,6 +1938,73 @@ impl<A: RowApplication> Inner<A> {
             });
             Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL))
                 .await?;
+            Box::pin(self.redo(redo, time)).await?;
+            self.withhold_and_mark_rederive().await
+        })
+        .await
+    }
+
+    async fn left_out_for_good(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+        era: i64,
+    ) -> Result<bool, Error> {
+        let extension = &header.extensions;
+        if !self.config.revocations.has_revocations()
+            || !self.revoked_chain(&self.stored_chain(extension.chain).await?)?
+            || era < self.open_era(extension.scope.domain).await?
+        {
+            return Ok(false);
+        }
+        let graph = self.graph_for(extension.scope.domain)?;
+        Ok(
+            match self.newest_finalized_seal(extension.scope.domain).await? {
+                Some(seal) => Self::sealed_frame_path(graph, extension.tip, seal)?.reaches_source(),
+                None => false,
+            },
+        )
+    }
+
+    pub(super) async fn drop_left_out_writes_of_revoked_authors(
+        &self,
+        domain: rocky_core::Scope,
+        time: u64,
+    ) -> Result<(), Error> {
+        if !self.config.revocations.has_revocations() {
+            return Ok(());
+        }
+        let corrupt = || Error::Corrupt("left out write".into());
+        let mut starts = Vec::new();
+        for row in rows(
+            &self.conn,
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=0 AND r.dropped IS NOT 'admission'",
+        )
+        .await?
+        {
+            let order = order_of(&row)?;
+            let [.., SqlValue::Integer(id), SqlValue::Blob(header)] = row.as_slice() else {
+                return Err(corrupt());
+            };
+            let header: p2panda_core::Header<Extensions> = decode(header)?;
+            if header.extensions.scope.domain == domain
+                && self.replayed_scope(header.extensions.scope)
+                && self.left_out_for_good(&header, order.0).await?
+            {
+                starts.push((*id, order));
+            }
+        }
+        if starts.is_empty() {
+            return Ok(());
+        }
+        let rewound = self.rewinding(starts.clone()).await?;
+        if self.lacks_a_key(&rewound).await? {
+            for id in rewound.keys().map(|(_, id)| *id).collect::<BTreeSet<_>>() {
+                self.mark_rederive(Some(id)).await?;
+            }
+            return Ok(());
+        }
+        self.deferring_foreign_keys(async || {
+            let redo = self.rewind(starts).await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -2051,6 +2123,11 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
+                let admitted = admitted
+                    && !(redo.order.0 >= rules.hints_from_era
+                        && self
+                            .left_out_for_good(&frame.operation_ref()?.header, redo.order.0)
+                            .await?);
                 let grants = self.replay_authority(&frame, admitted, time);
                 opened.push((frame, payload, grants, member));
             }

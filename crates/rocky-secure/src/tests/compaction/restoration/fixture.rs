@@ -59,6 +59,7 @@ impl HeldPrefix {
                 scope: lineage.domain,
                 tip: replica.followed_tip().await,
                 advances: replica.seal_frontier(lineage.domain, true).await.unwrap(),
+                abandoned: Vec::new(),
                 action: SealAction::Close,
             },
             lineage.publisher(),

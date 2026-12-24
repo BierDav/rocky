@@ -1,5 +1,6 @@
 use super::*;
 
+mod lost_table;
 mod owed_outcomes;
 
 async fn insert_over_two_tables(replica: &Replica, key: &str) {

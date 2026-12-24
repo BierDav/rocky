@@ -1,5 +1,5 @@
 use super::super::lanes::OwnRecords;
-use super::outcomes::states;
+use super::outcomes::{knew_more, states};
 use super::*;
 use rocky_core::replay::OutcomeRecord;
 use std::collections::btree_map::Entry;
@@ -286,8 +286,13 @@ impl<A: RowApplication> Inner<A> {
         Ok(decided
             .into_iter()
             .map(|(transaction, (mut known, record))| {
-                known.stated =
-                    record.is_some_and(|record| states(&record, &known.members, known.dropped));
+                if let Some(record) = record {
+                    if knew_more(&record, &known.members) {
+                        known.members = record.replayed.iter().map(|(member, _)| *member).collect();
+                        known.dropped = record.dropped;
+                    }
+                    known.stated = states(&record, &known.members, known.dropped);
+                }
                 (transaction, known)
             })
             .collect())
@@ -318,7 +323,9 @@ impl<A: RowApplication> Inner<A> {
             hashes.push(super::super::checkpoint::hash_of(hash)?);
             members.push(u16::try_from(*member).map_err(|_| corrupt())?);
         }
-        if self.remote_drop(transaction, &members).await?.is_some() {
+        if owed.stated_except_in.is_empty()
+            && self.followed_drop(transaction, &members).await?.is_some()
+        {
             return Ok(());
         }
         let mut frames = Vec::with_capacity(hashes.len());

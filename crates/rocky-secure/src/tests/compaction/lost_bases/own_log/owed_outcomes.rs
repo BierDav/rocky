@@ -9,7 +9,7 @@ impl Devices {
         let replica = EncryptedReplica::open(&path, self.lineage.app(3), config);
         self.replicas[device] = Some(replica.await.unwrap());
     }
-    async fn pull_scope(&self, source: usize, target: usize, scope: ResourceScope) {
+    pub(super) async fn pull_scope(&self, source: usize, target: usize, scope: ResourceScope) {
         let statements = crate::tests::all_tip_statements(self.at(source)).await;
         self.at(target)
             .receive_tip_statements(&statements)

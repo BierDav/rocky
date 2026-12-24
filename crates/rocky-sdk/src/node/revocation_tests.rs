@@ -350,6 +350,21 @@ async fn a_retrying_sync_replaces_what_no_earlier_sync_could_decide() -> Result<
         3,
         "a revocation learned since then is decided anew, however it arrived"
     );
+
+    node.configure(|settings| {
+        settings.epoch_statements.clear();
+        Ok(())
+    })
+    .await?;
+    node.registry_awaits_key.store(true, Ordering::SeqCst);
+    node.replace_keys_still_exposed(false).await;
+    node.registry_awaits_key.store(false, Ordering::SeqCst);
+    node.replace_keys_still_exposed(RETRY_ONLY).await;
+    assert_eq!(
+        newest_items_key(&node).await?,
+        4,
+        "an undecided check replaces the earlier decision about the same revocations"
+    );
     Ok(())
 }
 

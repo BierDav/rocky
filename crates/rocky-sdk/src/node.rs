@@ -1440,6 +1440,7 @@ impl Node {
             if retry_only && decided {
                 return Ok(());
             }
+            *decided_at() = None;
             match self.rotate_exposed_keys().await? {
                 ExposedKeys::UnknownWithoutRegistry => return Ok(()),
                 ExposedKeys::NoneLeft => {}

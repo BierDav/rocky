@@ -66,12 +66,27 @@ pub(super) async fn follow_main(lineage: &Lineage, replica: &Replica) {
         .unwrap();
 }
 pub(super) fn sign_seal(lineage: &Lineage, tip: TipId, frontier: Vec<AuthorMark>) -> SignedSeal {
+    let contents = crate::SealContents {
+        advances: frontier,
+        abandoned: Vec::new(),
+    };
+    sign_contents(lineage, tip, contents)
+}
+pub(super) fn sign_contents(
+    lineage: &Lineage,
+    tip: TipId,
+    crate::SealContents {
+        advances,
+        abandoned,
+    }: crate::SealContents,
+) -> SignedSeal {
     SignedSeal::sign(
         SealStatement {
             format: SEAL_FORMAT,
             scope: lineage.domain,
             tip,
-            advances: frontier,
+            advances,
+            abandoned,
             action: SealAction::Continue {
                 schema: lineage.definition(3).hash(),
             },
@@ -438,9 +453,10 @@ fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
 async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
     let tip = replica.followed_tip().await;
     let advances = replica
-        .seal_advances(lineage.domain, tip, false)
+        .seal_contents(lineage.domain, tip, false)
         .await
-        .unwrap();
+        .unwrap()
+        .advances;
     let seal = sign_seal(lineage, tip, advances);
     let rival = lower_rival(lineage, &seal)?;
     let mark = rival.statement.advances.last()?;
@@ -1294,6 +1310,7 @@ mod cascades;
 mod deferred;
 mod eligibility;
 mod identities;
+mod lost_bases;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;
 mod open_members;

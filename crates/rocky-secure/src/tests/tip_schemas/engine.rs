@@ -20,6 +20,7 @@ async fn open_on(
             scope: lineage.domain,
             tip: source,
             advances: replica.seal_frontier(lineage.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: lineage.app(1).on_engine(engine).manifest().hash(),
             },

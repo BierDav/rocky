@@ -29,6 +29,7 @@ async fn a_seal_snapshot_keeps_the_row_from_before_the_first_transaction_replaye
                 .seal_frontier(c.domain, false)
                 .await
                 .unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: c.app().manifest().hash(),
             },

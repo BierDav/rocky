@@ -75,7 +75,7 @@ async fn unsupported_checkpoint_formats_refuse_before_writes() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unsupported_replica_formats_refuse_before_writes() {
     let (f, _template, source, node) = format_template().await;
-    for version in (0..77).chain([78]) {
+    for version in (0..78).chain([79]) {
         let directory = Scratch::new().await;
         let path = directory.path().join("replica.sqlite");
         rocky_platform::fs::copy(&source, &path).unwrap();
@@ -495,11 +495,11 @@ async fn a_parent_checkpoint_binding_is_refused_even_with_the_same_version_label
 fn pinned_persisted_and_wire_formats() {
     assert_eq!(
         crate::replica::generation::FILE_IDENTITY,
-        "rocky.encrypted-replica.v77"
+        "rocky.encrypted-replica.v78"
     );
     assert_eq!(crate::wire::ROW_FORMAT, 23);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 24);
-    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 45);
+    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 46);
     assert_eq!(rocky_credentials::CHECKPOINT_RECORD_FORMAT, 4);
     assert_eq!(rocky_credentials::PEER_RPC_VERSION, 15);
 }

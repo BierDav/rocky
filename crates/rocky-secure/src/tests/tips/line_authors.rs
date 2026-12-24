@@ -615,6 +615,7 @@ async fn a_device_expiring_after_the_first_finalized_seal_still_finalizes_the_pa
             scope: f.public.domain,
             tip: tip_1,
             advances: Vec::new(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: f.app().definition().hash(),
             },

@@ -26,6 +26,7 @@ fn seal(graph: &TipGraph, tip: TipId, sequence: u64, owner: &PrivateKey) -> Sign
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: graph.genesis_schema,
             },

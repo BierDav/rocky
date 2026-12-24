@@ -51,11 +51,16 @@ impl Node {
             rocky_core::EngineIdentity::current(),
         )?;
         let signer = self.hold_stage_chain(signer, scope).await?;
+        let rocky_secure::SealContents {
+            advances,
+            abandoned,
+        } = self.replica.seal_contents(scope, source, migrates).await?;
         let seal = signer.endorse::<SignedSeal>(SealStatement {
             format: SEAL_FORMAT,
             scope,
             tip: source,
-            advances: self.replica.seal_advances(scope, source, migrates).await?,
+            advances,
+            abandoned,
             action: if migrates {
                 SealAction::Close
             } else {

@@ -64,6 +64,13 @@ enum Lane {
     Superseded { held: u64, reported: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnRecords {
+    Now,
+    Later,
+    Never,
+}
+
 struct OwnLog {
     reported: Option<u64>,
     authored: bool,
@@ -373,17 +380,11 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    pub(super) async fn admit_lane(
+    async fn lanes_blocking(
         &self,
         scope: ResourceScope,
         author: PublicKey,
-    ) -> Result<(), Error> {
-        if self.lanes().ready.contains(&author) {
-            return self.take_lane(scope, author).await;
-        }
-        if let Some(superseded) = self.retired(author).await? {
-            return Err(Error::Application(Box::new(superseded)));
-        }
+    ) -> Result<Vec<Blocker>, Error> {
         let mut blockers = Vec::new();
         if self.awaiting_frontiers().await?.contains(&scope) {
             blockers.push(lane_blocker(
@@ -410,6 +411,49 @@ impl<A: RowApplication> Inner<A> {
                 }
             }
         }
+        Ok(blockers)
+    }
+    pub(super) async fn own_records(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<OwnRecords, Error> {
+        if self.retired(author).await?.is_some() {
+            return Ok(OwnRecords::Never);
+        }
+        if self.own_pending(scope, author).await? {
+            return Ok(OwnRecords::Later);
+        }
+        if let Some(guard) = self.restoration_guard(scope).await?
+            && !self.restoration_complete(scope, guard).await?
+        {
+            return Ok(OwnRecords::Later);
+        }
+        if self.lanes().ready.contains(&author) {
+            return Ok(OwnRecords::Now);
+        }
+        let lanes = self.unsettled_lanes(author).await?;
+        let superseded = |(_, lane): &(_, Lane)| matches!(lane, Lane::Superseded { .. });
+        if lanes.iter().any(superseded) {
+            return Ok(OwnRecords::Never);
+        }
+        if !lanes.is_empty() || self.awaiting_frontiers().await?.contains(&scope) {
+            return Ok(OwnRecords::Later);
+        }
+        Ok(OwnRecords::Now)
+    }
+    pub(super) async fn admit_lane(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<(), Error> {
+        if self.lanes().ready.contains(&author) {
+            return self.take_lane(scope, author).await;
+        }
+        if let Some(superseded) = self.retired(author).await? {
+            return Err(Error::Application(Box::new(superseded)));
+        }
+        let blockers = self.lanes_blocking(scope, author).await?;
         blockers::refuse(blockers)?;
         if !self.unconfirmed().await? {
             self.lanes().ready.insert(author);

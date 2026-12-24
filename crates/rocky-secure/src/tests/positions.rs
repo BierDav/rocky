@@ -322,6 +322,7 @@ async fn waiting_seal_and_invalidated_frontier_match_the_log() {
                 author: last.extensions.author(&last.public_key).unwrap(),
                 sequence: last.extensions.author_sequence + 1,
             }],
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: f.app().definition().hash(),
             },

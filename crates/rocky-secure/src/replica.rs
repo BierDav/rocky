@@ -1,3 +1,4 @@
+mod abandoned_writes;
 mod admission;
 mod locked_commit;
 pub(crate) use locked_commit::LockedCommit;
@@ -14,6 +15,7 @@ pub(crate) use lock::{Class, Guard, ReplicaLock};
 pub use lock::{HolderMeasurements, Measurements, with_measurement_connection};
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use wal::{Hold, Passive};
+mod applied_before;
 mod apply;
 mod author;
 mod authority;
@@ -30,8 +32,6 @@ mod crypto;
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use compaction::LEFT_OUT_OF_BASE;
-#[cfg(test)]
-pub(crate) use compaction::UNREADABLE_LEFT_OUT;
 pub(crate) use compaction::UnlistedRepair;
 #[cfg(test)]
 pub(crate) use compaction::VERDICT_WAITS;
@@ -106,7 +106,8 @@ mod session;
 mod sql;
 mod tip_observation;
 pub use tip_observation::{
-    EarlierEpochWrites, PeerScopeFrontier, TipDevice, TipNodeObservation, TipObservation,
+    EarlierEpochWrites, PeerScopeFrontier, SealContents, TipDevice, TipNodeObservation,
+    TipObservation,
 };
 pub(crate) mod tips;
 pub use tips::{LineNode, MigrationPending, TipStatement};
@@ -506,6 +507,7 @@ pub(super) struct Inner<A> {
     pending_attempts: u64,
     ahead: BTreeMap<Hash, (PublicKey, u64)>,
     earlier_epoch: AtomicBool,
+    owed_outcomes: Arc<replay::owed::OwedOutcomes>,
     epochs_scanned: Option<TipId>,
     rows_written: AtomicU64,
     frames_written: AtomicU64,
@@ -849,6 +851,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::HISTORY_SCHEMA,
         compaction::VERDICT_SCHEMA,
         roles::SCHEMA,
+        applied_before::SCHEMA,
         keys::SCHEMA,
         chains::SCHEMA,
         publication::SCHEMA,
@@ -1247,6 +1250,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             pending_attempts: 0,
             ahead: BTreeMap::new(),
             earlier_epoch: AtomicBool::new(false),
+            owed_outcomes: Arc::new(replay::owed::OwedOutcomes::unknown_since_the_start()),
             epochs_scanned: None,
             rows_written: AtomicU64::new(0),
             frames_written: AtomicU64::new(0),
@@ -2288,10 +2292,16 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        let header = &frame.operation_ref()?.header;
+        self.historical_authority(&frame.operation_ref()?.header, frame.chain()?)
+    }
+    fn historical_authority(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+        chain: &crate::wire::Chain,
+    ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         self.header_authority(
             header,
-            frame.chain()?.credentials(),
+            chain.credentials(),
             &RevocationSet::default(),
             header.timestamp / 1_000_000,
         )
@@ -2700,6 +2710,52 @@ async fn configure(conn: &ScopedConnection, page_cache: PageCache) -> Result<(),
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn merged_revocations(
+        &self,
+        learned: &RevocationSet,
+    ) -> Result<(RevocationSet, Vec<SignedRevocation>), Error> {
+        let time = now()?;
+        let needed = self.expired_revocations_still_needed(time).await?;
+        let mut merged = self.config.revocations.clone();
+        let database = (self.config.publisher, self.definition.app);
+        let added = merged
+            .merge_keeping(learned, database, time, &needed)
+            .map_err(credential)?;
+        Ok((merged, added))
+    }
+    async fn expired_revocations_still_needed(
+        &self,
+        time: u64,
+    ) -> Result<BTreeSet<Commitment>, Error> {
+        let mut expired = Vec::new();
+        for signed in self.config.revocations.statements() {
+            if !signed.live(time) {
+                let alone = RevocationSet::try_from(vec![signed.clone()]).map_err(credential)?;
+                expired.push((signed.id().map_err(credential)?, alone));
+            }
+        }
+        let mut needed = BTreeSet::new();
+        if expired.is_empty() {
+            return Ok(needed);
+        }
+        for row in rows(
+            &self.conn,
+            "SELECT chain FROM secure_chains UNION SELECT chain FROM secure_revoked_heads",
+        )
+        .await?
+        {
+            let [SqlValue::Blob(chain)] = row.as_slice() else {
+                return Err(Error::Corrupt("stored credential chain".into()));
+            };
+            let chain = crate::wire::Chain::from_bytes(chain)?;
+            for (id, alone) in &expired {
+                if alone.ends_chain(chain.credentials()).map_err(credential)? {
+                    needed.insert(*id);
+                }
+            }
+        }
+        Ok(needed)
+    }
     async fn merge_revocations(
         &mut self,
         revocations: &RevocationSet,
@@ -2712,15 +2768,7 @@ impl<A: RowApplication> Inner<A> {
                     .map_err(credential)?,
             )
             .map_err(credential)?;
-        let mut merged = self.config.revocations.clone();
-        let added = merged
-            .merge(
-                revocations,
-                self.config.publisher,
-                self.definition.app,
-                now()?,
-            )
-            .map_err(credential)?;
+        let (merged, added) = self.merged_revocations(revocations).await?;
         if merged == self.config.revocations {
             return Ok(added);
         }

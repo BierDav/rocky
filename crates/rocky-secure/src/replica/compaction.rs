@@ -9,8 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
-use closed_cut::Reading;
-pub(crate) use closed_cut::UNREADABLE_LEFT_OUT;
+pub(super) use closed_cut::{author_mark, names_its_transaction};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -81,6 +80,12 @@ pub struct CompactionStatus {
     pub uncompacted: Vec<Commitment>,
     pub waiting: Option<String>,
     pub rebootstrap: Option<Commitment>,
+}
+
+enum Proof {
+    Unchanged,
+    Advanced,
+    Waits(FinalizationWait),
 }
 
 pub(super) struct FinalizationWait {
@@ -602,20 +607,40 @@ impl<A: RowApplication> Inner<A> {
         scopes: &[(ResourceScope, Option<i64>)],
         credential_time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
-        let wait = match self
+        let wait = self
+            .unrecorded_wait(domain, seal, previous, scopes, credential_time)
+            .await?;
+        self.record_wait(domain, wait.as_ref(), credential_time);
+        Ok(wait)
+    }
+    async fn unrecorded_wait(
+        &mut self,
+        domain: Scope,
+        seal: &SignedSeal,
+        previous: Option<&SignedSeal>,
+        scopes: &[(ResourceScope, Option<i64>)],
+        credential_time: u64,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        match self
             .seal_waits(domain, seal, previous, scopes, credential_time)
             .await?
         {
-            Some(wait) => Some(wait),
-            None => self.cut_wait(domain, seal, scopes).await?,
-        };
-        if let Some(wait) = &wait {
+            Some(wait) => Ok(Some(wait)),
+            None => self.cut_wait(domain, seal, scopes).await,
+        }
+    }
+    fn record_wait(
+        &mut self,
+        domain: Scope,
+        wait: Option<&FinalizationWait>,
+        credential_time: u64,
+    ) {
+        if let Some(wait) = wait {
             self.finalization_observation
                 .observe(domain, &wait.reason.blocker(), credential_time);
         } else {
             self.finalization_observation.clear(domain);
         }
-        Ok(wait)
     }
     pub(in crate::replica) async fn seal_coverage_waits_with_unverified(
         &self,
@@ -635,13 +660,14 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             if let Some(id) = id {
-                let state = self.base_seal(*id).await?;
-                if let Some(base) = state
-                    && self.path_index(domain, base)? >= at
-                {
+                let based_at = match self.base_seal(*id).await? {
+                    Some(base) => self.path_index(domain, base)?,
+                    None => None,
+                };
+                if based_at.is_some() && based_at >= at {
                     continue;
                 }
-                if state.is_none() && self.has_pruned_prefix(*scope).await? {
+                if based_at.is_none() && self.has_pruned_prefix(*scope).await? {
                     return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                         *scope,
                     ))));
@@ -771,7 +797,6 @@ impl<A: RowApplication> Inner<A> {
         seal: &SignedSeal,
         scopes: &[(ResourceScope, i64)],
         indexed: bool,
-        reading: &mut Reading,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
         let mut changes = Vec::new();
@@ -789,9 +814,8 @@ impl<A: RowApplication> Inner<A> {
             if self.sealed_by_base(*id, seal).await? {
                 change.excluded = self.applied_after(*id, bound).await?;
             } else if indexed {
-                (change.through, change.excluded) = self
-                    .indexed_seal_cut(*scope, *id, bound, seal, reading)
-                    .await?;
+                (change.through, change.excluded) =
+                    self.indexed_seal_cut(*scope, *id, bound, seal).await?;
             } else {
                 let records = collect_rows(
                 self.conn
@@ -828,7 +852,7 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 if self
-                    .exclude_dependents(*id, bound, &mut change.excluded, reading)
+                    .exclude_dependents((*id, bound), seal, &mut change.excluded)
                     .await?
                 {
                     change.through = self.last_included(*id, bound, &change.excluded).await?;
@@ -836,7 +860,7 @@ impl<A: RowApplication> Inner<A> {
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(domain, seal, &mut changes, reading)
+        self.keep_transactions_whole(domain, seal, &mut changes)
             .await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
@@ -1014,12 +1038,9 @@ impl<A: RowApplication> Inner<A> {
                 self.clear_checkpoints(*scope, id).await?;
             }
         }
-        let Some(changes) = self
-            .settled_seal_changes(domain, seal, &materialized, incremental)
-            .await?
-        else {
-            return Err(Error::Rejected(UNREADABLE_LEFT_OUT.into()));
-        };
+        let changes = self
+            .seal_changes(domain, seal, &materialized, incremental)
+            .await?;
         let settlement = self.settle(domain, seal, &changes).await?;
         if finalizing == Finalizing::Sealing
             && let Some(wait) = settlement.wait()
@@ -1354,42 +1375,15 @@ impl<A: RowApplication> Inner<A> {
             };
             let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
-                let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
-                unverified.retain(|(scope, _)| !held_back.contains(scope));
-                if !unverified.is_empty()
-                    && let Some(known) = finalized.last()
-                {
-                    let seal = self
-                        .graph_for(domain)?
-                        .seal_by_id(known.seal)
-                        .map_err(credential)?
-                        .clone();
-                    if let Some(wait) = self
-                        .finalization_wait(domain, &seal, None, &unverified, credential_time)
-                        .await?
-                    {
-                        self.answer_verdict_wait(
-                            &seal,
-                            &wait,
-                            &unverified,
-                            &mut progress,
-                            credential_time,
-                        )
-                        .await?;
+                let proof = self
+                    .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
+                    .await?;
+                match proof {
+                    Proof::Unchanged => {}
+                    Proof::Advanced => self.record_wait(domain, None, credential_time),
+                    Proof::Waits(wait) => {
+                        self.record_wait(domain, Some(&wait), credential_time);
                         return Ok(progress.waits(wait.reason.message()));
-                    }
-                    transaction!(self, |inner| inner
-                        .finalize_seal(domain, &seal, &unverified, credential_time)
-                        .await)?;
-                    let verified_a_scope = self
-                        .unverified_scopes_at(domain, credential_time)
-                        .await?
-                        .iter()
-                        .filter(|(scope, _)| !held_back.contains(scope))
-                        .count()
-                        < unverified.len();
-                    if verified_a_scope {
-                        progress.finalized += 1;
                     }
                 }
                 return Ok(progress);
@@ -1406,6 +1400,18 @@ impl<A: RowApplication> Inner<A> {
             {
                 self.answer_verdict_wait(&seal, &wait, &scopes, &mut progress, credential_time)
                     .await?;
+                if matches!(
+                    self.prove_at_last_finalized(
+                        domain,
+                        &held_back,
+                        &mut progress,
+                        credential_time
+                    )
+                    .await?,
+                    Proof::Advanced
+                ) {
+                    continue;
+                }
                 return Ok(progress.waits(wait.reason.message()));
             }
             self.cut_wal().await;
@@ -1418,6 +1424,48 @@ impl<A: RowApplication> Inner<A> {
             }
             progress.finalized += 1;
         }
+    }
+    async fn prove_at_last_finalized(
+        &mut self,
+        domain: Scope,
+        held_back: &BTreeSet<ResourceScope>,
+        progress: &mut FinalizationProgress,
+        credential_time: u64,
+    ) -> Result<Proof, Error> {
+        let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
+        unverified.retain(|(scope, _)| !held_back.contains(scope));
+        let finalized = self.finalized(domain).await?;
+        let (false, Some(last)) = (unverified.is_empty(), finalized.last()) else {
+            return Ok(Proof::Unchanged);
+        };
+        let seal = self
+            .graph_for(domain)?
+            .seal_by_id(last.seal)
+            .map_err(credential)?
+            .clone();
+        if let Some(wait) = self
+            .unrecorded_wait(domain, &seal, None, &unverified, credential_time)
+            .await?
+        {
+            self.answer_verdict_wait(&seal, &wait, &unverified, progress, credential_time)
+                .await?;
+            return Ok(Proof::Waits(wait));
+        }
+        transaction!(self, |inner| inner
+            .finalize_seal(domain, &seal, &unverified, credential_time)
+            .await)?;
+        let proven = self
+            .unverified_scopes_at(domain, credential_time)
+            .await?
+            .iter()
+            .filter(|(scope, _)| !held_back.contains(scope))
+            .count()
+            < unverified.len();
+        progress.finalized += usize::from(proven);
+        Ok(match proven {
+            true => Proof::Advanced,
+            false => Proof::Unchanged,
+        })
     }
     async fn answer_verdict_wait(
         &mut self,
@@ -1673,66 +1721,29 @@ impl<A: RowApplication> Inner<A> {
         self.reopen_finalized(domain, &finalized, valid, restore)
             .await
     }
-    pub(super) async fn reopen_where_a_revoked_author_is_left_out(
-        &mut self,
+    pub(super) async fn newest_finalized_seal(
+        &self,
         domain: Scope,
-    ) -> Result<(), Error> {
-        let corrupt = || Error::Corrupt("left out revoked write".into());
-        let finalized = self.finalized(domain).await?;
-        let uncompacted = finalized
-            .iter()
-            .rposition(|known| known.compacted)
-            .map_or(0, |last| last + 1);
-        if uncompacted == finalized.len() {
-            return Ok(());
-        }
-        let graph = self.graph_for(domain)?;
-        let mut seals = Vec::new();
-        for known in &finalized[uncompacted..] {
-            match graph.seal_by_id(known.seal) {
-                Ok(seal) => seals.push(seal),
-                Err(_) => return Ok(()),
+    ) -> Result<Option<&SignedSeal>, Error> {
+        match collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+                    [encode(&domain)?],
+                )
+                .await?,
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+        {
+            Some([SqlValue::Blob(newest)]) => {
+                let newest = checkpoint::row_of(newest)?;
+                Ok(self.graph_for(domain)?.seal_by_id(newest).ok())
             }
+            None => Ok(None),
+            _ => Err(Error::Corrupt("finalized seal".into())),
         }
-        let mut first = seals.len();
-        for (scope, id) in self.domain_scopes(domain).await? {
-            if !self.replayed_scope(scope) {
-                continue;
-            }
-            for row in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND r.dropped IS NOT 'admission'",
-                        [id],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Blob(header)] = row.as_slice() else {
-                    return Err(corrupt());
-                };
-                let header: p2panda_core::Header<Extensions> = decode(header)?;
-                let frame = &header.extensions;
-                if !self.revoked_chain(&self.stored_chain(frame.chain).await?)? {
-                    continue;
-                }
-                let author = frame.author(&header.public_key).ok_or_else(corrupt)?;
-                for (index, seal) in seals[..first].iter().enumerate() {
-                    if Self::sealed_frame_path(graph, frame.tip, seal)?
-                        .leaves_out(author, frame.author_sequence)?
-                    {
-                        first = index;
-                        break;
-                    }
-                }
-            }
-        }
-        if first < seals.len() {
-            self.reopen_finalized(domain, &finalized, uncompacted + first, true)
-                .await?;
-        }
-        Ok(())
     }
     async fn reopen_finalized(
         &mut self,
@@ -2019,6 +2030,8 @@ impl<A: RowApplication> Inner<A> {
             },
             outcomes,
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [
@@ -2362,6 +2375,8 @@ impl<A: RowApplication> Inner<A> {
             custody: self.custody_summary(id, through).await?,
             outcomes: checkpoint::SealedOutcomes::default(),
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [
@@ -2804,13 +2819,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(report)
     }
     pub async fn finalize_path(&self, domain: Scope) -> Result<(), Error> {
+        self.finalize_path_at(domain, now()?).await
+    }
+    pub(crate) async fn finalize_path_at(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
-        let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
         inner.finalize_ready(domain, credential_time).await?;
         inner = flush_guard(inner, &self.inner).await?;
-        inner.publish_revision().await
+        inner.publish_revision().await?;
+        drop(inner);
+        self.state_owed_outcomes(credential_time).await
     }
     pub async fn finalize_arrived(&self, domain: Scope) -> Result<usize, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -2823,6 +2846,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if progress.finalized > 0 || progress.stated {
             inner = flush_guard(inner, &self.inner).await?;
             inner.publish_revision().await?;
+        }
+        drop(inner);
+        match self.state_owed_outcomes(credential_time).await {
+            Err(error) if progress.finalized == 0 => return Err(error),
+            Err(error) => tracing::warn!(%error, "the next pass states the owed outcomes"),
+            Ok(()) => {}
         }
         Ok(progress.finalized)
     }
@@ -3066,6 +3095,7 @@ mod tests {
                     author: WriterId::from_bytes([1; 32]),
                     sequence: 1,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema: [7; 32] },
             },
             &PrivateKey::new(),

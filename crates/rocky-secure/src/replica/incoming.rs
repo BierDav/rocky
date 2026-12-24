@@ -606,13 +606,7 @@ impl<A: RowApplication> Inner<A> {
                 }
                 return self.hold_closed_one(frame, time).await;
             }
-            if self
-                .config
-                .revocations
-                .revoking(frame.chain()?.credentials())
-                .map_err(credential)?
-                .is_some()
-            {
+            if self.revoked_before_it_applied(frame).await? {
                 self.reject(operation.hash).await?;
                 return Ok(Outcome::Rejected("the frame's author is revoked".into()));
             }
@@ -657,7 +651,7 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
             }
-            let grants = match self.verify_frame(frame, time) {
+            let grants = match self.applying_authority(frame, time).await {
                 Ok(grants) => grants,
                 Err(error) => {
                     self.reject(operation.hash).await?;

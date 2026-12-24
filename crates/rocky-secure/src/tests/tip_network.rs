@@ -56,6 +56,7 @@ fn seal(f: &Fixture, sequence: u64) -> SignedSeal {
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],
+            abandoned: Vec::new(),
             action: SealAction::Continue { schema: manifest },
         },
         &f.publisher,

@@ -68,6 +68,7 @@ fn seal(links: &CredentialChain) -> Result<SignedSeal, rocky_credentials::Error>
                     sequence: i64::MAX as u64,
                 })
                 .collect(),
+            abandoned: Vec::new(),
             action: SealAction::Continue { schema: [255; 32] },
         },
         rocky_credentials::Signer::node(&node, &credentials)?,

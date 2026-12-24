@@ -374,6 +374,7 @@ fn seal_lookups_use_the_index() {
                 author: rocky_core::WriterId::from_bytes([1; 32]),
                 sequence,
             }],
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: graph.genesis_schema,
             },
@@ -416,6 +417,7 @@ fn walking_a_long_seal_line_hashes_each_statement_once() {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue {
                     schema: graph.genesis_schema,
                 },
@@ -463,6 +465,7 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema },
             },
             &owner,
@@ -529,6 +532,7 @@ fn an_author_rejoins_only_where_receivers_anchor_its_losing_continuation() {
                     author: rocky_core::WriterId::from_bytes([1; 32]),
                     sequence,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema },
             },
             &owner,
@@ -597,6 +601,7 @@ fn replacing_the_seal_list_with_one_as_long_reindexes_it() {
                         author: rocky_core::WriterId::from_bytes([author; 32]),
                         sequence,
                     }],
+                    abandoned: Vec::new(),
                     action: SealAction::Continue {
                         schema: graph.genesis_schema,
                     },
@@ -657,6 +662,7 @@ fn replacing_an_earlier_seal_under_an_unchanged_tail_reindexes_it() {
                     author: rocky_core::WriterId::from_bytes([author; 32]),
                     sequence: 0,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema },
             },
             &owner,
@@ -714,6 +720,7 @@ fn replica_seals(scope: Scope, schema: Commitment, owner: &PrivateKey) -> Vec<Si
                         scope,
                         tip,
                         advances: Vec::new(),
+                        abandoned: Vec::new(),
                         action: SealAction::Continue { schema },
                     },
                     crate::Signer::node(node, credentials).unwrap(),
@@ -794,6 +801,7 @@ fn cached_schemas_follow_seal_precedence_revocations_and_genesis_changes() {
                     author: rocky_core::WriterId::from_bytes([author; 32]),
                     sequence: 0,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema },
             },
             &PrivateKey::from_bytes(&[1; 32]),
@@ -825,4 +833,45 @@ fn cached_schemas_follow_seal_precedence_revocations_and_genesis_changes() {
     assert!(graph.schema_any(head).is_err());
     graph.genesis_schema = schema;
     assert_eq!(graph.schema_any(head).unwrap(), schema);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn later_seals_inherit_abandoned_writes() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let owner = PrivateKey::new();
+    let mark = |author: u8, sequence| crate::AuthorMark {
+        author: rocky_core::WriterId::from_bytes([author; 32]),
+        sequence,
+    };
+    let sign = |tip, abandoned| {
+        let statement = SealStatement {
+            format: SEAL_FORMAT,
+            scope,
+            tip,
+            advances: Vec::new(),
+            abandoned,
+            action: SealAction::Continue { schema: [4; 32] },
+        };
+        SignedSeal::sign(statement, &owner)
+    };
+    let mut tip = graph.genesis();
+    for (abandoned, inherited) in [
+        (vec![mark(2, 5)], vec![mark(2, 5)]),
+        (vec![mark(1, 3)], vec![mark(1, 3), mark(2, 5)]),
+        (Vec::new(), vec![mark(1, 3), mark(2, 5)]),
+        (vec![mark(1, 4)], vec![mark(1, 4), mark(2, 5)]),
+    ] {
+        let seal = sign(tip, abandoned).unwrap();
+        tip = seal.successor().unwrap().unwrap();
+        graph.push_seal(seal.clone());
+        assert_eq!(graph.abandoned_writes(&seal).unwrap().as_ref(), inherited);
+    }
+    for unordered in [vec![mark(2, 0), mark(1, 0)], vec![mark(1, 0), mark(1, 1)]] {
+        assert!(sign(tip, unordered).is_err());
+    }
 }

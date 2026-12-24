@@ -30,8 +30,6 @@ mod crypto;
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use compaction::LEFT_OUT_OF_BASE;
-#[cfg(test)]
-pub(crate) use compaction::UNREADABLE_LEFT_OUT;
 pub(crate) use compaction::UnlistedRepair;
 #[cfg(test)]
 pub(crate) use compaction::VERDICT_WAITS;
@@ -106,7 +104,8 @@ mod session;
 mod sql;
 mod tip_observation;
 pub use tip_observation::{
-    EarlierEpochWrites, PeerScopeFrontier, TipDevice, TipNodeObservation, TipObservation,
+    EarlierEpochWrites, PeerScopeFrontier, SealContents, TipDevice, TipNodeObservation,
+    TipObservation,
 };
 pub(crate) mod tips;
 pub use tips::{LineNode, MigrationPending, TipStatement};

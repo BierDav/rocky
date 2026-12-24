@@ -63,6 +63,7 @@ async fn candidate_kind(n: usize, tags: bool, issuer: bool) -> (Candidate, Optio
             scope: l.domain,
             tip: source,
             advances: vec![],
+            abandoned: Vec::new(),
             action: SealAction::Close,
         },
         l.publisher(),

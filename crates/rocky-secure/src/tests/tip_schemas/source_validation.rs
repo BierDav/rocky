@@ -79,6 +79,7 @@ pub(in crate::tests) fn closed_statements(
             scope,
             tip: source,
             advances: vec![],
+            abandoned: Vec::new(),
             action: SealAction::Close,
         },
         publisher,

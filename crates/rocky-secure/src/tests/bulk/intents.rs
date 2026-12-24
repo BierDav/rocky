@@ -37,6 +37,7 @@ pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
             scope: l.domain,
             tip: source,
             advances: vec![],
+            abandoned: Vec::new(),
             action: SealAction::Close,
         },
         l.publisher(),

@@ -1,4 +1,4 @@
-use super::super::compaction::{Replica, publish_seal, scalar, seal};
+use super::super::compaction::{Replica, publish_seal, scalar, seal, sign_seal};
 use super::super::generations::text;
 use super::*;
 use crate::{SchemaConfig, SchemaStage};
@@ -9,6 +9,17 @@ async fn open(lineage: &Lineage, dir: &Scratch, name: &str, key: &PrivateKey) ->
         .open(&dir.path().join(format!("{name}.db")), key, 2, None)
         .await
         .unwrap();
+    follow_main(lineage, &replica).await;
+    replica
+}
+
+async fn open_at_the_sealed_schema(
+    lineage: &Lineage,
+    dir: &Scratch,
+    name: &str,
+    key: &PrivateKey,
+) -> Replica {
+    let replica = super::super::compaction::open(lineage, dir, name, key).await;
     follow_main(lineage, &replica).await;
     replica
 }
@@ -626,13 +637,13 @@ async fn a_seal_finalized_while_the_log_is_read_only_is_stated_after_the_switch(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out() {
+async fn a_covered_frame_built_on_a_left_out_outcome_record_waits_for_the_next_seal() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
-    let a = open(&lineage, &dir, "a", &a_key).await;
-    let b = open(&lineage, &dir, "b", &b_key).await;
-    let c = open(&lineage, &dir, "c", &c_key).await;
+    let a = open_at_the_sealed_schema(&lineage, &dir, "a", &a_key).await;
+    let b = open_at_the_sealed_schema(&lineage, &dir, "b", &b_key).await;
+    let c = open_at_the_sealed_schema(&lineage, &dir, "c", &c_key).await;
     insert_with_tag(&a, "shared").await;
     receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
     receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
@@ -682,19 +693,16 @@ async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out()
         0
     );
 
-    let frontier: Vec<_> = a
-        .seal_frontier(lineage.domain, false)
-        .await
-        .unwrap()
+    let whole = a.seal_frontier(lineage.domain, false).await.unwrap();
+    let (record_marks, frontier): (Vec<_>, Vec<_>) = whole
         .into_iter()
-        .filter(|mark| mark.author != writer_of(&b_key))
-        .collect();
+        .partition(|mark| mark.author == writer_of(&b_key));
     assert!(
         frontier.iter().any(|mark| mark.author == writer_of(&c_key)),
         "the seal covers the edit and leaves b's outcome record out"
     );
     let tip = a.followed_tip().await;
-    publish_seal(&lineage, &a, sign_seal(&lineage, tip, frontier)).await;
+    let first = publish_seal(&lineage, &a, sign_seal(&lineage, tip, frontier)).await;
     finalizes_without_waiting(&lineage, &a).await;
     let record_hashes = records
         .iter()
@@ -710,23 +718,28 @@ async fn a_seal_keeps_a_covered_frame_built_on_an_outcome_record_it_leaves_out()
         0,
         "an outcome record changes no rows, so it never replays"
     );
-    let placed = a.replayed_positions().await.unwrap();
-    assert_eq!(placed.len(), 2);
-    assert!(
-        placed.values().all(|(_, sealed)| *sealed),
-        "a frame left out of a seal holds back only the frames that build on it when it replays: {placed:?}"
-    );
+    let unsealed = async || {
+        let placed = a.replayed_positions().await.unwrap();
+        assert_eq!(placed.len(), 2);
+        placed.values().filter(|(_, sealed)| !sealed).count()
+    };
+    assert_eq!(unsealed().await, 1, "the seal holds the edit back");
+    assert_eq!(items(&a).await, vec![vec![text("shared"), text("edited")]]);
+    let covering = sign_seal(&lineage, first.successor().unwrap().unwrap(), record_marks);
+    publish_seal(&lineage, &a, covering).await;
+    finalizes_without_waiting(&lineage, &a).await;
+    assert_eq!(unsealed().await, 0, "the next seal covers the record");
     assert_eq!(items(&a).await, vec![vec![text("shared"), text("edited")]]);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_replica_without_the_key_of_a_left_out_record_waits_and_then_cuts_like_its_peers() {
+async fn a_replica_without_the_key_of_a_left_out_record_cuts_like_its_peers() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (a_key, b_key, c_key) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
-    let a = open(&lineage, &dir, "a", &a_key).await;
-    let b = open(&lineage, &dir, "b", &b_key).await;
-    let c = open(&lineage, &dir, "c", &c_key).await;
+    let a = open_at_the_sealed_schema(&lineage, &dir, "a", &a_key).await;
+    let b = open_at_the_sealed_schema(&lineage, &dir, "b", &b_key).await;
+    let c = open_at_the_sealed_schema(&lineage, &dir, "c", &c_key).await;
     insert_with_tag(&a, "shared").await;
     receive(&lineage, (&a, &a_key), (&b, &b_key)).await;
     receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
@@ -750,13 +763,10 @@ async fn a_replica_without_the_key_of_a_left_out_record_waits_and_then_cuts_like
         status.unwrap();
     }
 
-    let frontier: Vec<_> = a
-        .seal_frontier(lineage.domain, false)
-        .await
-        .unwrap()
+    let whole = a.seal_frontier(lineage.domain, false).await.unwrap();
+    let (record_marks, frontier): (Vec<_>, Vec<_>) = whole
         .into_iter()
-        .filter(|mark| mark.author != writer_of(&b_key))
-        .collect();
+        .partition(|mark| mark.author == writer_of(&b_key));
     let left_out = sign_seal(&lineage, a.followed_tip().await, frontier);
     for replica in [&a, &c] {
         publish_seal(&lineage, replica, left_out.clone()).await;
@@ -767,21 +777,28 @@ async fn a_replica_without_the_key_of_a_left_out_record_waits_and_then_cuts_like
         .await
         .unwrap();
     finalizes_without_waiting(&lineage, &a).await;
-    c.finalize_path(lineage.domain).await.unwrap();
-    let status = c.compaction_status(lineage.domain).await.unwrap();
-    assert_eq!(
-        status.waiting.as_deref(),
-        Some(crate::replica::UNREADABLE_LEFT_OUT),
-        "a replica that cannot read a left-out frame waits instead of deciding the cut"
-    );
-    assert_eq!(status.finalized, None);
-
-    c.install_key_epoch(first).await.unwrap();
     finalizes_without_waiting(&lineage, &c).await;
+    let cut = a.replayed_positions().await.unwrap();
     assert_eq!(
         c.replayed_positions().await.unwrap(),
-        a.replayed_positions().await.unwrap(),
-        "both replicas cut the same seal alike once both can read the left-out record"
+        cut,
+        "both replicas cut the same seal alike although one can't read the left-out record"
+    );
+    assert!(cut.values().any(|(_, sealed)| !sealed));
+
+    c.install_key_epoch(first).await.unwrap();
+    let covering = sign_seal(
+        &lineage,
+        left_out.successor().unwrap().unwrap(),
+        record_marks,
+    );
+    for replica in [&a, &c] {
+        publish_seal(&lineage, replica, covering.clone()).await;
+        finalizes_without_waiting(&lineage, replica).await;
+    }
+    assert_eq!(
+        c.replayed_positions().await.unwrap(),
+        a.replayed_positions().await.unwrap()
     );
     assert!(
         a.replayed_positions()
@@ -1246,6 +1263,7 @@ async fn a_left_out_frame_already_replayed_here_needs_no_retired_key_to_finalize
             scope: lineage.domain,
             tip: a.followed_tip().await,
             advances: frontier,
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: lineage.definition(2).hash(),
             },

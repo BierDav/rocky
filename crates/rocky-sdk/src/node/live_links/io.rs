@@ -126,6 +126,8 @@ impl Io {
                 }
             };
             if let Err(error) = result {
+                let writes_still_queued_fail_at_once = (sending, outgoing);
+                drop(writes_still_queued_fail_at_once);
                 let reader_delivers_the_close_of_a_peer_that_hung_up = errors.closed();
                 let _ = rocky_platform::time::timeout(
                     liveness::CLOSE,

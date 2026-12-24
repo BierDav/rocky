@@ -133,6 +133,11 @@ impl Transfer {
             }
         }
     }
+    pub fn add_moved_before_the_link_ended(&mut self, cut_off: Self) {
+        for (scope, moved) in cut_off.scopes {
+            self.add(scope, moved);
+        }
+    }
     fn request_failed(&mut self, scope: ResourceScope, error: &Failure) {
         let refused = matches!(error.downcast_ref::<rocky_secure::Error>(),
             Some(rocky_secure::Error::Application(cause))

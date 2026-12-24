@@ -31,6 +31,9 @@ impl OwedOutcomes {
         self.logs_that_state_all().retain(|log| !logs.contains(log));
         self.any.store(true, Ordering::Relaxed);
     }
+    pub(super) fn look_again(&self) {
+        self.any.store(true, Ordering::Relaxed);
+    }
     fn owe_in_every_log(&self) {
         self.logs_that_state_all().clear();
         self.any.store(true, Ordering::Relaxed);

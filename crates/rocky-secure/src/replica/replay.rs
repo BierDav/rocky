@@ -1769,6 +1769,9 @@ impl<A: RowApplication> Inner<A> {
                     self.touch(&table.sql_name);
                 }
             }
+            if members > 1 && !rules.publishes {
+                self.owed_outcomes.look_again();
+            }
             if members > 1 && rules.publishes {
                 let mut others = Vec::new();
                 for record in collect_rows(

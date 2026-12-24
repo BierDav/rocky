@@ -409,6 +409,45 @@ async fn a_table_it_only_reads_does_not_hold_back_an_owed_outcome() {
 }
 
 #[tokio::test]
+async fn an_outcome_that_a_seal_turns_over_is_stated_again() {
+    let (both, seals, only_tags) = (0, 1, 2);
+    let mut devices = Devices::following_main(3).await;
+    let [items, tags] = devices.scopes();
+    insert_over_two_tables(devices.at(both), "shared").await;
+    for key in ["one", "two"] {
+        insert(devices.at(seals), key, "raises the clock").await;
+    }
+    insert(devices.at(seals), "shared", "sealed without the other").await;
+    devices.reopen_with_only_tags(only_tags).await;
+    devices.receive_by(&[both], (both, only_tags), tags).await;
+    devices.receive_by(&[seals], (seals, both), items).await;
+    let label = "SELECT label FROM tags WHERE key='shared'";
+    assert_eq!(select(devices.at(both), label).await.len(), 1);
+    devices.owes_nothing_so_far(both).await;
+    let sealed = devices.seal(seals).await;
+    publish_seal(&devices.lineage, devices.at(both), sealed.clone()).await;
+    let domain = devices.lineage.domain;
+    for _ in 0..3 {
+        devices.at(both).finalize_path(domain).await.unwrap();
+    }
+    assert_eq!(
+        devices.status(both).await.finalized,
+        Some(sealed.id().unwrap())
+    );
+    assert_eq!(
+        select(devices.at(both), label).await.len(),
+        0,
+        "the sealed insert owns the key"
+    );
+    devices.pull_scope(both, only_tags, tags).await;
+    assert_eq!(
+        select(devices.at(only_tags), label).await.len(),
+        0,
+        "the partial device follows the new outcome"
+    );
+}
+
+#[tokio::test]
 async fn a_log_that_only_a_report_makes_ready_gets_its_outcomes() {
     let (writes, owes) = (0, 1);
     let mut devices = Devices::owing_outcomes((writes, owes), 3).await;

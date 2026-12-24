@@ -1,6 +1,7 @@
 use super::*;
 
 mod own_log;
+mod split_transaction;
 
 const NEVER_COMPACTS: usize = 3;
 const DEVICES: usize = 4;

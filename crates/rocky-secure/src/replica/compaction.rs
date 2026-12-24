@@ -2014,6 +2014,8 @@ impl<A: RowApplication> Inner<A> {
             },
             outcomes,
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [
@@ -2357,6 +2359,8 @@ impl<A: RowApplication> Inner<A> {
             custody: self.custody_summary(id, through).await?,
             outcomes: checkpoint::SealedOutcomes::default(),
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [

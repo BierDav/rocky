@@ -7,6 +7,8 @@ use super::*;
 use rocky_core::SqlValue;
 use rocky_credentials::AuthorMark;
 
+mod covered_moves;
+
 pub(super) struct Devices<const N: usize> {
     pub(super) lineage: Lineage,
     pub(super) dir: Scratch,

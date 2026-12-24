@@ -1,4 +1,5 @@
 use super::*;
+use crate::replica::tips::FramePath;
 use rocky_credentials::AuthorMark;
 
 impl<A: RowApplication> Inner<A> {
@@ -204,19 +205,23 @@ impl<A: RowApplication> Inner<A> {
         excluded: &BTreeMap<i64, Vec<u8>>,
         heads: HashMap<Hash, SuffixFrame>,
     ) -> Result<Suffix, Error> {
-        let abandoned = self
-            .graph_for(seal.statement.scope)?
-            .abandoned_writes(seal)
-            .map_err(credential)?;
+        let graph = self.graph_for(seal.statement.scope)?;
+        let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let mut suffix = Suffix {
             order: Vec::new(),
             frames: heads,
         };
         let mut after = bound;
         loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT ?", [id, after, STEP_OPERATIONS as i64]).await?).await?;
+            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header,r.member,r.members FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash LEFT JOIN secure_replayed r ON r.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT ?", [id, after, STEP_OPERATIONS as i64]).await?).await?;
             for row in &rows {
-                let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
+                let [
+                    SqlValue::Integer(position),
+                    SqlValue::Blob(hash),
+                    header,
+                    member,
+                    members,
+                ] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("seal dependent position".into()));
                 };
@@ -229,7 +234,16 @@ impl<A: RowApplication> Inner<A> {
                 let header: p2panda_core::Header<Extensions> = decode(header)?;
                 let standing = match excluded.contains_key(position) {
                     false => Standing::Covered,
-                    true => Standing::left_out(author_mark(&header)?, &abandoned),
+                    true => {
+                        let place = match (member, members) {
+                            (SqlValue::Integer(member), SqlValue::Integer(members)) => {
+                                Some((*member, *members))
+                            }
+                            _ => None,
+                        };
+                        let path = Self::sealed_frame_path(graph, header.extensions.tip, seal)?;
+                        Standing::moved_on(author_mark(&header)?, place, &path, &abandoned)?
+                    }
                 };
                 let dependencies = match standing {
                     Standing::Abandoned | Standing::LeftOut => Vec::new(),
@@ -388,6 +402,29 @@ enum Standing {
 }
 
 impl Standing {
+    fn moved_on(
+        written: AuthorMark,
+        place: Option<(i64, i64)>,
+        path: &FramePath,
+        abandoned: &[AuthorMark],
+    ) -> Result<Self, Error> {
+        if !path.admits(written.author, written.sequence)? {
+            return Ok(Self::left_out(written, abandoned));
+        }
+        let later_members = place.map_or(0, |(member, members)| members - 1 - member);
+        for later in 1..=u64::try_from(later_members).unwrap_or(0) {
+            let sibling = AuthorMark {
+                author: written.author,
+                sequence: written.sequence.saturating_add(later),
+            };
+            if !path.admits(sibling.author, sibling.sequence)?
+                && Self::left_out(sibling, abandoned) == Self::Abandoned
+            {
+                return Ok(Self::Abandoned);
+            }
+        }
+        Ok(Self::LeftOut)
+    }
     fn left_out(written: AuthorMark, abandoned: &[AuthorMark]) -> Self {
         match abandoned.binary_search_by_key(&written.author, |mark| mark.author) {
             Ok(at) if written.sequence <= abandoned[at].sequence => Self::Abandoned,
@@ -409,5 +446,32 @@ fn author_mark(header: &p2panda_core::Header<Extensions>) -> Result<AuthorMark, 
 impl SealChange {
     pub(super) fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
+    }
+}
+
+#[cfg(test)]
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn assert_no_covered_write_is_open(
+        &self,
+        id: i64,
+        base: &checkpoint::CheckpointStatement,
+    ) -> Result<(), Error> {
+        for log in &base.frontier {
+            let open = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT o.sequence FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND o.author=? AND o.sequence<=?",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Blob(log.author.as_bytes().to_vec()),
+                            SqlValue::Integer(log.sequence as i64),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?;
+            assert!(open.is_empty(), "a base covers open writes: {open:?}");
+        }
+        Ok(())
     }
 }

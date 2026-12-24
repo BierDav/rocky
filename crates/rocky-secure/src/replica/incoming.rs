@@ -2,6 +2,8 @@ use super::*;
 use crate::wire::RevokedHead;
 
 const NOTED: usize = 4096;
+pub(super) const FIRST_WAITING_AUTHOR: &str = "SELECT sequence,hash,scope,author FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' ORDER BY scope,author,sequence LIMIT 1";
+pub(super) const NEXT_WAITING_AUTHOR: &str = "SELECT sequence,hash,scope,author FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author,sequence)>(?,?,9223372036854775807) ORDER BY scope,author,sequence LIMIT 1";
 
 #[derive(Default)]
 enum PendingPhase {
@@ -400,13 +402,15 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let records = match &pass.cursor {
-            Some((scope, author)) => collect_rows(self.conn.query(
-                "SELECT sequence,hash,scope,author FROM secure_operations WHERE status='pending' AND (scope,author)>(?,?) ORDER BY scope,author,sequence LIMIT 1",
-                [scope.clone(), author.clone()],
-            ).await?).await?,
-            None => rows(&self.conn,
-                "SELECT sequence,hash,scope,author FROM secure_operations WHERE status='pending' ORDER BY scope,author,sequence LIMIT 1",
-            ).await?,
+            Some((scope, author)) => {
+                collect_rows(
+                    self.conn
+                        .query(NEXT_WAITING_AUTHOR, [scope.clone(), author.clone()])
+                        .await?,
+                )
+                .await?
+            }
+            None => rows(&self.conn, FIRST_WAITING_AUTHOR).await?,
         };
         if let Some(record) = records.into_iter().next() {
             let item = head(record)?;

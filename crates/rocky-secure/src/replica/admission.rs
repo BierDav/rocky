@@ -4,6 +4,10 @@ use rocky_credentials::PeerId;
 mod known_peers;
 pub(crate) use known_peers::KnownPeers;
 
+pub(super) const PEERS_WITH_FRONTIERS: &str =
+    statistics::each_distinct!("peer", "secure_peer_frontiers WHERE TRUE");
+pub(super) const PEERS_WITH_REGRESSIONS: &str =
+    statistics::each_distinct!("peer", "secure_peer_regressions WHERE TRUE");
 pub const MAX_UNCONFIGURED_PEERS: usize = 256;
 pub(crate) const MAX_REMEMBERED_PEERS: usize = 4 * MAX_UNCONFIGURED_PEERS;
 
@@ -80,12 +84,7 @@ impl<A: RowApplication> Inner<A> {
                     .map(|certificate| PeerId::of(certificate.capability.subject)),
             )
             .collect();
-        for record in rows(
-            &self.conn,
-            "SELECT DISTINCT peer FROM secure_peer_frontiers",
-        )
-        .await?
-        {
+        for record in rows(&self.conn, PEERS_WITH_FRONTIERS).await? {
             let [SqlValue::Blob(peer)] = record.as_slice() else {
                 return Err(Error::Corrupt("peer key".into()));
             };
@@ -104,12 +103,7 @@ impl<A: RowApplication> Inner<A> {
                     .await?;
             }
         }
-        for record in rows(
-            &self.conn,
-            "SELECT DISTINCT peer FROM secure_peer_regressions",
-        )
-        .await?
-        {
+        for record in rows(&self.conn, PEERS_WITH_REGRESSIONS).await? {
             let [SqlValue::Blob(peer)] = record.as_slice() else {
                 return Err(Error::Corrupt("peer regression".into()));
             };
@@ -126,12 +120,7 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn bound_peers(&self) -> Result<(), Error> {
         let mut unkept = Vec::new();
-        for record in rows(
-            &self.conn,
-            "SELECT DISTINCT peer FROM secure_peer_frontiers",
-        )
-        .await?
-        {
+        for record in rows(&self.conn, PEERS_WITH_FRONTIERS).await? {
             let [SqlValue::Blob(peer)] = record.as_slice() else {
                 return Err(Error::Corrupt("peer key".into()));
             };
@@ -226,12 +215,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
     #[cfg(test)]
     pub(crate) async fn recorded_peers(&self) -> usize {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        rows(
-            &inner.conn,
-            "SELECT DISTINCT peer FROM secure_peer_frontiers",
-        )
-        .await
-        .unwrap()
-        .len()
+        rows(&inner.conn, PEERS_WITH_FRONTIERS).await.unwrap().len()
     }
 }

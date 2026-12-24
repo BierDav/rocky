@@ -1,4 +1,4 @@
-mod late;
+pub(super) mod late;
 mod listing;
 use super::checkpoint::hash_of;
 use super::*;
@@ -16,6 +16,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_held_resolved(id BLOB PRIMARY KEY,authority BLOB NOT NULL) WITHOUT ROWID",
 ];
 const MAX_VOID_HEADERS: usize = 64;
+pub(super) const UNOFFERED_FRAMES: &str = "SELECT u.hash,u.bundle,u.members,u.writes,o.header FROM secure_unoffered u CROSS JOIN secure_operations o ON o.hash=u.hash WHERE NOT EXISTS(SELECT 1 FROM secure_migration_frames m WHERE m.hash=u.hash) ORDER BY o.scope,o.author,o.sequence";
 const HELD_WALKS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,12 +531,7 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn unoffered(&self) -> Result<Vec<Unoffered>, Error> {
         let mut frames = Vec::new();
-        for record in rows(
-            &self.conn,
-            "SELECT u.hash,u.bundle,u.members,u.writes,o.header FROM secure_unoffered u JOIN secure_operations o ON o.hash=u.hash WHERE NOT EXISTS(SELECT 1 FROM secure_migration_frames m WHERE m.hash=u.hash) ORDER BY o.scope,o.author,o.sequence",
-        )
-        .await?
-        {
+        for record in rows(&self.conn, UNOFFERED_FRAMES).await? {
             let [
                 SqlValue::Blob(hash),
                 SqlValue::Blob(bundle),

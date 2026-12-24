@@ -7,6 +7,10 @@ pub(super) const SCHEMA: &[&str] = &[
     EQUIVOCATIONS_TABLE,
 ];
 
+pub(super) const TABLES_WITH_HEADERS_OF_AUTHOR: &str = concat!(
+    statistics::each_distinct!("scope", "secure_position_ranges WHERE TRUE"),
+    " AND EXISTS(SELECT 1 FROM secure_position_ranges WHERE scope=value AND author=? AND kind<2)"
+);
 pub const MAX_PLACEMENTS: usize = 64;
 const PLACEMENT_BYTES: usize = MAX_SECURE_FRAME - 1024;
 pub(super) const MAX_REQUESTS: usize = 16;
@@ -451,7 +455,7 @@ impl<A: RowApplication> Inner<A> {
         let scopes = collect_rows(
             self.conn
                 .query(
-                    "SELECT DISTINCT scope FROM secure_position_ranges WHERE author=? AND kind<2",
+                    TABLES_WITH_HEADERS_OF_AUTHOR,
                     bindings(vec![writer_value(author)]),
                 )
                 .await?,

@@ -39,8 +39,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         match self.verify_frame(frame, time) {
             Err(Error::Rejected(_) | Error::Protocol(_))
-                if self.frame_reach(frame)? != tips::FrameReach::Unfollowed
-                    && self.applied_before(frame.operation_ref()?.hash).await? =>
+                if self.applied_before(frame.operation_ref()?.hash).await? =>
             {
                 self.historical_frame_authority(frame)
             }

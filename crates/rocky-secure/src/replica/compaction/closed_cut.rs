@@ -184,13 +184,22 @@ impl<A: RowApplication> Inner<A> {
         let graph = self.graph_for(seal.statement.scope)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let scope = self.scope_of_id(id).await?;
+        let mut refused = Vec::new();
+        for kept in self.kept_revoked_heads_of(scope).await? {
+            refused.push(kept.header);
+        }
+        let rejected = "SELECT header FROM secure_operations WHERE scope=? AND status='rejected'";
+        for row in collect_rows(self.conn.query(rejected, [encode(&scope)?]).await?).await? {
+            let [SqlValue::Blob(header)] = row.as_slice() else {
+                return Err(Error::Corrupt("rejected header".into()));
+            };
+            refused.push(decode(header)?);
+        }
         let mut left_out = HashMap::new();
-        for head in self.kept_revoked_heads().await? {
-            let header = head.verify()?;
+        for header in refused {
             let written = author_mark(&header)?;
-            if header.extensions.scope == scope
-                && !Self::sealed_frame_path(graph, header.extensions.tip, seal)?
-                    .admits(written.author, written.sequence)?
+            if !Self::sealed_frame_path(graph, header.extensions.tip, seal)?
+                .admits(written.author, written.sequence)?
             {
                 let standing = Standing::left_out(written, &abandoned);
                 left_out.insert(header.hash(), SuffixFrame::alone(standing));

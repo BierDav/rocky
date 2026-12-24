@@ -17,16 +17,6 @@ impl World {
     fn linked_by(&self, person: &PrivateKey, node: &PrivateKey) -> CredentialChain {
         self.devices.lineage.certified(3, person, node)
     }
-    async fn finalized_writes(&self, device: usize) -> Vec<Vec<SqlValue>> {
-        let inner = self
-            .replica(device)
-            .inner
-            .lock(crate::replica::Class::Background)
-            .await;
-        let sealed = "SELECT hash FROM secure_replayed WHERE sealed=1 ORDER BY hash";
-        let found = inner.conn.query(sealed, ()).await.unwrap();
-        crate::storage::collect_rows(found).await.unwrap()
-    }
     async fn arrives_again(&mut self, written: usize) {
         self.given.retain(|(_, index)| *index != written);
         self.settle(&[]).await;
@@ -96,15 +86,6 @@ impl World {
     }
     fn sequence(&self, written: usize) -> u64 {
         sequence_of(&self.frames[written].frame)
-    }
-    async fn nothing_is_held_back(&self) {
-        let writer = self.devices.keys[WRITER].public_key().to_hex();
-        for device in READERS {
-            let held = format!(
-                "SELECT COUNT(*) FROM secure_replayed WHERE sealed=0 AND author<>x'{writer}'"
-            );
-            assert_eq!(scalar(self.replica(device), &held).await, 0, "{device}");
-        }
     }
     async fn everyone_reads(&self, key: &str, value: &str) {
         let rows = self.everyone_reads_the_same().await;

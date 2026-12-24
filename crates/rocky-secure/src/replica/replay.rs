@@ -1336,7 +1336,7 @@ impl<A: RowApplication> Inner<A> {
                 }
                 let sealed = redo.order.0 < era;
                 for member in &mut redo.members {
-                    member.admitted = sealed;
+                    member.admitted |= sealed;
                 }
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));

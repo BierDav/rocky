@@ -159,6 +159,11 @@ pub struct RangePage {
     pub frontier: ScopeFrontier,
     pub voids: Vec<SignedVoid>,
 }
+impl RangePage {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty() && self.voids.is_empty()
+    }
+}
 
 impl<A: RowApplication> Inner<A> {
     pub(crate) async fn role(&self) -> Result<RoleConfig, Error> {
@@ -412,6 +417,19 @@ impl<A: RowApplication> Inner<A> {
         }
         let grants = self.verify_chain_scopes(credentials, peer, now()?, &scopes)?;
         self.store_frontiers(peer, &grants, frontiers).await
+    }
+    fn scopes_held_whole(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        scopes: &[ResourceScope],
+    ) -> Result<Vec<ResourceScope>, Error> {
+        let grants = self.verify_chain_scopes(credentials, peer, now()?, scopes)?;
+        Ok(scopes
+            .iter()
+            .copied()
+            .filter(|scope| holds_whole(&grants, *scope))
+            .collect())
     }
     async fn store_frontiers(
         &mut self,
@@ -1038,6 +1056,41 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn recorded_frontier(
+        &self,
+        peer: PublicKey,
+        scope: ResourceScope,
+    ) -> Result<Option<ScopeFrontier>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut logs = Vec::new();
+        for record in collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT author,held,applied FROM secure_peer_frontiers WHERE peer=? AND scope=? ORDER BY author",
+                    bindings(vec![
+                        SqlValue::Blob(PeerId::of(peer).as_bytes().to_vec()),
+                        SqlValue::Blob(encode(&scope)?),
+                    ]),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(author), SqlValue::Integer(held), SqlValue::Integer(applied)] =
+                record.as_slice()
+            else {
+                return Err(Error::Corrupt("peer frontier".into()));
+            };
+            logs.push(FrontierLog {
+                author: PublicKey::try_from(author.as_slice())
+                    .map_err(|_| Error::Corrupt("peer frontier author".into()))?,
+                held: *held as u64,
+                applied: *applied as u64,
+            });
+        }
+        Ok((!logs.is_empty()).then_some(ScopeFrontier { scope, logs }))
+    }
     pub(crate) async fn exchange_frontiers(
         &self,
         peer: PublicKey,
@@ -1093,15 +1146,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
         scopes: &[ResourceScope],
     ) -> Result<Vec<ResourceScope>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        if inner.peer_tip(peer) != Some(inner.workspace.tip) {
-            return Ok(Vec::new());
+        match inner.same_tip_peer(peer) {
+            Ok(()) => inner.scopes_held_whole(peer, credentials, scopes),
+            Err(_) => Ok(Vec::new()),
         }
-        let grants = inner.verify_chain_scopes(credentials, peer, now()?, scopes)?;
-        Ok(scopes
-            .iter()
-            .copied()
-            .filter(|scope| holds_whole(&grants, *scope))
-            .collect())
+    }
+    pub(crate) async fn peer_holds_on_the_same_tip(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        scopes: &[ResourceScope],
+    ) -> Result<Vec<ResourceScope>, Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .scopes_held_whole(peer, credentials, scopes)
     }
 }
 

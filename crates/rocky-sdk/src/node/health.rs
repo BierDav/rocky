@@ -8,7 +8,7 @@ const MAX_DEVICES: usize = 256;
 pub(super) const REFRESH: Duration = Duration::from_secs(60);
 const MAX_ITEMS: usize = 32;
 const SETTLE: Duration = Duration::from_secs(1);
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 
 #[derive(Default)]
 pub(super) struct AdminWatch {
@@ -64,15 +64,8 @@ impl AdminWatch {
 #[serde(deny_unknown_fields)]
 struct Wire {
     version: u32,
-    message: HealthMessage,
-}
-#[derive(Serialize, Deserialize)]
-enum HealthMessage {
-    Collector,
-    Report {
-        report: Box<SignedReport>,
-        received: Option<u64>,
-    },
+    report: SignedReport,
+    received: Option<u64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -533,17 +526,11 @@ impl Node {
         peer: PublicKey,
         writer: Writer,
         direction: bool,
-        mut collector: watch::Receiver<bool>,
+        first_report_after: Duration,
     ) {
-        let send = |message| self.send_health(&writer, direction, message);
-        if self.collects().await
-            && let Err(error) = send(HealthMessage::Collector).await
-        {
-            self.reported(Err(&error));
-            return;
-        }
-        if collector.wait_for(|collects| *collects).await.is_err() {
-            return;
+        let send = |report, received| self.send_health(&writer, direction, report, received);
+        if !first_report_after.is_zero() {
+            rocky_platform::time::sleep(first_report_after).await;
         }
         let mut observations = self.observations.subscribe();
         let mut revisions = self.replica.observe_revision();
@@ -562,11 +549,7 @@ impl Node {
             let result = async {
                 let report = self.health_report().await?;
                 if due || last.as_ref().map(content) != Some(content(&report)) {
-                    send(HealthMessage::Report {
-                        report: Box::new(self.sign_report(&report).await?),
-                        received: None,
-                    })
-                    .await?;
+                    send(self.sign_report(&report).await?, None).await?;
                     last = Some(report);
                 }
                 if collects {
@@ -574,11 +557,7 @@ impl Node {
                     for (node, report, received) in
                         self.forwards(peer, due.then_some(time), &forwarded)
                     {
-                        send(HealthMessage::Report {
-                            report: Box::new(report),
-                            received: Some(received),
-                        })
-                        .await?;
+                        send(report, Some(received)).await?;
                         forwarded.insert(node, received);
                     }
                 }
@@ -671,11 +650,13 @@ impl Node {
         &self,
         writer: &Writer,
         direction: bool,
-        message: HealthMessage,
+        report: SignedReport,
+        received: Option<u64>,
     ) -> Result<(), Failure> {
         let bytes = rocky_credentials::encode(&Wire {
             version: VERSION,
-            message,
+            report,
+            received,
         })?;
         if bytes.len() > HEALTH_BYTES {
             return Err("the health message exceeds its bound".into());
@@ -687,53 +668,55 @@ impl Node {
     pub(super) async fn final_report(&self, writer: &Writer, direction: bool) {
         let result = async {
             let report = self.sign_report(&self.health_report().await?).await?;
-            self.send_health(
-                writer,
-                direction,
-                HealthMessage::Report {
-                    report: Box::new(report),
-                    received: None,
-                },
-            )
-            .await
+            self.send_health(writer, direction, report, None).await
         }
         .await;
         self.reported(result.as_ref().map(drop));
     }
+    pub(super) async fn hears_collector(&self, peer: PublicKey, chain: &CredentialChain) -> bool {
+        let settings = self.settings.lock().await.clone();
+        let proved = self
+            .proves_collector(&settings, peer, chain)
+            .and_then(|proved| Ok(proved.then_some(self.status_time()?)));
+        match proved {
+            Ok(Some(time)) => {
+                self.hear_admin(&peer, time);
+                true
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    peer = label(&peer),
+                    "a peer that is no admin node asked for reports"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::debug!(peer = label(&peer), %error, "a peer's admin rights did not verify");
+                false
+            }
+        }
+    }
     pub(super) async fn receive_health(
         &self,
         peer: PublicKey,
-        chain: &CredentialChain,
-        collector: &watch::Sender<bool>,
+        peer_collects: bool,
         bytes: Vec<u8>,
     ) {
-        if let Err(error) = self.absorb_health(peer, chain, collector, &bytes).await {
+        if let Err(error) = self.absorb_health(peer, peer_collects, &bytes).await {
             tracing::debug!(peer = label(&peer), %error, "a health message was refused");
         }
     }
     async fn absorb_health(
         &self,
         peer: PublicKey,
-        chain: &CredentialChain,
-        collector: &watch::Sender<bool>,
+        peer_collects: bool,
         bytes: &[u8],
     ) -> Result<(), Failure> {
         let wire: Wire = rocky_credentials::decode_bounded(bytes, HEALTH_BYTES)?;
         if wire.version != VERSION {
             return Err("unsupported health message version".into());
         }
-        let (signed, received) = match wire.message {
-            HealthMessage::Collector => {
-                let settings = self.settings.lock().await.clone();
-                if !self.proves_collector(&settings, peer, chain)? {
-                    return Err("the peer is no admin node".into());
-                }
-                self.hear_admin(&peer, self.status_time()?);
-                collector.send_replace(true);
-                return Ok(());
-            }
-            HealthMessage::Report { report, received } => (*report, received),
-        };
+        let (signed, received) = (wire.report, wire.received);
         #[cfg(test)]
         self.reports_received.fetch_add(1, Ordering::Relaxed);
         if !self.collects().await {
@@ -746,7 +729,7 @@ impl Node {
         let (received, via) = match received {
             None if signed.node == peer => (time, None),
             None => return Err("a device reports only its own health".into()),
-            Some(_) if !*collector.borrow() => {
+            Some(_) if !peer_collects => {
                 return Err("only an admin node forwards reports".into());
             }
             Some(at) => (at.min(time), Some(peer)),

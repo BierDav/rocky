@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::link::Link;
+use crate::network::link::{Greeting, Link};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 async fn create(replica: &EncryptedReplica<TypedRows>, both: &[ResourceScope], rows: usize) {
@@ -75,35 +75,32 @@ async fn pull_once(
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let (stream, _) = listener.accept().await.unwrap();
                     stream.set_nodelay(true).unwrap();
-                    let mut link =
+                    let admitted =
                         Link::open(stream, &source, source_node, source_credentials, None)
                             .await
                             .unwrap();
-                    link.ready(false).await.unwrap();
+                    let (link, _) = admitted.ready(&source, &Greeting::default()).await.unwrap();
                     let (served, mut incoming) = tokio::sync::mpsc::channel(1);
                     let driven = rocky_platform::task::spawn(link.drive(served));
                     let mut session = incoming.recv().await.unwrap();
                     session.serve(&source).await.unwrap();
+                    let _client_may_leave_before_it_reads_our_end = driven.await.unwrap();
                     session.close().await.unwrap();
-                    driven
-                        .await
-                        .unwrap()
-                        .expect("the client ends the link once its channel closed");
                 })
         })
     };
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
     stream.set_nodelay(true).unwrap();
-    let mut link = Link::open(
+    let admitted = Link::open(
         stream,
         target,
         target_node,
         target_credentials,
-        Some(source_node_key(source).await),
+        Some(PeerId::of(source_node_key(source).await)),
     )
     .await
     .unwrap();
-    link.ready(false).await.unwrap();
+    let (link, _) = admitted.ready(target, &Greeting::default()).await.unwrap();
     let handle = link.channels.handle.clone();
     let driven = rocky_platform::task::spawn(link.drive(tokio::sync::mpsc::channel(1).0));
     let mut session = handle.open().await.unwrap();

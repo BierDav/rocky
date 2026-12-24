@@ -60,6 +60,9 @@ impl Retry {
         self.deadline = None;
         self.epoch_millis = None;
     }
+    pub fn failing(&self) -> bool {
+        self.failures > 0
+    }
     pub fn ready(&self) -> bool {
         self.deadline
             .is_none_or(|deadline| deadline <= Instant::now())
@@ -98,7 +101,7 @@ mod tests {
             assert_ne!(a.deadline, b.deadline);
             assert_eq!(a.deadline, replay.deadline);
             tokio::time::advance(delay).await;
-            assert!(a.ready());
+            assert!(a.ready() && a.failing(), "a pause that ended is no success");
         }
         a.survived(Duration::from_secs(59));
         assert_eq!(a.failures, 8);
@@ -108,6 +111,7 @@ mod tests {
         assert_eq!(a.failures, 8);
         a.survived(Duration::from_secs(60));
         assert_eq!(a.failures, 0);
+        assert!(!a.failing());
         assert!(a.deadline.is_none());
         assert!(
             rocky_platform::time::timeout(Duration::ZERO, a.wait())

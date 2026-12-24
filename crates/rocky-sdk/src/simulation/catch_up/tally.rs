@@ -36,9 +36,8 @@ impl Phase {
     ];
     fn of(family: &str) -> Self {
         match family {
-            "revocations" | "holdings" | "chains" | "link state" | "contacts" | "delivery" => {
-                Self::Admission
-            }
+            "opening" | "revocations" | "holdings" | "chains" | "link state" | "ready"
+            | "contacts" | "delivery" => Self::Admission,
             "tips" | "placements" => Self::TipGraph,
             "checkpoints" => Self::CheckpointPages,
             "rows" | "frontiers" => Self::Rows,
@@ -363,7 +362,7 @@ where
                         state.tallied.exchanges.links_refused += u64::from(fields.failed());
                     }
                     let counts = state.tallied.phases.entry(Phase::Admission).or_default();
-                    counts.round_trips += 1;
+                    counts.round_trips += u64::from(fields.flag("dialing"));
                     counts.simulated += simulated;
                     *state.walls.phases.entry(Phase::Admission).or_default() += wall;
                     if fields.failed() {

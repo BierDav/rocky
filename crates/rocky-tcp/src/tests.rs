@@ -1,7 +1,7 @@
 use super::*;
 use rocky_core::{AppId, DomainId, MeshId};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
@@ -50,6 +50,34 @@ async fn a_request_reaches_the_listening_scope_and_returns_its_answer() -> Resul
     let reply = caller.request(&[address], scope(1), b"ping").await?;
     assert_eq!(reply, b"gnip");
     answer.await??;
+    server.close().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_may_take_longer_than_being_accepted() -> Result<(), Failure> {
+    let (server, port, _) = served().await?;
+    port.listen(Some(scope(1)), true)?;
+    let (dialed, inbound) = tokio::io::duplex(1 << 16);
+    let admitting = tokio::spawn(platform::admit(server.0.clone(), inbound));
+    let answering = tokio::spawn(async move {
+        let Some(Incoming::Request(request)) = port.accept().await else {
+            return Err("expected a request".into());
+        };
+        tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
+        request.respond(b"at last".to_vec()).await
+    });
+    let hello = opening::framed(&Hello {
+        version: VERSION,
+        protocol: Wire::Rpc,
+        scope: Some(scope(1)),
+    })?;
+    let mut caller = Opening::dialed(Stream::new(dialed), hello);
+    framing::write(&mut caller, b"slow").await?;
+    assert_eq!(framing::read(&mut caller).await?, b"at last");
+    framing::close(&mut caller).await?;
+    answering.await??;
+    admitting.await??;
     server.close().await;
     Ok(())
 }
@@ -402,17 +430,19 @@ mod websocket {
             })?,
         )
         .await?;
-        let reply: Accepted = rocky_credentials::decode_bounded(
-            &framing::read_bounded(&mut client, MAX_HEADER).await?,
-            MAX_HEADER,
-        )?;
-        assert_eq!(reply.result, Ok(()));
         admitted.await??;
         let Some(Incoming::Stream(Protocol::Link, mut inbound)) = port.accept().await else {
             return Err("expected a link stream".into());
         };
         framing::write(&mut client, b"over the proxy").await?;
         assert_eq!(framing::read(&mut inbound).await?, b"over the proxy");
+        framing::write(&mut inbound, b"and back").await?;
+        let reply: Accepted = rocky_credentials::decode_bounded(
+            &framing::read_bounded(&mut client, MAX_HEADER).await?,
+            MAX_HEADER,
+        )?;
+        assert_eq!(reply.result, Ok(()));
+        assert_eq!(framing::read(&mut client).await?, b"and back");
         attachment.close().await;
         Ok(())
     }
@@ -913,16 +943,16 @@ mod websocket {
             })?,
         )
         .await?;
-        let reply: Accepted = rocky_credentials::decode_bounded(
-            &framing::read_bounded(&mut client, MAX_HEADER).await?,
-            MAX_HEADER,
-        )?;
-        assert_eq!(reply.result, Ok(()));
         admitted.await??;
         let Some(Incoming::Stream(Protocol::Link, inbound)) = port.accept().await else {
             return Err("expected a link stream".into());
         };
         drop(inbound);
+        let reply: Accepted = rocky_credentials::decode_bounded(
+            &framing::read_bounded(&mut client, MAX_HEADER).await?,
+            MAX_HEADER,
+        )?;
+        assert_eq!(reply.result, Ok(()));
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.map_err(|error| {
             format!("a dropped link stream closes with a handshake instead of a reset: {error}")
@@ -939,7 +969,8 @@ mod websocket {
         let port = server.transport();
         port.listen(Some(scope(1)), true)?;
         let route = serve_wss(&server, &ca).await?;
-        let session = trusting(&ca).await?.session(&[route], scope(1)).await?;
+        let mut session = trusting(&ca).await?.session(&[route], scope(1)).await?;
+        session.flush().await?;
         let Some(Incoming::Stream(Protocol::Link, mut inbound)) = port.accept().await else {
             return Err("expected a link stream".into());
         };

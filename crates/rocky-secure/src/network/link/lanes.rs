@@ -65,7 +65,8 @@ impl Link {
             return Err(denied("link lanes already attached"));
         };
         for (index, stream) in lanes.into_iter().enumerate() {
-            let (read, write) = tokio::io::split(stream);
+            let (read, write) =
+                tokio::io::split(tokio::io::BufWriter::with_capacity(IO_CHUNK, stream));
             let binding = lane_binding(reader.signing, index + 1)?;
             reads.push(FrameReader {
                 stream: read,
@@ -133,7 +134,13 @@ impl Link {
             let sent = writer.sequence;
             let task = rocky_platform::task::spawn(async move {
                 while let Some(frame) = outgoing.recv().await {
-                    writer.send(frame).await?;
+                    let mut written = writer.write(frame).await?;
+                    while written < IO_CHUNK
+                        && let Ok(frame) = outgoing.try_recv()
+                    {
+                        written += writer.write(frame).await?;
+                    }
+                    writer.flush().await?;
                 }
                 writer.finish().await
             });
@@ -189,9 +196,15 @@ impl Reader {
             reader.received[index] = reader.received[index]
                 .checked_add(1)
                 .ok_or_else(|| denied("link sequence exhausted"))?;
+            let ends_after_everything_sent_before = matches!(
+                frame.message,
+                Message::Reconcile { .. }
+                    | Message::Close {
+                        reason: CloseReason::Detached
+                    }
+            );
             if !frame.through.is_empty()
-                || (!reader.pending.is_empty()
-                    && matches!(frame.message, Message::Reconcile { .. }))
+                || (!reader.pending.is_empty() && ends_after_everything_sent_before)
             {
                 if reader.pending.len() >= 4 {
                     return Err(denied("link barrier quota"));
@@ -209,10 +222,20 @@ impl Writer {
             sink: WriteSink::Direct(Box::new(writer)),
         }
     }
-    pub async fn send(&mut self, mut frame: Frame) -> Result<(), Error> {
+    pub async fn send(&mut self, frame: Frame) -> Result<(), Error> {
+        self.write(frame).await?;
+        self.flush().await
+    }
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        match &mut self.sink {
+            WriteSink::Direct(writer) => writer.flush().await,
+            WriteSink::Lanes(_) => Ok(()),
+        }
+    }
+    pub(super) async fn write(&mut self, mut frame: Frame) -> Result<usize, Error> {
         frame.validate()?;
         let writers = match &mut self.sink {
-            WriteSink::Direct(writer) => return writer.send(frame).await,
+            WriteSink::Direct(writer) => return writer.write(frame).await,
             WriteSink::Lanes(writers) => writers,
         };
         if matches!(frame.message, Message::Reconcile { started: false, .. }) {
@@ -229,7 +252,7 @@ impl Writer {
             .sent
             .checked_add(1)
             .ok_or_else(|| denied("link sequence exhausted"))?;
-        Ok(())
+        Ok(IO_CHUNK)
     }
     pub async fn finish(&mut self) -> Result<(), Error> {
         match &mut self.sink {
@@ -256,7 +279,8 @@ impl Writer {
 mod tests {
     use super::*;
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-    async fn a_final_marker_waits_for_its_request_lanes_but_signals_pass() {
+    async fn a_final_marker_and_an_orderly_close_wait_for_the_request_lanes_but_other_closes_pass()
+    {
         let (send, incoming) = tokio::sync::mpsc::channel(8);
         let mut reader = Reader {
             source: ReadSource::Lanes(LaneReader {
@@ -278,15 +302,15 @@ mod tests {
         done.through = vec![0, 1, 0, 0, 0];
         send.send(Ok((2, None))).await.unwrap();
         send.send(Ok((0, Some(done)))).await.unwrap();
-        send.send(Ok((
-            0,
-            Some(Frame::new(false, Message::Ready { persistent: true })),
-        )))
-        .await
-        .unwrap();
+        for reason in [CloseReason::Detached, CloseReason::Authority] {
+            let close = Frame::new(false, Message::Close { reason });
+            send.send(Ok((0, Some(close)))).await.unwrap();
+        }
         assert!(matches!(
             reader.receive().await.unwrap().message,
-            Message::Ready { .. }
+            Message::Close {
+                reason: CloseReason::Authority
+            }
         ));
         let data = Frame {
             channel: 2,
@@ -302,6 +326,12 @@ mod tests {
         assert!(matches!(
             reader.receive().await.unwrap().message,
             Message::Reconcile { started: false, .. }
+        ));
+        assert!(matches!(
+            reader.receive().await.unwrap().message,
+            Message::Close {
+                reason: CloseReason::Detached
+            }
         ));
     }
 }

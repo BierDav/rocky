@@ -1103,6 +1103,7 @@ mod regressions {
                 Sync(0),
                 Invite(0, 3),
                 Sever(1, 0),
+                Sever(1, 3),
                 Change(
                     2,
                     Change::Board {

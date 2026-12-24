@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(super) enum Incoming {
     Request(Box<NativeSession>),
     Signal(Frame),
+    Closed(CloseReason),
 }
 struct ChannelOwner(link::channels::Handle);
 impl Drop for ChannelOwner {
@@ -91,7 +92,7 @@ impl Io {
                             frame = outgoing.recv() => {
                                 let Some(frame) = frame else { return Ok(()) };
                                 if expires <= now()? { return Err("link credentials expired".into()); }
-                                handle.write(&mut writer, frame, &outgoing).await?;
+                                handle.write(&mut writer, frame, &mut outgoing).await?;
                             }
                         }
                     }
@@ -113,10 +114,19 @@ impl Io {
                         writer.finish().await
                     })
                     .await;
-                    Err("link cancelled".into())
+                    let _ = errors.send(Ok(Incoming::Closed(reason))).await;
+                    return;
                 }
             };
             if let Err(error) = result {
+                let writes_still_queued_fail_at_once = (sending, outgoing);
+                drop(writes_still_queued_fail_at_once);
+                let reader_delivers_the_close_of_a_peer_that_hung_up = errors.closed();
+                let _ = rocky_platform::time::timeout(
+                    liveness::CLOSE,
+                    reader_delivers_the_close_of_a_peer_that_hung_up,
+                )
+                .await;
                 let _ = errors.send(Err(error)).await;
             }
         });

@@ -252,6 +252,32 @@ impl std::fmt::Display for ScopeRefusal {
 }
 impl std::error::Error for ScopeRefusal {}
 
+#[derive(Debug)]
+pub struct NotAccepted(pub Failure);
+impl NotAccepted {
+    pub fn cause(error: std::io::Error) -> Result<Failure, std::io::Error> {
+        if !error.get_ref().is_some_and(|inner| inner.is::<Self>()) {
+            return Err(error);
+        }
+        let kind = error.kind();
+        match error.into_inner().map(|inner| inner.downcast::<Self>()) {
+            Some(Ok(refused)) => Ok(refused.0),
+            Some(Err(inner)) => Err(std::io::Error::new(kind, inner)),
+            None => Err(kind.into()),
+        }
+    }
+}
+impl std::fmt::Display for NotAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the dialed endpoint did not accept: {}", self.0)
+    }
+}
+impl std::error::Error for NotAccepted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 pub mod framing;
 
 #[cfg(test)]

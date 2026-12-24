@@ -122,7 +122,19 @@ impl Node {
             control_generation,
             self.selected_repair(peer).is_some(),
         );
+        let just_admitted = service.live.take_admission(
+            peer,
+            control_link,
+            self.passes_started.load(Ordering::SeqCst),
+        );
+        let renew_from = renew_from.map(|digest| {
+            just_admitted
+                .as_ref()
+                .and_then(|admission| admission.revocations_before)
+                .unwrap_or(digest)
+        });
         let upstream = Upstream {
+            just_admitted,
             observations: &self.observations,
             link,
             peer,

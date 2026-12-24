@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod distance;
 #[cfg(any(test, feature = "test-support"))]
 mod faults;
 use super::{
@@ -85,6 +87,8 @@ pub struct Hub {
     peer_dials: Mutex<HashMap<String, usize>>,
     protocol_dials: Mutex<HashMap<(String, String, Protocol), usize>>,
     link_messages: Mutex<HashMap<String, usize>>,
+    #[cfg(test)]
+    distances: Mutex<HashMap<[String; 2], std::time::Duration>>,
     links: Mutex<Vec<OpenPipe>>,
     dial_events: tokio::sync::watch::Sender<()>,
     written: tokio::sync::watch::Sender<usize>,
@@ -139,6 +143,8 @@ impl Default for Hub {
             peer_dials: Mutex::default(),
             protocol_dials: Mutex::default(),
             link_messages: Mutex::default(),
+            #[cfg(test)]
+            distances: Mutex::default(),
             links: Mutex::default(),
             dial_events: tokio::sync::watch::channel(()).0,
             written: tokio::sync::watch::channel(0).0,
@@ -184,6 +190,13 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(pair(a, b), faults);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_distance(&self, a: &str, b: &str, one_way: std::time::Duration) {
+        self.distances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pair(a, b), one_way);
     }
     /// Takes the link between two nodes down or back up; taking it down severs open streams.
     #[cfg(any(test, feature = "test-support"))]
@@ -911,6 +924,17 @@ impl Transport for Node {
                 None
             };
             let (near, far) = tokio::io::duplex(self.hub.capacity.load(Ordering::SeqCst).max(1));
+            #[cfg(test)]
+            let far = match self
+                .hub
+                .distances
+                .lock()
+                .map_err(|_| "hub poisoned")?
+                .get(&pair(&self.name, address))
+            {
+                Some(one_way) => distance::across(far, *one_way),
+                None => far,
+            };
             let taps = self.hub.taps([&self.name, address]);
             *self
                 .hub

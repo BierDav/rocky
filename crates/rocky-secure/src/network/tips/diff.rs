@@ -1,7 +1,7 @@
 use super::*;
 
 impl NativeSession {
-    pub(super) async fn reconcile_graph<A: RowApplication>(
+    pub(in crate::network) async fn reconcile_graph<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         handshake: Option<bool>,

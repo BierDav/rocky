@@ -2,27 +2,68 @@ use super::*;
 use std::collections::VecDeque;
 
 pub(super) const CLOSE: Duration = Duration::from_millis(100);
+const FINISH_RECEIVED: Duration = Duration::from_secs(2);
+const REPORT_BEFORE_THE_END_AFTER: Duration = Duration::from_secs(5);
+pub(super) struct Signals {
+    pub closing: watch::Sender<Option<CloseReason>>,
+    pub released: watch::Receiver<bool>,
+    pub changed: watch::Sender<Option<ChangeHint>>,
+    pub authority: watch::Receiver<u64>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HealthReports {
+    Unwanted,
+    AtTheEnd,
+    AtOnce,
+}
+impl HealthReports {
+    fn wanted(self) -> bool {
+        self != Self::Unwanted
+    }
+    fn first_after(self) -> Option<Duration> {
+        match self {
+            Self::Unwanted => None,
+            Self::AtTheEnd => Some(REPORT_BEFORE_THE_END_AFTER),
+            Self::AtOnce => Some(Duration::ZERO),
+        }
+    }
+}
 enum Exit {
     Finished(Result<CloseReason, Failure>),
     Close(CloseReason),
 }
 impl Node {
+    async fn report_before_closing(
+        &self,
+        reports: HealthReports,
+        writer: &io::Writer,
+        direction: bool,
+        sent: &std::cell::Cell<bool>,
+    ) {
+        if reports.wanted() && !sent.replace(true) {
+            let _ =
+                rocky_platform::time::timeout(CLOSE, self.final_report(writer, direction)).await;
+        }
+    }
     pub(super) async fn run_link(
         &self,
         service: &Link,
         opened: link::Link,
-        closing: watch::Sender<Option<CloseReason>>,
-        mut released: watch::Receiver<bool>,
-        changed: watch::Sender<Option<ChangeHint>>,
-        mut authority: watch::Receiver<u64>,
+        signals: Signals,
+        reports: HealthReports,
     ) -> Result<CloseReason, Failure> {
+        let Signals {
+            closing,
+            mut released,
+            changed,
+            mut authority,
+        } = signals;
         let peer = opened.peer;
         let channels = opened.channels.handle.clone();
         let mut close = closing.subscribe();
         let direction = opened.direction;
         let expires = opened.expires;
         let offered = opened.offered.clone();
-        let chain = opened.credentials.clone();
         let mut io = io::Io::start(
             opened,
             Some(io::Cancellation {
@@ -34,7 +75,7 @@ impl Node {
         let mut stage = service.stage.subscribe();
         let mut changes = changed.subscribe();
         let writer = io.writer();
-        let peer_collects_health = watch::channel(false).0;
+        let last_report_sent = std::cell::Cell::new(false);
         let exit = {
             let receive = async {
                 let mut requests = futures_util::stream::FuturesUnordered::<
@@ -117,6 +158,7 @@ impl Node {
                             continue;
                         }
                         io::Incoming::Signal(frame) => frame,
+                        io::Incoming::Closed(reason) => return Ok(reason),
                     };
                     match frame.message {
                         Message::Changed {
@@ -146,9 +188,8 @@ impl Node {
                                 tracing::debug!("a health message was dropped: the link is busy");
                                 continue;
                             }
-                            let (chain, collector) = (&chain, &peer_collects_health);
                             requests.push(Box::pin(async move {
-                                self.receive_health(peer, chain, collector, bytes).await;
+                                self.receive_health(peer, reports.wanted(), bytes).await;
                                 Ok(())
                             }));
                         }
@@ -156,6 +197,19 @@ impl Node {
                             reason: CloseReason::Busy,
                         } => return Err("peer closed link".into()),
                         Message::Close { reason } if frame.direction != direction => {
+                            if reason == CloseReason::Detached {
+                                channels.close();
+                                let finish_received = async {
+                                    while let Some(result) = requests.next().await {
+                                        if result.is_err() {
+                                            self.link_pending(peer);
+                                        }
+                                    }
+                                };
+                                let _ =
+                                    rocky_platform::time::timeout(FINISH_RECEIVED, finish_received)
+                                        .await;
+                            }
                             return Ok::<_, Failure>(reason);
                         }
                         _ => return Err("invalid link direction".into()),
@@ -185,14 +239,11 @@ impl Node {
                     }
                 }
             };
-            let health = self.link_health(
-                peer,
-                writer.clone(),
-                direction,
-                peer_collects_health.subscribe(),
-            );
             let health = async {
-                health.await;
+                if let Some(first_after) = reports.first_after() {
+                    self.link_health(peer, writer.clone(), direction, first_after)
+                        .await;
+                }
                 std::future::pending::<()>().await
             };
             let close_once_drained = async {
@@ -200,6 +251,8 @@ impl Node {
                     if let Err(error) = channels.drain().await {
                         tracing::debug!(%error, "a released short link closes before the peer drained it");
                     }
+                    self.report_before_closing(reports, &writer, direction, &last_report_sent)
+                        .await;
                     closing.send_if_modified(|reason| {
                         reason.is_none() && reason.replace(CloseReason::Detached).is_none()
                     });
@@ -235,10 +288,9 @@ impl Node {
                         gate.acquire().await?.forget();
                     }
                 }
-                if *peer_collects_health.borrow() && reason != CloseReason::Authority {
-                    let _ =
-                        rocky_platform::time::timeout(CLOSE, self.final_report(&writer, direction))
-                            .await;
+                if reason != CloseReason::Authority {
+                    self.report_before_closing(reports, &writer, direction, &last_report_sent)
+                        .await;
                 }
                 let _ = rocky_platform::time::timeout(CLOSE, async {
                     io.send(Frame::new(direction, Message::Close { reason }))

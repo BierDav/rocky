@@ -180,6 +180,8 @@ impl Node {
     }
 }
 
+const AN_APPROVAL_WAITS_FOR_ISSUERS: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResolveBy {
     Link,
@@ -217,10 +219,22 @@ impl Node {
                 let _the_pass_renews_and_reports = self.absorb_revocations(Some(&error)).await;
                 Ok(None)
             }
-            Ok(()) => Ok(service
-                .live
-                .peer(id)
-                .map(|peer| live_links::HeldLink::new(service.clone(), peer))),
+            Ok(()) => {
+                let Some(peer) = service.live.peer(id) else {
+                    return Ok(None);
+                };
+                self.settings.lock().await.bind_saved_contact(peer);
+                Ok(Some(live_links::HeldLink::new(service.clone(), peer)))
+            }
+        }
+    }
+    pub(super) async fn resolve_issuers_to_pass_on(&self) {
+        let Some(service) = self.current() else {
+            return;
+        };
+        if self.settings.lock().await.awaits_an_issuer() {
+            let resolving = self.resolve_saved_contacts(&*service.transport, ResolveBy::Request);
+            let _ = rocky_platform::time::timeout(AN_APPROVAL_WAITS_FOR_ISSUERS, resolving).await;
         }
     }
     pub(super) async fn resolve_saved_contacts(

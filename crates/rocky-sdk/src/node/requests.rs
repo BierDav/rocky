@@ -139,6 +139,7 @@ impl Node {
                 let _ = reply.send(Ok(self.link_requests()));
             }
             Request::ApproveLink(node, code, reply) => {
+                self.resolve_issuers_to_pass_on().await;
                 let _ = reply.send(self.approve_link(node, &code));
             }
             Request::Contact(reply) => {

@@ -317,13 +317,38 @@ async fn exposed_keys_that_no_admin_renewed_are_replaced_after_a_restart_too() -
     drop(node);
 
     let node = reload(directory.path(), store).await?;
-    node.replace_keys_still_exposed().await;
+    node.replace_keys_still_exposed(false).await;
     assert_eq!(newest_items_key(&node).await?, 2);
-    node.replace_keys_still_exposed().await;
+    node.replace_keys_still_exposed(false).await;
     assert_eq!(
         newest_items_key(&node).await?,
         2,
         "one replacement is enough"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retrying_sync_replaces_what_no_earlier_sync_could_decide() -> Result<(), Failure> {
+    const RETRY_ONLY: bool = true;
+    let directory = tempfile::tempdir()?;
+    let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
+    learns_a_removal_that_another_admin_may_renew_it_for(&node).await?;
+    node.registry_awaits_key.store(true, Ordering::SeqCst);
+    node.replace_keys_still_exposed(false).await;
+    assert_eq!(newest_items_key(&node).await?, 1, "nobody can tell yet");
+    node.registry_awaits_key.store(false, Ordering::SeqCst);
+    node.replace_keys_still_exposed(RETRY_ONLY).await;
+    assert_eq!(newest_items_key(&node).await?, 2);
+
+    let another = revocation_of(&node, PrivateKey::new().public_key()).await?;
+    node.configure(|settings| settings.learn_revocations(&another).map(drop))
+        .await?;
+    node.replace_keys_still_exposed(RETRY_ONLY).await;
+    assert_eq!(
+        newest_items_key(&node).await?,
+        3,
+        "a revocation learned since then is decided anew, however it arrived"
     );
     Ok(())
 }
@@ -341,7 +366,7 @@ async fn a_key_replacement_that_stops_part_way_is_reported_and_finished_by_the_n
         let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
         learns_a_removal_that_another_admin_may_renew_it_for(&node).await?;
         fault::STOP.with(|at| at.set(Some((stage, 0))));
-        node.replace_keys_still_exposed().await;
+        node.replace_keys_still_exposed(false).await;
         assert!(
             node.settings.lock().await.rotation_unfinished(),
             "{stage:?}"
@@ -354,7 +379,7 @@ async fn a_key_replacement_that_stops_part_way_is_reported_and_finished_by_the_n
         );
         assert!(node.learned.load(Ordering::SeqCst), "{stage:?}");
 
-        node.replace_keys_still_exposed().await;
+        node.replace_keys_still_exposed(true).await;
         assert!(
             !node.settings.lock().await.rotation_unfinished(),
             "{stage:?}"

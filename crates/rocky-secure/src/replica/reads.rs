@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM (SELECT author,min(sequence) AS sequence FROM secure_operations WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
+pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM (SELECT author,min(sequence) AS sequence FROM secure_operations INDEXED BY secure_operations_pending WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn snapshot(&self, scope: ResourceScope) -> Result<SecureSnapshot, Error> {

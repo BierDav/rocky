@@ -1383,7 +1383,24 @@ async fn operations_schema() -> Vec<String> {
 
 const STATUSES: [&str; 4] = ["applied", "pending", "held", "abandoned"];
 
-fn operations_with_history(schema: &[String], per_author: i64) -> rusqlite::Connection {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Statistics {
+    Missing,
+    OfOneOperation,
+    Current,
+}
+
+const EVERY_STATISTICS: [Statistics; 3] = [
+    Statistics::Missing,
+    Statistics::OfOneOperation,
+    Statistics::Current,
+];
+
+fn operations_with_history(
+    schema: &[String],
+    per_author: i64,
+    statistics: Statistics,
+) -> rusqlite::Connection {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
@@ -1392,6 +1409,16 @@ fn operations_with_history(schema: &[String], per_author: i64) -> rusqlite::Conn
     .unwrap();
     for sql in schema {
         db.execute_batch(sql).unwrap();
+    }
+    if statistics == Statistics::OfOneOperation {
+        db.execute_batch(
+            "INSERT INTO secure_operations VALUES(x'00',x'00',x'00',0,x'',x'','pending',x'');
+            INSERT INTO secure_quarantine VALUES(x'00','',1,0,0,0);
+            ANALYZE;
+            DELETE FROM secure_operations;
+            DELETE FROM secure_quarantine",
+        )
+        .unwrap();
     }
     let mut insert = db
         .prepare("INSERT INTO secure_operations VALUES(?,?,?,?,?,x'',?,x'')")
@@ -1428,6 +1455,9 @@ fn operations_with_history(schema: &[String], per_author: i64) -> rusqlite::Conn
         }
     }
     drop(insert);
+    if statistics == Statistics::Current {
+        db.execute_batch("ANALYZE").unwrap();
+    }
     db
 }
 
@@ -1456,34 +1486,33 @@ async fn per_author_head_queries_match_a_full_scan_and_cost_the_same_at_any_hist
     ];
     let mut steps = Vec::new();
     for per_author in [4, 40, 400] {
-        let db = operations_with_history(&schema, per_author);
-        for analyzed in [false, true] {
-            if analyzed {
-                db.execute_batch("ANALYZE").unwrap();
-            }
+        for statistics in EVERY_STATISTICS {
+            let db = operations_with_history(&schema, per_author, statistics);
             for (query, scanned) in queries {
                 for scope in [1, 2, 3] {
                     let (found, cost) = heads(&db, query, scope);
                     assert_eq!(
                         found,
                         heads(&db, scanned, scope).0,
-                        "{query} at {per_author} operations per author, analyzed {analyzed}"
+                        "{query} at {per_author} operations per author, statistics {statistics:?}"
                     );
                     if per_author > 4 && scope == 1 {
-                        steps.push((query, analyzed, per_author, cost));
+                        steps.push((query, statistics, per_author, cost));
                     }
                 }
             }
         }
     }
-    for (query, analyzed, per_author, cost) in &steps {
+    for (query, statistics, per_author, cost) in &steps {
         let (.., shorter) = steps
             .iter()
-            .find(|(other, again, length, _)| other == query && again == analyzed && *length == 40)
+            .find(|(other, again, length, _)| {
+                other == query && again == statistics && *length == 40
+            })
             .unwrap();
         assert!(
             *cost <= shorter + 64,
-            "{query} costs {cost} VM steps at {per_author} operations per author against {shorter} at 40 (analyzed {analyzed}): it reads the history, not one head per author"
+            "{query} costs {cost} VM steps at {per_author} operations per author against {shorter} at 40 (statistics {statistics:?}): it reads the history, not one head per author"
         );
     }
 }

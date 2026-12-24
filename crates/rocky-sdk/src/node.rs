@@ -1419,17 +1419,29 @@ impl Node {
         self.wake_sync();
         Ok(true)
     }
-    async fn replace_exposed_keys_no_admin_renewed(&self) -> Result<(), Failure> {
-        let awaits_renewal = self.learned.load(Ordering::SeqCst);
-        if awaits_renewal && self.rotate_exposed_keys().await? {
-            Box::pin(self.complete_revocation()).await?;
-            self.wake_sync();
+    async fn replace_keys_still_exposed(&self) {
+        let replaced = async {
+            if self.rotate_exposed_keys().await? {
+                Box::pin(self.complete_revocation()).await?;
+                self.learned.store(false, Ordering::SeqCst);
+                self.wake_sync();
+            }
+            Ok::<_, Failure>(())
+        };
+        if let Err(error) = replaced.await {
+            self.activity
+                .record_changed(crate::activity::ActivityKind::KeyReplacementFailed {
+                    error: error.to_string(),
+                });
         }
-        Ok(())
     }
     async fn rotate_exposed_keys(&self) -> Result<bool, Failure> {
         let known = self.settings_snapshot().await;
-        if self.revocation_notice.revoked(&known).await?.is_some() {
+        let nobody_was_revoked = known.revocations.statements().next().is_none();
+        if !known.issuer()
+            || (nobody_was_revoked && !known.rotation_unfinished())
+            || self.revocation_notice.revoked(&known).await?.is_some()
+        {
             return Ok(false);
         }
         let Some(registry) = self.readable_registry(&known).await? else {
@@ -1437,7 +1449,7 @@ impl Node {
         };
         let mut settings = self.settings.lock().await;
         let mut draft = settings.clone();
-        if !draft.begin_exposure_rotation(&registry)? {
+        if !draft.rotation_unfinished() && !draft.begin_exposure_rotation(&registry)? {
             return Ok(false);
         }
         settings.commit(draft, &self.replica).await?;
@@ -1870,23 +1882,17 @@ impl Node {
         let held = self.replica.revocations().await;
         let revoking = outcome.and_then(revoked_by);
         let mut settings = self.settings.lock().await;
-        let resumes = registry.is_some()
-            && settings
-                .authority
-                .as_ref()
-                .is_some_and(|authority| authority.rotation.is_some());
+        let resumes = registry.is_some() && settings.rotation_unfinished();
         if !settings.lacks(&held)? && revoking.is_none() && !resumes {
             return Ok(());
         }
         let mut draft = settings.clone();
         if draft.lacks(&held)? {
-            let added = draft.learn_revocations(&held)?;
-            if !added.is_empty() {
-                draft.forget_revoked();
-                draft.drop_revoked_deliveries();
+            let learned = draft.absorb_revocations(&held)?;
+            if learned {
                 self.learned.store(true, Ordering::SeqCst);
             }
-            if !draft.issuer() && !added.is_empty() {
+            if learned && !draft.issuer() {
                 self.bootstrap_intent.request_checkpoint_import().await?;
             }
         }
@@ -2341,8 +2347,8 @@ impl Node {
                     return Err(Box::new(crate::enrollment::Revoked(statement)));
                 }
                 let mut draft = current.clone();
-                let added = draft.learn_revocations(&request.revocations)?;
-                if !added.is_empty() {
+                if draft.absorb_revocations(&request.revocations)? {
+                    self.wake_sync();
                     current.commit(draft, &self.replica).await?;
                     self.apply(&mut current, Vec::new()).await?;
                     self.hold_keys(&current, &current.partitions(&self.domain())?)

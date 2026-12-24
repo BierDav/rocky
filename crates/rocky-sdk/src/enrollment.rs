@@ -704,6 +704,14 @@ impl Settings {
         }
         Ok(added)
     }
+    pub(crate) fn absorb_revocations(&mut self, set: &RevocationSet) -> Result<bool, Failure> {
+        let learned = !self.learn_revocations(set)?.is_empty();
+        if learned {
+            self.forget_revoked();
+            self.drop_revoked_deliveries();
+        }
+        Ok(learned)
+    }
     pub(crate) fn revocation_status(&self) -> Result<crate::RevocationStatus, Failure> {
         let time = now()?;
         Ok(crate::RevocationStatus {
@@ -2126,7 +2134,9 @@ impl Settings {
         .to_bytes()?)
     }
     pub(crate) fn epoch_sources(&self) -> BTreeSet<PublicKey> {
-        self.issuers.iter().copied().collect()
+        let mut sources: BTreeSet<_> = self.issuers.iter().copied().collect();
+        sources.retain(|issuer| !self.revoked(issuer));
+        sources
     }
     pub(crate) async fn request_epochs(
         &self,
@@ -2970,13 +2980,12 @@ impl Settings {
         }
         Ok(groups)
     }
+    pub(crate) fn rotation_unfinished(&self) -> bool {
+        let authority = self.authority.as_ref();
+        authority.is_some_and(|authority| authority.rotation.is_some())
+    }
     pub(crate) fn begin_exposure_rotation(&mut self, registry: &Registry) -> Result<bool, Failure> {
-        if !self.issuer()
-            || self
-                .authority
-                .as_ref()
-                .is_some_and(|a| a.rotation.is_some())
-        {
+        if !self.issuer() || self.rotation_unfinished() {
             return Ok(false);
         }
         let domain = self.domain()?;

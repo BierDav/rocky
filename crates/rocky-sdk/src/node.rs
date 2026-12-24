@@ -2348,6 +2348,7 @@ impl Node {
                 }
                 let mut draft = current.clone();
                 if draft.absorb_revocations(&request.revocations)? {
+                    self.learned.store(true, Ordering::SeqCst);
                     self.wake_sync();
                     current.commit(draft, &self.replica).await?;
                     self.apply(&mut current, Vec::new()).await?;

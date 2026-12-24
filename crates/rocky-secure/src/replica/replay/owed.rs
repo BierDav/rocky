@@ -61,6 +61,7 @@ struct Decided {
     logs: BTreeSet<i64>,
     dropped: Option<DropReason>,
     clock: u64,
+    after_a_seal: bool,
     stated: bool,
 }
 
@@ -120,6 +121,17 @@ impl<A: RowApplication> Inner<A> {
                 OwnRecords::Never => {}
             }
         }
+        let unproven = self.unproven_tables(&decided).await?;
+        owed.retain(|transaction, stated_except_in| {
+            let proven = decided
+                .get(transaction)
+                .is_none_or(|known| !known.after_a_seal || known.logs.is_disjoint(&unproven));
+            if !proven {
+                ready.retain(|log| !stated_except_in.contains(log));
+                waits = true;
+            }
+            proven
+        });
         self.owed_outcomes.logs_that_state_all().extend(ready);
         self.owed_outcomes.any.store(waits, Ordering::Relaxed);
         Ok(owed
@@ -129,6 +141,34 @@ impl<A: RowApplication> Inner<A> {
                 stated_except_in,
             })
             .collect())
+    }
+
+    async fn unproven_tables(
+        &self,
+        decided: &BTreeMap<Commitment, Decided>,
+    ) -> Result<BTreeSet<i64>, Error> {
+        let mut unverified = BTreeMap::new();
+        let mut unproven = BTreeSet::new();
+        let after_a_seal = decided.values().filter(|known| known.after_a_seal);
+        for id in after_a_seal
+            .flat_map(|known| &known.logs)
+            .collect::<BTreeSet<_>>()
+        {
+            let scope = self.scope_of_id(*id).await?;
+            let unverified = match unverified.entry(scope.domain) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(self.unverified_scopes(scope.domain).await?),
+            };
+            let mut proven_together = self.linked_scopes_of(scope).await?;
+            proven_together.push(*id);
+            if unverified
+                .iter()
+                .any(|(_, id)| id.is_some_and(|id| proven_together.contains(&id)))
+            {
+                unproven.insert(*id);
+            }
+        }
+        Ok(unproven)
     }
 
     async fn not_stated_in(
@@ -194,7 +234,7 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT r.txn,r.member,r.scope,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' ORDER BY r.txn,r.member",
+                    "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' ORDER BY r.txn,r.member",
                     [node.as_bytes().to_vec()],
                 )
                 .await?,
@@ -205,6 +245,7 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Blob(transaction),
                 SqlValue::Integer(member),
                 SqlValue::Integer(scope),
+                SqlValue::Integer(era),
                 SqlValue::Integer(clock),
                 dropped,
                 stated,
@@ -229,6 +270,7 @@ impl<A: RowApplication> Inner<A> {
                             _ => None,
                         },
                         clock,
+                        after_a_seal: true,
                         stated: false,
                     };
                     new.insert((known, stated))
@@ -239,6 +281,7 @@ impl<A: RowApplication> Inner<A> {
                 .push(u16::try_from(*member).map_err(|_| corrupt())?);
             known.logs.insert(*scope);
             known.clock = known.clock.min(clock);
+            known.after_a_seal &= *era > 0;
         }
         Ok(decided
             .into_iter()
@@ -296,6 +339,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn owed_outcomes(&self) -> Arc<OwedOutcomes> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.owed_outcomes.clone()
+    }
+    #[cfg(test)]
+    pub(crate) async fn takes_owed_outcomes(&self) -> usize {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let time = crate::now().unwrap();
+        inner.take_owed_outcomes(time).await.unwrap().len()
     }
     pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
         let (owed, unfinished) = {

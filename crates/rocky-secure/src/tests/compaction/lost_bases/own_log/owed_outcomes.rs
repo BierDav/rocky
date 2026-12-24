@@ -448,6 +448,32 @@ async fn an_outcome_that_a_seal_turns_over_is_stated_again() {
 }
 
 #[tokio::test]
+async fn an_unproven_table_keeps_a_pass_from_taking_its_outcomes() {
+    let (seals, writes, unproven) = (0, 1, 2);
+    let devices = Devices::following_main(3).await;
+    let domain = devices.lineage.domain;
+    let [items, tags] = devices.scopes();
+    insert(devices.at(seals), "sealed", "one table").await;
+    devices.meet(&[seals, writes, unproven]).await;
+    devices.seal(seals).await;
+    devices.meet(&[seals, writes, unproven]).await;
+    devices
+        .at(unproven)
+        .drop_local_history_for_test(items)
+        .await;
+    insert_over_two_tables(devices.at(writes), "open").await;
+    for scope in [items, tags] {
+        devices
+            .receive_by(&[writes], (writes, unproven), scope)
+            .await;
+    }
+    devices.at(unproven).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.outcomes_missing_from(unproven, unproven).await, 1);
+    assert_eq!(devices.at(unproven).takes_owed_outcomes().await, 0);
+    assert!(devices.at(unproven).owed_outcomes().await.any());
+}
+
+#[tokio::test]
 async fn a_log_that_only_a_report_makes_ready_gets_its_outcomes() {
     let (writes, owes) = (0, 1);
     let mut devices = Devices::owing_outcomes((writes, owes), 3).await;

@@ -205,6 +205,41 @@ impl Devices {
             })
             .collect()
     }
+    async fn outcomes_missing_from(&self, stating: usize, observer: usize) -> i64 {
+        let node = self.keys[stating].public_key().to_hex();
+        let unstated = format!(
+            "SELECT count(DISTINCT txn) FROM secure_replayed WHERE sealed=0 AND members>1 AND txn NOT IN (SELECT txn FROM secure_outcomes WHERE publisher=x'{node}')"
+        );
+        scalar(self.at(observer), &unstated).await
+    }
+    async fn receive_by(
+        &self,
+        authors: &[usize],
+        (source, target): (usize, usize),
+        scope: ResourceScope,
+    ) {
+        let key = &self.keys[target];
+        let credentials = self.lineage.credentials(3, key);
+        let frontier = self.at(target).frontier(scope).await.unwrap();
+        let page = self.at(source).range_page(
+            key.public_key(),
+            &credentials,
+            &frontier,
+            None,
+            MAX_SECURE_FRAME,
+        );
+        let mut frames = page.await.unwrap().frames;
+        frames.retain(|frame| {
+            let author = frame.operation_ref().unwrap().header.public_key;
+            authors
+                .iter()
+                .any(|index| self.keys[*index].public_key() == author)
+        });
+        assert!(!frames.is_empty());
+        for status in self.at(target).receive_all(frames).await {
+            status.unwrap();
+        }
+    }
     async fn agree_with_the_one_that_never_compacts(&self, devices: &[usize], context: &str) {
         let expected = self.rows(NEVER_COMPACTS).await;
         let mut outcomes = Vec::new();
@@ -299,7 +334,7 @@ async fn a_replay_from_peers_applies_no_write_twice() {
 }
 
 #[tokio::test]
-async fn a_replay_publishes_no_outcome_before_its_own_log_is_back() {
+async fn a_replay_states_its_outcomes_once_its_own_log_is_back() {
     let (a, b, member) = (0, 1, 2);
     let everyone = [a, b, member, NEVER_COMPACTS];
     for _ in 0..PAIRS {
@@ -349,7 +384,17 @@ async fn a_replay_publishes_no_outcome_before_its_own_log_is_back() {
             (need.scope, need.replay),
             (items, crate::FrameReplay::Peers)
         );
+        devices
+            .append(NEVER_COMPACTS, &["items", "tags"], "<both>", "meanwhile")
+            .await;
         devices.recover_with_peers(&[b, member], &everyone).await;
+        for observer in everyone {
+            assert_eq!(
+                devices.outcomes_missing_from(member, observer).await,
+                0,
+                "device {observer} learns what the replaying device decided"
+            );
+        }
         devices
             .agree_with_the_one_that_never_compacts(&everyone, "after the replay")
             .await;
@@ -454,4 +499,195 @@ async fn a_full_history_still_states_the_outcome_of_what_it_received() {
         retained > held + received,
         "its own outcome record is stored"
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeforeItsLogReturns {
+    Nothing,
+    Restarts,
+    ItsLogStatesTheOpposite,
+    ItsWriteWaitsForAnother,
+    FillsItsHistory,
+}
+
+async fn a_device_with_a_lost_store_states_what_it_decided(before: BeforeItsLogReturns) {
+    let (writes_both, returns, only_tags, writes_first, writes_unseen) = (0, 1, 2, 3, 4);
+    let mut devices = Devices::following_main(5).await;
+    let [items, tags] = devices.scopes();
+    devices
+        .append(writes_first, &["items"], "<first>", "shared")
+        .await;
+    devices
+        .append(writes_both, &["items", "tags"], "<both>", "shared")
+        .await;
+    if before == BeforeItsLogReturns::ItsLogStatesTheOpposite {
+        devices.pull(writes_both, returns).await;
+        assert_eq!(devices.outcomes_missing_from(returns, returns).await, 0);
+    }
+    if before == BeforeItsLogReturns::ItsWriteWaitsForAnother {
+        devices
+            .append(writes_unseen, &["items"], "<unseen>", "unseen")
+            .await;
+        devices.pull(writes_unseen, returns).await;
+    }
+    devices
+        .append(returns, &["items"], "<later>", "later in the order")
+        .await;
+    let its_log = match before {
+        BeforeItsLogReturns::ItsLogStatesTheOpposite => vec![items, tags],
+        _ => vec![items],
+    };
+    for scope in &its_log {
+        devices
+            .receive_by(&[returns], (returns, writes_both), *scope)
+            .await;
+    }
+
+    let mut without_items = devices.lineage.config(3, &devices.keys[only_tags]);
+    without_items.keys.retain(|key| key.scope != items);
+    devices.replicas[only_tags].take().unwrap().close().await;
+    let path = devices.dir.path().join("only tags.db");
+    let partial =
+        devices
+            .lineage
+            .open_with(&path, without_items, 3, Some(devices.lineage.projection(3)));
+    let partial = partial.await.unwrap();
+    follow_main(&devices.lineage, &partial).await;
+    devices.replicas[only_tags] = Some(partial);
+    devices
+        .receive_by(&[writes_both], (writes_both, only_tags), tags)
+        .await;
+
+    devices.replicas[returns].take().unwrap().close().await;
+    let emptied = open(
+        &devices.lineage,
+        &devices.dir,
+        "emptied",
+        &devices.keys[returns],
+    )
+    .await;
+    follow_main(&devices.lineage, &emptied).await;
+    devices.replicas[returns] = Some(emptied);
+    let credentials = devices.lineage.credentials(3, &devices.keys[writes_both]);
+    for scope in [items, tags] {
+        let reported = devices.at(writes_both).frontier(scope).await.unwrap();
+        devices
+            .at(returns)
+            .acknowledge_frontier(
+                devices.keys[writes_both].public_key(),
+                &credentials,
+                &reported,
+            )
+            .await
+            .unwrap();
+    }
+    devices
+        .receive_by(&[writes_first], (writes_first, returns), items)
+        .await;
+    for scope in [items, tags] {
+        devices
+            .receive_by(&[writes_both], (writes_both, returns), scope)
+            .await;
+    }
+    let finalize = async |devices: &Devices| {
+        let domain = devices.lineage.domain;
+        devices.at(returns).finalize_path(domain).await.unwrap();
+    };
+    finalize(&devices).await;
+    let count_of_tags = "SELECT key FROM tags";
+    assert_eq!(select(devices.at(returns), count_of_tags).await.len(), 0);
+    assert_eq!(select(devices.at(only_tags), count_of_tags).await.len(), 1);
+    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 1);
+
+    if before == BeforeItsLogReturns::Restarts {
+        devices.replicas[returns].take().unwrap().close().await;
+        let restarted = open(
+            &devices.lineage,
+            &devices.dir,
+            "emptied",
+            &devices.keys[returns],
+        );
+        devices.replicas[returns] = Some(restarted.await);
+        finalize(&devices).await;
+        assert_eq!(devices.outcomes_missing_from(returns, returns).await, 1);
+    }
+    for scope in &its_log {
+        devices
+            .receive_by(&[returns], (writes_both, returns), *scope)
+            .await;
+    }
+    if before == BeforeItsLogReturns::ItsWriteWaitsForAnother {
+        finalize(&devices).await;
+        assert_eq!(
+            devices.outcomes_missing_from(returns, returns).await,
+            1,
+            "an outcome is stated in all its logs or in none"
+        );
+        devices
+            .receive_by(&[writes_unseen], (writes_unseen, returns), items)
+            .await;
+    }
+    if before == BeforeItsLogReturns::FillsItsHistory {
+        let held = devices.at(returns).retained_bytes().await.unwrap();
+        let limits = crate::RetentionLimits {
+            hard_bytes: held as usize,
+            ..Default::default()
+        };
+        devices
+            .at(returns)
+            .set_retention_limits(limits)
+            .await
+            .unwrap();
+    }
+    finalize(&devices).await;
+    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 0);
+    let own_frames = async |devices: &Devices| {
+        let node = devices.keys[returns].public_key().to_hex();
+        let own = format!("SELECT count(*) FROM secure_operations WHERE author=x'{node}'");
+        scalar(devices.at(returns), &own).await
+    };
+    let stated = own_frames(&devices).await;
+    for _ in 0..3 {
+        finalize(&devices).await;
+    }
+    assert_eq!(
+        own_frames(&devices).await,
+        stated,
+        "an outcome is stated once"
+    );
+    devices
+        .receive_by(&[returns], (returns, only_tags), tags)
+        .await;
+    assert_eq!(
+        select(devices.at(only_tags), count_of_tags).await,
+        select(devices.at(returns), count_of_tags).await,
+        "{before:?}: the partial device follows the stated outcome without a seal"
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_decided_while_the_own_log_returns_reaches_a_partial_device() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_restart_while_the_own_log_returns_loses_no_owed_outcome() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::Restarts).await;
+}
+
+#[tokio::test]
+async fn a_full_history_still_states_an_owed_outcome() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::FillsItsHistory).await;
+}
+
+#[tokio::test]
+async fn an_outcome_that_the_returned_log_states_differently_is_corrected() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::ItsLogStatesTheOpposite)
+        .await;
+}
+
+#[tokio::test]
+async fn an_owed_outcome_waits_until_every_log_it_belongs_in_is_ready() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::ItsWriteWaitsForAnother)
+        .await;
 }

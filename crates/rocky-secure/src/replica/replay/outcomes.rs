@@ -227,6 +227,24 @@ impl<A: RowApplication> Inner<A> {
             .find_map(|(.., record)| record.dropped))
     }
 
+    async fn states_already(
+        &self,
+        transaction: Commitment,
+        members: &[u16],
+        dropped: Option<DropReason>,
+    ) -> Result<bool, Error> {
+        let own = self.config.node.public_key();
+        Ok(self
+            .outcome_records(transaction)
+            .await?
+            .iter()
+            .filter(|(publisher, ..)| publisher.as_slice() == own.as_bytes())
+            .any(|(.., record)| {
+                let stated = record.replayed.iter().map(|(member, _)| member);
+                record.dropped == dropped && stated.eq(members)
+            }))
+    }
+
     pub(in crate::replica) async fn publish_outcome(
         &self,
         transaction: Commitment,
@@ -264,16 +282,20 @@ impl<A: RowApplication> Inner<A> {
                         .iter()
                         .any(|right| grant.rights.contains(right))
             });
-            if writes
-                && self.ensure_tip_writable(scope.domain).is_ok()
-                && self.holds(scope).await?
-                && !self.own_pending(scope, node).await?
-                && !self.catches_up_own_log(scope, node).await?
+            if writes && self.ensure_tip_writable(scope.domain).is_ok() && self.holds(scope).await?
             {
+                if self.own_pending(scope, node).await?
+                    || self.catches_up_own_log(scope, node).await?
+                {
+                    self.owes_outcomes.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
                 logs.push((scope, id));
             }
         }
-        if logs.is_empty() {
+        members.sort_by_key(|(member, _)| *member);
+        let numbers: Vec<_> = members.iter().map(|(member, _)| *member).collect();
+        if logs.is_empty() || self.states_already(transaction, &numbers, dropped).await? {
             return Ok(());
         }
         let position = self.replay_position(held).await?;
@@ -283,23 +305,6 @@ impl<A: RowApplication> Inner<A> {
         let mut replayed = Vec::with_capacity(members.len());
         for (member, id) in members {
             replayed.push((member, self.prefix(id, &position).await?));
-        }
-        replayed.sort_by_key(|(member, _)| *member);
-        let unchanged =
-            self.outcome_records(transaction)
-                .await?
-                .iter()
-                .any(|(publisher, _, own)| {
-                    publisher.as_slice() == node.as_bytes()
-                        && own.dropped == dropped
-                        && own
-                            .replayed
-                            .iter()
-                            .map(|(member, _)| member)
-                            .eq(replayed.iter().map(|(member, _)| member))
-                });
-        if unchanged {
-            return Ok(());
         }
         let linked = self.linked_prefixes(held, &position).await?;
         let record = OutcomeRecord {
@@ -313,6 +318,91 @@ impl<A: RowApplication> Inner<A> {
         self.sign_outcome(&record, &logs, node, time).await
     }
 
+    pub(in crate::replica) async fn state_owed_outcomes(
+        &mut self,
+        time: u64,
+    ) -> Result<bool, Error> {
+        if self.node_author.is_none() || !self.owes_outcomes.swap(false, Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let before = self.frames_written.load(Ordering::Relaxed);
+        let result = transaction!(self, |inner| {
+            for transaction in inner.unsealed_transactions().await? {
+                inner.state_owed_outcome(transaction, time).await?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(self.frames_written.load(Ordering::Relaxed) > before),
+            Err(error) => {
+                self.owes_outcomes.store(true, Ordering::Relaxed);
+                match error {
+                    Error::Corrupt(_) | Error::Storage(_) => Err(error),
+                    error => {
+                        tracing::debug!(%error, "owed outcomes wait for a writable log");
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+    async fn unsealed_transactions(&self) -> Result<Vec<Commitment>, Error> {
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT txn FROM secure_replayed WHERE sealed=0 AND members>1 AND dropped IS NOT 'admission'",
+                    (),
+                )
+                .await?,
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(transaction)] => super::super::checkpoint::row_of(transaction),
+            _ => Err(Error::Corrupt("replayed transaction".into())),
+        })
+        .collect()
+    }
+    async fn state_owed_outcome(&self, transaction: Commitment, time: u64) -> Result<(), Error> {
+        let corrupt = || Error::Corrupt("replayed member".into());
+        let mut hashes = Vec::new();
+        let mut members = Vec::new();
+        let mut dropped = None;
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT hash,member,dropped FROM secure_replayed WHERE txn=? ORDER BY member",
+                    [transaction.to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(hash), SqlValue::Integer(member), reason] = row.as_slice() else {
+                return Err(corrupt());
+            };
+            if let SqlValue::Text(reason) = reason {
+                dropped = Some(super::reason_named(reason)?);
+            }
+            hashes.push(super::super::checkpoint::hash_of(hash)?);
+            members.push(u16::try_from(*member).map_err(|_| corrupt())?);
+        }
+        if self.states_already(transaction, &members, dropped).await?
+            || self.remote_drop(transaction, &members).await?.is_some()
+        {
+            return Ok(());
+        }
+        let mut frames = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            match self.frame(hash).await? {
+                Some(frame) if !self.names_removed_table(&frame)? => frames.push(frame),
+                _ => return Ok(()),
+            }
+        }
+        let held: Vec<_> = frames.iter().zip(members).collect();
+        self.publish_outcome(transaction, &held, dropped, time)
+            .await
+    }
     pub(in crate::replica) async fn own_pending(
         &self,
         scope: ResourceScope,

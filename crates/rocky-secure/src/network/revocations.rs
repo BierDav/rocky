@@ -71,9 +71,11 @@ impl NativeSession {
         own: &CredentialChain,
         initiator: bool,
     ) -> Result<Option<SignedRevocation>, Error> {
-        let held = replica.revocations().await;
-        let time = now()?;
-        let digest = held.exchange_digest(time).map_err(credential)?;
+        let digest = replica
+            .revocations()
+            .await
+            .exchange_digest(now()?)
+            .map_err(credential)?;
         let RevocationMessage::Digest { digest: theirs } = self
             .swap(initiator, RevocationMessage::Digest { digest })
             .await?
@@ -83,6 +85,17 @@ impl NativeSession {
         if theirs == digest {
             return Ok(None);
         }
+        self.reconcile_revocations(replica, own, initiator).await
+    }
+
+    pub(super) async fn reconcile_revocations<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        own: &CredentialChain,
+        initiator: bool,
+    ) -> Result<Option<SignedRevocation>, Error> {
+        let held = replica.revocations().await;
+        let time = now()?;
         let certificates: Vec<_> = held.certificates().cloned().collect();
         let mut pages = certificates.chunks(STATEMENTS_PAGE);
         let (mut sent, mut received) = (false, false);

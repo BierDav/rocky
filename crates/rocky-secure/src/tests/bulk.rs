@@ -728,7 +728,9 @@ async fn live_publication_shares_migration_descriptors_and_keeps_verified_proven
         (&source, source_key, source_credentials),
     )
     .await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = link::testing::greeted((near.unwrap(), &target), (far.unwrap(), &source))
+        .await
+        .unwrap();
     let handle = far.channels.handle.clone();
     let (send, mut incoming) = tokio::sync::mpsc::channel(4);
     let left = rocky_platform::task::spawn(far.drive(tokio::sync::mpsc::channel(1).0));

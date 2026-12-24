@@ -2,7 +2,7 @@ use super::revocations::{hello, insert, open};
 use super::*;
 use crate::network::{
     PEER_REVOKED, REVOKED, Revoked,
-    link::{Link, testing},
+    link::{Admitted, Link, testing},
 };
 use rocky_credentials::DAY;
 use std::{
@@ -143,7 +143,7 @@ async fn foreign_expired_and_self_signed_chains_are_refused_before_anything_is_r
     }
     insert(&a, &f, 1, "served").await;
     let (left, right) = hello((&alice, &a), (&bob, &b), &f).await;
-    let (mut client, mut server) = testing::requests(right.unwrap(), left.unwrap())
+    let (mut client, mut server) = testing::requests((right.unwrap(), &b), (left.unwrap(), &a))
         .await
         .unwrap();
     let (served, pulled) = tokio::join!(server.serve_once(&a), client.peer_frontier(&b, f.public));
@@ -171,7 +171,7 @@ async fn an_address_is_a_hint_never_a_grant() {
             &b,
             bob.clone(),
             f.credentials(&bob, f.full()),
-            Some(alice.public_key()),
+            Some(PeerId::of(alice.public_key())),
         ),
         Link::open(
             far,
@@ -219,12 +219,12 @@ async fn a_revoked_peer_learns_its_statement_and_both_sides_end_the_session() {
     let e = open(&f, &dir, "e.db", &erin).await;
     let revoked = statements(&f, 2, &[dave.public_key(), erin.public_key()]);
     a.learn_revocations(&revoked).await.unwrap();
-    let rejected = |result: Result<Link, Error>| match result {
+    let rejected = |result: Result<Admitted, Error>| match result {
         Err(Error::Rejected(message)) => message,
         other => panic!("expected a refusal, got {:?}", other.err()),
     };
     let told_with_the_revoking_statement =
-        |result: Result<Link, Error>, node: &PrivateKey| match result {
+        |result: Result<Admitted, Error>, node: &PrivateKey| match result {
             Err(Error::Application(error)) => {
                 let Revoked(statement) = error.downcast_ref::<Revoked>().unwrap();
                 assert!(
@@ -284,7 +284,7 @@ async fn refused_session_version(version: u32) {
             near,
             &b,
             (bob.clone(), f.credentials(&bob, f.full())),
-            Some(alice.public_key()),
+            Some(PeerId::of(alice.public_key())),
             version,
         )
     );
@@ -741,7 +741,7 @@ async fn each_side_of_a_handshake_learns_the_others_clock_offset() {
                     &b,
                     bob.clone(),
                     f.credentials(&bob, f.full()),
-                    Some(alice.public_key()),
+                    Some(PeerId::of(alice.public_key())),
                 ),
             ),
             Link::open(
@@ -781,7 +781,7 @@ async fn a_replayed_hello_without_the_peers_key_records_no_tip_for_that_peer() {
             &v,
             victim.clone(),
             f.credentials(&victim, f.full()),
-            Some(attacker.public_key()),
+            Some(PeerId::of(attacker.public_key())),
         ),
         async {
             let hello = testing::harvested_hello(&mut attacker_end).await;

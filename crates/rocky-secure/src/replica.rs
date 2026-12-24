@@ -607,7 +607,7 @@ pub(super) struct Inner<A> {
     pub(super) retry_before_commit: usize,
     #[cfg(test)]
     pub(super) group_fault: Option<group::GroupFault>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     receive_gate: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -1330,7 +1330,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             retry_before_commit: 0,
             #[cfg(test)]
             group_fault: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             receive_gate: None,
             #[cfg(test)]
             poisoned: BTreeSet::new(),
@@ -1780,7 +1780,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             positions.push(index);
             work.push((group::Work::Receive(frame), weight));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let gate = self
                 .inner
@@ -2024,8 +2024,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .group_fault = fault;
     }
-    #[cfg(test)]
-    pub(crate) async fn gate_next_receive(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn gate_next_receive(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,

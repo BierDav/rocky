@@ -104,6 +104,16 @@ impl Node {
     fn own_node(&self) -> Result<PublicKey, Failure> {
         Ok(PrivateKey::from_bytes(&self.vault.get("node")?).public_key())
     }
+    pub(super) async fn keeps_deliveries_for(
+        &self,
+        peer: PublicKey,
+        chain: &CredentialChain,
+    ) -> Result<bool, Failure> {
+        let held = self
+            .held(peer, chain, rocky_secure::network::DELIVERY_PAGE)
+            .await?;
+        Ok(!(held.deliveries.is_empty() && held.receipts.is_empty()))
+    }
     async fn admits(&self, peer: PublicKey) -> Result<bool, Failure> {
         fault::pause(self.own_node()?, Stage::Handing).await;
         let learned = self.replica.revocations().await;
@@ -172,10 +182,16 @@ impl Node {
             return Ok(session);
         }
         let report = session
-            .deliver(&Port {
-                node: self,
-                serving: false,
-            })
+            .deliver(
+                &Port {
+                    node: self,
+                    serving: false,
+                },
+                upstream
+                    .just_admitted
+                    .as_ref()
+                    .is_none_or(|admission| admission.deliveries),
+            )
             .await?;
         self.record_delivery(upstream.peer, report);
         Ok(session)

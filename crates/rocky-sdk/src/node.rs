@@ -5,6 +5,7 @@ mod delivery;
 mod discovery;
 mod exchange;
 use exchange::{Exchanged, PeerWork};
+use mesh::ResolveBy;
 mod health;
 #[cfg(any(test, feature = "test-support"))]
 mod held;
@@ -322,6 +323,7 @@ pub(crate) struct Node {
     link_events: watch::Sender<()>,
     sync_status: watch::Sender<SyncStatus>,
     link_revision: AtomicU64,
+    passes_started: AtomicU64,
     pub(crate) activity: crate::activity::Activity,
     reached: std::sync::Mutex<BTreeMap<PublicKey, Reached>>,
     met: std::sync::Mutex<BTreeMap<PublicKey, u64>>,
@@ -463,6 +465,7 @@ impl Node {
             sync_events: watch::channel(0).0,
             link_events: watch::channel(()).0,
             link_revision: AtomicU64::new(0),
+            passes_started: AtomicU64::new(0),
             sync_status: watch::channel(SyncStatus::new(SyncState::Idle)).0,
             activity: crate::activity::Activity::new(),
             reached: std::sync::Mutex::new(BTreeMap::new()),
@@ -1287,7 +1290,7 @@ impl Node {
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
         if let Some(transport) = transport {
-            Box::pin(self.resolve_saved_contacts(transport)).await;
+            Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
         }
         let current = self.settings.lock().await.clone();
         let deferred: std::collections::BTreeSet<PublicKey> = self
@@ -1295,7 +1298,7 @@ impl Node {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(_, state)| !state.retry.ready())
+            .filter(|(_, state)| state.retry.failing() || !state.retry.ready())
             .map(|(peer, _)| *peer)
             .collect();
         let request = async {
@@ -2004,9 +2007,9 @@ impl Node {
             .reconcile_observed(transport, peer, contact, automatic)
             .await;
         if let Ok(Exchanged { transfer, .. }) = &mut result
-            && let Some(partial) = self.observations.partial_transfer(&peer.to_hex())
+            && let Some(cut_off) = self.observations.partial_transfer(&peer.to_hex())
         {
-            transfer.extend(partial);
+            transfer.add_moved_before_the_link_ended(cut_off);
         }
         if let Ok(Exchanged { transfer, .. }) = &result {
             let mut failures = self
@@ -2233,7 +2236,7 @@ impl Node {
             let admitted = Box::pin(owner.admit_link(
                 service.clone(),
                 stream,
-                Some(peer),
+                Some(rocky_secure::PeerId::of(peer)),
                 link_settings,
                 None,
             ))

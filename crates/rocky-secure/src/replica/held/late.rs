@@ -727,6 +727,27 @@ impl<A: RowApplication> EncryptedReplica<A> {
             && inner.holds(scope).await?)
     }
 
+    pub(crate) async fn holds_back_changes(&self, scopes: &[ResourceScope]) -> Result<bool, Error> {
+        for scope in scopes {
+            self.refresh_closed_held(Some(*scope)).await?;
+            let inner = self.inner.lock(Class::Background).await;
+            let held = collect_rows(
+                inner
+                    .conn
+                    .query(
+                        "SELECT 1 FROM secure_held_frames WHERE scope=? LIMIT 1",
+                        [encode(scope)?],
+                    )
+                    .await?,
+            )
+            .await?;
+            if !held.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn held_token(
         &self,
         peer: PublicKey,

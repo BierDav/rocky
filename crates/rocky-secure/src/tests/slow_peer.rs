@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::link::{Link, testing};
+use crate::network::link::{Admitted, testing};
 use crate::replica::Class;
 use std::time::Duration;
 
@@ -64,7 +64,7 @@ async fn admitted(
     (server, server_key): (&Replica, &PrivateKey),
     f: &Fixture,
     attempts: usize,
-) -> (Option<(Link, Link)>, Vec<String>) {
+) -> (Option<(Admitted, Admitted)>, Vec<String>) {
     let mut failures = Vec::new();
     for _ in 0..attempts {
         let (near, far) = tokio::io::duplex(64 * 1024);
@@ -114,12 +114,12 @@ async fn a_backlog_reaches_a_peer_whose_storage_stays_busy_past_each_read_deadli
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let busy = rocky_platform::task::spawn(keep_busy(peer.clone(), stopped));
     let (link, failures) = admitted((&device, &native), (&peer, &browser), &f, 8).await;
-    let Some((mut dialed, mut accepted)) = link else {
+    let Some((dialed, accepted)) = link else {
         panic!("a busy but working peer never admitted the link: {failures:?}");
     };
-    let (near, far) = tokio::join!(dialed.ready(false), accepted.ready(false));
-    near.unwrap();
-    far.unwrap();
+    let (dialed, accepted) = testing::greeted((dialed, &device), (accepted, &peer))
+        .await
+        .unwrap();
     let handle = dialed.channels.handle.clone();
     let (served, mut incoming) = tokio::sync::mpsc::channel(4);
     rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));

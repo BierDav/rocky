@@ -231,6 +231,16 @@ impl Attachment {
         protocol: Protocol,
         scope: Option<Scope>,
     ) -> Result<Stream, Failure> {
+        let mut opening = self.dial_ahead(address, protocol, scope).await?;
+        opening.wait_until_accepted().await?;
+        Ok(Stream::new(opening))
+    }
+    async fn dial_ahead(
+        &self,
+        address: &str,
+        protocol: Protocol,
+        scope: Option<Scope>,
+    ) -> Result<Opening, Failure> {
         if *self.0.closed.borrow() {
             return Err("the TCP attachment is closed".into());
         }
@@ -238,29 +248,13 @@ impl Attachment {
             Protocol::Coordinate => None,
             Protocol::Rpc | Protocol::Link => Some(scope.ok_or(ScopeRefusal::UnknownScope)?),
         };
+        let hello = opening::framed(&Hello {
+            version: VERSION,
+            protocol: protocol.into(),
+            scope,
+        })?;
         let opened = rocky_platform::time::timeout(TIMEOUT, self.0.dialer.open(address)).await??;
-        let mut stream = platform::lingering(&self.0, opened);
-        rocky_platform::time::timeout(TIMEOUT, async {
-            framing::write(
-                &mut stream,
-                &rocky_credentials::encode(&Hello {
-                    version: VERSION,
-                    protocol: protocol.into(),
-                    scope,
-                })?,
-            )
-            .await?;
-            let reply: Accepted = rocky_credentials::decode_bounded(
-                &framing::read_bounded(&mut stream, MAX_HEADER).await?,
-                MAX_HEADER,
-            )?;
-            if reply.version != VERSION {
-                return Err::<(), Failure>(ScopeRefusal::UnsupportedVersion.into());
-            }
-            reply.result.map_err(Into::into)
-        })
-        .await??;
-        Ok(stream)
+        Ok(Opening::dialed(platform::lingering(&self.0, opened), hello))
     }
 }
 
@@ -307,10 +301,15 @@ impl Transport for Port {
                 let result = rocky_platform::time::timeout(3 * TIMEOUT, async {
                     let mut stream = self
                         .attachment
-                        .dial(address, Protocol::Rpc, Some(scope))
+                        .dial_ahead(address, Protocol::Rpc, Some(scope))
                         .await?;
                     framing::write(&mut stream, request).await?;
-                    let reply = framing::read(&mut stream).await?;
+                    let reply = framing::read(&mut stream).await.map_err(|error| {
+                        match error.downcast::<std::io::Error>() {
+                            Ok(error) => opening::cause(*error),
+                            Err(error) => error,
+                        }
+                    })?;
                     Ok::<_, Failure>((stream, reply))
                 })
                 .await;
@@ -337,13 +336,21 @@ impl Transport for Port {
     ) -> BoxFuture<'a, Result<Stream, Failure>> {
         Box::pin(async move {
             let mut failure: Failure = "no route".into();
-            for address in addresses {
-                match rocky_platform::time::timeout(
-                    3 * TIMEOUT,
-                    self.attachment.dial(address, Protocol::Link, Some(scope)),
-                )
-                .await
-                {
+            for (index, address) in addresses.iter().enumerate() {
+                let another_route_is_left = index + 1 < addresses.len();
+                let dialing = async {
+                    if another_route_is_left {
+                        return self
+                            .attachment
+                            .dial(address, Protocol::Link, Some(scope))
+                            .await;
+                    }
+                    self.attachment
+                        .dial_ahead(address, Protocol::Link, Some(scope))
+                        .await
+                        .map(Stream::new)
+                };
+                match rocky_platform::time::timeout(3 * TIMEOUT, dialing).await {
                     Ok(Ok(stream)) => return Ok(stream),
                     Ok(Err(error)) => failure = error,
                     Err(error) => failure = error.into(),
@@ -425,6 +432,8 @@ impl Transport for Port {
     }
 }
 
+mod opening;
+use opening::Opening;
 #[cfg_attr(not(target_family = "wasm"), path = "native.rs")]
 #[cfg_attr(target_family = "wasm", path = "browser.rs")]
 mod platform;

@@ -70,6 +70,46 @@ impl Node {
         }
         Ok(response)
     }
+    pub(super) async fn greeting(
+        &self,
+        admitted: &rocky_secure::network::link::Admitted,
+    ) -> Result<rocky_secure::network::link::Greeting, Failure> {
+        let peer = admitted.peer;
+        let handed = ContactRequest::Handover {
+            contacts: Vec::new(),
+        };
+        let ContactResponse::Handover { contacts } = self.answer_contacts(peer, handed).await?
+        else {
+            return Err("invalid local contact response".into());
+        };
+        let discovery = self.settings.lock().await.discovery_level(&self.vault)?;
+        let peer_asks_when_unsure = true;
+        Ok(rocky_secure::network::link::Greeting {
+            persistent: self.automatic.load(Ordering::SeqCst),
+            deliveries: self
+                .keeps_deliveries_for(peer, admitted.credentials())
+                .await
+                .unwrap_or(peer_asks_when_unsure),
+            held_changes: admitted
+                .holds_back_changes(&self.replica)
+                .await
+                .unwrap_or(peer_asks_when_unsure),
+            collects_health: self.collects().await,
+            contacts,
+            discovery,
+        })
+    }
+    pub(super) async fn learn_handed_contacts(
+        &self,
+        peer: PublicKey,
+        contacts: Vec<rocky_secure::network::ContactHint>,
+    ) -> Result<(), Failure> {
+        if !contacts.is_empty() {
+            self.answer_contacts(peer, ContactRequest::Handover { contacts })
+                .await?;
+        }
+        Ok(())
+    }
     async fn own_contact_hint(
         &self,
     ) -> Result<Option<rocky_secure::network::ContactHint>, Failure> {
@@ -140,8 +180,69 @@ impl Node {
     }
 }
 
+const AN_APPROVAL_WAITS_FOR_ISSUERS: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResolveBy {
+    Link,
+    Request,
+}
+
 impl Node {
-    pub(super) async fn resolve_saved_contacts(&self, transport: &dyn Transport) {
+    async fn link_saved_contact(
+        &self,
+        transport: &dyn Transport,
+        id: rocky_secure::PeerId,
+        contact: &Contact,
+        attempt: &mut crate::status::Attempt,
+    ) -> Result<Option<live_links::HeldLink>, Failure> {
+        let addresses = contact.addresses(transport);
+        let (Some(service), Some(owner)) = (
+            self.current(),
+            self.owner.get().and_then(std::sync::Weak::upgrade),
+        ) else {
+            return Ok(None);
+        };
+        let settings = self.settings.lock().await.clone();
+        if addresses.is_empty() || settings.expires() <= now()? {
+            return Ok(None);
+        }
+        attempt.stage(crate::AttemptStage::Dial);
+        let stream = transport
+            .session(&addresses, self.domain().scope)
+            .await
+            .map_err(ServiceError::dial_failed)?;
+        attempt.stage(crate::AttemptStage::Admission);
+        match Box::pin(owner.admit_link(service.clone(), stream, Some(id), settings, None)).await {
+            Err(error) if error.is::<ServiceError>() => Err(error),
+            Err(error) => {
+                let _the_pass_renews_and_reports = self.absorb_revocations(Some(&error)).await;
+                Ok(None)
+            }
+            Ok(()) => {
+                let Some(peer) = service.live.peer(id) else {
+                    return Ok(None);
+                };
+                self.settings.lock().await.bind_saved_contact(peer);
+                Ok(Some(live_links::HeldLink::new(service.clone(), peer)))
+            }
+        }
+    }
+    pub(super) async fn resolve_issuers_to_pass_on(&self) {
+        let Some(service) = self.current() else {
+            return;
+        };
+        if self.settings.lock().await.awaits_an_issuer() {
+            let resolving = self.resolve_saved_contacts(&*service.transport, ResolveBy::Request);
+            let _ = rocky_platform::time::timeout(AN_APPROVAL_WAITS_FOR_ISSUERS, resolving).await;
+        }
+    }
+    pub(super) async fn resolve_saved_contacts(
+        &self,
+        transport: &dyn Transport,
+        by: ResolveBy,
+    ) -> Vec<live_links::HeldLink> {
+        let mut linked = Vec::new();
         let contacts = self.settings.lock().await.unresolved_contacts();
         let ready: Vec<_> = {
             let mut retries = self
@@ -156,12 +257,30 @@ impl Node {
                 .collect()
         };
         let saved = self.settings.lock().await.clone();
-        for (id, _) in &ready {
-            let attempt = self.observations.begin(
+        for (id, contact) in &ready {
+            let mut attempt = self.observations.begin(
                 HEXLOWER.encode(id.as_bytes()),
                 crate::AttemptOperation::ResolveContact,
                 crate::AttemptStage::ResolveRoute,
             );
+            if by == ResolveBy::Link {
+                match self
+                    .link_saved_contact(transport, *id, contact, &mut attempt)
+                    .await
+                {
+                    Ok(Some(link)) => {
+                        linked.push(link);
+                        attempt.finish(None);
+                        continue;
+                    }
+                    Ok(None) => attempt.stage(crate::AttemptStage::ResolveRoute),
+                    Err(error) => {
+                        let failure = crate::status::failure(&error, &attempt.current_stage());
+                        attempt.finish(Some(failure));
+                        continue;
+                    }
+                }
+            }
             match saved.resolve_saved_route(transport, *id).await {
                 Ok(Some(node)) => {
                     self.settings.lock().await.bind_saved_contact(node);
@@ -230,5 +349,6 @@ impl Node {
                 retries.remove(&id);
             }
         }
+        linked
     }
 }

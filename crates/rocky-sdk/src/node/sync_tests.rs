@@ -61,15 +61,20 @@ async fn opened_links(
             &dialer.replica,
             PrivateKey::from_bytes(&dialer.vault.get("node")?),
             near_credentials,
-            Some(expected),
+            Some(rocky_secure::PeerId::of(expected)),
         ),
         Link::open(far, &acceptor.replica, accepting, far_credentials, None),
     );
-    let (mut dialed, mut accepted) = (dialed?, accepted?);
-    let (near, far) = tokio::join!(dialed.ready(false), accepted.ready(false));
-    near?;
-    far?;
-    Ok((dialed, accepted))
+    let greeting = rocky_secure::network::link::Greeting::default();
+    let (near, far) = tokio::join!(
+        async {
+            let (mut link, _) = dialed?.ready(&dialer.replica, &greeting).await?;
+            link.writer.flush().await?;
+            Ok::<_, rocky_secure::Error>(link)
+        },
+        async { accepted?.ready(&acceptor.replica, &greeting).await }
+    );
+    Ok((near?, far?.0))
 }
 
 async fn node(

@@ -10,8 +10,10 @@ pub async fn write(
     if bytes.is_empty() || bytes.len() > MAX_MESSAGE {
         return Err("message quota".into());
     }
-    stream.write_u32(u32::try_from(bytes.len())?).await?;
-    stream.write_all(bytes).await?;
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend(u32::try_from(bytes.len())?.to_be_bytes());
+    frame.extend(bytes);
+    stream.write_all(&frame).await?;
     stream.flush().await?;
     Ok(())
 }

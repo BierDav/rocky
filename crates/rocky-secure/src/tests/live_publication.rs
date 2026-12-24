@@ -11,7 +11,9 @@ pub(crate) async fn publish(
     cursors: &[ScopeFrontier],
 ) -> (PublicationOutcome, PublicationReceipt, usize) {
     let (near, far) = super::revocations::hello((alice, a), (bob, b), f).await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = network::link::testing::greeted((near.unwrap(), a), (far.unwrap(), b))
+        .await
+        .unwrap();
     let handle = near.channels.handle.clone();
     let (send, mut incoming) = tokio::sync::mpsc::channel(4);
     let left = rocky_platform::task::spawn(near.drive(tokio::sync::mpsc::channel(1).0));
@@ -106,8 +108,9 @@ async fn publication_preflight_sends_no_channel_when_a_bundle_scope_is_missing()
     .await
     .unwrap();
     let (near, far) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
-    let mut near = near.unwrap();
-    let _far = far.unwrap();
+    let (mut near, _far) = network::link::testing::greeted((near.unwrap(), &a), (far.unwrap(), &b))
+        .await
+        .unwrap();
     let outcome = near
         .channels
         .handle

@@ -1,4 +1,4 @@
-use super::*;
+use super::{link::Greeting, *};
 use rocky_core::NodeId;
 use rocky_credentials::DiscoverySecret;
 use std::{future::Future, pin::Pin};
@@ -64,16 +64,15 @@ pub type ContactFuture<'a> =
 pub trait ContactHandler: Send + Sync {
     fn answer(&self, peer: PublicKey, request: ContactRequest) -> ContactFuture<'_>;
 }
+fn validate_handover(contacts: &[ContactHint]) -> Result<(), Error> {
+    if contacts.len() > 16 {
+        return Err(denied("contact handover limit"));
+    }
+    contacts.iter().try_for_each(ContactHint::validate)
+}
 fn validate(request: &ContactRequest) -> Result<(), Error> {
     match request {
-        ContactRequest::Handover { contacts } => {
-            if contacts.len() > 16 {
-                return Err(denied("contact handover limit"));
-            }
-            for contact in contacts {
-                contact.validate()?;
-            }
-        }
+        ContactRequest::Handover { contacts } => validate_handover(contacts)?,
         ContactRequest::Discovery { root, values, .. }
             if values.len() > 32
                 || root.as_ref().is_some_and(|root| root.statement.is_some())
@@ -99,14 +98,37 @@ impl NativeSession {
             return Err(denied("contact handover limit"));
         }
         self.contact_handed += count;
-        let sealed = rocky_credentials::seal_discovery(self.contact_key, &encode(&payload)?)
-            .map_err(credential)?;
-        self.send(Message::Contacts(ContactMessage(sealed))).await
+        let sealed = self.seal_contacts(&payload)?;
+        self.send(Message::Contacts(sealed)).await
     }
-    fn open_contact(&mut self, message: ContactMessage) -> Result<Payload, Error> {
+    fn seal_contacts(&self, payload: &impl Serialize) -> Result<ContactMessage, Error> {
+        rocky_credentials::seal_discovery(self.contact_key, &encode(payload)?)
+            .map(ContactMessage)
+            .map_err(credential)
+    }
+    fn unseal_contacts<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        message: &ContactMessage,
+    ) -> Result<T, Error> {
         let bytes =
             rocky_credentials::open_discovery(self.contact_key, &message.0).map_err(credential)?;
-        let payload = decode(&bytes)?;
+        decode(&bytes)
+    }
+    pub(super) async fn send_greeting(&mut self, greeting: &Greeting) -> Result<(), Error> {
+        validate_handover(&greeting.contacts)?;
+        let sealed = self.seal_contacts(greeting)?;
+        self.send(Message::Ready(sealed)).await
+    }
+    pub(super) async fn receive_greeting(&mut self) -> Result<Greeting, Error> {
+        let Message::Ready(sealed) = self.answered().await? else {
+            return Err(denied("link ready response"));
+        };
+        let greeting: Greeting = self.unseal_contacts(&sealed)?;
+        validate_handover(&greeting.contacts)?;
+        Ok(greeting)
+    }
+    fn open_contact(&mut self, message: ContactMessage) -> Result<Payload, Error> {
+        let payload = self.unseal_contacts(&message)?;
         let count = handover_count(&payload);
         if self.contact_received + count > 16 {
             return Err(denied("contact handover limit"));

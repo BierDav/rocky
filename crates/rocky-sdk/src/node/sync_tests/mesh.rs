@@ -285,7 +285,9 @@ async fn revoked_peers_receive_no_contact_or_discovery_material_and_are_unknown_
                 .transport
                 .connect("memory:a", Protocol::Link, None)
                 .await?;
-            let a_key = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let a_key = rocky_secure::PeerId::of(
+                PrivateKey::from_bytes(&a.vault.get("node")?).public_key(),
+            );
             assert!(
                 rocky_secure::network::link::Link::open(
                     stream,

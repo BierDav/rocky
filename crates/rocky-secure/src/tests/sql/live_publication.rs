@@ -44,7 +44,9 @@ async fn publication_delivers_an_individual_operation_above_64_kib() {
         (&a, alice.clone(), f.credentials(&alice, f.full())),
     )
     .await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = link::testing::greeted((near.unwrap(), &b), (far.unwrap(), &a))
+        .await
+        .unwrap();
     let handle = far.channels.handle.clone();
     let (send, mut incoming) = tokio::sync::mpsc::channel(4);
     let left = rocky_platform::task::spawn(far.drive(tokio::sync::mpsc::channel(1).0));
@@ -122,7 +124,9 @@ async fn an_over_budget_publication_sends_nothing_and_native_repair_recovers_lar
         (&a, alice.clone(), f.credentials(&alice, f.full())),
     )
     .await;
-    let (near, mut far) = (near.unwrap(), far.unwrap());
+    let (near, mut far) = link::testing::greeted((near.unwrap(), &b), (far.unwrap(), &a))
+        .await
+        .unwrap();
     let handle = far.channels.handle.clone();
     assert!(matches!(
         handle.publish_committed(&a, &[cursor]).await.unwrap(),

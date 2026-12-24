@@ -1152,6 +1152,13 @@ fn stored_row(
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn held_changes(&self) -> Result<Vec<HeldChange>, Error> {
+        for _ in 1..listing::LISTING_PASSES {
+            self.refresh_closed_held(None).await?;
+            match self.list_held_changes().await {
+                Err(Error::RetryExhausted) => continue,
+                listed => return listed,
+            }
+        }
         self.refresh_closed_held(None).await?;
         self.list_held_changes().await
     }

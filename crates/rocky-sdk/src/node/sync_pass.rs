@@ -142,6 +142,7 @@ impl Node {
         {
             return Ok(outcome);
         }
+        self.regard_admins_as_issuers().await?;
         let settings = self.settings.lock().await.clone();
         self.renew_when_due(transport, &settings).await?;
         self.renew_for_rotated_keys(transport, &settings).await?;

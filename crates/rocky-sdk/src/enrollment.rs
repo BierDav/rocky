@@ -997,7 +997,7 @@ impl Settings {
             return Err("contact capacity reached".into());
         }
         if record.issuer && !self.issuers.contains(&record.node) {
-            if self.issuers.len() >= MAX_ISSUERS {
+            if self.issuer_count() >= MAX_ISSUERS {
                 return Err("issuer capacity reached".into());
             }
             self.issuers.push(record.node);
@@ -1022,7 +1022,7 @@ impl Settings {
         for node in nodes {
             if self.peers.contains_key(node)
                 && !self.issuers.contains(node)
-                && self.issuers.len() < MAX_ISSUERS
+                && self.issuer_count() < MAX_ISSUERS
             {
                 self.issuers.push(*node);
                 if let Some(meta) = self.contact_meta.get_mut(node) {
@@ -3315,6 +3315,13 @@ impl Settings {
                 .map(|key| rocky_credentials::PeerId::of(*key)),
         );
         ids.len()
+    }
+    fn issuer_count(&self) -> usize {
+        let unresolved = self
+            .contact_refs
+            .iter()
+            .filter(|(id, entry)| entry.issuer && !self.resolved_refs.contains(id));
+        self.issuers.len() + unresolved.count()
     }
     fn with_saved_contacts(&self) -> Self {
         let mut saved = self.clone();

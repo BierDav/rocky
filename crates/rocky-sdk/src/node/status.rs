@@ -606,7 +606,8 @@ impl Node {
             );
             span.record("outcome", if result.is_ok() { "ok" } else { "error" });
 
-            result
+            let replaced = self.replace_exposed_keys_no_admin_renewed().await;
+            result.and_then(|outcome| replaced.map(|()| outcome))
         };
         self.try_ensure_tip_node().await;
         let peers = peers.into_inner().unwrap_or_else(PoisonError::into_inner);

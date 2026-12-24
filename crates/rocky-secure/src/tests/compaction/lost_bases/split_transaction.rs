@@ -104,6 +104,20 @@ impl Devices {
 
 #[tokio::test]
 async fn a_removed_devices_split_transaction_holds_nothing_back() {
+    a_removed_devices_split_transaction_is_dropped(&MEMBERS).await;
+}
+
+#[tokio::test]
+async fn half_a_named_transaction_is_dropped_where_the_removal_is_unknown() {
+    a_removed_devices_split_transaction_is_dropped(&[SEALS, HOLDS_BOTH]).await;
+}
+
+#[tokio::test]
+async fn a_whole_named_transaction_is_dropped_where_the_removal_is_unknown() {
+    a_removed_devices_split_transaction_is_dropped(&ONLY_TAGS).await;
+}
+
+async fn a_removed_devices_split_transaction_is_dropped(know_of_the_removal: &[usize]) {
     let mut devices = Devices::following_main(4).await;
     let [items, tags] = devices.scopes();
     for device in ONLY_TAGS {
@@ -124,11 +138,14 @@ async fn a_removed_devices_split_transaction_holds_nothing_back() {
     let insert = "INSERT INTO items(key,title) VALUES('r','never at the others')";
     identity_insert(&both, insert, vec![]).await.unwrap();
     both.run("COMMIT", vec![]).await.unwrap();
-    for scope in [items, tags] {
-        devices
-            .receive_by(&[REMOVED], (REMOVED, HOLDS_BOTH), scope)
-            .await;
-    }
+    let to_both = (REMOVED, HOLDS_BOTH);
+    devices.receive_by(&[REMOVED], to_both, items).await;
+    let without_its_outcome = 1;
+    devices
+        .receive_first_by(without_its_outcome, &[REMOVED], to_both, tags)
+        .await;
+    devices.edits_the_tag(HOLDS_BOTH).await;
+    devices.receive_by(&[REMOVED], to_both, tags).await;
     for device in ONLY_TAGS {
         devices
             .receive_by(&[REMOVED], (REMOVED, device), tags)
@@ -142,9 +159,9 @@ async fn a_removed_devices_split_transaction_holds_nothing_back() {
         rocky_credentials::RevocationMode::Lost,
         Vec::new(),
     );
-    for device in MEMBERS {
+    for device in know_of_the_removal {
         devices
-            .at(device)
+            .at(*device)
             .learn_revocations(&removal)
             .await
             .unwrap();
@@ -179,7 +196,7 @@ async fn a_removed_devices_split_transaction_holds_nothing_back() {
     for device in MEMBERS {
         assert_eq!(
             devices.tag(device).await,
-            [[text("+<edit><edit>")]],
+            [[text("+<edit><edit><edit>")]],
             "{device}"
         );
     }

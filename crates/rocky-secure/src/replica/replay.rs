@@ -1,8 +1,7 @@
-use super::compaction::author_mark;
+use super::compaction::{author_mark, names_its_transaction};
 use super::*;
 use rocky_core::TableClass;
 use rocky_core::replay::{DropReason, Intent, TransactionOutcome};
-use rocky_credentials::AuthorMark;
 use rocky_storage::partition_sql::{TablePartitions, split_intent};
 
 mod base;
@@ -1889,10 +1888,11 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let mut admitted = true;
-            for (frame, ..) in intents {
+            for (frame, .., member) in intents {
                 let header = &frame.operation_ref()?.header;
+                let place = (i64::from(*member), i64::from(transaction.1));
                 let open = self.open_era(header.extensions.scope.domain).await?;
-                admitted &= self.left_out(header, open).await? == LeftOut::No;
+                admitted &= self.left_out(header, place, open).await? == LeftOut::No;
             }
             let own = own.map_or_else(Vec::new, |own| own.members);
             let mut opened = Vec::with_capacity(own.len());
@@ -1956,6 +1956,7 @@ impl<A: RowApplication> Inner<A> {
     async fn left_out(
         &self,
         header: &p2panda_core::Header<Extensions>,
+        place: (i64, i64),
         era: i64,
     ) -> Result<LeftOut, Error> {
         let extension = &header.extensions;
@@ -1964,26 +1965,25 @@ impl<A: RowApplication> Inner<A> {
             return Ok(LeftOut::No);
         };
         let graph = self.graph_for(domain)?;
-        let written = author_mark(header)?;
-        let reaches = |marks: &[AuthorMark]| {
-            marks
-                .binary_search_by_key(&written.author, |mark| mark.author)
-                .is_ok_and(|at| written.sequence <= marks[at].sequence)
-        };
-        let named = reaches(&graph.abandoned_writes(seal).map_err(credential)?)
-            && !reaches(&graph.seal_frontier(seal).map_err(credential)?);
-        let revoked = named
-            || self.config.revocations.has_revocations()
-                && self.revoked_chain(&self.stored_chain(extension.chain).await?)?;
-        if !revoked
+        let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
+        let revocations = &self.config.revocations;
+        if abandoned.is_empty() && !revocations.has_revocations()
             || era < self.open_era(domain).await?
-            || !Self::sealed_frame_path(graph, extension.tip, seal)?.reaches_source()
         {
             return Ok(LeftOut::No);
         }
-        Ok(match named {
-            true => LeftOut::NamedByTheSeal,
-            false => LeftOut::ByARevokedAuthor,
+        let path = Self::sealed_frame_path(graph, extension.tip, seal)?;
+        if !path.reaches_source() {
+            return Ok(LeftOut::No);
+        }
+        if names_its_transaction(author_mark(header)?, Some(place), &path, &abandoned)? {
+            return Ok(LeftOut::NamedByTheSeal);
+        }
+        let revoked = revocations.has_revocations()
+            && self.chain_revoked_for_good(&self.stored_chain(extension.chain).await?)?;
+        Ok(match revoked {
+            true => LeftOut::ByARevokedAuthor,
+            false => LeftOut::No,
         })
     }
 
@@ -1999,18 +1999,26 @@ impl<A: RowApplication> Inner<A> {
         let mut starts = Vec::new();
         for row in rows(
             &self.conn,
-            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=0 AND r.dropped IS NOT 'admission'",
+            "SELECT r.era,r.clock,r.author,r.sequence,r.member,r.members,r.scope,o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=0 AND r.dropped IS NOT 'admission'",
         )
         .await?
         {
             let order = order_of(&row)?;
-            let [.., SqlValue::Integer(id), SqlValue::Blob(header)] = row.as_slice() else {
+            let [
+                ..,
+                SqlValue::Integer(member),
+                SqlValue::Integer(members),
+                SqlValue::Integer(id),
+                SqlValue::Blob(header),
+            ] = row.as_slice()
+            else {
                 return Err(corrupt());
             };
+            let place = (*member, *members);
             let header: p2panda_core::Header<Extensions> = decode(header)?;
             if header.extensions.scope.domain == domain
                 && self.replayed_scope(header.extensions.scope)
-                && self.left_out(&header, order.0).await? != LeftOut::No
+                && self.left_out(&header, place, order.0).await? != LeftOut::No
             {
                 starts.push((*id, order));
             }
@@ -2148,7 +2156,11 @@ impl<A: RowApplication> Inner<A> {
                 let left_out = match redo.order.0 >= rules.hints_from_era {
                     true => {
                         let header = &frame.operation_ref()?.header;
-                        self.left_out(header, redo.order.0).await?
+                        let members = payload
+                            .membership()
+                            .map_or(1, |membership| membership.members.len() as i64);
+                        let place = (i64::from(member), members);
+                        self.left_out(header, place, redo.order.0).await?
                     }
                     false => LeftOut::No,
                 };

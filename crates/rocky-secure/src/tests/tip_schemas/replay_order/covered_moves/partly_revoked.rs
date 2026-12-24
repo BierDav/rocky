@@ -1,5 +1,6 @@
 use super::*;
 mod after_a_year;
+mod kept_headers;
 use rocky_credentials::{
     CredentialChain, DatabaseContext, Revocation, RevocationSet, SignedRevocation,
 };
@@ -78,6 +79,26 @@ impl World {
         let unlinked = chain.unlink(person, app, crate::now().unwrap(), node);
         let unlinked = RevocationSet::try_from(vec![unlinked.unwrap()]).unwrap();
         self.everyone_merges(&unlinked).await;
+    }
+    async fn everyone_only_knows_the_place_of(&self, written: usize) {
+        let header = &self.frames[written].frame.operation_ref().unwrap().header;
+        for device in READERS {
+            let class = crate::replica::Class::Background;
+            let inner = self.replica(device).inner.lock(class).await;
+            inner.place_superseded_for_test(header).await.unwrap();
+        }
+    }
+    async fn sealer_forgets_the_rights_of(&self, written: usize) {
+        let sealer = self.replica(SEALER);
+        {
+            let class = crate::replica::Class::Background;
+            let inner = sealer.inner.lock(class).await;
+            let unnamed = "UPDATE secure_operations SET chain=zeroblob(32) WHERE hash=?";
+            let hash = self.frames[written].frame.id().unwrap();
+            let changed = inner.conn.execute(unnamed, [hash.as_bytes().to_vec()]);
+            assert_eq!(changed.await.unwrap(), 1);
+        }
+        sealer.sweep_chains_for_test().await;
     }
     async fn abandoned_by_the_next_seal(&self) -> Vec<u64> {
         let abandoned = self.devices.contents(SEALER).await.abandoned;
@@ -295,4 +316,75 @@ async fn writes_of_a_device_whose_link_is_void_hold_nothing_back() {
     world.seal(&[gone]).await;
     world.everyone_reads_the_same().await;
     world.nothing_is_held_back().await;
+}
+
+#[tokio::test]
+async fn a_known_place_closes_the_gap_of_revoked_rights() {
+    let mut world = World::with_two_rows_in_each_table().await;
+    let widened = world.writes_with_rights_an_admin_widened().await;
+    let placed = world.add(WRITER, "tags", "placed", "not readable").await;
+    world.run(WRITER, EDITS_B).await;
+    let last = world.newest(WRITER, "items").await;
+    world.settle(&[placed]).await;
+    world.everyone_only_knows_the_place_of(placed).await;
+    world.everyone_learns(None, Some(widened)).await;
+
+    let named = world.abandoned_by_the_next_seal().await;
+    assert_eq!(named, [world.sequence(last)]);
+    world.seal(&[placed]).await;
+    world.everyone_reads_the_same().await;
+    world.nothing_is_held_back().await;
+}
+
+#[tokio::test]
+async fn a_write_whose_rights_are_forgotten_may_be_another_persons_on_the_same_device() {
+    let mut world = World::with_two_rows_in_each_table().await;
+    let before = person(b"the person before");
+    let of_the_one_before = world.writes_as(&before, None).await;
+    let covered = world.add(WRITER, "tags", "before", "covered").await;
+    world.settle(&[]).await;
+    world.is_unlinked_by(&before, &of_the_one_before).await;
+    world.writes_as(&world.owner(), None).await;
+    let gap = world.add(WRITER, "tags", "late", "nobody has this").await;
+    world.run(WRITER, EDITS_B).await;
+    let last = world.newest(WRITER, "items").await;
+    world.settle(&[gap]).await;
+    let owner = Some(world.owner().public_key());
+    world.everyone_learns(owner, None).await;
+
+    let named = world.abandoned_by_the_next_seal().await;
+    assert_eq!(named, [world.sequence(last)]);
+    world.sealer_forgets_the_rights_of(covered).await;
+    assert!(world.abandoned_by_the_next_seal().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_contest_known_to_one_device_drops_nothing_there() {
+    let mut world = World::with_two_rows_in_each_table().await;
+    world.run(WRITER, EDITS_B).await;
+    let late = world.newest(WRITER, "items").await;
+    world.settle(&[late]).await;
+    let edit = "UPDATE items SET title=title||'<sealer>' WHERE key='a'";
+    world.run(SEALER, edit).await;
+    world.settle(&[late]).await;
+    world.seal(&[late]).await;
+    world.settle(&[]).await;
+    world.everyone_reads("b", "+<writer>").await;
+
+    let other = person(b"the other person");
+    let node = &world.devices.keys[WRITER];
+    let of_the_owner = world.linked_by(&world.owner(), node);
+    let of_the_other = world.linked_by(&other, node);
+    let mut contest = RevocationSet::default();
+    for chain in [&of_the_owner, &of_the_other] {
+        contest.link(chain.certificate().unwrap().clone()).unwrap();
+    }
+    let learned = world.replica(PLAIN).learn_revocations(&contest).await;
+    learned.unwrap();
+    world.everyone_merges(&contest).await;
+    world.is_unlinked_by(&other, &of_the_other).await;
+    world.settle(&[]).await;
+    world.everyone_reads("b", "+<writer>").await;
+    world.seal(&[]).await;
+    world.everyone_reads("b", "+<writer>").await;
 }

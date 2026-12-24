@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 async fn insert_over_two_tables(replica: &Replica, key: &str) {
     let sql = session(replica).await;
@@ -15,6 +16,23 @@ async fn insert_over_two_tables(replica: &Replica, key: &str) {
 }
 
 impl Devices {
+    async fn owing_outcomes((writes, owes): (usize, usize), count: i64) -> Self {
+        let mut devices = Self::following_main(2).await;
+        let [items, tags] = devices.scopes();
+        insert(devices.at(owes), "own", "only a peer has it").await;
+        for number in 0..count {
+            insert_over_two_tables(devices.at(writes), &number.to_string()).await;
+        }
+        devices.receive_by(&[owes], (owes, writes), items).await;
+        devices.lose_store(owes).await;
+        devices.report_frontiers(writes, owes).await;
+        for scope in [items, tags] {
+            devices.receive_by(&[writes], (writes, owes), scope).await;
+        }
+        devices.receive_by(&[owes], (writes, owes), items).await;
+        assert_eq!(devices.outcomes_missing_from(owes, owes).await, count);
+        devices
+    }
     async fn rolls_back_to_an_older_copy(&mut self, device: usize, witness: usize) {
         let [items, _] = self.scopes();
         self.replicas[device].take().unwrap().close().await;
@@ -82,7 +100,8 @@ async fn a_retired_store_reads_a_new_transaction_and_owes_no_outcome_for_it() {
     );
     let domain = devices.lineage.domain;
     devices.at(retired).finalize_path(domain).await.unwrap();
-    assert!(!devices.at(retired).owes_outcomes().await);
+    let owes = devices.at(retired).owes_outcomes().await;
+    assert!(!owes.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -186,23 +205,7 @@ async fn a_verdict_known_before_its_seal_finalizes_waits_for_the_own_log() {
 #[tokio::test]
 async fn an_outcome_that_cannot_be_stated_holds_back_no_other() {
     let (writes, returns) = (0, 1);
-    let mut devices = Devices::following_main(2).await;
-    let [items, tags] = devices.scopes();
-    insert(devices.at(returns), "own", "only a peer has it").await;
-    for key in ["one", "two", "three"] {
-        insert_over_two_tables(devices.at(writes), key).await;
-    }
-    devices
-        .receive_by(&[returns], (returns, writes), items)
-        .await;
-    devices.lose_store(returns).await;
-    devices.report_frontiers(writes, returns).await;
-    for scope in [items, tags] {
-        devices
-            .receive_by(&[writes], (writes, returns), scope)
-            .await;
-    }
-    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 3);
+    let devices = Devices::owing_outcomes((writes, returns), 3).await;
     let transactions = devices.transactions(returns).await;
     let first = transactions.iter().min().unwrap();
     let hex: String = first.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -218,9 +221,6 @@ async fn an_outcome_that_cannot_be_stated_holds_back_no_other() {
         inner.conn.execute(sql, ()).await.unwrap();
     };
     change(&fails).await;
-    devices
-        .receive_by(&[returns], (writes, returns), items)
-        .await;
     let domain = devices.lineage.domain;
     let failed = devices.at(returns).finalize_path(domain).await.unwrap_err();
     assert!(
@@ -310,4 +310,40 @@ async fn an_outcome_decided_without_a_signing_key_is_stated_once_there_is_one() 
             .await,
         0
     );
+}
+
+#[tokio::test]
+async fn a_dropped_pass_still_owes_the_outcomes_it_took() {
+    let (writes, owes) = (0, 1);
+    let devices = Devices::owing_outcomes((writes, owes), 3).await;
+    let domain = devices.lineage.domain;
+    let still_owes = devices.at(owes).owes_outcomes().await;
+    let mut pass = Box::pin(devices.at(owes).finalize_path(domain));
+    while still_owes.load(Ordering::Relaxed) {
+        let polled = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(pass.as_mut().poll(context).is_ready())
+        });
+        assert!(
+            !polled.await,
+            "the pass gives way after it took the outcomes"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(pass);
+    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 3);
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_flush_leaves_the_outcomes_of_later_steps_owed() {
+    let (writes, owes) = (0, 1);
+    let more_than_one_step = 9;
+    let devices = Devices::owing_outcomes((writes, owes), more_than_one_step).await;
+    let domain = devices.lineage.domain;
+    devices.at(owes).fail_flushes(1).await;
+    devices.at(owes).finalize_path(domain).await.unwrap_err();
+    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 1);
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 0);
 }

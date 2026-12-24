@@ -708,16 +708,33 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+struct OwedUntilFinished(Option<Arc<AtomicBool>>);
+
+impl OwedUntilFinished {
+    fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OwedUntilFinished {
+    fn drop(&mut self) {
+        if let Some(owes_outcomes) = &self.0 {
+            owes_outcomes.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     #[cfg(test)]
-    pub(crate) async fn owes_outcomes(&self) -> bool {
+    pub(crate) async fn owes_outcomes(&self) -> Arc<AtomicBool> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner.owes_outcomes.load(Ordering::Relaxed)
+        inner.owes_outcomes.clone()
     }
     pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
-        let owed = {
+        let (owed, unfinished) = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            inner.take_owed_outcomes().await?
+            let owed = inner.take_owed_outcomes().await?;
+            (owed, OwedUntilFinished(Some(inner.owes_outcomes.clone())))
         };
         let mut failed = None;
         for step in owed.chunks(OWED_PER_LOCK) {
@@ -741,6 +758,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.publish_revision().await?;
             }
         }
+        unfinished.finish();
         failed.map_or(Ok(()), Err)
     }
 }

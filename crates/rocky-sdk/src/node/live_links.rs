@@ -856,7 +856,7 @@ impl Node {
             true => liveness::HealthReports::AtOnce,
             false => liveness::HealthReports::Unwanted,
         };
-        let accepted = {
+        let refused = {
             self.replica.flush().await?;
             let mut admission_excludes_revocation_receipt = self.settings.lock().await;
             if let Some(statement) = self
@@ -883,8 +883,10 @@ impl Node {
                 };
                 old_direction_kept && (old.usable() || old.draining_short())
             });
-            if existing_link_wins {
-                false
+            if authority.has_changed()? {
+                Some(CloseReason::Authority)
+            } else if existing_link_wins {
+                Some(CloseReason::Duplicate)
             } else {
                 if let Some(old) = entries.insert(
                     peer,
@@ -917,22 +919,20 @@ impl Node {
                             error: None,
                         });
                 }
-                true
+                None
             }
         };
         drop(accepting);
-        if !accepted {
+        if let Some(reason) = refused {
             let _ = opened
                 .writer
-                .send(Frame::new(
-                    opened.direction,
-                    Message::Close {
-                        reason: CloseReason::Duplicate,
-                    },
-                ))
+                .send(Frame::new(opened.direction, Message::Close { reason }))
                 .await;
             let _ = opened.writer.finish().await;
-            return Ok(());
+            return match reason {
+                CloseReason::Authority => Err(authority_changed()),
+                _ => Ok(()),
+            };
         }
         if persistent || dialed {
             self.inbound_sync(peer);
@@ -1400,4 +1400,8 @@ pub(super) async fn close_after_a_failed_write(link: link::Link) -> Result<Close
         return Err("the peer still reads".into());
     }
     next_close(&mut io).await
+}
+#[cfg(test)]
+pub(super) async fn close_by_the_peer(link: link::Link) -> Result<CloseReason, Failure> {
+    next_close(&mut io::Io::start(link, None)).await
 }

@@ -1226,6 +1226,50 @@ async fn a_pause_does_not_wait_for_a_peer_that_never_completes_its_replacement_l
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_link_whose_rights_change_while_it_completes_never_opens() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let b = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&a, crate::Access::Read)),
+            )
+            .await?;
+            targets(&b, std::slice::from_ref(&a)).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let completing = completing_link(&b, &a).await?;
+            let chain = a.settings.lock().await.credentials.clone();
+            a.replica.renew_credentials(chain).await?;
+            let greeting = b.greeting(&completing).await?;
+            let (link, _) = completing.ready(&b.replica, &greeting).await?;
+            until(|| !service.live.accepts(peer)).await;
+            assert_eq!(
+                crate::node::live_links::close_by_the_peer(link).await?,
+                link::CloseReason::Authority
+            );
+            let opened = |event: &crate::activity::ActivityEvent| {
+                matches!(
+                    event.detail,
+                    crate::activity::ActivityKind::LinkOpened { .. }
+                )
+            };
+            assert!(
+                !a.activity.after(0).events.iter().any(opened),
+                "a link that opens only to close again uses up the immediate redial"
+            );
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
 struct EofLinks(Arc<dyn Transport>);
 impl Transport for EofLinks {
     fn request<'a>(

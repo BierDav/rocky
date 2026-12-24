@@ -91,7 +91,8 @@ impl<A: RowApplication> Inner<A> {
         if let Some(settled) = settled.known.get(&scope) {
             return Ok(*settled);
         }
-        let held_and_settled = self.holds(scope).await?
+        let held_and_settled = self.has_scope_key(scope)
+            && self.holds(scope).await?
             && !self.restoring(scope).await?
             && (settled.a_seal_covers_every_table
                 || Box::pin(self.readable_blockers(scope)).await?.is_empty());

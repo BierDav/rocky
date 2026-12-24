@@ -33,6 +33,7 @@ const REPLAYED_CLOCK_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_clock ON secure_replayed(clock)";
 const REPLAYED_AUTHOR_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_replayed_author ON secure_replayed(scope,era,author,sequence,clock)";
 pub(crate) const KEPT_OUTCOMES: i64 = 4096;
+pub(super) const UNSEALED_WRITES_OF_A_CUT: &str = "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE +scope=? AND +sealed=0 AND (era<>? OR dropped='admission') AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence";
 const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
 const REPLAYED_REDERIVE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS secure_replayed_rederive(scope INTEGER PRIMARY KEY)";
@@ -1420,7 +1421,7 @@ impl<A: RowApplication> Inner<A> {
             let rows = collect_rows(
                 self.conn
                     .query(
-                        "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE scope=? AND sealed=0 AND (era<>? OR dropped='admission') AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence",
+                        UNSEALED_WRITES_OF_A_CUT,
                         [*scope, target, *scope, bound, *through],
                     )
                     .await?,

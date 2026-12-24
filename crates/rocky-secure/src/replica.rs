@@ -50,6 +50,7 @@ pub(crate) mod generation;
 pub use file::ReplicaFile;
 mod schemas;
 mod staging;
+mod statistics;
 pub use staging::SchemaStage;
 mod inplace;
 pub use schemas::{

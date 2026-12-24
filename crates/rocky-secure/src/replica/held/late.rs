@@ -13,6 +13,7 @@ struct Refresh {
 }
 const TOKEN_RECORDS: usize = 64;
 const PAGE_RECORDS: usize = 32;
+pub(in crate::replica) const NEXT_KEPT_WRITES: &str = "SELECT scope,author,sequence,header,body FROM secure_operations INDEXED BY secure_operations_scope WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?";
 
 fn token_array_header(count: u64) -> Vec<u8> {
     match count {
@@ -560,15 +561,20 @@ impl<A: RowApplication> Inner<A> {
         let mut reseeds = BTreeSet::new();
         let mut after = (Vec::new(), Vec::new(), -1);
         loop {
-            let records = collect_rows(self.conn.query(
-                "SELECT scope,author,sequence,header,body FROM secure_operations WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?",
-                bindings(vec![
-                    SqlValue::Blob(after.0.clone()),
-                    SqlValue::Blob(after.1.clone()),
-                    SqlValue::Integer(after.2),
-                    SqlValue::Integer(checkpoint::STEP_OPERATIONS as i64),
-                ]),
-            ).await?).await?;
+            let records = collect_rows(
+                self.conn
+                    .query(
+                        NEXT_KEPT_WRITES,
+                        bindings(vec![
+                            SqlValue::Blob(after.0.clone()),
+                            SqlValue::Blob(after.1.clone()),
+                            SqlValue::Integer(after.2),
+                            SqlValue::Integer(checkpoint::STEP_OPERATIONS as i64),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?;
             #[cfg(test)]
             crate::replica::held_at_once(records.len());
             let Some(last) = records.last() else {

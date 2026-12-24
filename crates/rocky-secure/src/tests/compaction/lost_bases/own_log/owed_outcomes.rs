@@ -474,6 +474,34 @@ async fn an_unproven_table_keeps_a_pass_from_taking_its_outcomes() {
 }
 
 #[tokio::test]
+async fn a_finalized_seal_is_reported_although_an_owed_outcome_fails() {
+    let (writes, owes) = (0, 1);
+    let devices = Devices::following_main(2).await;
+    let [items, tags] = devices.scopes();
+    let domain = devices.lineage.domain;
+    insert(devices.at(writes), "sealed", "one table").await;
+    let tip = devices.at(writes).followed_tip().await;
+    let covered = devices.at(writes).seal_frontier(domain, false).await;
+    let seal = sign_seal(&devices.lineage, tip, covered.unwrap());
+    insert_over_two_tables(devices.at(writes), "open").await;
+    let replica = devices.at(owes);
+    replica.lose_node_author().await;
+    for scope in [items, tags] {
+        devices.receive_by(&[writes], (writes, owes), scope).await;
+    }
+    devices
+        .execute(owes, "CREATE TRIGGER outcomes_fail BEFORE INSERT ON secure_outcomes BEGIN SELECT RAISE(ABORT,'this outcome fails'); END")
+        .await;
+    devices.signs_again(owes).await;
+    publish_seal(&devices.lineage, replica, seal).await;
+    assert_eq!(replica.finalize_arrived(domain).await.unwrap(), 1);
+    replica.finalize_arrived(domain).await.unwrap_err();
+    devices.execute(owes, "DROP TRIGGER outcomes_fail").await;
+    replica.finalize_arrived(domain).await.unwrap();
+    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 0);
+}
+
+#[tokio::test]
 async fn a_log_that_only_a_report_makes_ready_gets_its_outcomes() {
     let (writes, owes) = (0, 1);
     let mut devices = Devices::owing_outcomes((writes, owes), 3).await;

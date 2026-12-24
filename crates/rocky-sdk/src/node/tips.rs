@@ -354,9 +354,12 @@ impl Node {
         let action = SealAction::Continue {
             schema: graph.schema(tip)?,
         };
-        let advances = self
+        let rocky_secure::SealContents {
+            advances,
+            abandoned,
+        } = self
             .replica
-            .seal_advances(scope, tip, false)
+            .seal_contents(scope, tip, false)
             .await
             .map_err(refused)?;
         signer.endorse(SealStatement {
@@ -364,6 +367,7 @@ impl Node {
             scope,
             tip,
             advances,
+            abandoned,
             action,
         })
     }

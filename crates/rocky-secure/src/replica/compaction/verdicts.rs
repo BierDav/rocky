@@ -789,12 +789,7 @@ impl<A: RowApplication> Inner<A> {
                 materialized.push((*scope, *id));
             }
         }
-        let Some(changes) = self
-            .settled_seal_changes(domain, seal, &materialized, true)
-            .await?
-        else {
-            return Ok(false);
-        };
+        let changes = self.seal_changes(domain, seal, &materialized, true).await?;
         let settlement = self.settle(domain, seal, &changes).await?;
         if !self
             .decides_unstated(seal, &settlement, &changes, time)

@@ -307,6 +307,28 @@ async fn nothing_is_observable_when_the_group_does_not_commit() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_frame_without_its_chain_does_not_refuse_the_writes_in_its_group() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let source = open(&f, &dir.path().join("a.db"), &PrivateKey::new()).await;
+    let mut page = Vec::new();
+    for row in 1..=3u8 {
+        let written = source.author([row; 32], insert(&f, row), vec![]).await;
+        page.push(written.unwrap());
+    }
+    let mut without_its_chain = page[2].clone();
+    without_its_chain.take_chain();
+    page.insert(1, without_its_chain);
+    let target = open(&f, &dir.path().join("b.db"), &PrivateKey::new()).await;
+    let before = target.group_commits().await;
+
+    let received = target.receive_all(page).await;
+    let accepted: Vec<bool> = received.iter().map(Result::is_ok).collect();
+    assert_eq!(accepted, [true, false, true, true]);
+    assert_eq!(target.group_commits().await - before, 1, "one group");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_received_page_shares_one_flush_and_refuses_frames_alone() {
     let f = Fixture::new();
     let dir = Scratch::new().await;

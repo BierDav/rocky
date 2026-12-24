@@ -915,3 +915,55 @@ async fn sealing_a_tip_another_pass_already_sealed_leaves_its_successor_open() -
         })
         .await
 }
+
+#[tokio::test]
+async fn a_seal_abandons_what_it_leaves_out_of_a_removed_device() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut schema: serde_json::Value = serde_json::from_str(SCHEMA)?;
+            let mut notes = schema["tables"][0].clone();
+            notes["name"] = "notes".into();
+            schema["tables"]
+                .as_array_mut()
+                .ok_or("no tables")?
+                .push(notes);
+            let schema = Schema::parse(&schema.to_string())?;
+            let a = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
+            let invited = Some((&a, crate::Access::Full));
+            let b = enrolled_schema(&root.path().join("b"), &hub, "b", invited, &schema).await?;
+            a.follow_main().await?;
+            super::status::committed_frames(&b, "notes", "nobody has it").await?;
+            for frame in super::status::committed_frames(&b, "items", "behind a gap").await? {
+                a.replica.receive(frame).await?;
+            }
+            add_numbered(&a, 0).await?;
+            let removed = b.settings.lock().await.identity;
+            a.revoke(crate::enrollment::Revoke::Identity(removed))
+                .await?;
+            let scope = a.domain().scope;
+            let graph = a.replica.tip_graph(scope).await?;
+            let tip = a.replica.followed_tip().await;
+            let seal = graph.parent_seal(tip)?.ok_or("no seal")?;
+            let abandoned = &seal.statement.abandoned;
+            assert_eq!(
+                abandoned
+                    .iter()
+                    .map(|mark| mark.sequence)
+                    .collect::<Vec<_>>(),
+                [1]
+            );
+            assert!(
+                seal.statement
+                    .advances
+                    .iter()
+                    .all(|mark| mark.author != abandoned[0].author),
+                "the seal covers nothing of the removed device"
+            );
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}

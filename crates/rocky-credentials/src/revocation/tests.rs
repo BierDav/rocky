@@ -424,6 +424,84 @@ fn signing_adds_a_bounded_overhead() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn an_expired_statement_stays_only_while_it_is_needed() {
+    let publisher = PrivateKey::new();
+    let database = (publisher.public_key(), APP);
+    let signed = |time| {
+        let issuer = issuer_at(&publisher, time);
+        signed(
+            statement(&issuer.0, time, PrivateKey::new().public_key()),
+            &issuer,
+        )
+    };
+    let old = signed(NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY);
+    let fresh = signed(NOW);
+    let needed = BTreeSet::from([old.id().unwrap()]);
+    let merged = |needed: &BTreeSet<Commitment>, learned: &SignedRevocation| {
+        let mut set = single(&old);
+        set.merge_keeping(&single(learned), database, NOW, needed)
+            .unwrap();
+        set
+    };
+    let kept = merged(&needed, &fresh);
+    assert!(kept.get(&old.id().unwrap()).is_some());
+    assert_eq!(kept.live(NOW), 1);
+    assert_eq!(
+        kept.digest(NOW).unwrap(),
+        single(&fresh).digest(NOW).unwrap(),
+        "a kept statement starts no exchange"
+    );
+    assert_eq!(merged(&BTreeSet::new(), &fresh), single(&fresh));
+
+    let mut unaware = single(&fresh);
+    let learned = unaware.merge_keeping(&single(&old), database, NOW, &BTreeSet::new());
+    assert!(learned.unwrap().is_empty());
+    assert_eq!(unaware, single(&fresh));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn expired_statements_never_take_the_room_of_a_new_one() {
+    let publisher = PrivateKey::new();
+    let database = (publisher.public_key(), APP);
+    let old = issuer_at(&publisher, NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY);
+    let fresh = issuer(&publisher);
+    let large = |issuer: &(PrivateKey, CredentialChain), time: u64| {
+        let named = |index: u64| rocky_core::commitment("rocky.test", &index.to_le_bytes());
+        let body = Revocation {
+            capabilities: (time * 60..(time + 1) * 60).map(named).collect(),
+            ..statement(&issuer.0, time, PrivateKey::new().public_key())
+        };
+        single(&signed(body, issuer))
+    };
+    let bytes = |set: &RevocationSet| encode(set).unwrap().len();
+    let mut full = RevocationSet::new();
+    let hold = |set: &mut RevocationSet, index: u64| {
+        let expired = large(&old, NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY + index);
+        set.insert(expired.statements().next().unwrap().clone())
+            .unwrap();
+    };
+    hold(&mut full, 0);
+    let first = bytes(&full);
+    hold(&mut full, 1);
+    let each = bytes(&full) - first;
+    for index in 2..(MAX_REVOCATION_SET_BYTES / each - 1) as u64 {
+        hold(&mut full, index);
+    }
+    full.check_size().unwrap();
+    let needed: BTreeSet<Commitment> = full.statements.keys().copied().collect();
+    let mut learned = RevocationSet::new();
+    for index in 0..4 {
+        let new = large(&fresh, NOW + index);
+        learned
+            .insert(new.statements().next().unwrap().clone())
+            .unwrap();
+    }
+    let added = full.merge_keeping(&learned, database, NOW, &needed);
+    assert_eq!(added.unwrap().len(), 4);
+    assert_eq!(full, learned);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn a_root_statement_is_permanent() {
     let publisher = PrivateKey::new();
     let old = NOW - 10 * MAX_CHAIN_LIFETIME;
@@ -892,4 +970,131 @@ fn removing_the_last_revocation_preserves_the_database_binding() {
             })
             .is_err()
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_contested_node_is_ended_for_good_only_for_the_identity_that_unlinks_it() {
+    let [root, a, b, node] = [(); 4].map(|()| PrivateKey::new());
+    let a_chain = trusted(&root, &a).certify(&a, &node).unwrap();
+    let b_chain = trusted(&root, &b).certify(&b, &node).unwrap();
+    let mut known = RevocationSet::new();
+    for chain in [&a_chain, &b_chain] {
+        known.link(chain.certificate().unwrap().clone()).unwrap();
+    }
+    for chain in [&a_chain, &b_chain] {
+        assert!(known.ends_chain(chain).unwrap());
+        assert!(!known.ends_chain_for_good(chain).unwrap());
+    }
+    let unlink = a_chain.unlink(&a, APP, NOW, node.public_key()).unwrap();
+    known.insert(unlink).unwrap();
+    assert!(known.ends_chain_for_good(&a_chain).unwrap());
+    assert!(!known.ends_chain(&b_chain).unwrap());
+    let holders = [&a_chain, &b_chain];
+    let gone = known.ends_every_holder(node.public_key(), holders).unwrap();
+    assert!(!gone, "the other identity still holds the node");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_forked_link_stays_void_whatever_is_learned_later() {
+    let (_, certificates) = forked_links();
+    let forked = [1, 5].map(|index| CredentialChain(vec![certificates[index].clone()]));
+    let mut known = RevocationSet::new();
+    known.link(certificates[0].clone()).unwrap();
+    for chain in &forked {
+        assert!(!known.ends_chain_for_good(chain).unwrap());
+        known.link(chain.0[0].clone()).unwrap();
+    }
+    for later in &certificates {
+        known.link(later.clone()).unwrap();
+        for chain in &forked {
+            assert!(known.ends_chain_for_good(chain).unwrap());
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_link_past_the_limit_is_not_ended_for_good() {
+    let [root, identity] = [(); 2].map(|()| PrivateKey::new());
+    let mut known = RevocationSet::new();
+    let mut previous = None;
+    let mut chains = Vec::new();
+    for sequence in 0..=crate::MAX_MEMBERSHIP_NODES as u64 {
+        let node = PrivateKey::new();
+        let grant = trusted(&root, &identity);
+        let chain = grant
+            .certify_member(&identity, &node, sequence, previous)
+            .unwrap();
+        let certificate = chain.certificate().unwrap().clone();
+        previous = Some(certificate.id().unwrap());
+        known.link(certificate).unwrap();
+        chains.push((node, chain));
+    }
+    let (_, past_the_limit) = chains.last().unwrap();
+    assert!(known.ends_chain(past_the_limit).unwrap());
+    assert!(!known.ends_chain_for_good(past_the_limit).unwrap());
+    let (first, chain) = &chains[0];
+    let unlink = chain.unlink(&identity, APP, NOW, first.public_key());
+    known.insert(unlink.unwrap()).unwrap();
+    assert!(!known.ends_chain(past_the_limit).unwrap());
+}
+
+fn said_by_the_root(root: &PrivateKey, said: Revocation) -> RevocationSet {
+    let database = trusted(root, root).database_context(root.public_key());
+    let chain = CredentialChain::default();
+    let signed = SignedRevocation::sign_in(said, root, &chain, database.unwrap()).unwrap();
+    RevocationSet::try_from(vec![signed]).unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_device_with_a_valid_chain_is_not_gone() {
+    let [root, admin, other_admin, node] = [(); 4].map(|()| PrivateKey::new());
+    let chain = trusted(&root, &admin).certify(&admin, &node).unwrap();
+    let admins_chain = trusted(&root, &other_admin);
+    let removal = Revocation {
+        nodes: [crate::PeerId::of(node.public_key())].into(),
+        identities: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        ..statement(&other_admin, NOW, node.public_key())
+    };
+    let known = single(&signed(removal, &(other_admin, admins_chain)));
+    assert!(!known.ends_chain(&chain).unwrap());
+    assert!(
+        !known
+            .ends_every_holder(node.public_key(), [&chain])
+            .unwrap()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_removed_device_is_gone_even_if_a_chain_names_no_holder() {
+    let [root, node] = [(); 2].map(|()| PrivateKey::new());
+    let unnamed = trusted(&root, &node);
+    let known = said_by_the_root(&root, statement(&root, NOW, node.public_key()));
+    let gone = known.ends_every_holder(node.public_key(), [&unnamed]);
+    assert!(gone.unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_device_is_not_gone_while_a_chain_names_no_holder() {
+    let [root, holder, node] = [(); 3].map(|()| PrivateKey::new());
+    let unnamed = trusted(&root, &node);
+    let ends_the_unnamed = Revocation {
+        identities: BTreeSet::new(),
+        capabilities: [unnamed.0[0].id().unwrap()].into(),
+        ..statement(&root, NOW, node.public_key())
+    };
+    let mut known = said_by_the_root(&root, ends_the_unnamed);
+    let linked = trusted(&root, &holder).certify(&holder, &node).unwrap();
+    known.link(linked.certificate().unwrap().clone()).unwrap();
+    let unlink = linked.unlink(&holder, APP, NOW, node.public_key());
+    known.insert(unlink.unwrap()).unwrap();
+    for chain in [&unnamed, &linked] {
+        assert!(known.ends_chain_for_good(chain).unwrap());
+    }
+    let gone = |chains: &[&CredentialChain]| {
+        let chains = chains.iter().copied();
+        known.ends_every_holder(node.public_key(), chains).unwrap()
+    };
+    assert!(gone(&[&linked]));
+    assert!(!gone(&[&unnamed, &linked]));
 }

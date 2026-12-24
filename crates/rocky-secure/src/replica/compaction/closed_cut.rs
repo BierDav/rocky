@@ -1,4 +1,6 @@
 use super::*;
+use crate::replica::tips::FramePath;
+use rocky_credentials::AuthorMark;
 
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn keep_transactions_whole(
@@ -6,7 +8,6 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: &SignedSeal,
         changes: &mut [SealChange],
-        reading: &mut Reading,
     ) -> Result<(), Error> {
         let depth = self.seal_depth(domain, seal).await?;
         let skipped = self
@@ -44,7 +45,7 @@ impl<A: RowApplication> Inner<A> {
             }
             for index in grown {
                 let change = &mut changes[index];
-                self.exclude_dependents(change.id, change.bound, &mut change.excluded, reading)
+                self.exclude_dependents((change.id, change.bound), seal, &mut change.excluded)
                     .await?;
                 change.through = self
                     .last_included(change.id, change.bound, &change.excluded)
@@ -152,67 +153,122 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn exclude_dependents(
         &self,
-        id: i64,
-        bound: i64,
+        (id, bound): (i64, i64),
+        seal: &SignedSeal,
         excluded: &mut BTreeMap<i64, Vec<u8>>,
-        reading: &mut Reading,
     ) -> Result<bool, Error> {
-        if excluded.is_empty() || self.last_included(id, bound, excluded).await? == bound {
+        let heads = self.left_out_heads(id, seal).await?;
+        if excluded.is_empty() && heads.is_empty()
+            || self.last_included(id, bound, excluded).await? == bound
+        {
             return Ok(false);
         }
-        let suffix = self.unsealed_suffix(id, bound, excluded).await?;
+        let suffix = self
+            .unsealed_suffix((id, bound), seal, excluded, heads)
+            .await?;
         let mut holds = HashMap::new();
         let mut grew = false;
         for (position, hash) in &suffix.order {
-            if !excluded.contains_key(position)
-                && self.held_back(*hash, &suffix, &mut holds, reading).await?
-            {
+            if !excluded.contains_key(position) && suffix.holds_back(*hash, &mut holds)? {
                 excluded.insert(*position, hash.as_bytes().to_vec());
                 grew = true;
             }
         }
         Ok(grew)
     }
-    async fn unsealed_suffix(
+    async fn left_out_heads(
         &self,
         id: i64,
-        bound: i64,
+        seal: &SignedSeal,
+    ) -> Result<HashMap<Hash, SuffixFrame>, Error> {
+        let graph = self.graph_for(seal.statement.scope)?;
+        let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
+        let scope = self.scope_of_id(id).await?;
+        let mut refused = Vec::new();
+        for kept in self.kept_revoked_heads_of(scope).await? {
+            refused.push(kept.header);
+        }
+        let rejected = "SELECT header FROM secure_operations WHERE scope=? AND status='rejected'";
+        for row in collect_rows(self.conn.query(rejected, [encode(&scope)?]).await?).await? {
+            let [SqlValue::Blob(header)] = row.as_slice() else {
+                return Err(Error::Corrupt("rejected header".into()));
+            };
+            refused.push(decode(header)?);
+        }
+        let mut left_out = HashMap::new();
+        for header in refused {
+            let written = author_mark(&header)?;
+            if !Self::sealed_frame_path(graph, header.extensions.tip, seal)?
+                .admits(written.author, written.sequence)?
+            {
+                let standing = Standing::left_out(written, &abandoned);
+                left_out.insert(header.hash(), SuffixFrame::alone(standing));
+            }
+        }
+        Ok(left_out)
+    }
+    async fn unsealed_suffix(
+        &self,
+        (id, bound): (i64, i64),
+        seal: &SignedSeal,
         excluded: &BTreeMap<i64, Vec<u8>>,
+        heads: HashMap<Hash, SuffixFrame>,
     ) -> Result<Suffix, Error> {
-        let mut suffix = Suffix::default();
+        let graph = self.graph_for(seal.statement.scope)?;
+        let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
+        let mut suffix = Suffix {
+            order: Vec::new(),
+            frames: heads,
+        };
         let mut after = bound;
         loop {
-            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT ?", [id, after, STEP_OPERATIONS as i64]).await?).await?;
+            let rows = collect_rows(self.conn.query("SELECT a.position,a.hash,o.header,r.member,r.members FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash LEFT JOIN secure_replayed r ON r.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT ?", [id, after, STEP_OPERATIONS as i64]).await?).await?;
             for row in &rows {
-                let [SqlValue::Integer(position), SqlValue::Blob(hash), header] = row.as_slice()
+                let [
+                    SqlValue::Integer(position),
+                    SqlValue::Blob(hash),
+                    header,
+                    member,
+                    members,
+                ] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("seal dependent position".into()));
                 };
                 after = *position;
-                let left_out = excluded.contains_key(position);
-                let dependencies = match header {
-                    SqlValue::Blob(header) => {
-                        let header: p2panda_core::Header<Extensions> = decode(header)?;
-                        header
-                            .previous
-                            .iter()
-                            .chain(header.backlink.iter())
-                            .copied()
-                            .collect()
+                let SqlValue::Blob(header) = header else {
+                    return Err(Error::Corrupt(
+                        "an applied operation after the last finalized seal is not retained".into(),
+                    ));
+                };
+                let header: p2panda_core::Header<Extensions> = decode(header)?;
+                let standing = match excluded.contains_key(position) {
+                    false => Standing::Covered,
+                    true => {
+                        let place = match (member, members) {
+                            (SqlValue::Integer(member), SqlValue::Integer(members)) => {
+                                Some((*member, *members))
+                            }
+                            _ => None,
+                        };
+                        let path = Self::sealed_frame_path(graph, header.extensions.tip, seal)?;
+                        Standing::moved_on(author_mark(&header)?, place, &path, &abandoned)?
                     }
-                    _ => {
-                        return Err(Error::Corrupt(
-                            "an applied operation after the last finalized seal is not retained"
-                                .into(),
-                        ));
-                    }
+                };
+                let dependencies = match standing {
+                    Standing::Abandoned | Standing::LeftOut => Vec::new(),
+                    Standing::Covered => header
+                        .previous
+                        .iter()
+                        .chain(header.backlink.iter())
+                        .copied()
+                        .collect(),
                 };
                 let hash = checkpoint::hash_of(hash)?;
                 suffix.order.push((*position, hash));
                 suffix.frames.insert(
                     hash,
                     SuffixFrame {
-                        left_out,
+                        standing,
                         dependencies,
                     },
                 );
@@ -260,105 +316,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(links)
     }
-    async fn held_back(
-        &self,
-        root: Hash,
-        suffix: &Suffix,
-        holds: &mut HashMap<Hash, bool>,
-        reading: &mut Reading,
-    ) -> Result<bool, Error> {
-        let mut stack = vec![(root, false)];
-        while let Some((hash, expanded)) = stack.pop() {
-            if holds.contains_key(&hash) {
-                continue;
-            }
-            let frame = suffix
-                .frames
-                .get(&hash)
-                .ok_or_else(|| Error::Corrupt("seal dependency outside the suffix".into()))?;
-            if !expanded {
-                stack.push((hash, true));
-                stack.extend(
-                    frame
-                        .dependencies
-                        .iter()
-                        .filter(|dependency| !holds.contains_key(*dependency))
-                        .map(|dependency| (*dependency, false)),
-                );
-                continue;
-            }
-            let held = frame
-                .dependencies
-                .iter()
-                .any(|dependency| holds.get(dependency) == Some(&true))
-                || (frame.left_out && self.left_out_holds(hash, reading).await?);
-            holds.insert(hash, held);
-        }
-        Ok(holds.get(&root) == Some(&true))
-    }
-    async fn left_out_holds(&self, hash: Hash, reading: &mut Reading) -> Result<bool, Error> {
-        let Some(frame) = self.frame(hash).await? else {
-            return Ok(true);
-        };
-        if !self.can_read(&frame)? {
-            if self.applied_rows_here(hash).await? {
-                return Ok(true);
-            }
-            reading.met_unreadable = true;
-            return Ok(reading.unreadable == Unreadable::Holds);
-        }
-        Ok(!self.is_record_frame(&frame) && !self.revoked_chain(frame.chain()?)?)
-    }
-    async fn applied_rows_here(&self, hash: Hash) -> Result<bool, Error> {
-        Ok(!collect_rows(
-            self.conn
-                .query(
-                    "SELECT 1 WHERE EXISTS(SELECT 1 FROM secure_replayed WHERE hash=?1) OR EXISTS(SELECT 1 FROM secure_applied a JOIN secure_row_positions p ON p.position=a.position AND p.scope=a.scope WHERE a.hash=?1)",
-                    [hash.as_bytes().to_vec()],
-                )
-                .await?,
-        )
-        .await?
-        .is_empty())
-    }
-    fn can_read(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
-        let extension = &frame.operation_ref()?.header.extensions;
-        Ok(self
-            .opening_key(extension.scope, extension.generation)
-            .is_some()
-            && self.manifest_of_tip(extension.tip).is_ok_and(|manifest| {
-                manifest == self.manifest || self.catalog.contains_key(&manifest)
-            }))
-    }
-    pub(super) async fn settled_seal_changes(
-        &self,
-        domain: Scope,
-        seal: &SignedSeal,
-        scopes: &[(ResourceScope, i64)],
-        indexed: bool,
-    ) -> Result<Option<Vec<SealChange>>, Error> {
-        let mut holding = Reading::counting(Unreadable::Holds);
-        let changes = self
-            .seal_changes(domain, seal, scopes, indexed, &mut holding)
-            .await?;
-        if !holding.met_unreadable {
-            return Ok(Some(changes));
-        }
-        let freeing = self
-            .seal_changes(
-                domain,
-                seal,
-                scopes,
-                indexed,
-                &mut Reading::counting(Unreadable::Frees),
-            )
-            .await?;
-        Ok(changes
-            .iter()
-            .map(SealChange::cut)
-            .eq(freeing.iter().map(SealChange::cut))
-            .then_some(changes))
-    }
     pub(super) async fn cut_wait(
         &self,
         domain: Scope,
@@ -373,12 +330,7 @@ impl<A: RowApplication> Inner<A> {
                 materialized.push((*scope, *id));
             }
         }
-        let Some(changes) = self
-            .settled_seal_changes(domain, seal, &materialized, true)
-            .await?
-        else {
-            return Ok(Some(FinalizationWait::peer(UNREADABLE_LEFT_OUT.into())));
-        };
+        let changes = self.seal_changes(domain, seal, &materialized, true).await?;
         let replayed = changes.iter().filter(|change| change.replayed);
         let cuts: Vec<_> = replayed
             .clone()
@@ -402,49 +354,150 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
-pub(crate) const UNREADABLE_LEFT_OUT: &str =
-    "a seal waits for the key or schema to read a frame it leaves out that covered frames build on";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unreadable {
-    Holds,
-    Frees,
-}
-
-pub(super) struct Reading {
-    unreadable: Unreadable,
-    met_unreadable: bool,
-}
-
-impl Reading {
-    fn counting(unreadable: Unreadable) -> Self {
-        Self {
-            unreadable,
-            met_unreadable: false,
-        }
-    }
-}
-
-#[derive(Default)]
 struct Suffix {
     order: Vec<(i64, Hash)>,
     frames: HashMap<Hash, SuffixFrame>,
 }
 
+impl Suffix {
+    fn holds_back(&self, root: Hash, holds: &mut HashMap<Hash, bool>) -> Result<bool, Error> {
+        let mut stack = vec![(root, false)];
+        while let Some((hash, expanded)) = stack.pop() {
+            if holds.contains_key(&hash) {
+                continue;
+            }
+            let frame = self
+                .frames
+                .get(&hash)
+                .ok_or_else(|| Error::Corrupt("seal dependency outside the suffix".into()))?;
+            let held = match frame.standing {
+                Standing::LeftOut => true,
+                Standing::Abandoned => false,
+                Standing::Covered if expanded => frame
+                    .dependencies
+                    .iter()
+                    .any(|dependency| holds.get(dependency) == Some(&true)),
+                Standing::Covered => {
+                    stack.push((hash, true));
+                    stack.extend(frame.dependencies.iter().map(|before| (*before, false)));
+                    continue;
+                }
+            };
+            holds.insert(hash, held);
+        }
+        Ok(holds.get(&root) == Some(&true))
+    }
+}
+
 struct SuffixFrame {
-    left_out: bool,
+    standing: Standing,
     dependencies: Vec<Hash>,
+}
+
+impl SuffixFrame {
+    fn alone(standing: Standing) -> Self {
+        Self {
+            standing,
+            dependencies: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Covered,
+    LeftOut,
+    Abandoned,
+}
+
+impl Standing {
+    fn moved_on(
+        written: AuthorMark,
+        place: Option<(i64, i64)>,
+        path: &FramePath,
+        abandoned: &[AuthorMark],
+    ) -> Result<Self, Error> {
+        Ok(
+            match names_its_transaction(written, place, path, abandoned)? {
+                true => Self::Abandoned,
+                false => Self::LeftOut,
+            },
+        )
+    }
+    fn left_out(written: AuthorMark, abandoned: &[AuthorMark]) -> Self {
+        match names(abandoned, written) {
+            true => Self::Abandoned,
+            false => Self::LeftOut,
+        }
+    }
+}
+
+fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
+    abandoned
+        .binary_search_by_key(&written.author, |mark| mark.author)
+        .is_ok_and(|at| written.sequence <= abandoned[at].sequence)
+}
+
+pub(in crate::replica) fn names_its_transaction(
+    written: AuthorMark,
+    place: Option<(i64, i64)>,
+    path: &FramePath,
+    abandoned: &[AuthorMark],
+) -> Result<bool, Error> {
+    let later_members = place.map_or(0, |(member, members)| members - 1 - member);
+    for later in 0..=u64::try_from(later_members).unwrap_or(0) {
+        let member = AuthorMark {
+            author: written.author,
+            sequence: written.sequence.saturating_add(later),
+        };
+        if names(abandoned, member) && !path.admits(member.author, member.sequence)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(in crate::replica) fn author_mark(
+    header: &p2panda_core::Header<Extensions>,
+) -> Result<AuthorMark, Error> {
+    Ok(AuthorMark {
+        author: header
+            .extensions
+            .author(&header.public_key)
+            .ok_or_else(|| denied("node author missing"))?,
+        sequence: header.extensions.author_sequence,
+    })
 }
 
 impl SealChange {
     pub(super) fn holds(&self, position: i64) -> bool {
         position > self.bound && position <= self.through && !self.excluded.contains_key(&position)
     }
-    fn cut(&self) -> (i64, i64, Vec<i64>) {
-        (
-            self.id,
-            self.through,
-            self.excluded.keys().copied().collect(),
-        )
+}
+
+#[cfg(test)]
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn assert_no_covered_write_is_open(
+        &self,
+        id: i64,
+        base: &checkpoint::CheckpointStatement,
+    ) -> Result<(), Error> {
+        for log in &base.frontier {
+            let open = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT o.sequence FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND o.author=? AND o.sequence<=?",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Blob(log.author.as_bytes().to_vec()),
+                            SqlValue::Integer(log.sequence as i64),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?;
+            assert!(open.is_empty(), "a base covers open writes: {open:?}");
+        }
+        Ok(())
     }
 }

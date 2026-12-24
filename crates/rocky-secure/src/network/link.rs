@@ -1,7 +1,7 @@
 use super::*;
 use tokio::io::{ReadHalf, WriteHalf};
 
-pub(crate) const HANDSHAKE_VERSION: u32 = 44;
+pub(crate) const HANDSHAKE_VERSION: u32 = 45;
 pub const CHANNELS: u16 = 6;
 pub mod channels;
 mod lanes;
@@ -853,7 +853,7 @@ mod tests {
     fn only_current_link_name_and_handshake_label() {
         assert_eq!(
             session_label(HANDSHAKE_VERSION),
-            "rocky.link.v44",
+            "rocky.link.v45",
             "the cryptographic handshake accepts one current version"
         );
     }

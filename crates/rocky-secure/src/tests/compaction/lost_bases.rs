@@ -1,6 +1,7 @@
 use super::*;
 
 mod own_log;
+mod split_transaction;
 
 const NEVER_COMPACTS: usize = 3;
 const DEVICES: usize = 4;
@@ -226,8 +227,13 @@ impl Devices {
         );
         scalar(self.at(device), &records).await
     }
-    async fn receive_by(
+    async fn receive_by(&self, authors: &[usize], pair: (usize, usize), scope: ResourceScope) {
+        self.receive_first_by(usize::MAX, authors, pair, scope)
+            .await;
+    }
+    async fn receive_first_by(
         &self,
+        count: usize,
         authors: &[usize],
         (source, target): (usize, usize),
         scope: ResourceScope,
@@ -255,6 +261,7 @@ impl Devices {
                 .any(|index| self.keys[*index].public_key() == author)
         });
         assert!(!frames.is_empty());
+        frames.truncate(count);
         for status in self.at(target).receive_all(frames).await {
             status.unwrap();
         }

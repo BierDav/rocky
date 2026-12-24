@@ -39,6 +39,7 @@ async fn seal_and_compact(c: &Constrained, replica: &EncryptedReplica<TypedRows>
             scope: c.domain,
             tip,
             advances: replica.seal_frontier(c.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: c.app().manifest().hash(),
             },

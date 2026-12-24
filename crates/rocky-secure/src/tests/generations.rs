@@ -146,6 +146,7 @@ impl Lineage {
                 scope: self.domain,
                 tip: source,
                 advances: replica.seal_frontier(self.domain, false).await?,
+                abandoned: Vec::new(),
                 action: rocky_credentials::SealAction::Continue {
                     schema: self.definition(version).hash(),
                 },
@@ -621,7 +622,7 @@ impl Lineage {
     ) -> CredentialChain {
         self.certified_until(generation, user, node, trusted, tables, None)
     }
-    fn certified_until(
+    pub(super) fn certified_until(
         &self,
         generation: u32,
         user: &PrivateKey,

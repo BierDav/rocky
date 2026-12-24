@@ -738,6 +738,44 @@ async fn saved_contacts_keep_routes_and_flags_without_foreign_node_keys() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn regarding_a_contact_as_an_issuer_saves_no_more_issuers_than_open_accepts()
+-> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let store: std::sync::Arc<dyn crate::SecretStore> = std::sync::Arc::new(MemoryKeys::default());
+    let mut settings = Settings::create_owned(&Schema::parse(SCHEMA)?, &store, DEFAULT_TTL)?;
+    let vault = settings.vault(&store);
+    let add_contact = |settings: &mut Settings, issuer: bool| -> Result<PublicKey, Failure> {
+        let record = ContactRecord {
+            v: CONTACT_VERSION,
+            publisher: settings.publisher,
+            database: settings.database_context()?,
+            node: PrivateKey::new().public_key(),
+            routes: vec![Route::try_from(String::from("tcp://127.0.0.1:9000"))?],
+            issuer,
+        };
+        let uri = format!(
+            "rocky://peer/{}",
+            BASE64URL_NOPAD.encode(&serde_json::to_vec(&record)?)
+        );
+        settings.add_peer(&vault, &uri)
+    };
+    for _ in 0..MAX_ISSUERS {
+        add_contact(&mut settings, true)?;
+    }
+    let path = directory.path().join("rocky.sqlite");
+    settings.save(&path).await?;
+    let mut reopened = Settings::load(&path)?;
+    assert!(reopened.issuers.is_empty(), "no saved contact is resolved");
+
+    let promoted = add_contact(&mut reopened, false)?;
+    assert!(!reopened.regard_as_issuers(&[promoted].into()));
+    assert!(add_contact(&mut reopened, true).is_err());
+    reopened.save(&path).await?;
+    Settings::load(&path)?;
+    Ok(())
+}
+
 #[test]
 fn a_per_partition_role_renews_without_group_keys_of_unheld_partitions() -> Result<(), Failure> {
     let store: std::sync::Arc<dyn crate::SecretStore> = std::sync::Arc::new(MemoryKeys::default());

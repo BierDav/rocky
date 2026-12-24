@@ -84,6 +84,26 @@ impl Node {
         }
         Membership::replicated(&known, settings.database_context()?)
     }
+    pub(super) async fn regard_admins_as_issuers(&self) -> Result<(), Failure> {
+        let known = self.settings_snapshot().await;
+        let every_contact_issues = known.peers.keys().all(|peer| known.issuers.contains(peer));
+        if !known.issuer() || every_contact_issues {
+            return Ok(());
+        }
+        let admins = match self.admin_devices(&known).await {
+            Ok(admins) => admins.into_iter().collect(),
+            Err(error) => {
+                tracing::debug!(%error, "keeps the issuers it knows");
+                return Ok(());
+            }
+        };
+        let mut settings = self.settings.lock().await;
+        let mut draft = (**settings).clone();
+        if draft.regard_as_issuers(&admins) {
+            settings.commit(Shared::new(draft), &self.replica).await?;
+        }
+        Ok(())
+    }
     pub(super) async fn see(&self, identity: PublicKey, node: PublicKey) -> Result<(), Failure> {
         let time = now()?;
         self.configure(|settings| {

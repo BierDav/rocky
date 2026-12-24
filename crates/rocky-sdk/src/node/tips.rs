@@ -183,13 +183,7 @@ impl Node {
                 }
             })?;
         crate::registry::write(&self.replica, self.domain().registry(), &changes).await?;
-        let nodes = self.identity_nodes(identity).await?;
-        let mut settings = self.settings.lock().await;
-        let mut draft = (**settings).clone();
-        if draft.regard_as_issuers(&nodes) {
-            settings.commit(Shared::new(draft), &self.replica).await?;
-        }
-        drop(settings);
+        self.regard_admins_as_issuers().await?;
         self.observations.touch();
         self.wake_sync();
         link.id()?;

@@ -512,3 +512,175 @@ async fn direct_identity_revocation_reports_identity_rather_than_node_or_cascade
     owner.close().await;
     Ok(())
 }
+
+async fn remove_a_guest_and_write(
+    root: &Path,
+    hub: &Arc<Hub>,
+    admin: &Device,
+) -> Result<(), Failure> {
+    let guest = join(root, hub, "guest", &admin.invite().await).await?;
+    synced(&guest).await?;
+    let person = guest.database.me().await?.person;
+    guest.close().await;
+    admin.database.remove(person).await?;
+    admin.add(9, "After the removal").await;
+    Ok(())
+}
+fn newest_items_key(root: &Path, name: &str) -> Result<rocky_core::KeyEpoch, Failure> {
+    let epochs: Vec<rocky_core::KeyEpoch> =
+        serde_json::from_value(identity(root, name)?["keys"]["items"].clone())?;
+    epochs
+        .into_iter()
+        .max()
+        .ok_or_else(|| "no items key".into())
+}
+async fn admins_that_synced(
+    root: &Path,
+    hub: &Arc<Hub>,
+    owner: &Device,
+    names: &[&str],
+) -> Result<Vec<Device>, Failure> {
+    let mut admins = Vec::new();
+    for name in names {
+        let joined = join(root, hub, name, &owner.invite().await).await?;
+        for known in &admins {
+            common::introduce(known, &joined).await;
+        }
+        admins.push(joined);
+    }
+    for joined in &admins {
+        owner.admit(joined).await;
+    }
+    for _ in 0..3 {
+        for admin in &admins {
+            synced(admin).await?;
+        }
+        synced(owner).await?;
+    }
+    Ok(admins)
+}
+
+#[tokio::test]
+async fn an_owner_gets_the_rotated_keys_of_an_admin_it_promoted_before_knowing_its_contact()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let hub = Arc::new(Hub::default());
+    let owner = create(root, &hub, "owner").await?;
+    let admin = Device::new(
+        open(&root.join("admin"), &hub, "admin")
+            .fixture_person()
+            .start_join(&owner.invite().await)
+            .await?,
+    )?;
+    let person = admin.database.me().await?.person;
+    owner
+        .database
+        .make_admin(person, owner.root_signer()?)
+        .await?;
+    assert_issuers(root, "owner", &[])?;
+    admin.database.renew().await?;
+    synced(&admin).await?;
+    let root_key = owner.root_signer()?;
+    owner.close().await;
+    remove_a_guest_and_write(root, &hub, &admin).await?;
+
+    let owner = Device::new(open(&root.join("owner"), &hub, "owner").open().await?)?;
+    for _ in 0..4 {
+        synced(&admin).await?;
+        synced(&owner).await?;
+    }
+    assert_eq!(owner.titles().await, ["After the removal"]);
+    assert_issuers(root, "owner", &[&admin.node().await])?;
+
+    owner
+        .database
+        .revoke_admin(person, rocky_sdk::Removal::Departed, root_key)
+        .await?;
+    let _ = owner.sync().await;
+    assert_issuers(root, "owner", &[])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admins_exchange_rotated_keys_without_the_owner() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let hub = Arc::new(Hub::default());
+    let owner = create(root, &hub, "owner").await?;
+    let admins = admins_that_synced(root, &hub, &owner, &["first", "second"]).await?;
+    owner.close().await;
+    remove_a_guest_and_write(root, &hub, &admins[0]).await?;
+
+    for _ in 0..4 {
+        for admin in &admins {
+            synced(admin).await?;
+        }
+    }
+    assert_eq!(admins[1].titles().await, ["After the removal"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admins_ask_past_an_admin_that_lacks_the_rotated_keys_too() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let hub = Arc::new(Hub::default());
+    let owner = create(root, &hub, "owner").await?;
+    let admins = admins_that_synced(root, &hub, &owner, &["first", "second", "third"]).await?;
+    owner.close().await;
+    let mut by_key = Vec::new();
+    for admin in &admins {
+        by_key.push((admin.node().await.parse::<rocky_sdk::PublicKey>()?, admin));
+    }
+    by_key.sort_by_key(|(key, _)| *key);
+    let (_, asked_last) = by_key.pop().ok_or("no admin")?;
+    remove_a_guest_and_write(root, &hub, asked_last).await?;
+
+    for _ in 0..4 {
+        for (_, admin) in &by_key {
+            synced(admin).await?;
+        }
+    }
+    for (_, admin) in &by_key {
+        assert_eq!(admin.titles().await, ["After the removal"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_admin_replaces_keys_a_removed_person_holds_while_the_remover_is_offline()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let hub = Arc::new(Hub::default());
+    let owner = create(root, &hub, "owner").await?;
+    let admins = admins_that_synced(root, &hub, &owner, &["remover"]).await?;
+    let remover = &admins[0];
+    owner
+        .add_peer(&remover.contact().await)
+        .await
+        .map_err(|error| error.to_string())?;
+    let relay = join(root, &hub, "relay", &owner.invite().await).await?;
+    common::introduce(&relay, remover).await;
+    synced(&relay).await?;
+    let exposed = newest_items_key(root, "owner")?;
+    remove_a_guest_and_write(root, &hub, remover).await?;
+    synced(&relay).await?;
+    remover.close().await;
+
+    let _ = owner.sync().await;
+    assert_eq!(
+        owner
+            .database
+            .status()
+            .await?
+            .authority()
+            .revocations
+            .statements,
+        1,
+        "the relay handed the removal over"
+    );
+    assert!(newest_items_key(root, "owner")?.generation > exposed.generation);
+    Ok(())
+}

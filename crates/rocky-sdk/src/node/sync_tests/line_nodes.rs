@@ -1220,14 +1220,15 @@ async fn promoted_contacts_stagger() -> Result<(), Failure> {
         assert!(known, "each admin learns the other's verified admin grant");
     }
     for (admin, other) in [(&first, &second), (&second, &first)] {
+        admin.regard_admins_as_issuers().await?;
         assert!(
-            !admin
+            admin
                 .settings
                 .lock()
                 .await
                 .issuers
                 .contains(&node_key(other)?),
-            "the other admin is known only through its verified admin grant"
+            "a verified admin grant makes a contact an issuer"
         );
     }
     owner.detach().await;

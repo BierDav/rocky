@@ -1390,23 +1390,8 @@ impl Node {
         }
         if settings.issuer() && !promoted {
             drop(settings);
-            let readable = self
-                .readable_registry(&*self.settings_snapshot().await)
-                .await?;
+            changed |= self.rotate_exposed_keys().await?;
             settings = self.settings.lock().await;
-            if let Some(registry) = readable
-                && settings.begin_exposure_rotation(&registry)?
-            {
-                changed = true;
-                settings.save(&self.replica).await?;
-                let keys = settings
-                    .rotate(&self.vault)?
-                    .ok_or("exposure rotation intent disappeared")?;
-                settings.save(&self.replica).await?;
-                self.apply(&mut settings, keys).await?;
-                self.hold_keys(&settings, &settings.partitions(&self.domain())?)
-                    .await?;
-            }
         }
         if !changed {
             return Ok(false);
@@ -1432,6 +1417,38 @@ impl Node {
             self.observations.touch();
         }
         self.wake_sync();
+        Ok(true)
+    }
+    async fn replace_exposed_keys_no_admin_renewed(&self) -> Result<(), Failure> {
+        let awaits_renewal = self.learned.load(Ordering::SeqCst);
+        if awaits_renewal && self.rotate_exposed_keys().await? {
+            Box::pin(self.complete_revocation()).await?;
+            self.wake_sync();
+        }
+        Ok(())
+    }
+    async fn rotate_exposed_keys(&self) -> Result<bool, Failure> {
+        let known = self.settings_snapshot().await;
+        if self.revocation_notice.revoked(&known).await?.is_some() {
+            return Ok(false);
+        }
+        let Some(registry) = self.readable_registry(&known).await? else {
+            return Ok(false);
+        };
+        let mut settings = self.settings.lock().await;
+        let mut draft = settings.clone();
+        if !draft.begin_exposure_rotation(&registry)? {
+            return Ok(false);
+        }
+        settings.commit(draft, &self.replica).await?;
+        let mut rotated = settings.clone();
+        let keys = rotated
+            .rotate(&self.vault)?
+            .ok_or("exposure rotation intent disappeared")?;
+        settings.commit(rotated, &self.replica).await?;
+        self.apply(&mut settings, keys).await?;
+        self.hold_keys(&settings, &settings.partitions(&self.domain())?)
+            .await?;
         Ok(true)
     }
     async fn logout(&self, logout: crate::Logout) -> Result<(), Failure> {

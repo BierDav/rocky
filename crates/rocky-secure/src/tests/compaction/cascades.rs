@@ -2342,3 +2342,161 @@ async fn a_link_to_a_deleted_row_drops_at_the_seal_that_covers_both() {
 async fn a_link_to_a_row_deleted_before_an_earlier_seal_drops_when_both_seals_finalize_at_once() {
     a_link_to_a_deleted_row_drops_on_a_device_that_misses_newer_writes(true).await;
 }
+
+struct WithoutTheKeyOfItems {
+    lineage: Lineage,
+    dir: Scratch,
+    keys: [PrivateKey; 3],
+    a: Replica,
+    keyless: Replica,
+}
+
+impl WithoutTheKeyOfItems {
+    async fn holding_an_item() -> Self {
+        let lineage = linked();
+        let dir = Scratch::new().await;
+        let keys: [PrivateKey; 3] = std::array::from_fn(|_| PrivateKey::new());
+        let a = open(&lineage, &dir, "a", &keys[0]).await;
+        let keyless = open(&lineage, &dir, "keyless", &keys[1]).await;
+        follow_main(&lineage, &a).await;
+        crate::tests::exchange_graphs(&a, &keyless, lineage.domain).await;
+        keyless.forget_key(lineage.scope("items")).await;
+        insert(&a, "item", "item").await;
+        Self {
+            lineage,
+            dir,
+            keys,
+            a,
+            keyless,
+        }
+    }
+    async fn holding_a_tag_of_an_item() -> Self {
+        let held = Self::holding_an_item().await;
+        tag(&held.a, "tag", "item").await;
+        held
+    }
+    async fn send_to_the_keyless(&self, source: &Replica) {
+        let (target, key) = (&self.keyless, &self.keys[1]);
+        for table in ["items", "tags", "items", "tags"] {
+            let scope = self.lineage.scope(table);
+            sync_scope(&self.lineage, source, target, key, scope).await;
+        }
+        let credentials = self.lineage.credentials(3, key);
+        for request in target.wanted_placements().await.unwrap() {
+            let page = source.placement_page(key.public_key(), &credentials, request);
+            let page = page.await.unwrap();
+            target.receive_placements(request, page).await.unwrap();
+        }
+        target.finalize_path(self.lineage.domain).await.unwrap();
+    }
+    async fn seal(&self) -> Option<Commitment> {
+        let sealed = seal(&self.lineage, &self.a).await.id().ok();
+        self.a.finalize_path(self.lineage.domain).await.unwrap();
+        self.send_to_the_keyless(&self.a).await;
+        sealed
+    }
+    async fn finalized(&self) -> Option<Commitment> {
+        let status = self.keyless.compaction_status(self.lineage.domain).await;
+        status.unwrap().finalized
+    }
+    async fn finalizes_every_tag_once_the_key_arrives(&self, last: Option<Commitment>) {
+        assert_eq!(self.finalized().await, None);
+        let items = self.lineage.scope("items");
+        let config = self.lineage.config(3, &self.keys[1]);
+        for key in config.keys.into_iter().filter(|key| key.scope == items) {
+            self.keyless.install_key(key).await.unwrap();
+        }
+        self.keyless.settle().await.unwrap();
+        self.send_to_the_keyless(&self.a).await;
+        assert_eq!(self.keyless.blockers().await.unwrap(), []);
+        assert_eq!(self.finalized().await, last);
+        assert_eq!(labelled(&self.keyless).await, labelled(&self.a).await);
+        self.keyless
+            .audit(self.lineage.scope("tags"))
+            .await
+            .unwrap();
+    }
+}
+
+async fn tag_without_a_link(replica: &Replica, key: &str) {
+    let rows = "INSERT INTO tags(key,label) VALUES(?,'l')";
+    identity_insert(&session(replica).await, rows, vec![text(key)])
+        .await
+        .unwrap();
+}
+
+async fn labelled(replica: &Replica) -> Vec<Vec<SqlValue>> {
+    select(replica, "SELECT key,label,item FROM tags ORDER BY key").await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_waits_for_the_key_of_a_table_that_a_row_references() {
+    let held = WithoutTheKeyOfItems::holding_a_tag_of_an_item().await;
+    let sealed = held.seal().await;
+    read_blocked_by_rederiving(&held.keyless, "tags").await;
+    held.finalizes_every_tag_once_the_key_arrives(sealed).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn every_seal_that_waited_for_a_key_finalizes_once_it_arrives() {
+    let held = WithoutTheKeyOfItems::holding_a_tag_of_an_item().await;
+    held.seal().await;
+    super::super::generations::write(&held.a, "UPDATE tags SET label='edited'").await;
+    held.seal().await;
+    tag(&held.a, "later", "item").await;
+    let last = held.seal().await;
+    read_blocked_by_rederiving(&held.keyless, "tags").await;
+    held.finalizes_every_tag_once_the_key_arrives(last).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_without_the_key_of_a_referenced_table_serves_no_checkpoint() {
+    let held = WithoutTheKeyOfItems::holding_a_tag_of_an_item().await;
+    held.seal().await;
+    let (lineage, domain) = (&held.lineage, held.lineage.domain);
+    let report = held.keyless.compact(domain, 0).await.unwrap();
+    assert_eq!(report.compacted, None);
+    let key = &held.keys[2];
+    let (peer, credentials) = (key.public_key(), lineage.credentials(3, key));
+    let joins = open(lineage, &held.dir, "joins", key).await;
+    crate::tests::exchange_graphs(&held.a, &joins, domain).await;
+    held.keyless
+        .admit_peer(peer, &credentials, joins.followed_tip().await)
+        .await
+        .unwrap();
+    let tags = lineage.scope("tags");
+    let offered = held.keyless.checkpoint_offer(peer, &credentials, tags);
+    assert!(offered.await.unwrap().is_none());
+    held.a.compact(domain, 0).await.unwrap();
+    list_checkpoints(lineage, &held.a).await;
+    crate::tests::exchange_graphs(&held.a, &joins, domain).await;
+    for table in ["tags", "items"] {
+        import_checkpoint(lineage, &held.a, &joins, key, lineage.scope(table)).await;
+    }
+    joins.settle().await.unwrap();
+    assert_eq!(labelled(&joins).await, labelled(&held.a).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_device_without_a_key_finalizes_while_no_row_references_that_table() {
+    let held = WithoutTheKeyOfItems::holding_an_item().await;
+    tag_without_a_link(&held.a, "unlinked").await;
+    let sealed = held.seal().await;
+    assert_eq!(held.finalized().await, sealed);
+    assert_eq!(labelled(&held.keyless).await, labelled(&held.a).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_waits_for_a_key_when_only_its_order_lets_the_referencing_row_win() {
+    let held = WithoutTheKeyOfItems::holding_an_item().await;
+    let other = open(&held.lineage, &held.dir, "other", &held.keys[2]).await;
+    crate::tests::exchange_graphs(&held.a, &other, held.lineage.domain).await;
+    tag_without_a_link(&other, "same").await;
+    tag(&held.a, "same", "item").await;
+    held.send_to_the_keyless(&other).await;
+    held.send_to_the_keyless(&held.a).await;
+    let shown = select(&held.keyless, "SELECT item FROM tags").await;
+    assert_eq!(shown, [[SqlValue::Null]]);
+    let sealed = held.seal().await;
+    held.finalizes_every_tag_once_the_key_arrives(sealed).await;
+}

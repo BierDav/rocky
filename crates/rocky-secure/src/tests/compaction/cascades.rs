@@ -2274,3 +2274,71 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
         Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
     );
 }
+
+async fn a_link_to_a_deleted_row_drops_on_a_device_that_misses_newer_writes(
+    seals_before_the_link: bool,
+) {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 3] = std::array::from_fn(|_| PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let late = open(&lineage, &dir, "late", &keys[2]).await;
+    follow_main(&lineage, &a).await;
+    for joining in [&b, &late] {
+        crate::tests::exchange_graphs(&a, joining, lineage.domain).await;
+    }
+    let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
+    insert(&a, "deleted", "parent").await;
+    sync_scope(&lineage, &a, &b, &keys[1], items).await;
+    if seals_before_the_link {
+        seal(&lineage, &a).await;
+    } else {
+        insert(&late, "moves behind the seal", "item").await;
+    }
+    delete(&a, "deleted").await;
+    churn(&b, 3, "written after the deletion").await;
+    let link = tag(&b, "t", "deleted").await;
+    if seals_before_the_link {
+        seal(&lineage, &a).await;
+        crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    }
+    for table in [items, tag_scope, items, tag_scope] {
+        sync_scope(&lineage, &a, &b, &keys[1], table).await;
+        sync_scope(&lineage, &b, &a, &keys[0], table).await;
+    }
+    let covers_the_link = seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    let sealed = a.transaction_outcome(link).await.unwrap();
+    assert_eq!(
+        sealed,
+        Some(TransactionOutcome::Dropped {
+            reason: rocky_core::replay::DropReason::Constraint,
+            sealed: true
+        })
+    );
+    insert(&a, "behind the newer seal", "item").await;
+    seal(&lineage, &a).await;
+    for behind in [&b, &late] {
+        crate::tests::exchange_graphs(&a, behind, lineage.domain).await;
+    }
+    let the_last_table_completes_every_seal = [tag_scope, items];
+    for table in the_last_table_completes_every_seal {
+        sync_scope(&lineage, &b, &late, &keys[2], table).await;
+    }
+    late.finalize_path(lineage.domain).await.unwrap();
+    let status = late.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(status.finalized, covers_the_link.id().ok(), "{status:?}");
+    assert_eq!(late.transaction_outcome(link).await.unwrap(), sealed);
+    assert_eq!(tags(&late).await, tags(&a).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_link_to_a_deleted_row_drops_at_the_seal_that_covers_both() {
+    a_link_to_a_deleted_row_drops_on_a_device_that_misses_newer_writes(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_link_to_a_row_deleted_before_an_earlier_seal_drops_when_both_seals_finalize_at_once() {
+    a_link_to_a_deleted_row_drops_on_a_device_that_misses_newer_writes(true).await;
+}

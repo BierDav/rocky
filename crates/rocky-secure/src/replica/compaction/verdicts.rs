@@ -1,3 +1,4 @@
+use super::super::lanes::OwnRecords;
 use super::super::replay::{Dropped, StatedOutcomes, outcomes::engine, reason_named};
 use super::*;
 use rocky_core::replay::{MAX_SEAL_VERDICTS, SealVerdict, SealVerdicts};
@@ -19,12 +20,6 @@ pub(crate) const VERDICT_CONTRADICTED: &str =
 enum Statement {
     Agreed(SealVerdict),
     Contradicted,
-}
-
-enum VerdictLog {
-    Open,
-    BusyForNow,
-    NotOurs,
 }
 
 #[derive(Default)]
@@ -492,7 +487,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         node: Option<PublicKey>,
         time: u64,
-    ) -> Result<VerdictLog, Error> {
+    ) -> Result<OwnRecords, Error> {
         let writes = self.local_grants(time)?.iter().any(|grant| {
             grant.scope == scope
                 && [Right::Insert, Right::Update, Right::Delete]
@@ -500,11 +495,11 @@ impl<A: RowApplication> Inner<A> {
                     .any(|right| grant.rights.contains(right))
         });
         if !writes || !self.holds_rows(scope).await? {
-            return Ok(VerdictLog::NotOurs);
+            return Ok(OwnRecords::Never);
         }
         Ok(match node {
-            Some(node) if !self.own_pending(scope, node).await? => VerdictLog::Open,
-            _ => VerdictLog::BusyForNow,
+            Some(node) => self.own_records(scope, node).await?,
+            None => OwnRecords::Later,
         })
     }
     async fn owed_verdicts(
@@ -536,7 +531,7 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             let log = self.verdict_log(scope, node, time).await?;
-            if matches!(log, VerdictLog::NotOurs) {
+            if matches!(log, OwnRecords::Never) {
                 continue;
             }
             let linked = self
@@ -609,7 +604,7 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             match log {
-                VerdictLog::BusyForNow => owed.log_busy = true,
+                OwnRecords::Later => owed.log_busy = true,
                 _ => {
                     owed.by_scope.insert(scope, verdicts);
                 }
@@ -844,7 +839,7 @@ impl<A: RowApplication> Inner<A> {
         for change in changes.iter().filter(|change| change.replayed) {
             if !matches!(
                 self.verdict_log(change.scope, node, time).await?,
-                VerdictLog::Open
+                OwnRecords::Now
             ) {
                 continue;
             }

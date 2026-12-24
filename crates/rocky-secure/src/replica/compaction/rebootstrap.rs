@@ -718,6 +718,7 @@ impl<A: RowApplication> Inner<A> {
         self.store_scope_state(id, 0, 0, &checkpoint::LtHash16::new(), 0)
             .await?;
         if self.replayed_scope(scope) {
+            self.store_base(id, &[], None).await?;
             self.clear_replayed(scope).await?;
             return self
                 .replay_from_frames(now()?)
@@ -857,6 +858,14 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn replay_from_peers_for_test(&self, scope: ResourceScope) {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        self.replay_again(inner, scope, true).await.unwrap();
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn seal_rebootstraps(&self, domain: Scope) -> Result<Vec<SealRebootstrap>, Error> {
         'pass: for _ in 0..super::super::headers::SCAN_PASSES {
@@ -897,7 +906,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(false)
     }
     pub async fn replay_at_seals(&self, scope: ResourceScope, reset: bool) -> Result<(), Error> {
-        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
         let need = inner
             .seal_need(scope)
             .await?
@@ -911,6 +920,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             FrameReplay::Local | FrameReplay::Peers => {}
         }
+        self.replay_again(inner, scope, reset).await
+    }
+    async fn replay_again<'a>(
+        &'a self,
+        mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
+        scope: ResourceScope,
+        reset: bool,
+    ) -> Result<(), Error> {
         let id = inner.scope_id(scope).await?;
         transaction!(inner, |inner| {
             inner.replay_scope(scope, id, reset).await?;

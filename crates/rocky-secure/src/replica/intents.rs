@@ -365,10 +365,12 @@ impl<A: RowApplication> Inner<A> {
         }
         self.verify_frame(&frame, time)?;
         let operation = frame.operation_ref()?;
-        self.check_budget(
-            usize::try_from(frame.stored_bytes()?).map_err(|_| denied("stored frame size"))?,
-        )
-        .await?;
+        if !opened_payload.is_record() {
+            self.check_budget(
+                usize::try_from(frame.stored_bytes()?).map_err(|_| denied("stored frame size"))?,
+            )
+            .await?;
+        }
         self.keep_chain(frame.chain()?).await?;
         self.no_frames_intake(&operation.header).await?;
         let inserted = TransactionStore(self.conn.clone())

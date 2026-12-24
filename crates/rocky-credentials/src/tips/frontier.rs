@@ -1,26 +1,32 @@
 use super::*;
 use std::sync::Arc;
 
+#[derive(Clone)]
+struct SealedAuthors {
+    marks: Arc<[AuthorMark]>,
+    abandoned: Arc<[AuthorMark]>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Frontiers {
     genesis: Commitment,
-    recent: std::collections::VecDeque<(Commitment, Arc<[AuthorMark]>)>,
+    recent: std::collections::VecDeque<(Commitment, SealedAuthors)>,
 }
 
 impl Frontiers {
-    fn get(&self, id: Commitment) -> Option<Arc<[AuthorMark]>> {
+    fn get(&self, id: Commitment) -> Option<&SealedAuthors> {
         self.recent
             .iter()
             .find(|(key, _)| *key == id)
-            .map(|(_, marks)| Arc::clone(marks))
+            .map(|(_, authors)| authors)
     }
 
-    fn remember(&mut self, id: Commitment, marks: Arc<[AuthorMark]>) {
+    fn remember(&mut self, id: Commitment, authors: SealedAuthors) {
         const RECENT: usize = 8;
         if self.recent.len() == RECENT {
             self.recent.pop_front();
         }
-        self.recent.push_back((id, marks));
+        self.recent.push_back((id, authors));
     }
 }
 
@@ -47,6 +53,14 @@ impl TipGraph {
     }
 
     pub fn seal_frontier(&self, seal: &SignedSeal) -> Result<Arc<[AuthorMark]>, Error> {
+        Ok(self.sealed_authors(seal)?.marks)
+    }
+
+    pub fn abandoned_writes(&self, seal: &SignedSeal) -> Result<Arc<[AuthorMark]>, Error> {
+        Ok(self.sealed_authors(seal)?.abandoned)
+    }
+
+    fn sealed_authors(&self, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
         self.check_scope(seal.statement.scope)?;
         let mut index = self.indexed()?;
         if index.frontiers.genesis != self.genesis_schema {
@@ -57,12 +71,13 @@ impl TipGraph {
         let stored = self
             .indexed_seal(&index, id)
             .is_some_and(|known| std::ptr::eq(known, seal) || known == seal);
-        if stored && let Some(marks) = index.frontiers.get(id) {
-            return Ok(marks);
+        if stored && let Some(authors) = index.frontiers.get(id) {
+            return Ok(authors.clone());
         }
         let mut chain = vec![seal];
         let mut tip = seal.statement.tip;
         let mut marks = BTreeMap::new();
+        let mut abandoned = BTreeMap::<_, u64>::new();
         let genesis = self.genesis();
         while tip != genesis {
             let parent = self
@@ -72,13 +87,18 @@ impl TipGraph {
                 return Err(denied("cyclic seal ancestry"));
             }
             if let Some(base) = index.frontiers.get(parent.id()?) {
-                marks.extend(base.iter().map(|m| (m.author, m.sequence)));
+                marks.extend(base.marks.iter().map(|m| (m.author, m.sequence)));
+                abandoned.extend(base.abandoned.iter().map(|m| (m.author, m.sequence)));
                 break;
             }
             chain.push(parent);
             tip = parent.statement.tip;
         }
         for signed in chain.into_iter().rev() {
+            for mark in &signed.statement.abandoned {
+                let last = abandoned.entry(mark.author).or_default();
+                *last = mark.sequence.max(*last);
+            }
             for mark in &signed.statement.advances {
                 if marks
                     .insert(mark.author, mark.sequence)
@@ -88,13 +108,20 @@ impl TipGraph {
                 }
             }
         }
-        let resolved: Arc<[_]> = marks
-            .into_iter()
-            .map(|(author, sequence)| AuthorMark { author, sequence })
-            .collect();
+        let resolved = SealedAuthors {
+            marks: into_marks(marks),
+            abandoned: into_marks(abandoned),
+        };
         if stored {
-            index.frontiers.remember(id, Arc::clone(&resolved));
+            index.frontiers.remember(id, resolved.clone());
         }
         Ok(resolved)
     }
+}
+
+fn into_marks(marks: BTreeMap<rocky_core::WriterId, u64>) -> Arc<[AuthorMark]> {
+    marks
+        .into_iter()
+        .map(|(author, sequence)| AuthorMark { author, sequence })
+        .collect()
 }

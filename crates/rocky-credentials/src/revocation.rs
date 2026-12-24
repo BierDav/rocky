@@ -334,6 +334,7 @@ struct Derived {
 #[derive(Clone, Default)]
 struct MembershipEnded {
     links: BTreeSet<(PublicKey, crate::PeerId)>,
+    void: BTreeSet<(PublicKey, crate::PeerId)>,
     contested: BTreeSet<crate::PeerId>,
 }
 impl PartialEq for Derived {
@@ -579,6 +580,11 @@ impl RevocationSet {
                 valid.insert(link.certificate);
             }
         }
+        let void = links
+            .iter()
+            .filter(|link| void.contains(&link.certificate))
+            .map(|link| (link.identity, link.node))
+            .collect();
         let ended = links
             .iter()
             .filter(|link| !valid.contains(&link.certificate))
@@ -589,6 +595,7 @@ impl RevocationSet {
             .collect();
         MembershipEnded {
             links: ended,
+            void,
             contested: contested.into_keys().collect(),
         }
     }
@@ -713,6 +720,15 @@ impl RevocationSet {
         app: AppId,
         time: u64,
     ) -> Result<Vec<SignedRevocation>, Error> {
+        self.merge_keeping(other, (publisher, app), time, &BTreeSet::new())
+    }
+    pub fn merge_keeping(
+        &mut self,
+        other: &RevocationSet,
+        (publisher, app): (PublicKey, AppId),
+        time: u64,
+        expired_but_needed: &BTreeSet<Commitment>,
+    ) -> Result<Vec<SignedRevocation>, Error> {
         other.verify(publisher, app)?;
         let mut next = self.clone();
         next.bind(other.database.as_deref().copied())?;
@@ -731,8 +747,13 @@ impl RevocationSet {
                 next.hold_checked(*id, certificate.clone())?;
             }
         }
-        next = next.pruned(time);
-        next.check_size()?;
+        let live = next.pruned(time);
+        next = next
+            .retain_statements(|id, signed| signed.live(time) || expired_but_needed.contains(id));
+        if next.check_size().is_err() {
+            live.check_size()?;
+            next = live;
+        }
         *self = next;
         Ok(added)
     }
@@ -868,6 +889,11 @@ impl RevocationSet {
         self.compromised.contains(origin)
     }
     pub fn ends_at(&self, link: &SignedCapability, protected: bool) -> Result<bool, Error> {
+        let node = link.capability.extended()?.node;
+        Ok(self.ends_for_good_at(link, protected)?
+            || node.is_some_and(|node| self.membership_ends(link.issuer, node)))
+    }
+    fn ends_for_good_at(&self, link: &SignedCapability, protected: bool) -> Result<bool, Error> {
         let extended = link.capability.extended()?;
         let (subjects, references, capabilities) = if protected {
             let root = &self.root;
@@ -877,9 +903,7 @@ impl RevocationSet {
         };
         Ok(subjects.contains(&link.capability.subject)
             || extended.node.is_some_and(|node| {
-                references.contains(&node)
-                    || self.identity_unlinks(link.issuer, node)
-                    || self.membership_ends(link.issuer, node)
+                references.contains(&node) || self.holder_ended_for_good(link.issuer, node)
             })
             || capabilities.contains(&link.id()?)
             || extended
@@ -906,6 +930,44 @@ impl RevocationSet {
             || explicit.contains(&crate::PeerId::of(node))
             || (known.peek().is_some()
                 && known.all(|certificate| self.ends_node_of(certificate.issuer, node, protected)))
+    }
+    fn holder_ended_for_good(&self, identity: PublicKey, node: crate::PeerId) -> bool {
+        self.identity_unlinks(identity, node)
+            || self.membership_ended().void.contains(&(identity, node))
+    }
+    pub fn ends_every_holder<'a>(
+        &self,
+        node: PublicKey,
+        chains: impl IntoIterator<Item = &'a CredentialChain>,
+    ) -> Result<bool, Error> {
+        let mut holders = BTreeSet::new();
+        let mut every_chain_names_its_holder = true;
+        for chain in chains {
+            if !self.ends_chain_for_good(chain)? {
+                return Ok(false);
+            }
+            match chain.certificate() {
+                Some(certificate) => {
+                    holders.insert(certificate.issuer);
+                }
+                None => every_chain_names_its_holder = false,
+            }
+        }
+        let peer = crate::PeerId::of(node);
+        if self.subjects.contains(&node) || self.references.contains(&peer) {
+            return Ok(true);
+        }
+        let linked = self.certificates.values();
+        holders.extend(
+            linked
+                .filter(|certificate| certificate.capability.subject == node)
+                .map(|certificate| certificate.issuer),
+        );
+        Ok(every_chain_names_its_holder
+            && !holders.is_empty()
+            && holders.iter().all(|identity| {
+                self.subjects.contains(identity) || self.holder_ended_for_good(*identity, peer)
+            }))
     }
     pub fn ends_node_of(&self, identity: PublicKey, node: PublicKey, protected: bool) -> bool {
         let (subjects, references) = if protected {
@@ -952,6 +1014,14 @@ impl RevocationSet {
     pub fn ends_chain(&self, chain: &CredentialChain) -> Result<bool, Error> {
         for (index, link) in chain.0.iter().enumerate() {
             if self.ends_at(link, chain.protected(index)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub fn ends_chain_for_good(&self, chain: &CredentialChain) -> Result<bool, Error> {
+        for (index, link) in chain.0.iter().enumerate() {
+            if self.ends_for_good_at(link, chain.protected(index)?)? {
                 return Ok(true);
             }
         }

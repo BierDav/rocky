@@ -99,6 +99,7 @@ pub(crate) async fn seal_main<A: rocky_core::RowApplication>(
             scope: domain,
             tip,
             advances: replica.seal_frontier(domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue { schema },
         },
         owner,

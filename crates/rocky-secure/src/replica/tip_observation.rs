@@ -1,3 +1,4 @@
+use super::abandoned_writes::SeenAuthors;
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -33,10 +34,31 @@ pub enum EarlierEpochWrites {
     Unbased,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealContents {
+    pub advances: Vec<AuthorMark>,
+    pub abandoned: Vec<AuthorMark>,
+}
+
+impl SealContents {
+    const MARKS_BEFORE_ABANDONED_ONES_WAIT_FOR_THE_NEXT_SEAL: usize = 2048;
+
+    fn within_a_signed_seal(advances: Vec<AuthorMark>, mut abandoned: Vec<AuthorMark>) -> Self {
+        abandoned.truncate(
+            Self::MARKS_BEFORE_ABANDONED_ONES_WAIT_FOR_THE_NEXT_SEAL.saturating_sub(advances.len()),
+        );
+        Self {
+            advances,
+            abandoned,
+        }
+    }
+}
+
 struct SealCut {
     tip: TipId,
     inherited: BTreeMap<WriterId, u64>,
     frontier: Vec<AuthorMark>,
+    abandoned: Vec<AuthorMark>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -76,7 +98,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(headers)
     }
-    fn visible_header(
+    pub(super) fn visible_header(
         &self,
         graph: &TipGraph,
         header: &headers::ScannedHeader,
@@ -103,17 +125,19 @@ impl<A: RowApplication> Inner<A> {
         }
         let graph = self.scope_graph(scope)?;
         let inherited = self.inherited_marks(&graph)?;
-        let mut marks = inherited.clone();
+        let mut seen = SeenAuthors::after(&inherited);
         let headers = self
             .domain_headers_from(scope, self.engine_matches())
             .await?;
-        self.fold_marks(&graph, &mut marks, headers)?;
-        self.gap_free_marks(scope, marks, inherited, close).await
+        self.fold_authors(&graph, &mut seen, headers)?;
+        self.gap_free_cut(&graph, scope, seen, inherited, close)
+            .await
     }
-    async fn gap_free_marks(
+    async fn gap_free_cut(
         &self,
+        graph: &TipGraph,
         scope: Scope,
-        marks: BTreeMap<WriterId, u64>,
+        seen: SeenAuthors,
         inherited: BTreeMap<WriterId, u64>,
         close: bool,
     ) -> Result<SealCut, Error> {
@@ -123,7 +147,7 @@ impl<A: RowApplication> Inner<A> {
             pending_scopes: self.pending_scopes(scope).await?,
         };
         let mut gap_free = BTreeMap::new();
-        for (author, mark) in marks {
+        for (&author, &mark) in &seen.marks {
             let sealed = inherited.get(&author).copied();
             let first_unsealed = sealed.map_or(0, |sealed| sealed.saturating_add(1));
             let first_unaccounted = accounted
@@ -143,6 +167,10 @@ impl<A: RowApplication> Inner<A> {
         Ok(SealCut {
             tip: self.workspace.tip,
             inherited,
+            abandoned: into_marks(
+                self.abandoned_writes(graph, scope, &seen, &gap_free)
+                    .await?,
+            ),
             frontier: into_marks(gap_free),
         })
     }
@@ -321,18 +349,16 @@ impl<A: RowApplication> Inner<A> {
             .map(|mark| (mark.author, mark.sequence))
             .collect())
     }
-    fn fold_marks(
+    fn fold_authors(
         &self,
         graph: &TipGraph,
-        marks: &mut BTreeMap<WriterId, u64>,
+        seen: &mut SeenAuthors,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
         for header in headers {
-            if self.visible_header(graph, &header)? {
-                let author = header.author.ok_or_else(|| denied("node author missing"))?;
-                let mark = marks.entry(author).or_default();
-                *mark = (*mark).max(header.author_sequence);
-            }
+            let author = header.author.ok_or_else(|| denied("node author missing"))?;
+            let visible = self.visible_header(graph, &header)?;
+            seen.add(author, &header, visible);
         }
         Ok(())
     }
@@ -449,22 +475,23 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn seal_frontier(&self, scope: Scope, close: bool) -> Result<Vec<AuthorMark>, Error> {
         Ok(self.seal_cut(scope, close).await?.frontier)
     }
-    pub async fn seal_advances(
+    pub async fn seal_contents(
         &self,
         scope: Scope,
         tip: TipId,
         close: bool,
-    ) -> Result<Vec<AuthorMark>, Error> {
+    ) -> Result<SealContents, Error> {
         let SealCut {
             tip: observed,
             inherited,
             mut frontier,
+            abandoned,
         } = self.seal_cut(scope, close).await?;
         if observed != tip {
             return Err(Error::Conflict);
         }
         frontier.retain(|mark| inherited.get(&mark.author) != Some(&mark.sequence));
-        Ok(frontier)
+        Ok(SealContents::within_a_signed_seal(frontier, abandoned))
     }
     async fn seal_cut(&self, scope: Scope, close: bool) -> Result<SealCut, Error> {
         {
@@ -478,14 +505,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             |inner| {
                 let graph = inner.scope_graph(scope)?;
                 let inherited = inner.inherited_marks(&graph)?;
-                Ok((inherited.clone(), inherited, graph))
+                Ok((SeenAuthors::after(&inherited), inherited, graph))
             },
-            async |inner, (marks, _, graph), headers| inner.fold_marks(graph, marks, headers),
-            async |inner, (marks, inherited, _)| {
+            async |inner, (seen, _, graph), headers| inner.fold_authors(graph, seen, headers),
+            async |inner, (seen, inherited, graph)| {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }
-                inner.gap_free_marks(scope, marks, inherited, close).await
+                inner
+                    .gap_free_cut(&graph, scope, seen, inherited, close)
+                    .await
             },
         )
         .await
@@ -815,7 +844,56 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Membership, open_transaction_start};
+    use super::{Membership, SealContents, open_transaction_start};
+    use rocky_credentials::{AuthorMark, SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+
+    fn marks(authors: std::ops::Range<u32>) -> Vec<AuthorMark> {
+        authors
+            .map(|author| {
+                let mut id = [255; 32];
+                id[..4].copy_from_slice(&author.to_be_bytes());
+                AuthorMark {
+                    author: rocky_core::WriterId::from_bytes(id),
+                    sequence: i64::MAX as u64,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn more_abandoned_writes_than_one_seal_holds_never_stop_a_device_from_sealing() {
+        let scope = rocky_core::Scope {
+            mesh: rocky_core::MeshId([255; 16]),
+            app: rocky_core::AppId([255; 16]),
+            domain: rocky_core::DomainId([255; 16]),
+        };
+        let sign = |contents: SealContents| {
+            let statement = SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip: rocky_core::TipId([255; 32]),
+                advances: contents.advances,
+                abandoned: contents.abandoned,
+                action: SealAction::Continue { schema: [255; 32] },
+            };
+            SignedSeal::sign(statement, &crate::PrivateKey::new()).unwrap()
+        };
+        let mut waiting = marks(0..5000);
+        for listed in [2048, 2048, 904] {
+            let sealed = sign(SealContents::within_a_signed_seal(
+                Vec::new(),
+                waiting.clone(),
+            ));
+            assert_eq!(sealed.statement.abandoned.len(), listed);
+            waiting.drain(..listed);
+        }
+        assert!(waiting.is_empty(), "later seals list the rest");
+        let full = sign(SealContents::within_a_signed_seal(
+            marks(0..3000),
+            marks(3000..6000),
+        ));
+        assert!(full.statement.abandoned.is_empty());
+    }
 
     #[test]
     fn a_mark_on_an_unreadable_middle_member_steps_back_before_a_known_first_member() {

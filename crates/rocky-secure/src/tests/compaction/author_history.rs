@@ -62,12 +62,13 @@ async fn historical_writers_survive_sparse_seals_ranges_reopen_and_bootstrap() {
     let tip = source.followed_tip().await;
     let marks = source.seal_frontier(lineage.domain, false).await.unwrap();
     let advances = source
-        .seal_advances(lineage.domain, tip, false)
+        .seal_contents(lineage.domain, tip, false)
         .await
-        .unwrap();
+        .unwrap()
+        .advances;
     assert!(matches!(
         source
-            .seal_advances(lineage.domain, first.statement.tip, false)
+            .seal_contents(lineage.domain, first.statement.tip, false)
             .await,
         Err(Error::Conflict)
     ));
@@ -131,9 +132,10 @@ async fn an_empty_advance_never_excuses_an_inherited_missing_frame() {
     let first = seal(&lineage, &source).await;
     let tip = source.followed_tip().await;
     let advances = source
-        .seal_advances(lineage.domain, tip, false)
+        .seal_contents(lineage.domain, tip, false)
         .await
-        .unwrap();
+        .unwrap()
+        .advances;
     assert!(advances.is_empty());
     let last = publish_seal(&lineage, &source, sign_seal(&lineage, tip, advances)).await;
     exchange_graphs(&source, &target, lineage.domain).await;

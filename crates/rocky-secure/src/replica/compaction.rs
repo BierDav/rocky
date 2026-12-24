@@ -9,8 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
-use closed_cut::Reading;
-pub(crate) use closed_cut::UNREADABLE_LEFT_OUT;
+pub(super) use closed_cut::{author_mark, names_its_transaction};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -798,7 +797,6 @@ impl<A: RowApplication> Inner<A> {
         seal: &SignedSeal,
         scopes: &[(ResourceScope, i64)],
         indexed: bool,
-        reading: &mut Reading,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
         let mut changes = Vec::new();
@@ -816,9 +814,8 @@ impl<A: RowApplication> Inner<A> {
             if self.sealed_by_base(*id, seal).await? {
                 change.excluded = self.applied_after(*id, bound).await?;
             } else if indexed {
-                (change.through, change.excluded) = self
-                    .indexed_seal_cut(*scope, *id, bound, seal, reading)
-                    .await?;
+                (change.through, change.excluded) =
+                    self.indexed_seal_cut(*scope, *id, bound, seal).await?;
             } else {
                 let records = collect_rows(
                 self.conn
@@ -855,7 +852,7 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 if self
-                    .exclude_dependents(*id, bound, &mut change.excluded, reading)
+                    .exclude_dependents((*id, bound), seal, &mut change.excluded)
                     .await?
                 {
                     change.through = self.last_included(*id, bound, &change.excluded).await?;
@@ -863,7 +860,7 @@ impl<A: RowApplication> Inner<A> {
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(domain, seal, &mut changes, reading)
+        self.keep_transactions_whole(domain, seal, &mut changes)
             .await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
@@ -1041,12 +1038,9 @@ impl<A: RowApplication> Inner<A> {
                 self.clear_checkpoints(*scope, id).await?;
             }
         }
-        let Some(changes) = self
-            .settled_seal_changes(domain, seal, &materialized, incremental)
-            .await?
-        else {
-            return Err(Error::Rejected(UNREADABLE_LEFT_OUT.into()));
-        };
+        let changes = self
+            .seal_changes(domain, seal, &materialized, incremental)
+            .await?;
         let settlement = self.settle(domain, seal, &changes).await?;
         if finalizing == Finalizing::Sealing
             && let Some(wait) = settlement.wait()
@@ -1727,66 +1721,29 @@ impl<A: RowApplication> Inner<A> {
         self.reopen_finalized(domain, &finalized, valid, restore)
             .await
     }
-    pub(super) async fn reopen_where_a_revoked_author_is_left_out(
-        &mut self,
+    pub(super) async fn newest_finalized_seal(
+        &self,
         domain: Scope,
-    ) -> Result<(), Error> {
-        let corrupt = || Error::Corrupt("left out revoked write".into());
-        let finalized = self.finalized(domain).await?;
-        let uncompacted = finalized
-            .iter()
-            .rposition(|known| known.compacted)
-            .map_or(0, |last| last + 1);
-        if uncompacted == finalized.len() {
-            return Ok(());
-        }
-        let graph = self.graph_for(domain)?;
-        let mut seals = Vec::new();
-        for known in &finalized[uncompacted..] {
-            match graph.seal_by_id(known.seal) {
-                Ok(seal) => seals.push(seal),
-                Err(_) => return Ok(()),
+    ) -> Result<Option<&SignedSeal>, Error> {
+        match collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+                    [encode(&domain)?],
+                )
+                .await?,
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+        {
+            Some([SqlValue::Blob(newest)]) => {
+                let newest = checkpoint::row_of(newest)?;
+                Ok(self.graph_for(domain)?.seal_by_id(newest).ok())
             }
+            None => Ok(None),
+            _ => Err(Error::Corrupt("finalized seal".into())),
         }
-        let mut first = seals.len();
-        for (scope, id) in self.domain_scopes(domain).await? {
-            if !self.replayed_scope(scope) {
-                continue;
-            }
-            for row in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT o.header FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND r.dropped IS NOT 'admission'",
-                        [id],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Blob(header)] = row.as_slice() else {
-                    return Err(corrupt());
-                };
-                let header: p2panda_core::Header<Extensions> = decode(header)?;
-                let frame = &header.extensions;
-                if !self.revoked_chain(&self.stored_chain(frame.chain).await?)? {
-                    continue;
-                }
-                let author = frame.author(&header.public_key).ok_or_else(corrupt)?;
-                for (index, seal) in seals[..first].iter().enumerate() {
-                    if Self::sealed_frame_path(graph, frame.tip, seal)?
-                        .leaves_out(author, frame.author_sequence)?
-                    {
-                        first = index;
-                        break;
-                    }
-                }
-            }
-        }
-        if first < seals.len() {
-            self.reopen_finalized(domain, &finalized, uncompacted + first, true)
-                .await?;
-        }
-        Ok(())
     }
     async fn reopen_finalized(
         &mut self,
@@ -2073,6 +2030,8 @@ impl<A: RowApplication> Inner<A> {
             },
             outcomes,
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [
@@ -2416,6 +2375,8 @@ impl<A: RowApplication> Inner<A> {
             custody: self.custody_summary(id, through).await?,
             outcomes: checkpoint::SealedOutcomes::default(),
         };
+        #[cfg(test)]
+        self.assert_no_covered_write_is_open(id, &statement).await?;
         let signed = self.sign_checkpoint(statement)?;
         self.clear_seal_anchor(id).await?;
         for table in [
@@ -3134,6 +3095,7 @@ mod tests {
                     author: WriterId::from_bytes([1; 32]),
                     sequence: 1,
                 }],
+                abandoned: Vec::new(),
                 action: SealAction::Continue { schema: [7; 32] },
             },
             &PrivateKey::new(),

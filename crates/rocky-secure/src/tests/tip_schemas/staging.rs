@@ -22,6 +22,7 @@ async fn candidate_at(
             scope: lineage.domain,
             tip: source,
             advances: replica.seal_frontier(lineage.domain, true).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Close,
         },
         lineage.publisher(),
@@ -224,6 +225,7 @@ async fn a_source_move_between_preflight_and_admission_refuses_the_stage_atomica
             scope: lineage.domain,
             tip: stage.source,
             advances: a.seal_frontier(lineage.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: lineage.definition(2).hash(),
             },

@@ -162,14 +162,15 @@ async fn a_scope_the_peer_does_not_share_is_not_a_blocker() -> Result<(), Failur
         .await
 }
 
-async fn committed_frames(
+pub(super) async fn committed_frames(
     node: &Node,
+    table: &str,
     key: &str,
 ) -> Result<Vec<rocky_secure::EncryptedFrame>, Failure> {
     let sql = node.sql_session(SqlOptions::default()).await?;
     sql.run("BEGIN", Vec::new()).await?;
     sql.run(
-        "INSERT INTO items(key,title) VALUES(?,'Milk')",
+        &format!("INSERT INTO {table}(key,title) VALUES(?,'Milk')"),
         vec![SqlValue::Text(key.into())],
     )
     .await?;
@@ -203,7 +204,7 @@ async fn an_incomplete_read_names_the_blocker_status_reports_until_the_data_arri
             .await?;
             let mut frames = Vec::new();
             for key in ["a", "b"] {
-                frames.extend(committed_frames(&a, key).await?);
+                frames.extend(committed_frames(&a, "items", key).await?);
             }
             let later = frames.pop().ok_or("a later frame")?;
             assert_eq!(

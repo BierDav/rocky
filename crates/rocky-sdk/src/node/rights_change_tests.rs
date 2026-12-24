@@ -86,6 +86,11 @@ fn pending_narrowing(directory: &Path) -> Result<bool, Failure> {
         .authority
         .is_some_and(|authority| authority.rights_change.is_some()))
 }
+async fn issuers(database: &Database) -> Result<Vec<crate::DeviceId>, Failure> {
+    let known = database.status().await?.network.peers.into_iter();
+    let issuers = known.filter(|peer| peer.is_issuer);
+    Ok(issuers.map(|peer| peer.node).collect())
+}
 async fn revocations(database: &Database) -> Result<u64, Failure> {
     Ok(database.status().await?.authority.revocations.statements)
 }
@@ -240,20 +245,14 @@ async fn a_crash_between_narrowing_access_and_its_revocation_still_revokes_once(
     Ok(())
 }
 
-#[tokio::test]
-async fn a_promotion_made_while_the_person_joins_reaches_their_device() -> Result<(), Failure> {
-    let root = tempfile::tempdir()?;
-    let hub = Arc::new(Hub::default());
-    let schema = wide()?;
-    let created = configuration(&root.path().join("owner"), &schema, &hub)?
-        .create()
-        .await?;
-    let owner = created.database;
-    let root_key: Arc<dyn crate::IdentityProvider> = Arc::new(created.root);
+async fn promoted_while_joining(
+    (owner, root_key): (&Database, Arc<dyn crate::IdentityProvider>),
+    directory: &Path,
+    hub: &Arc<Hub>,
+) -> Result<Database, Failure> {
     let invitation = owner.invite(Invite::new(Access::Full)).await?;
-    let server = root.path().join("server");
-    let (bootstrapping, finish_join) = crate::pause::arm(&server, crate::pause::Point::Bootstrap);
-    let joining_configuration = configuration(&server, &schema, &hub)?.fixture_person();
+    let (bootstrapping, finish_join) = crate::pause::arm(directory, crate::pause::Point::Bootstrap);
+    let joining_configuration = configuration(directory, &wide()?, hub)?.fixture_person();
     let mut joining = std::pin::pin!(joining_configuration.join(&invitation.code));
     tokio::select! {
         biased;
@@ -269,13 +268,74 @@ async fn a_promotion_made_while_the_person_joins_reaches_their_device() -> Resul
         .ok_or("the redeemed invitation lists no person")?;
     owner.make_admin(joined.id, root_key).await?;
     let _ = finish_join.send(());
-    let server = joining.await?;
+    Ok(joining.await?)
+}
+
+#[tokio::test]
+async fn a_promotion_made_while_the_person_joins_reaches_their_device() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let created = configuration(&root.path().join("owner"), &wide()?, &hub)?
+        .create()
+        .await?;
+    let owner = created.database;
+    let promoting = (&owner, Arc::new(created.root) as _);
+    let server = promoted_while_joining(promoting, &root.path().join("server"), &hub).await?;
     server.sync_now().await?;
     assert!(
         server.me().await?.admin,
         "a promotion made while the device joined reaches it at its next sync"
     );
     server.close().await?;
+    owner.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_gets_the_rotated_keys_of_an_admin_it_promoted_before_knowing_its_contact()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let owner_dir = root.path().join("owner");
+    let created = configuration(&owner_dir, &wide()?, &hub)?.create().await?;
+    let owner = created.database;
+    let root_key: Arc<dyn crate::IdentityProvider> = Arc::new(created.root);
+    let admin_dir = root.path().join("admin");
+    let admin = promoted_while_joining((&owner, root_key.clone()), &admin_dir, &hub).await?;
+    assert!(issuers(&owner).await?.is_empty());
+    admin.sync_now().await?;
+    owner.close().await?;
+
+    let invitation = admin.invite(Invite::new(Access::Full)).await?;
+    let guest = configuration(&root.path().join("guest"), &wide()?, &hub)?
+        .fixture_person()
+        .join(&invitation.code)
+        .await?;
+    let removed = guest.me().await?.person;
+    guest.close().await?;
+    admin.remove(removed).await?;
+    check_in(&admin, "after the removal").await?;
+
+    let owner = configuration(&owner_dir, &wide()?, &hub)?.open().await?;
+    for _ in 0..4 {
+        admin.sync_now().await?;
+        owner.sync_now().await?;
+    }
+    let read = owner
+        .query("SELECT code FROM check_ins", Vec::new())
+        .await?;
+    let read = read.collect().await?;
+    let codes: Result<Vec<String>, _> = read.iter().map(|row| row.get_at(0)).collect();
+    assert_eq!(codes?, ["after the removal"]);
+    assert_eq!(issuers(&owner).await?, [admin.me().await?.device]);
+
+    let promoted = admin.me().await?.person;
+    owner
+        .revoke_admin(promoted, crate::Removal::Departed, root_key)
+        .await?;
+    let _ = owner.sync_now().await;
+    assert!(issuers(&owner).await?.is_empty());
+    admin.close().await?;
     owner.close().await?;
     Ok(())
 }

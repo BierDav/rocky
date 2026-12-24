@@ -606,6 +606,7 @@ impl Node {
             );
             span.record("outcome", if result.is_ok() { "ok" } else { "error" });
 
+            self.replace_keys_still_exposed(retry_only).await;
             result
         };
         self.try_ensure_tip_node().await;

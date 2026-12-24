@@ -704,6 +704,14 @@ impl Settings {
         }
         Ok(added)
     }
+    pub(crate) fn absorb_revocations(&mut self, set: &RevocationSet) -> Result<bool, Failure> {
+        let learned = !self.learn_revocations(set)?.is_empty();
+        if learned {
+            self.forget_revoked();
+            self.drop_revoked_deliveries();
+        }
+        Ok(learned)
+    }
     pub(crate) fn revocation_status(&self) -> Result<crate::RevocationStatus, Failure> {
         let time = now()?;
         Ok(crate::RevocationStatus {
@@ -997,7 +1005,7 @@ impl Settings {
             return Err("contact capacity reached".into());
         }
         if record.issuer && !self.issuers.contains(&record.node) {
-            if self.issuers.len() >= MAX_ISSUERS {
+            if self.issuer_count() >= MAX_ISSUERS {
                 return Err("issuer capacity reached".into());
             }
             self.issuers.push(record.node);
@@ -1022,7 +1030,7 @@ impl Settings {
         for node in nodes {
             if self.peers.contains_key(node)
                 && !self.issuers.contains(node)
-                && self.issuers.len() < MAX_ISSUERS
+                && self.issuer_count() < MAX_ISSUERS
             {
                 self.issuers.push(*node);
                 if let Some(meta) = self.contact_meta.get_mut(node) {
@@ -2126,7 +2134,9 @@ impl Settings {
         .to_bytes()?)
     }
     pub(crate) fn epoch_sources(&self) -> BTreeSet<PublicKey> {
-        self.issuers.iter().copied().collect()
+        let mut sources: BTreeSet<_> = self.issuers.iter().copied().collect();
+        sources.retain(|issuer| !self.revoked(issuer));
+        sources
     }
     pub(crate) async fn request_epochs(
         &self,
@@ -2970,13 +2980,12 @@ impl Settings {
         }
         Ok(groups)
     }
+    pub(crate) fn rotation_unfinished(&self) -> bool {
+        let authority = self.authority.as_ref();
+        authority.is_some_and(|authority| authority.rotation.is_some())
+    }
     pub(crate) fn begin_exposure_rotation(&mut self, registry: &Registry) -> Result<bool, Failure> {
-        if !self.issuer()
-            || self
-                .authority
-                .as_ref()
-                .is_some_and(|a| a.rotation.is_some())
-        {
+        if !self.issuer() || self.rotation_unfinished() {
             return Ok(false);
         }
         let domain = self.domain()?;
@@ -3315,6 +3324,13 @@ impl Settings {
                 .map(|key| rocky_credentials::PeerId::of(*key)),
         );
         ids.len()
+    }
+    fn issuer_count(&self) -> usize {
+        let unresolved = self
+            .contact_refs
+            .iter()
+            .filter(|(id, entry)| entry.issuer && !self.resolved_refs.contains(id));
+        self.issuers.len() + unresolved.count()
     }
     fn with_saved_contacts(&self) -> Self {
         let mut saved = self.clone();

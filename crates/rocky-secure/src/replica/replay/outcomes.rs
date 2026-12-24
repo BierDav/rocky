@@ -1,3 +1,4 @@
+use super::super::lanes::OwnRecords;
 use super::*;
 use rocky_core::replay::{BaseMark, OutcomeRecord};
 
@@ -25,6 +26,18 @@ pub(in crate::replica) fn engine() -> String {
 struct ReplayPosition {
     order: Order,
     after_seal: Option<Commitment>,
+}
+
+pub(super) fn states(record: &OutcomeRecord, members: &[u16], dropped: Option<DropReason>) -> bool {
+    let stated = record.replayed.iter().map(|(member, _)| member);
+    record.dropped == dropped && stated.eq(members)
+}
+
+pub(super) fn knew_more(record: &OutcomeRecord, held: &[u16]) -> bool {
+    record
+        .replayed
+        .iter()
+        .any(|(member, _)| !held.contains(member))
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -207,24 +220,30 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) async fn remote_drop(
+    pub(super) async fn followed_drop(
         &self,
         transaction: Commitment,
         held: &[u16],
     ) -> Result<Option<DropReason>, Error> {
-        let own = self.config.node.public_key();
         Ok(self
             .outcome_records(transaction)
             .await?
             .into_iter()
-            .filter(|(publisher, ..)| publisher.as_slice() != own.as_bytes())
-            .filter(|(.., record)| {
-                record
-                    .replayed
-                    .iter()
-                    .any(|(member, _)| !held.contains(member))
-            })
+            .filter(|(.., record)| knew_more(record, held))
             .find_map(|(.., record)| record.dropped))
+    }
+
+    pub(super) async fn own_outcome(
+        &self,
+        node: PublicKey,
+        transaction: Commitment,
+    ) -> Result<Option<OutcomeRecord>, Error> {
+        Ok(self
+            .outcome_records(transaction)
+            .await?
+            .into_iter()
+            .find(|(publisher, ..)| publisher.as_slice() == node.as_bytes())
+            .map(|(.., record)| record))
     }
 
     pub(in crate::replica) async fn publish_outcome(
@@ -234,21 +253,40 @@ impl<A: RowApplication> Inner<A> {
         dropped: Option<DropReason>,
         time: u64,
     ) -> Result<(), Error> {
-        let Some(node) = self
-            .node_author
-            .as_ref()
-            .map(|author| author.key.public_key())
-        else {
-            return Ok(());
+        self.publish_to_logs(transaction, held, dropped, &BTreeSet::new(), time)
+            .await
+    }
+    pub(super) async fn publish_to_logs(
+        &self,
+        transaction: Commitment,
+        held: &[(&EncryptedFrame, u16)],
+        dropped: Option<DropReason>,
+        lacking: &BTreeSet<i64>,
+        time: u64,
+    ) -> Result<(), Error> {
+        let settled = self
+            .publish_unless_it_waits(transaction, held, dropped, lacking, time)
+            .await?;
+        if !settled {
+            self.owed_outcomes.owe(lacking);
+        }
+        Ok(())
+    }
+    async fn publish_unless_it_waits(
+        &self,
+        transaction: Commitment,
+        held: &[(&EncryptedFrame, u16)],
+        dropped: Option<DropReason>,
+        lacking: &BTreeSet<i64>,
+        time: u64,
+    ) -> Result<bool, Error> {
+        const SETTLED: bool = true;
+        const WAITS: bool = false;
+        let Some(node) = self.signing_node() else {
+            return Ok(WAITS);
         };
-        let rederive_pending = self
-            .rederive_marked
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
-                .await?
-                .is_empty();
-        if rederive_pending {
-            return Ok(());
+        if self.rederives_later().await? {
+            return Ok(WAITS);
         }
         let grants = self.local_grants(time)?;
         let mut members = Vec::with_capacity(held.len());
@@ -258,47 +296,51 @@ impl<A: RowApplication> Inner<A> {
             let scope = operation.header.extensions.scope;
             let id = self.scope_id(scope).await?;
             members.push((*member, id));
-            let writes = grants.iter().any(|grant| {
-                grant.scope == scope
-                    && [Right::Insert, Right::Update, Right::Delete]
-                        .iter()
-                        .any(|right| grant.rights.contains(right))
-            });
-            if writes
-                && self.ensure_tip_writable(scope.domain).is_ok()
-                && self.holds(scope).await?
-                && !self.own_pending(scope, node).await?
-            {
+            if self.takes_outcomes(scope, &grants).await? {
                 logs.push((scope, id));
             }
         }
-        if logs.is_empty() {
-            return Ok(());
+        members.sort_by_key(|(member, _)| *member);
+        let numbers: Vec<_> = members.iter().map(|(member, _)| *member).collect();
+        let own = self.own_outcome(node, transaction).await?;
+        let (fuller, own) = match own {
+            Some(own) if knew_more(&own, &numbers) => (Some(own), None),
+            own => (None, own),
+        };
+        if fuller.is_some() || own.is_some_and(|own| states(&own, &numbers, dropped)) {
+            let not_asked_for = logs.iter().map(|(_, id)| *id);
+            self.owed_outcomes
+                .look_again_unless_all_state(not_asked_for.filter(|id| !lacking.contains(id)));
+            logs.retain(|(_, id)| lacking.contains(id));
+        }
+        let mut ready = Vec::with_capacity(logs.len());
+        let mut waiting = BTreeSet::new();
+        for (scope, id) in logs {
+            match self.outcome_log(scope, node).await? {
+                OwnRecords::Now => ready.push((scope, id)),
+                OwnRecords::Later => {
+                    waiting.insert(id);
+                }
+                OwnRecords::Never => {}
+            }
+        }
+        if !waiting.is_empty() {
+            self.owed_outcomes.owe(&waiting);
+        }
+        if ready.is_empty() {
+            return Ok(SETTLED);
+        }
+        if let Some(fuller) = fuller {
+            self.sign_outcome(&fuller, &ready, node, time).await?;
+            return Ok(SETTLED);
         }
         let position = self.replay_position(held).await?;
         if self.follows_a_seal_unverified_here(held, &position).await? {
-            return Ok(());
+            return Ok(WAITS);
         }
         let mut replayed = Vec::with_capacity(members.len());
         for (member, id) in members {
             replayed.push((member, self.prefix(id, &position).await?));
-        }
-        replayed.sort_by_key(|(member, _)| *member);
-        let unchanged =
-            self.outcome_records(transaction)
-                .await?
-                .iter()
-                .any(|(publisher, _, own)| {
-                    publisher.as_slice() == node.as_bytes()
-                        && own.dropped == dropped
-                        && own
-                            .replayed
-                            .iter()
-                            .map(|(member, _)| member)
-                            .eq(replayed.iter().map(|(member, _)| member))
-                });
-        if unchanged {
-            return Ok(());
         }
         let linked = self.linked_prefixes(held, &position).await?;
         let record = OutcomeRecord {
@@ -309,9 +351,45 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
-        self.sign_outcome(&record, &logs, node, time).await
+        self.sign_outcome(&record, &ready, node, time).await?;
+        Ok(SETTLED)
     }
 
+    pub(super) async fn takes_outcomes(
+        &self,
+        scope: ResourceScope,
+        grants: &[rocky_core::ResourceGrant],
+    ) -> Result<bool, Error> {
+        let writes = grants.iter().any(|grant| {
+            grant.scope == scope
+                && [Right::Insert, Right::Update, Right::Delete]
+                    .iter()
+                    .any(|right| grant.rights.contains(right))
+        });
+        Ok(writes && self.holds(scope).await?)
+    }
+
+    pub(super) async fn rederives_later(&self) -> Result<bool, Error> {
+        Ok(self.rederive_marked.load(Ordering::Relaxed)
+            && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+                .await?
+                .is_empty())
+    }
+    pub(super) async fn outcome_log(
+        &self,
+        scope: ResourceScope,
+        node: PublicKey,
+    ) -> Result<OwnRecords, Error> {
+        if self.ensure_tip_writable(scope.domain).is_err() {
+            return Ok(OwnRecords::Later);
+        }
+        self.own_records(scope, node).await
+    }
+    pub(super) fn signing_node(&self) -> Option<PublicKey> {
+        self.node_author
+            .as_ref()
+            .map(|author| author.key.public_key())
+    }
     pub(in crate::replica) async fn own_pending(
         &self,
         scope: ResourceScope,
@@ -441,7 +519,7 @@ impl<A: RowApplication> Inner<A> {
         }
         if held.is_empty()
             || self
-                .remote_drop(record.transaction, &members)
+                .followed_drop(record.transaction, &members)
                 .await?
                 .is_some()
                 == dropped

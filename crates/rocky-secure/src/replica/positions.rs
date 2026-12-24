@@ -194,7 +194,7 @@ pub(crate) async fn insert(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Runs(pub(super) BTreeMap<u64, u64>);
 impl Runs {
-    fn insert(&mut self, mut start: u64, mut end: u64) {
+    pub(super) fn insert(&mut self, mut start: u64, mut end: u64) {
         if let Some((&a, &b)) = self.0.range(..=start).next_back()
             && b.saturating_add(1) >= start
         {
@@ -247,6 +247,14 @@ pub(super) struct PositionRange {
     pending: bool,
     start: u64,
     end: u64,
+}
+impl PositionRange {
+    pub(super) fn author(&self) -> WriterId {
+        self.author
+    }
+    pub(super) fn sequences(&self) -> std::ops::RangeInclusive<u64> {
+        self.start..=self.end
+    }
 }
 type DomainRanges = BTreeMap<Scope, Arc<[PositionRange]>>;
 type RangeGroups = BTreeMap<crate::sqlite::BlobKey, Arc<[PositionRange]>>;

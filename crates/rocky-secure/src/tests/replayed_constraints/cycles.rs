@@ -90,6 +90,7 @@ async fn switch_to_v2(
                 .seal_frontier(v1.domain, false)
                 .await
                 .unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: v2.app().manifest().hash(),
             },
@@ -199,6 +200,7 @@ async fn seal_and_compact(c: &Constrained, device: &Device) {
             scope: c.domain,
             tip,
             advances: device.replica.seal_frontier(c.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Continue {
                 schema: c.app().manifest().hash(),
             },

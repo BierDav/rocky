@@ -265,6 +265,7 @@ async fn rolled_back(rebuild: Rebuild, removing: bool) {
             scope: lineage.domain,
             tip: b,
             advances: alice.seal_frontier(lineage.domain, false).await.unwrap(),
+            abandoned: Vec::new(),
             action: SealAction::Close,
         },
         lineage.publisher(),

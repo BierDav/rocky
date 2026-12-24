@@ -2,7 +2,7 @@ use super::*;
 use rocky_credentials::PeerId;
 use tokio::io::{ReadHalf, WriteHalf};
 
-pub(crate) const HANDSHAKE_VERSION: u32 = 45;
+pub(crate) const HANDSHAKE_VERSION: u32 = 46;
 pub const CHANNELS: u16 = 6;
 pub(super) mod admission;
 pub use admission::{Admitted, Comparison, Greeting};
@@ -590,7 +590,7 @@ mod tests {
     fn only_current_link_name_and_handshake_label() {
         assert_eq!(
             session_label(HANDSHAKE_VERSION),
-            "rocky.link.v45",
+            "rocky.link.v46",
             "the cryptographic handshake accepts one current version"
         );
     }

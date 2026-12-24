@@ -122,6 +122,7 @@ pub(super) struct Lineage {
     pub(super) deferred_from: Option<u32>,
     pub(super) note_references_from: Option<u32>,
     pub(super) unlinked_at: Option<u32>,
+    pub(super) only_reads: Option<(PublicKey, &'static str)>,
 }
 impl Lineage {
     pub(super) async fn root(&self, replica: &EncryptedReplica<TypedRows>) -> Result<u32, Error> {
@@ -145,6 +146,7 @@ impl Lineage {
                 scope: self.domain,
                 tip: source,
                 advances: replica.seal_frontier(self.domain, false).await?,
+                abandoned: Vec::new(),
                 action: rocky_credentials::SealAction::Continue {
                     schema: self.definition(version).hash(),
                 },
@@ -282,6 +284,7 @@ impl Lineage {
             deferred_from: None,
             note_references_from: None,
             unlinked_at: None,
+            only_reads: None,
         }
     }
     fn schema(&self, generation: u32) -> LogicalSchema {
@@ -602,6 +605,13 @@ impl Lineage {
             expires,
         )
     }
+    pub(super) fn credentials_over(&self, node: &PrivateKey, tables: &[&str]) -> CredentialChain {
+        let user = PrivateKey::from_bytes(&rocky_core::commitment(
+            "lineage.user",
+            node.public_key().as_bytes(),
+        ));
+        self.certified_for(3, &user, node, None, Some(tables))
+    }
     fn certified_for(
         &self,
         generation: u32,
@@ -612,7 +622,7 @@ impl Lineage {
     ) -> CredentialChain {
         self.certified_until(generation, user, node, trusted, tables, None)
     }
-    fn certified_until(
+    pub(super) fn certified_until(
         &self,
         generation: u32,
         user: &PrivateKey,
@@ -627,7 +637,17 @@ impl Lineage {
             subject,
             kind,
             grants: if kind != PrincipalKind::Node {
-                self.grants_of(generation, tables)
+                let mut grants = self.grants_of(generation, tables);
+                if let Some((reader, table)) = self.only_reads
+                    && reader == node.public_key()
+                {
+                    for grant in &mut grants {
+                        if grant.scope == self.scope(table) {
+                            grant.rights = [Right::Read, Right::Custody].into();
+                        }
+                    }
+                }
+                grants
             } else {
                 Vec::new()
             },

@@ -15,7 +15,7 @@ mod frontier;
 mod schema;
 use schema::Schemas;
 
-pub const SEAL_FORMAT: u32 = 6;
+pub const SEAL_FORMAT: u32 = 7;
 pub const TIP_OPENING_FORMAT: u32 = 5;
 pub const BOOKMARK_MOVE_FORMAT: u32 = 3;
 pub const MAX_BOOKMARK_NAME: usize = 128;
@@ -143,6 +143,7 @@ pub struct SealStatement {
     pub scope: Scope,
     pub tip: TipId,
     pub advances: Vec<AuthorMark>,
+    pub abandoned: Vec<AuthorMark>,
     pub action: SealAction,
 }
 impl SealStatement {
@@ -150,17 +151,15 @@ impl SealStatement {
         if self.format != SEAL_FORMAT {
             return Err(denied("unsupported seal format"));
         }
-        if self.advances.len() > crate::MAX_CREDENTIAL_BYTES / 32
-            || self
-                .advances
-                .windows(2)
-                .any(|pair| pair[0].author >= pair[1].author)
-            || self
-                .advances
-                .iter()
-                .any(|mark| mark.sequence > i64::MAX as u64)
-        {
-            return Err(denied("invalid seal frontier"));
+        for marks in [&self.advances, &self.abandoned] {
+            if marks.len() > crate::MAX_CREDENTIAL_BYTES / 32
+                || marks
+                    .windows(2)
+                    .any(|pair| pair[0].author >= pair[1].author)
+                || marks.iter().any(|mark| mark.sequence > i64::MAX as u64)
+            {
+                return Err(denied("invalid seal frontier"));
+            }
         }
         Ok(())
     }

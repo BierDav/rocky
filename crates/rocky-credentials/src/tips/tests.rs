@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Authority, PrivateKey, Revocation};
+use crate::{
+    Authority, CHECKPOINT_RECORD_FORMAT, CheckpointRecordStatement, PrivateKey, Revocation,
+};
 use rocky_core::{AppId, DomainId, MeshId};
 use std::cell::Cell;
 
@@ -7,6 +9,7 @@ thread_local! {
     static IDS: Cell<usize> = const { Cell::new(0) };
     static INDEX_STEPS: Cell<usize> = const { Cell::new(0) };
     static SCHEMA_STEPS: Cell<usize> = const { Cell::new(0) };
+    static VISITED_CHECKPOINTS: Cell<usize> = const { Cell::new(0) };
 }
 pub(crate) fn count_id() {
     IDS.with(|ids| ids.set(ids.get() + 1));
@@ -19,6 +22,10 @@ pub(super) fn count_index_step() {
 }
 pub(super) fn count_schema_step() {
     SCHEMA_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+pub(super) fn count_visited_checkpoint() {
+    VISITED_CHECKPOINTS.with(|visited| visited.set(visited.get() + 1));
 }
 
 fn chain(
@@ -111,6 +118,69 @@ fn pruning_judges_only_the_lanes_a_cut_names_and_what_arrived_since() {
     let admitted = ids_computed() - before;
     assert!(admitted <= 8, "{admitted} IDs computed");
     assert!(!past.contains(&late[0].id().unwrap()));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_line_of_seals_reads_each_listed_checkpoint_once_however_the_lists_change() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let owner = PrivateKey::new();
+    let listing = |seal: u8, checkpoint: u8| {
+        SignedCheckpointRecord::sign(
+            CheckpointRecordStatement {
+                format: CHECKPOINT_RECORD_FORMAT,
+                scope,
+                seal: [seal; 32],
+                table: rocky_core::ResourceScope {
+                    domain: scope,
+                    encryption: [6; 32],
+                    table: [checkpoint; 32],
+                },
+                checkpoint: [checkpoint; 32],
+                signer: owner.public_key(),
+                rows: 1,
+            },
+            &owner,
+        )
+        .unwrap()
+    };
+    let line = 0..40;
+    let read_line = |graph: &TipGraph| {
+        let before = VISITED_CHECKPOINTS.with(Cell::get);
+        for seal in line.clone().map(|seal| [seal; 32]) {
+            let scanned: Vec<_> = graph
+                .checkpoints()
+                .iter()
+                .filter(|record| record.statement.seal == seal)
+                .filter(|record| !graph.revoked().contains(&record.id().unwrap()))
+                .collect();
+            assert_eq!(graph.checkpoints_at(seal).unwrap(), scanned);
+        }
+        VISITED_CHECKPOINTS.with(Cell::get) - before
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    for seal in line.clone() {
+        for checkpoint in 0..3 {
+            graph.push_checkpoint(listing(seal, checkpoint));
+        }
+    }
+    assert_eq!(read_line(&graph), 120, "40 seals with 3 checkpoints each");
+
+    graph.push_checkpoint(listing(7, 9));
+    assert_eq!(read_line(&graph), 121, "one arrived since");
+
+    let revoked = graph.checkpoints()[21].id().unwrap();
+    graph.revoked_mut().insert(revoked);
+    assert_eq!(read_line(&graph), 121, "a revoked one is read, not listed");
+    graph.revoked_mut().clear();
+    assert_eq!(read_line(&graph), 121, "its return needs no new index");
+
+    let first = graph.checkpoints()[0].id().unwrap();
+    graph.remove_statements(&[first].into()).unwrap();
+    assert_eq!(read_line(&graph), 120, "one was removed");
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

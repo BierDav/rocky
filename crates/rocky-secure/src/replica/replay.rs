@@ -10,6 +10,7 @@ mod deferral;
 mod import_order;
 pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
+pub(super) mod owed;
 mod rebuild;
 mod references;
 mod restrictions;

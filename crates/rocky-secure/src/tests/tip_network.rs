@@ -95,7 +95,7 @@ async fn an_existing_link_refreshes_graph_pages_and_both_followed_tip_claims() {
     let b = super::revocations::open(&f, &dir, "refresh-b.db", &bob).await;
     let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
     let (mut client, mut server) =
-        crate::network::link::testing::requests(right.unwrap(), left.unwrap())
+        crate::network::link::testing::requests((right.unwrap(), &b), (left.unwrap(), &a))
             .await
             .unwrap();
     let genesis = a.followed_tip().await;
@@ -296,14 +296,16 @@ async fn a_forged_graph_record_refuses_the_handshake_without_installing_its_pref
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_stalled_request_lane_does_not_hold_control_or_another_lane() {
-    use crate::network::link::{Frame, Message, channels::Packet};
+    use crate::network::link::{CloseReason, Frame, Message, channels::Packet, testing};
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
     let a = super::revocations::open(&f, &dir, "lane-a.db", &alice).await;
     let b = super::revocations::open(&f, &dir, "lane-b.db", &bob).await;
     let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
-    let (mut left, mut right) = (left.unwrap(), right.unwrap());
+    let (mut left, mut right) = testing::greeted((left.unwrap(), &a), (right.unwrap(), &b))
+        .await
+        .unwrap();
     let mut near: Vec<Box<dyn network::SessionStream>> = Vec::new();
     let mut far: Vec<Box<dyn network::SessionStream>> = Vec::new();
     for _ in 0..4 {
@@ -336,7 +338,12 @@ async fn a_stalled_request_lane_does_not_hold_control_or_another_lane() {
         .await
         .unwrap();
     left.writer
-        .send(Frame::new(false, Message::Ready { persistent: true }))
+        .send(Frame::new(
+            false,
+            Message::Close {
+                reason: CloseReason::Detached,
+            },
+        ))
         .await
         .unwrap();
     let control = rocky_platform::time::timeout(
@@ -347,7 +354,7 @@ async fn a_stalled_request_lane_does_not_hold_control_or_another_lane() {
     .unwrap()
     .unwrap();
     assert!(
-        matches!(control.message, Message::Ready { persistent: true }),
+        matches!(control.message, Message::Close { .. }),
         "control is delivered while the peer reads none of the added lanes"
     );
     right.attach_lanes(far).unwrap();
@@ -393,7 +400,9 @@ async fn graph_reconciliation_sends_only_missing_statements_and_none_when_unchan
     let (left, right) = (left.unwrap(), right.unwrap());
     assert_eq!((left.statements_sent, right.statements_sent), (1, 1));
     assert_eq!(ids(&a).await, ids(&b).await);
-    let (mut client, mut server) = network::link::testing::requests(right, left).await.unwrap();
+    let (mut client, mut server) = network::link::testing::requests((right, &b), (left, &a))
+        .await
+        .unwrap();
     let ((), served) = tokio::join!(
         async {
             client.sync_tip_graph(&b).await.unwrap();

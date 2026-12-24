@@ -124,6 +124,15 @@ async fn pair(root: &std::path::Path, hub: &Arc<Hub>) -> Result<(Arc<Node>, Arc<
     Ok((a, b))
 }
 
+fn assert_refused_as_busy<T>(greeted: Result<T, rocky_secure::Error>) {
+    let refusal = greeted.err();
+    assert!(
+        matches!(&refusal, Some(rocky_secure::Error::Application(cause))
+            if cause.is::<rocky_secure::network::link::Busy>()),
+        "an over-budget link is refused as busy, not {refusal:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_contact_request_reuses_the_open_link() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
@@ -773,20 +782,17 @@ async fn saturated_link_budget_leaves_pair_admission_free() -> Result<(), Failur
             let transport = transport(&b).await?;
             let stream = transport.connect("memory:a", Protocol::Link, None).await?;
             let settings = b.settings.lock().await.clone();
-            let mut refused = rocky_secure::network::link::Link::open(
+            let refused = rocky_secure::network::link::Link::open(
                 stream,
                 &b.replica,
                 PrivateKey::from_bytes(&b.vault.get("node")?),
                 settings.credentials.clone(),
-                Some(PrivateKey::from_bytes(&a.vault.get("node")?).public_key()),
+                Some(rocky_secure::PeerId::of(
+                    PrivateKey::from_bytes(&a.vault.get("node")?).public_key(),
+                )),
             )
             .await?;
-            assert!(matches!(
-                refused.reader.receive().await?.message,
-                rocky_secure::network::link::Message::Close {
-                    reason: rocky_secure::network::link::CloseReason::Busy
-                }
-            ));
+            assert_refused_as_busy(refused.ready(&b.replica, &Default::default()).await);
             let before = service.served.load(Ordering::Relaxed);
             let reply = exchange(
                 &*transport,
@@ -832,8 +838,20 @@ async fn simultaneous_dials_keep_the_lower_nodes_stream() -> Result<(), Failure>
             let ca = a.settings.lock().await.clone();
             let cb = b.settings.lock().await.clone();
             let (ra, rb) = tokio::join!(
-                a.admit_link(sa.clone(), ab?, Some(kb), ca, None),
-                b.admit_link(sb.clone(), ba?, Some(ka), cb, None),
+                a.admit_link(
+                    sa.clone(),
+                    ab?,
+                    Some(rocky_secure::PeerId::of(kb)),
+                    ca,
+                    None
+                ),
+                b.admit_link(
+                    sb.clone(),
+                    ba?,
+                    Some(rocky_secure::PeerId::of(ka)),
+                    cb,
+                    None
+                ),
             );
             ra?;
             rb?;
@@ -1033,7 +1051,7 @@ async fn a_sync_whose_link_loses_a_crossed_dial_continues_on_the_winning_link()
                 .await?;
             let low_settings = lower.settings.lock().await.clone();
             lower
-                .admit_link(low_service.clone(), crossing, Some(higher_key), low_settings, None)
+                .admit_link(low_service.clone(), crossing, Some(rocky_secure::PeerId::of(higher_key)), low_settings, None)
                 .await?;
             until(|| losing.is_closed() && high_service.live.dialed(lower_key) == Some(false))
                 .await;
@@ -1217,7 +1235,7 @@ async fn losing_short_sync_cleanup_leaves_the_replacement_link_open() -> Result<
                 .admit_link(
                     high_service.clone(),
                     stream,
-                    Some(lower_key),
+                    Some(rocky_secure::PeerId::of(lower_key)),
                     high_settings,
                     None,
                 )
@@ -1234,7 +1252,7 @@ async fn losing_short_sync_cleanup_leaves_the_replacement_link_open() -> Result<
                 .admit_link(
                     low_service.clone(),
                     stream,
-                    Some(higher_key),
+                    Some(rocky_secure::PeerId::of(higher_key)),
                     low_settings,
                     None,
                 )
@@ -1493,8 +1511,20 @@ async fn real_tie_gate() -> Result<(), Failure> {
                     .connect(&aa, Protocol::Link, Some(b.domain().scope))
             );
             let (one, two) = tokio::join!(
-                a.admit_link(sa.clone(), near?, Some(kb), ca, None),
-                b.admit_link(sb.clone(), far?, Some(ka), cb, None)
+                a.admit_link(
+                    sa.clone(),
+                    near?,
+                    Some(rocky_secure::PeerId::of(kb)),
+                    ca,
+                    None
+                ),
+                b.admit_link(
+                    sb.clone(),
+                    far?,
+                    Some(rocky_secure::PeerId::of(ka)),
+                    cb,
+                    None
+                )
             );
             one?;
             two?;
@@ -1513,7 +1543,6 @@ async fn iroh_tie_gate() -> Result<(), Failure> {
 }
 
 async fn real_budget_gate() -> Result<(), Failure> {
-    use rocky_secure::network::link::{CloseReason, Message};
     tokio::task::LocalSet::new()
         .run_until(frozen(async {
             let root = tempfile::tempdir()?;
@@ -1540,20 +1569,17 @@ async fn real_budget_gate() -> Result<(), Failure> {
             let stream = transport
                 .connect(&aa, Protocol::Link, Some(b.domain().scope))
                 .await?;
-            let mut refused = rocky_secure::network::link::Link::open(
+            let refused = rocky_secure::network::link::Link::open(
                 stream,
                 &b.replica,
                 PrivateKey::from_bytes(&b.vault.get("node")?),
                 b.settings.lock().await.credentials.clone(),
-                Some(PrivateKey::from_bytes(&a.vault.get("node")?).public_key()),
+                Some(rocky_secure::PeerId::of(
+                    PrivateKey::from_bytes(&a.vault.get("node")?).public_key(),
+                )),
             )
             .await?;
-            assert!(matches!(
-                refused.reader.receive().await?.message,
-                Message::Close {
-                    reason: CloseReason::Busy
-                }
-            ));
+            assert_refused_as_busy(refused.ready(&b.replica, &Default::default()).await);
             let before = sa.served.load(Ordering::Relaxed);
             let reply =
                 exchange(&*transport, &[aa], a.domain().scope, &PeerRequest::Policy).await?;
@@ -2300,8 +2326,14 @@ async fn a_stalled_peer_does_not_hold_publication_to_another() -> Result<(), Fai
                 b.current().ok_or("service")?,
                 c.current().ok_or("service")?,
             );
+            let publisher = a.replica.node_key();
             let intakes = |service: &Link| -> usize {
-                service.live.traffic().iter().map(|t| t.intakes).sum()
+                service
+                    .live
+                    .handle(publisher)
+                    .expect("the link with the publisher stays open")
+                    .traffic()
+                    .intakes
             };
             let (b_before, c_before) = (intakes(&b_service), intakes(&c_service));
             let gate = Arc::new(Semaphore::new(0));
@@ -2389,6 +2421,42 @@ async fn link_control_round_trip_runs_while_the_database_executor_is_blocked() -
                     return Err("the control probe ended without answering".into());
                 }
             }
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_either_side_closes_on_purpose_ends_with_its_reason_and_not_as_a_failure()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let (ours, _theirs) = opened_links(&a, &b).await?;
+            assert_eq!(
+                crate::node::live_links::close_of_our_own(ours).await?,
+                link::CloseReason::Detached
+            );
+            let (ours, mut theirs) = opened_links(&a, &b).await?;
+            theirs
+                .writer
+                .send(link::Frame::new(
+                    theirs.direction,
+                    link::Message::Close {
+                        reason: link::CloseReason::Detached,
+                    },
+                ))
+                .await?;
+            drop(theirs);
+            assert_eq!(
+                crate::node::live_links::close_after_a_failed_write(ours).await?,
+                link::CloseReason::Detached,
+                "a write to a peer that hung up fails before its close is read"
+            );
             a.detach().await;
             b.detach().await;
             Ok(())

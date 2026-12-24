@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::link::Link;
+use crate::network::link::Admitted;
 
 pub(crate) async fn open(
     f: &Fixture,
@@ -100,7 +100,7 @@ pub(crate) async fn hello(
     (left_key, left): (&PrivateKey, &EncryptedReplica<Employees>),
     (right_key, right): (&PrivateKey, &EncryptedReplica<Employees>),
     f: &Fixture,
-) -> (Result<Link, Error>, Result<Link, Error>) {
+) -> (Result<Admitted, Error>, Result<Admitted, Error>) {
     let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
     let (dialed, accepted) = crate::network::link::testing::links(
         near,
@@ -141,7 +141,7 @@ async fn statements_travel_inside_the_handshake_and_both_sides_end_with_the_unio
         "each side sends the statement the other lacks"
     );
     assert_eq!(y.revocations().await, union);
-    let (mut client, mut server) = crate::network::link::testing::requests(right, left)
+    let (mut client, mut server) = crate::network::link::testing::requests((right, &y), (left, &x))
         .await
         .unwrap();
     let (served, pulled) = tokio::join!(

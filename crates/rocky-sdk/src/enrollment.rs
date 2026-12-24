@@ -3458,6 +3458,12 @@ impl Settings {
         };
         Ok(Some(reply.verify(&request, id)?))
     }
+    pub(crate) fn unresolved_contact(&self, id: rocky_credentials::PeerId) -> Option<&Contact> {
+        self.contact_refs
+            .get(&id)
+            .filter(|_| !self.resolved_refs.contains(&id))
+            .map(|entry| &entry.contact)
+    }
     pub(crate) fn unresolved_contacts(&self) -> Vec<(rocky_credentials::PeerId, Contact)> {
         self.contact_refs
             .iter()

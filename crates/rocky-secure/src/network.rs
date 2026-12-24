@@ -229,13 +229,19 @@ enum Message {
     Contacts(ContactMessage),
     Delivery(DeliveryMessage),
     Chains(ChainMessage),
-    LinkState(#[serde(with = "rocky_core::byte_arrays::tagged")] Vec<(ResourceScope, Commitment)>),
+    Opening(link::admission::Opening),
+    LinkState(Vec<(ResourceScope, link::admission::StateSummary)>),
+    Ready(ContactMessage),
+    Close { reason: link::CloseReason },
     HeldChanges(HeldMessage),
     Tips(TipMessage),
     Placements(PlacementMessage),
     Publication(PublicationMessage),
 }
 impl Message {
+    fn awaits_answer(&self) -> bool {
+        !matches!(self, Self::Rows(RowMessage::Held { .. }))
+    }
     fn family(&self) -> &'static str {
         match self {
             Self::Refused { .. } => "refusal",
@@ -248,7 +254,10 @@ impl Message {
             Self::Contacts(_) => "contacts",
             Self::Delivery(_) => "delivery",
             Self::Chains(_) => "chains",
+            Self::Opening(_) => "opening",
             Self::LinkState(_) => "link state",
+            Self::Ready(_) => "ready",
+            Self::Close { .. } => "close",
             Self::HeldChanges(_) => "held changes",
             Self::Tips(_) => "tips",
             Self::Placements(_) => "placements",
@@ -295,7 +304,7 @@ enum Side {
 }
 
 enum SessionIo {
-    Native(Box<dyn SessionStream>),
+    Native(tokio::io::BufWriter<Box<dyn SessionStream>>),
     Channel(Box<link::channels::Io>),
 }
 #[cfg(test)]
@@ -313,6 +322,8 @@ pub(crate) struct SentCounts {
 pub struct NativeSession {
     #[cfg(test)]
     pub(crate) sent_counts: SentCounts,
+    #[cfg(test)]
+    settled_bytes: usize,
     stream: SessionIo,
     local: PrivateKey,
     peer: PublicKey,
@@ -335,6 +346,7 @@ pub struct NativeSession {
     remaining: usize,
     span: tracing::Span,
     request: Option<trace::Request>,
+    pipelined: std::collections::VecDeque<trace::Request>,
     serving: bool,
 }
 pub(crate) fn refuse_revoked(
@@ -359,10 +371,10 @@ pub(crate) fn refuse_revoked(
 }
 impl NativeSession {
     async fn handshake<A: RowApplication>(
-        mut stream: Box<dyn SessionStream>,
+        stream: Box<dyn SessionStream>,
         replica: &EncryptedReplica<A>,
         (local, credentials): (PrivateKey, CredentialChain),
-        (side, expected): (Side, Option<PublicKey>),
+        (side, expected): (Side, Option<rocky_credentials::PeerId>),
         byte_budget: usize,
         version: u32,
     ) -> Result<(Self, i64), Error> {
@@ -372,6 +384,7 @@ impl NativeSession {
         if byte_budget == 0 || byte_budget > MAX_SECURE_BYTES {
             return Err(denied("session peer/budget"));
         }
+        let mut stream = tokio::io::BufWriter::with_capacity(IO_CHUNK, stream);
         let own = local.public_key();
         let mut challenge = [0; 32];
         rocky_platform::entropy::fill(&mut challenge);
@@ -397,7 +410,9 @@ impl NativeSession {
         if peer.version != version {
             return Err(denied(AUTHENTICATION_FAILED));
         }
-        if peer.node == own || expected.is_some_and(|expected| peer.node != expected) {
+        if peer.node == own
+            || expected.is_some_and(|expected| expected != rocky_credentials::PeerId::of(peer.node))
+        {
             return Err(denied("unexpected link peer"));
         }
         if side == Side::Acceptor {
@@ -407,10 +422,16 @@ impl NativeSession {
         let mut parts = [(hello.node, local_bytes), (peer.node, peer_bytes)];
         parts.sort_by_key(|(key, _)| *key);
         let binding = signing_bytes(&session_label(version), &parts)?;
-        write_frame(&mut stream, &encode(&local.sign(&binding))?).await?;
+        let proof = encode(&local.sign(&binding))?;
+        if side == Side::Acceptor {
+            write_frame(&mut stream, &proof).await?;
+        }
         let signature: Signature = decode(&read_frame(&mut stream).await?)?;
         if !peer.node.verify(&binding, &signature) {
             return Err(denied(AUTHENTICATION_FAILED));
+        }
+        if side == Side::Initiator {
+            write_frame(&mut stream, &proof).await?;
         }
         let offset = clock_offset(peer.clock, received)?;
         if side == Side::Initiator {
@@ -421,7 +442,7 @@ impl NativeSession {
             "rocky.discovery-session-key.v1",
             &encode(&(shared, &binding))?,
         );
-        let mut session = Self {
+        let session = Self {
             stream: SessionIo::Native(stream),
             local,
             peer: peer.node,
@@ -437,6 +458,8 @@ impl NativeSession {
             tip_graph: None,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
+            #[cfg(test)]
+            settled_bytes: 0,
             contact_requests: 0,
             contact_handed: 0,
             contact_received: 0,
@@ -446,22 +469,9 @@ impl NativeSession {
             remaining: byte_budget,
             span: trace::session(0),
             request: None,
+            pipelined: Default::default(),
             serving: false,
         };
-        let sent = session
-            .exchange_revocations(replica, &hello.credentials, side == Side::Initiator)
-            .await?;
-        if let Some(statement) = sent {
-            return Err(Error::Application(Box::new(Revoked(Box::new(statement)))));
-        }
-        refuse_revoked(
-            &replica.revocations().await,
-            &session.presented,
-            &session.credentials,
-        )?;
-        session
-            .exchange_tips(replica, side == Side::Initiator)
-            .await?;
         Ok((session, offset))
     }
     pub fn peer(&self) -> PublicKey {
@@ -588,11 +598,41 @@ impl NativeSession {
             .ok_or_else(|| denied("session sequence exhausted"))?;
         Ok(())
     }
+    async fn flush(&mut self) -> Result<(), Error> {
+        match &mut self.stream {
+            SessionIo::Channel(_) => Ok(()),
+            SessionIo::Native(stream) => flush_frames(stream).await,
+        }
+    }
     fn channel(&self) -> u16 {
         match &self.stream {
             SessionIo::Channel(channel) => channel.channel(),
             SessionIo::Native(_) => 0,
         }
+    }
+    fn pipeline(&mut self) {
+        self.pipelined.extend(self.request.take());
+    }
+    fn oldest_request(&mut self) -> Option<&mut trace::Request> {
+        self.pipelined.front_mut().or(self.request.as_mut())
+    }
+    fn finish_oldest_request(&mut self, outcome: &'static str) {
+        if let Some(request) = self.pipelined.pop_front().or_else(|| self.request.take()) {
+            request.finish(outcome);
+        }
+    }
+    fn finish_requests(&mut self, outcome: &'static str) {
+        for request in self.pipelined.drain(..).chain(self.request.take()) {
+            request.finish(outcome);
+        }
+    }
+    async fn tell(&mut self, message: impl Into<Message>) -> Result<(), Error> {
+        self.pipeline();
+        let sent = self.send(message).await;
+        if let Some(told) = self.request.take() {
+            told.finish(if sent.is_ok() { "ok" } else { "error" });
+        }
+        sent
     }
     async fn receive(&mut self) -> Result<Message, Error> {
         self.receive_with_idle(false).await
@@ -606,13 +646,11 @@ impl NativeSession {
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(error) => {
-                if let Some(request) = self.request.take() {
-                    request.finish(error.category());
-                }
+                self.finish_requests(error.category());
                 return Err(error);
             }
         };
-        if let Some(request) = &mut self.request {
+        if let Some(request) = self.oldest_request() {
             request.received(bytes.len());
         }
         self.spend(bytes.len())?;
@@ -649,9 +687,9 @@ impl NativeSession {
         Ok(message)
     }
     async fn answered(&mut self) -> Result<Message, Error> {
-        let deadline = self.request.as_ref().map_or_else(
+        let deadline = self.oldest_request().map_or_else(
             || rocky_platform::time::Instant::now() + REQUEST_LIMIT,
-            trace::Request::deadline,
+            |request| request.deadline(),
         );
         match rocky_platform::time::timeout_at(deadline, self.answered_with_idle(false)).await {
             Ok(result) => result,
@@ -659,9 +697,7 @@ impl NativeSession {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }
-                if let Some(request) = self.request.take() {
-                    request.finish("timeout");
-                }
+                self.finish_requests("timeout");
                 Err(link::timed_out("request lifetime timeout"))
             }
         }
@@ -674,15 +710,12 @@ impl NativeSession {
             match self.receive_with_idle(idle).await? {
                 Message::Chains(message) => self.learn_chains(message),
                 Message::Refused { reason } => {
-                    if let Some(request) = self.request.take() {
-                        request.finish("refused");
-                    }
+                    self.finish_oldest_request("refused");
                     return Err(Error::Application(Box::new(reason)));
                 }
+                Message::Close { reason } => return Err(link::refusal(reason)),
                 message => {
-                    if let Some(request) = self.request.take() {
-                        request.finish("ok");
-                    }
+                    self.finish_oldest_request("ok");
                     return Ok(message);
                 }
             }
@@ -738,6 +771,7 @@ impl NativeSession {
         handler: Option<&dyn ContactHandler>,
     ) -> Result<(), Error> {
         let span = trace::serve(&self.span, self.channel(), message.family());
+        let awaits_answer = message.awaits_answer();
         let progress = match &self.stream {
             SessionIo::Channel(channel) => Some(channel.progress()),
             SessionIo::Native(_) => None,
@@ -777,6 +811,7 @@ impl NativeSession {
         };
         let result = match result {
             Ok(()) => Ok(()),
+            Err(_) if !awaits_answer => Ok(()),
             Err(error) => {
                 self.tip_incoming.clear();
                 self.send(Message::Refused {
@@ -846,14 +881,30 @@ async fn write_frame(stream: &mut impl SessionStream, bytes: &[u8]) -> Result<()
         return Err(denied("native frame quota"));
     }
     let expired = || link::timed_out("native write timeout");
-    write_progress(stream, &(bytes.len() as u32).to_be_bytes(), expired).await?;
-    write_progress(stream, bytes, expired).await?;
+    write_progress(stream, &length_prefixed(bytes), expired).await
+}
+fn length_prefixed(frame: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(4 + frame.len());
+    bytes.extend((frame.len() as u32).to_be_bytes());
+    bytes.extend(frame);
+    bytes
+}
+async fn flush_frames(stream: &mut impl SessionStream) -> Result<(), Error> {
     timeout(TIMEOUT, stream.flush())
         .await
-        .map_err(|_| expired())?
+        .map_err(|_| link::timed_out("native write timeout"))?
         .map_err(Error::Io)
 }
 async fn read_frame(stream: &mut impl SessionStream) -> Result<Vec<u8>, Error> {
+    let flushed = flush_frames(stream).await;
+    let what_the_peer_said_before_it_left = next_frame(stream).await;
+    match (what_the_peer_said_before_it_left, flushed) {
+        (Ok(frame), _) => Ok(frame),
+        (Err(_), Err(unsent)) => Err(unsent),
+        (Err(error), Ok(())) => Err(error),
+    }
+}
+async fn next_frame(stream: &mut impl SessionStream) -> Result<Vec<u8>, Error> {
     let expired = || link::timed_out("native read timeout");
     let mut header = [0; 4];
     stream
@@ -884,6 +935,18 @@ mod tests {
         };
         let (received, ()) = tokio::join!(read_frame(&mut near), deliver);
         assert_eq!(received.unwrap(), vec![7]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn a_refusal_is_read_even_when_the_peer_hung_up_before_our_last_write() {
+        let (near, mut far) = tokio::io::duplex(64);
+        write_frame(&mut far, &[7]).await.unwrap();
+        drop(far);
+        let mut near = tokio::io::BufWriter::new(near);
+        write_frame(&mut near, &[1]).await.unwrap();
+        assert_eq!(read_frame(&mut near).await.unwrap(), vec![7]);
+        assert!(read_frame(&mut near).await.is_err());
     }
 
     #[cfg(not(target_family = "wasm"))]

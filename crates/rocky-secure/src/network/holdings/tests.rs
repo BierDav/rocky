@@ -139,6 +139,24 @@ async fn refusal(client: &Replica, server: &Replica, message: Message) -> (Strin
     (error, messages, count)
 }
 
+async fn acknowledged(
+    client: &Replica,
+    server: &Replica,
+    frontier: ScopeFrontier,
+) -> (u64, Option<ScopeFrontier>) {
+    let scope = frontier.scope;
+    let (mut c, mut s) = pair(client, server).await;
+    c.tell(RowMessage::Held { frontier }).await.unwrap();
+    let before = s.sent;
+    s.serve_once(server).await.unwrap();
+    let messages = s.sent - before;
+    let recorded = server.recorded_frontier(s.peer, scope).await.unwrap();
+    let (left, right) = tokio::join!(s.close(), c.close());
+    left.unwrap();
+    right.unwrap();
+    (messages, recorded)
+}
+
 async fn offer_refusal(
     client: &Replica,
     server: &Replica,
@@ -170,12 +188,11 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
     };
     vec![
         RowMessage::Range {
-            frontier: frontier.clone(),
+            frontier,
             after: None,
             quota: 1024,
         }
         .into(),
-        RowMessage::Held { frontier }.into(),
         RowMessage::Push {
             scope,
             frames: Vec::new(),
@@ -253,6 +270,17 @@ async fn transcript_case(custody: bool) {
         assert_eq!(known, missing);
         assert!(known.0.contains("request not permitted"));
         assert_eq!(known.1, 1);
+    }
+    for scope in [scope, unknown] {
+        let frontier = ScopeFrontier {
+            scope,
+            logs: Vec::new(),
+        };
+        assert_eq!(
+            acknowledged(&member, &server, frontier).await,
+            (0, None),
+            "an acknowledgment gets no answer, so it cannot tell a known partition from an unknown one"
+        );
     }
     let known = offer_refusal(&member, &server, scope).await;
     assert_eq!(known, offer_refusal(&member, &server, unknown).await);
@@ -534,9 +562,12 @@ async fn frontier_acknowledgments_require_proved_custody() {
         .unwrap();
     f.insert(&writer, 1, &["customers"], [1; 32]).await;
     let scope = f.scope("customers", 1);
-    let frontier = member.frontier(scope).await.unwrap();
-    let refused = refusal(&member, &writer, RowMessage::Held { frontier }.into()).await;
-    assert_eq!(refused.1, 1);
+    let unproved = writer.frontier(scope).await.unwrap();
+    assert_eq!(
+        acknowledged(&member, &writer, unproved).await,
+        (0, None),
+        "an acknowledgment without proved custody is dropped without a record"
+    );
     f.keys(&member, 1, &["customers"]).await;
     let (mut c, mut s) = pair(&member, &writer).await;
     let (served, ()) = tokio::join!(s.serve_to_end(&writer), async {
@@ -551,6 +582,18 @@ async fn frontier_acknowledgments_require_proved_custody() {
         member.frontier(scope).await.unwrap(),
         writer.frontier(scope).await.unwrap(),
         "a reader that proves the partition receives and acknowledges its frontier"
+    );
+    let reader = member
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .config
+        .node
+        .public_key();
+    assert_eq!(
+        writer.recorded_frontier(reader, scope).await.unwrap(),
+        Some(writer.frontier(scope).await.unwrap()),
+        "the writer records what a proved reader acknowledges"
     );
 }
 

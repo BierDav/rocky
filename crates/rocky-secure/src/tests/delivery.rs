@@ -166,7 +166,7 @@ async fn a_round_hands_over_deposits_and_collects_in_pages_with_receipts() {
         serving.close().await.unwrap();
     };
     let client = async {
-        let report = session.deliver(&sender_port).await.unwrap();
+        let report = session.deliver(&sender_port, true).await.unwrap();
         session.close().await.unwrap();
         report
     };
@@ -225,7 +225,7 @@ async fn a_session_without_an_owner_refuses_delivery() {
             .await
             .unwrap();
     let client = async {
-        let delivered = session.deliver(&Port::default()).await;
+        let delivered = session.deliver(&Port::default(), true).await;
         session.close().await.unwrap();
         delivered
     };

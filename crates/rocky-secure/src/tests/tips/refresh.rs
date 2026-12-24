@@ -857,6 +857,8 @@ async fn held_listing_bounds_current_rows_and_refuses_a_changed_source() {
         ("UPDATE secure_held SET change=change", true),
         ("UPDATE secure_rows SET row=row", true),
     ] {
+        let unit = crate::replica::lock::WorkUnit::HeldListingRow as usize;
+        let before = measurements.work_snapshot()[unit];
         let (reached, waiting) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         a.pause_held_listing_for_test(reached, paused).await;
@@ -870,11 +872,13 @@ async fn held_listing_bounds_current_rows_and_refuses_a_changed_source() {
             resume.send(()).unwrap();
         };
         let (result, ()) = tokio::join!(listing, change);
-        if invalidates {
-            assert!(matches!(result, Err(Error::RetryExhausted)), "{sql}");
-        } else {
-            assert_eq!(result.unwrap(), expected);
-        }
+        assert_eq!(result.unwrap(), expected, "{sql}");
+        let rows_listed = measurements.work_snapshot()[unit] - before;
+        assert_eq!(
+            rows_listed > 8,
+            invalidates,
+            "only a changed listing starts over: {sql}"
+        );
         assert_eq!(a.held_changes().await.unwrap(), expected);
     }
     assert_eq!(a.snapshot(f.public).await.unwrap().rows, projection);

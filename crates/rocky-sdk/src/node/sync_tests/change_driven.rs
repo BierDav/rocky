@@ -57,6 +57,9 @@ pub(super) async fn transport(node: &Node) -> Result<Arc<dyn Transport>, Failure
 }
 async fn settled(node: &Node) {
     until(|| !*node.worker_running.borrow()).await;
+    if let Some(service) = node.current() {
+        until(|| service.live.is_idle()).await;
+    }
 }
 async fn rows(node: &Node) -> Result<Vec<String>, Failure> {
     let rows = read_rows(node, "SELECT key,title FROM items ORDER BY key").await?;

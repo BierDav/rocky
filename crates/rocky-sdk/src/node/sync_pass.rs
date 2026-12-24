@@ -125,6 +125,7 @@ impl Node {
         report: &std::sync::Mutex<Vec<PeerReconciliation>>,
         first_attempt_id: u64,
     ) -> Result<PassOutcome, Failure> {
+        self.passes_started.fetch_add(1, Ordering::SeqCst);
         self.ensure_not_revoked().await?;
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
             return Ok(outcome);
@@ -135,7 +136,7 @@ impl Node {
         }
         let _activity = SyncActivity(self.sync_state.clone());
         self.sync_state.send_replace(SyncActivityState::Syncing);
-        self.prepare_pass(transport).await?;
+        let saved_peers_linked = self.prepare_pass(transport).await?;
         if !automatic
             && let ControlFlow::Break(outcome) = self.saved_contacts_unroutable(transport).await?
         {
@@ -177,6 +178,7 @@ impl Node {
                 self.check_fault(crate::database::fault::Stage::SyncReconciled)?;
                 Ok(progress)
             });
+        drop(saved_peers_linked);
         let catalog_changed = self.acquire_schemas(transport).await.and_then(|changed| {
             self.check_fault(crate::database::fault::Stage::SchemasAcquired)?;
             Ok(changed)
@@ -253,7 +255,10 @@ impl Node {
             self.retry_deadline().is_some(),
         )
     }
-    async fn prepare_pass(&self, transport: &dyn Transport) -> Result<(), Failure> {
+    async fn prepare_pass(
+        &self,
+        transport: &dyn Transport,
+    ) -> Result<Vec<live_links::HeldLink>, Failure> {
         let routine = self.seal_routinely().await;
         self.finalize_seals().await;
         let members = self.publish_for_members().await;
@@ -261,8 +266,7 @@ impl Node {
         self.close_migrations().await?;
         self.settle_rights_change().await;
         self.settle_grant_deliveries().await;
-        Box::pin(self.resolve_saved_contacts(transport)).await;
-        Ok(())
+        Ok(Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Link)).await)
     }
     async fn saved_contacts_unroutable(
         &self,

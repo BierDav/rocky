@@ -1678,7 +1678,7 @@ impl<A: RowApplication> Inner<A> {
                 let remote = match removed {
                     true => Some(DropReason::Schema),
                     false if era.is_none_or(|era| era >= rules.hints_from_era) => {
-                        self.remote_drop(transaction, &held).await?
+                        self.followed_drop(transaction, &held).await?
                     }
                     false => None,
                 };

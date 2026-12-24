@@ -604,6 +604,13 @@ impl Lineage {
             expires,
         )
     }
+    pub(super) fn credentials_over(&self, node: &PrivateKey, tables: &[&str]) -> CredentialChain {
+        let user = PrivateKey::from_bytes(&rocky_core::commitment(
+            "lineage.user",
+            node.public_key().as_bytes(),
+        ));
+        self.certified_for(3, &user, node, None, Some(tables))
+    }
     fn certified_for(
         &self,
         generation: u32,

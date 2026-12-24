@@ -33,6 +33,13 @@ pub(super) fn states(record: &OutcomeRecord, members: &[u16], dropped: Option<Dr
     record.dropped == dropped && stated.eq(members)
 }
 
+pub(super) fn knew_more(record: &OutcomeRecord, held: &[u16]) -> bool {
+    record
+        .replayed
+        .iter()
+        .any(|(member, _)| !held.contains(member))
+}
+
 impl<A: RowApplication> Inner<A> {
     async fn replay_position(
         &self,
@@ -213,39 +220,30 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) async fn remote_drop(
+    pub(super) async fn followed_drop(
         &self,
         transaction: Commitment,
         held: &[u16],
     ) -> Result<Option<DropReason>, Error> {
-        let own = self.config.node.public_key();
         Ok(self
             .outcome_records(transaction)
             .await?
             .into_iter()
-            .filter(|(publisher, ..)| publisher.as_slice() != own.as_bytes())
-            .filter(|(.., record)| {
-                record
-                    .replayed
-                    .iter()
-                    .any(|(member, _)| !held.contains(member))
-            })
+            .filter(|(.., record)| knew_more(record, held))
             .find_map(|(.., record)| record.dropped))
     }
 
-    async fn states_already(
+    pub(super) async fn own_outcome(
         &self,
         node: PublicKey,
         transaction: Commitment,
-        members: &[u16],
-        dropped: Option<DropReason>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<OutcomeRecord>, Error> {
         Ok(self
             .outcome_records(transaction)
             .await?
-            .iter()
-            .filter(|(publisher, ..)| publisher.as_slice() == node.as_bytes())
-            .any(|(.., record)| states(record, members, dropped)))
+            .into_iter()
+            .find(|(publisher, ..)| publisher.as_slice() == node.as_bytes())
+            .map(|(.., record)| record))
     }
 
     pub(in crate::replica) async fn publish_outcome(
@@ -304,10 +302,12 @@ impl<A: RowApplication> Inner<A> {
         }
         members.sort_by_key(|(member, _)| *member);
         let numbers: Vec<_> = members.iter().map(|(member, _)| *member).collect();
-        if self
-            .states_already(node, transaction, &numbers, dropped)
-            .await?
-        {
+        let own = self.own_outcome(node, transaction).await?;
+        let (fuller, own) = match own {
+            Some(own) if knew_more(&own, &numbers) => (Some(own), None),
+            own => (None, own),
+        };
+        if fuller.is_some() || own.is_some_and(|own| states(&own, &numbers, dropped)) {
             logs.retain(|(_, id)| lacking.contains(id));
         }
         let mut ready = Vec::with_capacity(logs.len());
@@ -325,6 +325,10 @@ impl<A: RowApplication> Inner<A> {
             self.owed_outcomes.owe(&waiting);
         }
         if ready.is_empty() {
+            return Ok(SETTLED);
+        }
+        if let Some(fuller) = fuller {
+            self.sign_outcome(&fuller, &ready, node, time).await?;
             return Ok(SETTLED);
         }
         let position = self.replay_position(held).await?;
@@ -512,7 +516,7 @@ impl<A: RowApplication> Inner<A> {
         }
         if held.is_empty()
             || self
-                .remote_drop(record.transaction, &members)
+                .followed_drop(record.transaction, &members)
                 .await?
                 .is_some()
                 == dropped

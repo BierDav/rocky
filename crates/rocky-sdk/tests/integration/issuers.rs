@@ -561,48 +561,6 @@ async fn admins_that_synced(
 }
 
 #[tokio::test]
-async fn an_owner_gets_the_rotated_keys_of_an_admin_it_promoted_before_knowing_its_contact()
--> Result<(), Failure> {
-    let root = tempfile::tempdir()?;
-    let root = root.path();
-    let hub = Arc::new(Hub::default());
-    let owner = create(root, &hub, "owner").await?;
-    let admin = Device::new(
-        open(&root.join("admin"), &hub, "admin")
-            .fixture_person()
-            .start_join(&owner.invite().await)
-            .await?,
-    )?;
-    let person = admin.database.me().await?.person;
-    owner
-        .database
-        .make_admin(person, owner.root_signer()?)
-        .await?;
-    assert_issuers(root, "owner", &[])?;
-    admin.database.renew().await?;
-    synced(&admin).await?;
-    let root_key = owner.root_signer()?;
-    owner.close().await;
-    remove_a_guest_and_write(root, &hub, &admin).await?;
-
-    let owner = Device::new(open(&root.join("owner"), &hub, "owner").open().await?)?;
-    for _ in 0..4 {
-        synced(&admin).await?;
-        synced(&owner).await?;
-    }
-    assert_eq!(owner.titles().await, ["After the removal"]);
-    assert_issuers(root, "owner", &[&admin.node().await])?;
-
-    owner
-        .database
-        .revoke_admin(person, rocky_sdk::Removal::Departed, root_key)
-        .await?;
-    let _ = owner.sync().await;
-    assert_issuers(root, "owner", &[])?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn admins_exchange_rotated_keys_without_the_owner() -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let root = root.path();

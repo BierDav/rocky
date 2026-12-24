@@ -254,32 +254,160 @@ async fn a_saved_root_revocation_preserves_its_mode_and_cascade_targets() -> Res
     Ok(())
 }
 
-#[tokio::test]
-async fn an_exposure_rotation_that_fails_while_absorbing_revocations_leaves_memory_as_saved()
--> Result<(), Failure> {
-    use rocky_credentials::{Revocation, RevocationMode, RevocationSet, SignedRevocation, Signer};
-    let directory = tempfile::tempdir()?;
-    let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
-    let key = Settings::node_key(&node.vault)?;
+async fn revocation_of(
+    node: &Node,
+    revoked: PublicKey,
+) -> Result<rocky_credentials::RevocationSet, Failure> {
+    use rocky_credentials::{PeerId, Revocation, RevocationMode, SignedRevocation, Signer};
     let settings = node.settings.lock().await.clone();
     let statement = Revocation {
         app: settings.domain()?.manifest().app,
         issuer: settings.identity,
         time: now()?,
-        nodes: Default::default(),
-        identities: [PrivateKey::new().public_key()].into(),
+        nodes: [PeerId::of(revoked)].into(),
+        identities: [revoked].into(),
         capabilities: Default::default(),
         cut: Default::default(),
         mode: RevocationMode::Lost,
     };
     let signed = SignedRevocation::sign(
         statement,
-        Signer::node(&key, &settings.credentials)?,
+        Signer::node(&Settings::node_key(&node.vault)?, &settings.credentials)?,
         &settings.issuer_links(),
     )?;
-    node.replica
-        .learn_revocations(&RevocationSet::try_from(vec![signed])?)
-        .await?;
+    Ok(rocky_credentials::RevocationSet::try_from(vec![signed])?)
+}
+async fn knows_another_admin(node: &Node) -> Result<PublicKey, Failure> {
+    let admin = PrivateKey::new().public_key();
+    let contact = crate::enrollment::Contact::checked(vec!["tcp://127.0.0.1:9".parse()?])?;
+    node.configure(|settings| {
+        settings.peers.insert(admin, contact);
+        settings.regard_as_issuers(&[admin].into());
+        Ok(())
+    })
+    .await?;
+    assert_eq!(node.settings.lock().await.issuers, [admin]);
+    Ok(admin)
+}
+async fn newest_items_key(node: &Node) -> Result<u64, Failure> {
+    let settings = node.settings.lock().await;
+    let newest = settings.keys["items"].iter().max().ok_or("no key")?;
+    Ok(newest.generation)
+}
+async fn learns_a_removal_that_another_admin_may_renew_it_for(node: &Node) -> Result<(), Failure> {
+    knows_another_admin(node).await?;
+    let removal = revocation_of(node, PrivateKey::new().public_key()).await?;
+    node.replica.learn_revocations(&removal).await?;
+    node.absorb_revocations(None).await?;
+    assert_eq!(
+        newest_items_key(node).await?,
+        1,
+        "another admin comes first"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exposed_keys_that_no_admin_renewed_are_replaced_after_a_restart_too() -> Result<(), Failure>
+{
+    let directory = tempfile::tempdir()?;
+    let store: Arc<dyn crate::SecretStore> = Arc::new(Keys::default());
+    let node = issuer(directory.path(), store.clone()).await?;
+    learns_a_removal_that_another_admin_may_renew_it_for(&node).await?;
+    drop(node);
+
+    let node = reload(directory.path(), store).await?;
+    node.replace_keys_still_exposed().await;
+    assert_eq!(newest_items_key(&node).await?, 2);
+    node.replace_keys_still_exposed().await;
+    assert_eq!(
+        newest_items_key(&node).await?,
+        2,
+        "one replacement is enough"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_replacement_that_stops_part_way_is_reported_and_finished_by_the_next_sync()
+-> Result<(), Failure> {
+    use crate::activity::ActivityKind;
+    for stage in [
+        fault::Stage::Signed,
+        fault::Stage::Committed,
+        fault::Stage::Clearing,
+    ] {
+        let directory = tempfile::tempdir()?;
+        let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
+        learns_a_removal_that_another_admin_may_renew_it_for(&node).await?;
+        fault::STOP.with(|at| at.set(Some((stage, 0))));
+        node.replace_keys_still_exposed().await;
+        assert!(
+            node.settings.lock().await.rotation_unfinished(),
+            "{stage:?}"
+        );
+        let reported = node.activity.after(0).events.into_iter();
+        let mut reported = reported.map(|event| event.detail);
+        assert!(
+            reported.any(|kind| matches!(kind, ActivityKind::KeyReplacementFailed { .. })),
+            "{stage:?}"
+        );
+        assert!(node.learned.load(Ordering::SeqCst), "{stage:?}");
+
+        node.replace_keys_still_exposed().await;
+        assert!(
+            !node.settings.lock().await.rotation_unfinished(),
+            "{stage:?}"
+        );
+        assert_eq!(newest_items_key(&node).await?, 2, "{stage:?}");
+        assert!(!node.learned.load(Ordering::SeqCst), "{stage:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revoked_admin_is_asked_for_no_keys_whoever_reports_the_revocation() -> Result<(), Failure>
+{
+    for asked_for_keys in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
+        let admin = knows_another_admin(&node).await?;
+        let revocations = revocation_of(&node, admin).await?;
+        if asked_for_keys {
+            let key = Settings::node_key(&node.vault)?;
+            let chain = node.settings.lock().await.credentials.clone();
+            let (request, _) =
+                rocky_credentials::RenewRequest::sign(&key, key.public_key(), chain, now()?)?;
+            let request = rocky_credentials::EpochRequest {
+                request,
+                revocations,
+            };
+            node.answer_peer(PeerRequest::Epochs(Box::new(request)))
+                .await?;
+        } else {
+            node.accept_unlink(revocations).await?;
+        }
+        let settings = node.settings.lock().await;
+        assert!(
+            settings.issuers.is_empty(),
+            "asked for keys: {asked_for_keys}"
+        );
+        assert!(!settings.peers.contains_key(&admin));
+        assert!(
+            Settings::load(&node.path)?.contact_refs.is_empty(),
+            "the revoked admin is forgotten in the saved identity too"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exposure_rotation_that_fails_while_absorbing_revocations_leaves_memory_as_saved()
+-> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let node = issuer(directory.path(), Arc::new(Keys::default())).await?;
+    let removal = revocation_of(&node, PrivateKey::new().public_key()).await?;
+    node.replica.learn_revocations(&removal).await?;
     fault::STOP.with(|at| at.set(Some((fault::Stage::Signed, 0))));
     assert!(node.absorb_revocations(None).await.is_err());
     let held = node.settings.lock().await;

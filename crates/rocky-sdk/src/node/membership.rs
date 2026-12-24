@@ -165,11 +165,7 @@ impl Node {
             loop {
                 let mut settings = self.settings.lock().await;
                 let mut draft = settings.clone();
-                let pending = draft
-                    .authority
-                    .as_ref()
-                    .is_some_and(|a| a.rotation.is_some());
-                if !pending && !draft.begin_exposure_rotation(&registry)? {
+                if !draft.rotation_unfinished() && !draft.begin_exposure_rotation(&registry)? {
                     break;
                 }
                 settings.commit(draft, &self.replica).await?;
@@ -336,8 +332,7 @@ impl Node {
             return Err(refused("the update contains no revocation"));
         }
         let mut draft = settings.clone();
-        let added = draft.learn_revocations(&known)?;
-        if !added.is_empty() {
+        if draft.absorb_revocations(&known)? {
             self.learned.store(true, Ordering::SeqCst);
         }
         if let Some(statement) = settings.revoking(&draft.revocations)? {
@@ -360,7 +355,7 @@ impl Node {
             Some(registry) => draft.begin_exposure_rotation(registry)?,
             None => false,
         };
-        if !rotated && settings.renews_from_issuer() {
+        if !settings.issuer() {
             drop(settings);
             self.wake_sync();
             return Ok(known);

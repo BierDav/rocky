@@ -1,6 +1,19 @@
 use super::*;
 
-pub(in crate::replica) type SettledScopes = BTreeMap<ResourceScope, bool>;
+#[derive(Default)]
+pub(in crate::replica) struct SettledScopes {
+    known: BTreeMap<ResourceScope, bool>,
+    a_seal_covers_every_table: bool,
+}
+
+impl SettledScopes {
+    pub(in crate::replica) fn where_a_seal_covers_every_table(covers: bool) -> Self {
+        Self {
+            known: BTreeMap::new(),
+            a_seal_covers_every_table: covers,
+        }
+    }
+}
 
 pub(in crate::replica) struct Orphan {
     pub(in crate::replica) parent: String,
@@ -75,13 +88,14 @@ impl<A: RowApplication> Inner<A> {
         let Some(scope) = self.parent_scope(child, parent, columns)? else {
             return Ok(false);
         };
-        if let Some(settled) = settled.get(&scope) {
+        if let Some(settled) = settled.known.get(&scope) {
             return Ok(*settled);
         }
         let held_and_settled = self.holds(scope).await?
             && !self.restoring(scope).await?
-            && Box::pin(self.readable_blockers(scope)).await?.is_empty();
-        settled.insert(scope, held_and_settled);
+            && (settled.a_seal_covers_every_table
+                || Box::pin(self.readable_blockers(scope)).await?.is_empty());
+        settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
     }
 

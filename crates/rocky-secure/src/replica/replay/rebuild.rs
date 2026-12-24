@@ -921,7 +921,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         touching: Option<&str>,
     ) -> Result<Option<BrokenReference>, Error> {
-        let mut settled = references::SettledScopes::new();
+        let mut settled = references::SettledScopes::default();
         for child in self.replayed_tables() {
             let touches = |parent: &str| {
                 touching.is_none_or(|table| {
@@ -1315,7 +1315,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let rules = Rules {
             stated: Some(&stated),
-            hints_from_era: i64::MIN,
+            seal_decides_before_era: i64::MIN,
             publishes: publish_outcomes,
         };
         self.redo_under(redo, time, rules).await?;

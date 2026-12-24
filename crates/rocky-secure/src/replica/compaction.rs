@@ -1277,6 +1277,7 @@ impl<A: RowApplication> Inner<A> {
                 progress.stated |= self
                     .state_finalized_verdicts(domain, credential_time)
                     .await?;
+                progress.stated |= self.state_owed_outcomes(credential_time).await?;
                 Ok(progress)
             },
             span.clone(),

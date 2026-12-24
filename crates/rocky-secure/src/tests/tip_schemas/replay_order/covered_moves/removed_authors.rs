@@ -2,12 +2,6 @@ use super::*;
 
 const AFTER_THE_SEAL: &str = "UPDATE items SET title=title||'<after the seal>' WHERE key='a'";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LateDevice {
-    FinalizesLate,
-    ImportsTheBase,
-}
-
 async fn a_write_no_seal_decided_about_stays(late: LateDevice) {
     let mut world = World::with_two_rows_in_each_table().await;
     let left_out = "UPDATE items SET title=title||'<left out>' WHERE key='b'";

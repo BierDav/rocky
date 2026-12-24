@@ -424,6 +424,84 @@ fn signing_adds_a_bounded_overhead() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn an_expired_statement_stays_only_while_it_is_needed() {
+    let publisher = PrivateKey::new();
+    let database = (publisher.public_key(), APP);
+    let signed = |time| {
+        let issuer = issuer_at(&publisher, time);
+        signed(
+            statement(&issuer.0, time, PrivateKey::new().public_key()),
+            &issuer,
+        )
+    };
+    let old = signed(NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY);
+    let fresh = signed(NOW);
+    let needed = BTreeSet::from([old.id().unwrap()]);
+    let merged = |needed: &BTreeSet<Commitment>, learned: &SignedRevocation| {
+        let mut set = single(&old);
+        set.merge_keeping(&single(learned), database, NOW, needed)
+            .unwrap();
+        set
+    };
+    let kept = merged(&needed, &fresh);
+    assert!(kept.get(&old.id().unwrap()).is_some());
+    assert_eq!(kept.live(NOW), 1);
+    assert_eq!(
+        kept.digest(NOW).unwrap(),
+        single(&fresh).digest(NOW).unwrap(),
+        "a kept statement starts no exchange"
+    );
+    assert_eq!(merged(&BTreeSet::new(), &fresh), single(&fresh));
+
+    let mut unaware = single(&fresh);
+    let learned = unaware.merge_keeping(&single(&old), database, NOW, &BTreeSet::new());
+    assert!(learned.unwrap().is_empty());
+    assert_eq!(unaware, single(&fresh));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn expired_statements_never_take_the_room_of_a_new_one() {
+    let publisher = PrivateKey::new();
+    let database = (publisher.public_key(), APP);
+    let old = issuer_at(&publisher, NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY);
+    let fresh = issuer(&publisher);
+    let large = |issuer: &(PrivateKey, CredentialChain), time: u64| {
+        let named = |index: u64| rocky_core::commitment("rocky.test", &index.to_le_bytes());
+        let body = Revocation {
+            capabilities: (time * 60..(time + 1) * 60).map(named).collect(),
+            ..statement(&issuer.0, time, PrivateKey::new().public_key())
+        };
+        single(&signed(body, issuer))
+    };
+    let bytes = |set: &RevocationSet| encode(set).unwrap().len();
+    let mut full = RevocationSet::new();
+    let hold = |set: &mut RevocationSet, index: u64| {
+        let expired = large(&old, NOW - MAX_CHAIN_LIFETIME - LIFETIME_SKEW - DAY + index);
+        set.insert(expired.statements().next().unwrap().clone())
+            .unwrap();
+    };
+    hold(&mut full, 0);
+    let first = bytes(&full);
+    hold(&mut full, 1);
+    let each = bytes(&full) - first;
+    for index in 2..(MAX_REVOCATION_SET_BYTES / each - 1) as u64 {
+        hold(&mut full, index);
+    }
+    full.check_size().unwrap();
+    let needed: BTreeSet<Commitment> = full.statements.keys().copied().collect();
+    let mut learned = RevocationSet::new();
+    for index in 0..4 {
+        let new = large(&fresh, NOW + index);
+        learned
+            .insert(new.statements().next().unwrap().clone())
+            .unwrap();
+    }
+    let added = full.merge_keeping(&learned, database, NOW, &needed);
+    assert_eq!(added.unwrap().len(), 4);
+    assert_eq!(full, learned);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn a_root_statement_is_permanent() {
     let publisher = PrivateKey::new();
     let old = NOW - 10 * MAX_CHAIN_LIFETIME;

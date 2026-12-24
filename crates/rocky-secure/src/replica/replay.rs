@@ -1,6 +1,8 @@
+use super::compaction::author_mark;
 use super::*;
 use rocky_core::TableClass;
 use rocky_core::replay::{DropReason, Intent, TransactionOutcome};
+use rocky_credentials::AuthorMark;
 use rocky_storage::partition_sql::{TablePartitions, split_intent};
 
 mod base;
@@ -81,6 +83,13 @@ impl From<DropReason> for Dropped {
 
 pub(super) type Order = (i64, Stamp);
 pub(super) type StatedOutcomes = BTreeMap<Commitment, Option<Dropped>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    No,
+    ByARevokedAuthor,
+    NamedByTheSeal,
+}
 
 #[derive(Clone, Copy)]
 struct Rules<'a> {
@@ -1883,7 +1892,7 @@ impl<A: RowApplication> Inner<A> {
             for (frame, ..) in intents {
                 let header = &frame.operation_ref()?.header;
                 let open = self.open_era(header.extensions.scope.domain).await?;
-                admitted &= !self.left_out_for_good(header, open).await?;
+                admitted &= self.left_out(header, open).await? == LeftOut::No;
             }
             let own = own.map_or_else(Vec::new, |own| own.members);
             let mut opened = Vec::with_capacity(own.len());
@@ -1944,25 +1953,38 @@ impl<A: RowApplication> Inner<A> {
         .await
     }
 
-    async fn left_out_for_good(
+    async fn left_out(
         &self,
         header: &p2panda_core::Header<Extensions>,
         era: i64,
-    ) -> Result<bool, Error> {
+    ) -> Result<LeftOut, Error> {
         let extension = &header.extensions;
-        if !self.config.revocations.has_revocations()
-            || !self.revoked_chain(&self.stored_chain(extension.chain).await?)?
-            || era < self.open_era(extension.scope.domain).await?
+        let domain = extension.scope.domain;
+        let Some(seal) = self.newest_finalized_seal(domain).await? else {
+            return Ok(LeftOut::No);
+        };
+        let graph = self.graph_for(domain)?;
+        let written = author_mark(header)?;
+        let reaches = |marks: &[AuthorMark]| {
+            marks
+                .binary_search_by_key(&written.author, |mark| mark.author)
+                .is_ok_and(|at| written.sequence <= marks[at].sequence)
+        };
+        let named = reaches(&graph.abandoned_writes(seal).map_err(credential)?)
+            && !reaches(&graph.seal_frontier(seal).map_err(credential)?);
+        let revoked = named
+            || self.config.revocations.has_revocations()
+                && self.revoked_chain(&self.stored_chain(extension.chain).await?)?;
+        if !revoked
+            || era < self.open_era(domain).await?
+            || !Self::sealed_frame_path(graph, extension.tip, seal)?.reaches_source()
         {
-            return Ok(false);
+            return Ok(LeftOut::No);
         }
-        let graph = self.graph_for(extension.scope.domain)?;
-        Ok(
-            match self.newest_finalized_seal(extension.scope.domain).await? {
-                Some(seal) => Self::sealed_frame_path(graph, extension.tip, seal)?.reaches_source(),
-                None => false,
-            },
-        )
+        Ok(match named {
+            true => LeftOut::NamedByTheSeal,
+            false => LeftOut::ByARevokedAuthor,
+        })
     }
 
     pub(super) async fn drop_left_out_writes_of_revoked_authors(
@@ -1988,7 +2010,7 @@ impl<A: RowApplication> Inner<A> {
             let header: p2panda_core::Header<Extensions> = decode(header)?;
             if header.extensions.scope.domain == domain
                 && self.replayed_scope(header.extensions.scope)
-                && self.left_out_for_good(&header, order.0).await?
+                && self.left_out(&header, order.0).await? != LeftOut::No
             {
                 starts.push((*id, order));
             }
@@ -2123,12 +2145,18 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let admitted = admitted
-                    && !(redo.order.0 >= rules.hints_from_era
-                        && self
-                            .left_out_for_good(&frame.operation_ref()?.header, redo.order.0)
-                            .await?);
-                let grants = self.replay_authority(&frame, admitted, time);
+                let left_out = match redo.order.0 >= rules.hints_from_era {
+                    true => {
+                        let header = &frame.operation_ref()?.header;
+                        self.left_out(header, redo.order.0).await?
+                    }
+                    false => LeftOut::No,
+                };
+                let grants = match left_out {
+                    LeftOut::No => self.replay_authority(&frame, admitted, time),
+                    LeftOut::ByARevokedAuthor => self.replay_authority(&frame, false, time),
+                    LeftOut::NamedByTheSeal => None,
+                };
                 opened.push((frame, payload, grants, member));
             }
             let mut intents = Vec::with_capacity(opened.len());

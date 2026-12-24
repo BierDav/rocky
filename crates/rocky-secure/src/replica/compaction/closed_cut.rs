@@ -442,7 +442,9 @@ impl Standing {
     }
 }
 
-fn author_mark(header: &p2panda_core::Header<Extensions>) -> Result<AuthorMark, Error> {
+pub(in crate::replica) fn author_mark(
+    header: &p2panda_core::Header<Extensions>,
+) -> Result<AuthorMark, Error> {
     Ok(AuthorMark {
         author: header
             .extensions

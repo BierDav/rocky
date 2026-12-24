@@ -9,6 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
+pub(super) use closed_cut::author_mark;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -1724,10 +1725,25 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: Scope,
     ) -> Result<Option<&SignedSeal>, Error> {
-        let Some(newest) = self.finalized(domain).await?.pop() else {
-            return Ok(None);
-        };
-        Ok(self.graph_for(domain)?.seal_by_id(newest.seal).ok())
+        match collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+                    [encode(&domain)?],
+                )
+                .await?,
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+        {
+            Some([SqlValue::Blob(newest)]) => {
+                let newest = checkpoint::row_of(newest)?;
+                Ok(self.graph_for(domain)?.seal_by_id(newest).ok())
+            }
+            None => Ok(None),
+            _ => Err(Error::Corrupt("finalized seal".into())),
+        }
     }
     async fn reopen_finalized(
         &mut self,

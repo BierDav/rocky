@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::Ordering;
 
 async fn insert_over_two_tables(replica: &Replica, key: &str) {
     let sql = session(replica).await;
@@ -30,8 +29,25 @@ impl Devices {
             devices.receive_by(&[writes], (writes, owes), scope).await;
         }
         devices.receive_by(&[owes], (writes, owes), items).await;
-        assert_eq!(devices.outcomes_missing_from(owes, owes).await, count);
+        assert_eq!(devices.records_in_log(owes, tags).await, count);
+        assert_eq!(devices.records_in_log(owes, items).await, 0);
         devices
+    }
+    async fn execute(&self, device: usize, sql: &str) {
+        let inner = self
+            .at(device)
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        inner.conn.execute(sql, ()).await.unwrap();
+    }
+    async fn signs_again(&self, device: usize) {
+        let key = self.keys[device].clone();
+        let credentials = self.lineage.credentials(3, &key);
+        self.at(device)
+            .select_line_node_unchecked(crate::LineNode { credentials, key })
+            .await
+            .unwrap();
     }
     async fn rolls_back_to_an_older_copy(&mut self, device: usize, witness: usize) {
         let [items, _] = self.scopes();
@@ -100,8 +116,8 @@ async fn a_retired_store_reads_a_new_transaction_and_owes_no_outcome_for_it() {
     );
     let domain = devices.lineage.domain;
     devices.at(retired).finalize_path(domain).await.unwrap();
-    let owes = devices.at(retired).owes_outcomes().await;
-    assert!(!owes.load(Ordering::Relaxed));
+    let owes = devices.at(retired).owed_outcomes().await;
+    assert!(!owes.any());
 }
 
 #[tokio::test]
@@ -206,31 +222,24 @@ async fn a_verdict_known_before_its_seal_finalizes_waits_for_the_own_log() {
 async fn an_outcome_that_cannot_be_stated_holds_back_no_other() {
     let (writes, returns) = (0, 1);
     let devices = Devices::owing_outcomes((writes, returns), 3).await;
-    let transactions = devices.transactions(returns).await;
-    let first = transactions.iter().min().unwrap();
-    let hex: String = first.iter().map(|byte| format!("{byte:02x}")).collect();
+    let [items, _] = devices.scopes();
+    let first = "(SELECT MIN(txn) FROM secure_replayed WHERE members>1)";
     let fails = format!(
-        "CREATE TRIGGER one_outcome_fails BEFORE INSERT ON secure_outcomes WHEN NEW.txn=x'{hex}' BEGIN SELECT RAISE(ABORT,'this outcome fails'); END"
+        "CREATE TRIGGER one_outcome_fails BEFORE INSERT ON secure_outcomes WHEN NEW.txn={first} BEGIN SELECT RAISE(ABORT,'this outcome fails'); END"
     );
-    let change = async |sql: &str| {
-        let inner = devices
-            .at(returns)
-            .inner
-            .lock(crate::replica::Class::Background)
-            .await;
-        inner.conn.execute(sql, ()).await.unwrap();
-    };
-    change(&fails).await;
+    devices.execute(returns, &fails).await;
     let domain = devices.lineage.domain;
     let failed = devices.at(returns).finalize_path(domain).await.unwrap_err();
     assert!(
         failed.to_string().contains("this outcome fails"),
         "{failed}"
     );
-    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 1);
-    change("DROP TRIGGER one_outcome_fails").await;
+    assert_eq!(devices.records_in_log(returns, items).await, 2);
+    devices
+        .execute(returns, "DROP TRIGGER one_outcome_fails")
+        .await;
     devices.at(returns).finalize_path(domain).await.unwrap();
-    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 0);
+    assert_eq!(devices.records_in_log(returns, items).await, 3);
 }
 
 #[tokio::test]
@@ -297,12 +306,7 @@ async fn an_outcome_decided_without_a_signing_key_is_stated_once_there_is_one() 
             .await,
         1
     );
-    let key = devices.keys[signs_later].clone();
-    let credentials = devices.lineage.credentials(3, &key);
-    replica
-        .select_line_node_unchecked(crate::LineNode { credentials, key })
-        .await
-        .unwrap();
+    devices.signs_again(signs_later).await;
     replica.finalize_path(domain).await.unwrap();
     assert_eq!(
         devices
@@ -316,10 +320,11 @@ async fn an_outcome_decided_without_a_signing_key_is_stated_once_there_is_one() 
 async fn a_dropped_pass_still_owes_the_outcomes_it_took() {
     let (writes, owes) = (0, 1);
     let devices = Devices::owing_outcomes((writes, owes), 3).await;
+    let [items, _] = devices.scopes();
     let domain = devices.lineage.domain;
-    let still_owes = devices.at(owes).owes_outcomes().await;
+    let still_owes = devices.at(owes).owed_outcomes().await;
     let mut pass = Box::pin(devices.at(owes).finalize_path(domain));
-    while still_owes.load(Ordering::Relaxed) {
+    while still_owes.any() {
         let polled = std::future::poll_fn(|context| {
             std::task::Poll::Ready(pass.as_mut().poll(context).is_ready())
         });
@@ -327,12 +332,12 @@ async fn a_dropped_pass_still_owes_the_outcomes_it_took() {
             !polled.await,
             "the pass gives way after it took the outcomes"
         );
-        tokio::task::yield_now().await;
+        rocky_platform::task::yield_now().await;
     }
     drop(pass);
-    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 3);
+    assert_eq!(devices.records_in_log(owes, items).await, 0);
     devices.at(owes).finalize_path(domain).await.unwrap();
-    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 0);
+    assert_eq!(devices.records_in_log(owes, items).await, 3);
 }
 
 #[tokio::test]
@@ -340,10 +345,140 @@ async fn a_failed_flush_leaves_the_outcomes_of_later_steps_owed() {
     let (writes, owes) = (0, 1);
     let more_than_one_step = 9;
     let devices = Devices::owing_outcomes((writes, owes), more_than_one_step).await;
+    let [items, _] = devices.scopes();
     let domain = devices.lineage.domain;
     devices.at(owes).fail_flushes(1).await;
     devices.at(owes).finalize_path(domain).await.unwrap_err();
-    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 1);
+    assert_eq!(devices.records_in_log(owes, items).await, 8);
     devices.at(owes).finalize_path(domain).await.unwrap();
-    assert_eq!(devices.outcomes_missing_from(owes, owes).await, 0);
+    assert_eq!(devices.records_in_log(owes, items).await, 9);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhileOneLogWaits {
+    Nothing,
+    Restarts,
+    TheDecisionChanges,
+    TheDecisionChangesFromWhatBothLogsState,
+}
+
+async fn a_waiting_log_holds_back_only_its_own_record(meanwhile: WhileOneLogWaits) {
+    let (writes_both, returns, only_tags, writes_first, writes_unseen) = (0, 1, 2, 3, 4);
+    let mut devices = Devices::following_main(5).await;
+    let domain = devices.lineage.domain;
+    let [items, tags] = devices.scopes();
+    devices
+        .append(writes_first, &["items"], "<first>", "shared")
+        .await;
+    devices
+        .append(writes_both, &["items", "tags"], "<both>", "shared")
+        .await;
+    let stated_before = meanwhile == WhileOneLogWaits::TheDecisionChangesFromWhatBothLogsState;
+    if stated_before {
+        devices.pull(writes_both, returns).await;
+    }
+    let its_log = if stated_before {
+        vec![items, tags]
+    } else {
+        vec![items]
+    };
+    insert(devices.at(writes_unseen), "unseen", "arrives last").await;
+    devices.pull(writes_unseen, returns).await;
+    let builds_on_unseen = session(devices.at(returns)).await;
+    let update = "UPDATE items SET title='own' WHERE key='unseen'";
+    builds_on_unseen.run(update, vec![]).await.unwrap();
+    for scope in &its_log {
+        devices
+            .receive_by(&[returns], (returns, writes_both), *scope)
+            .await;
+    }
+    devices.reopen_with_only_tags(only_tags).await;
+    devices
+        .receive_by(&[writes_both], (writes_both, only_tags), tags)
+        .await;
+    devices.lose_store(returns).await;
+    devices.report_frontiers(writes_both, returns).await;
+    for scope in its_log {
+        devices
+            .receive_by(&[returns], (writes_both, returns), scope)
+            .await;
+    }
+
+    let changes = stated_before || meanwhile == WhileOneLogWaits::TheDecisionChanges;
+    let in_items = i64::from(stated_before);
+    if !changes {
+        devices
+            .receive_by(&[writes_first], (writes_first, returns), items)
+            .await;
+    }
+    for scope in [items, tags] {
+        devices
+            .receive_by(&[writes_both], (writes_both, returns), scope)
+            .await;
+    }
+    assert_eq!(devices.records_in_log(returns, tags).await, 1);
+    if changes {
+        devices
+            .receive_by(&[writes_first], (writes_first, returns), items)
+            .await;
+        assert_eq!(devices.records_in_log(returns, tags).await, 2);
+    }
+    let in_tags = 1 + i64::from(changes);
+    assert_eq!(devices.records_in_log(returns, items).await, in_items);
+    let read_tags = "SELECT key FROM tags";
+    assert_eq!(select(devices.at(only_tags), read_tags).await.len(), 1);
+    devices
+        .receive_by(&[returns], (returns, only_tags), tags)
+        .await;
+    assert!(
+        select(devices.at(only_tags), read_tags).await.is_empty(),
+        "{meanwhile:?}: the partial device drops its row while the own write waits"
+    );
+
+    if meanwhile == WhileOneLogWaits::Restarts {
+        devices.at(returns).finalize_path(domain).await.unwrap();
+        devices.replicas[returns].take().unwrap().close().await;
+        let key = &devices.keys[returns];
+        let restarted = open(&devices.lineage, &devices.dir, "emptied", key).await;
+        devices.replicas[returns] = Some(restarted);
+    }
+    devices.at(returns).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(returns, items).await, in_items);
+    devices
+        .receive_by(&[writes_unseen], (writes_unseen, returns), items)
+        .await;
+    for pass in 0..3 {
+        devices.at(returns).finalize_path(domain).await.unwrap();
+        for (log, records) in [(items, in_items + 1), (tags, in_tags)] {
+            assert_eq!(
+                devices.records_in_log(returns, log).await,
+                records,
+                "{meanwhile:?}: pass {pass}"
+            );
+        }
+    }
+    assert!(!devices.at(returns).owed_outcomes().await.any());
+}
+
+#[tokio::test]
+async fn an_outcome_reaches_a_ready_log_while_another_waits() {
+    a_waiting_log_holds_back_only_its_own_record(WhileOneLogWaits::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_log_that_waited_through_a_restart_still_gets_its_outcome() {
+    a_waiting_log_holds_back_only_its_own_record(WhileOneLogWaits::Restarts).await;
+}
+
+#[tokio::test]
+async fn a_log_that_waited_gets_only_the_newest_decision() {
+    a_waiting_log_holds_back_only_its_own_record(WhileOneLogWaits::TheDecisionChanges).await;
+}
+
+#[tokio::test]
+async fn a_log_that_waited_with_the_opposite_outcome_is_corrected() {
+    a_waiting_log_holds_back_only_its_own_record(
+        WhileOneLogWaits::TheDecisionChangesFromWhatBothLogsState,
+    )
+    .await;
 }

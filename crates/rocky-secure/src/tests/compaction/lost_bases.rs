@@ -214,6 +214,18 @@ impl Devices {
         );
         scalar(self.at(observer), &unstated).await
     }
+    async fn records_in_log(&self, device: usize, log: ResourceScope) -> i64 {
+        let node = self.keys[device].public_key().to_hex();
+        let scope: String = encode(&log)
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let records = format!(
+            "SELECT count(*) FROM secure_operations WHERE author=x'{node}' AND scope=x'{scope}' AND status='applied' AND hash NOT IN (SELECT hash FROM secure_replayed)"
+        );
+        scalar(self.at(device), &records).await
+    }
     async fn receive_by(
         &self,
         authors: &[usize],
@@ -608,7 +620,13 @@ async fn a_device_with_a_lost_store_states_what_it_decided(before: BeforeItsLogR
     let count_of_tags = "SELECT key FROM tags";
     assert_eq!(select(devices.at(returns), count_of_tags).await.len(), 0);
     assert_eq!(select(devices.at(only_tags), count_of_tags).await.len(), 1);
-    assert_eq!(devices.outcomes_missing_from(returns, returns).await, 1);
+    let only_one_log_is_away = before == BeforeItsLogReturns::LosesOneTable;
+    let unstated = i64::from(!only_one_log_is_away);
+    assert_eq!(
+        devices.outcomes_missing_from(returns, returns).await,
+        unstated
+    );
+    assert_eq!(devices.records_in_log(returns, items).await, 0);
 
     if before == BeforeItsLogReturns::Restarts {
         devices.replicas[returns].take().unwrap().close().await;
@@ -631,9 +649,11 @@ async fn a_device_with_a_lost_store_states_what_it_decided(before: BeforeItsLogR
         finalize(&devices).await;
         assert_eq!(
             devices.outcomes_missing_from(returns, returns).await,
-            1,
-            "an outcome is stated in all its logs or in none"
+            0,
+            "a log that is ready states the outcome without the other"
         );
+        assert_eq!(devices.records_in_log(returns, tags).await, 1);
+        assert_eq!(devices.records_in_log(returns, items).await, 0);
         devices
             .receive_by(&[writes_unseen], (writes_unseen, returns), items)
             .await;
@@ -652,6 +672,7 @@ async fn a_device_with_a_lost_store_states_what_it_decided(before: BeforeItsLogR
     }
     finalize(&devices).await;
     assert_eq!(devices.outcomes_missing_from(returns, returns).await, 0);
+    assert!(devices.records_in_log(returns, items).await > 0);
     let own_frames = async |devices: &Devices| {
         let node = devices.keys[returns].public_key().to_hex();
         let own = format!("SELECT count(*) FROM secure_operations WHERE author=x'{node}'");
@@ -698,7 +719,7 @@ async fn an_outcome_that_the_returned_log_states_differently_is_corrected() {
 }
 
 #[tokio::test]
-async fn an_owed_outcome_waits_until_every_log_it_belongs_in_is_ready() {
+async fn an_owed_outcome_waits_for_no_log_but_its_own() {
     a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::ItsWriteWaitsForAnother)
         .await;
 }

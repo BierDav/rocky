@@ -23,6 +23,7 @@ pub(super) use constraints::{
     note, with_referencing, written,
 };
 pub(super) use deferral::PragmaFreeDeferral;
+pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
 
 const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
@@ -93,14 +94,21 @@ enum LeftOut {
 #[derive(Clone, Copy)]
 struct Rules<'a> {
     stated: Option<&'a StatedOutcomes>,
-    hints_from_era: i64,
+    seal_decides_before_era: i64,
     publishes: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decided {
+    ByAStatement,
+    WithASeal,
+    WhileOpen,
 }
 
 impl Rules<'_> {
     const ARRIVAL: Self = Self {
         stated: None,
-        hints_from_era: i64::MIN,
+        seal_decides_before_era: i64::MIN,
         publishes: true,
     };
     const UNPUBLISHED: Self = Self {
@@ -1350,11 +1358,20 @@ impl<A: RowApplication> Inner<A> {
             redo.sort_by(|a, b| a.order.cmp(&b.order));
             let rules = Rules {
                 stated: Some(stated),
-                hints_from_era: era,
+                seal_decides_before_era: era,
                 publishes: false,
             };
             Box::pin(self.redo_under(redo, time, rules)).await?;
-            self.withhold_and_mark_rederive().await
+            let withheld = self.withhold_all_orphans().await?;
+            for id in withheld {
+                let scope = self.scope_of_id(id).await?;
+                let linked = self.linked_resource_scopes(scope)?;
+                if linked.iter().any(|scope| !self.has_scope_key(*scope)) {
+                    return Err(Error::Rejected(KEY_WAITS.into()));
+                }
+                self.mark_rederive(Some(id)).await?;
+            }
+            Ok(())
         })
         .await
     }
@@ -1552,7 +1569,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         intents: &[Replaying<'_>],
         deferred_all: bool,
-        stated_applied: bool,
+        decided: Decided,
     ) -> Result<(Vec<Replayed>, Option<Dropped>), Error> {
         let mut replayed = Vec::with_capacity(intents.len());
         for (frame, intent, grants, _) in intents {
@@ -1561,7 +1578,7 @@ impl<A: RowApplication> Inner<A> {
                 Err(reason) => return Ok((replayed, Some(reason))),
             }
         }
-        if stated_applied {
+        if decided == Decided::ByAStatement {
             return Ok((replayed, None));
         }
         let mut written = Vec::new();
@@ -1572,13 +1589,21 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .map(|replayed| replayed.undo.as_slice())
             .collect();
+        let mut settled =
+            SettledScopes::where_a_seal_covers_every_table(decided == Decided::WithASeal);
         let dropped = self
-            .replayed_violation(&written, &undo, deferred_all)
+            .replayed_violation(&written, &undo, deferred_all, &mut settled)
             .await?
             .map(|violated| Dropped {
                 reason: DropReason::Constraint,
                 violated: Some(violated),
             });
+        if dropped.is_none() && settled.leaves_a_link_open() {
+            for (frame, ..) in intents {
+                let id = self.scope_id(frame.scope()?).await?;
+                self.mark_rederive(Some(id)).await?;
+            }
+        }
         Ok((replayed, dropped))
     }
 
@@ -1602,13 +1627,12 @@ impl<A: RowApplication> Inner<A> {
         intents: &[Replaying<'_>],
         deferred_all: bool,
         check_unsettled: bool,
-        stated_applied: bool,
+        decided: Decided,
     ) -> Result<(Vec<Replayed>, Option<Dropped>, bool), Error> {
         self.conn.execute("SAVEPOINT intents", ()).await?;
         let outcome = async {
-            let (mut replayed, dropped) = self
-                .replay_intents(intents, deferred_all, stated_applied)
-                .await?;
+            let (mut replayed, dropped) =
+                self.replay_intents(intents, deferred_all, decided).await?;
             let mut withheld = false;
             if dropped.is_some() {
                 self.conn.execute("ROLLBACK TO intents", ()).await?;
@@ -1640,12 +1664,12 @@ impl<A: RowApplication> Inner<A> {
     async fn unsettled_fk_drop(
         &self,
         intents: &[Replaying<'_>],
-        stated_applied: bool,
+        decided: Decided,
     ) -> Result<bool, Error> {
         let (_, deferred_drop) = self
             .deferring_foreign_keys(async || {
                 self.conn.execute("SAVEPOINT intents_fk", ()).await?;
-                let res = self.replay_intents(intents, true, stated_applied).await;
+                let res = self.replay_intents(intents, true, decided).await;
                 let rb = self.conn.execute("ROLLBACK TO intents_fk", ()).await;
                 let rel = self.conn.execute("RELEASE intents_fk", ()).await;
                 self.clear_applied_cache();
@@ -1689,7 +1713,7 @@ impl<A: RowApplication> Inner<A> {
                 };
                 let remote = match removed {
                     true => Some(DropReason::Schema),
-                    false if era.is_none_or(|era| era >= rules.hints_from_era) => {
+                    false if era.is_none_or(|era| era >= rules.seal_decides_before_era) => {
                         self.followed_drop(transaction, &held).await?
                     }
                     false => None,
@@ -1708,7 +1732,13 @@ impl<A: RowApplication> Inner<A> {
                     return Ok(());
                 }
             }
-            let stated_applied = stated.is_some();
+            let decided = match stated {
+                Some(_) => Decided::ByAStatement,
+                None if era.is_some_and(|era| era < rules.seal_decides_before_era) => {
+                    Decided::WithASeal
+                }
+                None => Decided::WhileOpen,
+            };
             let deferring = self.is_deferring_foreign_keys().await?;
             let defer = intents.len() > 1 || deferring;
             let check_unsettled =
@@ -1720,7 +1750,7 @@ impl<A: RowApplication> Inner<A> {
                             intents,
                             true,
                             check_unsettled,
-                            stated_applied,
+                            decided,
                         ))
                         .await
                     })
@@ -1731,7 +1761,7 @@ impl<A: RowApplication> Inner<A> {
                         intents,
                         false,
                         check_unsettled,
-                        stated_applied,
+                        decided,
                     ))
                     .await?
                 }
@@ -1742,7 +1772,7 @@ impl<A: RowApplication> Inner<A> {
                     violated: Some(ref violated),
                 }) = dropped
                 && violated.contains("FOREIGN KEY")
-                && Box::pin(self.unsettled_fk_drop(intents, stated_applied)).await?
+                && Box::pin(self.unsettled_fk_drop(intents, decided)).await?
             {
                 dropped = None;
                 withheld = true;
@@ -2153,7 +2183,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let left_out = match redo.order.0 >= rules.hints_from_era {
+                let left_out = match redo.order.0 >= rules.seal_decides_before_era {
                     true => {
                         let header = &frame.operation_ref()?.header;
                         let members = payload

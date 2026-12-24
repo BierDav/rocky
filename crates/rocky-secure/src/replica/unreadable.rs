@@ -25,7 +25,7 @@ const UNSCOPED_RECORDS: [&str; 6] = [
 ];
 
 impl<A: RowApplication> Inner<A> {
-    fn proven_readable_scopes(&self) -> Option<BTreeSet<ResourceScope>> {
+    pub(super) fn proven_readable_scopes(&self) -> Option<BTreeSet<ResourceScope>> {
         let grants = self.local_grants(now().ok()?).ok()?;
         Some(
             grants

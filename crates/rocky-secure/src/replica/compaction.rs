@@ -1319,9 +1319,10 @@ impl<A: RowApplication> Inner<A> {
         if self.schema_switching().await? {
             return Ok(progress.waits("the schema switch is unfinished"));
         }
-        let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
-        progress.finalized += usize::from(rederived);
-        if let Some(reason) = waits {
+        if let Some(reason) = self
+            .rederive_before_a_seal(domain, &mut progress, credential_time)
+            .await?
+        {
             return Ok(progress.waits(reason));
         }
         self.verdict_waits.remove(&domain);
@@ -1340,6 +1341,12 @@ impl<A: RowApplication> Inner<A> {
         loop {
             if progress.finalized >= limit {
                 return Ok(progress);
+            }
+            if let Some(reason) = self
+                .rederive_before_a_seal(domain, &mut progress, credential_time)
+                .await?
+            {
+                return Ok(progress.waits(reason));
             }
             if self.compaction_lost(domain).await?.is_some() {
                 return Ok(progress.waits("the compacted seal lost a race"));
@@ -1362,9 +1369,12 @@ impl<A: RowApplication> Inner<A> {
                     }
                     return Ok(progress);
                 }
-                transaction!(self, |inner| inner
-                    .finalize_seal(domain, &seal, &behind, credential_time)
-                    .await)?;
+                if !self
+                    .finalize_unless_a_key_is_missing(domain, &seal, &behind, credential_time)
+                    .await?
+                {
+                    return Ok(progress.waits(super::replay::KEY_WAITS));
+                }
                 progress.finalized += 1;
                 continue;
             }
@@ -1415,14 +1425,42 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(progress.waits(wait.reason.message()));
             }
             self.cut_wal().await;
-            transaction!(self, |inner| inner
-                .finalize_seal(domain, &seal, &scopes, credential_time)
-                .await)?;
+            if !self
+                .finalize_unless_a_key_is_missing(domain, &seal, &scopes, credential_time)
+                .await?
+            {
+                return Ok(progress.waits(super::replay::KEY_WAITS));
+            }
             #[cfg(test)]
             if let Some(finalized) = self.seal_finalized_hook.take() {
                 finalized();
             }
             progress.finalized += 1;
+        }
+    }
+    async fn rederive_before_a_seal(
+        &mut self,
+        domain: Scope,
+        progress: &mut FinalizationProgress,
+        credential_time: u64,
+    ) -> Result<Option<String>, Error> {
+        let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
+        progress.finalized += usize::from(rederived);
+        Ok(waits)
+    }
+    async fn finalize_unless_a_key_is_missing(
+        &mut self,
+        domain: Scope,
+        seal: &SignedSeal,
+        scopes: &[(ResourceScope, Option<i64>)],
+        credential_time: u64,
+    ) -> Result<bool, Error> {
+        match transaction!(self, |inner| inner
+            .finalize_seal(domain, seal, scopes, credential_time)
+            .await)
+        {
+            Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => Ok(false),
+            finalized => finalized.map(|()| true),
         }
     }
     async fn prove_at_last_finalized(
@@ -1451,9 +1489,14 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(Proof::Waits(wait));
         }
-        transaction!(self, |inner| inner
-            .finalize_seal(domain, &seal, &unverified, credential_time)
-            .await)?;
+        if !self
+            .finalize_unless_a_key_is_missing(domain, &seal, &unverified, credential_time)
+            .await?
+        {
+            return Ok(Proof::Waits(FinalizationWait::peer(
+                super::replay::KEY_WAITS.into(),
+            )));
+        }
         let proven = self
             .unverified_scopes_at(domain, credential_time)
             .await?

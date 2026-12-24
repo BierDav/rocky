@@ -23,6 +23,7 @@ pub(super) use constraints::{
     note, with_referencing, written,
 };
 pub(super) use deferral::PragmaFreeDeferral;
+pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
 
 const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
@@ -1588,13 +1589,21 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .map(|replayed| replayed.undo.as_slice())
             .collect();
+        let mut settled =
+            SettledScopes::where_a_seal_covers_every_table(decided == Decided::WithASeal);
         let dropped = self
-            .replayed_violation(&written, &undo, deferred_all, decided == Decided::WithASeal)
+            .replayed_violation(&written, &undo, deferred_all, &mut settled)
             .await?
             .map(|violated| Dropped {
                 reason: DropReason::Constraint,
                 violated: Some(violated),
             });
+        if dropped.is_none() && settled.leaves_a_link_open() {
+            for (frame, ..) in intents {
+                let id = self.scope_id(frame.scope()?).await?;
+                self.mark_rederive(Some(id)).await?;
+            }
+        }
         Ok((replayed, dropped))
     }
 

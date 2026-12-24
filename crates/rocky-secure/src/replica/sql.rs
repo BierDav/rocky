@@ -1339,7 +1339,7 @@ impl<A: RowApplication> SecureSql<A> {
         intents.retain(|scope, _| undo.contains_key(scope));
         let undone: Vec<&[super::replay::Undo]> = undo.values().map(Vec::as_slice).collect();
         if let Some(violated) = inner
-            .replayed_violation(&written, &undone, false, false)
+            .replayed_violation(&written, &undone, false, &mut Default::default())
             .await?
         {
             return Err(Error::Sql(SqlError::Statement {

@@ -2500,3 +2500,105 @@ async fn a_seal_waits_for_a_key_when_only_its_order_lets_the_referencing_row_win
     let sealed = held.seal().await;
     held.finalizes_every_tag_once_the_key_arrives(sealed).await;
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_repaired_link_replayed_while_its_table_is_incomplete_is_judged_again() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 3] = std::array::from_fn(|_| PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let late = open(&lineage, &dir, "late", &keys[2]).await;
+    follow_main(&lineage, &a).await;
+    for joining in [&b, &late] {
+        crate::tests::exchange_graphs(&a, joining, lineage.domain).await;
+    }
+    let both = [lineage.scope("items"), lineage.scope("tags")];
+    for key in ["kept", "deleted"] {
+        insert(&a, key, "item").await;
+    }
+    sync_scope(&lineage, &a, &b, &keys[1], both[0]).await;
+    delete(&a, "deleted").await;
+    churn(&b, 3, "written after the deletion").await;
+    let link = tag(&b, "t", "deleted").await;
+    let kept = "(SELECT id FROM items WHERE key='kept')";
+    let repair = format!("UPDATE tags SET item={kept},also={kept}");
+    super::super::generations::write(&b, &repair).await;
+    sync_scope(&lineage, &a, &b, &keys[1], both[0]).await;
+    for table in both {
+        sync_scope(&lineage, &b, &late, &keys[2], table).await;
+    }
+    let dropped = late.transaction_outcome(link).await.unwrap();
+    assert!(matches!(dropped, Some(TransactionOutcome::Dropped { .. })));
+    seal(&lineage, &a).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for table in both {
+        sync_scope(&lineage, &b, &a, &keys[0], table).await;
+    }
+    insert(&a, "missing for a while", "item").await;
+    let covers_the_link = seal(&lineage, &a).await.id().ok();
+    crate::tests::exchange_graphs(&a, &late, lineage.domain).await;
+    late.finalize_path(lineage.domain).await.unwrap();
+    for table in both {
+        sync_scope(&lineage, &a, &late, &keys[2], table).await;
+    }
+    for device in [&a, &late] {
+        device.finalize_path(lineage.domain).await.unwrap();
+        let status = device.compaction_status(lineage.domain).await.unwrap();
+        assert_eq!(status.finalized, covers_the_link, "{status:?}");
+    }
+    assert_eq!(tags(&late).await, tags(&a).await);
+    let judged = a.transaction_outcome(link).await.unwrap();
+    assert_eq!(late.transaction_outcome(link).await.unwrap(), judged);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_repaired_link_to_a_table_without_a_grant_holds_no_seal_up() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys: [PrivateKey; 3] = std::array::from_fn(|_| PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let path = dir.path().join("reads-only-tags.db");
+    let reads_only_tags = lineage.open_scoped(&path, &keys[2], false, &["tags"]);
+    let reads_only_tags = reads_only_tags.await.unwrap();
+    follow_main(&lineage, &a).await;
+    for joining in [&b, &reads_only_tags] {
+        crate::tests::exchange_graphs(&a, joining, lineage.domain).await;
+    }
+    let both = [lineage.scope("items"), lineage.scope("tags")];
+    insert(&a, "deleted", "item").await;
+    sync_scope(&lineage, &a, &b, &keys[1], both[0]).await;
+    delete(&a, "deleted").await;
+    churn(&b, 3, "written after the deletion").await;
+    let link = tag(&b, "t", "deleted").await;
+    tag_without_a_link(&b, "unlinked").await;
+    super::super::generations::write(&b, "UPDATE tags SET item=NULL,also=NULL").await;
+    for table in both {
+        sync_scope(&lineage, &b, &a, &keys[0], table).await;
+    }
+    let sealed = seal(&lineage, &a).await.id().ok();
+    a.finalize_path(lineage.domain).await.unwrap();
+    crate::tests::exchange_graphs(&a, &reads_only_tags, lineage.domain).await;
+    for _ in 0..2 {
+        sync_scope(&lineage, &a, &reads_only_tags, &keys[2], both[1]).await;
+        let credentials = lineage.credentials_over(&keys[2], &["tags"]);
+        for request in reads_only_tags.wanted_placements().await.unwrap() {
+            let page = a.placement_page(keys[2].public_key(), &credentials, request);
+            let page = page.await.unwrap();
+            reads_only_tags
+                .receive_placements(request, page)
+                .await
+                .unwrap();
+        }
+        reads_only_tags.finalize_path(lineage.domain).await.unwrap();
+    }
+    let status = reads_only_tags.compaction_status(lineage.domain).await;
+    let status = status.unwrap();
+    assert_eq!(status.finalized, sealed, "{status:?}");
+    assert_eq!(labelled(&reads_only_tags).await, labelled(&a).await);
+    let judged = a.transaction_outcome(link).await.unwrap();
+    assert!(matches!(judged, Some(TransactionOutcome::Dropped { .. })));
+    let told = reads_only_tags.transaction_outcome(link).await.unwrap();
+    assert_eq!(told, judged);
+}

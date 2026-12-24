@@ -21,8 +21,8 @@ impl Devices {
         for suffix in ["", "-wal"] {
             let store = |name: &str| self.dir.path().join(format!("{name}.db{suffix}"));
             let current = store(&format!("d{device}"));
-            if current.exists() {
-                std::fs::copy(current, store("older")).unwrap();
+            if rocky_platform::fs::exists(&current) {
+                rocky_platform::fs::copy(current, store("older")).unwrap();
             }
         }
         self.start(device).await;

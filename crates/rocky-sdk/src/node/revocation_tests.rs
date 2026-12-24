@@ -394,6 +394,10 @@ async fn a_revoked_admin_is_asked_for_no_keys_whoever_reports_the_revocation() -
         );
         assert!(!settings.peers.contains_key(&admin));
         assert!(
+            node.learned.load(Ordering::SeqCst),
+            "the next sync asks the other admins for their keys first"
+        );
+        assert!(
             Settings::load(&node.path)?.contact_refs.is_empty(),
             "the revoked admin is forgotten in the saved identity too"
         );

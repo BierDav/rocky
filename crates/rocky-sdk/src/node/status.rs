@@ -606,7 +606,10 @@ impl Node {
             );
             span.record("outcome", if result.is_ok() { "ok" } else { "error" });
 
-            self.replace_keys_still_exposed().await;
+            let asked_admins_first = !retry_only;
+            if asked_admins_first || self.settings_snapshot().await.rotation_unfinished() {
+                self.replace_keys_still_exposed().await;
+            }
             result
         };
         self.try_ensure_tip_node().await;

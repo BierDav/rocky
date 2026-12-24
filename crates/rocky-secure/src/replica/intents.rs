@@ -3,7 +3,7 @@ use rocky_core::TableClass;
 use rocky_core::replay::{BaseMark, IntentStatement};
 use rocky_storage::partition_sql::{IntentRefusal, SplitError, split_intent_within, written_table};
 
-pub(crate) const LATEST_APPLIED_PER_AUTHOR: &str = "WITH RECURSIVE authors(author) AS (SELECT MIN(author) FROM secure_operations WHERE scope=?1 UNION ALL SELECT (SELECT MIN(author) FROM secure_operations WHERE scope=?1 AND author>authors.author) FROM authors WHERE author IS NOT NULL) SELECT o.hash,o.header FROM authors a CROSS JOIN secure_operations o ON o.author=a.author AND o.scope=?1 AND o.sequence=(SELECT MAX(sequence) FROM secure_operations WHERE author=a.author AND scope=?1 AND status='applied')";
+pub(crate) const LATEST_APPLIED_PER_AUTHOR: &str = "WITH RECURSIVE authors(author) AS (SELECT MIN(author) FROM secure_operations INDEXED BY secure_operations_scope WHERE scope=?1 UNION ALL SELECT (SELECT MIN(author) FROM secure_operations INDEXED BY secure_operations_scope WHERE scope=?1 AND author>authors.author) FROM authors WHERE author IS NOT NULL) SELECT o.hash,o.header FROM authors a CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=a.author AND o.scope=?1 AND o.sequence=(SELECT MAX(sequence) FROM secure_operations INDEXED BY secure_operation_author_status WHERE author=a.author AND scope=?1 AND status='applied')";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Recorded {

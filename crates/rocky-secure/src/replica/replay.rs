@@ -1361,7 +1361,16 @@ impl<A: RowApplication> Inner<A> {
                 publishes: false,
             };
             Box::pin(self.redo_under(redo, time, rules)).await?;
-            self.withhold_and_mark_rederive().await
+            let withheld = self.withhold_all_orphans().await?;
+            for id in withheld {
+                let scope = self.scope_of_id(id).await?;
+                let linked = self.linked_resource_scopes(scope)?;
+                if linked.iter().any(|scope| !self.has_scope_key(*scope)) {
+                    return Err(Error::Rejected(KEY_WAITS.into()));
+                }
+                self.mark_rederive(Some(id)).await?;
+            }
+            Ok(())
         })
         .await
     }

@@ -308,6 +308,9 @@ impl<A: RowApplication> Inner<A> {
             own => (None, own),
         };
         if fuller.is_some() || own.is_some_and(|own| states(&own, &numbers, dropped)) {
+            let not_asked_for = logs.iter().map(|(_, id)| *id);
+            self.owed_outcomes
+                .look_again_unless_all_state(not_asked_for.filter(|id| !lacking.contains(id)));
             logs.retain(|(_, id)| lacking.contains(id));
         }
         let mut ready = Vec::with_capacity(logs.len());

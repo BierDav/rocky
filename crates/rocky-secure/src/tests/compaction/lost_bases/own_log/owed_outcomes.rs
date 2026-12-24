@@ -51,6 +51,24 @@ impl Devices {
             .await
             .unwrap();
     }
+    async fn owes_only_in_items(&mut self, (writes, owes, unseen): (usize, usize, usize)) {
+        let [items, tags] = self.scopes();
+        insert(self.at(unseen), "unseen", "arrives last").await;
+        self.receive_by(&[unseen], (unseen, owes), items).await;
+        let builds_on_unseen = session(self.at(owes)).await;
+        let update = "UPDATE items SET title='own' WHERE key='unseen'";
+        builds_on_unseen.run(update, vec![]).await.unwrap();
+        self.receive_by(&[owes], (owes, writes), items).await;
+        insert_over_two_tables(self.at(writes), "both").await;
+        self.lose_store(owes).await;
+        self.report_frontiers(writes, owes).await;
+        self.receive_by(&[owes], (writes, owes), items).await;
+        for scope in [items, tags] {
+            self.receive_by(&[writes], (writes, owes), scope).await;
+        }
+        assert_eq!(self.records_in_log(owes, tags).await, 1);
+        assert_eq!(self.records_in_log(owes, items).await, 0);
+    }
     async fn owes_nothing_so_far(&self, device: usize) {
         let domain = self.lineage.domain;
         self.at(device).finalize_path(domain).await.unwrap();
@@ -513,4 +531,119 @@ async fn a_log_that_only_a_report_makes_ready_gets_its_outcomes() {
     devices.report_frontiers(writes, owes).await;
     devices.at(owes).finalize_path(domain).await.unwrap();
     assert_eq!(devices.records_in_log(owes, items).await, 3);
+}
+
+#[tokio::test]
+async fn an_owed_log_is_found_after_the_own_record_returned_first() {
+    let (writes, owes, unseen) = (0, 1, 2);
+    let mut devices = Devices::following_main(3).await;
+    let domain = devices.lineage.domain;
+    let [items, tags] = devices.scopes();
+    devices.owes_only_in_items((writes, owes, unseen)).await;
+    devices.receive_by(&[owes], (owes, writes), tags).await;
+
+    devices.replicas[owes].take().unwrap().close().await;
+    let key = &devices.keys[owes];
+    let emptied_again = open(&devices.lineage, &devices.dir, "emptied again", key).await;
+    follow_main(&devices.lineage, &emptied_again).await;
+    devices.replicas[owes] = Some(emptied_again);
+    devices.owes_nothing_so_far(owes).await;
+    devices.report_frontiers(writes, owes).await;
+    devices.receive_by(&[unseen], (unseen, owes), items).await;
+    for author in [owes, writes] {
+        for scope in [items, tags] {
+            devices.receive_by(&[author], (writes, owes), scope).await;
+        }
+    }
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(owes, items).await, 1);
+    assert_eq!(devices.records_in_log(owes, tags).await, 1);
+}
+
+#[tokio::test]
+async fn a_regained_write_right_leaves_no_log_without_the_outcome() {
+    let (writes, limited) = (0, 1);
+    let mut devices = Devices::following_main(2).await;
+    let domain = devices.lineage.domain;
+    let [items, tags] = devices.scopes();
+    let reader = devices.keys[limited].clone();
+    devices.lineage.only_reads = Some((reader.public_key(), "tags"));
+    let narrowed = devices.lineage.credentials(3, &reader);
+    let renewed = devices.at(limited).renew_credentials(narrowed).await;
+    renewed.unwrap();
+    insert_over_two_tables(devices.at(writes), "both").await;
+    for scope in [items, tags] {
+        devices
+            .receive_by(&[writes], (writes, limited), scope)
+            .await;
+    }
+    devices.owes_nothing_so_far(limited).await;
+    assert_eq!(devices.records_in_log(limited, items).await, 1);
+    assert_eq!(devices.records_in_log(limited, tags).await, 0);
+    devices.lineage.only_reads = None;
+    let full = devices.lineage.credentials(3, &reader);
+    devices.at(limited).renew_credentials(full).await.unwrap();
+    devices.at(limited).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(limited, items).await, 1);
+    assert_eq!(devices.records_in_log(limited, tags).await, 1);
+}
+
+#[tokio::test]
+async fn a_changed_signing_key_states_the_outcomes_again() {
+    let (writes, changes) = (0, 1);
+    let mut devices = Devices::following_main(2).await;
+    let domain = devices.lineage.domain;
+    insert_over_two_tables(devices.at(writes), "both").await;
+    for scope in devices.scopes() {
+        devices
+            .receive_by(&[writes], (writes, changes), scope)
+            .await;
+    }
+    devices.owes_nothing_so_far(changes).await;
+    devices.keys[changes] = PrivateKey::new();
+    devices.signs_again(changes).await;
+    devices.at(changes).finalize_path(domain).await.unwrap();
+    for log in devices.scopes() {
+        assert_eq!(devices.records_in_log(changes, log).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_log_that_lacks_an_unproven_outcome_does_not_count_as_complete() {
+    let (writes, owes, unseen, seals) = (0, 1, 2, 3);
+    let devices = Devices::following_main(4).await;
+    let domain = devices.lineage.domain;
+    let [items, tags] = devices.scopes();
+    insert(devices.at(seals), "sealed", "one table").await;
+    devices.meet(&[seals, writes, owes, unseen]).await;
+    devices.seal(seals).await;
+    devices.meet(&[seals, writes, owes, unseen]).await;
+    insert(devices.at(unseen), "unseen", "arrives last").await;
+    devices.receive_by(&[unseen], (unseen, owes), items).await;
+    let builds_on_unseen = session(devices.at(owes)).await;
+    let update = "UPDATE items SET title='own' WHERE key='unseen'";
+    builds_on_unseen.run(update, vec![]).await.unwrap();
+    devices.receive_by(&[owes], (owes, writes), items).await;
+    devices.at(owes).drop_local_history_for_test(items).await;
+    devices.receive_by(&[seals], (seals, owes), items).await;
+    devices.receive_by(&[owes], (writes, owes), items).await;
+    insert_over_two_tables(devices.at(writes), "both").await;
+    for scope in [items, tags] {
+        devices.receive_by(&[writes], (writes, owes), scope).await;
+    }
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(owes, tags).await, 1);
+    assert_eq!(devices.records_in_log(owes, items).await, 0);
+
+    devices.at(owes).drop_local_history_for_test(items).await;
+    for (author, holder) in [(unseen, unseen), (owes, writes), (writes, writes)] {
+        devices.receive_by(&[author], (holder, owes), items).await;
+    }
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(owes, items).await, 0);
+    assert!(devices.at(owes).owed_outcomes().await.any());
+    devices.receive_by(&[seals], (seals, owes), items).await;
+    devices.at(owes).finalize_path(domain).await.unwrap();
+    assert_eq!(devices.records_in_log(owes, items).await, 1);
+    assert_eq!(devices.records_in_log(owes, tags).await, 1);
 }

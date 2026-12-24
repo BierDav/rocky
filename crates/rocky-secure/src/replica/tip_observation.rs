@@ -1,3 +1,4 @@
+use super::abandoned_writes::SeenAuthors;
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -60,33 +61,6 @@ struct SealCut {
     abandoned: Vec<AuthorMark>,
 }
 
-struct SeenAuthors {
-    marks: BTreeMap<WriterId, u64>,
-    chains: BTreeMap<(WriterId, rocky_core::Commitment), SeenChain>,
-}
-
-#[derive(Default)]
-struct SeenChain {
-    visible: Option<u64>,
-    hidden: Option<u64>,
-}
-
-impl SeenAuthors {
-    fn after(inherited: &BTreeMap<WriterId, u64>) -> Self {
-        Self {
-            marks: inherited.clone(),
-            chains: BTreeMap::new(),
-        }
-    }
-}
-
-impl SeenChain {
-    fn last_left_out(&self, covered: Option<&u64>) -> Option<u64> {
-        let visible = self.visible.filter(|last| Some(last) > covered);
-        visible.max(self.hidden)
-    }
-}
-
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn domain_headers(
         &self,
@@ -124,7 +98,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(headers)
     }
-    fn visible_header(
+    pub(super) fn visible_header(
         &self,
         graph: &TipGraph,
         header: &headers::ScannedHeader,
@@ -193,58 +167,12 @@ impl<A: RowApplication> Inner<A> {
         Ok(SealCut {
             tip: self.workspace.tip,
             inherited,
-            abandoned: self
-                .abandoned_writes(graph, scope, &seen, &gap_free)
-                .await?,
+            abandoned: into_marks(
+                self.abandoned_writes(graph, scope, &seen, &gap_free)
+                    .await?,
+            ),
             frontier: into_marks(gap_free),
         })
-    }
-    async fn abandoned_writes(
-        &self,
-        graph: &TipGraph,
-        domain: Scope,
-        seen: &SeenAuthors,
-        covered: &BTreeMap<WriterId, u64>,
-    ) -> Result<Vec<AuthorMark>, Error> {
-        if !self.config.revocations.has_revocations() {
-            return Ok(Vec::new());
-        }
-        let mut abandoned = BTreeMap::<WriterId, u64>::new();
-        let mut abandon = |author, sequence: u64| {
-            let last = abandoned.entry(author).or_default();
-            *last = sequence.max(*last);
-        };
-        for ((author, chain), seen) in &seen.chains {
-            if let Some(sequence) = seen.last_left_out(covered.get(author))
-                && let Some(chain) = self.find_chain(*chain).await?
-                && self.revoked_chain(&chain)?
-            {
-                abandon(*author, sequence);
-            }
-        }
-        for head in self.kept_revoked_heads().await? {
-            let header = headers::ScannedHeader::new(head.verify()?);
-            let author = header.author.ok_or_else(|| denied("node author missing"))?;
-            let sequence = header.author_sequence;
-            if header.scope.domain == domain
-                && (covered.get(&author) < Some(&sequence)
-                    || !self.visible_header(graph, &header)?)
-                && self.revoked_chain(head.chain())?
-            {
-                abandon(author, sequence);
-            }
-        }
-        if let Some(parent) = graph.parent_seal(self.workspace.tip).map_err(credential)? {
-            for known in graph.abandoned_writes(parent).map_err(credential)?.iter() {
-                if abandoned
-                    .get(&known.author)
-                    .is_some_and(|last| *last <= known.sequence)
-                {
-                    abandoned.remove(&known.author);
-                }
-            }
-        }
-        Ok(into_marks(abandoned))
     }
     async fn continued_transactions(&self) -> Result<BTreeMap<(WriterId, u64), Membership>, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
@@ -430,15 +358,7 @@ impl<A: RowApplication> Inner<A> {
         for header in headers {
             let author = header.author.ok_or_else(|| denied("node author missing"))?;
             let visible = self.visible_header(graph, &header)?;
-            let chain = seen.chains.entry((author, header.chain)).or_default();
-            let sequence = header.author_sequence;
-            if visible {
-                chain.visible = chain.visible.max(Some(sequence));
-                let mark = seen.marks.entry(author).or_default();
-                *mark = (*mark).max(sequence);
-            } else {
-                chain.hidden = chain.hidden.max(Some(sequence));
-            }
+            seen.add(author, &header, visible);
         }
         Ok(())
     }

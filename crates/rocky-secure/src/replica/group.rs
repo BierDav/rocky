@@ -584,6 +584,9 @@ impl<A: RowApplication> Inner<A> {
                     self.conn.execute("ROLLBACK TO request", ()).await?;
                     self.invalidate_context();
                     self.conn.execute("RELEASE request", ()).await?;
+                    if let Work::Receive(frame) = work {
+                        self.keep_header_that_closes_a_gap(frame).await?;
+                    }
                     outcome.results.push(Err(error));
                 }
                 Ok(staged) => {

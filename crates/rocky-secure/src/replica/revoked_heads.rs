@@ -109,6 +109,12 @@ impl<A: RowApplication> Inner<A> {
             .ends_chain(chain.credentials())
             .map_err(credential)
     }
+    pub(super) fn chain_revoked_for_good(&self, chain: &Chain) -> Result<bool, Error> {
+        self.config
+            .revocations
+            .ends_chain_for_good(chain.credentials())
+            .map_err(credential)
+    }
     pub(super) async fn keep_revoked_head(
         &self,
         id: Hash,

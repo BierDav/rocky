@@ -1,3 +1,4 @@
+mod abandoned_writes;
 mod admission;
 mod locked_commit;
 pub(crate) use locked_commit::LockedCommit;

@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod partly_revoked;
+
 const TABLES: [&str; 2] = ["items", "tags"];
 const SEALER: usize = 0;
 const REMOVED: usize = 1;
@@ -200,10 +202,13 @@ impl World {
         let tip = self.replica(SEALER).followed_tip().await;
         self.devices.publish_contents(tip, contents).await;
     }
-    async fn seal(&mut self, withheld: &[usize]) {
+    async fn seal_waiting_for(&mut self, withheld: &[usize]) {
         let contents = self.devices.contents(SEALER).await;
         self.publish(contents).await;
         self.settle(withheld).await;
+    }
+    async fn seal(&mut self, withheld: &[usize]) {
+        self.seal_waiting_for(withheld).await;
         for device in READERS {
             assert_eq!(self.waiting(device).await, None, "device {device}");
         }

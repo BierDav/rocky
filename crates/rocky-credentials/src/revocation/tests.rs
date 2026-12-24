@@ -893,3 +893,69 @@ fn removing_the_last_revocation_preserves_the_database_binding() {
             .is_err()
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_contested_node_is_ended_for_good_only_for_the_identity_that_unlinks_it() {
+    let [root, a, b, node] = [(); 4].map(|()| PrivateKey::new());
+    let a_chain = trusted(&root, &a).certify(&a, &node).unwrap();
+    let b_chain = trusted(&root, &b).certify(&b, &node).unwrap();
+    let mut known = RevocationSet::new();
+    for chain in [&a_chain, &b_chain] {
+        known.link(chain.certificate().unwrap().clone()).unwrap();
+    }
+    for chain in [&a_chain, &b_chain] {
+        assert!(known.ends_chain(chain).unwrap());
+        assert!(!known.ends_chain_for_good(chain).unwrap());
+    }
+    let unlink = a_chain.unlink(&a, APP, NOW, node.public_key()).unwrap();
+    known.insert(unlink).unwrap();
+    assert!(known.ends_chain_for_good(&a_chain).unwrap());
+    assert!(!known.ends_chain(&b_chain).unwrap());
+    let holders = [&a_chain, &b_chain];
+    let gone = known.ends_every_holder(node.public_key(), holders).unwrap();
+    assert!(!gone, "the other identity still holds the node");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_forked_link_stays_void_whatever_is_learned_later() {
+    let (_, certificates) = forked_links();
+    let forked = [1, 5].map(|index| CredentialChain(vec![certificates[index].clone()]));
+    let mut known = RevocationSet::new();
+    known.link(certificates[0].clone()).unwrap();
+    for chain in &forked {
+        assert!(!known.ends_chain_for_good(chain).unwrap());
+        known.link(chain.0[0].clone()).unwrap();
+    }
+    for later in &certificates {
+        known.link(later.clone()).unwrap();
+        for chain in &forked {
+            assert!(known.ends_chain_for_good(chain).unwrap());
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_link_past_the_limit_is_not_ended_for_good() {
+    let [root, identity] = [(); 2].map(|()| PrivateKey::new());
+    let mut known = RevocationSet::new();
+    let mut previous = None;
+    let mut chains = Vec::new();
+    for sequence in 0..=crate::MAX_MEMBERSHIP_NODES as u64 {
+        let node = PrivateKey::new();
+        let grant = trusted(&root, &identity);
+        let chain = grant
+            .certify_member(&identity, &node, sequence, previous)
+            .unwrap();
+        let certificate = chain.certificate().unwrap().clone();
+        previous = Some(certificate.id().unwrap());
+        known.link(certificate).unwrap();
+        chains.push((node, chain));
+    }
+    let (_, past_the_limit) = chains.last().unwrap();
+    assert!(known.ends_chain(past_the_limit).unwrap());
+    assert!(!known.ends_chain_for_good(past_the_limit).unwrap());
+    let (first, chain) = &chains[0];
+    let unlink = chain.unlink(&identity, APP, NOW, first.public_key());
+    known.insert(unlink.unwrap()).unwrap();
+    assert!(!known.ends_chain(past_the_limit).unwrap());
+}

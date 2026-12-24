@@ -195,3 +195,37 @@ async fn a_late_log_gets_the_fuller_outcome_after_the_table_is_lost() {
     devices.pull_scope(DECIDES, ONLY_TAGS, tags).await;
     assert!(!devices.reads_shared_tag(ONLY_TAGS).await);
 }
+
+async fn a_seal_replaces_a_drop_gone_stale(hears_first: HearsFirst) {
+    let mut follows = Follows::a_drop_stated_with_both_tables(hears_first).await;
+    let [items, tags] = follows.devices.scopes();
+    for (device, store) in [(DECIDES, "d2"), (ONLY_TAGS, "only tags")] {
+        follows.devices.loses_items(device, store).await;
+    }
+    let devices = &follows.devices;
+    for scope in [items, tags] {
+        devices.receive_by(&[FIRST], (FIRST, BOTH), scope).await;
+    }
+    devices.pull_scope(DECIDES, BOTH, tags).await;
+    devices.passes(BOTH).await;
+    assert!(devices.reads_shared_tag(BOTH).await);
+    let sealed = devices.seal(BOTH).await.id().unwrap();
+    devices.passes(BOTH).await;
+    for holder in [DECIDES, ONLY_TAGS] {
+        devices.pull_scope(BOTH, holder, tags).await;
+        devices.fetch_placements(BOTH, holder).await;
+        devices.passes(holder).await;
+        assert_eq!(devices.status(holder).await.finalized, Some(sealed));
+        assert!(devices.reads_shared_tag(holder).await, "{holder}");
+    }
+}
+
+#[tokio::test]
+async fn a_seal_replaces_a_stale_drop_heard_first() {
+    a_seal_replaces_a_drop_gone_stale(HearsFirst::TheDrop).await;
+}
+
+#[tokio::test]
+async fn a_seal_replaces_a_stale_drop_heard_last() {
+    a_seal_replaces_a_drop_gone_stale(HearsFirst::TheRow).await;
+}

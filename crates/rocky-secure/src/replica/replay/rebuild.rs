@@ -741,6 +741,10 @@ impl<A: RowApplication> Inner<A> {
                 Box::pin(self.replay_checked(time, true)).await
             }
             .await;
+            let marked_again = rows(&self.conn, "SELECT scope FROM secure_replayed_rederive")
+                .await?
+                .len()
+                > marked.len() - cleared.len();
             let undo = async || -> Result<(), Error> {
                 self.conn.execute("ROLLBACK TO rederive", ()).await?;
                 self.conn.execute("RELEASE rederive", ()).await?;
@@ -751,7 +755,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Ok(Replayed {
                     withheld,
                     unaligned,
-                })) if withheld.is_empty() && unaligned.is_empty() => {
+                })) if withheld.is_empty() && unaligned.is_empty() && !marked_again => {
                     self.conn.execute("RELEASE rederive", ()).await?;
                     self.conn
                         .execute("DELETE FROM secure_replayed_stuck", ())
@@ -759,7 +763,7 @@ impl<A: RowApplication> Inner<A> {
                     self.prune_shadowed_outcomes(None).await?;
                     Ok(Rederived::Done)
                 }
-                Ok(Ok(Replayed { withheld, .. })) if !withheld.is_empty() => {
+                Ok(Ok(Replayed { withheld, .. })) if !withheld.is_empty() || marked_again => {
                     undo().await?;
                     Ok(Rederived::Waiting("a referenced parent is not ready"))
                 }
@@ -921,7 +925,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         touching: Option<&str>,
     ) -> Result<Option<BrokenReference>, Error> {
-        let mut settled = references::SettledScopes::new();
+        let mut settled = references::SettledScopes::default();
         for child in self.replayed_tables() {
             let touches = |parent: &str| {
                 touching.is_none_or(|table| {
@@ -1315,7 +1319,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let rules = Rules {
             stated: Some(&stated),
-            hints_from_era: i64::MIN,
+            seal_decides_before_era: i64::MIN,
             publishes: publish_outcomes,
         };
         self.redo_under(redo, time, rules).await?;

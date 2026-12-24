@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod partly_revoked;
+mod peer_heads;
+mod removed_authors;
 
 const TABLES: [&str; 2] = ["items", "tags"];
 const SEALER: usize = 0;
@@ -57,8 +59,8 @@ impl World {
                 inner
                     .conn
                     .query(
-                        "SELECT hash,header,body FROM secure_operations WHERE author=? ORDER BY scope,sequence",
-                        [self.devices.keys[author].public_key().as_bytes().to_vec()],
+                        "SELECT hash,header,body FROM secure_operations ORDER BY scope,author,sequence",
+                        (),
                     )
                     .await
                     .unwrap(),
@@ -297,6 +299,25 @@ impl World {
             assert_eq!(self.rows(device).await, expected, "device {device}");
         }
         expected
+    }
+    async fn finalized_writes(&self, device: usize) -> Vec<Vec<SqlValue>> {
+        let inner = self
+            .replica(device)
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        let sealed = "SELECT hash FROM secure_replayed WHERE sealed=1 ORDER BY hash";
+        let found = inner.conn.query(sealed, ()).await.unwrap();
+        crate::storage::collect_rows(found).await.unwrap()
+    }
+    async fn nothing_is_held_back(&self) {
+        let writer = self.devices.keys[REMOVED].public_key().to_hex();
+        for device in READERS {
+            let held = format!(
+                "SELECT COUNT(*) FROM secure_replayed WHERE sealed=0 AND author<>x'{writer}'"
+            );
+            assert_eq!(scalar(self.replica(device), &held).await, 0, "{device}");
+        }
     }
     async fn remove_the_removed(&self) {
         revoke(&self.devices, REMOVED, &READERS).await;

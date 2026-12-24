@@ -1,29 +1,19 @@
 use super::positions::Runs;
+use super::revoked_heads::KeptHead;
 use super::*;
 use crate::wire::{Chain, RevokedHead};
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, TipGraph};
 
-#[derive(Default)]
-struct SeenChain {
-    unsealed: BTreeSet<u64>,
-    hidden: BTreeSet<u64>,
-}
-
-impl SeenChain {
-    fn left_out(&self, covered: Option<u64>) -> impl Iterator<Item = u64> {
-        let after_the_cover = covered.map_or(0, |covered| covered.saturating_add(1));
-        self.unsealed
-            .range(after_the_cover..)
-            .chain(&self.hidden)
-            .copied()
-    }
+fn left_out(unsealed: &BTreeSet<u64>, covered: Option<u64>) -> impl Iterator<Item = u64> {
+    let after_the_cover = covered.map_or(0, |covered| covered.saturating_add(1));
+    unsealed.range(after_the_cover..).copied()
 }
 
 pub(super) struct SeenAuthors {
     sealed: BTreeMap<WriterId, u64>,
     pub(super) marks: BTreeMap<WriterId, u64>,
-    chains: BTreeMap<(WriterId, Commitment), SeenChain>,
+    unsealed: BTreeMap<(WriterId, Commitment), BTreeSet<u64>>,
 }
 
 impl SeenAuthors {
@@ -31,18 +21,17 @@ impl SeenAuthors {
         Self {
             sealed: sealed.clone(),
             marks: sealed.clone(),
-            chains: BTreeMap::new(),
+            unsealed: BTreeMap::new(),
         }
     }
     pub(super) fn add(&mut self, author: WriterId, header: &Extensions, visible: bool) {
         let sequence = header.author_sequence;
-        let chain = self.chains.entry((author, header.chain)).or_default();
-        if !visible {
-            chain.hidden.insert(sequence);
-            return;
-        }
         if self.sealed.get(&author) < Some(&sequence) {
-            chain.unsealed.insert(sequence);
+            let chain = self.unsealed.entry((author, header.chain));
+            chain.or_default().insert(sequence);
+        }
+        if !visible {
+            return;
         }
         let mark = self.marks.entry(author).or_default();
         *mark = (*mark).max(sequence);
@@ -68,55 +57,45 @@ impl<A: RowApplication> Inner<A> {
         if !self.config.revocations.has_revocations() {
             return Ok(BTreeMap::new());
         }
+        let mut candidates = BTreeMap::<WriterId, BTreeSet<u64>>::new();
+        for ((author, _), unsealed) in &seen.unsealed {
+            let sequences = left_out(unsealed, covered.get(author).copied());
+            candidates.entry(*author).or_default().extend(sequences);
+        }
         let mut heads = BTreeMap::<WriterId, Vec<(headers::ScannedHeader, Chain)>>::new();
-        for head in self.kept_revoked_heads().await? {
-            let header = headers::ScannedHeader::new(head.verify()?);
+        for KeptHead { header, chain } in self.kept_revoked_heads().await? {
+            let header = headers::ScannedHeader::new(header);
             let author = header.author.ok_or_else(|| denied("node author missing"))?;
-            if header.scope.domain == domain {
-                let kept = heads.entry(author).or_default();
-                kept.push((header, head.chain().clone()));
+            if header.scope.domain != domain {
+                continue;
             }
-        }
-        let mut revoked = BTreeMap::<WriterId, BTreeSet<u64>>::new();
-        for ((author, chain), seen) in &seen.chains {
-            let mut left_out = seen.left_out(covered.get(author).copied()).peekable();
-            if left_out.peek().is_some()
-                && let Some(chain) = self.find_chain(*chain).await?
-                && self.chain_revoked_for_good(&chain)?
-            {
-                revoked.entry(*author).or_default().extend(left_out);
+            let sequence = header.author_sequence;
+            if covered.get(&author) < Some(&sequence) {
+                candidates.entry(author).or_default().insert(sequence);
             }
-        }
-        for (author, kept) in &heads {
-            for (header, chain) in kept {
-                let sequence = header.author_sequence;
-                if (covered.get(author) < Some(&sequence) || !self.visible_header(graph, header)?)
-                    && self.chain_revoked_for_good(chain)?
-                {
-                    revoked.entry(*author).or_default().insert(sequence);
-                }
-            }
+            let kept = heads.entry(author).or_default();
+            kept.push((header, chain));
         }
         if let Some(parent) = graph.parent_seal(self.workspace.tip).map_err(credential)? {
             for named in graph.abandoned_writes(parent).map_err(credential)?.iter() {
                 let AuthorMark { author, sequence } = named;
-                if let Some(revoked) = revoked.get_mut(author) {
-                    revoked.retain(|left_out| left_out > sequence);
+                if let Some(candidates) = candidates.get_mut(author) {
+                    candidates.retain(|candidate| candidate > sequence);
                 }
             }
         }
         let mut abandoned = BTreeMap::new();
-        for (author, revoked) in revoked {
-            if revoked.is_empty() {
+        for (author, candidates) in candidates {
+            if candidates.is_empty() {
                 continue;
             }
             let covered = covered.get(&author).copied();
             let heads = heads.remove(&author).unwrap_or_default();
             let known = self
-                .known_of_author((graph, domain), author, seen, (covered, heads))
+                .known_of_author(domain, author, seen, (covered, heads))
                 .await?;
             let first_kept = self.first_write_that_may_be_valid(author, covered, &known)?;
-            if let Some(last) = revoked.range(..first_kept).next_back() {
+            if let Some(last) = candidates.range(..first_kept).next_back() {
                 abandoned.insert(author, *last);
             }
         }
@@ -125,27 +104,27 @@ impl<A: RowApplication> Inner<A> {
 
     async fn known_of_author(
         &self,
-        (graph, domain): (&TipGraph, Scope),
+        domain: Scope,
         author: WriterId,
         seen: &SeenAuthors,
         (covered, heads): (Option<u64>, Vec<(headers::ScannedHeader, Chain)>),
     ) -> Result<KnownOfAuthor, Error> {
         let mut known = KnownOfAuthor::default();
-        for ((_, digest), seen) in seen
-            .chains
+        for ((_, digest), unsealed) in seen
+            .unsealed
             .range((author, [u8::MIN; 32])..=(author, [u8::MAX; 32]))
         {
-            for sequence in seen.unsealed.iter().chain(&seen.hidden) {
+            for sequence in unsealed {
                 known.sequences.insert(*sequence, *sequence);
             }
-            let first_left_out = seen.left_out(covered).min();
+            let first_left_out = left_out(unsealed, covered).next();
             let chain = self.find_chain(*digest).await?;
             self.note_chain(&mut known, chain, first_left_out)?;
         }
         for (header, chain) in heads {
             let sequence = header.author_sequence;
             known.sequences.insert(sequence, sequence);
-            let left_out = covered < Some(sequence) || !self.visible_header(graph, &header)?;
+            let left_out = covered < Some(sequence);
             self.note_chain(&mut known, Some(chain), left_out.then_some(sequence))?;
         }
         for row in collect_rows(
@@ -167,7 +146,7 @@ impl<A: RowApplication> Inner<A> {
             let header = headers::ScannedHeader::new(decode(header)?);
             let sequence = header.author_sequence;
             known.sequences.insert(sequence, sequence);
-            let left_out = covered < Some(sequence) || !self.visible_header(graph, &header)?;
+            let left_out = covered < Some(sequence);
             let chain = self.find_chain(header.chain).await?;
             self.note_chain(&mut known, chain, left_out.then_some(sequence))?;
         }
@@ -220,7 +199,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         for kept in self.kept_revoked_heads().await? {
-            let kept = headers::ScannedHeader::new(kept.verify()?);
+            let kept = headers::ScannedHeader::new(kept.header);
             if kept.author == Some(author) && kept.author_sequence == author_sequence {
                 return Ok(());
             }

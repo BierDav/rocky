@@ -1331,3 +1331,61 @@ async fn a_left_out_frame_already_replayed_here_needs_no_retired_key_to_finalize
         "tags records its seal bound at depth 1"
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_after_a_close_abandons_what_the_close_left_out_of_a_removed_author() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), (b, b_key), (c, c_key)] = a_peer_insert(&lineage, &dir).await;
+    receive(&lineage, (&b, &b_key), (&a, &a_key)).await;
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    super::super::generations::identity_insert(
+        &super::super::generations::session(&b).await,
+        "INSERT INTO tags(key,label) VALUES(?,?)",
+        vec![text("tag"), text("nobody has it")],
+    )
+    .await
+    .unwrap();
+    let edit = "UPDATE items SET title='removed' WHERE key='shared'";
+    super::super::generations::write(&b, edit).await;
+    for target in [(&a, &a_key), (&c, &c_key)] {
+        let mut frames = frames_by(&lineage, (&b, &b_key), target).await;
+        frames.retain(|frame| frame.scope().unwrap() == lineage.scope("items"));
+        let received = target.0.receive(only(frames)).await.unwrap();
+        assert_eq!(received, ReceiveStatus::Applied);
+    }
+    let edit = "UPDATE items SET title='on top' WHERE key='shared'";
+    super::super::generations::write(&c, edit).await;
+    receive(&lineage, (&c, &c_key), (&a, &a_key)).await;
+    let stage = super::staging::candidate(&lineage, &a).await;
+    a.stage_schema(stage.clone()).await.unwrap();
+    c.receive_tip_statements(&stage.statements).await.unwrap();
+    let revocations = super::super::compaction::revoked_signers::node_revocation(
+        &lineage,
+        &b_key,
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    for (replica, key) in [(&a, &a_key), (&c, &c_key)] {
+        switch_to(&lineage, replica, key, &stage).await;
+        finalizes_without_waiting(&lineage, replica).await;
+        replica.learn_revocations(&revocations).await.unwrap();
+    }
+
+    let tip = a.followed_tip().await;
+    let contents = a.seal_contents(lineage.domain, tip, false).await.unwrap();
+    let abandoned: Vec<_> = contents.abandoned.iter().map(|mark| mark.author).collect();
+    assert_eq!(abandoned, [writer_of(&b_key)]);
+    let seal = super::super::compaction::sign_contents(&lineage, tip, contents);
+    let next = seal.successor().unwrap().unwrap();
+    let statements = [
+        TipStatement::Seal(seal),
+        bookmark(&lineage, Some(tip), next),
+    ];
+    for replica in [&a, &c] {
+        replica.receive_tip_statements(&statements).await.unwrap();
+        finalizes_without_waiting(&lineage, replica).await;
+        let open = "SELECT COUNT(*) FROM secure_replayed WHERE sealed=0 AND dropped IS NULL";
+        assert_eq!(scalar(replica, open).await, 0, "the edit on top is final");
+    }
+}

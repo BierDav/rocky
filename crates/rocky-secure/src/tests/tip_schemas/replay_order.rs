@@ -1961,13 +1961,54 @@ enum BehindTheGap {
     ARecord,
 }
 
+async fn a_record_is_refused_as_divergent(
+    replica: &Replica,
+    record: EncryptedFrame,
+    accepted_by: &Replica,
+) {
+    let publisher = record.operation_ref().unwrap().header.public_key;
+    let publisher = publisher.as_bytes().to_vec();
+    let source = accepted_by
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    let accepted = "SELECT record FROM secure_outcomes WHERE publisher=?";
+    let accepted = source.conn.query(accepted, [publisher]).await.unwrap();
+    let accepted = crate::storage::collect_rows(accepted).await.unwrap();
+    drop(source);
+    let [SqlValue::Blob(accepted)] = accepted[0].as_slice() else {
+        panic!("{accepted:?}")
+    };
+    let mut another: rocky_core::replay::OutcomeRecord = crate::decode(accepted).unwrap();
+    another.dropped = match another.dropped {
+        Some(_) => None,
+        None => Some(rocky_core::replay::DropReason::Engine),
+    };
+    let another = vec![
+        SqlValue::Blob(another.transaction.to_vec()),
+        SqlValue::Blob(vec![9; 32]),
+        SqlValue::Integer(0),
+        SqlValue::Blob(crate::encode(&another).unwrap()),
+    ];
+    let run = async |statement: &str, values| {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        let values = crate::storage::bindings(values);
+        inner.conn.execute(statement, values).await.unwrap();
+    };
+    run("INSERT INTO secure_outcomes VALUES(?,?,?,?)", another).await;
+    let refused = replica.receive_all(vec![record]).await.remove(0).unwrap();
+    assert_eq!(refused, ReceiveStatus::Rejected);
+    let forget = "DELETE FROM secure_outcomes WHERE publisher=?";
+    run(forget, vec![SqlValue::Blob(vec![9; 32])]).await;
+}
+
 async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTheGap) {
-    let (sealer, phone, plain) = (0, 1, 2);
-    let devices = Devices::<3>::following_main().await;
+    let (sealer, phone, plain, late) = (0, 1, 2, 3);
+    let devices = Devices::<4>::following_main().await;
     let compared = [sealer, plain];
     let context = format!("{behind:?}");
     insert(&devices.replicas[sealer], "shared", "inserted").await;
-    for target in [phone, plain] {
+    for target in [phone, plain, late] {
         devices.send(sealer, target).await;
     }
     let tagged = "INSERT INTO tags(key,label) VALUES(?,?)";
@@ -1993,7 +2034,7 @@ async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTh
                 .await
                 .unwrap();
             sql.run("COMMIT", vec![]).await.unwrap();
-            for target in [phone, plain] {
+            for target in [phone, plain, late] {
                 devices.send(sealer, target).await;
             }
         }
@@ -2004,6 +2045,11 @@ async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTh
         for received in devices.replicas[target].receive_all(frames).await {
             assert_eq!(received.unwrap(), ReceiveStatus::Applied, "{context}");
         }
+    }
+    if behind == BehindTheGap::ARecord {
+        let record = frames_of_items(&devices, phone, late).await.remove(0);
+        let [refuses, accepts] = [late, plain].map(|device| &devices.replicas[device]);
+        a_record_is_refused_as_divergent(refuses, record, accepts).await;
     }
     let exchange = async || {
         devices.send(plain, sealer).await;
@@ -2042,7 +2088,15 @@ async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTh
         assert_eq!(shown().await, round, "{when}: the edits stay visible");
         assert!(unsealed_edits(&devices, sealer).await >= round, "{when}");
     }
-    revoke(&devices, phone, &compared).await;
+    revoke(&devices, phone, &[sealer, plain, late]).await;
+    if behind == BehindTheGap::ARecord {
+        for author in [sealer, plain] {
+            devices.send(author, late).await;
+        }
+        devices.finalize(late, &[]).await;
+        let when = format!("{context}, on a device that refused the record");
+        assert_same_order(&devices, &[sealer, plain, late], &when).await;
+    }
     write(&devices.replicas[plain], EDITED_BY_THE_PLAIN).await;
     exchange().await;
     let abandoned = seal().await;

@@ -865,6 +865,7 @@ fn later_seals_inherit_abandoned_writes() {
         (vec![mark(1, 3)], vec![mark(1, 3), mark(2, 5)]),
         (Vec::new(), vec![mark(1, 3), mark(2, 5)]),
         (vec![mark(1, 4)], vec![mark(1, 4), mark(2, 5)]),
+        (vec![mark(1, 2)], vec![mark(1, 4), mark(2, 5)]),
     ] {
         let seal = sign(tip, abandoned).unwrap();
         tip = seal.successor().unwrap().unwrap();

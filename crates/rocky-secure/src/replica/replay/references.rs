@@ -4,14 +4,18 @@ use super::*;
 pub(in crate::replica) struct SettledScopes {
     known: BTreeMap<ResourceScope, bool>,
     a_seal_covers_every_table: bool,
+    leaves_a_link_open: bool,
 }
 
 impl SettledScopes {
     pub(in crate::replica) fn where_a_seal_covers_every_table(covers: bool) -> Self {
         Self {
-            known: BTreeMap::new(),
             a_seal_covers_every_table: covers,
+            ..Self::default()
         }
+    }
+    pub(in crate::replica) fn leaves_a_link_open(&self) -> bool {
+        self.leaves_a_link_open
     }
 }
 
@@ -96,8 +100,14 @@ impl<A: RowApplication> Inner<A> {
             && !self.restoring(scope).await?
             && (settled.a_seal_covers_every_table
                 || Box::pin(self.readable_blockers(scope)).await?.is_empty());
+        settled.leaves_a_link_open |= !held_and_settled && self.settles_later(scope).await?;
         settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
+    }
+
+    async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {
+        let readable = self.proven_readable_scopes();
+        Ok(readable.is_none_or(|readable| readable.contains(&scope)) && self.holds(scope).await?)
     }
 
     fn parent_scope(

@@ -7,5 +7,6 @@ mod reads;
 mod regressions;
 mod relational;
 mod relational_tests;
+mod round_trips;
 mod schedule;
 mod tests;

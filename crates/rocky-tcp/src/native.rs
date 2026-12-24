@@ -228,22 +228,21 @@ pub(super) async fn admit(
         }
     };
     let admitted = inbox_for(&shared, &hello);
-    let accepted = rocky_platform::time::timeout(
-        TIMEOUT,
-        framing::write(
-            &mut stream,
-            &rocky_credentials::encode(&Accepted {
-                version: VERSION,
-                result: admitted.as_ref().map(|_| ()).map_err(Clone::clone),
-            })?,
-        ),
-    )
-    .await
-    .map_err(Failure::from)
-    .and_then(|written| written);
-    if let Err(error) = accepted {
-        close_refused(&shared, &mut stream).await;
-        return Err(error);
+    let accepted = opening::framed(&Accepted {
+        version: VERSION,
+        result: admitted.as_ref().map(|_| ()).map_err(Clone::clone),
+    })?;
+    let rides_with_the_first_answer = matches!(admitted, Ok(Admitted::Stream(_, Protocol::Link)));
+    let mut stream = Opening::accepted(Stream::new(stream), accepted);
+    if !rides_with_the_first_answer {
+        let told = rocky_platform::time::timeout(TIMEOUT, stream.flush())
+            .await
+            .map_err(Failure::from)
+            .and_then(|told| told.map_err(Failure::from));
+        if let Err(error) = told {
+            close_refused(&shared, &mut stream).await;
+            return Err(error);
+        }
     }
     let admitted = match admitted {
         Ok(admitted) => admitted,

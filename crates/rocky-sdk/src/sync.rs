@@ -12,8 +12,18 @@ const QUOTA: usize = MAX_SECURE_FRAME / 2;
 const SESSIONS: usize = 16;
 const PARALLEL: usize = rocky_secure::network::link::CHANNELS as usize - 3;
 
+pub(crate) struct Admission {
+    pub pass: u64,
+    pub comparison: rocky_secure::network::link::Comparison,
+    pub deliveries: bool,
+    pub held_changes: bool,
+    pub discovery_differs: bool,
+    pub revocations_before: Option<rocky_core::Commitment>,
+}
+
 pub(crate) struct Upstream<'a> {
     pub link: Handle,
+    pub just_admitted: Option<Admission>,
     pub observations: &'a crate::status::Observations,
     pub peer: PublicKey,
     pub refresh_control: bool,
@@ -233,9 +243,7 @@ pub(crate) async fn bootstrap(
             Some(session) => session,
             None => session(replica, upstream).await?,
         };
-        if upstream.refresh_control {
-            planning.sync_tip_graph(replica).await?;
-        }
+        refresh_tip_graph(replica, upstream, &mut planning).await?;
         if !planning.follows_same_tip(replica).await {
             return Ok::<_, Failure>(None);
         }
@@ -492,8 +500,13 @@ pub(crate) async fn session(
 ) -> Result<NativeSession, Failure> {
     let mut session = upstream.link.open().await?;
     if upstream.refresh_control && !upstream.control_started.replace(true) {
-        session.refresh_revocations(replica).await?;
-        if let Some(handler) = upstream.contacts {
+        let admission = upstream.just_admitted.as_ref();
+        if admission.is_none() {
+            session.refresh_revocations(replica).await?;
+        }
+        if let Some(handler) = upstream.contacts
+            && admission.is_none_or(|admission| admission.discovery_differs)
+        {
             crate::mesh::exchange(&mut session, handler).await?;
         }
     }
@@ -504,6 +517,24 @@ pub(crate) async fn session(
         return Err(Box::new(Learned));
     }
     Ok(session)
+}
+async fn refresh_tip_graph(
+    replica: &EncryptedReplica<TypedRows>,
+    upstream: &Upstream<'_>,
+    session: &mut NativeSession,
+) -> Result<(), Failure> {
+    if !upstream.refresh_control {
+        return Ok(());
+    }
+    match &upstream.just_admitted {
+        Some(admission) => {
+            session
+                .sync_tip_graph_since(replica, &admission.comparison)
+                .await?
+        }
+        None => session.sync_tip_graph(replica).await?,
+    }
+    Ok(())
 }
 async fn rows(
     replica: &EncryptedReplica<TypedRows>,
@@ -518,9 +549,7 @@ async fn rows(
         Some(session) => session,
         None => session(replica, upstream).await?,
     };
-    if upstream.refresh_control {
-        planning.sync_tip_graph(replica).await?;
-    }
+    refresh_tip_graph(replica, upstream, &mut planning).await?;
     if !planning
         .rebootstrap_scopes_at_seals(replica, scopes)
         .await?
@@ -532,7 +561,10 @@ async fn rows(
         return Ok(Remaining::SessionBudget);
     }
     let awaiting = awaiting_listed_checkpoint(replica, scopes).await?;
-    if !replica.tip_statements(None, 1).await?.is_empty() {
+    let admission = upstream.just_admitted.as_ref();
+    if admission.is_none_or(|admission| admission.held_changes)
+        && !replica.tip_statements(None, 1).await?.is_empty()
+    {
         let ordered: Vec<_> = replica
             .dependency_graph(scopes.to_vec(), |scope| *scope)
             .await?
@@ -544,7 +576,14 @@ async fn rows(
             return Ok(Remaining::SessionBudget);
         }
     }
-    let mut exchange = planning.changed_scopes(replica, scopes).await?;
+    let mut exchange = match admission {
+        Some(admission) => {
+            planning
+                .changed_scopes_since(replica, scopes, &admission.comparison)
+                .await?
+        }
+        None => planning.changed_scopes(replica, scopes).await?,
+    };
     for scope in scopes {
         if !exchange.refused.contains(scope)
             && !exchange.importing.contains(scope)
@@ -724,15 +763,21 @@ async fn rows_scope(
             ..Default::default()
         };
         for scope in &exchange.changed {
-            let mut pulled = session
-                .catch_up_with_state(replica, *scope, QUOTA, true)
-                .await?;
             let staging_left_by_crash_at_switch =
                 replica.rebootstrap_progress(*scope).await?.is_some();
+            let mut pulled = if staging_left_by_crash_at_switch {
+                session
+                    .catch_up_with_state(replica, *scope, QUOTA, true)
+                    .await?
+            } else {
+                session.trade(replica, *scope, QUOTA).await?
+            };
             pulled.behind |= staging_left_by_crash_at_switch;
             let mut moved = Moved {
                 pulled: pulled.frames,
                 bytes: pulled.bytes,
+                pushed: pulled.pushed.frames,
+                sent: pulled.pushed.bytes,
                 ..Moved::default()
             };
             if let Some(advice) = pulled.state.take() {
@@ -815,13 +860,15 @@ async fn rows_scope(
                 exhausted = true;
                 break;
             }
-            let pushed = session.push(replica, *scope, QUOTA).await?;
+            let pushed = session
+                .push_beyond(replica, *scope, pulled.peer.take(), QUOTA)
+                .await?;
             let peer_restores_from_checkpoint = pushed.behind;
             if peer_restores_from_checkpoint {
                 transfer.wait(&[*scope]);
             }
-            moved.pushed = pushed.frames;
-            moved.sent = pushed.bytes;
+            moved.pushed += pushed.frames;
+            moved.sent += pushed.bytes;
             transfer.add(*scope, moved);
             if pushed.exhausted {
                 exhausted = true;

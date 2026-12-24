@@ -2,9 +2,12 @@ use super::*;
 use rocky_secure::network::NativeSession;
 use tokio::sync::{mpsc, oneshot};
 
+const GREETING_WAITS_FOR_A_REQUEST: Duration = Duration::from_millis(50);
+
 pub(super) enum Incoming {
     Request(Box<NativeSession>),
     Signal(Frame),
+    Closed(CloseReason),
 }
 struct ChannelOwner(link::channels::Handle);
 impl Drop for ChannelOwner {
@@ -74,6 +77,7 @@ impl Io {
             tokio::pin!(cancelled);
             let exit = {
                 let send = async {
+                    let mut greeting_unsent = true;
                     loop {
                         tokio::select! {
                             biased;
@@ -91,9 +95,13 @@ impl Io {
                             frame = outgoing.recv() => {
                                 let Some(frame) = frame else { return Ok(()) };
                                 if expires <= now()? { return Err("link credentials expired".into()); }
-                                handle.write(&mut writer, frame, &outgoing).await?;
+                                handle.write(&mut writer, frame, &mut outgoing).await?;
+                            }
+                            _ = rocky_platform::time::sleep(GREETING_WAITS_FOR_A_REQUEST), if greeting_unsent => {
+                                writer.flush().await?;
                             }
                         }
+                        greeting_unsent = false;
                     }
                 };
                 tokio::pin!(send);
@@ -113,10 +121,17 @@ impl Io {
                         writer.finish().await
                     })
                     .await;
-                    Err("link cancelled".into())
+                    let _ = errors.send(Ok(Incoming::Closed(reason))).await;
+                    return;
                 }
             };
             if let Err(error) = result {
+                let reader_delivers_the_close_of_a_peer_that_hung_up = errors.closed();
+                let _ = rocky_platform::time::timeout(
+                    liveness::CLOSE,
+                    reader_delivers_the_close_of_a_peer_that_hung_up,
+                )
+                .await;
                 let _ = errors.send(Err(error)).await;
             }
         });

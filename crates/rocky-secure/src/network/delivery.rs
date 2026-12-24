@@ -160,7 +160,11 @@ impl NativeSession {
                 .await?;
         }
     }
-    pub async fn deliver(&mut self, port: &dyn Deliveries) -> Result<Delivered, Error> {
+    pub async fn deliver(
+        &mut self,
+        port: &dyn Deliveries,
+        peer_holds_some: bool,
+    ) -> Result<Delivered, Error> {
         let mut report = Delivered::default();
         let outgoing = port.outgoing(self.peer, &self.credentials).await?;
         for page in pages(outgoing.direct)? {
@@ -210,7 +214,8 @@ impl NativeSession {
             report.deposited += stored.len();
             port.deposited(self.peer, stored).await?;
         }
-        for _ in 0..MAX_ROUNDS {
+        let rounds = if peer_holds_some { MAX_ROUNDS } else { 0 };
+        for _ in 0..rounds {
             self.send(DeliveryMessage::Collect).await?;
             let DeliveryMessage::Collected {
                 deliveries: collected,
@@ -228,6 +233,9 @@ impl NativeSession {
             let forgotten: Vec<Commitment> = relayed.iter().map(DeliveryReceipt::digest).collect();
             port.acknowledged(self.peer, relayed).await?;
             let progress = !own.is_empty() || !forgotten.is_empty();
+            if !progress {
+                break;
+            }
             self.send(DeliveryMessage::Taken {
                 receipts: blobs(&own, DeliveryReceipt::to_bytes)?,
                 forgotten: forgotten.concat(),
@@ -235,7 +243,7 @@ impl NativeSession {
             .await?;
             self.acknowledged("delivery receipts were not acknowledged")
                 .await?;
-            if !more || !progress {
+            if !more {
                 break;
             }
         }

@@ -3,6 +3,15 @@ use crate::test_snapshot as snap;
 use rocky_credentials::Authority;
 use rocky_secure::network::link::Link;
 
+async fn greeted(
+    admitted: rocky_secure::network::link::Admitted,
+    replica: &EncryptedReplica<TypedRows>,
+) -> Result<Link, rocky_secure::Error> {
+    let (mut link, _) = admitted.ready(replica, &Default::default()).await?;
+    link.writer.flush().await?;
+    Ok(link)
+}
+
 #[tokio::test]
 async fn credentialed_strangers_over_the_link_budget_are_refused_and_a_configured_peer_syncs_after()
 -> Result<(), Failure> {
@@ -43,7 +52,11 @@ async fn credentialed_strangers_over_the_link_budget_are_refused_and_a_configure
                     Ok((node.clone(), chain.complete(&user, &node)?))
                 })
                 .collect::<Result<Vec<_>, Failure>>()?;
-            let config = a.settings.lock().await.open_config(&a.vault, &a.domain())?;
+            let mut config = a.settings.lock().await.config(&a.vault, &a.domain())?;
+            (config.node, config.credentials) = strangers.first().cloned().ok_or("no stranger")?;
+            config.keys.clear();
+            let config =
+                config.with_table_scopes(a.domain().scopes().map(|(_, scope)| scope).collect());
             let replica = EncryptedReplica::open(
                 root.path().join("strangers.sqlite"),
                 a.domain().app.clone(),
@@ -51,7 +64,9 @@ async fn credentialed_strangers_over_the_link_budget_are_refused_and_a_configure
             )
             .await?;
             let dialer = hub.connector("strangers").start(false, [7; 32]).await?;
-            let own = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let own = rocky_secure::PeerId::of(
+                PrivateKey::from_bytes(&a.vault.get("node")?).public_key(),
+            );
             let link = a.current().ok_or("link")?;
             let (served, refused) = (
                 link.served.load(Ordering::Relaxed),
@@ -60,10 +75,18 @@ async fn credentialed_strangers_over_the_link_budget_are_refused_and_a_configure
             let mut links = Vec::new();
             for (node, chain) in strangers {
                 let stream = dialer.connect("memory:a", Protocol::Link, None).await?;
-                let mut opened = Link::open(stream, &replica, node, chain, Some(own)).await?;
-                links.push(opened.ready(false).await.map(|_| opened));
+                let admitted = Link::open(stream, &replica, node, chain, Some(own)).await?;
+                links.push(greeted(admitted, &replica).await);
             }
-            assert_eq!(links.iter().filter(|link| link.is_ok()).count(), 32);
+            let refusals: Vec<_> = links
+                .iter()
+                .filter_map(|link| link.as_ref().err())
+                .collect();
+            assert_eq!(
+                refusals.len(),
+                32,
+                "only links over the budget are refused: {refusals:?}"
+            );
             for refused in links.iter().skip(32) {
                 let Err(rocky_secure::Error::Application(cause)) = refused else {
                     return Err("an over-budget link was not refused".into());
@@ -127,7 +150,9 @@ async fn a_transport_secret_identifies_a_route_never_authority() -> Result<(), F
             )
             .await?;
             let impostor = hub.connector("impostor").start(false, route_secret).await?;
-            let own = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
+            let own = rocky_secure::PeerId::of(
+                PrivateKey::from_bytes(&a.vault.get("node")?).public_key(),
+            );
             let stream = impostor.connect("memory:a", Protocol::Link, None).await?;
             let presented = match Link::open(
                 stream,
@@ -138,7 +163,7 @@ async fn a_transport_secret_identifies_a_route_never_authority() -> Result<(), F
             )
             .await
             {
-                Ok(mut opened) => opened.ready(false).await.map(|_| opened),
+                Ok(admitted) => greeted(admitted, &replica).await,
                 Err(error) => Err(error),
             };
             assert!(
@@ -146,9 +171,8 @@ async fn a_transport_secret_identifies_a_route_never_authority() -> Result<(), F
                 "b's transport secret with b's own chain signs as no member"
             );
             let stream = impostor.connect("memory:a", Protocol::Link, None).await?;
-            let mut admitted = Link::open(stream, &replica, node, chain, Some(own)).await?;
-            admitted.ready(false).await?;
-            drop(admitted);
+            let admitted = Link::open(stream, &replica, node, chain, Some(own)).await?;
+            drop(greeted(admitted, &replica).await?);
             impostor.close().await;
             b.detach().await;
             a.detach().await;

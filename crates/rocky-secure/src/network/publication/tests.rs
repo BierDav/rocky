@@ -90,7 +90,9 @@ async fn exchange(
     edit: impl FnOnce(&mut Vec<Message>),
 ) -> Result<PublicationReceipt, Error> {
     let (near, far) = revocations::hello((alice, a), (bob, b), f).await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = link::testing::greeted((near.unwrap(), a), (far.unwrap(), b))
+        .await
+        .unwrap();
     let handle = near.channels.handle.clone();
     let (peer, credentials, _) = handle.publication_peer();
     let mut plan = Plan::build(a, peer, credentials, cursors).await.unwrap();
@@ -305,7 +307,9 @@ async fn a_ready_bundle_notifies_before_finish_or_receipt() {
     .await
     .unwrap();
     let (near, far) = revocations::hello((&alice, &a), (&bob, &b), &f).await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = link::testing::greeted((near.unwrap(), &a), (far.unwrap(), &b))
+        .await
+        .unwrap();
     let handle = near.channels.handle.clone();
     let (peer, chain, _) = handle.publication_peer();
     let mut plan = Plan::build(&a, peer, chain, &cursors).await.unwrap();
@@ -411,7 +415,9 @@ async fn publication_rechecks_membership_after_an_earlier_page_commits() {
     .await
     .unwrap();
     let (near, far) = revocations::hello((&alice, &a), (&bob, &b), &f).await;
-    let (near, far) = (near.unwrap(), far.unwrap());
+    let (near, far) = link::testing::greeted((near.unwrap(), &a), (far.unwrap(), &b))
+        .await
+        .unwrap();
     let handle = near.channels.handle.clone();
     let (peer, chain, _) = handle.publication_peer();
     let mut plan = Plan::build(&a, peer, chain, &cursors).await.unwrap();

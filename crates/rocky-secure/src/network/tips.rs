@@ -6,6 +6,11 @@ mod diff;
 pub(super) use diff::GraphSnapshot;
 use diff::{graph_statements, ids_digest, range_ids};
 
+pub(super) fn graph_digest(graph: &GraphSnapshot) -> Result<Commitment, Error> {
+    let ids: Vec<_> = graph.iter().map(|(id, _)| *id).collect();
+    ids_digest(&ids)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum TipMessage {
     Digest(#[serde(with = "rocky_core::byte_arrays::one")] Commitment),
@@ -145,9 +150,8 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         initiator: bool,
     ) -> Result<(), Error> {
-        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
-        let ids: Vec<_> = graph.iter().map(|(id, _)| *id).collect();
-        let digest = ids_digest(&ids)?;
+        let graph = self.graph_snapshot(replica).await?;
+        let digest = graph_digest(&graph)?;
         let TipMessage::Digest(theirs) = self
             .swap_tips(initiator, TipMessage::Digest(digest))
             .await?
@@ -158,6 +162,22 @@ impl NativeSession {
             self.reconcile_graph(replica, Some(initiator), &graph)
                 .await?;
         }
+        let tip = self.swap_followed(replica, initiator).await?;
+        replica.admit_peer(self.peer, &self.credentials, tip).await
+    }
+
+    pub(super) async fn graph_snapshot<A: RowApplication>(
+        &self,
+        replica: &EncryptedReplica<A>,
+    ) -> Result<GraphSnapshot, Error> {
+        graph_statements(replica, &self.presented, &self.credentials).await
+    }
+
+    pub(super) async fn swap_followed<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        initiator: bool,
+    ) -> Result<rocky_core::TipId, Error> {
         let reply = if initiator {
             let ours = replica
                 .allowed_followed_tip(&self.presented, &self.credentials)
@@ -175,7 +195,7 @@ impl NativeSession {
         let TipMessage::Followed(tip) = reply else {
             return Err(denied("unexpected followed tip"));
         };
-        replica.admit_peer(self.peer, &self.credentials, tip).await
+        Ok(tip)
     }
 
     async fn served_graph<A: RowApplication>(

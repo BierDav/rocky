@@ -414,6 +414,14 @@ impl Settings {
         state.previous = state.previous.filter(|(_, until)| time < *until);
         Ok((state, topic))
     }
+    pub(crate) fn discovery_level(&self, vault: &Vault) -> Result<Option<Commitment>, Failure> {
+        let loaded = Discovery::load(vault)?;
+        if loaded.root.is_none() {
+            return Ok(None);
+        }
+        let (_, topic) = self.next_discovery(&loaded, now()?)?;
+        Ok(Some(commitment("rocky.discovery-level.v1", &topic)))
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn discovery_topics(
         &self,

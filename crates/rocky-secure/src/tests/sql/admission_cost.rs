@@ -171,6 +171,9 @@ async fn admission_acquisitions(shape: Shape) -> (usize, usize) {
         shared..shared + shape.dialer_only_statements,
     )
     .await;
+    for setup_leaves_nothing_to_flush in [&dialing, &accepting] {
+        setup_leaves_nothing_to_flush.flush().await.unwrap();
+    }
     let measured = [dialing.lock_measurements(), accepting.lock_measurements()];
     for measurements in &measured {
         measurements.start();

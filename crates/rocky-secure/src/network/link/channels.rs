@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, PoisonError},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -77,8 +77,8 @@ struct Admission {
     presented: CredentialChain,
     peer_chain: crate::wire::Chain,
     binding: Commitment,
-    proved: std::collections::BTreeSet<ResourceScope>,
-    offered: std::collections::BTreeSet<ResourceScope>,
+    proved: BTreeSet<ResourceScope>,
+    offered: BTreeSet<ResourceScope>,
     contact_key: Commitment,
 }
 struct Slot {
@@ -130,6 +130,8 @@ struct State {
     remote_reconcile: u64,
     flushed_reconcile: Option<u64>,
     slots: BTreeMap<(bool, u16), Slot>,
+    ended_before_the_link: BTreeMap<(bool, u16), u64>,
+    unsent_ends: BTreeSet<((bool, u16), u64)>,
     deferred: Vec<Frame>,
     #[cfg(any(test, feature = "qualification"))]
     session_bytes: Option<usize>,
@@ -140,16 +142,20 @@ struct State {
     )>,
 }
 impl State {
-    fn release(&mut self, key: (bool, u16)) -> bool {
+    fn ended_by_peer(&self, key: (bool, u16), generation: u64) -> bool {
+        match self.slots.get(&key) {
+            Some(slot) => slot.generation == generation && slot.ended,
+            None => self.ended_before_the_link.get(&key) == Some(&generation),
+        }
+    }
+    fn release(&mut self, key: (bool, u16)) {
         if self
             .slots
             .get(&key)
             .is_some_and(|slot| slot.closed && slot.ended && !slot.end_unwritten)
         {
             self.slots.remove(&key);
-            return true;
         }
-        false
     }
 }
 #[derive(Clone)]
@@ -482,6 +488,14 @@ impl Drop for Reconcile {
 }
 impl Handle {
     #[cfg(any(test, feature = "qualification"))]
+    pub fn is_idle(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .is_empty()
+    }
+    #[cfg(any(test, feature = "qualification"))]
     pub fn traffic(&self) -> Traffic {
         self.state
             .lock()
@@ -512,6 +526,9 @@ impl Handle {
             slot.receive.take();
             slot.bytes.clear();
         }
+        if !state.closed {
+            state.unsent_ends.insert((key, generation));
+        }
         self.queue_locked(
             &mut state,
             Frame {
@@ -522,9 +539,9 @@ impl Handle {
             },
         );
     }
-    fn writing(&self, frame: &Frame) {
+    fn writing(&self, frame: &Frame) -> Option<((bool, u16), u64)> {
         let Message::Channel(Packet::End { generation }) = frame.message else {
-            return;
+            return None;
         };
         let key = (frame.direction, frame.channel);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -534,33 +551,50 @@ impl Handle {
             .filter(|slot| slot.generation == generation)
         {
             slot.end_unwritten = false;
-            if state.release(key) {
-                self.events.send_replace(());
-            }
+            state.release(key);
         }
+        Some((key, generation))
+    }
+    fn sent(&self, ends: &[((bool, u16), u64)]) {
+        if ends.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for end in ends {
+            state.unsent_ends.remove(end);
+        }
+        self.events.send_replace(());
     }
     pub async fn write(
         &self,
         writer: &mut Writer,
         frame: Frame,
-        outgoing: &mpsc::Receiver<Frame>,
+        outgoing: &mut mpsc::Receiver<Frame>,
     ) -> Result<(), Error> {
-        self.write_one(writer, frame).await?;
-        for frame in self.take_deferred(outgoing) {
-            self.write_one(writer, frame).await?;
-        }
-        Ok(())
-    }
-    async fn write_one(&self, writer: &mut Writer, frame: Frame) -> Result<(), Error> {
-        let finished = match frame.message {
-            Message::Reconcile {
+        let mut finished = None;
+        let mut ends = Vec::new();
+        let mut batch = std::collections::VecDeque::from([frame]);
+        let mut written = 0;
+        while let Some(frame) = batch.pop_front() {
+            if let Message::Reconcile {
                 generation,
                 started: false,
-            } => Some(generation),
-            _ => None,
-        };
-        self.writing(&frame);
-        writer.send(frame).await?;
+            } = frame.message
+            {
+                finished = Some(generation);
+            }
+            ends.extend(self.writing(&frame));
+            written += writer.write(frame).await?;
+            if !batch.is_empty() {
+                continue;
+            }
+            batch.extend(self.take_deferred(outgoing));
+            if batch.is_empty() && written < FRAGMENT {
+                batch.extend(outgoing.try_recv());
+            }
+        }
+        writer.flush().await?;
+        self.sent(&ends);
         if let Some(generation) = finished {
             self.flushed_reconcile(generation);
         }
@@ -639,7 +673,14 @@ impl Handle {
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
-        state.slots.clear();
+        state.unsent_ends.clear();
+        let slots = std::mem::take(&mut state.slots);
+        state.ended_before_the_link.extend(
+            slots
+                .into_iter()
+                .filter(|(_, slot)| slot.ended)
+                .map(|(key, slot)| (key, slot.generation)),
+        );
         state.reconciling.clear();
         self.events.send_replace(());
     }
@@ -720,11 +761,7 @@ impl Handle {
 
     pub(crate) fn publication_peer(
         &self,
-    ) -> (
-        PublicKey,
-        &CredentialChain,
-        &std::collections::BTreeSet<ResourceScope>,
-    ) {
+    ) -> (PublicKey, &CredentialChain, &BTreeSet<ResourceScope>) {
         (
             self.admission.peer,
             &self.admission.credentials,
@@ -847,6 +884,8 @@ impl Handle {
             tip_graph: None,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
+            #[cfg(test)]
+            settled_bytes: 0,
             contact_requests: 0,
             contact_handed: 0,
             contact_received: 0,
@@ -856,6 +895,7 @@ impl Handle {
             remaining: MAX_SECURE_BYTES,
             span: crate::network::trace::session(key.1),
             request: None,
+            pipelined: Default::default(),
             serving: false,
         })
     }
@@ -1068,7 +1108,16 @@ impl Io {
     pub async fn close(&mut self) -> Result<(), Error> {
         if !self.closed {
             if self.handle.is_closed() {
-                return Err(ended(LinkEnded::Link));
+                let ended_by_peer = self
+                    .handle
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .ended_by_peer(self.key, self.generation);
+                return match ended_by_peer {
+                    true => Ok(()),
+                    false => Err(ended(LinkEnded::Link)),
+                };
             }
             self.retire();
             #[cfg(test)]
@@ -1078,14 +1127,20 @@ impl Io {
         timeout(TIMEOUT, async {
             loop {
                 events.borrow_and_update();
-                let pending = self
-                    .handle
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .slots
-                    .get(&self.key)
-                    .is_some_and(|slot| slot.generation == self.generation);
+                let pending = {
+                    let state = self
+                        .handle
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let end_unsent = state.unsent_ends.contains(&(self.key, self.generation));
+                    let peer_still_records_the_publication = self.publication.is_some()
+                        && state
+                            .slots
+                            .get(&self.key)
+                            .is_some_and(|slot| slot.generation == self.generation);
+                    end_unsent || peer_still_records_the_publication
+                };
                 if !pending {
                     return Ok(());
                 }
@@ -1354,9 +1409,11 @@ pub(crate) mod tests {
             written.push(frame);
         }
         written.extend(channels.handle.take_deferred(&channels.outgoing));
-        for frame in &written {
-            channels.handle.writing(frame);
-        }
+        let ends: Vec<_> = written
+            .iter()
+            .filter_map(|frame| channels.handle.writing(frame))
+            .collect();
+        channels.handle.sent(&ends);
         written
     }
     fn ends(frames: &[Frame]) -> Vec<(bool, u16, u64)> {
@@ -1455,6 +1512,76 @@ pub(crate) mod tests {
         assert!(
             reopened.unwrap().is_some(),
             "the slot is closed before the peer can read its End, so the peer's next Open on that channel is not a quota violation"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn only_a_publication_waits_for_the_peer_to_end_its_side_too() {
+        for publication in [false, true] {
+            let mut channels = channels();
+            let mut session = match publication {
+                true => channels.handle.open_publication(8).await.unwrap(),
+                false => channels.handle.open().await.unwrap(),
+            };
+            let SessionIo::Channel(io) = &mut session.stream else {
+                panic!("channel");
+            };
+            let closing = io.close();
+            tokio::pin!(closing);
+            assert!(futures_now(&mut closing).is_none(), "our own end is unsent");
+            assert_eq!(ends(&drain(&mut channels)), [(false, 2, 0)]);
+            let closed_without_the_peer = futures_now(&mut closing).is_some();
+            assert_eq!(
+                closed_without_the_peer, !publication,
+                "a publisher starts its next pass only once the peer recorded this one"
+            );
+            if publication {
+                channels
+                    .accept(Frame {
+                        channel: 2,
+                        through: Vec::new(),
+                        direction: false,
+                        message: Message::Channel(Packet::End { generation: 0 }),
+                    })
+                    .unwrap();
+                closing.await.unwrap();
+            }
+        }
+    }
+
+    fn futures_now<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::Pin::new(future).poll(&mut cx) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    async fn closed_after_the_link(peer_ended_first: bool) -> Result<(), Error> {
+        let channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        if peer_ended_first {
+            channels
+                .accept(frame(2, Packet::End { generation: 0 }))
+                .unwrap();
+        }
+        channels.handle.close();
+        let SessionIo::Channel(io) = &mut session.stream else {
+            panic!("channel");
+        };
+        assert!(io.receive().await.is_err());
+        io.close().await
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn a_session_its_peer_ended_closes_cleanly_even_after_the_link_is_gone() {
+        assert!(closed_after_the_link(true).await.is_ok());
+        assert!(
+            closed_after_the_link(false).await.is_err(),
+            "a link that breaks inside a session is a failure"
         );
     }
 
@@ -1769,7 +1896,8 @@ pub(crate) mod tests {
         let (outgoing, handle) = (&mut channels.outgoing, &channels.handle);
         let (closed, written) = tokio::join!(session.close(), async {
             let frame = outgoing.recv().await.unwrap();
-            handle.writing(&frame);
+            let end = handle.writing(&frame).unwrap();
+            handle.sent(&[end]);
             frame
         });
         closed.unwrap();

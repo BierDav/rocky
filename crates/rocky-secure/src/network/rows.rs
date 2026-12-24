@@ -52,6 +52,8 @@ pub struct CatchUp {
     pub lag: u64,
     pub exhausted: bool,
     pub incomplete: usize,
+    pub peer: Option<ScopeFrontier>,
+    pub pushed: Pushed,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pushed {
@@ -59,6 +61,14 @@ pub struct Pushed {
     pub bytes: usize,
     pub behind: bool,
     pub exhausted: bool,
+}
+impl Pushed {
+    fn count(&mut self, page: &RangePage) {
+        self.frames += page.frames.len();
+        self.bytes = page.frames.iter().fold(self.bytes, |bytes, frame| {
+            bytes.saturating_add(frame.weight())
+        });
+    }
 }
 #[derive(Clone, Debug)]
 pub struct ScopeSync {
@@ -117,11 +127,41 @@ impl NativeSession {
         quota: usize,
         take_state: bool,
     ) -> Result<CatchUp, Error> {
+        self.pull(replica, scope, quota, (take_state, None)).await
+    }
+
+    pub async fn trade<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        quota: usize,
+    ) -> Result<CatchUp, Error> {
+        self.ensure_holding(replica, &[scope]).await?;
+        let lacked = match replica.recorded_frontier(self.peer, scope).await? {
+            Some(recorded) => Some(
+                replica
+                    .range_page(self.peer, &self.credentials, &recorded, None, quota)
+                    .await?,
+            )
+            .filter(|page| !(page.behind || page.is_empty())),
+            None => None,
+        };
+        self.pull(replica, scope, quota, (true, lacked)).await
+    }
+
+    async fn pull<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        quota: usize,
+        (take_state, mut lacked): (bool, Option<RangePage>),
+    ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
         let mut report = CatchUp::default();
         let mut after = None;
-        let mut last_reported_held = None;
+        let mut applied = None;
+        let mut reported = None;
         let mut asked = false;
         loop {
             if !asked && self.budget_low(quota) {
@@ -129,10 +169,11 @@ impl NativeSession {
                 return Ok(report);
             }
             if !asked {
-                let frontier = match last_reported_held.take() {
+                let frontier = match applied.take() {
                     Some(frontier) => frontier,
                     None => replica.frontier(scope).await?,
                 };
+                reported = Some(frontier.clone());
                 self.send(RowMessage::Range {
                     frontier,
                     after,
@@ -140,13 +181,30 @@ impl NativeSession {
                 })
                 .await?;
             }
-            let RowMessage::RangeFrames { page } = self.reply::<RowMessage>().await? else {
+            let frontier_after_early_push;
+            let page = match lacked.take() {
+                Some(lacked) => {
+                    self.pipeline();
+                    report.pushed.count(&lacked);
+                    self.send_push(lacked).await?;
+                    let page = self.reply::<RowMessage>().await;
+                    let taken = self.receive_pushed(replica, scope).await;
+                    let page = page?;
+                    frontier_after_early_push = Some(taken?);
+                    page
+                }
+                None => {
+                    frontier_after_early_push = None;
+                    self.reply::<RowMessage>().await?
+                }
+            };
+            let RowMessage::RangeFrames { page } = page else {
                 return Err(denied("unexpected range response"));
             };
             if page.scope != scope
                 || page.frames.len() + page.voids.len() > MAX_SECURE_PAGE
                 || page.frontier.scope != scope
-                || (page.behind && !(page.frames.is_empty() && page.voids.is_empty()))
+                || (page.behind && !page.is_empty())
             {
                 return Err(denied("range page outside request"));
             }
@@ -162,13 +220,18 @@ impl NativeSession {
                 return Err(denied("native page quota"));
             }
             report.pages += 1;
+            let known_newer = frontier_after_early_push.is_some();
+            report.peer = frontier_after_early_push;
             if page.behind {
                 report.behind = true;
                 return Ok(report);
             }
-            replica
-                .acknowledge_frontier(self.peer, &self.credentials, &page.frontier)
-                .await?;
+            if !known_newer {
+                replica
+                    .acknowledge_frontier(self.peer, &self.credentials, &page.frontier)
+                    .await?;
+                report.peer = Some(page.frontier.clone());
+            }
             if take_state && let Some(state) = page.state {
                 self.complete_frames(page.frames)?;
                 report.state = Some(state);
@@ -199,10 +262,10 @@ impl NativeSession {
                 span.clone(),
             )
             .await;
-            let mut applied = 0u64;
+            let mut received = 0u64;
             for status in statuses {
                 match status {
-                    Ok(ReceiveStatus::Applied) => applied += 1,
+                    Ok(ReceiveStatus::Applied) => received += 1,
                     Ok(_) => {}
                     Err(error) => {
                         span.record("outcome", error.category());
@@ -210,16 +273,18 @@ impl NativeSession {
                     }
                 }
             }
-            span.record("applied", applied);
+            span.record("applied", received);
             span.record("outcome", "ok");
             let frontier = replica.frontier(scope).await?;
             report.lag = frontier.lag_behind(&page.frontier);
-            last_reported_held = Some(frontier.clone());
-            if !asked {
-                self.send(RowMessage::Held { frontier }).await?;
-                self.acknowledged("unexpected acknowledgment response")
-                    .await?;
+            if !asked && reported.as_ref() != Some(&frontier) {
+                self.tell(RowMessage::Held {
+                    frontier: frontier.clone(),
+                })
+                .await?;
+                reported = Some(frontier.clone());
             }
+            applied = Some(frontier);
             after = page.next;
             if after.is_none() {
                 replica.restored(scope).await?;
@@ -251,7 +316,21 @@ impl NativeSession {
         scope: ResourceScope,
         quota: usize,
     ) -> Result<Pushed, Error> {
-        let mut frontier = self.peer_frontier(replica, scope).await?;
+        self.push_beyond(replica, scope, None, quota).await
+    }
+    pub async fn push_beyond<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        known: Option<ScopeFrontier>,
+        quota: usize,
+    ) -> Result<Pushed, Error> {
+        let mut possibly_outdated = known.is_some();
+        let mut frontier = match known {
+            Some(known) if known.scope == scope => known,
+            Some(_) => return Err(denied("frontier outside request")),
+            None => self.peer_frontier(replica, scope).await?,
+        };
         let mut after = None;
         let mut pushed = Pushed::default();
         loop {
@@ -259,43 +338,54 @@ impl NativeSession {
                 pushed.exhausted = true;
                 return Ok(pushed);
             }
-            let mut page = replica
+            let page = replica
                 .range_page(self.peer, &self.credentials, &frontier, after, quota)
                 .await?;
+            if page.behind && std::mem::take(&mut possibly_outdated) {
+                frontier = self.peer_frontier(replica, scope).await?;
+                continue;
+            }
             if page.behind {
                 pushed.behind = true;
                 return Ok(pushed);
             }
-            if page.frames.is_empty() && page.voids.is_empty() {
+            if page.is_empty() {
                 return Ok(pushed);
             }
-            pushed.frames += page.frames.len();
-            pushed.bytes = page.frames.iter().fold(pushed.bytes, |bytes, frame| {
-                bytes.saturating_add(frame.weight())
-            });
-            self.carry_chains(&mut page.frames).await?;
-            self.send(RowMessage::Push {
-                scope,
-                frames: page.frames,
-                voids: page.voids,
-            })
-            .await?;
-            let RowMessage::Frontier { frontier: theirs } = self.reply::<RowMessage>().await?
-            else {
-                return Err(denied("unexpected push response"));
-            };
-            if theirs.scope != scope {
-                return Err(denied("frontier outside request"));
-            }
-            replica
-                .acknowledge_frontier(self.peer, &self.credentials, &theirs)
-                .await?;
-            frontier = theirs;
+            pushed.count(&page);
             after = page.next;
+            self.send_push(page).await?;
+            frontier = self.receive_pushed(replica, scope).await?;
+            possibly_outdated = false;
             if after.is_none() {
                 return Ok(pushed);
             }
         }
+    }
+    async fn send_push(&mut self, mut page: RangePage) -> Result<(), Error> {
+        self.carry_chains(&mut page.frames).await?;
+        self.send(RowMessage::Push {
+            scope: page.scope,
+            frames: page.frames,
+            voids: page.voids,
+        })
+        .await
+    }
+    async fn receive_pushed<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+    ) -> Result<ScopeFrontier, Error> {
+        let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
+            return Err(denied("unexpected push response"));
+        };
+        if frontier.scope != scope {
+            return Err(denied("frontier outside request"));
+        }
+        replica
+            .acknowledge_frontier(self.peer, &self.credentials, &frontier)
+            .await?;
+        Ok(frontier)
     }
     pub async fn peer_frontier<A: RowApplication>(
         &mut self,
@@ -370,8 +460,7 @@ impl NativeSession {
             RowMessage::Held { frontier } => {
                 replica
                     .acknowledge_frontier(self.peer, &self.credentials, &frontier)
-                    .await?;
-                self.send(Message::Acknowledged).await
+                    .await
             }
             RowMessage::FrontierQuery { scope } => {
                 replica

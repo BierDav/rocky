@@ -2887,7 +2887,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.publish_revision().await?;
         }
         drop(inner);
-        self.state_owed_outcomes(credential_time).await?;
+        match self.state_owed_outcomes(credential_time).await {
+            Err(error) if progress.finalized == 0 => return Err(error),
+            Err(error) => tracing::warn!(%error, "the next pass states the owed outcomes"),
+            Ok(()) => {}
+        }
         Ok(progress.finalized)
     }
     pub async fn needs_base_at(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {

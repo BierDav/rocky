@@ -506,8 +506,13 @@ pub(crate) async fn session(
     let mut session = upstream.link.open().await?;
     if upstream.refresh_control && !upstream.control_started.replace(true) {
         let admission = upstream.just_admitted.as_ref();
-        if admission.is_none() {
-            session.refresh_revocations(replica).await?;
+        match admission {
+            Some(admission) => {
+                session
+                    .refresh_revocations_since(replica, &admission.comparison)
+                    .await?
+            }
+            None => session.refresh_revocations(replica).await?,
         }
         if let Some(handler) = upstream.contacts
             && admission.is_none_or(|admission| admission.discovery_differs)

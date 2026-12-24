@@ -299,7 +299,6 @@ impl Link {
         };
         let handle = channels.handle.clone();
         let send = async {
-            writer.flush().await?;
             while let Some(frame) = outgoing.recv().await {
                 handle.write(&mut writer, frame, &mut outgoing).await?;
             }
@@ -757,20 +756,22 @@ pub(crate) mod testing {
     ) -> Result<(Link, Link), Error> {
         let greeting = Greeting::default();
         let (near, far) = tokio::join!(
-            async {
-                let (mut near, _) = dialed.ready(client, &greeting).await?;
-                near.writer.flush().await?;
-                Ok::<_, Error>(near)
-            },
+            dialed.ready(client, &greeting),
             accepted.ready(server, &greeting)
         );
-        Ok((near?, far?.0))
+        Ok((near?.0, far?.0))
     }
     pub(crate) async fn requests<A: RowApplication, B: RowApplication>(
         dialed: (Admitted, &EncryptedReplica<A>),
         accepted: (Admitted, &EncryptedReplica<B>),
     ) -> Result<(NativeSession, NativeSession), Error> {
         let (dialed, accepted) = greeted(dialed, accepted).await?;
+        opened(dialed, accepted).await
+    }
+    pub(crate) async fn opened(
+        dialed: Link,
+        accepted: Link,
+    ) -> Result<(NativeSession, NativeSession), Error> {
         let handle = dialed.channels.handle.clone();
         let (served, mut incoming) = tokio::sync::mpsc::channel(4);
         rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));

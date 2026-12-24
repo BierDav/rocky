@@ -1457,6 +1457,18 @@ async fn native_sessions_exchange_original_held_frames_across_followed_tips() {
         .0;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].to_bytes().unwrap(), original.to_bytes().unwrap());
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let (dialed, _) = crate::network::link::testing::links(
+        near,
+        far,
+        (&b, b_key.clone(), f.credentials(&b_key, f.full())),
+        (&a, a_key.clone(), f.credentials(&a_key, f.full())),
+    )
+    .await;
+    assert!(
+        dialed.unwrap().holds_back_changes(&b).await.unwrap(),
+        "peers on different tips prove no scopes, so they must always compare held changes"
+    );
     a.inner
         .lock(crate::replica::Class::Background)
         .await

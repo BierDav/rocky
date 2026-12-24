@@ -460,3 +460,41 @@ async fn a_peer_revoked_during_the_digest_exchange_receives_no_tip_differences()
     }
     assert!(accepted.is_err());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_revocation_learned_after_the_handshake_still_reaches_the_peer() {
+    let wide = Wide::new(2);
+    let dir = Scratch::new().await;
+    let (dialer, acceptor) = (PrivateKey::new(), PrivateKey::new());
+    let (dialing, dialer_chain) = wide.open(&dir.path().join("dialer.db"), &dialer).await;
+    let (accepting, acceptor_chain) = wide.open(&dir.path().join("acceptor.db"), &acceptor).await;
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let (dialed, accepted) = testing::links(
+        near,
+        far,
+        (&dialing, dialer, dialer_chain),
+        (&accepting, acceptor, acceptor_chain),
+    )
+    .await;
+    let links = testing::greeted((dialed.unwrap(), &dialing), (accepted.unwrap(), &accepting));
+    let (near, far) = links.await.unwrap();
+    let comparison = near.comparison.clone();
+    let (mut client, mut server) = testing::opened(near, far).await.unwrap();
+    dialing
+        .learn_revocations(&revoking(&wide, PrivateKey::new().public_key()))
+        .await
+        .unwrap();
+    let (served, ()) = tokio::join!(server.serve_to_end(&accepting), async {
+        client
+            .refresh_revocations_since(&dialing, &comparison)
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+    });
+    served.unwrap();
+    let time = now().unwrap();
+    assert_eq!(
+        accepting.revocations().await.exchange_digest(time).unwrap(),
+        dialing.revocations().await.exchange_digest(time).unwrap()
+    );
+}

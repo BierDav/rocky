@@ -2,8 +2,6 @@ use super::*;
 use rocky_secure::network::NativeSession;
 use tokio::sync::{mpsc, oneshot};
 
-const GREETING_WAITS_FOR_A_REQUEST: Duration = Duration::from_millis(50);
-
 pub(super) enum Incoming {
     Request(Box<NativeSession>),
     Signal(Frame),
@@ -77,7 +75,6 @@ impl Io {
             tokio::pin!(cancelled);
             let exit = {
                 let send = async {
-                    let mut greeting_unsent = true;
                     loop {
                         tokio::select! {
                             biased;
@@ -97,11 +94,7 @@ impl Io {
                                 if expires <= now()? { return Err("link credentials expired".into()); }
                                 handle.write(&mut writer, frame, &mut outgoing).await?;
                             }
-                            _ = rocky_platform::time::sleep(GREETING_WAITS_FOR_A_REQUEST), if greeting_unsent => {
-                                writer.flush().await?;
-                            }
                         }
-                        greeting_unsent = false;
                     }
                 };
                 tokio::pin!(send);

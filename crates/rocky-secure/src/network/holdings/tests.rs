@@ -597,6 +597,92 @@ async fn frontier_acknowledgments_require_proved_custody() {
     );
 }
 
+async fn first_graph_sync_asks_the_peer(client: &Replica, server: &Replica) -> bool {
+    let end = async |replica: &Replica| {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        (inner.config.node.clone(), inner.config.credentials.clone())
+    };
+    let ((client_key, client_chain), (server_key, server_chain)) =
+        (end(client).await, end(server).await);
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let (dialed, accepted) = link::testing::links(
+        near,
+        far,
+        (client, client_key, client_chain),
+        (server, server_key, server_chain),
+    )
+    .await;
+    let (near, far) =
+        link::testing::greeted((dialed.unwrap(), client), (accepted.unwrap(), server))
+            .await
+            .unwrap();
+    let comparison = near.comparison.clone();
+    let (mut c, mut s) = link::testing::opened(near, far).await.unwrap();
+    let before = c.sent;
+    let (served, asked) = tokio::join!(s.serve_to_end(server), async {
+        c.sync_tip_graph_since(client, &comparison).await.unwrap();
+        let asked = c.sent > before;
+        c.close().await.unwrap();
+        asked
+    });
+    served.unwrap();
+    asked
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn only_graphs_that_were_equal_at_the_handshake_are_not_compared_again() {
+    let root = rocky_platform::fs::Scratch::new().await;
+    let f = Fixture::new(1);
+    let client = open(&f, root.path(), "client.db", &[Right::Read]).await;
+    let server = open(&f, root.path(), "server.db", &[Right::Read]).await;
+    let _they_learn_each_others_certificates =
+        first_graph_sync_asks_the_peer(&client, &server).await;
+    let known_to_one = rocky_credentials::BookmarkMoveStatement {
+        format: rocky_credentials::BOOKMARK_MOVE_FORMAT,
+        scope: f.domain,
+        name: "new".into(),
+        from: None,
+        to: Some(client.followed_tip().await),
+    };
+    let known_to_one =
+        rocky_credentials::SignedBookmarkMove::sign(known_to_one, &f.publisher).unwrap();
+    client
+        .receive_tip_statements(&[TipStatement::Bookmark(known_to_one)])
+        .await
+        .unwrap();
+    assert!(
+        first_graph_sync_asks_the_peer(&client, &server).await,
+        "a statement stored while the handshake reconciled the graphs would be taken for a shared one"
+    );
+    assert!(!first_graph_sync_asks_the_peer(&client, &server).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_link_records_what_the_peer_holds_however_many_partitions_are_level() {
+    let root = rocky_platform::fs::Scratch::new().await;
+    let f = Fixture::new(1);
+    let rights = [Right::Read, Right::Insert];
+    let writer = open(&f, root.path(), "writer.db", &rights).await;
+    let reader = open(&f, root.path(), "reader.db", &[Right::Read]).await;
+    for partition in 0..=link::SIGNAL_SCOPES as i64 {
+        for replica in [&writer, &reader] {
+            f.keys(replica, partition, &["customers"]).await;
+        }
+    }
+    for frame in f.insert(&writer, 1, &["customers"], [1; 32]).await {
+        reader.receive(frame).await.unwrap();
+    }
+    let (reading, writing) = pair(&reader, &writer).await;
+    let scope = f.scope("customers", 1);
+    for (replica, peer) in [(&reader, reading.peer), (&writer, writing.peer)] {
+        assert_eq!(
+            replica.recorded_frontier(peer, scope).await.unwrap(),
+            Some(replica.frontier(scope).await.unwrap()),
+            "a restored device may write again only once a peer's state is recorded"
+        );
+    }
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn checkpoint_planning_recovers_all_offers_from_an_oversized_batch() {
     use crate::replica::{CoveredMark, LogPosition};

@@ -4,7 +4,7 @@ use crate::network::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::network) struct Opening {
     #[serde(with = "rocky_core::byte_arrays::one")]
@@ -59,16 +59,16 @@ pub struct Greeting {
 pub struct Comparison {
     pub level: BTreeMap<ResourceScope, ScopeFrontier>,
     pub differing: BTreeSet<ResourceScope>,
-    graph: Option<GraphState>,
+    agreed: Option<Opening>,
 }
 impl Comparison {
     fn of(
         ours: &BTreeMap<ResourceScope, ScopeState>,
         theirs: &BTreeMap<ResourceScope, StateSummary>,
-        graph: GraphState,
+        agreed: Option<Opening>,
     ) -> Self {
         let mut comparison = Self {
-            graph: Some(graph),
+            agreed,
             ..Self::default()
         };
         for (scope, theirs) in theirs {
@@ -110,7 +110,7 @@ pub struct Admitted {
     pub(crate) statements_sent: usize,
     session: NativeSession,
     awaited: Awaited,
-    graph: GraphState,
+    agreed: Option<Opening>,
     expires: u64,
 }
 impl Admitted {
@@ -125,7 +125,7 @@ impl Admitted {
         if replica.tip_statements(None, 1).await?.is_empty() {
             return Ok(false);
         }
-        if self.held.len() > SIGNAL_SCOPES {
+        if self.held.len() > SIGNAL_SCOPES || !self.session.follows_same_tip(replica).await {
             return Ok(true);
         }
         replica.holds_back_changes(&self.held).await
@@ -160,9 +160,11 @@ impl Admitted {
         };
         let result = tracing::Instrument::instrument(
             async {
-                timeout(limit, self.greet(replica, greeting))
+                let ready = timeout(limit, self.greet(greeting))
                     .await
-                    .map_err(|_| timed_out("link ready timeout"))?
+                    .map_err(|_| timed_out("link ready timeout"))??;
+                ready.0.record_level_scopes(replica).await?;
+                Ok(ready)
             },
             span.clone(),
         )
@@ -171,17 +173,13 @@ impl Admitted {
         result
     }
 
-    async fn greet<A: RowApplication>(
-        self,
-        replica: &EncryptedReplica<A>,
-        greeting: &Greeting,
-    ) -> Result<(Link, Greeting), Error> {
+    async fn greet(self, greeting: &Greeting) -> Result<(Link, Greeting), Error> {
         let Self {
             mut session,
             awaited,
             local_states,
             held,
-            graph,
+            agreed,
             expires,
             clock_offset,
             ..
@@ -197,16 +195,7 @@ impl Admitted {
         };
         let greeting = session.receive_greeting().await?;
         sent?;
-        let comparison = Comparison::of(&local_states, &states, graph);
-        let level: Vec<_> = comparison.level.values().cloned().collect();
-        if !level.is_empty() && level.len() <= SIGNAL_SCOPES {
-            replica
-                .inner
-                .lock(crate::replica::Class::Background)
-                .await
-                .record_frontiers(session.peer, &session.credentials, &level)
-                .await?;
-        }
+        let comparison = Comparison::of(&local_states, &states, agreed);
         let channels = channels::Channels::new(&session, direction);
         let SessionIo::Native(stream) = session.stream else {
             return Err(denied("link handshake requires a transport"));
@@ -245,6 +234,22 @@ impl Admitted {
 }
 
 impl Link {
+    async fn record_level_scopes<A: RowApplication>(
+        &self,
+        replica: &EncryptedReplica<A>,
+    ) -> Result<(), Error> {
+        let level: Vec<_> = self.comparison.level.values().cloned().collect();
+        for batch in level.chunks(SIGNAL_SCOPES) {
+            replica
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await
+                .record_frontiers(self.peer, &self.credentials, batch)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn admit<A: RowApplication>(
         stream: impl SessionStream + 'static,
         replica: &EncryptedReplica<A>,
@@ -276,7 +281,7 @@ impl Link {
             true => session.flush().await,
             false => Ok(()),
         };
-        let (awaited, local_states, graph) = admitted?;
+        let (awaited, local_states, agreed) = admitted?;
         told?;
         Ok(Admitted {
             peer: session.peer,
@@ -290,7 +295,7 @@ impl Link {
             expires: expires.min(session.credentials.expires()),
             session,
             awaited,
-            graph,
+            agreed,
         })
     }
 }
@@ -301,7 +306,7 @@ impl NativeSession {
     async fn open_admission<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-    ) -> Result<(Awaited, LocalStates, GraphState), Error> {
+    ) -> Result<(Awaited, LocalStates, Option<Opening>), Error> {
         let mut scopes = self.linked_scopes(replica).await?;
         let (mut ours, graph) = self.opening(replica).await?;
         ours.offers = ours.graph.is_some() && scopes.len() <= SIGNAL_SCOPES;
@@ -311,45 +316,46 @@ impl NativeSession {
             offered = self.send_offers(replica, &scopes, true).await?;
         }
         let theirs = self.receive_opening().await?;
-        let settled = self.settle(replica, true, (&ours, graph), &theirs).await?;
-        if !(ours.offers && ours.agrees_with(&theirs)) {
+        let agreed = self.settle(replica, true, (&ours, graph), &theirs).await?;
+        if !(ours.offers && agreed.is_some()) {
             scopes = self.linked_scopes(replica).await?;
             offered = self.send_offers(replica, &scopes, false).await?;
         }
         self.receive_accepted(&offered).await?;
-        let offers = self.receive_offers().await?;
+        let offers = self.receive_offers(true).await?;
         let states = self.receive_states().await?;
         self.serving = true;
         self.answer_offers(replica, offers).await?;
         let local_states = self.send_states(replica).await?;
-        Ok((Awaited::Greeting(states), local_states, settled))
+        Ok((Awaited::Greeting(states), local_states, agreed))
     }
 
     async fn answer_admission<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-    ) -> Result<(Awaited, LocalStates, GraphState), Error> {
+    ) -> Result<(Awaited, LocalStates, Option<Opening>), Error> {
         self.serving = true;
         let theirs = self.receive_opening().await?;
-        let early = match theirs.offers {
-            true => Some(self.receive_offers().await?),
-            false => None,
-        };
         let (mut ours, graph) = self.opening(replica).await?;
         if ours.revocations != theirs.revocations {
             ours.graph = None;
         }
+        let answers_early_offers = ours.agrees_with(&theirs);
+        let early = match theirs.offers {
+            true => Some(self.receive_offers(answers_early_offers).await?),
+            false => None,
+        };
         self.send(SessionMessage::Opening(ours.clone())).await?;
-        let settled = self.settle(replica, false, (&ours, graph), &theirs).await?;
-        let offers = match early.filter(|_| ours.agrees_with(&theirs)) {
+        let agreed = self.settle(replica, false, (&ours, graph), &theirs).await?;
+        let offers = match early.filter(|_| answers_early_offers) {
             Some(offers) => offers,
-            None => self.receive_offers().await?,
+            None => self.receive_offers(true).await?,
         };
         self.answer_offers(replica, offers).await?;
         let scopes = self.linked_scopes(replica).await?;
         let offered = self.send_offers(replica, &scopes, false).await?;
         let local_states = self.send_states(replica).await?;
-        Ok((Awaited::States(offered), local_states, settled))
+        Ok((Awaited::States(offered), local_states, agreed))
     }
 
     async fn opening<A: RowApplication>(
@@ -400,7 +406,7 @@ impl NativeSession {
         initiator: bool,
         (ours, graph): (&Opening, Option<GraphSnapshot>),
         theirs: &Opening,
-    ) -> Result<GraphState, Error> {
+    ) -> Result<Option<Opening>, Error> {
         let equal_revocations = ours.revocations == theirs.revocations;
         if !equal_revocations {
             let presented = self.presented.clone();
@@ -436,9 +442,19 @@ impl NativeSession {
         {
             self.settled_bytes = MAX_SECURE_BYTES - self.remaining;
         }
-        match &ours.graph {
-            Some(settled) if ours.agrees_with(theirs) => Ok(settled.clone()),
-            _ => Ok(self.graph_state(replica).await?.0),
+        Ok(ours.agrees_with(theirs).then(|| ours.clone()))
+    }
+
+    pub async fn refresh_revocations_since<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        admission: &Comparison,
+    ) -> Result<(), Error> {
+        let held = replica.revocations().await;
+        let digest = held.exchange_digest(now()?).map_err(credential)?;
+        match &admission.agreed {
+            Some(agreed) if agreed.revocations == digest => Ok(()),
+            _ => self.refresh_revocations(replica).await,
         }
     }
 
@@ -447,8 +463,13 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         admission: &Comparison,
     ) -> Result<(), Error> {
-        if admission.graph.is_some()
-            && admission.graph == self.graph_state(replica).await.ok().map(|(state, _)| state)
+        let agreed = admission
+            .agreed
+            .as_ref()
+            .and_then(|agreed| agreed.graph.as_ref());
+        if let Some(agreed) = agreed
+            && let Ok((graph, _)) = self.graph_state(replica).await
+            && graph == *agreed
         {
             return Ok(());
         }
@@ -563,7 +584,7 @@ impl NativeSession {
         Ok(offered)
     }
 
-    async fn receive_offers(&mut self) -> Result<Vec<Offer>, Error> {
+    async fn receive_offers(&mut self, keep: bool) -> Result<Vec<Offer>, Error> {
         let mut offers = Vec::new();
         loop {
             match self.answered().await? {
@@ -572,11 +593,15 @@ impl NativeSession {
                     scopes,
                     proofs,
                     partitions,
-                }) => offers.push(Offer {
-                    scopes,
-                    proofs,
-                    partitions,
-                }),
+                }) => {
+                    if keep {
+                        offers.push(Offer {
+                            scopes,
+                            proofs,
+                            partitions,
+                        });
+                    }
+                }
                 _ => return Err(denied("link holding request")),
             }
         }

@@ -1,5 +1,7 @@
 use super::*;
 
+mod owed_outcomes;
+
 async fn insert_over_two_tables(replica: &Replica, key: &str) {
     let sql = session(replica).await;
     sql.run("BEGIN", vec![]).await.unwrap();
@@ -261,28 +263,6 @@ async fn a_full_history_still_states_what_a_seal_decided() {
     devices.at(full).finalize_path(domain).await.unwrap();
     let stated = "SELECT count(*) FROM secure_seal_verdicts";
     assert!(scalar(devices.at(full), stated).await > 0);
-}
-
-#[tokio::test]
-async fn an_outcome_decided_before_its_table_is_proven_is_stated_afterwards() {
-    let (writes, unproven) = (0, 1);
-    let devices = Devices::following_main(2).await;
-    let domain = devices.lineage.domain;
-    let [items, _] = devices.scopes();
-    insert(devices.at(writes), "sealed", "one table").await;
-    devices.pull(writes, unproven).await;
-    devices.seal(writes).await;
-    devices.pull(writes, unproven).await;
-    devices
-        .at(unproven)
-        .drop_local_history_for_test(items)
-        .await;
-    insert_over_two_tables(devices.at(writes), "open").await;
-    devices.pull(writes, unproven).await;
-    devices.at(unproven).finalize_path(domain).await.unwrap();
-    assert_eq!(devices.status(unproven).await.waiting, None);
-    assert_eq!(devices.transactions(unproven).await.len(), 2);
-    assert_eq!(devices.outcomes_missing_from(unproven, unproven).await, 0);
 }
 
 #[tokio::test]

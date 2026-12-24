@@ -122,6 +122,7 @@ pub(super) struct Lineage {
     pub(super) deferred_from: Option<u32>,
     pub(super) note_references_from: Option<u32>,
     pub(super) unlinked_at: Option<u32>,
+    pub(super) only_reads: Option<(PublicKey, &'static str)>,
 }
 impl Lineage {
     pub(super) async fn root(&self, replica: &EncryptedReplica<TypedRows>) -> Result<u32, Error> {
@@ -282,6 +283,7 @@ impl Lineage {
             deferred_from: None,
             note_references_from: None,
             unlinked_at: None,
+            only_reads: None,
         }
     }
     fn schema(&self, generation: u32) -> LogicalSchema {
@@ -627,7 +629,17 @@ impl Lineage {
             subject,
             kind,
             grants: if kind != PrincipalKind::Node {
-                self.grants_of(generation, tables)
+                let mut grants = self.grants_of(generation, tables);
+                if let Some((reader, table)) = self.only_reads
+                    && reader == node.public_key()
+                {
+                    for grant in &mut grants {
+                        if grant.scope == self.scope(table) {
+                            grant.rights = [Right::Read, Right::Custody].into();
+                        }
+                    }
+                }
+                grants
             } else {
                 Vec::new()
             },

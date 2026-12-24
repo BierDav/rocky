@@ -1,5 +1,7 @@
 use super::*;
 
+mod own_log;
+
 const NEVER_COMPACTS: usize = 3;
 const DEVICES: usize = 4;
 const PAIRS: usize = 64;
@@ -220,6 +222,11 @@ impl Devices {
     ) {
         let key = &self.keys[target];
         let credentials = self.lineage.credentials(3, key);
+        let tip = self.at(target).followed_tip().await;
+        let admitted = self
+            .at(source)
+            .admit_peer(key.public_key(), &credentials, tip);
+        admitted.await.unwrap();
         let frontier = self.at(target).frontier(scope).await.unwrap();
         let page = self.at(source).range_page(
             key.public_key(),
@@ -238,6 +245,35 @@ impl Devices {
         assert!(!frames.is_empty());
         for status in self.at(target).receive_all(frames).await {
             status.unwrap();
+        }
+    }
+    async fn lose_store(&mut self, device: usize) {
+        self.replicas[device].take().unwrap().close().await;
+        let emptied = open(&self.lineage, &self.dir, "emptied", &self.keys[device]).await;
+        follow_main(&self.lineage, &emptied).await;
+        self.replicas[device] = Some(emptied);
+    }
+    async fn reopen_with_only_tags(&mut self, device: usize) {
+        let [items, _] = self.scopes();
+        let mut config = self.lineage.config(3, &self.keys[device]);
+        config.keys.retain(|key| key.scope != items);
+        self.replicas[device].take().unwrap().close().await;
+        let path = self.dir.path().join("only tags.db");
+        let projection = Some(self.lineage.projection(3));
+        let partial = self.lineage.open_with(&path, config, 3, projection);
+        let partial = partial.await.unwrap();
+        follow_main(&self.lineage, &partial).await;
+        self.replicas[device] = Some(partial);
+    }
+    async fn report_frontiers(&self, holder: usize, target: usize) {
+        let key = &self.keys[holder];
+        let credentials = self.lineage.credentials(3, key);
+        for scope in self.scopes() {
+            let held = self.at(holder).frontier(scope).await.unwrap();
+            self.at(target)
+                .acknowledge_frontier(key.public_key(), &credentials, &held)
+                .await
+                .unwrap();
         }
     }
     async fn agree_with_the_one_that_never_compacts(&self, devices: &[usize], context: &str) {
@@ -504,6 +540,7 @@ async fn a_full_history_still_states_the_outcome_of_what_it_received() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BeforeItsLogReturns {
     Nothing,
+    LosesOneTable,
     Restarts,
     ItsLogStatesTheOpposite,
     ItsWriteWaitsForAnother,
@@ -543,43 +580,17 @@ async fn a_device_with_a_lost_store_states_what_it_decided(before: BeforeItsLogR
             .await;
     }
 
-    let mut without_items = devices.lineage.config(3, &devices.keys[only_tags]);
-    without_items.keys.retain(|key| key.scope != items);
-    devices.replicas[only_tags].take().unwrap().close().await;
-    let path = devices.dir.path().join("only tags.db");
-    let partial =
-        devices
-            .lineage
-            .open_with(&path, without_items, 3, Some(devices.lineage.projection(3)));
-    let partial = partial.await.unwrap();
-    follow_main(&devices.lineage, &partial).await;
-    devices.replicas[only_tags] = Some(partial);
+    devices.reopen_with_only_tags(only_tags).await;
     devices
         .receive_by(&[writes_both], (writes_both, only_tags), tags)
         .await;
 
-    devices.replicas[returns].take().unwrap().close().await;
-    let emptied = open(
-        &devices.lineage,
-        &devices.dir,
-        "emptied",
-        &devices.keys[returns],
-    )
-    .await;
-    follow_main(&devices.lineage, &emptied).await;
-    devices.replicas[returns] = Some(emptied);
-    let credentials = devices.lineage.credentials(3, &devices.keys[writes_both]);
-    for scope in [items, tags] {
-        let reported = devices.at(writes_both).frontier(scope).await.unwrap();
-        devices
-            .at(returns)
-            .acknowledge_frontier(
-                devices.keys[writes_both].public_key(),
-                &credentials,
-                &reported,
-            )
-            .await
-            .unwrap();
+    if before == BeforeItsLogReturns::LosesOneTable {
+        let lost = devices.at(returns).drop_local_history_for_test(items).await;
+        assert_eq!(lost, 1);
+    } else {
+        devices.lose_store(returns).await;
+        devices.report_frontiers(writes_both, returns).await;
     }
     devices
         .receive_by(&[writes_first], (writes_first, returns), items)
@@ -690,4 +701,39 @@ async fn an_outcome_that_the_returned_log_states_differently_is_corrected() {
 async fn an_owed_outcome_waits_until_every_log_it_belongs_in_is_ready() {
     a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::ItsWriteWaitsForAnother)
         .await;
+}
+
+#[tokio::test]
+async fn an_outcome_decided_while_one_tables_own_log_returns_is_stated_later() {
+    a_device_with_a_lost_store_states_what_it_decided(BeforeItsLogReturns::LosesOneTable).await;
+}
+
+#[tokio::test]
+async fn a_waiting_seal_keeps_its_age_while_a_table_is_unproven() {
+    let (a, b, witness) = (0, 1, 2);
+    let everyone = [a, b, witness];
+    let devices = Devices::following_main(3).await;
+    let domain = devices.lineage.domain;
+    let [items, _] = devices.scopes();
+    devices
+        .append(a, &["items", "tags"], "<first>", "common")
+        .await;
+    devices.meet(&everyone).await;
+    devices.seal(a).await;
+    devices.meet(&everyone).await;
+    for table in ["items", "tags"] {
+        devices.append(a, &[table], "<late>", "not yet at b").await;
+    }
+    devices.seal(a).await;
+    let statements = crate::tests::all_tip_statements(devices.at(a)).await;
+    let told = devices.at(b).receive_tip_statements(&statements).await;
+    told.unwrap();
+    devices.at(b).drop_local_history_for_test(items).await;
+    let begins = crate::now().unwrap() - 60;
+    for time in [begins, begins + 30] {
+        devices.at(b).finalize_path_at(domain, time).await.unwrap();
+        let blockers = devices.at(b).blockers().await.unwrap();
+        let since = blockers.iter().find_map(|blocker| blocker.since);
+        assert_eq!(since, Some(begins), "the same wait keeps its age");
+    }
 }

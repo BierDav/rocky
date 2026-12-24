@@ -367,12 +367,13 @@ impl<A: RowApplication> Inner<A> {
         written: &[Written],
         undo_in_applied_order: &[&[Undo]],
         deferred_all: bool,
+        covered_by_a_seal: bool,
     ) -> Result<Option<String>, Error> {
         let Some(typed) = self.workspace.typed.as_ref() else {
             return Ok(None);
         };
         let checks = replayed_checks(typed.rows.schema(), written, deferred_all)?;
-        let mut settled = SettledScopes::new();
+        let mut settled = SettledScopes::where_a_seal_covers_every_table(covered_by_a_seal);
         let mut violated = Vec::new();
         for check in &checks {
             if let Check::Assertion {

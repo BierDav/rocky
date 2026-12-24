@@ -2292,10 +2292,16 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        let header = &frame.operation_ref()?.header;
+        self.historical_authority(&frame.operation_ref()?.header, frame.chain()?)
+    }
+    fn historical_authority(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+        chain: &crate::wire::Chain,
+    ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         self.header_authority(
             header,
-            frame.chain()?.credentials(),
+            chain.credentials(),
             &RevocationSet::default(),
             header.timestamp / 1_000_000,
         )

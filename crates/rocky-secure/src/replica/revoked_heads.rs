@@ -89,7 +89,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 (header.extensions.authored
                     && header.extensions.scope == scope
                     && missing.contains(&header.hash()))
-                .then_some((header.hash(), head))
+                .then_some((header, head))
             })
             .collect();
         if heads.is_empty() {
@@ -98,9 +98,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             let mut inner = self.inner.lock(Class::Background).await;
             transaction!(inner, |inner| {
-                for (id, head) in &heads {
-                    if inner.revoked_chain(head.chain())? {
-                        inner.keep_revoked_head(*id, scope, head).await?;
+                for (header, head) in &heads {
+                    if inner.revoked_chain(head.chain())?
+                        && inner.historical_authority(header, head.chain()).is_ok()
+                    {
+                        inner.keep_revoked_head(header.hash(), scope, head).await?;
                     }
                 }
                 Ok(())
@@ -190,7 +192,7 @@ impl<A: RowApplication> Inner<A> {
         let mut kept = Vec::new();
         for row in stored {
             let head = Self::stored_head(&row)?;
-            let header = head.verify()?;
+            let header: p2panda_core::Header<Extensions> = decode(head.header_bytes())?;
             if header.extensions.authored {
                 let chain = head.chain().clone();
                 kept.push(KeptHead { header, chain });

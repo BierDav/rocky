@@ -417,29 +417,44 @@ impl Standing {
         path: &FramePath,
         abandoned: &[AuthorMark],
     ) -> Result<Self, Error> {
-        if !path.admits(written.author, written.sequence)? {
-            return Ok(Self::left_out(written, abandoned));
-        }
-        let later_members = place.map_or(0, |(member, members)| members - 1 - member);
-        for later in 1..=u64::try_from(later_members).unwrap_or(0) {
-            let sibling = AuthorMark {
-                author: written.author,
-                sequence: written.sequence.saturating_add(later),
-            };
-            if !path.admits(sibling.author, sibling.sequence)?
-                && Self::left_out(sibling, abandoned) == Self::Abandoned
-            {
-                return Ok(Self::Abandoned);
-            }
-        }
-        Ok(Self::LeftOut)
+        Ok(
+            match names_its_transaction(written, place, path, abandoned)? {
+                true => Self::Abandoned,
+                false => Self::LeftOut,
+            },
+        )
     }
     fn left_out(written: AuthorMark, abandoned: &[AuthorMark]) -> Self {
-        match abandoned.binary_search_by_key(&written.author, |mark| mark.author) {
-            Ok(at) if written.sequence <= abandoned[at].sequence => Self::Abandoned,
-            _ => Self::LeftOut,
+        match names(abandoned, written) {
+            true => Self::Abandoned,
+            false => Self::LeftOut,
         }
     }
+}
+
+fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
+    abandoned
+        .binary_search_by_key(&written.author, |mark| mark.author)
+        .is_ok_and(|at| written.sequence <= abandoned[at].sequence)
+}
+
+pub(in crate::replica) fn names_its_transaction(
+    written: AuthorMark,
+    place: Option<(i64, i64)>,
+    path: &FramePath,
+    abandoned: &[AuthorMark],
+) -> Result<bool, Error> {
+    let later_members = place.map_or(0, |(member, members)| members - 1 - member);
+    for later in 0..=u64::try_from(later_members).unwrap_or(0) {
+        let member = AuthorMark {
+            author: written.author,
+            sequence: written.sequence.saturating_add(later),
+        };
+        if names(abandoned, member) && !path.admits(member.author, member.sequence)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::replica) fn author_mark(

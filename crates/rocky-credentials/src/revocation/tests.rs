@@ -1037,3 +1037,64 @@ fn a_link_past_the_limit_is_not_ended_for_good() {
     known.insert(unlink.unwrap()).unwrap();
     assert!(!known.ends_chain(past_the_limit).unwrap());
 }
+
+fn said_by_the_root(root: &PrivateKey, said: Revocation) -> RevocationSet {
+    let database = trusted(root, root).database_context(root.public_key());
+    let chain = CredentialChain::default();
+    let signed = SignedRevocation::sign_in(said, root, &chain, database.unwrap()).unwrap();
+    RevocationSet::try_from(vec![signed]).unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_device_with_a_valid_chain_is_not_gone() {
+    let [root, admin, other_admin, node] = [(); 4].map(|()| PrivateKey::new());
+    let chain = trusted(&root, &admin).certify(&admin, &node).unwrap();
+    let admins_chain = trusted(&root, &other_admin);
+    let removal = Revocation {
+        nodes: [crate::PeerId::of(node.public_key())].into(),
+        identities: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        ..statement(&other_admin, NOW, node.public_key())
+    };
+    let known = single(&signed(removal, &(other_admin, admins_chain)));
+    assert!(!known.ends_chain(&chain).unwrap());
+    assert!(
+        !known
+            .ends_every_holder(node.public_key(), [&chain])
+            .unwrap()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_removed_device_is_gone_even_if_a_chain_names_no_holder() {
+    let [root, node] = [(); 2].map(|()| PrivateKey::new());
+    let unnamed = trusted(&root, &node);
+    let known = said_by_the_root(&root, statement(&root, NOW, node.public_key()));
+    let gone = known.ends_every_holder(node.public_key(), [&unnamed]);
+    assert!(gone.unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_device_is_not_gone_while_a_chain_names_no_holder() {
+    let [root, holder, node] = [(); 3].map(|()| PrivateKey::new());
+    let unnamed = trusted(&root, &node);
+    let ends_the_unnamed = Revocation {
+        identities: BTreeSet::new(),
+        capabilities: [unnamed.0[0].id().unwrap()].into(),
+        ..statement(&root, NOW, node.public_key())
+    };
+    let mut known = said_by_the_root(&root, ends_the_unnamed);
+    let linked = trusted(&root, &holder).certify(&holder, &node).unwrap();
+    known.link(linked.certificate().unwrap().clone()).unwrap();
+    let unlink = linked.unlink(&holder, APP, NOW, node.public_key());
+    known.insert(unlink.unwrap()).unwrap();
+    for chain in [&unnamed, &linked] {
+        assert!(known.ends_chain_for_good(chain).unwrap());
+    }
+    let gone = |chains: &[&CredentialChain]| {
+        let chains = chains.iter().copied();
+        known.ends_every_holder(node.public_key(), chains).unwrap()
+    };
+    assert!(gone(&[&linked]));
+    assert!(!gone(&[&unnamed, &linked]));
+}

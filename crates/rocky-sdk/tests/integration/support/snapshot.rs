@@ -418,6 +418,7 @@ impl Snapshot for sdk::ActivityPage {
                 sdk::ActivityKind::RevocationCutDroppedStages { identity, count } => json!({"kind":"revocation_cut_dropped_stages","identity":identity,"count":count}),
                 sdk::ActivityKind::RightsChanged { person } => json!({"kind":"rights_changed","person":person.to_string()}),
                 sdk::ActivityKind::RevocationSealFailed { error } => json!({"kind":"revocation_seal_failed","error":error}),
+                sdk::ActivityKind::KeyReplacementFailed { error } => json!({"kind":"key_replacement_failed","error":error}),
                 sdk::ActivityKind::LineNodeFailed { error } => json!({"kind":"line_node_failed","error":error}),
                 sdk::ActivityKind::RegistryFailed { error } => json!({"kind":"registry_failed","error":error}),
                 sdk::ActivityKind::PeerAttemptFailed { peer, error } => json!({"kind":"peer_attempt_failed","peer":peer,"error":error}),

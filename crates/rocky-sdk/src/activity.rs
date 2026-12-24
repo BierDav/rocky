@@ -53,6 +53,9 @@ pub enum ActivityKind {
     RevocationSealFailed {
         error: String,
     },
+    KeyReplacementFailed {
+        error: String,
+    },
     LineNodeFailed {
         error: String,
     },

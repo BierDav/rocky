@@ -189,15 +189,7 @@ impl<A: RowApplication> Inner<A> {
                             .map_err(credential)?,
                     )
                     .map_err(credential)?;
-                let mut merged = self.config.revocations.clone();
-                let added = merged
-                    .merge(
-                        revocations,
-                        self.config.publisher,
-                        self.definition.app,
-                        now()?,
-                    )
-                    .map_err(credential)?;
+                let (merged, added) = self.merged_revocations(revocations).await?;
                 if merged == self.config.revocations {
                     Some((added, None))
                 } else {

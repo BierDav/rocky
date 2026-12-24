@@ -14,6 +14,12 @@ const IMPORTER: usize = 4;
 const DEVICES: usize = 5;
 const READERS: [usize; 4] = [SEALER, ACTIVE, PLAIN, IMPORTER];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateDevice {
+    FinalizesLate,
+    ImportsTheBase,
+}
+
 struct Known {
     author: usize,
     frame: EncryptedFrame,

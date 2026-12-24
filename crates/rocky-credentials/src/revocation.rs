@@ -720,6 +720,15 @@ impl RevocationSet {
         app: AppId,
         time: u64,
     ) -> Result<Vec<SignedRevocation>, Error> {
+        self.merge_keeping(other, (publisher, app), time, &BTreeSet::new())
+    }
+    pub fn merge_keeping(
+        &mut self,
+        other: &RevocationSet,
+        (publisher, app): (PublicKey, AppId),
+        time: u64,
+        expired_but_needed: &BTreeSet<Commitment>,
+    ) -> Result<Vec<SignedRevocation>, Error> {
         other.verify(publisher, app)?;
         let mut next = self.clone();
         next.bind(other.database.as_deref().copied())?;
@@ -738,8 +747,13 @@ impl RevocationSet {
                 next.hold_checked(*id, certificate.clone())?;
             }
         }
-        next = next.pruned(time);
-        next.check_size()?;
+        let live = next.pruned(time);
+        next = next
+            .retain_statements(|id, signed| signed.live(time) || expired_but_needed.contains(id));
+        if next.check_size().is_err() {
+            live.check_size()?;
+            next = live;
+        }
         *self = next;
         Ok(added)
     }

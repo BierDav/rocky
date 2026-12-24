@@ -1,6 +1,9 @@
+use super::super::lanes::OwnRecords;
 use super::*;
 use rocky_core::replay::{BaseMark, OutcomeRecord};
+use std::collections::btree_map::Entry;
 
+const OWED_PER_LOCK: usize = 8;
 const OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcomes(txn BLOB NOT NULL,publisher BLOB NOT NULL,sequence INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcome_divergence(txn BLOB NOT NULL,publisher BLOB NOT NULL,stored TEXT NOT NULL,refused TEXT NOT NULL,PRIMARY KEY(txn,publisher)) WITHOUT ROWID";
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
@@ -25,6 +28,11 @@ pub(in crate::replica) fn engine() -> String {
 struct ReplayPosition {
     order: Order,
     after_seal: Option<Commitment>,
+}
+
+fn states(record: &OutcomeRecord, members: &[u16], dropped: Option<DropReason>) -> bool {
+    let stated = record.replayed.iter().map(|(member, _)| member);
+    record.dropped == dropped && stated.eq(members)
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -229,20 +237,17 @@ impl<A: RowApplication> Inner<A> {
 
     async fn states_already(
         &self,
+        node: PublicKey,
         transaction: Commitment,
         members: &[u16],
         dropped: Option<DropReason>,
     ) -> Result<bool, Error> {
-        let own = self.config.node.public_key();
         Ok(self
             .outcome_records(transaction)
             .await?
             .iter()
-            .filter(|(publisher, ..)| publisher.as_slice() == own.as_bytes())
-            .any(|(.., record)| {
-                let stated = record.replayed.iter().map(|(member, _)| member);
-                record.dropped == dropped && stated.eq(members)
-            }))
+            .filter(|(publisher, ..)| publisher.as_slice() == node.as_bytes())
+            .any(|(.., record)| states(record, members, dropped)))
     }
 
     pub(in crate::replica) async fn publish_outcome(
@@ -252,21 +257,28 @@ impl<A: RowApplication> Inner<A> {
         dropped: Option<DropReason>,
         time: u64,
     ) -> Result<(), Error> {
-        let Some(node) = self
-            .node_author
-            .as_ref()
-            .map(|author| author.key.public_key())
-        else {
-            return Ok(());
+        let settled = self
+            .publish_unless_it_waits(transaction, held, dropped, time)
+            .await?;
+        if !settled {
+            self.owes_outcomes.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    async fn publish_unless_it_waits(
+        &self,
+        transaction: Commitment,
+        held: &[(&EncryptedFrame, u16)],
+        dropped: Option<DropReason>,
+        time: u64,
+    ) -> Result<bool, Error> {
+        const SETTLED: bool = true;
+        const WAITS: bool = false;
+        let Some(node) = self.signing_node() else {
+            return Ok(WAITS);
         };
-        let rederive_pending = self
-            .rederive_marked
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
-                .await?
-                .is_empty();
-        if rederive_pending {
-            return Ok(());
+        if self.rederives_later().await? {
+            return Ok(WAITS);
         }
         let grants = self.local_grants(time)?;
         let mut members = Vec::with_capacity(held.len());
@@ -282,25 +294,29 @@ impl<A: RowApplication> Inner<A> {
                         .iter()
                         .any(|right| grant.rights.contains(right))
             });
-            if writes && self.ensure_tip_writable(scope.domain).is_ok() && self.holds(scope).await?
-            {
-                if self.own_pending(scope, node).await?
-                    || self.catches_up_own_log(scope, node).await?
-                {
-                    self.owes_outcomes.store(true, Ordering::Relaxed);
-                    return Ok(());
-                }
+            if writes && self.holds(scope).await? {
                 logs.push((scope, id));
             }
         }
         members.sort_by_key(|(member, _)| *member);
         let numbers: Vec<_> = members.iter().map(|(member, _)| *member).collect();
-        if logs.is_empty() || self.states_already(transaction, &numbers, dropped).await? {
-            return Ok(());
+        if logs.is_empty()
+            || self
+                .states_already(node, transaction, &numbers, dropped)
+                .await?
+        {
+            return Ok(SETTLED);
+        }
+        for (scope, _) in &logs {
+            match self.outcome_log(*scope, node).await? {
+                OwnRecords::Now => {}
+                OwnRecords::Later => return Ok(WAITS),
+                OwnRecords::Never => return Ok(SETTLED),
+            }
         }
         let position = self.replay_position(held).await?;
         if self.follows_a_seal_unverified_here(held, &position).await? {
-            return Ok(());
+            return Ok(WAITS);
         }
         let mut replayed = Vec::with_capacity(members.len());
         for (member, id) in members {
@@ -315,53 +331,117 @@ impl<A: RowApplication> Inner<A> {
             dropped,
             engine: engine(),
         };
-        self.sign_outcome(&record, &logs, node, time).await
+        self.sign_outcome(&record, &logs, node, time).await?;
+        Ok(SETTLED)
     }
 
-    pub(in crate::replica) async fn state_owed_outcomes(
-        &mut self,
-        time: u64,
-    ) -> Result<bool, Error> {
-        if self.node_author.is_none() || !self.owes_outcomes.swap(false, Ordering::Relaxed) {
-            return Ok(false);
+    async fn rederives_later(&self) -> Result<bool, Error> {
+        Ok(self.rederive_marked.load(Ordering::Relaxed)
+            && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+                .await?
+                .is_empty())
+    }
+    async fn outcome_log(
+        &self,
+        scope: ResourceScope,
+        node: PublicKey,
+    ) -> Result<OwnRecords, Error> {
+        if self.ensure_tip_writable(scope.domain).is_err() {
+            return Ok(OwnRecords::Later);
         }
-        let before = self.frames_written.load(Ordering::Relaxed);
-        let result = transaction!(self, |inner| {
-            for transaction in inner.unsealed_transactions().await? {
-                inner.state_owed_outcome(transaction, time).await?;
-            }
-            Ok(())
-        });
-        match result {
-            Ok(()) => Ok(self.frames_written.load(Ordering::Relaxed) > before),
-            Err(error) => {
-                self.owes_outcomes.store(true, Ordering::Relaxed);
-                match error {
-                    Error::Corrupt(_) | Error::Storage(_) => Err(error),
-                    error => {
-                        tracing::debug!(%error, "owed outcomes wait for a writable log");
-                        Ok(false)
+        self.own_records(scope, node).await
+    }
+    fn signing_node(&self) -> Option<PublicKey> {
+        self.node_author
+            .as_ref()
+            .map(|author| author.key.public_key())
+    }
+    async fn take_owed_outcomes(&self) -> Result<Vec<Commitment>, Error> {
+        let Some(node) = self.signing_node() else {
+            return Ok(Vec::new());
+        };
+        if !self.owes_outcomes.load(Ordering::Relaxed) || self.rederives_later().await? {
+            return Ok(Vec::new());
+        }
+        let mut logs = BTreeMap::new();
+        let mut ready = Vec::new();
+        let mut waits = false;
+        for (transaction, scopes) in self.unstated_transactions(node).await? {
+            let mut records = OwnRecords::Now;
+            for id in scopes {
+                let log = match logs.entry(id) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(new) => {
+                        let scope = self.scope_of_id(id).await?;
+                        *new.insert(self.outcome_log(scope, node).await?)
                     }
+                };
+                if log != OwnRecords::Now {
+                    records = log;
                 }
             }
+            match records {
+                OwnRecords::Now => ready.push(transaction),
+                OwnRecords::Later => waits = true,
+                OwnRecords::Never => {}
+            }
         }
+        self.owes_outcomes.store(waits, Ordering::Relaxed);
+        Ok(ready)
     }
-    async fn unsealed_transactions(&self) -> Result<Vec<Commitment>, Error> {
-        collect_rows(
+    async fn unstated_transactions(
+        &self,
+        node: PublicKey,
+    ) -> Result<Vec<(Commitment, BTreeSet<i64>)>, Error> {
+        let corrupt = || Error::Corrupt("replayed member".into());
+        let mut decided = BTreeMap::new();
+        for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT DISTINCT txn FROM secure_replayed WHERE sealed=0 AND members>1 AND dropped IS NOT 'admission'",
-                    (),
+                    "SELECT r.txn,r.member,r.scope,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' ORDER BY r.txn,r.member",
+                    [node.as_bytes().to_vec()],
                 )
                 .await?,
         )
         .await?
-        .iter()
-        .map(|row| match row.as_slice() {
-            [SqlValue::Blob(transaction)] => super::super::checkpoint::row_of(transaction),
-            _ => Err(Error::Corrupt("replayed transaction".into())),
-        })
-        .collect()
+        {
+            let [
+                SqlValue::Blob(transaction),
+                SqlValue::Integer(member),
+                SqlValue::Integer(scope),
+                dropped,
+                stated,
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let transaction = super::super::checkpoint::row_of(transaction)?;
+            let (members, scopes, ..) = match decided.entry(transaction) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let dropped = match dropped {
+                        SqlValue::Text(reason) => Some(super::reason_named(reason)?),
+                        _ => None,
+                    };
+                    let stated: Option<OutcomeRecord> = match stated {
+                        SqlValue::Blob(record) => Some(decode(record)?),
+                        _ => None,
+                    };
+                    new.insert((Vec::new(), BTreeSet::new(), dropped, stated))
+                }
+            };
+            members.push(u16::try_from(*member).map_err(|_| corrupt())?);
+            scopes.insert(*scope);
+        }
+        decided.retain(|_, (members, _, dropped, stated)| {
+            stated
+                .as_ref()
+                .is_none_or(|record| !states(record, members, *dropped))
+        });
+        Ok(decided
+            .into_iter()
+            .map(|(transaction, (_, scopes, ..))| (transaction, scopes))
+            .collect())
     }
     async fn state_owed_outcome(&self, transaction: Commitment, time: u64) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
@@ -387,9 +467,7 @@ impl<A: RowApplication> Inner<A> {
             hashes.push(super::super::checkpoint::hash_of(hash)?);
             members.push(u16::try_from(*member).map_err(|_| corrupt())?);
         }
-        if self.states_already(transaction, &members, dropped).await?
-            || self.remote_drop(transaction, &members).await?.is_some()
-        {
+        if self.remote_drop(transaction, &members).await?.is_some() {
             return Ok(());
         }
         let mut frames = Vec::with_capacity(hashes.len());
@@ -627,5 +705,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
             _ => Err(corrupt()),
         })
         .collect()
+    }
+}
+
+impl<A: RowApplication> EncryptedReplica<A> {
+    #[cfg(test)]
+    pub(crate) async fn owes_outcomes(&self) -> bool {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.owes_outcomes.load(Ordering::Relaxed)
+    }
+    pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
+        let owed = {
+            let inner = self.inner.lock(crate::replica::Class::Background).await;
+            inner.take_owed_outcomes().await?
+        };
+        let mut failed = None;
+        for step in owed.chunks(OWED_PER_LOCK) {
+            rocky_platform::task::yield_now().await;
+            let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+            let before = inner.frames_written.load(Ordering::Relaxed);
+            for transaction in step {
+                let stated = transaction!(inner, |inner| {
+                    inner.state_owed_outcome(*transaction, time).await
+                });
+                if let Err(error) = stated {
+                    inner.owes_outcomes.store(true, Ordering::Relaxed);
+                    tracing::debug!(%error, "an owed outcome waits for a writable log");
+                    if matches!(error, Error::Corrupt(_) | Error::Storage(_)) {
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
+            if inner.frames_written.load(Ordering::Relaxed) > before {
+                inner = flush_guard(inner, &self.inner).await?;
+                inner.publish_revision().await?;
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 }

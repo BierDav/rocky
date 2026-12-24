@@ -83,6 +83,12 @@ pub struct CompactionStatus {
     pub rebootstrap: Option<Commitment>,
 }
 
+enum Proof {
+    Unchanged,
+    Advanced,
+    Waits(FinalizationWait),
+}
+
 pub(super) struct FinalizationWait {
     pub(super) reason: FinalizationReason,
     pub(super) clears_by: rocky_core::ClearsBy,
@@ -602,20 +608,40 @@ impl<A: RowApplication> Inner<A> {
         scopes: &[(ResourceScope, Option<i64>)],
         credential_time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
-        let wait = match self
+        let wait = self
+            .unrecorded_wait(domain, seal, previous, scopes, credential_time)
+            .await?;
+        self.record_wait(domain, wait.as_ref(), credential_time);
+        Ok(wait)
+    }
+    async fn unrecorded_wait(
+        &mut self,
+        domain: Scope,
+        seal: &SignedSeal,
+        previous: Option<&SignedSeal>,
+        scopes: &[(ResourceScope, Option<i64>)],
+        credential_time: u64,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        match self
             .seal_waits(domain, seal, previous, scopes, credential_time)
             .await?
         {
-            Some(wait) => Some(wait),
-            None => self.cut_wait(domain, seal, scopes).await?,
-        };
-        if let Some(wait) = &wait {
+            Some(wait) => Ok(Some(wait)),
+            None => self.cut_wait(domain, seal, scopes).await,
+        }
+    }
+    fn record_wait(
+        &mut self,
+        domain: Scope,
+        wait: Option<&FinalizationWait>,
+        credential_time: u64,
+    ) {
+        if let Some(wait) = wait {
             self.finalization_observation
                 .observe(domain, &wait.reason.blocker(), credential_time);
         } else {
             self.finalization_observation.clear(domain);
         }
-        Ok(wait)
     }
     pub(in crate::replica) async fn seal_coverage_waits_with_unverified(
         &self,
@@ -1277,7 +1303,6 @@ impl<A: RowApplication> Inner<A> {
                 progress.stated |= self
                     .state_finalized_verdicts(domain, credential_time)
                     .await?;
-                progress.stated |= self.state_owed_outcomes(credential_time).await?;
                 Ok(progress)
             },
             span.clone(),
@@ -1356,8 +1381,17 @@ impl<A: RowApplication> Inner<A> {
             };
             let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
-                self.prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
+                let proof = self
+                    .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
                     .await?;
+                match proof {
+                    Proof::Unchanged => {}
+                    Proof::Advanced => self.record_wait(domain, None, credential_time),
+                    Proof::Waits(wait) => {
+                        self.record_wait(domain, Some(&wait), credential_time);
+                        return Ok(progress.waits(wait.reason.message()));
+                    }
+                }
                 return Ok(progress);
             };
             let previous = next
@@ -1372,10 +1406,16 @@ impl<A: RowApplication> Inner<A> {
             {
                 self.answer_verdict_wait(&seal, &wait, &scopes, &mut progress, credential_time)
                     .await?;
-                if self
-                    .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
-                    .await?
-                {
+                if matches!(
+                    self.prove_at_last_finalized(
+                        domain,
+                        &held_back,
+                        &mut progress,
+                        credential_time
+                    )
+                    .await?,
+                    Proof::Advanced
+                ) {
                     continue;
                 }
                 return Ok(progress.waits(wait.reason.message()));
@@ -1397,12 +1437,12 @@ impl<A: RowApplication> Inner<A> {
         held_back: &BTreeSet<ResourceScope>,
         progress: &mut FinalizationProgress,
         credential_time: u64,
-    ) -> Result<bool, Error> {
+    ) -> Result<Proof, Error> {
         let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
         unverified.retain(|(scope, _)| !held_back.contains(scope));
         let finalized = self.finalized(domain).await?;
         let (false, Some(last)) = (unverified.is_empty(), finalized.last()) else {
-            return Ok(false);
+            return Ok(Proof::Unchanged);
         };
         let seal = self
             .graph_for(domain)?
@@ -1410,13 +1450,12 @@ impl<A: RowApplication> Inner<A> {
             .map_err(credential)?
             .clone();
         if let Some(wait) = self
-            .finalization_wait(domain, &seal, None, &unverified, credential_time)
+            .unrecorded_wait(domain, &seal, None, &unverified, credential_time)
             .await?
         {
             self.answer_verdict_wait(&seal, &wait, &unverified, progress, credential_time)
                 .await?;
-            progress.waiting = Some(wait.reason.message());
-            return Ok(false);
+            return Ok(Proof::Waits(wait));
         }
         transaction!(self, |inner| inner
             .finalize_seal(domain, &seal, &unverified, credential_time)
@@ -1429,7 +1468,10 @@ impl<A: RowApplication> Inner<A> {
             .count()
             < unverified.len();
         progress.finalized += usize::from(proven);
-        Ok(proven)
+        Ok(match proven {
+            true => Proof::Advanced,
+            false => Proof::Unchanged,
+        })
     }
     async fn answer_verdict_wait(
         &mut self,
@@ -2816,13 +2858,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(report)
     }
     pub async fn finalize_path(&self, domain: Scope) -> Result<(), Error> {
+        self.finalize_path_at(domain, now()?).await
+    }
+    pub(crate) async fn finalize_path_at(
+        &self,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
-        let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
         inner.finalize_ready(domain, credential_time).await?;
         inner = flush_guard(inner, &self.inner).await?;
-        inner.publish_revision().await
+        inner.publish_revision().await?;
+        drop(inner);
+        self.state_owed_outcomes(credential_time).await
     }
     pub async fn finalize_arrived(&self, domain: Scope) -> Result<usize, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -2836,6 +2886,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner = flush_guard(inner, &self.inner).await?;
             inner.publish_revision().await?;
         }
+        drop(inner);
+        self.state_owed_outcomes(credential_time).await?;
         Ok(progress.finalized)
     }
     pub async fn needs_base_at(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {

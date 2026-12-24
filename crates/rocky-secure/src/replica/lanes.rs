@@ -64,6 +64,13 @@ enum Lane {
     Superseded { held: u64, reported: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnRecords {
+    Now,
+    Later,
+    Never,
+}
+
 struct OwnLog {
     reported: Option<u64>,
     authored: bool,
@@ -406,18 +413,34 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(blockers)
     }
-    pub(super) async fn catches_up_own_log(
+    pub(super) async fn own_records(
         &self,
         scope: ResourceScope,
         author: PublicKey,
-    ) -> Result<bool, Error> {
+    ) -> Result<OwnRecords, Error> {
+        if self.retired(author).await?.is_some() {
+            return Ok(OwnRecords::Never);
+        }
+        if self.own_pending(scope, author).await? {
+            return Ok(OwnRecords::Later);
+        }
         if let Some(guard) = self.restoration_guard(scope).await?
             && !self.restoration_complete(scope, guard).await?
         {
-            return Ok(true);
+            return Ok(OwnRecords::Later);
         }
-        Ok(!self.lanes().ready.contains(&author)
-            && !self.lanes_blocking(scope, author).await?.is_empty())
+        if self.lanes().ready.contains(&author) {
+            return Ok(OwnRecords::Now);
+        }
+        let lanes = self.unsettled_lanes(author).await?;
+        let superseded = |(_, lane): &(_, Lane)| matches!(lane, Lane::Superseded { .. });
+        if lanes.iter().any(superseded) {
+            return Ok(OwnRecords::Never);
+        }
+        if !lanes.is_empty() || self.awaiting_frontiers().await?.contains(&scope) {
+            return Ok(OwnRecords::Later);
+        }
+        Ok(OwnRecords::Now)
     }
     pub(super) async fn admit_lane(
         &self,

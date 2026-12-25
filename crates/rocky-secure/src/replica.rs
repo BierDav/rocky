@@ -158,8 +158,8 @@ pub use checkpoint::{
     SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
-pub(crate) use held::HeldWalk;
 pub use held::{CurrentValue, HeldChange, HeldField, HeldIntent, HeldKind, HeldRow, SignedVoid};
+pub(crate) use held::{HeldStep, HeldTokens, HeldWalk};
 pub use migrate::ProjectionPlan;
 use p2panda_core::validate_backlink;
 use p2panda_store::operations::LocalOperationStore;
@@ -2267,14 +2267,16 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        let operation = frame.operation_ref()?;
-        let frame_manifest = self.manifest_of_tip(operation.header.extensions.tip)?;
-        if !self.catalog.contains_key(&frame_manifest)
-            && self.frame_reach(frame)? == tips::FrameReach::Held
-        {
+        if self.held_schema_is_missing(frame)? {
             return Err(denied("held source schema is not installed"));
         }
-        self.verify_header_authority(&operation.header, frame.chain()?.credentials(), time)
+        let header = &frame.operation_ref()?.header;
+        self.verify_header_authority(header, frame.chain()?.credentials(), time)
+    }
+    fn held_schema_is_missing(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let schema = self.manifest_of_tip(frame.operation_ref()?.header.extensions.tip)?;
+        Ok(!self.catalog.contains_key(&schema)
+            && self.frame_reach(frame)? == tips::FrameReach::Held)
     }
     pub(super) fn admitted_frame_authority(
         &self,

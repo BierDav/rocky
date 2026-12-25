@@ -1,5 +1,5 @@
 use super::*;
-use crate::replica::{HeldWalk, roles::MAX_FRONTIER_SCOPES};
+use crate::replica::{HeldStep, HeldTokens, HeldWalk, roles::MAX_FRONTIER_SCOPES};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HeldToken {
@@ -54,53 +54,69 @@ impl NativeSession {
             }
         }
         let differing = self.differing_held_scopes(replica, &proven).await?;
-        for scope in proven.iter().filter(|scope| !differing.contains(scope)) {
-            replica.keep_held_walk(self.peer, *scope, None);
-        }
-        for scope in differing {
-            let mut walk = replica.held_walk(self.peer, scope);
-            let resumed = !matches!(walk, HeldWalk::Pulling(None));
-            loop {
-                if self.budget_low(MAX_SECURE_FRAME) {
-                    return Ok(true);
-                }
-                walk = match walk {
-                    HeldWalk::Pulling(after) => {
-                        match self.pull_held_page(replica, scope, after, quota).await?.1 {
-                            Some(next) => HeldWalk::Pulling(Some(next)),
-                            None => HeldWalk::Pushing(None),
-                        }
-                    }
-                    HeldWalk::Pushing(after) => {
-                        match self.push_held_page(replica, scope, after, quota).await?.1 {
-                            Some(next) => HeldWalk::Pushing(Some(next)),
-                            None => {
-                                replica.keep_held_walk(self.peer, scope, None);
-                                if resumed
-                                    && (self.budget_low(MAX_SECURE_FRAME)
-                                        || !self
-                                            .differing_held_scopes(replica, &[scope])
-                                            .await?
-                                            .is_empty())
-                                {
-                                    return Ok(true);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                };
-                replica.keep_held_walk(self.peer, scope, Some(walk));
+        for (scope, tokens) in &differing {
+            if self
+                .walk_held_changes(replica, *scope, *tokens, quota)
+                .await?
+            {
+                return Ok(true);
             }
         }
+        for scope in proven {
+            replica.keep_held_walk(self.peer, scope, None);
+        }
         Ok(false)
+    }
+
+    async fn walk_held_changes<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        tokens: HeldTokens,
+        quota: usize,
+    ) -> Result<bool, Error> {
+        let kept = replica.held_walk(self.peer, scope);
+        let unfinished = kept.filter(|walk| walk.next.is_some());
+        if unfinished.is_none() && kept.is_some_and(|walk| walk.began_at == tokens) {
+            return Ok(false);
+        }
+        let mut walk = unfinished.unwrap_or(HeldWalk {
+            began_at: tokens,
+            next: Some(HeldStep::Pulling(None)),
+        });
+        while let Some(step) = walk.next {
+            if self.budget_low(MAX_SECURE_FRAME) {
+                return Ok(true);
+            }
+            walk.next = match step {
+                HeldStep::Pulling(after) => {
+                    let (_, next) = self.pull_held_page(replica, scope, after, quota).await?;
+                    Some(next.map_or(HeldStep::Pushing(None), |next| {
+                        HeldStep::Pulling(Some(next))
+                    }))
+                }
+                HeldStep::Pushing(after) => {
+                    let (_, next) = self.push_held_page(replica, scope, after, quota).await?;
+                    next.map(|next| HeldStep::Pushing(Some(next)))
+                }
+            };
+            replica.keep_held_walk(self.peer, scope, Some(walk));
+        }
+        if unfinished.is_none() {
+            return Ok(false);
+        }
+        if self.budget_low(MAX_SECURE_FRAME) {
+            return Ok(true);
+        }
+        let now = self.differing_held_scopes(replica, &[scope]).await?;
+        Ok(now.iter().any(|(_, now)| *now != walk.began_at))
     }
 
     async fn differing_held_scopes<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
-    ) -> Result<Vec<ResourceScope>, Error> {
+    ) -> Result<Vec<(ResourceScope, HeldTokens)>, Error> {
         let mut differing = Vec::new();
         for batch in scopes.chunks(MAX_FRONTIER_SCOPES) {
             let mut ours = Vec::with_capacity(batch.len());
@@ -131,7 +147,13 @@ impl NativeSession {
                 ours.iter()
                     .zip(&theirs)
                     .filter(|(ours, theirs)| ours.digest != theirs.digest)
-                    .map(|(ours, _)| ours.scope),
+                    .map(|(ours, theirs)| {
+                        let tokens = HeldTokens {
+                            ours: ours.digest,
+                            theirs: theirs.digest,
+                        };
+                        (ours.scope, tokens)
+                    }),
             );
         }
         Ok(differing)

@@ -7,6 +7,7 @@ mod registry_heads;
 mod retention;
 mod state_advice;
 mod status;
+mod unknown_versions;
 use super::*;
 use crate::{
     FileSecretStore,

@@ -4,7 +4,7 @@ use rocky_core::RowApplication;
 use rocky_credentials::{SignedTipOpening, TipOpeningStatement};
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition() {
+async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_definition_is() {
     let lineage = Lineage::pinned(190);
     let dir = Scratch::new().await;
     let source_key = PrivateKey::from_bytes(&[191; 32]);
@@ -247,19 +247,11 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
             .is_none()
     );
     let before = super::super::compaction::audit::snapshot(&target).await;
-    let error = target
-        .receive_held_frames(frames.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("held source schema is not installed"),
-        "{error}"
-    );
+    target.receive_held_frames(frames.clone()).await.unwrap();
     assert_eq!(
         super::super::compaction::audit::snapshot(&target).await,
-        before
+        before,
+        "a write of an unknown version leaves no trace"
     );
     target.follow_bookmark(lineage.domain, "dev").await.unwrap();
     assert!(
@@ -293,6 +285,18 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
         )
         .await
         .unwrap();
+    target
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    let without_descriptor = super::super::compaction::audit::snapshot(&target).await;
+    target.receive_held_frames(frames.clone()).await.unwrap();
+    assert_eq!(
+        super::super::compaction::audit::snapshot(&target).await,
+        without_descriptor,
+        "a write behind an unknown migration leaves no trace"
+    );
+    target.follow_bookmark(lineage.domain, "dev").await.unwrap();
     target
         .admit_migration_publication(descriptor)
         .await

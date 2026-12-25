@@ -717,6 +717,14 @@ impl<A: RowApplication> Inner<A> {
             Err(_) => PendingWrite::Unopened,
         })
     }
+    async fn lacks_the_lost_version_of(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let line = &frame.operation_ref()?.header.extensions;
+        Ok(self.held_schema_is_missing(frame)?
+            || (self.frame_reach(frame)? == tips::FrameReach::Held
+                && self
+                    .lacks_migration_descriptor(line.scope.domain, line.tip)
+                    .await?))
+    }
     pub(in crate::replica) async fn record_held_resolution(
         &self,
         id: Commitment,
@@ -1016,25 +1024,31 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok((frames, None))
     }
     pub async fn receive_held_frames(&self, frames: Vec<EncryptedFrame>) -> Result<(), Error> {
+        let mut acceptable = Vec::with_capacity(frames.len());
         {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            for frame in &frames {
-                inner.verify_frame_authority(frame, now()?)?;
+            for frame in frames {
+                let header = &frame.operation_ref()?.header;
+                inner.verify_header_authority(header, frame.chain()?.credentials(), now()?)?;
+                if inner.lacks_the_lost_version_of(&frame).await? {
+                    continue;
+                }
                 let late = || -> Result<bool, Error> {
                     let operation = frame.operation_ref()?;
                     Ok(operation.header.extensions.tip != inner.workspace.tip
                         && inner
-                            .row_payload(frame)
+                            .row_payload(&frame)
                             .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
                 };
-                match inner.frame_reach(frame)? {
+                match inner.frame_reach(&frame)? {
                     tips::FrameReach::Held => {}
                     tips::FrameReach::Live | tips::FrameReach::Sealed if late()? => {}
                     _ => return Err(denied("held transfer names a live or unrelated frame")),
                 }
+                acceptable.push(frame);
             }
         }
-        for status in self.receive_all(frames).await {
+        for status in self.receive_all(acceptable).await {
             match status? {
                 ReceiveStatus::Held
                 | ReceiveStatus::Applied

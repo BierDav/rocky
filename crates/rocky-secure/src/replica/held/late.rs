@@ -112,7 +112,7 @@ impl<A: RowApplication> Inner<A> {
             let scope = operation.header.extensions.scope;
             let judged = match from {
                 HeldFrom::Arrival => {
-                    let grants = self.verify_frame_authority(frame, time)?;
+                    let grants = self.admitted_frame_authority(frame, time)?;
                     if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
                         return Err(denied("held change requires a readable held scope"));
                     }
@@ -717,6 +717,19 @@ impl<A: RowApplication> Inner<A> {
             Err(_) => PendingWrite::Unopened,
         })
     }
+    async fn can_be_set_aside_here(
+        &self,
+        frame: &EncryptedFrame,
+        time: u64,
+    ) -> Result<bool, Error> {
+        let header = &frame.operation_ref()?.header;
+        let credentials = frame.chain()?.credentials();
+        if let Err(refused) = self.verify_header_authority(header, credentials, time) {
+            let was_valid_when_written = self.historical_frame_authority(frame).is_ok();
+            return was_valid_when_written.then_some(false).ok_or(refused);
+        }
+        Ok(!self.lacks_the_lost_version_of(frame).await?)
+    }
     async fn lacks_the_lost_version_of(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
         let line = &frame.operation_ref()?.header.extensions;
         Ok(self.held_schema_is_missing(frame)?
@@ -1028,9 +1041,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
             for frame in frames {
-                let header = &frame.operation_ref()?.header;
-                inner.verify_header_authority(header, frame.chain()?.credentials(), now()?)?;
-                if inner.lacks_the_lost_version_of(&frame).await? {
+                if !inner.can_be_set_aside_here(&frame, now()?).await? {
                     continue;
                 }
                 let late = || -> Result<bool, Error> {

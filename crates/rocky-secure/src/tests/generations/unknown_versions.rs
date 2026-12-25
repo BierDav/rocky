@@ -1,16 +1,15 @@
-use super::super::compaction::{follow_main, revoked_signers::node_revocation, titles};
+use super::super::compaction::{follow_main, titles};
 use super::*;
-use rocky_credentials::RevocationMode;
 
-const LOST_A_VERSION: usize = 0;
-const NEVER_KNEW_IT: usize = 1;
+pub(super) const LOST_A_VERSION: usize = 0;
+pub(super) const NEVER_KNEW_IT: usize = 1;
 const ALSO_LOST_IT: usize = 2;
 const BOTH: [usize; 2] = [LOST_A_VERSION, NEVER_KNEW_IT];
-const SHARED: u32 = 2;
-const LOST: u32 = 3;
+pub(super) const SHARED: u32 = 2;
+pub(super) const LOST: u32 = 3;
 const ALSO_LOST: u32 = 4;
 const PAIRS: usize = 64;
-const TABLES: [&str; 2] = ["items", "tags"];
+pub(super) const TABLES: [&str; 2] = ["items", "tags"];
 const SMALL_PAGE: usize = 4096;
 const FEW_PAGES_ABOVE_THE_BUDGET_FLOOR: usize =
     2 * crate::MAX_SECURE_FRAME + 64 * 1024 + 3 * SMALL_PAGE;
@@ -19,16 +18,25 @@ const fn the_other(device: usize) -> usize {
     BOTH[1 - device]
 }
 
-struct UnknownVersion {
-    lineage: Lineage,
+pub(super) struct UnknownVersion {
+    pub(super) lineage: Lineage,
     dir: Scratch,
-    keys: Vec<PrivateKey>,
-    devices: Vec<EncryptedReplica<TypedRows>>,
+    pub(super) keys: Vec<PrivateKey>,
+    pub(super) devices: Vec<EncryptedReplica<TypedRows>>,
     late_item: Vec<EncryptedFrame>,
 }
 
 impl UnknownVersion {
     async fn set_aside_in_each_table(writes: usize) -> Self {
+        let both = async |apart: &Self, number| {
+            apart.write_to_both_tables(LOST_A_VERSION, number).await;
+        };
+        let apart = Self::set_aside(writes, both).await;
+        let held = apart.held(LOST_A_VERSION).await;
+        assert_eq!(held, TABLES.len() * writes);
+        apart
+    }
+    pub(super) async fn set_aside(writes: usize, write: impl AsyncFn(&Self, usize)) -> Self {
         for _ in 0..PAIRS {
             let mut apart = Self::opened().await;
             let fork = apart.devices[NEVER_KNEW_IT].followed_tip().await;
@@ -38,12 +46,10 @@ impl UnknownVersion {
                 continue;
             }
             for number in 0..writes {
-                apart.write_to_both_tables(LOST_A_VERSION, number).await;
+                write(&apart, number).await;
             }
             apart.late_item = apart.item_of_the_other_device_on_the_lost_line().await;
             apart.meet_and_follow(SHARED).await;
-            let held = apart.held(LOST_A_VERSION).await;
-            assert_eq!(held, TABLES.len() * writes);
             let lost = apart.lineage.definition(LOST).hash();
             let known = apart.devices[NEVER_KNEW_IT].tip_schema(lost).await;
             assert!(known.unwrap().is_none());
@@ -64,7 +70,7 @@ impl UnknownVersion {
         }
         apart
     }
-    async fn open_another(&mut self) -> usize {
+    pub(super) async fn open_another(&mut self) -> usize {
         let device = self.devices.len();
         let path = self.dir.path().join(format!("{device}.db"));
         let key = PrivateKey::new();
@@ -81,7 +87,7 @@ impl UnknownVersion {
         let graph = replica.tip_graph(self.lineage.domain).await.unwrap();
         graph.seal(fork).unwrap().unwrap().id().unwrap()
     }
-    async fn follow(&self, device: usize, version: u32) {
+    pub(super) async fn follow(&self, device: usize, version: u32) {
         let replica = &self.devices[device];
         if replica.pending_schema().await.unwrap().is_some() {
             let config = self.lineage.config(version, &self.keys[device]);
@@ -90,7 +96,7 @@ impl UnknownVersion {
         }
         replica.finalize_path(self.lineage.domain).await.unwrap();
     }
-    async fn meet_and_follow(&self, version: u32) {
+    pub(super) async fn meet_and_follow(&self, version: u32) {
         let [one, other] = BOTH.map(|device| &self.devices[device]);
         crate::tests::exchange_graphs(one, other, self.lineage.domain).await;
         crate::tests::exchange_graphs(other, one, self.lineage.domain).await;
@@ -98,7 +104,7 @@ impl UnknownVersion {
             self.follow(device, version).await;
         }
     }
-    async fn write_to_both_tables(&self, device: usize, number: usize) {
+    pub(super) async fn write_to_both_tables(&self, device: usize, number: usize) {
         for insert in [
             "INSERT INTO items(key,title) VALUES(?,'title')",
             "INSERT INTO tags(key,label) VALUES(?,'label')",
@@ -145,27 +151,18 @@ impl UnknownVersion {
         let of_the_table = |change: &&crate::HeldChange| change.intents[0].scope == scope;
         held.iter().filter(of_the_table).count()
     }
-    async fn held(&self, device: usize) -> usize {
+    pub(super) async fn held(&self, device: usize) -> usize {
         self.devices[device].held_changes().await.unwrap().len()
     }
-    async fn set_aside_items_offered_to(
-        &self,
-        device: usize,
-    ) -> (Vec<EncryptedFrame>, Option<Hash>) {
-        let key = &self.keys[device];
+    pub(super) async fn offered_to_the_peer(&self, table: &str) -> Vec<EncryptedFrame> {
+        let key = &self.keys[NEVER_KNEW_IT];
         let credentials = self.lineage.credentials(SHARED, key);
-        let holder = &self.devices[the_other(device)];
-        let scope = self.lineage.scope("items");
-        let page = holder.held_frame_page(
-            key.public_key(),
-            &credentials,
-            scope,
-            None,
-            crate::MAX_SECURE_FRAME,
-        );
-        page.await.unwrap()
+        let (peer, scope) = (key.public_key(), self.lineage.scope(table));
+        let holder = &self.devices[LOST_A_VERSION];
+        let page = holder.held_frame_page(peer, &credentials, scope, None, crate::MAX_SECURE_FRAME);
+        page.await.unwrap().0
     }
-    async fn sessions(
+    pub(super) async fn sessions(
         &self,
         client: usize,
         server: usize,
@@ -194,13 +191,14 @@ impl UnknownVersion {
         served.unwrap();
         unfinished
     }
-    async fn exchange_rows(&self, client: usize) {
-        let server = the_other(client);
+    pub(super) async fn exchange_rows(&self, client: usize, server: usize) {
         let (mut session, mut serving) = self.sessions(client, server).await;
         let (served, ()) = tokio::join!(serving.serve_to_end(&self.devices[server]), async {
-            for table in TABLES {
-                let (replica, scope) = (&self.devices[client], self.lineage.scope(table));
-                let quota = crate::MAX_SECURE_FRAME / 2;
+            let (replica, quota) = (&self.devices[client], crate::MAX_SECURE_FRAME / 2);
+            let scopes = TABLES.map(|table| self.lineage.scope(table));
+            let unfinished = session.sync_held_changes(replica, &scopes, quota).await;
+            assert!(!unfinished.unwrap());
+            for scope in scopes {
                 session.trade(replica, scope, quota).await.unwrap();
                 session.push(replica, scope, quota).await.unwrap();
             }
@@ -235,7 +233,7 @@ async fn rows_get_their_turn_after_more_writes_of_an_unknown_version_than_a_sess
         assert_eq!(apart.held(NEVER_KNEW_IT).await, 0);
 
         apart.write_to_both_tables(NEVER_KNEW_IT, WRITES).await;
-        apart.exchange_rows(client).await;
+        apart.exchange_rows(client, the_other(client)).await;
         let rows = titles(&apart.devices[NEVER_KNEW_IT]).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(titles(&apart.devices[LOST_A_VERSION]).await, rows);
@@ -301,17 +299,4 @@ async fn a_page_with_writes_of_a_known_and_an_unknown_version_leaves_the_known_o
     let held = peer.held_changes().await.unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].intents[0].scope, apart.lineage.scope("items"));
-}
-
-#[tokio::test]
-async fn a_write_of_an_unknown_version_by_a_removed_author_is_refused() {
-    let apart = UnknownVersion::set_aside_in_each_table(1).await;
-    let peer = &apart.devices[NEVER_KNEW_IT];
-    let (frames, _) = apart.set_aside_items_offered_to(NEVER_KNEW_IT).await;
-    peer.receive_held_frames(frames.clone()).await.unwrap();
-    let author = &apart.keys[LOST_A_VERSION];
-    let removed = node_revocation(&apart.lineage, author, RevocationMode::Lost, Vec::new());
-    peer.learn_revocations(&removed).await.unwrap();
-    let refused = peer.receive_held_frames(frames).await;
-    assert!(matches!(refused, Err(Error::Rejected(_))), "{refused:?}");
 }

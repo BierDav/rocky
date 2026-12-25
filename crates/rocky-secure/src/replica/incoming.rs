@@ -597,7 +597,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Outcome::Waiting(WaitReason::OpeningKey));
             };
             if reach == tips::FrameReach::Held
-                && let Err(error) = self.verify_frame_authority(frame, time)
+                && let Err(error) = self.admitted_frame_authority(frame, time)
             {
                 self.reject(operation.hash).await?;
                 {

@@ -21,21 +21,30 @@ pub(super) const UNOFFERED_FRAMES: &str = "SELECT u.hash,u.bundle,u.members,u.wr
 const HELD_WALKS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeldWalk {
+pub(crate) struct HeldTokens {
+    pub(crate) ours: Commitment,
+    pub(crate) theirs: Commitment,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeldWalk {
+    pub(crate) began_at: HeldTokens,
+    pub(crate) next: Option<HeldStep>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldStep {
     Pulling(Option<Hash>),
     Pushing(Option<Hash>),
 }
 #[derive(Default)]
 pub(crate) struct HeldWalks(BTreeMap<(PublicKey, ResourceScope), HeldWalk>);
 impl<A> EncryptedReplica<A> {
-    pub(crate) fn held_walk(&self, peer: PublicKey, scope: ResourceScope) -> HeldWalk {
+    pub(crate) fn held_walk(&self, peer: PublicKey, scope: ResourceScope) -> Option<HeldWalk> {
         self.held_walks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
             .get(&(peer, scope))
             .copied()
-            .unwrap_or(HeldWalk::Pulling(None))
     }
     pub(crate) fn keep_held_walk(
         &self,

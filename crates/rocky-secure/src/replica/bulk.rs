@@ -114,6 +114,29 @@ impl<A: RowApplication> Inner<A> {
         self.row_payload(frame)
             .is_ok_and(|payload| payload.is_record())
     }
+    pub(super) async fn lacks_migration_descriptor(
+        &self,
+        domain: rocky_core::Scope,
+        tip: TipId,
+    ) -> Result<bool, Error> {
+        let publication = rocky_core::commitment("rocky.sdk.migration.v3", &tip.0);
+        if self.migration_record(publication).await?.is_some() {
+            return Ok(false);
+        }
+        let graph = self.graph_for(domain)?;
+        let mut openings = graph.openings().iter();
+        let Some(opening) = openings.find(|opening| opening.tip().ok() == Some(tip)) else {
+            return Ok(false);
+        };
+        let parent = graph
+            .seal_by_id(opening.statement.seal)
+            .map_err(credential)?;
+        Ok(matches!(
+            parent.statement.action,
+            rocky_credentials::SealAction::Close
+        ) && graph.schema_any(parent.statement.tip).map_err(credential)?
+            != opening.statement.schema)
+    }
     pub(super) async fn check_migration_frame(
         &self,
         frame: &EncryptedFrame,
@@ -129,21 +152,12 @@ impl<A: RowApplication> Inner<A> {
                 {
                     return Err(denied("migration inclusion proof missing"));
                 }
-            } else if !self.is_record_frame(frame) {
-                let graph = self.graph_for(op.header.extensions.scope.domain)?;
-                if let Some(opening) = graph.openings().iter().find(|o| o.tip().ok() == Some(tip)) {
-                    let parent = graph
-                        .seal_by_id(opening.statement.seal)
-                        .map_err(credential)?;
-                    if matches!(
-                        parent.statement.action,
-                        rocky_credentials::SealAction::Close
-                    ) && graph.schema_any(parent.statement.tip).map_err(credential)?
-                        != opening.statement.schema
-                    {
-                        return Err(denied("migration descriptor missing; acquisition pending"));
-                    }
-                }
+            } else if !self.is_record_frame(frame)
+                && self
+                    .lacks_migration_descriptor(op.header.extensions.scope.domain, tip)
+                    .await?
+            {
+                return Err(denied("migration descriptor missing; acquisition pending"));
             }
             return Ok(None);
         };

@@ -1,4 +1,5 @@
 use super::super::compaction::{follow_main, revoked_signers::node_revocation, scalar, titles};
+use super::unknown_versions::fixed_key;
 use super::*;
 use std::collections::BTreeSet;
 
@@ -9,7 +10,7 @@ const EVERYONE: [usize; 3] = [LOSES, WINS, READS];
 const WITHOUT_TAGS: u32 = 1;
 const ADDS_TAGS: u32 = 2;
 const ADDS_A_FIELD: u32 = 3;
-const PAIRS: usize = 64;
+const PAIRS: u8 = 64;
 
 type Writes<'a> = &'a [(&'a str, &'a str)];
 
@@ -39,11 +40,11 @@ impl LostTable {
         Self::opened_at(WITHOUT_TAGS, Some((device, table))).await
     }
     async fn opened_at(shared: u32, unread: Option<(usize, &'static str)>) -> Self {
-        for _ in 0..PAIRS {
+        for pair in 0..PAIRS {
             let mut line = Self {
-                lineage: Lineage::new(),
+                lineage: Lineage::pinned(pair),
                 dir: Scratch::new().await,
-                keys: EVERYONE.map(|_| PrivateKey::new()).into(),
+                keys: EVERYONE.map(|device| fixed_key(pair, device)).into(),
                 devices: Vec::new(),
                 unread,
                 shared,

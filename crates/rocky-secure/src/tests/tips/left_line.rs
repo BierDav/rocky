@@ -119,6 +119,12 @@ async fn a_waiting_row_write_leaves_a_line_only_with_the_right_to_make_it() {
         assert_eq!(status, ReceiveStatus::PendingDependencies);
 
         line.leaves_the_line(&reader).await;
+        assert_eq!(line.held_rows(&reader).await, [(public, [APPLIED; 32])]);
+        assert_eq!(scalar(&reader, UNFINISHED).await, 1);
+
+        crate::CLOCK_SKEW.with(|skew| skew.set(AHEAD_OF_THE_READERS_CLOCK));
+        reader.settle().await.unwrap();
+        crate::CLOCK_SKEW.with(|skew| skew.set(0));
         let mut expected = vec![(public, [APPLIED; 32])];
         expected.extend(permitted.then_some((public, [WAITS; 32])));
         let mut held = line.held_rows(&reader).await;
@@ -158,6 +164,7 @@ async fn the_applied_half_of_a_transaction_leaves_a_line_without_a_half_that_had
         assert_eq!(scalar(&reader, UNFINISHED).await, 1);
 
         line.leaves_the_line(&reader).await;
+        reader.settle().await.unwrap();
         let mut expected = vec![(public, [APPLIED; 32])];
         expected.extend(permitted.then_some((private, [WAITS; 32])));
         expected.sort_unstable();

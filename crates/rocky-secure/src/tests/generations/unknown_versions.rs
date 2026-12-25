@@ -1,4 +1,4 @@
-use super::super::compaction::{follow_main, titles};
+use super::super::compaction::{follow_main, scalar, titles};
 use super::*;
 
 pub(super) const LOST_A_VERSION: usize = 0;
@@ -87,6 +87,22 @@ impl UnknownVersion {
         self.devices.push(opened);
         device
     }
+    async fn a_new_device_joins_the_line_of(&mut self, sponsor: usize) -> usize {
+        let device = self.devices.len();
+        let path = self.dir.path().join(format!("{device}.db"));
+        let key = fixed_key(self.pair, device);
+        let (lineage, sponsor) = (&self.lineage, &self.devices[sponsor]);
+        let graph = sponsor.tip_graph(lineage.domain).await.unwrap();
+        let (app, config) = (lineage.app(SHARED), lineage.config(SHARED, &key));
+        let main = Some("main".into());
+        let joins = EncryptedReplica::open_following(path, app, config, graph, main);
+        let joins = joins.await.unwrap();
+        let (schema, domain, readers) = lineage.projection(SHARED);
+        joins.install_tables(schema, domain, readers).await.unwrap();
+        self.keys.push(key);
+        self.devices.push(joins);
+        device
+    }
     async fn publish(&self, device: usize, version: u32, fork: rocky_core::TipId) -> Commitment {
         let replica = &self.devices[device];
         self.lineage.publish(replica, version).await.unwrap();
@@ -146,10 +162,36 @@ impl UnknownVersion {
         }
         unreachable!("half of all lines lose");
     }
+    async fn reopen(&mut self, device: usize, version: u32) {
+        drop(self.devices.remove(device));
+        let (path, key) = (
+            self.dir.path().join(format!("{device}.db")),
+            &self.keys[device],
+        );
+        let reopened = self.lineage.reopen(&path, key, SHARED, version).await;
+        self.devices.insert(device, reopened.unwrap());
+    }
+    async fn gets_a_new_line_node(&self, device: usize) {
+        let node = self.lineage.next_line_node(SHARED, &self.keys[device]);
+        let registered = self.devices[device].register_line_node(node).await;
+        registered.unwrap();
+    }
     async fn frames_of_an_item(&self, device: usize) -> Vec<EncryptedFrame> {
         let insert = "INSERT INTO items(key,title) VALUES('late','title')";
         let session = session(&self.devices[device]).await;
         let written = identity_insert(&session, insert, vec![]).await.unwrap();
+        written.committed.unwrap().frames
+    }
+    async fn transaction_in_both_tables(&self, device: usize) -> Vec<EncryptedFrame> {
+        let session = session(&self.devices[device]).await;
+        session.run("BEGIN", vec![]).await.unwrap();
+        for insert in [
+            "INSERT INTO items(key,title) VALUES('late','title')",
+            "INSERT INTO tags(key,label) VALUES('late','label')",
+        ] {
+            identity_insert(&session, insert, vec![]).await.unwrap();
+        }
+        let written = session.run("COMMIT", vec![]).await.unwrap();
         written.committed.unwrap().frames
     }
     async fn held_in(&self, device: usize, table: &str) -> usize {
@@ -219,6 +261,20 @@ impl UnknownVersion {
             assert!(!unfinished.unwrap());
             for scope in scopes {
                 session.trade(replica, scope, quota).await.unwrap();
+                session.push(replica, scope, quota).await.unwrap();
+            }
+            session.close().await.unwrap();
+        });
+        served.unwrap();
+    }
+    async fn catches_up(&self, client: usize, server: usize) {
+        let (mut session, mut serving) = self.sessions(client, server).await;
+        let (served, ()) = tokio::join!(serving.serve_to_end(&self.devices[server]), async {
+            let (replica, quota) = (&self.devices[client], crate::MAX_SECURE_FRAME / 2);
+            session.rebootstrap_at_seals(replica).await.unwrap();
+            for table in TABLES {
+                let scope = self.lineage.scope(table);
+                session.sync_scope(replica, scope, quota).await.unwrap();
                 session.push(replica, scope, quota).await.unwrap();
             }
             session.close().await.unwrap();
@@ -304,4 +360,164 @@ async fn a_page_with_writes_of_a_known_and_an_unknown_version_leaves_the_known_o
     let held = peer.held_changes().await.unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].intents[0].scope, apart.lineage.scope("items"));
+}
+
+const WAITING: &str = "SELECT COUNT(*) FROM secure_operations WHERE status='pending'";
+
+struct Skipped {
+    apart: UnknownVersion,
+    late: Vec<EncryptedFrame>,
+}
+
+impl Skipped {
+    const WRITER: usize = LOST_A_VERSION;
+    const WINNER: usize = NEVER_KNEW_IT;
+    const READER: usize = 3;
+
+    async fn a_transaction_waits_for_the_version_its_reader_skipped() -> Self {
+        for pair in 0..PAIRS {
+            let apart = UnknownVersion::opened(pair).await;
+            let fork = apart.devices[Self::WRITER].followed_tip().await;
+            let lost = apart.publish(Self::WRITER, LOST, fork).await;
+            let kept = apart.publish(Self::WINNER, SHARED, fork).await;
+            if kept < lost {
+                return Self::written_on_the_skipped_version(apart).await;
+            }
+        }
+        unreachable!("half of all pairs rank either way");
+    }
+    async fn written_on_the_skipped_version(mut apart: UnknownVersion) -> Self {
+        let late = apart.transaction_in_both_tables(Self::WRITER).await;
+        let writes = &apart.devices[Self::WRITER];
+        apart.lineage.publish(writes, SHARED).await.unwrap();
+        let joined = apart.a_new_device_joins_the_line_of(Self::WRITER).await;
+        assert_eq!(joined, Self::READER);
+        let reads = &apart.devices[Self::READER];
+        let skipped = apart.lineage.definition(LOST).hash();
+        assert!(reads.tip_schema(skipped).await.unwrap().is_none());
+        for received in reads.receive_all(late.clone()).await {
+            assert_eq!(received.unwrap(), crate::ReceiveStatus::PendingDependencies);
+        }
+        apart.write_to_both_tables(Self::READER, 0).await;
+        Self { apart, late }
+    }
+    fn reader(&self) -> &EncryptedReplica<TypedRows> {
+        &self.apart.devices[Self::READER]
+    }
+    async fn moves_to_the_winning_line(&self, device: usize) {
+        let [winner, moves] = [Self::WINNER, device].map(|device| &self.apart.devices[device]);
+        crate::tests::exchange_graphs(winner, moves, self.apart.lineage.domain).await;
+        self.apart.follow(device, SHARED).await;
+    }
+    async fn assert_the_transaction_waits_and_is_reported(&self) {
+        let skipped = self.apart.lineage.definition(LOST).hash();
+        assert!(self.reader().tip_schema(skipped).await.unwrap().is_none());
+        let waiting = scalar(self.reader(), WAITING).await;
+        assert_eq!(usize::try_from(waiting).unwrap(), self.late.len());
+        let blockers = self.reader().blockers().await.unwrap();
+        for table in TABLES {
+            let label = rocky_core::scope_label(&self.apart.lineage.scope(table));
+            let reported = blockers.iter().any(|blocker| {
+                blocker.scope == label
+                    && matches!(blocker.kind, rocky_core::BlockerKind::PendingFrames { .. })
+            });
+            assert!(reported, "{table} is missing in {blockers:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_that_waits_for_a_skipped_version_is_set_aside_once_the_version_arrives() {
+    let skipped = Skipped::a_transaction_waits_for_the_version_its_reader_skipped().await;
+    let (lineage, reads) = (&skipped.apart.lineage, skipped.reader());
+    let before = reads.held_changes().await.unwrap();
+    skipped.moves_to_the_winning_line(Skipped::READER).await;
+    skipped.assert_the_transaction_waits_and_is_reported().await;
+    let left = reads.held_changes().await.unwrap();
+    assert!(before.iter().all(|change| left.contains(change)));
+
+    lineage.publish(reads, LOST).await.unwrap();
+    skipped.apart.follow(Skipped::READER, LOST).await;
+    assert_eq!(scalar(reads, WAITING).await, 0);
+    let mut set_aside = reads.held_changes().await.unwrap();
+    set_aside.retain(|change| !left.contains(change));
+
+    let gets_it_late = &skipped.apart.devices[Skipped::WINNER];
+    crate::tests::exchange_graphs(reads, gets_it_late, lineage.domain).await;
+    skipped.apart.follow(Skipped::WINNER, LOST).await;
+    for received in gets_it_late.receive_all(skipped.late.clone()).await {
+        received.unwrap();
+    }
+    assert_eq!(set_aside.len(), 1);
+    assert_eq!(set_aside[0].intents.len(), TABLES.len());
+    assert_eq!(gets_it_late.held_changes().await.unwrap(), set_aside);
+}
+
+#[tokio::test]
+async fn a_transaction_whose_version_never_arrives_holds_up_no_later_write_of_its_author() {
+    let (reader, writer) = (Skipped::READER, Skipped::WRITER);
+    let mut skipped = Skipped::a_transaction_waits_for_the_version_its_reader_skipped().await;
+    for device in [reader, writer] {
+        skipped.moves_to_the_winning_line(device).await;
+    }
+    let on_the_shared_version = vec![text("0"), text("title")];
+    assert_eq!(
+        titles(skipped.reader()).await,
+        [on_the_shared_version.clone()]
+    );
+    skipped.apart.gets_a_new_line_node(writer).await;
+    let (seals_and_compacts, restarts) = (2, 3);
+    for number in 1..=4 {
+        if number == restarts {
+            skipped.apart.reopen(reader, SHARED).await;
+        }
+        let (lineage, writes) = (&skipped.apart.lineage, &skipped.apart.devices[writer]);
+        skipped.apart.write_to_both_tables(writer, number).await;
+        if number == seals_and_compacts {
+            lineage.publish(writes, SHARED).await.unwrap();
+            writes.finalize_path(lineage.domain).await.unwrap();
+            let compacted = writes.compact(lineage.domain, 0).await.unwrap();
+            assert!(compacted.compacted.is_some());
+        }
+        crate::tests::exchange_graphs(writes, skipped.reader(), lineage.domain).await;
+        skipped.apart.catches_up(reader, writer).await;
+        let reads = skipped.reader();
+        reads.finalize_path(lineage.domain).await.unwrap();
+        let rows = titles(writes).await;
+        assert_eq!(rows.len(), number + 1);
+        assert_eq!(rows[0], on_the_shared_version);
+        assert_eq!(titles(reads).await, rows);
+        skipped.assert_the_transaction_waits_and_is_reported().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_keeps_a_write_of_a_version_it_never_installed_when_its_line_is_lost() {
+    let mut apart = UnknownVersion::set_aside_in_each_table(1).await;
+    let losing = &apart.devices[ALSO_LOST_IT];
+    apart.lineage.publish(losing, SHARED).await.unwrap();
+    let joined = apart.a_new_device_joins_the_line_of(ALSO_LOST_IT).await;
+    let (lineage, joins) = (&apart.lineage, &apart.devices[joined]);
+    let missing = joins.missing_live_schemas().await.unwrap();
+    assert!(missing.contains(&lineage.definition(LOST).hash()));
+    for received in joins.receive_all(apart.late_item.clone()).await {
+        assert_eq!(received.unwrap(), crate::ReceiveStatus::PendingDependencies);
+    }
+    let waiting = scalar(joins, WAITING).await;
+    assert!(waiting > 0);
+
+    let winner = &apart.devices[NEVER_KNEW_IT];
+    let won = crate::tests::all_tip_statements(winner).await;
+    joins.receive_tip_statements(&won).await.unwrap();
+    assert_eq!(joins.followed_tip().await, winner.followed_tip().await);
+    assert_eq!(joins.held_changes().await.unwrap(), []);
+    assert_eq!(scalar(joins, WAITING).await, waiting);
+
+    let next = lineage.publish(winner, LOST).await.unwrap();
+    joins.receive_tip_statements(&next).await.unwrap();
+    lineage.install_required(joins).await;
+    let again = joins.receive_held_frames(apart.late_item.clone()).await;
+    again.unwrap();
+    assert_eq!(joins.held_changes().await.unwrap().len(), 1);
+    assert_eq!(scalar(joins, WAITING).await, 0);
 }

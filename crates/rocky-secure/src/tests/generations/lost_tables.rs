@@ -1,4 +1,6 @@
-use super::super::compaction::{follow_main, revoked_signers::node_revocation, scalar, titles};
+use super::super::compaction::{
+    follow_main, import_checkpoint_with, revoked_signers::node_revocation, scalar, titles,
+};
 use super::unknown_versions::fixed_key;
 use super::*;
 use std::collections::BTreeSet;
@@ -105,14 +107,15 @@ impl LostTable {
         let graph = self.devices[device].tip_graph(self.lineage.domain).await;
         graph.unwrap().seal(fork).unwrap().unwrap().id().unwrap()
     }
-    async fn write(&self, device: usize, statements: Writes<'_>) {
+    async fn write(&self, device: usize, statements: Writes<'_>) -> Vec<EncryptedFrame> {
         let session = session(&self.devices[device]).await;
         session.run("BEGIN", vec![]).await.unwrap();
         for (key, statement) in statements {
             let inserted = identity_insert(&session, statement, vec![text(key)]).await;
             inserted.unwrap();
         }
-        session.run("COMMIT", vec![]).await.unwrap();
+        let written = session.run("COMMIT", vec![]).await.unwrap();
+        written.committed.unwrap().frames
     }
     async fn publish(&self, device: usize, version: u32) {
         let replica = &self.devices[device];
@@ -142,27 +145,10 @@ impl LostTable {
             .await?;
         assert!(followed);
         if replica.line_node_needed().await {
-            let node = self.line_node(device, version);
+            let node = self.lineage.next_line_node(version, &self.keys[device]);
             replica.register_line_node(node).await?;
         }
         Ok(())
-    }
-    fn line_node(&self, device: usize, version: u32) -> crate::LineNode {
-        let first = &self.keys[device];
-        let user = rocky_core::commitment("lineage.user", first.public_key().as_bytes());
-        let (user, key) = (PrivateKey::from_bytes(&user), PrivateKey::new());
-        let mut chain = self.lineage.credentials(version, first);
-        let mut known = RevocationSet::new();
-        known.link(chain.certificate().unwrap().clone()).unwrap();
-        chain.0.pop();
-        let membership = known.membership().unwrap();
-        let sequence = membership.next_sequence(user.public_key()).unwrap();
-        let head = membership.head(user.public_key());
-        let previous = head.map(|head| head.certificate);
-        let credentials = chain
-            .certify_member(&user, &key, sequence, previous)
-            .unwrap();
-        crate::LineNode { key, credentials }
     }
     async fn learn_the_tips(&self, from: usize, to: usize) {
         let (from, to) = (&self.devices[from], &self.devices[to]);
@@ -424,6 +410,53 @@ async fn an_applied_half_leaves_the_lost_line_although_the_other_was_refused() {
 
     let followed = line.try_follow(READS, |version| SecureConfig {
         revocations: revocations.clone(),
+        ..line.config(READS, version)
+    });
+    followed.await.unwrap();
+    line.assert_holds_one_change_to(READS, &["tags"]).await;
+}
+
+#[tokio::test]
+async fn a_half_put_back_by_a_checkpoint_leaves_the_lost_line_although_the_other_was_refused() {
+    let mut line = LostTable::opened_unread(READS, "items").await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    line.write(LOSES, ONLY_THE_ADDED_TABLE).await;
+    line.publish(LOSES, ADDS_TAGS).await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    line.pull(LOSES, READS, &["tags"]).await;
+    let compacted = line.devices[LOSES].compact(line.lineage.domain, 0).await;
+    assert!(compacted.unwrap().compacted.is_some());
+
+    let never_arrives = [("never arrives", BOTH_TABLES[0].1)];
+    line.write(LOSES, &never_arrives).await;
+    let mut waits = line.write(LOSES, BOTH_TABLES).await;
+    line.pull(LOSES, READS, &["tags"]).await;
+    let reads = &line.devices[READS];
+    assert_eq!(scalar(reads, "SELECT COUNT(*) FROM tags").await, 2);
+    line.unread = None;
+    let [items, tags] = ["items", "tags"].map(|table| line.lineage.scope(table));
+    let mut keys = line.config(READS, ADDS_TAGS).keys;
+    keys.retain(|key| key.scope == items);
+    for key in keys {
+        line.devices[READS].install_key(key).await.unwrap();
+    }
+    let reads = &line.devices[READS];
+    waits.retain(|frame| frame.scope().unwrap() == items);
+    for received in reads.receive_all(waits).await {
+        assert_eq!(received.unwrap(), crate::ReceiveStatus::PendingDependencies);
+    }
+    let put_back = "SELECT COUNT(*) FROM secure_applied_before";
+    assert_eq!(scalar(reads, put_back).await, 0);
+    let credentials = line.lineage.credentials(ADDS_TAGS, &line.keys[READS]);
+    let (loses, key) = (&line.devices[LOSES], &line.keys[READS]);
+    import_checkpoint_with(credentials, loses, reads, key, tags).await;
+    assert!(scalar(reads, put_back).await > 0);
+
+    line.learn_the_tips(WINS, READS).await;
+    let followed = line.try_follow(READS, |version| SecureConfig {
+        revocations: line.loses_was_removed(),
         ..line.config(READS, version)
     });
     followed.await.unwrap();

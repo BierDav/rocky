@@ -9,14 +9,9 @@ pub(in crate::replica) enum HeldFrom {
     LeftLine,
 }
 
-struct AuthorRights<'a> {
-    grants: Vec<rocky_core::ResourceGrant>,
-    partition: Option<&'a rocky_core::PartitionTuple>,
-}
-
 pub(in crate::replica) enum PendingWrite {
     Stands,
-    Unopened,
+    Waits,
     Refused,
 }
 #[derive(Clone, Default)]
@@ -121,10 +116,7 @@ impl<A: RowApplication> Inner<A> {
                     if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
                         return Err(denied("held change requires a readable held scope"));
                     }
-                    Some(AuthorRights {
-                        grants,
-                        partition: self.authenticated_partition(scope)?,
-                    })
+                    Some((grants, self.authenticated_partition(scope)?))
                 }
                 HeldFrom::LeftLine => None,
             };
@@ -149,8 +141,92 @@ impl<A: RowApplication> Inner<A> {
                 stored.time = stored.time.min(operation.header.timestamp);
                 continue;
             }
-            for (write, row) in self.checked_rows(frame, payload, judged.as_ref())? {
-                stored.rows.push(stored_row(&write, row, &names));
+            let writes = payload.clone().into_writes();
+            if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
+                return Err(denied("held row change quota"));
+            }
+            let source = self
+                .graph_for(scope.domain)?
+                .schema_any(operation.header.extensions.tip)
+                .map_err(credential)?;
+            let definition = self.definition_at(&source).ok_or_else(|| {
+                Error::Incompatible("held source tip schema is not installed".into())
+            })?;
+            let source_fields: BTreeSet<_> =
+                definition.fields.iter().map(|field| field.id).collect();
+            if definition.publisher != *self.config.publisher.as_bytes()
+                || definition.app != scope.domain.app
+                || !definition
+                    .domains
+                    .iter()
+                    .any(|domain| domain.domain == scope.domain.domain)
+                || !definition
+                    .entities
+                    .iter()
+                    .any(|table| table.id == scope.table)
+                || writes.iter().any(|write| {
+                    write
+                        .change
+                        .before
+                        .iter()
+                        .chain(&write.change.after)
+                        .any(|image| image.keys().any(|field| !source_fields.contains(field)))
+                })
+            {
+                return Err(denied(
+                    "held frame fields are outside its source tip schema",
+                ));
+            }
+            let owned;
+            let application: &dyn RowApplication = if source == self.manifest {
+                self.app.as_ref()
+            } else {
+                owned = self
+                    .app
+                    .source_application(definition)
+                    .map_err(Error::Incompatible)?;
+                if owned.manifest().hash() != source {
+                    return Err(Error::Incompatible(
+                        "held source validator has a different manifest".into(),
+                    ));
+                }
+                owned.as_ref()
+            };
+            let source_permissions = if source == self.manifest {
+                BTreeSet::new()
+            } else {
+                application.permission_fields()
+            };
+            for write in &writes {
+                if !write.valid()
+                    || write.change.scope != scope
+                    || write.published_fields().iter().any(|field| {
+                        self.permission_fields.contains(field) || source_permissions.contains(field)
+                    })
+                {
+                    return Err(denied("held row/field transition denied"));
+                }
+                if let Some((grants, partition)) = &judged
+                    && (!write.permitted_by(grants)
+                        || application
+                            .row_partition(&write.change)
+                            .map_err(|error| denied(&error))?
+                            .as_ref()
+                            != *partition)
+                {
+                    return Err(denied("held row/field transition denied"));
+                }
+                application
+                    .validate_write(write)
+                    .map_err(|error| denied(&error))?;
+                let row = match application
+                    .row_identity(&write.change)
+                    .map_err(|error| denied(&error))?
+                {
+                    Some(id) => super::identity::incarnation(id),
+                    None => write.change.row,
+                };
+                stored.rows.push(stored_row(write, row, &names));
             }
             stored.time = stored.time.min(operation.header.timestamp);
         }
@@ -239,104 +315,6 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    fn checked_rows(
-        &self,
-        frame: &EncryptedFrame,
-        payload: &RowPayload,
-        rights: Option<&AuthorRights<'_>>,
-    ) -> Result<Vec<(RowWrite, Commitment)>, Error> {
-        let extension = &frame.operation_ref()?.header.extensions;
-        let scope = extension.scope;
-        let writes = payload.clone().into_writes();
-        if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
-            return Err(denied("held row change quota"));
-        }
-        let source = self
-            .graph_for(scope.domain)?
-            .schema_any(extension.tip)
-            .map_err(credential)?;
-        let definition = self
-            .definition_at(&source)
-            .ok_or_else(|| Error::Incompatible("held source tip schema is not installed".into()))?;
-        let source_fields: BTreeSet<_> = definition.fields.iter().map(|field| field.id).collect();
-        if definition.publisher != *self.config.publisher.as_bytes()
-            || definition.app != scope.domain.app
-            || !definition
-                .domains
-                .iter()
-                .any(|domain| domain.domain == scope.domain.domain)
-            || !definition
-                .entities
-                .iter()
-                .any(|table| table.id == scope.table)
-            || writes.iter().any(|write| {
-                write
-                    .change
-                    .before
-                    .iter()
-                    .chain(&write.change.after)
-                    .any(|image| image.keys().any(|field| !source_fields.contains(field)))
-            })
-        {
-            return Err(denied(
-                "held frame fields are outside its source tip schema",
-            ));
-        }
-        let owned;
-        let application: &dyn RowApplication = if source == self.manifest {
-            self.app.as_ref()
-        } else {
-            owned = self
-                .app
-                .source_application(definition)
-                .map_err(Error::Incompatible)?;
-            if owned.manifest().hash() != source {
-                return Err(Error::Incompatible(
-                    "held source validator has a different manifest".into(),
-                ));
-            }
-            owned.as_ref()
-        };
-        let source_permissions = if source == self.manifest {
-            BTreeSet::new()
-        } else {
-            application.permission_fields()
-        };
-        let mut checked = Vec::with_capacity(writes.len());
-        for write in writes {
-            if !write.valid()
-                || write.change.scope != scope
-                || write.published_fields().iter().any(|field| {
-                    self.permission_fields.contains(field) || source_permissions.contains(field)
-                })
-            {
-                return Err(denied("held row/field transition denied"));
-            }
-            if let Some(AuthorRights { grants, partition }) = rights
-                && (!write.permitted_by(grants)
-                    || application
-                        .row_partition(&write.change)
-                        .map_err(|error| denied(&error))?
-                        .as_ref()
-                        != *partition)
-            {
-                return Err(denied("held row/field transition denied"));
-            }
-            application
-                .validate_write(&write)
-                .map_err(|error| denied(&error))?;
-            let row = match application
-                .row_identity(&write.change)
-                .map_err(|error| denied(&error))?
-            {
-                Some(id) => crate::replica::identity::incarnation(id),
-                None => write.change.row,
-            };
-            checked.push((write, row));
-        }
-        Ok(checked)
-    }
-
     async fn hold_closed_frame(
         &self,
         frame: &EncryptedFrame,
@@ -358,13 +336,13 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
         time: u64,
-        applied: bool,
+        once_applied: bool,
         reseeds: &mut BTreeSet<ResourceScope>,
     ) -> Result<Outcome, Error> {
         let payload = self.row_payload(frame)?;
         if let Some(membership) = payload.membership() {
             return self
-                .hold_bundle_of_a_lost_line(frame, membership, time, applied, reseeds)
+                .hold_bundle_of_a_lost_line(frame, membership, time, once_applied, reseeds)
                 .await;
         }
         let frames = [(frame.clone(), payload)];
@@ -582,6 +560,11 @@ impl<A: RowApplication> Inner<A> {
                 && self
                     .opening_key(extension.scope, extension.generation)
                     .is_some()
+                && (status != "pending"
+                    || matches!(
+                        self.checked_before_applying(&frame).await?,
+                        PendingWrite::Stands
+                    ))
             {
                 self.hold_closed_one(&frame, time).await?;
             }
@@ -668,10 +651,11 @@ impl<A: RowApplication> Inner<A> {
                     Some("pending") => false,
                     _ => continue,
                 };
+                let once_applied = applied || self.applied_before(operation.hash).await?;
                 if !applied {
                     match self.checked_before_applying(&frame).await? {
                         PendingWrite::Stands => {}
-                        PendingWrite::Unopened => continue,
+                        PendingWrite::Waits => continue,
                         PendingWrite::Refused => {
                             self.reject(operation.hash).await?;
                             continue;
@@ -679,11 +663,11 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 match self
-                    .hold_frame_of_a_lost_line(&frame, now()?, applied, &mut reseeds)
+                    .hold_frame_of_a_lost_line(&frame, now()?, once_applied, &mut reseeds)
                     .await
                 {
                     Ok(Outcome::Applied) => held += 1,
-                    Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_)) if !applied => {
+                    Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_)) if !once_applied => {
                         self.reject(operation.hash).await?;
                     }
                     Ok(_) => return Err(denied("cannot leave an incomplete held bundle")),
@@ -734,30 +718,30 @@ impl<A: RowApplication> Inner<A> {
         if self.revoked_before_it_applied(frame).await? {
             return Ok(PendingWrite::Refused);
         }
-        if self.open_payload(frame).is_err() {
-            return Ok(PendingWrite::Unopened);
+        let header = &frame.operation_ref()?.header;
+        let version = self.manifest_of_tip(header.extensions.tip)?;
+        if self.definition_at(&version).is_none() {
+            return Ok(PendingWrite::Waits);
         }
-        if self.applied_before(frame.operation_ref()?.hash).await? {
-            return Ok(PendingWrite::Stands);
-        }
-        match self.check_rights_of_a_waiting_write(frame) {
-            Ok(()) => Ok(PendingWrite::Stands),
+        let Ok(opened) = self.open_payload(frame) else {
+            return Ok(PendingWrite::Waits);
+        };
+        match self.decode_row_payload(frame, &opened.payload) {
+            Ok(payload) if !payload.is_rows() => Ok(PendingWrite::Stands),
+            Ok(_) if self.applied_before(frame.id()?).await? => Ok(PendingWrite::Stands),
+            Ok(_) => Ok(PendingWrite::Waits),
             Err(Error::Rejected(_) | Error::Protocol(_)) => Ok(PendingWrite::Refused),
             Err(error) => Err(error),
         }
     }
-    fn check_rights_of_a_waiting_write(&self, frame: &EncryptedFrame) -> Result<(), Error> {
-        let payload = self.row_payload(frame)?;
-        if payload.is_record() || payload.intent().is_some() {
-            return Ok(());
-        }
-        let scope = frame.operation_ref()?.header.extensions.scope;
-        let rights = AuthorRights {
-            grants: self.rights_its_credentials_gave(frame)?,
-            partition: self.authenticated_partition(scope)?,
-        };
-        self.checked_rows(frame, &payload, Some(&rights))
-            .map(|_| ())
+    pub(in crate::replica) fn is_set_aside_row_write(
+        &self,
+        frame: &EncryptedFrame,
+    ) -> Result<bool, Error> {
+        Ok(self.frame_reach(frame)? == tips::FrameReach::Held
+            && self
+                .row_payload(frame)
+                .is_ok_and(|payload| payload.is_rows()))
     }
     async fn can_be_set_aside_here(
         &self,
@@ -773,9 +757,10 @@ impl<A: RowApplication> Inner<A> {
         Ok(!self.lacks_the_lost_version_of(frame).await?)
     }
     async fn lacks_the_lost_version_of(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
-        let line = &frame.operation_ref()?.header.extensions;
-        Ok(self.held_schema_is_missing(frame)?
-            || (self.frame_reach(frame)? == tips::FrameReach::Held
+        let header = &frame.operation_ref()?.header;
+        let line = &header.extensions;
+        Ok(self.held_schema_is_missing(header)?
+            || (self.header_reach(header)? == tips::FrameReach::Held
                 && self
                     .lacks_migration_descriptor(line.scope.domain, line.tip)
                     .await?))

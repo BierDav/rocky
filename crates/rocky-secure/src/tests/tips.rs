@@ -1,5 +1,7 @@
 use super::*;
 mod frontiers;
+#[cfg(not(target_family = "wasm"))]
+mod left_line;
 mod line_authors;
 mod refresh;
 use crate::storage::rows;

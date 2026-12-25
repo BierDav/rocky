@@ -1090,6 +1090,15 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(false)
     }
+    async fn forget_replay_of_an_absent_table(&self, id: i64) -> Result<(), Error> {
+        self.clear_seal_anchor(id).await?;
+        self.drop_seal_bounds(id, i64::MAX).await?;
+        self.forget_seal_rows(id, i64::MAX).await?;
+        self.conn
+            .execute("DELETE FROM secure_replayed WHERE scope=?", [id])
+            .await?;
+        Ok(())
+    }
     pub(super) async fn withdraw_schema_switch(
         &mut self,
         scope: Scope,
@@ -1428,7 +1437,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let resource: ResourceScope = decode(bytes)?;
             if resource.domain == scope && !self.tables.contains(&resource.table) {
-                self.clear_seal_anchor(*id).await?;
+                self.forget_replay_of_an_absent_table(*id).await?;
             }
         }
         self.invalidate_context();

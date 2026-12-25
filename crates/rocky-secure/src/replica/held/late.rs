@@ -2,6 +2,18 @@ use super::*;
 use crate::replica::incoming::Outcome;
 
 const REFRESH_RECORDS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::replica) enum HeldFrom {
+    Arrival,
+    LeftLine,
+}
+
+pub(in crate::replica) enum PendingWrite {
+    Stands,
+    Unopened,
+    Refused,
+}
 #[derive(Clone, Default)]
 struct Refresh {
     generation: Option<Commitment>,
@@ -64,6 +76,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frames: &[(EncryptedFrame, RowPayload)],
         time: u64,
+        from: HeldFrom,
         reseeds: &mut BTreeSet<ResourceScope>,
     ) -> Result<(), Error> {
         let Some((first, payload)) = frames.first() else {
@@ -97,10 +110,16 @@ impl<A: RowApplication> Inner<A> {
         for (frame, payload) in frames {
             let operation = frame.operation_ref()?;
             let scope = operation.header.extensions.scope;
-            let grants = self.verify_frame_authority(frame, time)?;
-            if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
-                return Err(denied("held change requires a readable held scope"));
-            }
+            let judged = match from {
+                HeldFrom::Arrival => {
+                    let grants = self.verify_frame_authority(frame, time)?;
+                    if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
+                        return Err(denied("held change requires a readable held scope"));
+                    }
+                    Some((grants, self.authenticated_partition(scope)?))
+                }
+                HeldFrom::LeftLine => None,
+            };
             if payload.is_record() {
                 continue;
             }
@@ -181,15 +200,19 @@ impl<A: RowApplication> Inner<A> {
             for write in &writes {
                 if !write.valid()
                     || write.change.scope != scope
-                    || !write.permitted_by(&grants)
                     || write.published_fields().iter().any(|field| {
                         self.permission_fields.contains(field) || source_permissions.contains(field)
                     })
-                    || application
-                        .row_partition(&write.change)
-                        .map_err(|error| denied(&error))?
-                        .as_ref()
-                        != self.authenticated_partition(scope)?
+                {
+                    return Err(denied("held row/field transition denied"));
+                }
+                if let Some((grants, partition)) = &judged
+                    && (!write.permitted_by(grants)
+                        || application
+                            .row_partition(&write.change)
+                            .map_err(|error| denied(&error))?
+                            .as_ref()
+                            != *partition)
                 {
                     return Err(denied("held row/field transition denied"));
                 }
@@ -231,26 +254,11 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .is_empty();
         }
-        let resolved = collect_rows(
-            self.conn
-                .query(
-                    "SELECT authority FROM secure_held_resolved WHERE id=?",
-                    [id.to_vec()],
-                )
-                .await?,
-        )
-        .await?;
-        let resolved = match resolved.first().map(Vec::as_slice) {
-            Some([SqlValue::Blob(bytes)]) => {
-                let grants: Vec<rocky_core::ResourceGrant> = decode(bytes)?;
-                stored
-                    .scopes()
-                    .all(|scope| self.can_read_key(scope, &grants))
+        let dropped = self.dropped_with_all_of(id, frames).await?;
+        if !dropped && !migration && !stored.is_empty() {
+            if let Some(earlier) = self.stored_held(id).await? {
+                stored.add_what_only_the_earlier_one_has(earlier);
             }
-            None => false,
-            _ => return Err(Error::Corrupt("held resolution authority".into())),
-        };
-        if !resolved && !migration && !stored.is_empty() {
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO secure_held VALUES(?,?)",
@@ -307,7 +315,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(in crate::replica) async fn hold_closed_frame(
+    async fn hold_closed_frame(
         &self,
         frame: &EncryptedFrame,
         time: u64,
@@ -319,7 +327,26 @@ impl<A: RowApplication> Inner<A> {
                 .hold_closed_bundle(frame, membership, time, reseeds)
                 .await;
         }
-        self.hold_members(&[(frame.clone(), payload)], time, reseeds)
+        let frames = [(frame.clone(), payload)];
+        self.hold_members(&frames, time, HeldFrom::Arrival, reseeds)
+            .await?;
+        Ok(Outcome::Applied)
+    }
+    async fn hold_frame_of_a_lost_line(
+        &self,
+        frame: &EncryptedFrame,
+        time: u64,
+        applied: bool,
+        reseeds: &mut BTreeSet<ResourceScope>,
+    ) -> Result<Outcome, Error> {
+        let payload = self.row_payload(frame)?;
+        if let Some(membership) = payload.membership() {
+            return self
+                .hold_bundle_of_a_lost_line(frame, membership, time, applied, reseeds)
+                .await;
+        }
+        let frames = [(frame.clone(), payload)];
+        self.hold_members(&frames, time, HeldFrom::LeftLine, reseeds)
             .await?;
         Ok(Outcome::Applied)
     }
@@ -611,42 +638,98 @@ impl<A: RowApplication> Inner<A> {
                         entry.insert(Self::frame_path(graph, extension.tip, target)?)
                     }
                 };
-                if !path.admits(author, extension.author_sequence)?
-                    && self.stored_status(operation.hash).await?.as_deref() != Some("held")
-                {
-                    match self.hold_closed_frame(&frame, now()?, &mut reseeds).await? {
-                        Outcome::Applied => held += 1,
-                        Outcome::Waiting(_) | Outcome::Blocked(_) | Outcome::Ahead(_) => {
-                            return Err(denied("cannot leave an incomplete held bundle"));
+                if path.admits(author, extension.author_sequence)? {
+                    continue;
+                }
+                let applied = match self.stored_status(operation.hash).await?.as_deref() {
+                    Some("applied") => true,
+                    Some("pending") => false,
+                    _ => continue,
+                };
+                if !applied {
+                    match self.checked_before_applying(&frame).await? {
+                        PendingWrite::Stands => {}
+                        PendingWrite::Unopened => continue,
+                        PendingWrite::Refused => {
+                            self.reject(operation.hash).await?;
+                            continue;
                         }
-                        Outcome::Rejected(reason) => return Err(denied(&reason)),
                     }
+                }
+                match self
+                    .hold_frame_of_a_lost_line(&frame, now()?, applied, &mut reseeds)
+                    .await
+                {
+                    Ok(Outcome::Applied) => held += 1,
+                    Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_)) if !applied => {
+                        self.reject(operation.hash).await?;
+                    }
+                    Ok(_) => return Err(denied("cannot leave an incomplete held bundle")),
+                    Err(error) => return Err(error),
                 }
             }
         }
     }
 
-    pub(in crate::replica) async fn record_held_resolution(
+    async fn dropped_with_all_of(
         &self,
         id: Commitment,
-        authority: &[rocky_core::ResourceGrant],
-    ) -> Result<(), Error> {
+        frames: &[(EncryptedFrame, RowPayload)],
+    ) -> Result<bool, Error> {
+        for (frame, _) in frames.iter().filter(|(_, payload)| !payload.is_record()) {
+            let set_aside_before_the_drop = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT 1 FROM secure_held_resolved r JOIN secure_held_frames f ON f.id=r.id WHERE r.id=? AND f.hash=?",
+                        [id.to_vec(), frame.id()?.as_bytes().to_vec()],
+                    )
+                    .await?,
+            )
+            .await?;
+            if set_aside_before_the_drop.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    async fn stored_held(&self, id: Commitment) -> Result<Option<Stored>, Error> {
         let held = collect_rows(
             self.conn
                 .query("SELECT change FROM secure_held WHERE id=?", [id.to_vec()])
                 .await?,
         )
         .await?;
-        if let Some([SqlValue::Blob(bytes)]) = held.first().map(Vec::as_slice) {
-            let stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
-            if stored
-                .scopes()
-                .any(|scope| !self.can_read_key(scope, authority))
-            {
-                return Err(denied(
-                    "held resolution requires read authority for every held scope",
-                ));
-            }
+        match held.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(bytes)]) => decode_bounded(bytes, MAX_BUNDLE_BYTES * 2).map(Some),
+            None => Ok(None),
+            _ => Err(Error::Corrupt("held change".into())),
+        }
+    }
+    pub(in crate::replica) async fn checked_before_applying(
+        &self,
+        frame: &EncryptedFrame,
+    ) -> Result<PendingWrite, Error> {
+        if self.revoked_before_it_applied(frame).await? {
+            return Ok(PendingWrite::Refused);
+        }
+        Ok(match self.open_payload(frame) {
+            Ok(_) => PendingWrite::Stands,
+            Err(_) => PendingWrite::Unopened,
+        })
+    }
+    pub(in crate::replica) async fn record_held_resolution(
+        &self,
+        id: Commitment,
+        authority: &[rocky_core::ResourceGrant],
+    ) -> Result<(), Error> {
+        if let Some(stored) = self.stored_held(id).await?
+            && stored.scopes().any(|scope| {
+                self.tables.contains(&scope.table) && !self.can_read_key(scope, authority)
+            })
+        {
+            return Err(denied(
+                "held resolution requires read authority for every held scope",
+            ));
         }
         self.conn.execute("INSERT INTO secure_held_resolved VALUES(?,?) ON CONFLICT(id) DO UPDATE SET authority=excluded.authority", [id.to_vec(), encode(&authority)?]).await?;
         self.conn

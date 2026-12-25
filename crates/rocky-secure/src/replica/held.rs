@@ -2,6 +2,7 @@ pub(super) mod late;
 mod listing;
 use super::checkpoint::hash_of;
 use super::*;
+pub(super) use late::{HeldFrom, PendingWrite};
 use p2panda_core::{Header, Signature, validate_header};
 
 const UNOFFERED: &str = "CREATE TABLE IF NOT EXISTS secure_unoffered(hash BLOB PRIMARY KEY,bundle BLOB NOT NULL,members INTEGER NOT NULL,writes BLOB NOT NULL) WITHOUT ROWID";
@@ -144,7 +145,7 @@ pub struct HeldIntent {
     pub table: String,
     pub statements: Vec<rocky_core::replay::IntentStatement>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HeldKind {
     Insert,
     Update,
@@ -199,6 +200,17 @@ impl Stored {
             .map(|row| row.scope)
             .chain(self.intents.iter().map(|stored| stored.intent.scope))
     }
+    fn add_what_only_the_earlier_one_has(&mut self, earlier: Self) {
+        let written: BTreeSet<_> = self.rows.iter().map(StoredRow::write).collect();
+        let mut rows = earlier.rows;
+        rows.retain(|row| !written.contains(&row.write()));
+        self.rows.extend(rows);
+        let tables: BTreeSet<_> = self.intents.iter().map(|of| of.intent.scope).collect();
+        let mut intents = earlier.intents;
+        intents.retain(|of| !tables.contains(&of.intent.scope));
+        self.intents.extend(intents);
+        self.time = self.time.min(earlier.time);
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct StoredRow {
@@ -213,6 +225,11 @@ struct StoredRow {
         serde_bytes::ByteBuf,
         bool,
     )>,
+}
+impl StoredRow {
+    fn write(&self) -> (ResourceScope, Commitment, HeldKind) {
+        (self.scope, self.row, self.kind)
+    }
 }
 struct Unoffered {
     hash: Hash,
@@ -1201,4 +1218,91 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 fn shared(error: &Error) -> Error {
     Error::Rejected(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocky_core::{AppId, DomainId, MeshId};
+
+    fn table(table: u8) -> ResourceScope {
+        ResourceScope {
+            domain: rocky_core::Scope {
+                mesh: MeshId([1; 16]),
+                app: AppId([2; 16]),
+                domain: DomainId([3; 16]),
+            },
+            encryption: [table; 32],
+            table: [table; 32],
+        }
+    }
+    fn row(scope: ResourceScope, row: u8, kind: HeldKind) -> StoredRow {
+        StoredRow {
+            scope,
+            table: "rows".into(),
+            row: [row; 32],
+            kind,
+            fields: Vec::new(),
+        }
+    }
+    fn change(rows: Vec<StoredRow>, tables: &[ResourceScope], time: u64) -> Stored {
+        let statements_to = |scope: &ResourceScope| StoredIntent {
+            intent: HeldIntent {
+                scope: *scope,
+                table: "statements".into(),
+                statements: Vec::new(),
+            },
+            tip: TipId([4; 32]),
+            author: [5; 32],
+            sequence: time,
+        };
+        Stored {
+            time,
+            rows,
+            intents: tables.iter().map(statements_to).collect(),
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_change_set_aside_again_without_one_frame_keeps_that_frames_rows_of_the_same_table() {
+        let more_than_a_frame = ROWS_PER_FRAME as u8 + 8;
+        let of_frames = |rows: std::ops::Range<u8>| {
+            rows.map(|number| row(table(1), number, HeldKind::Insert))
+                .collect::<Vec<_>>()
+        };
+        let earlier = change(of_frames(0..more_than_a_frame), &[], 1);
+        let mut again = change(of_frames(ROWS_PER_FRAME as u8..more_than_a_frame), &[], 2);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let mut listed: Vec<_> = again.rows.iter().map(|row| row.row[0]).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, (0..more_than_a_frame).collect::<Vec<_>>());
+        assert_eq!(again.time, 1);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_row_moved_in_a_change_set_aside_again_keeps_its_deletion_and_its_insertion() {
+        let moved = |kind| row(table(1), 7, kind);
+        let earlier = change(
+            vec![moved(HeldKind::Delete), moved(HeldKind::Insert)],
+            &[],
+            1,
+        );
+        let mut again = change(vec![moved(HeldKind::Insert)], &[], 1);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let kinds: Vec<_> = again.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, [HeldKind::Insert, HeldKind::Delete]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_change_set_aside_again_lists_each_tables_statements_once() {
+        let earlier = change(Vec::new(), &[table(1), table(2)], 1);
+        let mut again = change(Vec::new(), &[table(2), table(3)], 2);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let listed = again
+            .intents
+            .iter()
+            .map(|of| (of.intent.scope, of.sequence));
+        let listed: Vec<_> = listed.collect();
+        assert_eq!(listed, [(table(2), 2), (table(3), 2), (table(1), 1)]);
+    }
 }

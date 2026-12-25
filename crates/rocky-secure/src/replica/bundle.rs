@@ -1,3 +1,4 @@
+use super::held::{HeldFrom, PendingWrite};
 use super::incoming::Outcome;
 use super::*;
 use rocky_core::replay::IntentStatement;
@@ -710,7 +711,55 @@ impl<A: RowApplication> Inner<A> {
             let payload = self.membership_of(&frame, index, membership)?;
             members.push((frame, payload));
         }
-        self.hold_members(&members, time, reseeds).await?;
+        self.hold_members(&members, time, HeldFrom::Arrival, reseeds)
+            .await?;
+        Ok(Outcome::Applied)
+    }
+    pub(super) async fn hold_bundle_of_a_lost_line(
+        &self,
+        trigger: &EncryptedFrame,
+        membership: &Membership,
+        time: u64,
+        applied: bool,
+        reseeds: &mut BTreeSet<ResourceScope>,
+    ) -> Result<Outcome, Error> {
+        let operation = trigger.operation_ref()?;
+        let author = operation.header.public_key;
+        let holds_an_intent = self.row_payload(trigger)?.intent().is_some();
+        let mut members = Vec::new();
+        for (index, opening) in
+            self.opened_members(membership, operation.header.extensions.scope)?
+        {
+            let author_of_member = opening.author.unwrap_or(author);
+            let usable = match self.member(author_of_member, &opening).await? {
+                Member::Missing | Member::Settled(None) => continue,
+                Member::Rejected => None,
+                Member::Settled(Some(frame)) if self.open_payload(&frame).is_err() => continue,
+                Member::Settled(Some(frame)) => Some(frame),
+                Member::Pending(frame) => match self.checked_before_applying(&frame).await? {
+                    PendingWrite::Stands => Some(frame),
+                    PendingWrite::Unopened => continue,
+                    PendingWrite::Refused => None,
+                },
+            };
+            let member = usable
+                .filter(|_| author_of_member == author)
+                .and_then(|frame| {
+                    let payload = self.membership_of(&frame, index, membership).ok()?;
+                    (payload.intent().is_some() == holds_an_intent).then_some((frame, payload))
+                });
+            match member {
+                Some(member) => members.push(member),
+                None if applied => {}
+                None => return Ok(Outcome::Rejected("a bundle member is refused".into())),
+            }
+        }
+        let mut hashes = members.iter().map(|(frame, _)| frame.id());
+        if !hashes.any(|hash| hash.is_ok_and(|hash| hash == operation.hash)) {
+            return Err(denied("held frame is not its bundle member"));
+        }
+        self.hold_members(&members, time, HeldFrom::LeftLine, reseeds)
+            .await?;
         Ok(Outcome::Applied)
     }
     async fn required_members(
@@ -719,11 +768,24 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         time: u64,
     ) -> Result<Vec<(usize, Opening)>, Error> {
+        let grants = self.local_grants(time).unwrap_or_default();
+        let mut required = Vec::new();
+        for (index, opening) in self.opened_members(membership, scope)? {
+            if self.can_read_key(opening.scope, &grants) && self.holds(opening.scope).await? {
+                required.push((index, opening));
+            }
+        }
+        Ok(required)
+    }
+    fn opened_members(
+        &self,
+        membership: &Membership,
+        scope: ResourceScope,
+    ) -> Result<Vec<(usize, Opening)>, Error> {
         let count = membership.members.len();
         if count == 0 || count > MAX_BUNDLE_FRAMES || usize::from(membership.index) >= count {
             return Err(denied("invalid bundle membership"));
         }
-        let grants = self.local_grants(time).unwrap_or_default();
         let values = |scope| {
             self.partitions
                 .get(scope)
@@ -737,7 +799,7 @@ impl<A: RowApplication> Inner<A> {
                 own.is_none() || values(&key.scope) != own,
             )
         });
-        let mut required = Vec::new();
+        let mut opened = Vec::new();
         for (index, sealed) in membership.members.iter().enumerate() {
             for key in &keys {
                 let aad = member_aad(&membership.transaction, index, count, key.scope)?;
@@ -750,14 +812,12 @@ impl<A: RowApplication> Inner<A> {
                     sequence,
                     author,
                 };
-                if self.can_read_key(key.scope, &grants) && self.holds(key.scope).await? {
-                    required.push((index, opening));
-                }
+                opened.push((index, opening));
                 break;
             }
         }
-        required.sort_by_key(|(index, opening)| (opening.scope, opening.sequence, *index));
-        Ok(required)
+        opened.sort_by_key(|(index, opening)| (opening.scope, opening.sequence, *index));
+        Ok(opened)
     }
     pub(super) async fn publication_members(
         &self,

@@ -8,7 +8,7 @@ pub(crate) const SCHEMA: &[&str] = &[
 ];
 
 impl<A: RowApplication> Inner<A> {
-    async fn applied_before(&self, hash: Hash) -> Result<bool, Error> {
+    pub(super) async fn applied_before(&self, hash: Hash) -> Result<bool, Error> {
         Ok(!collect_rows(
             self.conn
                 .query(

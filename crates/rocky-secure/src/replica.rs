@@ -2294,6 +2294,20 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         self.historical_authority(&frame.operation_ref()?.header, frame.chain()?)
     }
+    pub(super) fn rights_its_credentials_gave(
+        &self,
+        frame: &EncryptedFrame,
+    ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
+        let header = &frame.operation_ref()?.header;
+        let credentials = frame.chain()?.credentials();
+        let links = credentials.0.iter();
+        let first = links.map(|link| link.capability.not_before).max();
+        let last = credentials.expires().saturating_sub(1);
+        let while_valid = (header.timestamp / 1_000_000)
+            .max(first.unwrap_or(last))
+            .min(last);
+        self.header_authority(header, credentials, &RevocationSet::default(), while_valid)
+    }
     fn historical_authority(
         &self,
         header: &p2panda_core::Header<Extensions>,

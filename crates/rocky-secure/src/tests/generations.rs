@@ -1093,6 +1093,7 @@ async fn sync(
     }
 }
 
+mod ended_authors;
 mod lost_tables;
 mod replayed;
 pub(super) mod sideways;

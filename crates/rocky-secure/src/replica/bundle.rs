@@ -720,7 +720,7 @@ impl<A: RowApplication> Inner<A> {
         trigger: &EncryptedFrame,
         membership: &Membership,
         time: u64,
-        applied: bool,
+        once_applied: bool,
         reseeds: &mut BTreeSet<ResourceScope>,
     ) -> Result<Outcome, Error> {
         let operation = trigger.operation_ref()?;
@@ -738,7 +738,7 @@ impl<A: RowApplication> Inner<A> {
                 Member::Settled(Some(frame)) => Some(frame),
                 Member::Pending(frame) => match self.checked_before_applying(&frame).await? {
                     PendingWrite::Stands => Some(frame),
-                    PendingWrite::Unopened => continue,
+                    PendingWrite::Waits => continue,
                     PendingWrite::Refused => None,
                 },
             };
@@ -750,7 +750,7 @@ impl<A: RowApplication> Inner<A> {
                 });
             match member {
                 Some(member) => members.push(member),
-                None if applied => {}
+                None if once_applied => {}
                 None => return Ok(Outcome::Rejected("a bundle member is refused".into())),
             }
         }

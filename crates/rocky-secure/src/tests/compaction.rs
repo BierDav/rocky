@@ -605,6 +605,15 @@ pub(super) async fn import_checkpoint_report(
     scope: ResourceScope,
 ) -> crate::RebootstrapReport {
     let credentials = lineage.credentials(3, key);
+    import_checkpoint_with(credentials, source, target, key, scope).await
+}
+pub(super) async fn import_checkpoint_with(
+    credentials: rocky_credentials::CredentialChain,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) -> crate::RebootstrapReport {
     source
         .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
         .await

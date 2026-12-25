@@ -259,7 +259,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("pending operation".into()));
             };
             let header: p2panda_core::Header<Extensions> = decode(header)?;
-            if self.clock_ahead(&header)?.is_none() {
+            if self.clock_ahead(&header)?.is_none() && !self.held_schema_is_missing(&header)? {
                 due.push((checkpoint::hash_of(hash)?, *quarantined != 0));
             }
         }

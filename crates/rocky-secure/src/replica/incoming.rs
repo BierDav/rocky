@@ -462,8 +462,17 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .ok_or_else(|| denied("missing pending operation"))?;
         pass.examined.insert(id);
-        if !self.pending_frame(pass, &frame, time).await? {
-            return Ok(());
+        match self.pending_frame(pass, &frame, time).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error)
+                if identity::receipts::semantic_refusal(&error)
+                    && self.is_set_aside_row_write(&frame)? =>
+            {
+                self.reject(id).await?;
+                self.unwait(id);
+            }
+            Err(error) => return Err(error),
         }
         for record in collect_rows(self.conn.query(
             "SELECT sequence,hash,scope,author FROM secure_operations WHERE scope=? AND author=? AND sequence>? AND status='pending' ORDER BY sequence LIMIT 1",

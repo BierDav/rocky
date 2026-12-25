@@ -2267,16 +2267,19 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        if self.held_schema_is_missing(frame)? {
+        let header = &frame.operation_ref()?.header;
+        if self.held_schema_is_missing(header)? {
             return Err(denied("held source schema is not installed"));
         }
-        let header = &frame.operation_ref()?.header;
         self.verify_header_authority(header, frame.chain()?.credentials(), time)
     }
-    fn held_schema_is_missing(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
-        let schema = self.manifest_of_tip(frame.operation_ref()?.header.extensions.tip)?;
+    fn held_schema_is_missing(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        let schema = self.manifest_of_tip(header.extensions.tip)?;
         Ok(!self.catalog.contains_key(&schema)
-            && self.frame_reach(frame)? == tips::FrameReach::Held)
+            && self.header_reach(header)? == tips::FrameReach::Held)
     }
     pub(super) fn admitted_frame_authority(
         &self,
@@ -2293,20 +2296,6 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         self.historical_authority(&frame.operation_ref()?.header, frame.chain()?)
-    }
-    pub(super) fn rights_its_credentials_gave(
-        &self,
-        frame: &EncryptedFrame,
-    ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        let header = &frame.operation_ref()?.header;
-        let credentials = frame.chain()?.credentials();
-        let links = credentials.0.iter();
-        let first = links.map(|link| link.capability.not_before).max();
-        let last = credentials.expires().saturating_sub(1);
-        let while_valid = (header.timestamp / 1_000_000)
-            .max(first.unwrap_or(last))
-            .min(last);
-        self.header_authority(header, credentials, &RevocationSet::default(), while_valid)
     }
     fn historical_authority(
         &self,

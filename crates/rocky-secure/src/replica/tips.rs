@@ -217,16 +217,21 @@ impl<A: RowApplication> Inner<A> {
             .ok_or_else(|| denied("domain has no installed tip graph"))
     }
     pub(crate) fn frame_reach(&self, frame: &EncryptedFrame) -> Result<FrameReach, Error> {
-        let operation = frame.operation_ref()?;
-        let extension = &operation.header.extensions;
+        self.header_reach(&frame.operation_ref()?.header)
+    }
+    pub(super) fn header_reach(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<FrameReach, Error> {
+        let extension = &header.extensions;
         self.frame_reach_at(
             extension.scope.domain,
             extension.tip,
             extension
-                .author(&operation.header.public_key)
+                .author(&header.public_key)
                 .ok_or_else(|| denied("node author missing"))?,
             extension.author_sequence,
-            operation.header.timestamp,
+            header.timestamp,
         )
     }
     pub(super) fn frame_reach_at(

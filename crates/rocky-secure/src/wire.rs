@@ -718,6 +718,9 @@ impl RowPayload {
     pub(crate) fn is_record(&self) -> bool {
         self.outcome.is_some() || self.verdicts.is_some()
     }
+    pub(crate) fn is_rows(&self) -> bool {
+        !self.is_record() && self.intent().is_none()
+    }
     pub(crate) fn into_writes(self) -> Vec<RowWrite> {
         self.writes
     }

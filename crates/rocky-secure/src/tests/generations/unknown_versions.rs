@@ -8,11 +8,16 @@ const BOTH: [usize; 2] = [LOST_A_VERSION, NEVER_KNEW_IT];
 pub(super) const SHARED: u32 = 2;
 pub(super) const LOST: u32 = 3;
 const ALSO_LOST: u32 = 4;
-const PAIRS: usize = 64;
+const PAIRS: u8 = 64;
 pub(super) const TABLES: [&str; 2] = ["items", "tags"];
 const SMALL_PAGE: usize = 4096;
 const FEW_PAGES_ABOVE_THE_BUDGET_FLOOR: usize =
     2 * crate::MAX_SECURE_FRAME + 64 * 1024 + 3 * SMALL_PAGE;
+
+pub(super) fn fixed_key(pair: u8, device: usize) -> PrivateKey {
+    let of_the_device = [pair, u8::try_from(device).unwrap()];
+    PrivateKey::from_bytes(&rocky_core::commitment("fixture.key", &of_the_device))
+}
 
 const fn the_other(device: usize) -> usize {
     BOTH[1 - device]
@@ -21,6 +26,7 @@ const fn the_other(device: usize) -> usize {
 pub(super) struct UnknownVersion {
     pub(super) lineage: Lineage,
     dir: Scratch,
+    pair: u8,
     pub(super) keys: Vec<PrivateKey>,
     pub(super) devices: Vec<EncryptedReplica<TypedRows>>,
     late_item: Vec<EncryptedFrame>,
@@ -37,8 +43,8 @@ impl UnknownVersion {
         apart
     }
     pub(super) async fn set_aside(writes: usize, write: impl AsyncFn(&Self, usize)) -> Self {
-        for _ in 0..PAIRS {
-            let mut apart = Self::opened().await;
+        for pair in 0..PAIRS {
+            let mut apart = Self::opened(pair).await;
             let fork = apart.devices[NEVER_KNEW_IT].followed_tip().await;
             let kept = apart.publish(NEVER_KNEW_IT, SHARED, fork).await;
             let lost = apart.publish(LOST_A_VERSION, LOST, fork).await;
@@ -57,10 +63,11 @@ impl UnknownVersion {
         }
         unreachable!("half of all pairs rank either way");
     }
-    async fn opened() -> Self {
+    async fn opened(pair: u8) -> Self {
         let mut apart = Self {
-            lineage: Lineage::new(),
+            lineage: Lineage::pinned(pair),
             dir: Scratch::new().await,
+            pair,
             keys: Vec::new(),
             devices: Vec::new(),
             late_item: Vec::new(),
@@ -73,7 +80,7 @@ impl UnknownVersion {
     pub(super) async fn open_another(&mut self) -> usize {
         let device = self.devices.len();
         let path = self.dir.path().join(format!("{device}.db"));
-        let key = PrivateKey::new();
+        let key = fixed_key(self.pair, device);
         let opened = self.lineage.open(&path, &key, SHARED, None).await.unwrap();
         follow_main(&self.lineage, &opened).await;
         self.keys.push(key);
@@ -191,6 +198,18 @@ impl UnknownVersion {
         served.unwrap();
         unfinished
     }
+    async fn small_sessions_until_nothing_is_left(&self, client: usize) -> usize {
+        let every_write = self.held(LOST_A_VERSION).await;
+        let mut sessions = 1;
+        while self.small_session_leaves_changes_for_the_next(client).await {
+            sessions += 1;
+            assert!(
+                sessions <= every_write,
+                "the writes passed over by a peer are walked again and again"
+            );
+        }
+        sessions
+    }
     pub(super) async fn exchange_rows(&self, client: usize, server: usize) {
         let (mut session, mut serving) = self.sessions(client, server).await;
         let (served, ()) = tokio::join!(serving.serve_to_end(&self.devices[server]), async {
@@ -213,23 +232,12 @@ async fn rows_get_their_turn_after_more_writes_of_an_unknown_version_than_a_sess
     const WRITES: usize = 24;
     for client in BOTH {
         let apart = UnknownVersion::set_aside_in_each_table(WRITES).await;
-        let every_write = TABLES.len() * WRITES;
-        let mut sessions = 1;
-        while apart
-            .small_session_leaves_changes_for_the_next(client)
-            .await
-        {
-            sessions += 1;
-            assert!(
-                sessions <= every_write,
-                "the writes passed over by a peer are walked again and again"
-            );
-        }
+        let sessions = apart.small_sessions_until_nothing_is_left(client).await;
         assert!(
             sessions > TABLES.len(),
             "each table's writes need more than one session"
         );
-        assert_eq!(apart.held(LOST_A_VERSION).await, every_write);
+        assert_eq!(apart.held(LOST_A_VERSION).await, TABLES.len() * WRITES);
         assert_eq!(apart.held(NEVER_KNEW_IT).await, 0);
 
         apart.write_to_both_tables(NEVER_KNEW_IT, WRITES).await;
@@ -246,10 +254,7 @@ async fn a_write_set_aside_in_a_walked_table_while_the_next_is_walked_still_arri
     const WALKS_PER_TABLE: usize = 3;
     for client in BOTH {
         let apart = UnknownVersion::set_aside_in_each_table(WRITES).await;
-        while apart
-            .small_session_leaves_changes_for_the_next(client)
-            .await
-        {}
+        apart.small_sessions_until_nothing_is_left(client).await;
         assert_eq!(apart.held(NEVER_KNEW_IT).await, 0);
 
         let learns = &apart.devices[NEVER_KNEW_IT];

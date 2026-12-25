@@ -902,6 +902,7 @@ impl Connection {
         let mut statement = raw.prepare_cached(sql)?;
         #[cfg(any(test, feature = "test-support"))]
         {
+            statement.reset_status(rusqlite::StatementStatus::VmStep);
             STATEMENTS.with(|cell| cell.set(cell.get() + 1));
             STATEMENT_TRACE.with(|trace| {
                 if let Some(statements) = trace.borrow_mut().as_mut() {
@@ -920,6 +921,11 @@ impl Connection {
             result.push_back(Row(values));
         }
         drop(rows);
+        #[cfg(any(test, feature = "test-support"))]
+        STEPS.with(|cell| {
+            let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+            cell.set(cell.get() + u64::try_from(steps).unwrap_or(0));
+        });
         #[cfg(any(test, feature = "test-support"))]
         if statement.reset_status(rusqlite::StatementStatus::RePrepare) > 0 {
             REPREPARED.with(|reprepared| {
@@ -963,12 +969,17 @@ pub(crate) fn value(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STATEMENT_TRACE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static REPREPARED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn statements() -> u64 {
     STATEMENTS.with(std::cell::Cell::get)
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn steps() -> u64 {
+    STEPS.with(std::cell::Cell::get)
 }
 
 #[cfg(any(test, feature = "test-support"))]

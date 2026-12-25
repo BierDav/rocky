@@ -533,6 +533,7 @@ struct Places {
     winning: BTreeMap<TipId, Option<SealRank>>,
     continuations: BTreeMap<TipId, usize>,
     openings: BTreeMap<TipId, (usize, TipAuthority)>,
+    checkpoints: BTreeMap<Commitment, Vec<(usize, Commitment)>>,
     schemas: Schemas,
     frontiers: frontier::Frontiers,
 }
@@ -600,23 +601,6 @@ trait Indexed {
         places: &mut Places,
     ) -> Result<(), Error>;
 }
-macro_rules! indexed_statement {
-    ($($signed:ty => |$s:ident| $refs:expr),* $(,)?) => {$(
-        impl Indexed for $signed {
-            fn index(
-                &self,
-                id: Commitment,
-                _: usize,
-                _: Scope,
-                places: &mut Places,
-            ) -> Result<(), Error> {
-                let $s = self;
-                places.chain(id, $refs, self.link, self.endorsement());
-                Ok(())
-            }
-        }
-    )*};
-}
 impl Indexed for SignedSeal {
     fn index(
         &self,
@@ -679,14 +663,32 @@ impl Indexed for SignedTipOpening {
         Ok(())
     }
 }
-indexed_statement!(
-    SignedBookmarkMove => |s| [s.statement.from, s.statement.to]
-        .into_iter()
-        .flatten()
-        .map(|tip| tip.0)
-        .collect(),
-    SignedCheckpointRecord => |s| vec![s.statement.seal],
-);
+impl Indexed for SignedBookmarkMove {
+    fn index(&self, id: Commitment, _: usize, _: Scope, places: &mut Places) -> Result<(), Error> {
+        let tips = [self.statement.from, self.statement.to];
+        let refs = tips.into_iter().flatten().map(|tip| tip.0).collect();
+        places.chain(id, refs, self.link, self.endorsement());
+        Ok(())
+    }
+}
+impl Indexed for SignedCheckpointRecord {
+    fn index(
+        &self,
+        id: Commitment,
+        position: usize,
+        _: Scope,
+        places: &mut Places,
+    ) -> Result<(), Error> {
+        let seal = self.statement.seal;
+        places
+            .checkpoints
+            .entry(seal)
+            .or_default()
+            .push((position, id));
+        places.chain(id, vec![seal], self.link, self.endorsement());
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TipAuthority {
@@ -1180,10 +1182,14 @@ impl TipGraph {
         (Reverse(TipAuthority::of(endorsement, self.scope)), id)
     }
     pub fn checkpoints_at(&self, seal: Commitment) -> Result<Vec<&SignedCheckpointRecord>, Error> {
+        let index = self.indexed()?;
         let mut listed = Vec::new();
-        for record in &self.checkpoints {
-            if record.statement.seal == seal && !self.revoked.contains(&record.id()?) {
-                listed.push(record);
+        for (position, id) in index.checkpoints.get(&seal).into_iter().flatten() {
+            #[cfg(test)]
+            tests::count_visited_checkpoint();
+            if !self.revoked.contains(id) {
+                let record = self.checkpoints.get(*position);
+                listed.push(record.ok_or_else(|| denied("checkpoint index is outdated"))?);
             }
         }
         Ok(listed)

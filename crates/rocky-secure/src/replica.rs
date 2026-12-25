@@ -50,6 +50,7 @@ pub(crate) mod generation;
 pub use file::ReplicaFile;
 mod schemas;
 mod staging;
+mod statistics;
 pub use staging::SchemaStage;
 mod inplace;
 pub use schemas::{
@@ -499,6 +500,7 @@ pub(super) struct Inner<A> {
     publishing: bool,
     local: std::sync::Mutex<Option<LocalGrants>>,
     deferred_maintenance: BTreeSet<ResourceScope>,
+    statistics_due: u64,
     importing: BTreeSet<ResourceScope>,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
@@ -1138,6 +1140,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             check_replica_format_of(&conn).await?;
         }
         configure(&conn, page_cache).await?;
+        statistics::plan_own_tables_without_statistics(&conn).await?;
         rows(&conn, "PRAGMA main.wal_checkpoint(TRUNCATE)").await?;
         drop(wal_index);
         let mut identity = generation::identity(
@@ -1242,6 +1245,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             local: Default::default(),
             local_selectors: Default::default(),
             deferred_maintenance: BTreeSet::new(),
+            statistics_due: 0,
             importing: BTreeSet::new(),
             waits: BTreeMap::new(),
             blocked: Default::default(),
@@ -1818,13 +1822,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(flusher.durable())
     }
-    pub async fn optimize(&self) {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let _ = inner.conn.execute("PRAGMA optimize", ()).await;
-        let passive = inner.file.passive.clone();
-        drop(inner);
-        passive.wait().await;
-    }
     pub async fn close(self) {
         let passive = self
             .inner
@@ -1845,6 +1842,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 return false;
             }
             let Some(scope) = inner.deferred_maintenance.first().copied() else {
+                inner.refresh_statistics_if_due().await;
                 inner.checkpoint_if_due().await;
                 return true;
             };
@@ -2703,6 +2701,7 @@ async fn configure(conn: &ScopedConnection, page_cache: PageCache) -> Result<(),
         ("cache_size", -page_cache.kibibytes_per_schema()),
         ("temp.cache_size", -page_cache.kibibytes_per_schema()),
         ("journal_size_limit", group::WAL_CHECKPOINT_BYTES as i64),
+        ("analysis_limit", statistics::ROWS_READ_PER_INDEX),
     ] {
         rows(conn, &format!("PRAGMA {name}={value}")).await?;
     }

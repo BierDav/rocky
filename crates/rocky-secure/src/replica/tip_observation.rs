@@ -3,6 +3,11 @@ use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
 
+pub(super) const PENDING_SCOPES: &str = statistics::each_distinct!(
+    "scope",
+    "secure_operations INDEXED BY secure_operations_pending WHERE status='pending'"
+);
+
 #[derive(Clone, Debug)]
 pub struct PeerScopeFrontier {
     pub scope: ResourceScope,
@@ -207,12 +212,7 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn pending_scopes(&self, domain: Scope) -> Result<Vec<PendingScope>, Error> {
         let mut pending = Vec::new();
-        for row in rows(
-            &self.conn,
-            "SELECT DISTINCT scope FROM secure_position_ranges WHERE kind=0 AND pending=1",
-        )
-        .await?
-        {
+        for row in rows(&self.conn, PENDING_SCOPES).await? {
             let [SqlValue::Blob(bytes)] = row.as_slice() else {
                 return Err(Error::Corrupt("pending position scope".into()));
             };

@@ -344,7 +344,7 @@ impl<A: RowApplication> Inner<A> {
         let mut rederiving = BTreeSet::new();
         for record in rows(
             &self.conn,
-            "SELECT s.scope FROM secure_replayed_rederive r JOIN secure_scope_state s ON s.id=r.scope",
+            "SELECT s.scope FROM secure_replayed_rederive r CROSS JOIN secure_scope_state s ON s.id=r.scope",
         )
         .await?
         {
@@ -547,7 +547,7 @@ impl<A: RowApplication> Inner<A> {
         let records = collect_rows(
             self.conn
                 .query(
-                    "SELECT h.scope,h.author,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h JOIN secure_operations o ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
+                    "SELECT h.scope,h.author,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
                     bindings(vec![
                         SqlValue::Blob(after.0),
                         SqlValue::Blob(after.1),
@@ -611,7 +611,7 @@ impl<A: RowApplication> Inner<A> {
         let mut staged = BTreeSet::new();
         for record in rows(
             &self.conn,
-            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r JOIN secure_scope_state s ON s.id=r.scope",
+            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r CROSS JOIN secure_scope_state s ON s.id=r.scope",
         )
         .await?
         {

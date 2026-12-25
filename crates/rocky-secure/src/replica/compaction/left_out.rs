@@ -4,6 +4,13 @@ use checkpoint::LeftOutLog;
 pub(crate) const LEFT_OUT_OF_BASE: &str =
     "a seal waits for writes that the seal of the imported checkpoint left out";
 
+pub(in crate::replica) fn applied_after_a_position(writes: usize) -> String {
+    format!(
+        "SELECT hash FROM secure_applied WHERE +scope=? AND +position>? AND hash IN ({})",
+        vec!["?"; writes].join(",")
+    )
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LeftOutLogs(BTreeMap<[u8; 32], LeftOutLog>);
 
@@ -163,13 +170,7 @@ impl<A: RowApplication> Inner<A> {
         );
         collect_rows(
             self.conn
-                .query(
-                    format!(
-                        "SELECT hash FROM secure_applied WHERE scope=? AND position>? AND hash IN ({})",
-                        vec!["?"; applied.len()].join(",")
-                    ),
-                    bindings(params),
-                )
+                .query(applied_after_a_position(applied.len()), bindings(params))
                 .await?,
         )
         .await?

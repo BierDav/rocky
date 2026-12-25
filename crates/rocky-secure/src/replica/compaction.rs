@@ -14,14 +14,14 @@ pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
 mod indexed;
-mod left_out;
+pub(super) mod left_out;
 pub(crate) use left_out::LEFT_OUT_OF_BASE;
 mod oracle;
 mod row_positions;
 pub(super) use indexed::check_schema as check_incremental_schema;
 mod readiness;
 pub(super) use readiness::TableIntroductions;
-mod rebootstrap;
+pub(super) mod rebootstrap;
 mod relief;
 mod unlisted;
 mod verdicts;
@@ -35,6 +35,10 @@ pub(crate) use verdicts::VERDICT_WAITS;
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 const MAX_IDLE_BASE_LAG: usize = 8;
+
+pub(super) const FIRST_DEAD_ROW: &str =
+    "SELECT 1 FROM secure_rows INDEXED BY secure_rows_dead WHERE scope=? AND live=0 LIMIT 1";
+pub(super) const NEXT_DEAD_ROWS: &str = "SELECT row,fields FROM secure_rows INDEXED BY secure_rows_dead WHERE scope=(SELECT id FROM secure_scope_state WHERE scope=?1) AND row>?2 AND live=0 ORDER BY row LIMIT ?3";
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_seal_anchors(scope INTEGER PRIMARY KEY,frontier BLOB NOT NULL) WITHOUT ROWID",
@@ -756,7 +760,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(Vec::new());
         }
         let sql = if indexed {
-            "SELECT row,fields FROM secure_rows WHERE scope=(SELECT id FROM secure_scope_state WHERE scope=?1) AND row>?2 AND live=0 ORDER BY row LIMIT ?3"
+            NEXT_DEAD_ROWS
         } else {
             "SELECT row,fields FROM secure_row_records WHERE scope=?1 AND row>?2 ORDER BY row LIMIT ?3"
         };

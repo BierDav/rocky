@@ -495,8 +495,7 @@ async fn wal_stays_bounded_under_sustained_authoring() {
         largest <= limit + ONE_GROUP_AFTER_THE_LAST_CHECK,
         "WAL reached {largest} bytes"
     );
-    replica.optimize().await;
-    drop(replica);
+    replica.close().await;
     assert!(
         rocky_platform::fs::len(&wal).unwrap_or(0) == 0,
         "closing the connections checkpoints and removes the WAL"

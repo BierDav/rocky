@@ -133,15 +133,8 @@ impl<A: RowApplication> Inner<A> {
 
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn has_indexed_seal_drops(&self, id: i64) -> Result<bool, Error> {
-        Ok(!collect_rows(
-            self.conn
-                .query(
-                    "SELECT 1 FROM secure_rows WHERE scope=? AND live=0 LIMIT 1",
-                    [id],
-                )
-                .await?,
-        )
-        .await?
-        .is_empty())
+        Ok(!collect_rows(self.conn.query(FIRST_DEAD_ROW, [id]).await?)
+            .await?
+            .is_empty())
     }
 }

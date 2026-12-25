@@ -11,6 +11,7 @@ pub struct SealRebootstrap {
 }
 
 const QUARANTINE_CHECKPOINT_MISSES: usize = 64;
+pub(in crate::replica) const HELD_IS_NOT_APPLIED: &str = "DELETE FROM secure_applied WHERE +scope=? AND hash IN(SELECT hash FROM secure_operations WHERE status='held')";
 
 struct QuarantinedFrame {
     hash: Hash,
@@ -812,12 +813,7 @@ impl<A: RowApplication> Inner<A> {
                     .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
                     .await?;
             }
-            self.conn
-                .execute(
-                    "DELETE FROM secure_applied WHERE scope=? AND hash IN(SELECT hash FROM secure_operations WHERE status='held')",
-                    [id],
-                )
-                .await?;
+            self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
         }
         self.rebuild_tip_workspace(domain).await?;
         if reordered {

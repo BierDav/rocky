@@ -441,20 +441,27 @@ impl<A: RowApplication> Inner<A> {
             .map(|key| key.generation)
             .collect();
         let local: Vec<_> = grants.iter().filter(|grant| grant.scope == scope).collect();
+        let tip = self.workspace.tip;
+        let all_on_open_line = graph.openings().is_empty()
+            && graph.revoked().is_empty()
+            && graph.seal(tip).map_err(credential)?.is_none()
+            && self.path_at(graph, tip)?.seals.len() == graph.seals().len();
+        let branches = (!all_on_open_line).then_some((
+            tip,
+            graph.seals().len(),
+            graph.openings().len(),
+            graph.moves().len(),
+            graph.revoked(),
+        ));
         let generation = rocky_core::commitment(
             "rocky.held-refresh.v1",
             &encode(&(
-                self.workspace.tip,
+                branches,
                 self.manifest,
                 keys,
                 local,
                 self.can_read_key(scope, &grants),
                 self.config.revocations.digest(time).map_err(credential)?,
-                graph.seals().len(),
-                graph.openings().len(),
-                graph.moves().len(),
-                graph.checkpoints().len(),
-                graph.revoked(),
             ))?,
         );
         Ok(generation)

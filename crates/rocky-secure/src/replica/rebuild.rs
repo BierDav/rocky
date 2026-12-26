@@ -21,7 +21,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if !inner.config.keys.iter().any(|key| key.scope == scope) {
             return Err(denied("projection rebuild key unavailable"));
         }
-        if inner.has_pending(scope).await? {
+        if !inner.pending_heads_on_the_path(scope).await?.is_empty() {
             return Err(denied("projection rebuild has unresolved inputs"));
         }
         let unaligned = transaction!(inner, |inner| {

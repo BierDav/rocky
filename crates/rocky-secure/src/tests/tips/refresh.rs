@@ -285,7 +285,8 @@ async fn a_close_is_accepted_without_the_key_of_the_rows_it_keeps() {
             .await
             .unwrap();
         if holds_a_newer_key {
-            assert!(!a.snapshot(f.public).await.unwrap().complete);
+            let waits = a.snapshot(f.public).await;
+            assert!(matches!(waits, Err(Error::Blocked(_))), "{waits:?}");
             a.install_key_epoch(first.clone()).await.unwrap();
         } else {
             a.install_key(first.clone()).await.unwrap();

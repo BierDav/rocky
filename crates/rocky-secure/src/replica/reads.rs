@@ -2,6 +2,31 @@ use super::*;
 
 pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM (SELECT author,min(sequence) AS sequence FROM secure_operations INDEXED BY secure_operations_pending WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
 
+const NEXT_PENDING_OF_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM secure_operations o INDEXED BY secure_operations_pending LEFT JOIN secure_quarantine q ON q.hash=o.hash WHERE o.scope=? AND o.author=? AND o.sequence>? AND o.status='pending' ORDER BY o.sequence LIMIT 1";
+
+pub(super) struct PendingHead {
+    hash: Hash,
+    header: p2panda_core::Header<Extensions>,
+    quarantined: bool,
+}
+impl PendingHead {
+    fn stored(record: &[SqlValue]) -> Result<Self, Error> {
+        let [
+            SqlValue::Blob(hash),
+            SqlValue::Blob(header),
+            SqlValue::Integer(quarantined),
+        ] = record
+        else {
+            return Err(Error::Corrupt("pending operation".into()));
+        };
+        Ok(Self {
+            hash: checkpoint::hash_of(hash)?,
+            header: decode(header)?,
+            quarantined: *quarantined != 0,
+        })
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn snapshot(&self, scope: ResourceScope) -> Result<SecureSnapshot, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -242,28 +267,52 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     async fn due_pending_heads(&self, scope: ResourceScope) -> Result<Vec<(Hash, bool)>, Error> {
-        let heads = collect_rows(
-            self.conn
-                .query(EARLIEST_PENDING_PER_AUTHOR, [encode(&scope)?])
-                .await?,
-        )
-        .await?;
         let mut due = Vec::new();
-        for head in heads {
-            let [
-                SqlValue::Blob(hash),
-                SqlValue::Blob(header),
-                SqlValue::Integer(quarantined),
-            ] = head.as_slice()
-            else {
-                return Err(Error::Corrupt("pending operation".into()));
-            };
-            let header: p2panda_core::Header<Extensions> = decode(header)?;
-            if self.clock_ahead(&header)?.is_none() {
-                due.push((checkpoint::hash_of(hash)?, *quarantined != 0));
+        for head in self.pending_heads_on_the_path(scope).await? {
+            if self.clock_ahead(&head.header)?.is_none() {
+                due.push((head.hash, head.quarantined));
             }
         }
         Ok(due)
+    }
+    pub(super) async fn pending_heads_on_the_path(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<PendingHead>, Error> {
+        let blob = encode(&scope)?;
+        let mut heads = Vec::new();
+        for record in collect_rows(
+            self.conn
+                .query(EARLIEST_PENDING_PER_AUTHOR, [blob.clone()])
+                .await?,
+        )
+        .await?
+        {
+            let mut next = Some(PendingHead::stored(&record)?);
+            while let Some(head) = next.take() {
+                if !self.left_out_by_the_followed_path(&head.header)? {
+                    heads.push(head);
+                    break;
+                }
+                next = collect_rows(
+                    self.conn
+                        .query(
+                            NEXT_PENDING_OF_AUTHOR,
+                            bindings(vec![
+                                SqlValue::Blob(blob.clone()),
+                                SqlValue::Blob(head.header.public_key.as_bytes().to_vec()),
+                                SqlValue::Integer(head.header.seq_num as i64),
+                            ]),
+                        )
+                        .await?,
+                )
+                .await?
+                .first()
+                .map(|record| PendingHead::stored(record))
+                .transpose()?;
+            }
+        }
+        Ok(heads)
     }
     pub(super) async fn page(
         &self,

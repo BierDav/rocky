@@ -957,7 +957,11 @@ async fn a_sealed_write_does_not_wait_for_the_key_of_a_write_its_close_left_out(
             .install_key_epoch(KeyMaterial::new(tags, 1, [41; 32]))
             .await
             .unwrap();
-        assert_eq!(reader.receive(left_out).await.unwrap(), ReceiveStatus::Held);
+        reader.receive(left_out.clone()).await.unwrap();
+        assert_eq!(
+            reader.receipt_status(hash(&left_out)).await.unwrap(),
+            ReceiveStatus::Held
+        );
         assert_eq!(view().await, without_the_key);
         views.push(without_the_key);
     }

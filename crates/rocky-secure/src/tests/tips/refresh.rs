@@ -272,12 +272,14 @@ async fn a_close_is_accepted_without_the_key_of_the_rows_it_keeps() {
     for holds_a_newer_key in [false, true] {
         let (f, dir, a, frames, statement) = fixture().await;
         let close = SignedSeal::sign(statement, &f.publisher).unwrap();
-        let first = KeyMaterial::new(f.public, 1, [11; 32]);
+        let [first, newer] = [(1, [11; 32]), (2, [12; 32])]
+            .map(|(epoch, key)| KeyMaterial::new(f.public, epoch, key));
+        if holds_a_newer_key {
+            a.install_key_epoch(newer.clone()).await.unwrap();
+        }
         a.logout().await;
         if holds_a_newer_key {
-            a.install_key(KeyMaterial::new(f.public, 2, [12; 32]))
-                .await
-                .unwrap();
+            a.install_key(newer.clone()).await.unwrap();
         }
         a.receive_tip_statements(&[TipStatement::Seal(close)])
             .await
@@ -301,7 +303,7 @@ async fn a_close_is_accepted_without_the_key_of_the_rows_it_keeps() {
         check(&a, "key returned").await;
         let mut config = f.config(&PrivateKey::from_bytes(&[101; 32]), f.full(), &[f.public]);
         if holds_a_newer_key {
-            config.keys.push(KeyMaterial::new(f.public, 2, [12; 32]));
+            config.keys.push(newer);
         }
         drop(a);
         let a = EncryptedReplica::open(&dir.path().join("a.db"), f.app(), config)

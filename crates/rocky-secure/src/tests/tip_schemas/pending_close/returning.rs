@@ -903,6 +903,7 @@ async fn a_sealed_write_does_not_wait_for_the_key_of_a_write_its_close_left_out(
         let tags = lineage.scope("tags");
         let early = open(&lineage, &dir, "early", &a).await;
         let closer = open(&lineage, &dir, "closer", &b).await;
+        drop(open(&lineage, &dir, "reader", &c).await);
         let reader = EncryptedReplica::open(
             &dir.path().join("reader.db"),
             lineage.app(2),
@@ -910,7 +911,6 @@ async fn a_sealed_write_does_not_wait_for_the_key_of_a_write_its_close_left_out(
         )
         .await
         .unwrap();
-        follow_main(&lineage, &reader).await;
         insert(&early, "first", "never delivered").await;
         let (_, left_out) = insert_tag(&early).await;
         closer.receive(left_out.clone()).await.unwrap();

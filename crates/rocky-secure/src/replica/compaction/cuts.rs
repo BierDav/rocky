@@ -128,14 +128,65 @@ impl<A: RowApplication> Inner<A> {
         Ok(replay)
     }
 
+    pub(in crate::replica) async fn invalidate_cuts_from(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        first: i64,
+    ) -> Result<(), Error> {
+        if self
+            .latest_cut(id)
+            .await?
+            .is_none_or(|cut| cut.position < first)
+        {
+            return Ok(());
+        }
+        let mut affected = self.linked_scopes_of(scope).await?;
+        affected.push(id);
+        for linked in affected {
+            for table in [
+                "secure_base_transition",
+                "secure_replayed_seals",
+                "secure_replayed_seal_rows",
+                "secure_replayed_snapshots",
+            ] {
+                self.conn.execute(
+                    format!("DELETE FROM {table} WHERE scope=?1 AND seal IN(SELECT seal FROM secure_seal_bounds WHERE scope=?2 AND position>=?3) AND seal NOT IN(SELECT seal FROM secure_replayed_base_source WHERE scope=?1)"),
+                    [linked,id,first],
+                ).await?;
+            }
+        }
+        let floor = self
+            .checkpoint_record(id, true)
+            .await?
+            .map_or(0, |record| record.position);
+        self.reposition_from(scope, id, floor, first).await
+    }
+
     pub(in crate::replica) async fn reposition_cuts(
         &self,
         scope: ResourceScope,
         id: i64,
+        floor: i64,
+    ) -> Result<(), Error> {
+        self.reposition_from(scope, id, floor, 0).await
+    }
+    async fn reposition_from(
+        &self,
+        scope: ResourceScope,
+        id: i64,
         mut bound: i64,
+        first: i64,
     ) -> Result<(), Error> {
         let graph = self.graph_for(scope.domain)?;
         for cut in self.seal_bounds(id).await? {
+            if !self.follows_decision(cut.seal)? {
+                continue;
+            }
+            if cut.position < first {
+                bound = bound.max(cut.position);
+                continue;
+            }
             let seal = graph.seal_by_id(cut.seal).map_err(credential)?;
             let (through, excluded) = self.indexed_seal_cut(scope, id, bound, seal).await?;
             let mut change = SealChange {

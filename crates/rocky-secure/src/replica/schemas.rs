@@ -204,8 +204,9 @@ impl<A: RowApplication> Inner<A> {
             .graph_for(e.scope.domain)?
             .schema_any(e.tip)
             .map_err(credential)?;
-        if !self.catalog.contains_key(&source) {
-            return Ok(false);
+        if self.definition_at(&source).is_none() {
+            return Ok(self.frame_reach(frame)? == tips::FrameReach::Held
+                && self.can_hold_without_schema(frame)?);
         }
         if matches!(
             self.frame_reach(frame)?,

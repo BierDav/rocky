@@ -579,7 +579,14 @@ impl RowPayload {
         definition: &rocky_core::ApplicationManifest,
         scope: ResourceScope,
     ) -> Result<Self, Error> {
-        ordinals::expand(bytes, definition, scope)
+        ordinals::expand(bytes, Some(definition), scope)?
+            .ok_or_else(|| denied("source tip schema is not installed"))
+    }
+    pub(crate) fn decode_without_schema(
+        bytes: &[u8],
+        scope: ResourceScope,
+    ) -> Result<Option<Self>, Error> {
+        ordinals::expand(bytes, None, scope)
     }
     pub(crate) fn check_formats(plaintext: &[u8]) -> Result<(), Error> {
         #[derive(Deserialize)]

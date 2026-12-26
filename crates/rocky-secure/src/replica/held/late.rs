@@ -354,9 +354,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
         time: u64,
+        once_applied: bool,
     ) -> Result<Outcome, Error> {
         let mut reseeds = BTreeSet::new();
-        let outcome = self.hold_closed_frame(frame, time, &mut reseeds).await?;
+        let outcome = if once_applied {
+            self.hold_frame_of_a_lost_line(frame, time, true, &mut reseeds)
+                .await?
+        } else {
+            self.hold_closed_frame(frame, time, &mut reseeds).await?
+        };
         self.reseed_held(reseeds).await?;
         Ok(outcome)
     }
@@ -566,7 +572,9 @@ impl<A: RowApplication> Inner<A> {
                         PendingWrite::Stands
                     ))
             {
-                self.hold_closed_one(&frame, time).await?;
+                let once_applied =
+                    status == "applied" || self.applied_before(operation.hash).await?;
+                self.hold_closed_one(&frame, time, once_applied).await?;
             }
 
             return Ok(true);
@@ -718,17 +726,12 @@ impl<A: RowApplication> Inner<A> {
         if self.revoked_before_it_applied(frame).await? {
             return Ok(PendingWrite::Refused);
         }
-        let header = &frame.operation_ref()?.header;
-        let version = self.manifest_of_tip(header.extensions.tip)?;
-        if self.definition_at(&version).is_none() {
-            return Ok(PendingWrite::Waits);
-        }
         let Ok(opened) = self.open_payload(frame) else {
             return Ok(PendingWrite::Waits);
         };
-        match self.decode_row_payload(frame, &opened.payload) {
-            Ok(payload) if !payload.is_rows() => Ok(PendingWrite::Stands),
-            Ok(_) if self.applied_before(frame.id()?).await? => Ok(PendingWrite::Stands),
+        match self.decode_if_schema_available(frame, &opened.payload) {
+            Ok(Some(payload)) if !payload.is_rows() => Ok(PendingWrite::Stands),
+            Ok(Some(_)) if self.applied_before(frame.id()?).await? => Ok(PendingWrite::Stands),
             Ok(_) => Ok(PendingWrite::Waits),
             Err(Error::Rejected(_) | Error::Protocol(_)) => Ok(PendingWrite::Refused),
             Err(error) => Err(error),
@@ -759,8 +762,8 @@ impl<A: RowApplication> Inner<A> {
     async fn lacks_the_lost_version_of(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
         let header = &frame.operation_ref()?.header;
         let line = &header.extensions;
-        Ok(self.held_schema_is_missing(header)?
-            || (self.header_reach(header)? == tips::FrameReach::Held
+        Ok(self.needs_schema_to_hold(frame)?
+            || (self.frame_reach(frame)? == tips::FrameReach::Held
                 && self
                     .lacks_migration_descriptor(line.scope.domain, line.tip)
                     .await?))

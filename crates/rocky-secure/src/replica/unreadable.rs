@@ -68,13 +68,8 @@ impl<A: RowApplication> Inner<A> {
             .collect())
     }
     pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
-        self.conn
-                .execute(
-                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
-                    [id],
-                )
-                .await?;
-        Ok(())
+        self.keep_outcomes_where("scope=?1", vec![SqlValue::Integer(id)])
+            .await
     }
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
         let blob = encode(&scope)?;

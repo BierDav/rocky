@@ -1341,3 +1341,59 @@ mod restoration;
 mod state_advice;
 
 mod incremental;
+
+#[tokio::test]
+async fn losing_access_after_sealing_an_unacknowledged_write_preserves_the_decision() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [a, b] = [PrivateKey::new(), PrivateKey::new()];
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    for replica in [&writer, &reader] {
+        follow_main(&lineage, replica).await;
+    }
+    let commit = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('tag','t')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let txn = writer.transaction_of(commit.handle);
+    for frame in commit.frames {
+        reader.receive(frame).await.unwrap();
+    }
+    seal(&lineage, &reader).await;
+    writer
+        .receive_tip_statements(&all_tip_statements(&reader).await)
+        .await
+        .unwrap();
+    let applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
+    for replica in [&writer, &reader] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(replica.transaction_outcome(txn).await.unwrap(), applied);
+    }
+    let mut config = lineage.config(3, &a);
+    config.credentials = lineage.credentials_over(&a, &["items"]);
+    config
+        .keys
+        .retain(|key| key.scope == lineage.scope("items"));
+    writer
+        .renew_credentials(config.credentials.clone())
+        .await
+        .unwrap();
+    assert_eq!(writer.transaction_outcome(txn).await.unwrap(), applied);
+    assert!(writer.schema_drops().await.unwrap().is_empty());
+    drop((writer, reader));
+    let writer = lineage
+        .open_with(&dir.path().join("writer.db"), config, 3, None)
+        .await
+        .unwrap();
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    for replica in [&writer, &reader] {
+        assert_eq!(replica.transaction_outcome(txn).await.unwrap(), applied);
+        assert!(replica.schema_drops().await.unwrap().is_empty());
+    }
+}

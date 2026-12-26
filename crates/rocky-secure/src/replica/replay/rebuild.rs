@@ -600,7 +600,7 @@ impl<A: RowApplication> Inner<A> {
         };
         self.conn
             .execute(
-                "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? AND author=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE scope=? AND author=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
                 bindings(vec![SqlValue::Integer(id), writer_value(author)]),
             )
             .await?;
@@ -1235,9 +1235,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some((tip, rows)) = start.rows {
                 restored.push((*scope, tip, rows));
             }
-            if let Some((_, bound)) = inputs.covered.last() {
-                bounds.insert(*id, *bound);
-            }
+            bounds.insert(*id, inputs.covered);
         }
         let schema = typed.rows.schema();
         for table in leaf_first(schema.tables.iter().filter(|logical| {
@@ -1326,8 +1324,16 @@ impl<A: RowApplication> Inner<A> {
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;
         }
-        for (id, bound) in bounds {
-            self.seal_replayed(id, bound).await?;
+        let seals: BTreeMap<_, _> = self.finalized_seals(domain).await?.into_iter().collect();
+        for (id, cuts) in bounds {
+            let mut last = None;
+            for (depth, through) in cuts {
+                if last != Some(through) {
+                    self.seal_replayed(id, through, seals.get(&depth).copied())
+                        .await?;
+                    last = Some(through);
+                }
+            }
         }
         Ok(BTreeSet::new())
     }

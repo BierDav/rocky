@@ -1212,7 +1212,8 @@ impl<A: RowApplication> Inner<A> {
                     [change.id, depth, change.through],
                 )
                 .await?;
-            self.seal_replayed(change.id, change.through).await?;
+            self.seal_replayed(change.id, change.through, Some(seal_id))
+                .await?;
         }
         self.note_unfollowed_verdicts(seal_id, &settlement).await?;
         if !before_known_seals {

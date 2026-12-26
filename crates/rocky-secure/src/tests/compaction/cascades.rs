@@ -877,7 +877,7 @@ async fn kept_outcomes_go_once_records_return_and_stay_bounded() {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,0,NULL,1,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,0,NULL,1,NULL,0,NULL)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(vec![clock as u8; 32]),
                     SqlValue::Blob(vec![9; 32]),
@@ -2150,7 +2150,7 @@ async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,NULL,0,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,NULL,0,NULL,0,NULL)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(peer_hash.clone()),
                     SqlValue::Blob(peer_txn.to_vec()),
@@ -2222,7 +2222,7 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,1,1,NULL,1,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,1,1,NULL,1,NULL,0,NULL)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(vec![0x11; 32]),
                     SqlValue::Blob(local_txn.to_vec()),
@@ -2241,7 +2241,7 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
             inner
                 .conn
                 .execute(
-                    "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,?,NULL,1,NULL,0)",
+                    "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,?,NULL,1,NULL,0,NULL)",
                     crate::storage::bindings(vec![
                         SqlValue::Blob(hash.to_vec()),
                         SqlValue::Blob(txn.to_vec()),

@@ -70,7 +70,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
         self.conn
                 .execute(
-                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
                     [id],
                 )
                 .await?;
@@ -111,7 +111,7 @@ impl<A: RowApplication> Inner<A> {
                 };
                 self.conn
                     .execute(
-                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=1,violated=NULL,based=1 WHERE hash=?",
+                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=1,violated=NULL,based=1,deciding_seal=NULL WHERE hash=?",
                         [hash.clone()],
                     )
                     .await?;

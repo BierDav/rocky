@@ -29,7 +29,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let [SqlValue::Blob(hash)] = row.as_slice() else {
                     return Err(Error::Corrupt("replayed member".into()));
                 };
-                inner.keep_covered(id, hash, &outcomes).await?;
+                inner.keep_covered(id, hash, &outcomes, None).await?;
             }
             Ok(())
         })
@@ -132,10 +132,14 @@ impl<A: RowApplication> Inner<A> {
                 .find(|listed| listed.transaction == transaction)
                 .map(|listed| listed.outcome)
             {
+                let seal = signed
+                    .statement
+                    .seal
+                    .ok_or_else(|| Error::Corrupt("checkpoint seal".into()))?;
                 return Ok(Some((
                     TransactionOutcome::Dropped {
                         reason,
-                        sealed: true,
+                        sealed: self.follows_decision(seal)?,
                     },
                     violation,
                 )));
@@ -149,6 +153,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         hash: &[u8],
         outcomes: &SealedOutcomes,
+        seal: Option<Commitment>,
     ) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
         let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
@@ -157,7 +162,7 @@ impl<A: RowApplication> Inner<A> {
         let rows = collect_rows(
             self.conn
                 .query(
-                    "SELECT txn,clock,sequence,dropped,sealed FROM secure_replayed WHERE hash=? AND scope=? AND author=?",
+                    "SELECT txn,clock,sequence,dropped,sealed,deciding_seal FROM secure_replayed WHERE hash=? AND scope=? AND author=?",
                     bindings(vec![
                         SqlValue::Blob(hash.to_vec()),
                         SqlValue::Integer(id),
@@ -174,6 +179,7 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Integer(sequence),
                 dropped,
                 SqlValue::Integer(sealed),
+                deciding_seal,
             ],
         ) = rows.first().map(Vec::as_slice)
         else {
@@ -204,7 +210,7 @@ impl<A: RowApplication> Inner<A> {
         let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,?,1)",
+                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,?,1,COALESCE(?,?))",
                 bindings(vec![
                     SqlValue::Blob(hash.to_vec()),
                     SqlValue::Blob(transaction.to_vec()),
@@ -215,6 +221,8 @@ impl<A: RowApplication> Inner<A> {
                     dropped,
                     SqlValue::Integer(sealed),
                     violated,
+                    deciding_seal.clone(),
+                    seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
                 ]),
             )
             .await?;
@@ -231,10 +239,10 @@ impl<A: RowApplication> Inner<A> {
         let Some(seal) = statement.seal else {
             return Ok(());
         };
-        let Ok(seal) = self.graph_for(scope.domain)?.seal_by_id(seal) else {
+        let Ok(signed) = self.graph_for(scope.domain)?.seal_by_id(seal) else {
             return Ok(());
         };
-        for mark in self.resolved_frontier(seal)?.iter() {
+        for mark in self.resolved_frontier(signed)?.iter() {
             let through = i64::try_from(mark.sequence).map_err(|_| corrupt())?;
             for row in collect_rows(
                 self.conn
@@ -272,11 +280,12 @@ impl<A: RowApplication> Inner<A> {
                 let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
                 self.conn
                     .execute(
-                        "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1 WHERE hash=?",
+                        "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1,deciding_seal=? WHERE hash=?",
                         bindings(vec![
                             dropped,
                             SqlValue::Integer(sealed),
                             violated,
+                            SqlValue::Blob(seal.to_vec()),
                             SqlValue::Blob(hash.clone()),
                         ]),
                     )
@@ -390,7 +399,7 @@ impl<A: RowApplication> Inner<A> {
                 }
                 self.conn
                     .execute(
-                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
                         [hash.clone()],
                     )
                     .await?;

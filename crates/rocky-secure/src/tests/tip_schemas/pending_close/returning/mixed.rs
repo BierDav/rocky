@@ -958,6 +958,50 @@ fn mixed_held_history_sweep() {
 }
 
 #[tokio::test]
+async fn a_lost_line_keeps_its_rows_until_the_device_installs_the_winning_schema() {
+    for closed in [true, false] {
+        let mut history = Box::pin(History::new(54)).await;
+        for step in [
+            Step::Write(0, true),
+            Step::Race(false, 1),
+            Step::Migrate(1),
+            Step::Exchange(0, 3, parts("gr", usize::MAX)),
+        ] {
+            Box::pin(history.step(step)).await;
+        }
+        if closed {
+            Box::pin(history.step(Step::Close(0))).await;
+        }
+        let waiting = &history.replicas[3];
+        let lost_line = waiting.followed_tip().await;
+        let rows = async || {
+            (
+                select(waiting, "SELECT key,id,title FROM items ORDER BY id").await,
+                select(waiting, "SELECT key,id,item,label FROM tags ORDER BY id").await,
+            )
+        };
+        let before = rows().await;
+        assert_eq!(before.0.len(), 2, "closed={closed}");
+        for from in 0..ADMINS {
+            let statements = all_tip_statements(&history.replicas[from]).await;
+            waiting.receive_tip_statements(&statements).await.unwrap();
+        }
+        waiting.learn_revocations(&history.revoked).await.unwrap();
+        assert!(waiting.pending_schema().await.unwrap().is_some());
+        assert_eq!(waiting.followed_tip().await, lost_line);
+        assert_eq!(rows().await, before, "closed={closed}");
+        for commit in &history.commits[..2] {
+            assert_eq!(
+                waiting.transaction_outcome(commit.id).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true }),
+                "closed={closed}"
+            );
+        }
+        Box::pin(history.converge()).await;
+    }
+}
+
+#[tokio::test]
 async fn reopening_without_a_table_needs_no_previous_epoch_of_its_key() {
     let mut history = History::new(6).await;
     history.follow(4, "without").await;

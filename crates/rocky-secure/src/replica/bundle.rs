@@ -576,10 +576,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut members = Vec::with_capacity(pending.len());
         for (index, frame) in &pending {
-            match self
-                .open_member(frame, *index, membership, &hashes, time)
-                .await
-            {
+            match self.open_member(frame, *index, membership, &hashes).await {
                 Ok(Ok(member)) => members.push(member),
                 Ok(Err(reason)) => return Ok(Outcome::Waiting(reason)),
                 Err(error) => return self.reject_members(&hashes, &error.to_string()).await,
@@ -878,7 +875,6 @@ impl<A: RowApplication> Inner<A> {
         index: usize,
         expected: &Membership,
         bundle: &BTreeSet<Hash>,
-        time: u64,
     ) -> Result<Result<BundleMember, WaitReason>, Error> {
         if !self.frame_schema_ready(frame)? {
             return Ok(Err(WaitReason::Schema));
@@ -886,7 +882,7 @@ impl<A: RowApplication> Inner<A> {
         if !self.member_opens(frame)? {
             return Ok(Err(WaitReason::OpeningKey));
         }
-        let grants = self.applying_authority(frame, time).await?;
+        let grants = self.applying_authority(frame).await?;
         let payload = self.membership_of(frame, index, expected)?;
         if !self
             .own_chain_ready(&frame.operation_ref()?.header, bundle)

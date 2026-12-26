@@ -1537,7 +1537,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a partially authored schema publication never withdraws",
             ));
         }
-        inner.withdraw_stage(&stage, app, config).await
+        inner.withdraw_stage(&stage, app, config).await?;
+        drop(inner);
+        self.settle().await
     }
 }
 

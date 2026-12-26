@@ -495,7 +495,7 @@ async fn a_parent_checkpoint_binding_is_refused_even_with_the_same_version_label
 fn pinned_persisted_and_wire_formats() {
     assert_eq!(
         crate::replica::generation::FILE_IDENTITY,
-        "rocky.encrypted-replica.v78"
+        "rocky.encrypted-replica.v82"
     );
     assert_eq!(crate::wire::ROW_FORMAT, 23);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 24);

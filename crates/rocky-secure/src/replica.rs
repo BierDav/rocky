@@ -1919,6 +1919,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.config.keys.pop();
             return Err(error);
         }
+        inner.bump_authority();
         drop(inner);
         self.settle().await
     }
@@ -2288,12 +2289,8 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn admitted_frame_authority(
         &self,
         frame: &EncryptedFrame,
-        time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        self.verify_frame(frame, time).or_else(|_| {
-            let authored_at = frame.operation_ref()?.header.timestamp / 1_000_000;
-            self.verify_frame(frame, authored_at)
-        })
+        self.verify_frame(frame, frame.operation_ref()?.header.timestamp / 1_000_000)
     }
     pub(super) fn historical_frame_authority(
         &self,

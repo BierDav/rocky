@@ -1943,7 +1943,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = self.replay_authority(&frame, admitted, time);
+                let grants = self.replay_authority(&frame, admitted);
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
@@ -2148,11 +2148,10 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
         admitted_before: bool,
-        time: u64,
     ) -> Option<Vec<rocky_core::ResourceGrant>> {
         match admitted_before {
             true => self.historical_frame_authority(frame).ok(),
-            false => self.admitted_frame_authority(frame, time).ok(),
+            false => self.admitted_frame_authority(frame).ok(),
         }
     }
     async fn redo_under(&self, redo: Vec<Redo>, time: u64, rules: Rules<'_>) -> Result<(), Error> {
@@ -2194,8 +2193,8 @@ impl<A: RowApplication> Inner<A> {
                     false => LeftOut::No,
                 };
                 let grants = match left_out {
-                    LeftOut::No => self.replay_authority(&frame, admitted, time),
-                    LeftOut::ByARevokedAuthor => self.replay_authority(&frame, false, time),
+                    LeftOut::No => self.replay_authority(&frame, admitted),
+                    LeftOut::ByARevokedAuthor => self.replay_authority(&frame, false),
                     LeftOut::NamedByTheSeal => None,
                 };
                 opened.push((frame, payload, grants, member));

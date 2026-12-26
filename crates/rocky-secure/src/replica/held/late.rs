@@ -62,6 +62,46 @@ impl TokenSource {
     }
 }
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) async fn resume_visible_held(&mut self) -> Result<(), Error> {
+        let mut returning = Vec::new();
+        let mut candidates = self
+            .conn
+            .query(
+                "SELECT hash,header FROM secure_operations WHERE status='held'",
+                (),
+            )
+            .await?;
+        while let Some(row) = candidates.next().await? {
+            let header: Header<Extensions> = decode(&row.get::<Vec<u8>>(1)?)?;
+            let e = &header.extensions;
+            if let Some(graph) = self.graphs.get(&e.scope.domain)
+                && self.visible_frame(
+                    graph,
+                    e.tip,
+                    e.author(&header.public_key)
+                        .ok_or_else(|| denied("node author missing"))?,
+                    e.author_sequence,
+                    self.workspace.tip,
+                )?
+            {
+                returning.push(row.get::<Vec<u8>>(0)?);
+            }
+        }
+        drop(candidates);
+        if returning.is_empty() {
+            return Ok(());
+        }
+        transaction!(@without_wal_checkpoint self, |inner| {
+            for hash in &returning {
+                inner.conn.execute(
+                    "UPDATE secure_operations SET status=CASE WHEN EXISTS(SELECT 1 FROM secure_applied WHERE hash=?1) THEN 'applied' ELSE 'pending' END WHERE hash=?1 AND status='held'",
+                    [hash.clone()],
+                ).await?;
+            }
+            Ok(())
+        })
+    }
+
     pub(in crate::replica) fn authorize_held_reader(
         &self,
         peer: PublicKey,
@@ -91,7 +131,7 @@ impl<A: RowApplication> Inner<A> {
         let judged = match from {
             HeldFrom::Arrival => {
                 let local = self.local_grants(time)?;
-                let grants = self.admitted_frame_authority(frame, time)?;
+                let grants = self.admitted_frame_authority(frame)?;
                 if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
                     return Err(denied("held change requires a readable held scope"));
                 }
@@ -104,19 +144,13 @@ impl<A: RowApplication> Inner<A> {
         }
         let names = self.item_names().await?;
         if let Some(intent) = payload.intent() {
-            let extension = &operation.header.extensions;
             stored.intents.push(StoredIntent {
                 intent: HeldIntent {
                     scope,
                     table: item_name(&scope.table, &names),
                     statements: intent.statements.clone(),
                 },
-                tip: extension.tip,
-                author: *extension
-                    .author(&operation.header.public_key)
-                    .ok_or_else(|| denied("node author missing"))?
-                    .as_bytes(),
-                sequence: extension.author_sequence,
+                operation: operation.hash,
             });
             return Ok(stored);
         }
@@ -204,7 +238,9 @@ impl<A: RowApplication> Inner<A> {
                 Some(id) => super::identity::incarnation(id),
                 None => write.change.row,
             };
-            stored.rows.push(stored_row(write, row, &names));
+            stored
+                .rows
+                .push(stored_row(write, row, &names, Some(operation.hash)));
         }
         Ok(stored)
     }
@@ -742,9 +778,9 @@ impl<A: RowApplication> Inner<A> {
         }
         let extension = &header.extensions;
         let reach = self.frame_reach(frame)?;
-        let inherited = matches!(reach, tips::FrameReach::Live | tips::FrameReach::Sealed)
-            && extension.tip != self.workspace.tip;
-        if (reach == tips::FrameReach::Held || inherited)
+        let returning = reach == tips::FrameReach::Sealed
+            || reach == tips::FrameReach::Live && extension.tip != self.workspace.tip;
+        if (reach == tips::FrameReach::Held || returning)
             && self
                 .opening_key(extension.scope, extension.generation)
                 .is_none()
@@ -759,7 +795,7 @@ impl<A: RowApplication> Inner<A> {
                     .lacks_migration_descriptor(extension.scope.domain, extension.tip)
                     .await?);
         }
-        if inherited
+        if returning
             && self
                 .row_payload(frame)
                 .is_ok_and(|payload| payload.intent().is_some() || payload.is_record())

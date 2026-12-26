@@ -193,10 +193,7 @@ struct Stored {
 #[derive(Serialize, Deserialize)]
 struct StoredIntent {
     intent: HeldIntent,
-    tip: TipId,
-    #[serde(with = "rocky_core::byte_arrays::one")]
-    author: [u8; 32],
-    sequence: u64,
+    operation: Hash,
 }
 impl Stored {
     fn is_empty(&self) -> bool {
@@ -222,6 +219,7 @@ impl Stored {
 }
 #[derive(Serialize, Deserialize)]
 struct StoredRow {
+    operation: Option<Hash>,
     scope: ResourceScope,
     table: String,
     #[serde(with = "rocky_core::byte_arrays::one")]
@@ -515,7 +513,7 @@ impl<A: RowApplication> Inner<A> {
             };
             for frame in &members {
                 for (write, row) in &frame.writes {
-                    stored.rows.push(stored_row(write, *row, &names));
+                    stored.rows.push(stored_row(write, *row, &names, None));
                 }
             }
             self.conn
@@ -1141,6 +1139,7 @@ fn stored_row(
     write: &RowWrite,
     row: Commitment,
     names: &BTreeMap<Commitment, String>,
+    operation: Option<Hash>,
 ) -> StoredRow {
     let change = &write.change;
     let kind = match (&change.before, &change.after) {
@@ -1152,6 +1151,7 @@ fn stored_row(
     let image = change.after.as_ref().or(change.before.as_ref());
     let name = |id: &Commitment| item_name(id, names);
     StoredRow {
+        operation,
         scope: change.scope,
         table: name(&change.scope.table),
         row,
@@ -1246,6 +1246,7 @@ mod tests {
     }
     fn row(scope: ResourceScope, row: u8, kind: HeldKind) -> StoredRow {
         StoredRow {
+            operation: None,
             scope,
             table: "rows".into(),
             row: [row; 32],
@@ -1260,9 +1261,7 @@ mod tests {
                 table: "statements".into(),
                 statements: Vec::new(),
             },
-            tip: TipId([4; 32]),
-            author: [5; 32],
-            sequence: time,
+            operation: Hash::from_bytes([time as u8; 32]),
         };
         Stored {
             time,
@@ -1309,7 +1308,7 @@ mod tests {
         let listed = again
             .intents
             .iter()
-            .map(|of| (of.intent.scope, of.sequence));
+            .map(|of| (of.intent.scope, of.operation.as_bytes()[0]));
         let listed: Vec<_> = listed.collect();
         assert_eq!(listed, [(table(2), 2), (table(3), 2), (table(1), 1)]);
     }

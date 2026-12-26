@@ -409,7 +409,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         inner.release_and_reload(&stage).await?;
         inner = flush_guard(inner, &self.inner).await?;
-        inner.publish_revision().await
+        inner.publish_revision().await?;
+        drop(inner);
+        self.settle().await
     }
     pub async fn receive_migration_all(
         &self,

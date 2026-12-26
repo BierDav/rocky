@@ -99,6 +99,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.inner.lock(Class::Background).await.pending_attempts
     }
     pub(crate) async fn settle(&self) -> Result<(), Error> {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .resume_visible_held()
+            .await?;
         self.settle_pass(false).await
     }
     pub(super) async fn settle_received(&self) -> Result<(), Error> {
@@ -572,6 +577,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(false);
             }
             Ok(Outcome::Ahead(_)) => {
+                self.invalidate_held_refresh();
                 self.wait(id, WaitReason::ClockAhead, None);
                 return Ok(false);
             }
@@ -640,7 +646,7 @@ impl<A: RowApplication> Inner<A> {
             };
             if reach == tips::FrameReach::Held {
                 let once_applied = self.applied_before(operation.hash).await?;
-                if !once_applied && let Err(error) = self.admitted_frame_authority(frame, time) {
+                if !once_applied && let Err(error) = self.admitted_frame_authority(frame) {
                     self.reject(operation.hash).await?;
                     return Ok(Outcome::Rejected(error.to_string()));
                 }
@@ -694,7 +700,7 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
             }
-            let grants = match self.applying_authority(frame, time).await {
+            let grants = match self.applying_authority(frame).await {
                 Ok(grants) => grants,
                 Err(error) => {
                     self.reject(operation.hash).await?;
@@ -841,7 +847,7 @@ impl<A: RowApplication> Inner<A> {
             .verify_header_authority(
                 &frame.operation_ref()?.header,
                 frame.chain()?.credentials(),
-                now()?,
+                frame.operation_ref()?.header.timestamp / 1_000_000,
             )
             .is_err())
     }

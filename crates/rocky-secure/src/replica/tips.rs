@@ -1492,6 +1492,18 @@ impl<A: RowApplication> Inner<A> {
             if operation.header.extensions.scope.domain == domain
                 && self.visible_held_in_workspace(&operation)?
             {
+                let e = &operation.header.extensions;
+                if self.opening_key(e.scope, e.generation).is_none()
+                    || self.row_payload(&frame)?.membership().is_some()
+                {
+                    self.conn
+                        .execute(
+                            "UPDATE secure_operations SET status='pending' WHERE hash=?",
+                            [operation.hash.as_bytes().to_vec()],
+                        )
+                        .await?;
+                    continue;
+                }
                 inherited.insert(
                     (operation.header.timestamp, *operation.hash.as_bytes()),
                     (operation, frame),

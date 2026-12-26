@@ -1389,3 +1389,216 @@ async fn a_seal_after_a_close_abandons_what_the_close_left_out_of_a_removed_auth
         assert_eq!(scalar(replica, open).await, 0, "the edit on top is final");
     }
 }
+
+async fn write_pair(
+    lineage: &Lineage,
+    replica: &Replica,
+) -> (Commitment, EncryptedFrame, EncryptedFrame) {
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    for statement in [
+        "INSERT INTO items(key,title) VALUES('item','t')",
+        "INSERT INTO tags(key,label) VALUES('tag','t')",
+    ] {
+        super::super::generations::identity_insert(&sql, statement, vec![])
+            .await
+            .unwrap();
+    }
+    let committed = sql.commit([93; 32]).await.unwrap().committed.unwrap();
+    let mut frames = committed.frames;
+    frames.sort_by_key(|frame| frame.scope().unwrap().table != lineage.scope("items").table);
+    let [item, tag] = frames.try_into().ok().unwrap();
+    (replica.transaction_of(committed.handle), item, tag)
+}
+
+#[tokio::test]
+async fn inherited_members_wait_for_the_whole_transaction_across_a_migration() {
+    for collision in [false, true] {
+        let lineage = Lineage::pinned(91);
+        let dir = Scratch::new().await;
+        let [a, b, c, d] = [92, 93, 94, 95].map(|n| PrivateKey::from_bytes(&[n; 32]));
+        let writer = open(&lineage, &dir, "writer", &a).await;
+        let issuer = open(&lineage, &dir, "issuer", &b).await;
+        let early = open(&lineage, &dir, "early", &c).await;
+        let late = open(&lineage, &dir, "late", &d).await;
+        let (txn, item, tag) = write_pair(&lineage, &writer).await;
+        if collision {
+            let existing = super::super::generations::identity_insert(
+                &session(&issuer).await,
+                "INSERT INTO tags(key,label) VALUES('tag','existing')",
+                vec![],
+            )
+            .await
+            .unwrap()
+            .committed
+            .unwrap()
+            .frames
+            .remove(0);
+            for reader in [&early, &late] {
+                reader.receive(existing.clone()).await.unwrap();
+            }
+        }
+        let stage = super::staging::candidate(&lineage, &issuer).await;
+        early
+            .receive_tip_statements(&stage.statements[..1])
+            .await
+            .unwrap();
+        assert_eq!(
+            early.receive(item.clone()).await.unwrap(),
+            ReceiveStatus::Held
+        );
+        let mut observers = Vec::new();
+        for (reader, key) in [(&early, &c), (&late, &d)] {
+            let mut observer = reader.observe_tables(None).unwrap();
+            lineage
+                .follow(reader, lineage.config(3, key), 3, &stage.statements)
+                .await
+                .unwrap();
+            if key.public_key() == d.public_key() {
+                reader.receive(item.clone()).await.unwrap();
+            }
+            assert!(
+                items(reader).await.is_empty(),
+                "a held half must not appear on migration"
+            );
+            assert_eq!(reader.transaction_outcome(txn).await.unwrap(), None);
+            assert!(
+                !reader
+                    .seal_frontier(lineage.domain, false)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|mark| mark.author == writer_of(&a))
+            );
+            observers.push(observer.try_next().unwrap());
+        }
+        assert_eq!(
+            observers[0].as_ref().map(|event| &event.tables),
+            observers[1].as_ref().map(|event| &event.tables)
+        );
+        drop(early);
+        let early = lineage
+            .reopen(&dir.path().join("early.db"), &c, 2, 3)
+            .await
+            .unwrap();
+        assert!(items(&early).await.is_empty());
+        assert_eq!(early.transaction_outcome(txn).await.unwrap(), None);
+        let mut results = Vec::new();
+        for reader in [&early, &late] {
+            let mut observer = reader.observe_tables(None).unwrap();
+            reader.receive(tag.clone()).await.unwrap();
+            let event = observer
+                .try_next()
+                .unwrap()
+                .map(|change| (change.tables, change.dropped));
+            let outcome = reader.transaction_outcome(txn).await.unwrap();
+            let expected = |sealed| {
+                Some(if collision {
+                    rocky_core::replay::TransactionOutcome::Dropped {
+                        reason: rocky_core::replay::DropReason::Constraint,
+                        sealed,
+                    }
+                } else {
+                    rocky_core::replay::TransactionOutcome::Applied { sealed }
+                })
+            };
+            assert_eq!(outcome, expected(false));
+            assert_eq!(items(reader).await.len(), usize::from(!collision));
+            let frontier = reader.seal_frontier(lineage.domain, false).await.unwrap();
+            assert!(
+                frontier
+                    .iter()
+                    .any(|mark| mark.author == writer_of(&a) && mark.sequence == 1)
+            );
+            seal(&lineage, reader).await;
+            reader.finalize_path(lineage.domain).await.unwrap();
+            assert_eq!(
+                reader.transaction_outcome(txn).await.unwrap(),
+                expected(true)
+            );
+            results.push((
+                items(reader).await,
+                scalar(reader, "SELECT COUNT(*) FROM tags").await,
+                event,
+                outcome,
+                reader.transaction_outcome(txn).await.unwrap(),
+            ));
+        }
+        assert_eq!(results[0], results[1]);
+        drop(early);
+        let reopened = lineage
+            .reopen(&dir.path().join("early.db"), &c, 2, 3)
+            .await
+            .unwrap();
+        assert_eq!(items(&reopened).await, results[0].0);
+        assert_eq!(
+            reopened.transaction_outcome(txn).await.unwrap(),
+            results[0].4
+        );
+    }
+}
+
+#[tokio::test]
+async fn inherited_transfers_skip_an_unknown_epoch() {
+    let lineage = Lineage::pinned(96);
+    let dir = Scratch::new().await;
+    let [a, b] = [97, 98].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    writer
+        .install_key_epoch(KeyMaterial::new(lineage.scope("items"), 2, [7; 32]))
+        .await
+        .unwrap();
+    let (_, item, _) = write_pair(&lineage, &writer).await;
+    let stage = super::staging::candidate(&lineage, &reader).await;
+    lineage
+        .follow(&reader, lineage.config(3, &b), 3, &stage.statements)
+        .await
+        .unwrap();
+    reader.receive_held_frames(vec![item]).await.unwrap();
+    assert_eq!(
+        scalar(&reader, "SELECT COUNT(*) FROM secure_operations").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn inherited_transfers_accept_a_pruned_position() {
+    let lineage = Lineage::pinned(96);
+    let dir = Scratch::new().await;
+    let [a, b] = [97, 98].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    let (_, item, tag) = write_pair(&lineage, &writer).await;
+    let stage = super::staging::candidate(&lineage, &reader).await;
+    lineage
+        .follow(&reader, lineage.config(3, &b), 3, &stage.statements)
+        .await
+        .unwrap();
+    reader
+        .receive_held_frames(vec![item.clone(), tag])
+        .await
+        .unwrap();
+    seal(&lineage, &reader).await;
+    reader.finalize_path(lineage.domain).await.unwrap();
+    for table in ["items", "tags"] {
+        reader
+            .set_retention_policy(
+                lineage.scope(table),
+                crate::RetentionPolicy {
+                    copies: 0,
+                    window: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    reader.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        reader.receive(item.clone()).await.unwrap(),
+        ReceiveStatus::Pruned
+    );
+    reader.receive_held_frames(vec![item]).await.unwrap();
+    assert_eq!(items(&reader).await.len(), 1);
+}

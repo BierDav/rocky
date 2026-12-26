@@ -459,8 +459,8 @@ async fn a_frame_that_passed_the_early_check_is_refused_once_a_no_frames_base_in
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("live or unrelated"),
-        "a held transfer of a live frame is refused before intake runs: {error}"
+        error.to_string().contains("contradicts"),
+        "missing the opening key does not excuse a contradiction in a formerly held frame: {error}"
     );
     assert_eq!(count(&d, "SELECT COUNT(*) FROM secure_operations").await, 0);
     drop(d);

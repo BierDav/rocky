@@ -1623,3 +1623,92 @@ async fn a_replicated_field_back_as_a_local_one_starts_empty_on_any_path() {
         "a local column only keeps values it held as a local column"
     );
 }
+
+#[tokio::test]
+async fn removing_a_table_preserves_its_transaction_decisions_in_either_order() {
+    removal_preserves_decisions(false).await;
+}
+
+#[tokio::test]
+async fn removing_a_table_preserves_already_sealed_decisions() {
+    removal_preserves_decisions(true).await;
+}
+
+async fn removal_preserves_decisions(sealed: bool) {
+    let lineage = Lineage::pinned(86);
+    let dir = Scratch::new().await;
+    let [a, b, c, d] = [80, 81, 82, 83].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = lineage
+        .open(&dir.path().join("writer.db"), &a, 3, None)
+        .await
+        .unwrap();
+    let admin = lineage
+        .open(&dir.path().join("admin.db"), &b, 3, None)
+        .await
+        .unwrap();
+    let early = lineage
+        .open(&dir.path().join("early.db"), &c, 3, None)
+        .await
+        .unwrap();
+    let late = lineage
+        .open(&dir.path().join("late.db"), &d, 3, None)
+        .await
+        .unwrap();
+    for reader in [&writer, &admin, &early, &late] {
+        super::super::compaction::follow_main(&lineage, reader).await;
+    }
+    let committed = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('one','tag')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let txn = writer.transaction_of(committed.handle);
+    let frame = committed.frames[0].clone();
+    early.receive(frame.clone()).await.unwrap();
+    if sealed {
+        admin.receive(frame.clone()).await.unwrap();
+        lineage.publish(&admin, 3).await.unwrap();
+        crate::tests::exchange_graphs(&admin, &early, lineage.domain).await;
+        early.finalize_path(lineage.domain).await.unwrap();
+    }
+    let before = early.transaction_outcome(txn).await.unwrap().unwrap();
+    let statements = lineage.publish(&admin, 4).await.unwrap();
+    for (reader, key) in [(&early, &c), (&late, &d)] {
+        let mut config = lineage.config(4, key);
+        config.credentials = lineage.credentials(3, key);
+        lineage
+            .follow(reader, config, 4, &statements)
+            .await
+            .unwrap();
+    }
+    let prior = early.transaction_outcome(txn).await.unwrap();
+    if sealed {
+        assert_eq!(
+            before,
+            rocky_core::replay::TransactionOutcome::Applied { sealed: true }
+        );
+        assert_eq!(prior, Some(before));
+    } else {
+        late.receive(frame).await.unwrap();
+        late.finalize_path(lineage.domain).await.unwrap();
+        let after = late.transaction_outcome(txn).await.unwrap();
+        assert_eq!(
+            after,
+            Some(rocky_core::replay::TransactionOutcome::Dropped {
+                reason: rocky_core::replay::DropReason::Schema,
+                sealed: false,
+            })
+        );
+        assert_eq!(prior, after);
+    }
+    drop(early);
+    let early = lineage
+        .reopen(&dir.path().join("early.db"), &c, 3, 4)
+        .await
+        .unwrap();
+    assert_eq!(early.transaction_outcome(txn).await.unwrap(), prior);
+}

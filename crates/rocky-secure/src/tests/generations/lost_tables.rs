@@ -699,3 +699,63 @@ async fn leaving_a_line_and_refreshing_wait_for_a_future_clock() {
     line.assert_holds_one_change_to(READS, &["tags"]).await;
     assert_eq!(scalar(reads, pending).await, 0);
 }
+
+#[tokio::test]
+async fn a_restored_key_completes_the_reopened_listing_after_a_late_sibling() {
+    let mut line = LostTable::opened_at(ADDS_TAGS, None).await;
+    line.half_a_transaction_arrives("items").await;
+    line.follow(READS).await;
+    let id = line.held(READS).await[0].id;
+    line.devices[READS].drop_held(id).await.unwrap();
+    drop(line.devices.remove(READS));
+    let mut config = line.config(READS, ADDS_TAGS);
+    let at = config
+        .keys
+        .iter()
+        .position(|key| key.scope == line.lineage.scope("items"))
+        .unwrap();
+    let missing = config.keys.remove(at);
+    let reopened = EncryptedReplica::open(&line.path(READS), line.lineage.app(ADDS_TAGS), config)
+        .await
+        .unwrap();
+    line.devices.insert(READS, reopened);
+    let sibling = crate::tests::stored_frames(
+        &line.devices[LOSES],
+        "SELECT header,body FROM secure_operations",
+    )
+    .await
+    .into_iter()
+    .find(|frame| frame.scope().unwrap() == line.lineage.scope("tags"))
+    .unwrap();
+    line.devices[READS]
+        .receive_held_frames(vec![sibling])
+        .await
+        .unwrap();
+    line.assert_holds_one_change_to(READS, &["tags"]).await;
+    line.devices[READS].install_key(missing).await.unwrap();
+    line.assert_holds_one_change_to(READS, &["items", "tags"])
+        .await;
+    line.reopen(READS).await;
+    line.assert_holds_one_change_to(READS, &["items", "tags"])
+        .await;
+    line.devices[READS].drop_held(id).await.unwrap();
+    assert!(line.held(READS).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refresh_retries_an_elapsed_clock_wait_without_settling() {
+    let line = LostTable::opened_at(ADDS_TAGS, None).await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let frame = line.write(LOSES, ONLY_THE_ADDED_TABLE).await.remove(0);
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    line.devices[READS].receive(frame).await.unwrap();
+    line.learn_the_tips(WINS, READS).await;
+    line.follow(READS).await;
+    assert!(line.held(READS).await.is_empty());
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let held = line.held(READS).await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    assert_eq!(held.len(), 1);
+}

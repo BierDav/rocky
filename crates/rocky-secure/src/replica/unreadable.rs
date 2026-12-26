@@ -67,6 +67,15 @@ impl<A: RowApplication> Inner<A> {
             .filter(|scope| declared(scope) && !readable.contains(scope))
             .collect())
     }
+    pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
+        self.conn
+                .execute(
+                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
+                    [id],
+                )
+                .await?;
+        Ok(())
+    }
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
         let blob = encode(&scope)?;
         let id = self.find_scope_id(scope).await?;
@@ -76,12 +85,7 @@ impl<A: RowApplication> Inner<A> {
             self.save_restoration_guard(scope).await?;
         }
         if let Some(id) = id {
-            self.conn
-                .execute(
-                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
-                    [id],
-                )
-                .await?;
+            self.keep_scope_outcomes(id).await?;
             let own = self.config.node.public_key().as_bytes().to_vec();
             let unsynced = collect_rows(
                 self.conn

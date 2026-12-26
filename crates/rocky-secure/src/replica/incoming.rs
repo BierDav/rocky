@@ -1024,9 +1024,7 @@ impl<A: RowApplication> Inner<A> {
             if !bundle.contains(id) {
                 match self.status(*id).await? {
                     ReceiveStatus::Applied => {}
-                    ReceiveStatus::Held
-                        if operation.header.backlink == Some(*id)
-                            || self.visible_held_in_workspace(predecessor)? => {}
+                    ReceiveStatus::Held => {}
                     ReceiveStatus::Rejected
                         if self.read_head_of_revoked_author(
                             &operation.header,
@@ -1056,35 +1054,40 @@ impl<A: RowApplication> Inner<A> {
         let Some(intent) = payload.and_then(RowPayload::intent) else {
             return Ok(heads);
         };
-        let Some(scope) = self.find_scope_id(header.extensions.scope).await? else {
-            return Ok(heads);
-        };
-        let Some(base) = self
-            .checkpoint_record(scope, true)
-            .await?
-            .and_then(|record| record.signed)
-            .map(|signed| signed.statement)
-        else {
-            return Ok(heads);
-        };
-        let Some(seal) = base.seal else {
-            return Ok(heads);
-        };
         let graph = self.graph_for(header.extensions.scope.domain)?;
-        let Ok(seal) = graph.seal_by_id(seal) else {
-            return Ok(heads);
+        let base = match self.find_scope_id(header.extensions.scope).await? {
+            Some(scope) => self
+                .checkpoint_record(scope, true)
+                .await?
+                .and_then(|record| record.signed)
+                .map(|signed| signed.statement),
+            None => None,
         };
-        let frontier = graph.seal_frontier(seal).map_err(credential)?;
-        let mut covered: BTreeSet<_> = intent
-            .base
-            .iter()
-            .filter(|mark| {
+        let sealed_base = match base
+            .as_ref()
+            .and_then(|base| Some((base, graph.seal_by_id(base.seal?).ok()?)))
+        {
+            Some((base, seal)) => Some((base, graph.seal_frontier(seal).map_err(credential)?)),
+            None => None,
+        };
+        let mut covered = BTreeSet::new();
+        for mark in &intent.base {
+            let in_the_base = sealed_base.as_ref().is_some_and(|(base, frontier)| {
                 frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
                 }) && !base.leaves_out(mark.author, mark.sequence)
-            })
-            .copied()
-            .collect();
+            });
+            let left_out_by_the_path = !self.visible_frame(
+                graph,
+                header.extensions.tip,
+                mark.author,
+                mark.sequence,
+                self.workspace.tip,
+            )?;
+            if in_the_base || left_out_by_the_path {
+                covered.insert(*mark);
+            }
+        }
         let backlink_is_a_head = intent.base.len() > header.previous.len();
         let mut stubbed = 0;
         for id in header

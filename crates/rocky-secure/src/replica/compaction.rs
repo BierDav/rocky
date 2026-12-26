@@ -9,6 +9,7 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
+mod cuts;
 pub(super) use closed_cut::{author_mark, names_its_transaction};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
@@ -43,19 +44,29 @@ pub(super) const NEXT_DEAD_ROWS: &str = "SELECT row,fields FROM secure_rows INDE
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_seal_anchors(scope INTEGER PRIMARY KEY,frontier BLOB NOT NULL) WITHOUT ROWID",
     FINALIZED,
+    "CREATE INDEX IF NOT EXISTS secure_compacted_era ON secure_finalized(domain,depth) WHERE compacted=1",
     SEAL_BOUNDS,
+    "CREATE INDEX IF NOT EXISTS secure_seal_era ON secure_seal_bounds(domain,depth)",
+    "CREATE INDEX IF NOT EXISTS secure_seal_position ON secure_seal_bounds(scope,position,depth)",
     SEAL_DROPS,
     COMPACTION_LOST,
 ];
 const FINALIZED: &str = "CREATE TABLE IF NOT EXISTS secure_finalized(domain BLOB NOT NULL,depth INTEGER NOT NULL,seal BLOB NOT NULL,compacted INTEGER NOT NULL,PRIMARY KEY(domain,depth)) WITHOUT ROWID";
-const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
-const SEAL_DROPS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_drops(scope INTEGER NOT NULL,depth INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB,PRIMARY KEY(scope,depth,row)) WITHOUT ROWID";
+const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER NOT NULL,seal BLOB NOT NULL,domain BLOB NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
+const SEAL_DROPS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_drops(scope INTEGER NOT NULL,depth INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB,seal BLOB NOT NULL,PRIMARY KEY(scope,depth,row)) WITHOUT ROWID";
 const COMPACTION_LOST: &str = "CREATE TABLE IF NOT EXISTS secure_compaction_lost(domain BLOB PRIMARY KEY,seal BLOB NOT NULL) WITHOUT ROWID";
 
 impl checkpoint::CheckpointStatement {
     fn empty_partition_off(&self, seal: Commitment) -> bool {
         self.partition.is_some() && self.frontier.is_empty() && self.seal != Some(seal)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SealCut {
+    pub(super) depth: i64,
+    pub(super) position: i64,
+    pub(super) seal: Commitment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,11 +376,16 @@ impl<A: RowApplication> Inner<A> {
         seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
         Ok(seals)
     }
-    pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
+    pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
+        self.read_cuts(id, "ORDER BY depth").await
+    }
+    async fn read_cuts(&self, id: i64, order: &str) -> Result<Vec<SealCut>, Error> {
         let records = collect_rows(
             self.conn
                 .query(
-                    "SELECT depth,position FROM secure_seal_bounds WHERE scope=? ORDER BY depth",
+                    format!(
+                        "SELECT depth,position,seal FROM secure_seal_bounds WHERE scope=? {order}"
+                    ),
                     [id],
                 )
                 .await?,
@@ -378,10 +394,23 @@ impl<A: RowApplication> Inner<A> {
         records
             .into_iter()
             .map(|record| match record.as_slice() {
-                [SqlValue::Integer(depth), SqlValue::Integer(position)] => Ok((*depth, *position)),
+                [
+                    SqlValue::Integer(depth),
+                    SqlValue::Integer(position),
+                    SqlValue::Blob(seal),
+                ] => Ok(SealCut {
+                    depth: *depth,
+                    position: *position,
+                    seal: checkpoint::row_of(seal)?,
+                }),
                 _ => Err(Error::Corrupt("seal bound".into())),
             })
             .collect()
+    }
+    pub(super) async fn latest_cut(&self, id: i64) -> Result<Option<SealCut>, Error> {
+        self.read_cuts(id, "ORDER BY depth DESC LIMIT 1")
+            .await
+            .map(|mut cuts| cuts.pop())
     }
     pub(super) async fn drop_seal_bounds(&self, id: i64, position: i64) -> Result<(), Error> {
         self.conn
@@ -405,7 +434,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(false);
         };
-        if !self.seal_bounds(id).await?.is_empty() {
+        if self.latest_cut(id).await?.is_some() {
             return Ok(true);
         }
         Ok(self
@@ -428,7 +457,7 @@ impl<A: RowApplication> Inner<A> {
         let bounds = self.seal_bounds(id).await?;
         let end = bounds
             .iter()
-            .map(|(_, position)| *position)
+            .map(|cut| cut.position)
             .filter(|position| *position > after && *position <= through)
             .min()
             .unwrap_or(through);
@@ -443,8 +472,8 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         if last == Some(end) {
-            for (depth, _) in bounds.iter().filter(|(_, position)| *position == end) {
-                self.apply_drops(id, *depth, overlay, sets).await?;
+            for cut in bounds.iter().filter(|cut| cut.position == end) {
+                self.apply_drops(id, cut, overlay, sets).await?;
             }
         }
         Ok(last)
@@ -452,15 +481,15 @@ impl<A: RowApplication> Inner<A> {
     async fn apply_drops(
         &self,
         id: i64,
-        depth: i64,
+        cut: &SealCut,
         overlay: Overlay,
         sets: &mut Sets,
     ) -> Result<(), Error> {
         let drops = collect_rows(
             self.conn
                 .query(
-                    "SELECT row,fields FROM secure_seal_drops WHERE scope=? AND depth=? ORDER BY row",
-                    [id, depth],
+                    "SELECT row,fields FROM secure_seal_drops WHERE scope=? AND depth=? AND seal=? ORDER BY row",
+                    bindings(vec![SqlValue::Integer(id),SqlValue::Integer(cut.depth),SqlValue::Blob(cut.seal.to_vec())]),
                 )
                 .await?,
         )
@@ -496,8 +525,8 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(super) async fn last_bound(&self, id: i64) -> Result<i64, Error> {
-        if let Some((_, position)) = self.seal_bounds(id).await?.last() {
-            return Ok(*position);
+        if let Some(position) = self.latest_cut(id).await? {
+            return Ok(position.position);
         }
         Ok(self
             .checkpoint_record(id, true)
@@ -1021,6 +1050,59 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("finalized depth".into())),
         }
     }
+    async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
+        for (position, hash) in &change.excluded {
+            let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
+            let touched = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT row FROM secure_row_positions WHERE position=?",
+                        [*position],
+                    )
+                    .await?,
+            )
+            .await?;
+            for row in &touched {
+                let [SqlValue::Blob(row)] = row.as_slice() else {
+                    return Err(Error::Corrupt("row position".into()));
+                };
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
+                        bindings(vec![
+                            SqlValue::Integer(change.id),
+                            SqlValue::Blob(row.clone()),
+                        ]),
+                    )
+                    .await?;
+            }
+            self.conn
+                .execute("DELETE FROM secure_applied WHERE position=?", [*position])
+                .await?;
+            self.conn
+                .execute(
+                    "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(change.id),
+                        SqlValue::Blob(hash.clone()),
+                    ]),
+                )
+                .await?;
+            for birth in births {
+                let [author, signer, sequence] = birth.as_slice() else {
+                    return Err(Error::Corrupt("birth position".into()));
+                };
+                self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
+            }
+            for row in touched {
+                let [SqlValue::Blob(row)] = row.as_slice() else {
+                    return Err(Error::Corrupt("row position".into()));
+                };
+                self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
+            }
+        }
+        Ok(())
+    }
     async fn finalize_seal_impl(
         &mut self,
         domain: Scope,
@@ -1069,56 +1151,7 @@ impl<A: RowApplication> Inner<A> {
             .execute("DELETE FROM secure_finalization_rows", ())
             .await?;
         for change in &changed {
-            for (position, hash) in &change.excluded {
-                let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
-                let touched = collect_rows(
-                    self.conn
-                        .query(
-                            "SELECT row FROM secure_row_positions WHERE position=?",
-                            [*position],
-                        )
-                        .await?,
-                )
-                .await?;
-                for row in &touched {
-                    let [SqlValue::Blob(row)] = row.as_slice() else {
-                        return Err(Error::Corrupt("row position".into()));
-                    };
-                    self.conn
-                        .execute(
-                            "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
-                            bindings(vec![
-                                SqlValue::Integer(change.id),
-                                SqlValue::Blob(row.clone()),
-                            ]),
-                        )
-                        .await?;
-                }
-                self.conn
-                    .execute("DELETE FROM secure_applied WHERE position=?", [*position])
-                    .await?;
-                self.conn
-                    .execute(
-                        "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(change.id),
-                            SqlValue::Blob(hash.clone()),
-                        ]),
-                    )
-                    .await?;
-                for birth in births {
-                    let [author, signer, sequence] = birth.as_slice() else {
-                        return Err(Error::Corrupt("birth position".into()));
-                    };
-                    self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
-                }
-                for row in touched {
-                    let [SqlValue::Blob(row)] = row.as_slice() else {
-                        return Err(Error::Corrupt("row position".into()));
-                    };
-                    self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
-                }
-            }
+            self.move_excluded(change).await?;
         }
         let mut whole = BTreeSet::new();
         for change in &restored {
@@ -1215,12 +1248,19 @@ impl<A: RowApplication> Inner<A> {
         for change in &changes {
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO secure_seal_bounds VALUES(?,?,?)",
-                    [change.id, depth, change.through],
+                    "INSERT OR REPLACE INTO secure_seal_bounds VALUES(?,?,?,?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(change.id),
+                        SqlValue::Integer(depth),
+                        SqlValue::Integer(change.through),
+                        SqlValue::Blob(seal_id.to_vec()),
+                        SqlValue::Blob(encode(&domain)?),
+                    ]),
                 )
                 .await?;
-            self.seal_replayed(change.id, change.through, Some(seal_id))
+            self.seal_replayed(change.id, change.bound, change.through, seal_id)
                 .await?;
+            self.prune_shadowed_outcomes(Some(change.id)).await?;
         }
         self.note_unfollowed_verdicts(seal_id, &settlement).await?;
         if !before_known_seals {
@@ -1239,12 +1279,13 @@ impl<A: RowApplication> Inner<A> {
             for (row, fields) in rows {
                 self.conn
                     .execute(
-                        "INSERT INTO secure_seal_drops VALUES(?,?,?,?)",
+                        "INSERT INTO secure_seal_drops VALUES(?,?,?,?,?)",
                         bindings(vec![
                             SqlValue::Integer(id),
                             SqlValue::Integer(depth),
                             SqlValue::Blob(row.to_vec()),
                             fields.map_or(SqlValue::Null, SqlValue::Blob),
+                            SqlValue::Blob(seal_id.to_vec()),
                         ]),
                     )
                     .await?;
@@ -1581,7 +1622,7 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .filter(|(_, seal)| Some(*seal) == base)
                 .map(|(depth, _)| *depth)
-                .chain(self.seal_bounds(id).await?.last().map(|(depth, _)| *depth))
+                .chain(self.latest_cut(id).await?.map(|cut| cut.depth))
                 .max()
                 .unwrap_or(0);
             for (depth, seal) in seals.iter().filter(|(depth, _)| *depth > covered) {
@@ -1757,6 +1798,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
+        let removed = self.discard_displaced_cuts(domain).await?;
         if let Some(compacted) = finalized[valid..]
             .iter()
             .rev()
@@ -1773,7 +1815,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
-        self.reopen_finalized(domain, &finalized, valid, restore)
+        self.reopen_finalized(domain, &finalized, valid, restore, removed)
             .await
     }
     pub(super) async fn newest_finalized_seal(
@@ -1806,6 +1848,7 @@ impl<A: RowApplication> Inner<A> {
         finalized: &[Finalized],
         valid: usize,
         restore: bool,
+        removed: BTreeSet<i64>,
     ) -> Result<bool, Error> {
         let Some(first) = finalized.get(valid) else {
             return Ok(false);
@@ -1820,7 +1863,7 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         let mut reopened = false;
-        let open = finalized[..valid].last().map_or(0, |known| known.depth);
+        let open = self.open_era(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 self.conn
@@ -1831,35 +1874,8 @@ impl<A: RowApplication> Inner<A> {
                     .await?;
                 self.forget_seal_rows(id, 0).await?;
                 reopened |= self.join_open_era(id, open).await?;
-                reopened |= !collect_rows(
-                    self.conn
-                        .query(
-                            "SELECT 1 FROM secure_seal_bounds WHERE scope=? AND depth>=? LIMIT 1",
-                            [id, first.depth],
-                        )
-                        .await?,
-                )
-                .await?
-                .is_empty();
-            }
-            let dropped = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_seal_drops WHERE scope=? AND depth>=? LIMIT 1",
-                        [id, first.depth],
-                    )
-                    .await?,
-            )
-            .await?;
-            for table in ["secure_seal_bounds", "secure_seal_drops"] {
-                self.conn
-                    .execute(
-                        format!("DELETE FROM {table} WHERE scope=? AND depth>=?"),
-                        [id, first.depth],
-                    )
-                    .await?;
-            }
-            if restore && !dropped.is_empty() {
+                reopened |= removed.contains(&id);
+            } else if restore && removed.contains(&id) {
                 self.restore_rows(scope, i64::MAX).await?;
                 self.reproject(scope).await?;
             }
@@ -1984,11 +2000,7 @@ impl<A: RowApplication> Inner<A> {
             _ => false,
         };
         if unchanged && !realigned {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_seal_bounds WHERE scope=? AND depth<?",
-                    [id, target.depth],
-                )
+            self.fold_replayed_cuts(id, target.depth - 1, through)
                 .await?;
             if prepared.is_some() {
                 self.publish_prepared_base(id, target).await?;
@@ -2110,14 +2122,8 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        for table in ["secure_seal_bounds", "secure_seal_drops"] {
-            self.conn
-                .execute(
-                    format!("DELETE FROM {table} WHERE scope=? AND depth<=?"),
-                    [id, target.depth],
-                )
-                .await?;
-        }
+        self.fold_replayed_cuts(id, target.depth, base.map_or(0, |(position, _)| *position))
+            .await?;
         if borrowed {
             self.publish_prepared_base(id, target).await?;
         } else {
@@ -2241,8 +2247,8 @@ impl<A: RowApplication> Inner<A> {
             .seal_bounds(id)
             .await?
             .into_iter()
-            .filter(|(depth, _)| *depth == target.depth)
-            .map(|(_, position)| position)
+            .filter(|cut| cut.seal == target.seal)
+            .map(|cut| cut.position)
             .next_back();
         if bound.is_none()
             && base.is_none_or(|(_, signed)| signed.statement.seal != Some(target.seal))

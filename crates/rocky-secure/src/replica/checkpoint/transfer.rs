@@ -2527,10 +2527,8 @@ impl<A: RowApplication> Inner<A> {
         let off_path = self.base_off_path(scope, id).await?;
         self.forget_import_failures(scope).await?;
         self.clear_seal_anchor(id).await?;
-        for table in ["secure_seal_bounds", "secure_seal_drops"] {
-            self.conn
-                .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
-                .await?;
+        if let Some(seal) = signed.statement.seal {
+            self.consume_base_cuts(scope, id, seal).await?;
         }
         let statement = signed.statement.clone();
         if self.graphs.contains_key(&scope.domain) && statement.seal.is_none() {
@@ -2772,6 +2770,19 @@ impl<A: RowApplication> Inner<A> {
                 incoming::Outcome::Waiting(_)
                 | incoming::Outcome::Blocked(_)
                 | incoming::Outcome::Ahead(_) => report.pending.push(hash),
+            }
+        }
+        if self.latest_cut(id).await?.is_some() {
+            let floor = self
+                .checkpoint_record(id, true)
+                .await?
+                .ok_or_else(|| Error::Corrupt("installed base".into()))?
+                .position;
+            self.reposition_cuts(scope, id, floor).await?;
+            if replayed {
+                self.replay_deferring_unaligned(time)
+                    .await?
+                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
             }
         }
         self.reseed_ledger(scope, id).await?;

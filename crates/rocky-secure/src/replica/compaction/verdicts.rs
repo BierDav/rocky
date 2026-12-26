@@ -98,10 +98,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(changes.iter().any(|change| change.id == id)
             && !self.sealed_by_base(id, seal).await?
             && self
-                .seal_bounds(id)
+                .latest_cut(id)
                 .await?
-                .last()
-                .is_none_or(|(sealed, _)| *sealed < depth))
+                .is_none_or(|cut| cut.depth < depth))
     }
     async fn scopes_decided_here(
         &self,
@@ -526,7 +525,7 @@ impl<A: RowApplication> Inner<A> {
                     .seal_bounds(id)
                     .await?
                     .iter()
-                    .any(|(sealed, _)| *sealed == depth);
+                    .any(|cut| cut.seal == seal_id);
             if !finalized_here {
                 continue;
             }

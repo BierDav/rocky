@@ -645,7 +645,7 @@ impl<A: RowApplication> Inner<A> {
                     .seal_bounds(id)
                     .await?
                     .iter()
-                    .any(|(at, _)| *at == depth),
+                    .any(|cut| cut.depth == depth),
                 _ => false,
             };
             if !publishes

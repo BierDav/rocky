@@ -185,6 +185,12 @@ impl<A: RowApplication> Inner<A> {
                     more: false,
                 },
             };
+            if step.pruned > 0 && inner.replayed_scope(scope) {
+                inner.conn.execute(
+                    "DELETE FROM secure_seal_bounds WHERE scope=?1 AND position<=?2 AND position<COALESCE((SELECT MIN(position) FROM secure_applied WHERE scope=?1),?2+1) AND depth<=(SELECT depth FROM secure_finalized WHERE domain=?3 AND compacted=1)",
+                    bindings(vec![SqlValue::Integer(id),SqlValue::Integer(record.position),SqlValue::Blob(encode(&scope.domain)?)]),
+                ).await?;
+            }
             let forgotten = inner
                 .forget_pruned_replayed(scope, id, covered_outcomes.as_ref())
                 .await?;

@@ -177,50 +177,59 @@ fn node_of(hosted: &Hosted) -> Result<Arc<Node>, Failure> {
     hosted.node.upgrade().ok_or_else(|| "stopped".into())
 }
 
-#[tokio::test]
-async fn ordered_step_races() -> Result<(), Failure> {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let mut failed = false;
-            for seed in 1..=16 {
-                let _keys = rocky_platform::entropy::simulation::seed(seed);
-                rocky_platform::entropy::simulation::freeze();
-                let adds = Adds::FieldInSteps;
-                let admins = TwoAdmins::racing(adds, false, adds.writes()).await?;
-                let first = node_of(&admins.first)?;
-                let second = node_of(&admins.second)?;
-                let earlier = first.replica.node_key() < second.replica.node_key();
-                let mut graph = first.replica.tip_graph(first.domain().scope).await?;
-                for statement in second.replica.tip_statements(None, 32).await? {
-                    statement.append(&mut graph);
-                }
-                let lost = graph.bookmark("main")? == Some(second.replica.followed_tip().await);
-                drop((first, second));
-                let result = async {
-                    admins.sync_from(SECOND).await?;
-                    admins.sync_from(FIRST).await?;
-                    Ok::<(), Failure>(())
-                }
-                .await;
-                eprintln!("key seed {seed}, earlier {earlier}, lost {lost}, sync {result:?}");
-                failed |= result.is_err();
-                admins.close().await?;
-            }
-            assert!(!failed);
-            Ok(())
-        })
-        .await
+async fn step_race(first_earlier: bool, first_wins: bool) -> Result<TwoAdmins, Failure> {
+    let adds = Adds::FieldInSteps;
+    let admins = TwoAdmins::racing(adds, false, adds.writes()).await?;
+    let first = node_of(&admins.first)?;
+    let second = node_of(&admins.second)?;
+    assert_eq!(
+        first.replica.node_key() < second.replica.node_key(),
+        first_earlier
+    );
+    let mut graph = first.replica.tip_graph(first.domain().scope).await?;
+    for statement in second.replica.tip_statements(None, 32).await? {
+        statement.append(&mut graph);
+    }
+    assert_eq!(
+        graph.bookmark("main")? == Some(second.replica.followed_tip().await),
+        !first_wins
+    );
+    admins.sync_from(SECOND).await?;
+    admins.sync_from(FIRST).await?;
+    Ok(admins)
 }
 
 async fn two_admins_go_on(adds: Adds, second_opens_it_too: bool) -> Result<(), Failure> {
     for syncs in [FIRST, SECOND] {
-        let admins = TwoAdmins::whose_first_lost_a_new_version(
-            adds,
-            second_opens_it_too,
-            adds.writes(),
-            None,
-        )
-        .await?;
+        let _keys;
+        let admins = if matches!(adds, Adds::FieldInSteps) && !second_opens_it_too {
+            let (wins, loses) = [(4, 1), (13, 3)][syncs];
+            {
+                let _winner_keys = rocky_platform::entropy::simulation::seed(wins);
+                rocky_platform::entropy::simulation::freeze();
+                let winner = step_race(syncs == SECOND, true).await?;
+                for admin in [FIRST, SECOND] {
+                    assert!(
+                        winner
+                            .keys(admin)
+                            .await?
+                            .contains(&vec![SqlValue::Text("common".into())])
+                    );
+                }
+                winner.close().await?;
+            }
+            _keys = rocky_platform::entropy::simulation::seed(loses);
+            rocky_platform::entropy::simulation::freeze();
+            step_race(syncs == SECOND, false).await?
+        } else {
+            TwoAdmins::whose_first_lost_a_new_version(
+                adds,
+                second_opens_it_too,
+                adds.writes(),
+                None,
+            )
+            .await?
+        };
         let set_aside = admins.first.database.held_changes().await?.len();
         assert_eq!(set_aside, adds.writes().len());
         for admin in [FIRST, SECOND] {

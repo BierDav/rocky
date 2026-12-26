@@ -16,7 +16,7 @@ enum Step {
     Write(usize, bool),
     Exchange(usize, usize, Parts),
     Seal(usize),
-    Race(bool),
+    Race(bool, usize),
     Close(usize),
     Migrate(usize),
     Follow(usize, &'static str),
@@ -64,7 +64,7 @@ impl Step {
                 },
             ),
             21..=22 => Self::Seal(admin),
-            23..=24 => Self::Race(rng.random()),
+            23..=24 => Self::Race(rng.random(), rng.random_range(0..ADMINS)),
             25 => Self::Close(admin),
             26..=27 => Self::Migrate(admin),
             28..=30 => Self::Follow(
@@ -360,7 +360,7 @@ impl History {
         replica.publish_tip_statements(&statements).await.unwrap();
         self.install(i).await;
     }
-    async fn race(&mut self, close: bool) {
+    async fn race(&mut self, close: bool, author: usize) {
         crate::tests::exchange_graphs(&self.replicas[0], &self.replicas[1], self.lineage.domain)
             .await;
         for i in 0..ADMINS {
@@ -379,7 +379,6 @@ impl History {
                     .unwrap();
             }
         }
-        let author = self.rng.random_range(0..ADMINS);
         self.write(author, true).await;
     }
     async fn import(&mut self, i: usize) {
@@ -510,7 +509,7 @@ impl History {
             Step::Write(i, pair) => self.write(i, pair).await,
             Step::Exchange(from, to, parts) => self.exchange(from, to, parts).await,
             Step::Seal(i) => self.seal(i, false, false).await,
-            Step::Race(close) => self.race(close).await,
+            Step::Race(close, author) => self.race(close, author).await,
             Step::Close(i) => self.seal(i, true, false).await,
             Step::Migrate(i) => self.seal(i, false, true).await,
             Step::Remove(i) => {
@@ -834,9 +833,7 @@ fn parameter(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |s| s.parse().unwrap())
 }
 
-type Event = (Step, StdRng);
-
-async fn schedule(seed: u64, events: &mut Vec<Event>, replay: bool) {
+async fn schedule(seed: u64, events: &mut Vec<Step>, replay: bool) {
     let steps = if replay {
         events.len()
     } else {
@@ -849,11 +846,9 @@ async fn schedule(seed: u64, events: &mut Vec<Event>, replay: bool) {
     for n in 0..steps {
         if !replay {
             let step = Step::draw(&mut history.rng);
-            events.push((step, history.rng.clone()));
+            events.push(step);
         }
-        let (step, rng) = &events[n];
-        history.rng.clone_from(rng);
-        Box::pin(history.step(*step)).await;
+        Box::pin(history.step(events[n])).await;
         let check = history.rng.random_range(0..DEVICES);
         if !history.devices[check].expired {
             history.answers(check).await;
@@ -862,7 +857,7 @@ async fn schedule(seed: u64, events: &mut Vec<Event>, replay: bool) {
     Box::pin(history.converge()).await;
 }
 
-fn attempt(seed: u64, events: &mut Vec<Event>, replay: bool) -> Option<String> {
+fn attempt(seed: u64, events: &mut Vec<Step>, replay: bool) -> Option<String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -917,8 +912,7 @@ fn run(seed: u64) {
             size /= 2;
         }
     }
-    let trace = events.iter().map(|(step, _)| *step).collect::<Vec<_>>();
-    panic!("ROCKY_HELD_SEED={seed} ROCKY_HELD_STEPS={original} {trace:?} failed: {failure}");
+    panic!("ROCKY_HELD_SEED={seed} ROCKY_HELD_STEPS={original} {events:?} failed: {failure}");
 }
 
 fn run_seeds(start: u64, count: u64) {

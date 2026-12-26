@@ -111,10 +111,12 @@ async fn replaying_one_table_after_a_lost_seal_keeps_the_pruned_outcomes_of_anot
         admin.transaction_outcome(token).await.unwrap().is_some(),
         "the items outcome outlives the replay of tags"
     );
-    import_checkpoint(&lineage, &peer, &admin, &keys[0], items).await;
-    sync_scope(&lineage, &peer, &admin, &keys[0], tags).await;
-    admin.restored(tags).await.unwrap();
-    admin.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    for scope in [items, tags] {
+        import_checkpoint(&lineage, &peer, &admin, &keys[0], scope).await;
+        admin.restored(scope).await.unwrap();
+    }
+    assert!(admin.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    admin.finalize_path(lineage.domain).await.unwrap();
     assert_eq!(
         admin
             .checkpoint_status(items)
@@ -195,6 +197,7 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     }
     if retained {
         seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
         crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
         b.finalize_path(lineage.domain).await.unwrap();
     }
@@ -216,6 +219,7 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     }
     if !retained {
         seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
         for scope in [items, tag_scope] {
             sync_scope(&lineage, &a, &b, &keys[1], scope).await;
         }
@@ -223,7 +227,6 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     }
     copies(&a, items, 64).await;
     copies(&a, tag_scope, if retained { 64 } else { 0 }).await;
-    a.finalize_path(lineage.domain).await.unwrap();
     let parent = a
         .compaction_status(lineage.domain)
         .await
@@ -297,6 +300,12 @@ async fn beyond_horizon(earlier: EarlierDecision) {
         applied,
         "the first seal still decides it, though the base no longer lists that far back"
     );
+    for scope in [items, tag_scope] {
+        sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+        a.restored(scope).await.unwrap();
+    }
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(a.transaction_outcome(first).await.unwrap(), applied);
     assert_eq!(tags(&a).await, tagged(&[("first", "q")]));
     a.audit(items).await.unwrap();
     a.audit(tag_scope).await.unwrap();

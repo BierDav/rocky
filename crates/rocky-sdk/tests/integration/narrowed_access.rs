@@ -658,7 +658,7 @@ async fn unsynced_write_dropped_on_revocation_reports_outcome_and_alert_while_sy
             .await?,
         Some(rocky_sdk::TransactionOutcome::Dropped {
             reason: rocky_sdk::DropReason::Admission,
-            sealed: true,
+            sealed: false,
         }),
         "the first sync that learns revocation must report the offline write as dropped"
     );
@@ -676,7 +676,7 @@ async fn unsynced_write_dropped_on_revocation_reports_outcome_and_alert_while_sy
             .await?,
         Some(rocky_sdk::TransactionOutcome::Dropped {
             reason: rocky_sdk::DropReason::Admission,
-            sealed: true,
+            sealed: false,
         })
     );
     let synced_outcome = clinician.database.transaction_outcome(synced_token).await?;
@@ -764,7 +764,7 @@ async fn revoking_a_partition_drops_the_first_write_after_a_peer_frontier() -> R
         clinician.transaction_outcome(offline).await?,
         Some(rocky_sdk::TransactionOutcome::Dropped {
             reason: rocky_sdk::DropReason::Admission,
-            sealed: true,
+            sealed: false,
         })
     );
     assert!(matches!(

@@ -92,8 +92,15 @@ enum LeftOut {
     NamedByTheSeal,
 }
 
+struct ReturningDecision {
+    era: i64,
+    seal: Commitment,
+    dropped: Option<Dropped>,
+}
+
 #[derive(Clone, Copy)]
 struct Rules<'a> {
+    returning: Option<&'a ReturningDecision>,
     stated: Option<&'a StatedOutcomes>,
     seal_decides_before_era: i64,
     publishes: bool,
@@ -108,6 +115,7 @@ enum Decided {
 
 impl Rules<'_> {
     const ARRIVAL: Self = Self {
+        returning: None,
         stated: None,
         seal_decides_before_era: i64::MIN,
         publishes: true,
@@ -1378,6 +1386,7 @@ impl<A: RowApplication> Inner<A> {
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
             let rules = Rules {
+                returning: None,
                 stated: Some(stated),
                 seal_decides_before_era: era,
                 publishes: false,
@@ -1723,7 +1732,11 @@ impl<A: RowApplication> Inner<A> {
         rules: Rules<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
-            let stated = rules.stated.and_then(|stated| stated.get(&transaction));
+            let deciding_seal = rules.returning.map(|prior| prior.seal);
+            let stated = rules
+                .returning
+                .map(|prior| &prior.dropped)
+                .or_else(|| rules.stated.and_then(|stated| stated.get(&transaction)));
             if let Some(Some(dropped)) = stated {
                 for (frame, .., member) in intents {
                     self.record_replayed(
@@ -1732,6 +1745,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(dropped),
                         &[],
                         era,
+                        deciding_seal,
                     )
                     .await?;
                 }
@@ -1758,6 +1772,7 @@ impl<A: RowApplication> Inner<A> {
                             Some(&reason.into()),
                             &[],
                             era,
+                            deciding_seal,
                         )
                         .await?;
                     }
@@ -1809,6 +1824,11 @@ impl<A: RowApplication> Inner<A> {
                 dropped = None;
                 withheld = true;
             }
+            if deciding_seal.is_some() && dropped.is_some() {
+                return Err(denied(
+                    "a returning applied transaction cannot replay its sealed effect",
+                ));
+            }
             if withheld {
                 for (frame, ..) in intents {
                     let id = self.scope_id(frame.scope()?).await?;
@@ -1825,6 +1845,7 @@ impl<A: RowApplication> Inner<A> {
                     dropped.as_ref(),
                     undo,
                     era,
+                    deciding_seal,
                 )
                 .await?;
                 let scope = frame.scope()?;
@@ -1898,14 +1919,60 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
+    async fn take_replay_decision(&self, hash: Hash) -> Result<Option<ReturningDecision>, Error> {
+        let sql = "DELETE FROM secure_replayed WHERE hash=? RETURNING era,sealed,deciding_seal,dropped,violated";
+        let records = collect_rows(self.conn.query(sql, [hash.as_bytes().to_vec()]).await?).await?;
+        let Some(record) = records.first() else {
+            return Ok(None);
+        };
+        let [
+            SqlValue::Integer(era),
+            SqlValue::Integer(sealed),
+            seal,
+            dropped,
+            violated,
+        ] = record.as_slice()
+        else {
+            return Err(Error::Corrupt("returning replay decision".into()));
+        };
+        let (1, SqlValue::Blob(seal)) = (*sealed, seal) else {
+            return Ok(None);
+        };
+        let seal = checkpoint::row_of(seal)?;
+        if !self.follows_decision(seal)? {
+            return Ok(None);
+        }
+        let dropped = match dropped {
+            SqlValue::Null => None,
+            SqlValue::Text(reason) => Some(Dropped {
+                reason: reason_named(reason)?,
+                violated: match violated {
+                    SqlValue::Text(value) => Some(value.clone()),
+                    _ => None,
+                },
+            }),
+            _ => return Err(Error::Corrupt("returning replay decision".into())),
+        };
+        Ok(Some(ReturningDecision {
+            era: *era,
+            seal,
+            dropped,
+        }))
+    }
+
     pub(super) async fn replay_arrival(
         &self,
         transaction: (Commitment, u16),
         intents: &[Replaying<'_>],
         time: u64,
+        returning: Option<Hash>,
     ) -> Result<(), Error> {
+        let decision = match returning {
+            Some(hash) => self.take_replay_decision(hash).await?,
+            None => None,
+        };
         let mut starts = Vec::with_capacity(intents.len());
-        let mut era = None;
+        let mut era = decision.as_ref().map(|prior| prior.era);
         for (frame, ..) in intents {
             let header = &frame.operation_ref()?.header;
             let scope = header.extensions.scope;
@@ -1950,11 +2017,13 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let mut admitted = true;
-            for (frame, .., member) in intents {
-                let header = &frame.operation_ref()?.header;
-                let place = (i64::from(*member), i64::from(transaction.1));
-                let open = self.open_era(header.extensions.scope.domain).await?;
-                admitted &= self.left_out(header, place, open).await? == LeftOut::No;
+            if decision.is_none() {
+                for (frame, .., member) in intents {
+                    let header = &frame.operation_ref()?.header;
+                    let place = (i64::from(*member), i64::from(transaction.1));
+                    let open = self.open_era(header.extensions.scope.domain).await?;
+                    admitted &= self.left_out(header, place, open).await? == LeftOut::No;
+                }
             }
             let own = own.map_or_else(Vec::new, |own| own.members);
             let mut opened = Vec::with_capacity(own.len());
@@ -1995,6 +2064,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(&DropReason::Admission.into()),
                         &[],
                         era,
+                        None,
                     )
                     .await?;
                 }
@@ -2007,8 +2077,12 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
-            Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL))
-                .await?;
+            let rules = Rules {
+                returning: decision.as_ref(),
+                publishes: decision.is_none(),
+                ..Rules::ARRIVAL
+            };
+            Box::pin(self.replay_transaction(transaction, &joined, era, time, rules)).await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -2253,6 +2327,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(&DropReason::Admission.into()),
                         &[],
                         era,
+                        None,
                     )
                     .await?;
                 }
@@ -2276,6 +2351,7 @@ impl<A: RowApplication> Inner<A> {
         dropped: Option<&Dropped>,
         undo: &[Undo],
         era: Option<i64>,
+        deciding_seal: Option<Commitment>,
     ) -> Result<(), Error> {
         let operation = frame.operation_ref()?;
         let header = &operation.header;
@@ -2299,7 +2375,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,0,?,?,NULL,NULL)"),
+                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,?,?,?,NULL,?)"),
                 bindings(vec![
                     SqlValue::Integer(id),
                     era.map_or(SqlValue::Null, SqlValue::Integer),
@@ -2314,10 +2390,12 @@ impl<A: RowApplication> Inner<A> {
                     dropped.map_or(SqlValue::Null, |dropped| {
                         SqlValue::Text(reason_name(dropped.reason).into())
                     }),
-                    undo_blob(undo)?,
+                    SqlValue::Integer(i64::from(deciding_seal.is_some())),
+                    if deciding_seal.is_some() { SqlValue::Null } else { undo_blob(undo)? },
                     dropped
                         .and_then(|dropped| dropped.violated.clone())
                         .map_or(SqlValue::Null, SqlValue::Text),
+                    deciding_seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
                 ]),
             )
             .await?;

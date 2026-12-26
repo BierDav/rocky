@@ -1307,6 +1307,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let rules = Rules {
+            returning: None,
             stated: Some(&stated),
             seal_decides_before_era: i64::MIN,
             publishes: publish_outcomes,

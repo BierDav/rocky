@@ -12,6 +12,7 @@ enum HeldFrom {
 enum PendingWrite {
     Stands,
     Waits,
+    Ahead,
     Refused,
 }
 #[derive(Clone, Default)]
@@ -20,6 +21,7 @@ struct Refresh {
     signer: Vec<u8>,
     sequence: i64,
     discover: bool,
+    ahead: bool,
     records: std::collections::VecDeque<Vec<SqlValue>>,
     version: Option<u64>,
 }
@@ -314,7 +316,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn restore_dropped_members(
+    pub(super) async fn restore_dropped_members(
         &self,
         id: Commitment,
         stored: &mut Stored,
@@ -450,6 +452,9 @@ impl<A: RowApplication> Inner<A> {
                     [encode(&scope)?, pass.signer.clone()],
                 ).await?).await?;
                 let Some(record) = found.first() else {
+                    if pass.ahead {
+                        return Ok(false);
+                    }
                     self.held_refresh
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -558,12 +563,17 @@ impl<A: RowApplication> Inner<A> {
                 && self
                     .opening_key(extension.scope, extension.generation)
                     .is_some()
-                && (status != "pending"
-                    || matches!(
-                        self.checked_before_applying(&frame).await?,
-                        PendingWrite::Stands
-                    ))
             {
+                if status == "pending" {
+                    match self.checked_before_applying(&frame).await? {
+                        PendingWrite::Stands => {}
+                        PendingWrite::Ahead => {
+                            pass.ahead = true;
+                            return Ok(true);
+                        }
+                        PendingWrite::Waits | PendingWrite::Refused => return Ok(true),
+                    }
+                }
                 let once_applied =
                     status == "applied" || self.applied_before(operation.hash).await?;
                 self.hold_closed_one(&frame, time, once_applied).await?;
@@ -655,7 +665,7 @@ impl<A: RowApplication> Inner<A> {
                 if !applied {
                     match self.checked_before_applying(&frame).await? {
                         PendingWrite::Stands => {}
-                        PendingWrite::Waits => continue,
+                        PendingWrite::Waits | PendingWrite::Ahead => continue,
                         PendingWrite::Refused => {
                             self.reject(operation.hash).await?;
                             continue;
@@ -697,7 +707,7 @@ impl<A: RowApplication> Inner<A> {
         if self.clock_ahead(&operation.header)?.is_some()
             && !self.applied_before(operation.hash).await?
         {
-            return Ok(PendingWrite::Waits);
+            return Ok(PendingWrite::Ahead);
         }
         let Ok(opened) = self.open_payload(frame) else {
             return Ok(PendingWrite::Waits);
@@ -732,22 +742,24 @@ impl<A: RowApplication> Inner<A> {
         }
         let extension = &header.extensions;
         let reach = self.frame_reach(frame)?;
-        if reach == tips::FrameReach::Held {
-            if self
+        let inherited = matches!(reach, tips::FrameReach::Live | tips::FrameReach::Sealed)
+            && extension.tip != self.workspace.tip;
+        if (reach == tips::FrameReach::Held || inherited)
+            && self
                 .opening_key(extension.scope, extension.generation)
                 .is_none()
-            {
-                self.refuse_no_frames_contradiction_before_queueing(header)
-                    .await?;
-                return Ok(false);
-            }
+        {
+            self.refuse_no_frames_contradiction_before_queueing(header)
+                .await?;
+            return Ok(false);
+        }
+        if reach == tips::FrameReach::Held {
             return Ok(!self.needs_schema_to_hold(frame)?
                 && !self
                     .lacks_migration_descriptor(extension.scope.domain, extension.tip)
                     .await?);
         }
-        if matches!(reach, tips::FrameReach::Live | tips::FrameReach::Sealed)
-            && extension.tip != self.workspace.tip
+        if inherited
             && self
                 .row_payload(frame)
                 .is_ok_and(|payload| payload.intent().is_some() || payload.is_record())
@@ -1067,6 +1079,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         for status in self.receive_all(acceptable).await {
             match status? {
                 ReceiveStatus::Held
+                | ReceiveStatus::Pruned
                 | ReceiveStatus::Applied
                 | ReceiveStatus::Duplicate
                 | ReceiveStatus::PendingDependencies => {}

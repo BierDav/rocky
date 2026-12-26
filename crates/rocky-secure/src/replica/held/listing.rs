@@ -66,7 +66,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     inner
                         .conn
                         .query(
-                            "SELECT id,change FROM secure_held WHERE id>? ORDER BY id LIMIT ?",
+                            "SELECT h.id,h.change,r.id IS NOT NULL FROM secure_held h LEFT JOIN secure_held_resolved r ON r.id=h.id WHERE h.id>? ORDER BY h.id LIMIT ?",
                             bindings(vec![
                                 SqlValue::Blob(after.clone()),
                                 SqlValue::Integer(LISTING_ROWS as i64),
@@ -99,14 +99,30 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             }
             for record in records {
-                let [SqlValue::Blob(id), SqlValue::Blob(bytes)] = record.as_slice() else {
+                let [
+                    SqlValue::Blob(id),
+                    SqlValue::Blob(bytes),
+                    SqlValue::Integer(reopened),
+                ] = record.as_slice()
+                else {
                     return Err(Error::Corrupt("held change".into()));
                 };
                 after = id.clone();
-                let stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
+                let id = id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("held change".into()))?;
+                let mut stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
                 let intents = {
                     let inner = self.inner.lock(Class::Background).await;
                     source.check(&inner)?;
+                    if *reopened != 0 {
+                        inner
+                            .restore_dropped_members(id, &mut stored, now()?)
+                            .await?;
+                        stored.rows.sort_unstable_by_key(StoredRow::write);
+                        stored.intents.sort_unstable_by_key(|of| of.intent.scope);
+                    }
                     let mut lost = Vec::with_capacity(stored.intents.len());
                     for held in stored.intents {
                         if !inner.replays_held_intent(&held)? {
@@ -135,10 +151,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     rows.push(inner.held_row(row).await?);
                 }
                 changes.push(HeldChange {
-                    id: id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Corrupt("held change".into()))?,
+                    id,
                     time: stored.time,
                     rows,
                     intents,

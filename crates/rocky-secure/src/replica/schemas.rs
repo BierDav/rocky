@@ -1092,6 +1092,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(false)
     }
     async fn forget_replay_of_an_absent_table(&self, id: i64) -> Result<(), Error> {
+        self.keep_scope_outcomes(id).await?;
         self.clear_seal_anchor(id).await?;
         self.drop_seal_bounds(id, i64::MAX).await?;
         self.forget_seal_rows(id, i64::MAX).await?;

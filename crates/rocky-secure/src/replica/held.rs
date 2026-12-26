@@ -13,7 +13,10 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_held(id BLOB PRIMARY KEY,change BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_held_frames(hash BLOB PRIMARY KEY,id BLOB NOT NULL,scope BLOB NOT NULL,frame BLOB NOT NULL,intent INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS secure_held_frames_scope ON secure_held_frames(scope,hash)",
-    "CREATE TRIGGER IF NOT EXISTS secure_retire_held_frame AFTER UPDATE OF status ON secure_operations WHEN OLD.status='pending' AND NEW.status='applied' BEGIN DELETE FROM secure_held_frames WHERE hash=NEW.hash; END",
+    "CREATE INDEX IF NOT EXISTS secure_held_frames_change ON secure_held_frames(id)",
+    "CREATE TRIGGER IF NOT EXISTS secure_retire_held_frame AFTER UPDATE OF status ON secure_operations WHEN OLD.status IN ('pending','held') AND NEW.status NOT IN ('pending','held') BEGIN DELETE FROM secure_held_frames WHERE hash=NEW.hash; END",
+    "CREATE TRIGGER IF NOT EXISTS secure_forget_held_frame AFTER DELETE ON secure_operations BEGIN DELETE FROM secure_held_frames WHERE hash=OLD.hash; END",
+    "CREATE TRIGGER IF NOT EXISTS secure_retire_held_change AFTER DELETE ON secure_held_frames BEGIN DELETE FROM secure_held WHERE id=OLD.id AND NOT EXISTS(SELECT 1 FROM secure_held_frames WHERE id=OLD.id); END",
     "CREATE TABLE IF NOT EXISTS secure_held_resolved(id BLOB PRIMARY KEY,authority BLOB NOT NULL) WITHOUT ROWID",
 ];
 const MAX_VOID_HEADERS: usize = 64;

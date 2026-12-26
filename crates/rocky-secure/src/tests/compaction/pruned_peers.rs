@@ -2103,3 +2103,55 @@ async fn deliver_once(
         .unwrap();
     let _a_crashed_receive_rolls_back = target.receive_all(page.frames).await;
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_latest_base_can_serve_another_peer_after_a_key_change_without_a_snapshot() {
+    let joined = joiner_without_tags(false).await;
+    let domain = joined.lineage.domain;
+    let tags = joined.lineage.scope("tags");
+    let source = &joined.pruned;
+    source.finalize_path(domain).await.unwrap();
+    let before = import_checkpoint(
+        &joined.lineage,
+        &joined._signer,
+        source,
+        &joined.keys[1],
+        tags,
+    )
+    .await;
+    let hex: String = encode(&tags)
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let id = scalar(
+        source,
+        &format!("SELECT id FROM secure_scope_state WHERE scope=X'{hex}'"),
+    )
+    .await;
+    assert_eq!(
+        scalar(
+            source,
+            &format!("SELECT count(*) FROM secure_replayed_seals WHERE scope={id}")
+        )
+        .await,
+        0
+    );
+    assert!(!source.unserved_bases(domain).await.unwrap());
+    for replica in [source, &joined.joiner] {
+        replica
+            .install_key_epoch(KeyMaterial::new(tags, 2, [77; 32]))
+            .await
+            .unwrap();
+    }
+    assert!(source.unserved_bases(domain).await.unwrap());
+    assert!(joined.tags_need().await.is_some());
+    source.compact(domain, 0).await.unwrap();
+    assert!(!source.unserved_bases(domain).await.unwrap());
+    let after = offered(source, &joined.lineage, &joined.keys[2], tags).await;
+    assert_ne!(before, after.id().unwrap());
+    assert_eq!(after.statement.seal, Some(joined.sealed.id().unwrap()));
+    assert!(joined.rebootstrap().await.unwrap());
+    assert_eq!(joined.tags_need().await, None);
+    assert_eq!(tag_count(&joined.joiner, "one").await, 1);
+}

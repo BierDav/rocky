@@ -612,7 +612,11 @@ fn pinned_bookmark(lineage: &Lineage, name: &str, tip: rocky_core::TipId) -> Tip
     )
 }
 
-fn dev_opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatement, TipStatement) {
+fn opening(
+    lineage: &Lineage,
+    seal: &SignedSeal,
+    version: u32,
+) -> (TipStatement, rocky_core::TipId) {
     let opening = SignedTipOpening::sign(
         TipOpeningStatement {
             format: rocky_credentials::TIP_OPENING_FORMAT,
@@ -623,8 +627,13 @@ fn dev_opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatem
         lineage.publisher(),
     )
     .unwrap();
-    let dev = pinned_bookmark(lineage, "dev", opening.tip().unwrap());
-    (TipStatement::Opening(opening), dev)
+    let target = opening.tip().unwrap();
+    (TipStatement::Opening(opening), target)
+}
+
+fn dev_opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatement, TipStatement) {
+    let (opening, target) = opening(lineage, seal, version);
+    (opening, pinned_bookmark(lineage, "dev", target))
 }
 
 #[tokio::test]
@@ -881,6 +890,184 @@ async fn a_sealed_write_does_not_wait_for_a_write_its_close_left_out() {
             reader.transaction_outcome(txn).await.unwrap(),
             Some(TransactionOutcome::Applied { .. })
         ));
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_write_does_not_wait_for_the_key_of_a_write_its_close_left_out() {
+    let mut views = Vec::new();
+    for knows_the_left_out_write in [true, false] {
+        let lineage = Lineage::pinned(82);
+        let dir = Scratch::new().await;
+        let [a, b, c] = [83, 84, 85].map(key);
+        let tags = lineage.scope("tags");
+        let early = open(&lineage, &dir, "early", &a).await;
+        let closer = open(&lineage, &dir, "closer", &b).await;
+        let reader = EncryptedReplica::open(
+            &dir.path().join("reader.db"),
+            lineage.app(2),
+            rotated(&lineage, &c, 2, false),
+        )
+        .await
+        .unwrap();
+        follow_main(&lineage, &reader).await;
+        insert(&early, "first", "never delivered").await;
+        let (_, left_out) = insert_tag(&early).await;
+        closer.receive(left_out.clone()).await.unwrap();
+        closer
+            .install_key_epoch(KeyMaterial::new(tags, 2, [7; 32]))
+            .await
+            .unwrap();
+        let commit = identity_insert(
+            &session(&closer).await,
+            "INSERT INTO tags(key,label) VALUES('own','sealed')",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        let txn = closer.transaction_of(commit.handle);
+        let sealed = only(commit.frames);
+        let stage = super::super::staging::candidate(&lineage, &closer).await;
+        if knows_the_left_out_write {
+            assert_eq!(
+                reader.receive(left_out.clone()).await.unwrap(),
+                ReceiveStatus::MissingKey
+            );
+        }
+        reader
+            .receive_tip_statements(&stage.statements[..1])
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.receive(sealed).await.unwrap(),
+            ReceiveStatus::Applied,
+            "knows_the_left_out_write={knows_the_left_out_write}"
+        );
+        let view = async || {
+            (
+                crate::tests::generations::select(&reader, "SELECT key,label FROM tags").await,
+                reader.transaction_outcome(txn).await.unwrap(),
+            )
+        };
+        let without_the_key = view().await;
+        assert_eq!(without_the_key.0, vec![vec![text("own"), text("sealed")]]);
+        reader
+            .install_key_epoch(KeyMaterial::new(tags, 1, [41; 32]))
+            .await
+            .unwrap();
+        assert_eq!(reader.receive(left_out).await.unwrap(), ReceiveStatus::Held);
+        assert_eq!(view().await, without_the_key);
+        views.push(without_the_key);
+    }
+    assert_eq!(views[0], views[1]);
+}
+
+#[tokio::test]
+async fn a_visible_write_stays_applied_while_the_schema_of_the_winning_line_is_missing() {
+    let [a, b, c, d] = [83, 84, 85, 86].map(key);
+    for winner_continues_first in [false, true] {
+        let (lineage, root, lost, won) = (1..=64)
+            .find_map(|seed| {
+                let lineage = Lineage::pinned(seed);
+                let root = rocky_credentials::genesis_tip(lineage.definition(2).hash());
+                let seen = AuthorMark {
+                    author: writer_of(&a),
+                    sequence: 0,
+                };
+                let lost = seal_at_two(&lineage, root, vec![seen], continuation(&lineage));
+                let action = match winner_continues_first {
+                    true => continuation(&lineage),
+                    false => SealAction::Close,
+                };
+                let won = seal_at_two(&lineage, root, vec![], action);
+                (won.id().unwrap() < lost.id().unwrap()).then_some((lineage, root, lost, won))
+            })
+            .expect("a seal without the write that wins");
+        let mut winning = vec![TipStatement::Seal(won.clone())];
+        let closed = match won.successor().unwrap() {
+            Some(next) => {
+                let closed = seal_at_two(&lineage, next, vec![], SealAction::Close);
+                winning.push(TipStatement::Seal(closed.clone()));
+                closed
+            }
+            None => won,
+        };
+        let (opened, target) = opening(&lineage, &closed, 3);
+        winning.extend([opened, bookmark(&lineage, Some(root), target)]);
+        let lost_line = lost.successor().unwrap().unwrap();
+        let losing = [
+            TipStatement::Seal(lost),
+            bookmark(&lineage, Some(root), lost_line),
+        ];
+        let dir = Scratch::new().await;
+        let writer = open(&lineage, &dir, "writer", &a).await;
+        let mut waiting = open(&lineage, &dir, "waiting", &b).await;
+        let late = open(&lineage, &dir, "late", &c).await;
+        let direct = open(&lineage, &dir, "direct", &d).await;
+        let (txn, frame) = insert_tag(&writer).await;
+        waiting.receive(frame.clone()).await.unwrap();
+        for reader in [&waiting, &late] {
+            reader.receive_tip_statements(&losing).await.unwrap();
+            assert_eq!(reader.followed_tip().await, lost_line);
+            reader.receive_tip_statements(&winning).await.unwrap();
+            assert_eq!(reader.followed_tip().await, lost_line);
+            assert!(reader.pending_schema().await.unwrap().is_some());
+        }
+        assert_eq!(
+            late.receive(frame.clone()).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+        let assert_applied = async |reader: &Replica, moment: &str| {
+            let moment = format!("{moment}, winner_continues_first={winner_continues_first}");
+            assert!(reader.held_changes().await.unwrap().is_empty(), "{moment}");
+            assert_eq!(
+                scalar(reader, "SELECT count(*) FROM tags").await,
+                1,
+                "{moment}"
+            );
+            let positioned = "SELECT count(*) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE o.status='applied'";
+            assert_eq!(scalar(reader, positioned).await, 1, "{moment}");
+        };
+        for reader in [&waiting, &late] {
+            assert_applied(reader, "waiting").await;
+            for name in ["first", "second"] {
+                reader
+                    .receive_tip_statements(&[pinned_bookmark(&lineage, name, root)])
+                    .await
+                    .unwrap();
+                assert_applied(reader, name).await;
+            }
+        }
+        drop(waiting);
+        waiting = EncryptedReplica::open(
+            &dir.path().join("waiting.db"),
+            lineage.app(2),
+            lineage.config(2, &b),
+        )
+        .await
+        .unwrap();
+        assert_applied(&waiting, "reopened").await;
+        lineage
+            .follow(&direct, lineage.config(3, &d), 3, &winning)
+            .await
+            .unwrap();
+        direct.receive(frame).await.unwrap();
+        for (reader, key) in [(&waiting, &b), (&late, &c)] {
+            lineage
+                .follow(reader, lineage.config(3, key), 3, &[])
+                .await
+                .unwrap();
+        }
+        for reader in [&waiting, &late, &direct] {
+            assert_eq!(reader.followed_tip().await, target);
+            assert_applied(reader, "installed").await;
+            assert_eq!(
+                reader.transaction_outcome(txn).await.unwrap(),
+                direct.transaction_outcome(txn).await.unwrap()
+            );
+        }
     }
 }
 

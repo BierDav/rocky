@@ -279,12 +279,11 @@ impl<A: RowApplication> Inner<A> {
         let written_rows = stored.rows.len();
         let hash = operation.hash.as_bytes().to_vec();
         let state = collect_rows(self.conn.query(
-            "SELECT EXISTS(SELECT 1 FROM secure_applied WHERE hash=?1),EXISTS(SELECT 1 FROM secure_migration_frames WHERE hash=?1),EXISTS(SELECT 1 FROM secure_held_resolved WHERE id=?2),EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1 AND id=?2)",
+            "SELECT EXISTS(SELECT 1 FROM secure_migration_frames WHERE hash=?1),EXISTS(SELECT 1 FROM secure_held_resolved WHERE id=?2),EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1 AND id=?2)",
             [hash, id.to_vec()],
         ).await?).await?;
         let Some(
             [
-                SqlValue::Integer(applied),
                 SqlValue::Integer(migration),
                 SqlValue::Integer(resolved),
                 SqlValue::Integer(known),
@@ -293,15 +292,6 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Err(Error::Corrupt("held member state".into()));
         };
-        if *applied != 0 {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_applied WHERE hash=?",
-                    [operation.hash.as_bytes().to_vec()],
-                )
-                .await?;
-            reseeds.insert(operation.header.extensions.scope);
-        }
         let dropped = *resolved != 0 && *known != 0;
         if !dropped && *migration == 0 && !stored.is_empty() {
             if let Some(earlier) = self.stored_held(id).await? {
@@ -337,14 +327,39 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
+        self.leave_line(frame, true, reseeds).await?;
+        self.rows_written
+            .fetch_add(written_rows as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn leave_line(
+        &self,
+        frame: &EncryptedFrame,
+        decoded: bool,
+        reseeds: &mut BTreeSet<ResourceScope>,
+    ) -> Result<(), Error> {
+        let operation = frame.operation_ref()?;
+        let hash = operation.hash.as_bytes().to_vec();
+        if self
+            .conn
+            .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
+            .await?
+            > 0
+        {
+            reseeds.insert(operation.header.extensions.scope);
+        }
+        let status = if decoded { "held" } else { "pending" };
         self.conn
             .execute(
-                "UPDATE secure_operations SET status='held' WHERE hash=?",
-                [operation.hash.as_bytes().to_vec()],
+                "UPDATE secure_operations SET status=? WHERE hash=?",
+                bindings(vec![SqlValue::Text(status.into()), SqlValue::Blob(hash)]),
             )
             .await?;
         self.clear_applied_cache();
-        self.note_settled(operation.hash);
+        if decoded {
+            self.note_settled(operation.hash);
+        }
         self.conn
             .execute(
                 "DELETE FROM secure_outbox WHERE hash=?",
@@ -358,8 +373,6 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         self.frames_written.fetch_add(1, Ordering::Relaxed);
-        self.rows_written
-            .fetch_add(written_rows as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -701,6 +714,15 @@ impl<A: RowApplication> Inner<A> {
                     _ => continue,
                 };
                 let once_applied = applied || self.applied_before(operation.hash).await?;
+                if applied
+                    && self
+                        .opening_key(extension.scope, extension.generation)
+                        .is_none()
+                {
+                    self.leave_line(&frame, false, &mut reseeds).await?;
+                    held += 1;
+                    continue;
+                }
                 if !applied {
                     match self.checked_before_applying(&frame).await? {
                         PendingWrite::Stands => {}

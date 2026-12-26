@@ -1328,11 +1328,14 @@ impl<A: RowApplication> Inner<A> {
             };
             let frame = self.frame(super::checkpoint::hash_of(hash)?).await?;
             let visible = match &frame {
-                Some(frame) => {
-                    self.visible_in_workspace(&frame.operation()?)?
-                        && self.row_payload(frame)?.intent().is_some()
+                Some(frame) if self.visible_in_workspace(frame.operation_ref()?)? => {
+                    let extension = &frame.operation_ref()?.header.extensions;
+                    if self.opening_key(extension.scope, extension.generation).is_none() {
+                        return Ok(false);
+                    }
+                    self.row_payload(frame)?.intent().is_some()
                 }
-                None => false,
+                _ => false,
             };
             if visible != (*replayed != 0) {
                 return Ok(false);

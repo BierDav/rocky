@@ -576,9 +576,11 @@ impl<A: RowApplication> Inner<A> {
                 after = *position;
                 let frame = self.chained_frame(header.clone(), body.clone()).await?;
                 if self.replay_eligible(status, frame.operation_ref()?, true)? {
-                    for birth in self.birth_marks(&frame)? {
-                        if !birth.carried {
-                            ledger.merge(birth.mark)?;
+                    if !frame.operation_ref()?.header.extensions.births.is_empty() {
+                        for birth in self.birth_marks(&frame)? {
+                            if !birth.carried {
+                                ledger.merge(birth.mark)?;
+                            }
                         }
                     }
                     for mark in self.replayed_births(frame.id()?).await? {

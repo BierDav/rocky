@@ -2,8 +2,8 @@ use super::*;
 
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_applied_before(hash BLOB PRIMARY KEY) WITHOUT ROWID",
-    "CREATE TRIGGER secure_applied_before_waits AFTER UPDATE OF status ON secure_operations WHEN OLD.status='applied' AND NEW.status='pending' BEGIN INSERT OR IGNORE INTO secure_applied_before VALUES(NEW.hash); END",
-    "CREATE TRIGGER secure_applied_before_settles AFTER UPDATE OF status ON secure_operations WHEN OLD.status='pending' AND NEW.status<>'pending' BEGIN DELETE FROM secure_applied_before WHERE hash=NEW.hash; END",
+    "CREATE TRIGGER secure_applied_before_waits AFTER UPDATE OF status ON secure_operations WHEN OLD.status='applied' AND NEW.status IN ('pending','held') BEGIN INSERT OR IGNORE INTO secure_applied_before VALUES(NEW.hash); END",
+    "CREATE TRIGGER secure_applied_before_settles AFTER UPDATE OF status ON secure_operations WHEN OLD.status IN ('pending','held') AND NEW.status NOT IN ('pending','held') BEGIN DELETE FROM secure_applied_before WHERE hash=NEW.hash; END",
     "CREATE TRIGGER secure_applied_before_deletes AFTER DELETE ON secure_operations BEGIN DELETE FROM secure_applied_before WHERE hash=OLD.hash; END",
 ];
 
@@ -35,9 +35,8 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn applying_authority(
         &self,
         frame: &EncryptedFrame,
-        time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        match self.verify_frame(frame, time) {
+        match self.admitted_frame_authority(frame) {
             Err(Error::Rejected(_) | Error::Protocol(_))
                 if self.applied_before(frame.operation_ref()?.hash).await? =>
             {

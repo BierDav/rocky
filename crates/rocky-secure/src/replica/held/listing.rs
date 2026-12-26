@@ -5,8 +5,8 @@ const LISTING_ROWS: usize = 1;
 
 struct Source {
     writes: Arc<crate::sqlite::Writes>,
-    tables: [String; 3],
-    versions: [u64; 3],
+    tables: [String; 4],
+    versions: [u64; 4],
     authority: u64,
     tip: TipId,
     manifest: Commitment,
@@ -33,7 +33,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let (source, names) = {
             let mut inner = self.inner.lock(Class::Background).await;
             inner = flushed(inner, &self.inner).await?;
-            let tables = ["secure_held", "secure_rows", "secure_tip_schemas"].map(|table| {
+            let tables = [
+                "secure_held",
+                "secure_rows",
+                "secure_tip_schemas",
+                "secure_operations",
+            ]
+            .map(|table| {
                 inner
                     .conn
                     .names()
@@ -125,7 +131,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     }
                     let mut lost = Vec::with_capacity(stored.intents.len());
                     for held in stored.intents {
-                        if !inner.replays_held_intent(&held)? {
+                        if inner.still_held(held.operation).await? {
                             let mut intent = held.intent;
                             if let Some(name) = names.get(&intent.scope.table) {
                                 intent.table.clone_from(name);
@@ -135,9 +141,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     }
                     lost
                 };
-                if stored.rows.is_empty() && intents.is_empty() {
-                    continue;
-                }
                 let mut rows = Vec::with_capacity(stored.rows.len());
                 for row in stored.rows {
                     rocky_platform::task::yield_now().await;
@@ -148,7 +151,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .flusher
                         .measurements
                         .work(crate::replica::lock::WorkUnit::HeldListingRow, 1);
+                    if let Some(operation) = row.operation
+                        && !inner.still_held(operation).await?
+                    {
+                        continue;
+                    }
                     rows.push(inner.held_row(row).await?);
+                }
+                if rows.is_empty() && intents.is_empty() {
+                    continue;
                 }
                 changes.push(HeldChange {
                     id,
@@ -171,21 +182,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
-    fn replays_held_intent(&self, held: &StoredIntent) -> Result<bool, Error> {
-        let domain = held.intent.scope.domain;
-        let Some(graph) = self.graphs.get(&domain) else {
-            return Ok(false);
-        };
-        let author = rocky_core::WriterId::from_bytes(held.author);
-        let continued = match &self.workspace.followed {
-            Some((scope, name)) if *scope == domain => graph.bookmark(name).map_err(credential)?,
-            _ => None,
-        };
-        for target in std::iter::once(self.workspace.tip).chain(continued) {
-            if self.visible_frame(graph, held.tip, author, held.sequence, target)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn still_held(&self, operation: Hash) -> Result<bool, Error> {
+        Ok(matches!(
+            self.stored_status(operation).await?.as_deref(),
+            Some("pending" | "held")
+        ))
     }
 }

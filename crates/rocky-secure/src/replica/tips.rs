@@ -1391,7 +1391,6 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(super) async fn rebuild_tip_workspace(&mut self, domain: Scope) -> Result<(), Error> {
-        self.index_inherited_held(domain).await?;
         let reopened = self.revalidate_finalized(domain, false).await?;
         let path = self
             .path_seals(domain)?
@@ -1478,58 +1477,6 @@ impl<A: RowApplication> Inner<A> {
         }
         self.install_needed_pulled(domain).await?;
         self.reseed_domain_ledgers(domain).await?;
-        Ok(())
-    }
-    async fn index_inherited_held(&self, domain: Scope) -> Result<(), Error> {
-        let records = rows(&self.conn, "SELECT o.header,o.body FROM secure_operations o LEFT JOIN secure_applied a ON a.hash=o.hash WHERE o.status='held' AND a.hash IS NULL").await?;
-        let mut inherited = BTreeMap::new();
-        for record in records {
-            let [SqlValue::Blob(header), SqlValue::Blob(body)] = record.as_slice() else {
-                return Err(Error::Corrupt("held replay history".into()));
-            };
-            let frame = self.stored_frame(header.clone(), body.clone()).await?;
-            let operation = frame.operation()?;
-            if operation.header.extensions.scope.domain == domain
-                && self.visible_held_in_workspace(&operation)?
-            {
-                let e = &operation.header.extensions;
-                if self.opening_key(e.scope, e.generation).is_none()
-                    || self.row_payload(&frame)?.membership().is_some()
-                {
-                    self.conn
-                        .execute(
-                            "UPDATE secure_operations SET status='pending' WHERE hash=?",
-                            [operation.hash.as_bytes().to_vec()],
-                        )
-                        .await?;
-                    continue;
-                }
-                inherited.insert(
-                    (operation.header.timestamp, *operation.hash.as_bytes()),
-                    (operation, frame),
-                );
-            }
-        }
-        for (_, (operation, frame)) in inherited {
-            if !self
-                .dependencies_ready(&frame, &BTreeSet::new(), None)
-                .await?
-            {
-                return Err(denied("inherited held snapshot has missing dependencies"));
-            }
-            let scope = self.scope_id(operation.header.extensions.scope).await?;
-            self.conn
-                .execute(
-                    "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(scope),
-                        SqlValue::Blob(operation.hash.as_bytes().to_vec()),
-                    ]),
-                )
-                .await?;
-            self.note_row_positions(scope, &frame, &self.row_payload(&frame)?)
-                .await?;
-        }
         Ok(())
     }
     pub(super) fn visible_in_workspace(
@@ -1884,6 +1831,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         inner.publish_revision().await?;
         drop(flush_guard(inner, &self.inner).await?);
+        self.settle().await?;
         Ok(new.len())
     }
     pub async fn tip_statements(
@@ -2013,6 +1961,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.require_held_start(scope, target).await?;
         inner.follow_target(scope, name, target).await?;
         drop(flush_guard(inner, &self.inner).await?);
+        self.settle().await?;
         Ok(target)
     }
     pub async fn enroll_line_node(

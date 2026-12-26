@@ -614,6 +614,18 @@ pub(super) async fn import_checkpoint_with(
     key: &PrivateKey,
     scope: ResourceScope,
 ) -> crate::RebootstrapReport {
+    let checkpoint = stage_checkpoint_with(credentials, source, target, key, scope).await;
+    let report = target.finish_rebootstrap(scope).await.unwrap();
+    assert_eq!(report.checkpoint, checkpoint);
+    report
+}
+async fn stage_checkpoint_with(
+    credentials: rocky_credentials::CredentialChain,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) -> Commitment {
     source
         .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
         .await
@@ -644,9 +656,7 @@ pub(super) async fn import_checkpoint_with(
             break;
         }
     }
-    let report = target.finish_rebootstrap(scope).await.unwrap();
-    assert_eq!(report.checkpoint, checkpoint);
-    report
+    checkpoint
 }
 pub(super) async fn last_operation(replica: &Replica, scope: ResourceScope) -> Hash {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
@@ -1539,4 +1549,51 @@ async fn sealed_outcome_lookups_share_a_single_bookmark_walk() {
     }
     let walks = bookmark_walks_on_this_thread() - before;
     assert!(walks <= 1, "{walks} walks for the same bookmark");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn publishing_and_finalizing_one_seal_compare_each_move_once_per_walk() {
+    use rocky_credentials::testing::{
+        bookmark_moves_on_this_thread, bookmark_walks_on_this_thread,
+    };
+    let lineage = Lineage::pinned(190);
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::from_bytes(&[191; 32])).await;
+    follow_main(&lineage, &a).await;
+    let counts = || {
+        (
+            bookmark_walks_on_this_thread(),
+            bookmark_moves_on_this_thread(),
+        )
+    };
+    let mut work = Vec::new();
+    for depth in 0..=16 {
+        insert(&a, &depth.to_string(), "row").await;
+        let before = counts();
+        let seal = seal(&lineage, &a).await;
+        let published = counts();
+        a.finalize_path(lineage.domain).await.unwrap();
+        let finalized = counts();
+        if matches!(depth, 4 | 16) {
+            assert_eq!(
+                a.compaction_status(lineage.domain).await.unwrap().finalized,
+                Some(seal.id().unwrap())
+            );
+            let moves = a.tip_graph(lineage.domain).await.unwrap().moves().len() as u64;
+            work.push((
+                moves,
+                published.0 - before.0,
+                published.1 - before.1,
+                finalized.0 - published.0,
+                finalized.1 - published.1,
+            ));
+        }
+    }
+    for &(moves, walks, compared, final_walks, final_compared) in &work {
+        assert!(
+            walks > 0 && compared > 0 && compared <= walks * moves,
+            "moves, publication walks and comparisons, finalization walks and comparisons {work:?}"
+        );
+        assert_eq!((final_walks, final_compared), (0, 0), "{work:?}");
+    }
 }

@@ -1469,6 +1469,8 @@ impl TipGraph {
         while visited.insert(cursor) {
             let mut candidates = Vec::new();
             for movement in self.moves.iter().filter(|movement| {
+                #[cfg(feature = "test-support")]
+                crate::testing::BOOKMARK_MOVES.with(|count| count.set(count.get() + 1));
                 movement.statement.scope == self.scope
                     && movement.statement.name == name
                     && movement.statement.from == cursor

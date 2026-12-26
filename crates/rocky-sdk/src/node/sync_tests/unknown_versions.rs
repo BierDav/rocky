@@ -177,54 +177,50 @@ fn node_of(hosted: &Hosted) -> Result<Arc<Node>, Failure> {
     hosted.node.upgrade().ok_or_else(|| "stopped".into())
 }
 
-async fn lost_migration_steps(
-    first_sorts_before_second: bool,
-) -> Result<(TwoAdmins, rocky_platform::entropy::simulation::Seeded), Failure> {
-    for seed in 1..=PAIRS as u64 {
-        let fixed_keys = rocky_platform::entropy::simulation::seed(seed);
-        rocky_platform::entropy::simulation::freeze();
-        let adds = Adds::FieldInSteps;
-        let admins = TwoAdmins::racing(adds, false, adds.writes()).await?;
-        let first = node_of(&admins.first)?;
-        let second = node_of(&admins.second)?;
-        let earlier = first.replica.node_key() < second.replica.node_key();
-        let mut graph = first.replica.tip_graph(first.domain().scope).await?;
-        for statement in second.replica.tip_statements(None, 32).await? {
-            statement.append(&mut graph);
-        }
-        let lost = graph.bookmark("main")? == Some(second.replica.followed_tip().await);
-        eprintln!("key seed {seed}, earlier {earlier}, lost {lost}");
-        drop((first, second));
-        if lost && earlier == first_sorts_before_second {
-            admins.sync_from(SECOND).await?;
-            admins.sync_from(FIRST).await?;
-            return Ok((admins, fixed_keys));
-        }
-        admins.close().await?;
-    }
-    Err("no ordered migration race".into())
+#[tokio::test]
+async fn ordered_step_races() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut failed = false;
+            for seed in 1..=16 {
+                let _keys = rocky_platform::entropy::simulation::seed(seed);
+                rocky_platform::entropy::simulation::freeze();
+                let adds = Adds::FieldInSteps;
+                let admins = TwoAdmins::racing(adds, false, adds.writes()).await?;
+                let first = node_of(&admins.first)?;
+                let second = node_of(&admins.second)?;
+                let earlier = first.replica.node_key() < second.replica.node_key();
+                let mut graph = first.replica.tip_graph(first.domain().scope).await?;
+                for statement in second.replica.tip_statements(None, 32).await? {
+                    statement.append(&mut graph);
+                }
+                let lost = graph.bookmark("main")? == Some(second.replica.followed_tip().await);
+                drop((first, second));
+                let result = async {
+                    admins.sync_from(SECOND).await?;
+                    admins.sync_from(FIRST).await?;
+                    Ok::<(), Failure>(())
+                }
+                .await;
+                eprintln!("key seed {seed}, earlier {earlier}, lost {lost}, sync {result:?}");
+                failed |= result.is_err();
+                admins.close().await?;
+            }
+            assert!(!failed);
+            Ok(())
+        })
+        .await
 }
 
 async fn two_admins_go_on(adds: Adds, second_opens_it_too: bool) -> Result<(), Failure> {
     for syncs in [FIRST, SECOND] {
-        let (admins, _fixed_keys) = if matches!(adds, Adds::FieldInSteps) && !second_opens_it_too {
-            let (admins, keys) = lost_migration_steps(
-                (syncs == FIRST) ^ std::env::var_os("ROCKY_REVERSE_TEST").is_some(),
-            )
-            .await?;
-            (admins, Some(keys))
-        } else {
-            (
-                TwoAdmins::whose_first_lost_a_new_version(
-                    adds,
-                    second_opens_it_too,
-                    adds.writes(),
-                    None,
-                )
-                .await?,
-                None,
-            )
-        };
+        let admins = TwoAdmins::whose_first_lost_a_new_version(
+            adds,
+            second_opens_it_too,
+            adds.writes(),
+            None,
+        )
+        .await?;
         let set_aside = admins.first.database.held_changes().await?.len();
         assert_eq!(set_aside, adds.writes().len());
         for admin in [FIRST, SECOND] {

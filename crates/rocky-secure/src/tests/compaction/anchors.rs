@@ -172,19 +172,21 @@ async fn coverage_after_import(missing: bool, restoration: bool) {
         1
     );
     a.finalize_path(lineage.domain).await.unwrap();
-    let finalized = crate::storage::rows(
-        &a.inner.lock(crate::replica::Class::Background).await.conn,
-        "SELECT seal FROM secure_finalized ORDER BY depth",
-    )
-    .await
-    .unwrap();
+    for signed in [&first, &second, &winner] {
+        assert!(
+            a.finalized_through(lineage.domain, signed.id().unwrap())
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !a.finalized_through(lineage.domain, losing.id().unwrap())
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        finalized,
-        vec![
-            vec![SqlValue::Blob(first.id().unwrap().to_vec())],
-            vec![SqlValue::Blob(second.id().unwrap().to_vec())],
-            vec![SqlValue::Blob(winner.id().unwrap().to_vec())]
-        ]
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(winner.id().unwrap())
     );
     assert_eq!(
         scalar(&a, "SELECT count(*) FROM secure_seal_anchors").await,

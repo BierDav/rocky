@@ -815,8 +815,14 @@ async fn an_import_protects_the_pruned_outcome_of_a_replaced_line_key() {
     seal(&lineage, &b).await;
     b.compact(lineage.domain, 0).await.unwrap();
     crate::tests::exchange_graphs(&b, &a, lineage.domain).await;
-    import_checkpoint(&lineage, &b, &a, &keys[0], tag_scope).await;
+    a.finalize_path(lineage.domain).await.unwrap();
     let applied = Some(TransactionOutcome::Applied { sealed: true });
+    assert_eq!(a.transaction_outcome(incoming).await.unwrap(), applied);
+    assert_eq!(scalar(&a, &retained).await, 1);
+    assert_eq!(a.transaction_outcome(token).await.unwrap(), applied);
+    let imported = import_checkpoint_report(&lineage, &b, &a, &keys[0], tag_scope).await;
+    assert_eq!(imported.superseded, 1);
+    assert_eq!(scalar(&a, &retained).await, 0);
     assert_eq!(a.transaction_outcome(incoming).await.unwrap(), applied);
     assert_eq!(
         scalar(

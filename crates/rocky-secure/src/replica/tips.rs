@@ -1472,9 +1472,14 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if replay {
-            self.replay_from_frames(now()?)
-                .await?
-                .map_err(|broken| broken.refuses(Rebuilding::TipSwitch))?;
+            match self.replay_from_frames(now()?).await {
+                Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => {
+                    for (_, id) in replayed {
+                        self.mark_rederive(Some(id)).await?;
+                    }
+                }
+                result => result?.map_err(|broken| broken.refuses(Rebuilding::TipSwitch))?,
+            }
         }
         self.install_needed_pulled(domain).await?;
         self.reseed_domain_ledgers(domain).await?;

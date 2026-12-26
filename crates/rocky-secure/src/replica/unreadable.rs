@@ -111,7 +111,7 @@ impl<A: RowApplication> Inner<A> {
                 };
                 self.conn
                     .execute(
-                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=1,violated=NULL,based=1,deciding_seal=NULL WHERE hash=?",
+                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=0,violated=NULL,based=1,deciding_seal=NULL WHERE hash=?",
                         [hash.clone()],
                     )
                     .await?;

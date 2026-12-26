@@ -1284,6 +1284,15 @@ async fn close_after_rotation(kept: bool) {
 
 #[tokio::test]
 async fn revoking_a_losing_continuation_removes_its_late_writes_from_the_winner() {
+    revoked_continuation(false).await;
+}
+
+#[tokio::test]
+async fn revoking_a_losing_signer_invalidates_the_winners_snapshot_of_a_late_write() {
+    revoked_continuation(true).await;
+}
+
+async fn revoked_continuation(finalized: bool) {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [admin, c, d, e] = [83, 84, 85, 86].map(key);
@@ -1315,6 +1324,49 @@ async fn revoking_a_losing_continuation_removes_its_late_writes_from_the_winner(
         &[credentials.principal().unwrap()],
         &[],
     );
+    if finalized {
+        for reader in [&early, &late] {
+            reader.receive_tip_statements(&statements).await.unwrap();
+            reader.finalize_path(lineage.domain).await.unwrap();
+            assert_eq!(
+                reader.receive(frame.clone()).await.unwrap(),
+                ReceiveStatus::Applied
+            );
+        }
+        let shared = seal(&lineage, &early).await;
+        crate::tests::exchange_graphs(&early, &late, lineage.domain).await;
+        early.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            early.transaction_outcome(txn).await.unwrap(),
+            Some(TransactionOutcome::Applied { sealed: true })
+        );
+        assert_eq!(
+            late.transaction_outcome(txn).await.unwrap(),
+            Some(TransactionOutcome::Applied { sealed: false })
+        );
+        for reader in [&early, &late] {
+            assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
+            reader.learn_revocations(&revoked).await.unwrap();
+            assert_eq!(
+                reader.followed_tip().await,
+                shared.successor().unwrap().unwrap()
+            );
+            assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
+            assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 0);
+        }
+        drop((early, late));
+        for (name, key) in [("early", &d), ("late", &e)] {
+            let reader = lineage
+                .reopen(&dir.path().join(format!("{name}.db")), key, 3, 3)
+                .await
+                .unwrap();
+            reader.finalize_path(lineage.domain).await.unwrap();
+            assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
+            assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 0);
+            reader.audit(lineage.scope("tags")).await.unwrap();
+        }
+        return;
+    }
     for (i, reader) in [&early, &late].into_iter().enumerate() {
         reader.receive_tip_statements(&statements).await.unwrap();
         assert_eq!(reader.followed_tip().await, target);

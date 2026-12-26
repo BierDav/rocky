@@ -198,9 +198,9 @@ pub(super) fn compact(
 
 pub(super) fn expand(
     bytes: &[u8],
-    definition: &ApplicationManifest,
+    definition: Option<&ApplicationManifest>,
     scope: ResourceScope,
-) -> Result<RowPayload, Error> {
+) -> Result<Option<RowPayload>, Error> {
     let envelope: WitnessBody = decode(bytes)?;
     RowPayload::check_formats(bytes)?;
     if envelope.creations.len() > 32
@@ -239,23 +239,33 @@ pub(super) fn expand(
     if let Some(verdicts) = &body.verdicts {
         verdicts.check().map_err(denied)?;
     }
+    if definition.is_none()
+        && body.intent.is_none()
+        && body.outcome.is_none()
+        && body.verdicts.is_none()
+    {
+        return Ok(None);
+    }
+    let missing = || denied("source table schema is not installed");
     let fields = definition
-        .field_ordinals(scope.table)
-        .map_err(|_| denied("source table schema is not installed"))?;
+        .map(|schema| schema.field_ordinals(scope.table))
+        .transpose()
+        .map_err(|_| missing())?;
     let writes = body
         .writes
         .into_iter()
         .map(|Write(row, before, after, assigned)| {
+            let fields = fields.as_ref().ok_or_else(missing)?;
             Ok(RowWrite {
                 change: RowChange {
                     scope,
                     row: row.into_array(),
-                    before: expand_image(before, &fields)?,
-                    after: expand_image(after, &fields)?,
+                    before: expand_image(before, fields)?,
+                    after: expand_image(after, fields)?,
                 },
                 assigned: assigned
                     .into_iter()
-                    .map(|key| field(&fields, key))
+                    .map(|key| field(fields, key))
                     .collect::<Result<_, Error>>()?,
             })
         })
@@ -271,6 +281,7 @@ pub(super) fn expand(
         .carried
         .into_iter()
         .map(|(row, carried)| {
+            let fields = fields.as_ref().ok_or_else(missing)?;
             let mut authors = BTreeMap::new();
             for author in carried.stamps.values().map(|stamp| stamp.author) {
                 authors.insert(
@@ -316,7 +327,7 @@ pub(super) fn expand(
                     stamps: carried
                         .stamps
                         .into_iter()
-                        .map(|(key, stamp)| Ok((field(&fields, key)?, stamp)))
+                        .map(|(key, stamp)| Ok((field(fields, key)?, stamp)))
                         .collect::<Result<_, Error>>()?,
                     moved_from: carried.moved_from,
                 },
@@ -330,9 +341,9 @@ pub(super) fn expand(
     {
         return Err(denied("carried proof legend has unused entries"));
     }
-    Ok(RowPayload {
+    Ok(Some(RowPayload {
         #[cfg(test)]
-        source: Some(definition.clone()),
+        source: definition.cloned(),
         proofs: BTreeMap::new(),
         carried,
         membership: body.membership,
@@ -341,7 +352,7 @@ pub(super) fn expand(
         outcome: body.outcome,
         verdicts: body.verdicts,
         creations: envelope.creations,
-    })
+    }))
 }
 
 #[cfg(test)]

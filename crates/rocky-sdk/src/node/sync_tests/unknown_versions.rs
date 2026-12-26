@@ -48,7 +48,7 @@ impl Adds {
 
 struct TwoAdmins {
     _root: tempfile::TempDir,
-    first: Database,
+    first: Hosted,
     second: Hosted,
 }
 
@@ -63,12 +63,24 @@ impl TwoAdmins {
         adds: Adds,
         second_opens_it_too: bool,
         writes: &[&str],
+        session_limit: Option<usize>,
     ) -> Result<Self, Failure> {
         for _ in 0..PAIRS {
             let admins = Self::racing(adds, second_opens_it_too, writes).await?;
+            if let Some(limit) = session_limit {
+                for admin in [&admins.first, &admins.second] {
+                    *node_of(admin)?
+                        .current()
+                        .ok_or("no service")?
+                        .live
+                        .session_bytes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(limit);
+                }
+            }
             admins.sync_from(SECOND).await?;
             admins.sync_from(FIRST).await?;
-            if !admins.first.held_changes().await?.is_empty() {
+            if !admins.first.database.held_changes().await?.is_empty() {
                 return Ok(admins);
             }
             admins.close().await?;
@@ -117,9 +129,10 @@ impl TwoAdmins {
 
         first.database.close().await?;
         let version_2 = adds.version_2()?;
-        let first = configuration(FIRST, &version_2)?.open().await?;
+        let configuration_v2 = configuration(FIRST, &version_2)?;
+        let first = Database::host(&configuration_v2, Install::Installed, Arc::default()).await?;
         for sql in writes {
-            write(&first, sql).await?;
+            write(&first.database, sql).await?;
         }
         if second_opens_it_too {
             second.database.close().await?;
@@ -141,7 +154,7 @@ impl TwoAdmins {
         })
     }
     fn database(&self, admin: usize) -> &Database {
-        [&self.first, &self.second.database][admin]
+        [&self.first.database, &self.second.database][admin]
     }
     async fn sync_from(&self, admin: usize) -> Result<(), Failure> {
         self.database(admin).sync_now().await?;
@@ -154,7 +167,7 @@ impl TwoAdmins {
         Ok(rows.into_iter().map(|row| row.values().to_vec()).collect())
     }
     async fn close(self) -> Result<(), Failure> {
-        self.first.close().await?;
+        self.first.database.close().await?;
         self.second.database.close().await?;
         Ok(())
     }
@@ -166,10 +179,14 @@ fn node_of(hosted: &Hosted) -> Result<Arc<Node>, Failure> {
 
 async fn two_admins_go_on(adds: Adds, second_opens_it_too: bool) -> Result<(), Failure> {
     for syncs in [FIRST, SECOND] {
-        let admins =
-            TwoAdmins::whose_first_lost_a_new_version(adds, second_opens_it_too, adds.writes())
-                .await?;
-        let set_aside = admins.first.held_changes().await?.len();
+        let admins = TwoAdmins::whose_first_lost_a_new_version(
+            adds,
+            second_opens_it_too,
+            adds.writes(),
+            None,
+        )
+        .await?;
+        let set_aside = admins.first.database.held_changes().await?.len();
         assert_eq!(set_aside, adds.writes().len());
         for admin in [FIRST, SECOND] {
             let sql = format!(
@@ -186,8 +203,15 @@ async fn two_admins_go_on(adds: Adds, second_opens_it_too: bool) -> Result<(), F
         for admin in [FIRST, SECOND] {
             assert_eq!(admins.keys(admin).await?, rows, "{}", NAMES[admin]);
         }
-        assert_eq!(admins.first.held_changes().await?.len(), set_aside);
-        assert_eq!(admins.second.database.held_changes().await?.len(), 0);
+        assert_eq!(admins.first.database.held_changes().await?.len(), set_aside);
+        let common_items = match adds {
+            Adds::Field | Adds::Table => 1,
+            Adds::FieldInSteps => 0,
+        };
+        assert_eq!(
+            admins.second.database.held_changes().await?.len(),
+            common_items
+        );
         admins.close().await?;
     }
     Ok(())
@@ -227,7 +251,7 @@ after_losing!(
 #[tokio::test]
 async fn rows_arrive_behind_more_writes_of_an_unknown_version_than_a_session_carries()
 -> Result<(), Failure> {
-    const WRITES: usize = 12;
+    const WRITES: usize = 32;
     const LEAVES_ROOM_FOR_FEW_PAGES: usize = 1024 * 1024;
     let long = "x".repeat(64 * 1024);
     let writes: Vec<_> = (0..WRITES)
@@ -239,23 +263,24 @@ async fn rows_arrive_behind_more_writes_of_an_unknown_version_than_a_session_car
     assert!(WRITES * long.len() > LEAVES_ROOM_FOR_FEW_PAGES - 2 * rocky_secure::MAX_SECURE_FRAME);
     tokio::task::LocalSet::new()
         .run_until(async {
-            let lost = TwoAdmins::whose_first_lost_a_new_version(Adds::Field, false, &writes);
-            let admins = lost.await?;
-            *node_of(&admins.second)?
-                .current()
-                .ok_or("the second has no service")?
-                .live
-                .session_bytes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(LEAVES_ROOM_FOR_FEW_PAGES);
+            let admins = TwoAdmins::whose_first_lost_a_new_version(
+                Adds::Field,
+                false,
+                &writes,
+                Some(LEAVES_ROOM_FOR_FEW_PAGES),
+            )
+            .await?;
+            assert!(admins.second.database.held_changes().await?.len() < WRITES);
             write(
-                &admins.first,
+                &admins.first.database,
                 "INSERT INTO items(key,title) VALUES('later','l')",
             )
             .await?;
             let later = vec![SqlValue::Text("later".into())];
             let mut syncs = 0;
-            while !admins.keys(SECOND).await?.contains(&later) {
+            while !admins.keys(SECOND).await?.contains(&later)
+                || admins.second.database.held_changes().await?.len() < WRITES
+            {
                 syncs += 1;
                 assert!(
                     syncs <= 2 * WRITES,
@@ -264,7 +289,7 @@ async fn rows_arrive_behind_more_writes_of_an_unknown_version_than_a_session_car
                 admins.sync_from(SECOND).await?;
             }
             assert!(syncs > 1, "the set-aside writes need more than one session");
-            assert_eq!(admins.first.held_changes().await?.len(), WRITES);
+            assert_eq!(admins.first.database.held_changes().await?.len(), WRITES);
             admins.close().await
         })
         .await

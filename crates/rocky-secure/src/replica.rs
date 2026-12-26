@@ -2268,18 +2268,18 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
         let header = &frame.operation_ref()?.header;
-        if self.held_schema_is_missing(header)? {
+        let grants = self.verify_header_authority(header, frame.chain()?.credentials(), time)?;
+        if self.needs_schema_to_hold(frame)? {
             return Err(denied("held source schema is not installed"));
         }
-        self.verify_header_authority(header, frame.chain()?.credentials(), time)
+        Ok(grants)
     }
-    fn held_schema_is_missing(
-        &self,
-        header: &p2panda_core::Header<Extensions>,
-    ) -> Result<bool, Error> {
+    fn needs_schema_to_hold(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let header = &frame.operation_ref()?.header;
         let schema = self.manifest_of_tip(header.extensions.tip)?;
-        Ok(!self.catalog.contains_key(&schema)
-            && self.header_reach(header)? == tips::FrameReach::Held)
+        Ok(self.definition_at(&schema).is_none()
+            && self.frame_reach(frame)? == tips::FrameReach::Held
+            && !self.can_hold_without_schema(frame)?)
     }
     pub(super) fn admitted_frame_authority(
         &self,

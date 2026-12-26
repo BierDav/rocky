@@ -418,6 +418,17 @@ async fn an_applied_half_leaves_the_lost_line_although_the_other_was_refused() {
 
 #[tokio::test]
 async fn a_half_put_back_by_a_checkpoint_leaves_the_lost_line_although_the_other_was_refused() {
+    checkpoint_before_removal(false, false).await;
+}
+#[tokio::test]
+async fn a_removal_before_the_switch_cannot_reject_a_half_applied_before_a_checkpoint() {
+    checkpoint_before_removal(true, false).await;
+}
+#[tokio::test]
+async fn a_removal_before_the_switch_cannot_reject_a_half_applied_before_a_restart() {
+    checkpoint_before_removal(true, true).await;
+}
+async fn checkpoint_before_removal(before_switch: bool, restart: bool) {
     let mut line = LostTable::opened_unread(READS, "items").await;
     line.learn_the_tips(LOSES, READS).await;
     line.follow(READS).await;
@@ -454,7 +465,20 @@ async fn a_half_put_back_by_a_checkpoint_leaves_the_lost_line_although_the_other
     import_checkpoint_with(credentials, loses, reads, key, tags).await;
     assert!(scalar(reads, put_back).await > 0);
 
+    if restart {
+        line.reopen(READS).await;
+        assert!(scalar(&line.devices[READS], put_back).await > 0);
+    }
     line.learn_the_tips(WINS, READS).await;
+    if before_switch {
+        let reads = &line.devices[READS];
+        assert!(reads.pending_schema().await.unwrap().is_some());
+        reads
+            .learn_revocations(&line.loses_was_removed())
+            .await
+            .unwrap();
+        reads.settle().await.unwrap();
+    }
     let followed = line.try_follow(READS, |version| SecureConfig {
         revocations: line.loses_was_removed(),
         ..line.config(READS, version)
@@ -526,4 +550,30 @@ async fn a_write_that_waits_for_good_holds_up_nothing_else() {
         ),
         "{blockers:?}"
     );
+}
+
+#[tokio::test]
+async fn a_held_sql_write_learns_the_table_name_when_its_schema_arrives() {
+    let line = LostTable::opened().await;
+    let late = line.write(LOSES, ONLY_THE_ADDED_TABLE).await;
+    line.learn_the_tips(LOSES, WINS).await;
+    let reads = &line.devices[WINS];
+    let tags = line.lineage.scope("tags");
+    let config = line.config(WINS, ADDS_TAGS);
+    reads.renew_credentials(config.credentials).await.unwrap();
+    for key in config.keys.into_iter().filter(|key| key.scope == tags) {
+        reads.install_key(key).await.unwrap();
+    }
+    let schema = line.lineage.definition(ADDS_TAGS).hash();
+    assert!(reads.tip_schema(schema).await.unwrap().is_none());
+    reads.receive_held_frames(late).await.unwrap();
+    let before = line.held(WINS).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].intents[0].scope, tags);
+    assert_ne!(before[0].intents[0].table, "tags");
+    line.lineage.install_required(reads).await;
+    let after = line.held(WINS).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].intents[0].table, "tags");
 }

@@ -144,13 +144,26 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         bytes: &[u8],
     ) -> Result<RowPayload, Error> {
+        self.decode_if_schema_available(frame, bytes)?
+            .ok_or_else(|| denied("source tip schema is not installed"))
+    }
+    pub(super) fn decode_if_schema_available(
+        &self,
+        frame: &EncryptedFrame,
+        bytes: &[u8],
+    ) -> Result<Option<RowPayload>, Error> {
         let extension = &frame.operation_ref()?.header.extensions;
         let manifest = self.manifest_of_tip(extension.tip)?;
-        let definition = self
-            .catalog
-            .get(&manifest)
-            .or_else(|| (self.manifest == manifest).then_some(&self.definition))
-            .ok_or_else(|| denied("source tip schema is not installed"))?;
+        let Some(definition) = self.definition_at(&manifest) else {
+            if frame.migration.is_some() {
+                return Ok(None);
+            }
+            let payload = RowPayload::decode_without_schema(bytes, extension.scope)?;
+            if payload.is_some() && !extension.births.is_empty() {
+                return Err(denied("frame creation statements differ from its births"));
+            }
+            return Ok(payload);
+        };
         let mut payload = RowPayload::decode_source(bytes, definition, extension.scope)?;
         if !extension.births.is_empty()
             || payload.writes().iter().any(|write| {
@@ -174,7 +187,15 @@ impl<A: RowApplication> Inner<A> {
             };
             payload.derive_births(frame, manifest, application)?;
         }
-        Ok(payload)
+        Ok(Some(payload))
+    }
+    pub(super) fn can_hold_without_schema(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let Ok(opened) = self.open_payload(frame) else {
+            return Ok(false);
+        };
+        Ok(self
+            .decode_if_schema_available(frame, &opened.payload)?
+            .is_some())
     }
     pub(super) fn row_payload(&self, frame: &EncryptedFrame) -> Result<RowPayload, Error> {
         self.decode_row_payload(frame, &self.open_payload(frame)?.payload)
@@ -527,16 +548,17 @@ impl<A: RowApplication> Inner<A> {
             Err(error) if quarantine::quarantines(error) => Some(error.category()),
             _ => None,
         };
-        if let Some(reason) = failure {
+        if failure.is_some() || outcome.is_err() {
             self.conn.execute("ROLLBACK TO quarantine", ()).await?;
-            self.conn.execute("RELEASE quarantine", ()).await?;
             self.invalidate_context();
+        }
+        self.conn.execute("RELEASE quarantine", ()).await?;
+        if let Some(reason) = failure {
             self.quarantine(id, reason, time, pass.context).await?;
             pass.skipped.insert(id);
             self.wait(id, WaitReason::Quarantined, None);
             return Ok(false);
         }
-        self.conn.execute("RELEASE quarantine", ()).await?;
         if held.is_some() {
             self.release_quarantine(id).await?;
         }
@@ -605,19 +627,16 @@ impl<A: RowApplication> Inner<A> {
             let Some(key) = self.opening_key(extension.scope, extension.generation) else {
                 return Ok(Outcome::Waiting(WaitReason::OpeningKey));
             };
-            if reach == tips::FrameReach::Held
-                && let Err(error) = self.admitted_frame_authority(frame, time)
-            {
-                self.reject(operation.hash).await?;
-                {
+            if reach == tips::FrameReach::Held {
+                let once_applied = self.applied_before(operation.hash).await?;
+                if !once_applied && let Err(error) = self.admitted_frame_authority(frame, time) {
+                    self.reject(operation.hash).await?;
                     return Ok(Outcome::Rejected(error.to_string()));
                 }
-            }
-            if reach == tips::FrameReach::Held {
                 if let Some(stamp) = self.clock_ahead(&operation.header)? {
                     return Ok(Outcome::Ahead(stamp));
                 }
-                return self.hold_closed_one(frame, time).await;
+                return self.hold_closed_one(frame, time, once_applied).await;
             }
             if self.revoked_before_it_applied(frame).await? {
                 self.reject(operation.hash).await?;
@@ -995,7 +1014,9 @@ impl<A: RowApplication> Inner<A> {
             if !bundle.contains(id) {
                 match self.status(*id).await? {
                     ReceiveStatus::Applied => {}
-                    ReceiveStatus::Held if self.visible_held_in_workspace(predecessor)? => {}
+                    ReceiveStatus::Held
+                        if operation.header.backlink == Some(*id)
+                            || self.visible_held_in_workspace(predecessor)? => {}
                     ReceiveStatus::Rejected
                         if self.read_head_of_revoked_author(
                             &operation.header,

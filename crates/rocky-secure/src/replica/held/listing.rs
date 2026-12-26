@@ -5,8 +5,8 @@ const LISTING_ROWS: usize = 1;
 
 struct Source {
     writes: Arc<crate::sqlite::Writes>,
-    tables: [String; 2],
-    versions: [u64; 2],
+    tables: [String; 3],
+    versions: [u64; 3],
     authority: u64,
     tip: TipId,
     manifest: Commitment,
@@ -30,10 +30,10 @@ impl Source {
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(super) async fn list_held_changes(&self) -> Result<Vec<HeldChange>, Error> {
-        let source = {
+        let (source, names) = {
             let mut inner = self.inner.lock(Class::Background).await;
             inner = flushed(inner, &self.inner).await?;
-            let tables = ["secure_held", "secure_rows"].map(|table| {
+            let tables = ["secure_held", "secure_rows", "secure_tip_schemas"].map(|table| {
                 inner
                     .conn
                     .names()
@@ -45,14 +45,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .conn
                 .connection()
                 .watch_writes(tables.iter().map(|table| (table.clone(), true)))?;
-            Source {
+            let source = Source {
                 versions: tables.each_ref().map(|table| writes.table_count(table)),
                 writes,
                 tables,
                 authority: inner.authority,
                 tip: inner.workspace.tip,
                 manifest: inner.manifest,
-            }
+            };
+            (source, inner.item_names().await?)
         };
         let mut after = Vec::new();
         let mut changes = Vec::new();
@@ -109,7 +110,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     let mut lost = Vec::with_capacity(stored.intents.len());
                     for held in stored.intents {
                         if !inner.replays_held_intent(&held)? {
-                            lost.push(held.intent);
+                            let mut intent = held.intent;
+                            if let Some(name) = names.get(&intent.scope.table) {
+                                intent.table.clone_from(name);
+                            }
+                            lost.push(intent);
                         }
                     }
                     lost

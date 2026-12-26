@@ -2,7 +2,6 @@ pub(super) mod late;
 mod listing;
 use super::checkpoint::hash_of;
 use super::*;
-pub(super) use late::{HeldFrom, PendingWrite};
 use p2panda_core::{Header, Signature, validate_header};
 
 const UNOFFERED: &str = "CREATE TABLE IF NOT EXISTS secure_unoffered(hash BLOB PRIMARY KEY,bundle BLOB NOT NULL,members INTEGER NOT NULL,writes BLOB NOT NULL) WITHOUT ROWID";

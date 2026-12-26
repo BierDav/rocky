@@ -667,3 +667,63 @@ async fn a_live_backlink_to_a_held_write_of_an_installed_version_can_apply() {
 async fn a_live_backlink_to_a_held_write_of_a_skipped_version_can_apply() {
     same_signer_after_a_held_write(false).await;
 }
+
+#[tokio::test]
+async fn a_forwarded_half_is_held_before_its_sibling_and_survives_rederive() {
+    let apart = Skipped::losing_line(true).await;
+    let skipped = Skipped::written_on_the_skipped_version(apart).await;
+    skipped.moves_to_the_winning_line(Skipped::READER).await;
+    let (apart, sender) = (&skipped.apart, skipped.reader());
+    let (lineage, peer) = (&apart.lineage, &apart.devices[Skipped::WINNER]);
+    let key = &apart.keys[Skipped::WINNER];
+    let chain = lineage.credentials(SHARED, key);
+    crate::tests::exchange_graphs(sender, peer, lineage.domain).await;
+    apart.write_to_both_tables(Skipped::WINNER, 1).await;
+    let expected = sender.held_changes().await.unwrap();
+    for (index, table) in TABLES.into_iter().enumerate() {
+        let scope = lineage.scope(table);
+        let page = sender
+            .held_frame_page(
+                key.public_key(),
+                &chain,
+                scope,
+                None,
+                crate::MAX_SECURE_FRAME,
+            )
+            .await
+            .unwrap();
+        peer.receive_held_frames(page.0).await.unwrap();
+        let held = peer.held_changes().await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, expected[0].id);
+        assert_eq!(held[0].intents.len(), index + 1);
+        assert_eq!(scalar(peer, WAITING).await, 0);
+        peer.mark_rederive_for_test(scope).await.unwrap();
+        peer.rederive().await.unwrap();
+        assert_eq!(peer.held_changes().await.unwrap(), held);
+    }
+    assert_eq!(peer.held_changes().await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_missing_key_epoch_skips_a_held_write_before_and_after_installing_its_version() {
+    let apart = UnknownVersion::set_aside(1, async |apart, _| {
+        let next = KeyMaterial::new(apart.lineage.scope("items"), 2, [7; 32]);
+        let writes = &apart.devices[LOST_A_VERSION];
+        writes.install_key_epoch(next).await.unwrap();
+        apart.frames_of_an_item(LOST_A_VERSION).await;
+    })
+    .await;
+    let peer = &apart.devices[NEVER_KNEW_IT];
+    let frames = apart.offered_to_the_peer("items").await;
+    assert_eq!(frames.len(), 1);
+    for knows in [false, true] {
+        if knows {
+            apart.lineage.publish(peer, LOST).await.unwrap();
+            apart.follow(NEVER_KNEW_IT, LOST).await;
+        }
+        peer.receive_held_frames(frames.clone()).await.unwrap();
+        assert_eq!(scalar(peer, WAITING).await, 0);
+        assert_eq!(apart.held(NEVER_KNEW_IT).await, 0);
+    }
+}

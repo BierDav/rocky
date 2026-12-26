@@ -117,6 +117,10 @@ mod unreadable;
 mod workspace;
 
 #[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DEFER_FRAME: Hash;
+}
+#[cfg(test)]
 thread_local! {
     static HELD_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPACTED_TO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

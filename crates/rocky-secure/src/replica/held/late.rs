@@ -4,12 +4,12 @@ use crate::replica::incoming::Outcome;
 const REFRESH_RECORDS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::replica) enum HeldFrom {
+enum HeldFrom {
     Arrival,
     LeftLine,
 }
 
-pub(in crate::replica) enum PendingWrite {
+enum PendingWrite {
     Stands,
     Waits,
     Refused,
@@ -72,193 +72,196 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(in crate::replica) async fn hold_members(
+    async fn stored_member(
         &self,
-        frames: &[(EncryptedFrame, RowPayload)],
+        frame: &EncryptedFrame,
+        payload: &RowPayload,
+        time: u64,
+        from: HeldFrom,
+    ) -> Result<Stored, Error> {
+        let operation = frame.operation_ref()?;
+        let mut stored = Stored {
+            time: operation.header.timestamp,
+            rows: Vec::new(),
+            intents: Vec::new(),
+        };
+        let scope = operation.header.extensions.scope;
+        let judged = match from {
+            HeldFrom::Arrival => {
+                let local = self.local_grants(time)?;
+                let grants = self.admitted_frame_authority(frame, time)?;
+                if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
+                    return Err(denied("held change requires a readable held scope"));
+                }
+                Some((grants, self.authenticated_partition(scope)?))
+            }
+            HeldFrom::LeftLine => None,
+        };
+        if payload.is_record() {
+            return Ok(stored);
+        }
+        let names = self.item_names().await?;
+        if let Some(intent) = payload.intent() {
+            let extension = &operation.header.extensions;
+            stored.intents.push(StoredIntent {
+                intent: HeldIntent {
+                    scope,
+                    table: item_name(&scope.table, &names),
+                    statements: intent.statements.clone(),
+                },
+                tip: extension.tip,
+                author: *extension
+                    .author(&operation.header.public_key)
+                    .ok_or_else(|| denied("node author missing"))?
+                    .as_bytes(),
+                sequence: extension.author_sequence,
+            });
+            return Ok(stored);
+        }
+        let writes = payload.writes();
+        if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
+            return Err(denied("held row change quota"));
+        }
+        let source = self
+            .graph_for(scope.domain)?
+            .schema_any(operation.header.extensions.tip)
+            .map_err(credential)?;
+        let definition = self
+            .definition_at(&source)
+            .ok_or_else(|| Error::Incompatible("held source tip schema is not installed".into()))?;
+        let source_fields: BTreeSet<_> = definition.fields.iter().map(|field| field.id).collect();
+        if definition.publisher != *self.config.publisher.as_bytes()
+            || definition.app != scope.domain.app
+            || !definition
+                .domains
+                .iter()
+                .any(|domain| domain.domain == scope.domain.domain)
+            || !definition
+                .entities
+                .iter()
+                .any(|table| table.id == scope.table)
+            || writes.iter().any(|write| {
+                write
+                    .change
+                    .before
+                    .iter()
+                    .chain(&write.change.after)
+                    .any(|image| image.keys().any(|field| !source_fields.contains(field)))
+            })
+        {
+            return Err(denied(
+                "held frame fields are outside its source tip schema",
+            ));
+        }
+        let owned;
+        let application: &dyn RowApplication = if source == self.manifest {
+            self.app.as_ref()
+        } else {
+            owned = self
+                .app
+                .source_application(definition)
+                .map_err(Error::Incompatible)?;
+            if owned.manifest().hash() != source {
+                return Err(Error::Incompatible(
+                    "held source validator has a different manifest".into(),
+                ));
+            }
+            owned.as_ref()
+        };
+        let source_permissions = if source == self.manifest {
+            BTreeSet::new()
+        } else {
+            application.permission_fields()
+        };
+        for write in writes {
+            if !write.valid()
+                || write.change.scope != scope
+                || write.published_fields().iter().any(|field| {
+                    self.permission_fields.contains(field) || source_permissions.contains(field)
+                })
+            {
+                return Err(denied("held row/field transition denied"));
+            }
+            if let Some((grants, partition)) = &judged
+                && (!write.permitted_by(grants)
+                    || application
+                        .row_partition(&write.change)
+                        .map_err(|error| denied(&error))?
+                        .as_ref()
+                        != *partition)
+            {
+                return Err(denied("held row/field transition denied"));
+            }
+            application
+                .validate_write(write)
+                .map_err(|error| denied(&error))?;
+            let row = match application
+                .row_identity(&write.change)
+                .map_err(|error| denied(&error))?
+            {
+                Some(id) => super::identity::incarnation(id),
+                None => write.change.row,
+            };
+            stored.rows.push(stored_row(write, row, &names));
+        }
+        Ok(stored)
+    }
+    async fn hold_member(
+        &self,
+        frame: &EncryptedFrame,
         time: u64,
         from: HeldFrom,
         reseeds: &mut BTreeSet<ResourceScope>,
     ) -> Result<(), Error> {
-        let Some((first, payload)) = frames.first() else {
-            return Err(denied("empty held bundle"));
+        let operation = frame.operation_ref()?;
+        let payload = self.row_payload(frame)?;
+        let id = match payload.membership() {
+            Some(membership) => {
+                self.check_held_membership(frame, membership)?;
+                membership.transaction
+            }
+            None => *operation.hash.as_bytes(),
         };
-        let id = payload.membership().map_or_else(
-            || first.id().map(|hash| *hash.as_bytes()),
-            |membership| Ok(membership.transaction),
-        )?;
         #[cfg(any(test, feature = "qualification"))]
         {
-            self.flusher.measurements.work(
-                crate::replica::lock::WorkUnit::HeldMemberFrame,
-                frames.len() as u64,
-            );
+            self.flusher
+                .measurements
+                .work(crate::replica::lock::WorkUnit::HeldMemberFrame, 1);
             self.flusher.measurements.work(
                 crate::replica::lock::WorkUnit::HeldMemberRow,
-                frames
-                    .iter()
-                    .map(|(_, payload)| payload.writes().len() as u64)
-                    .sum(),
+                payload.writes().len() as u64,
             );
         }
-        let names = self.item_names().await?;
-        let local = self.local_grants(time)?;
-        let mut stored = Stored {
-            time: first.operation_ref()?.header.timestamp,
-            rows: Vec::new(),
-            intents: Vec::new(),
+        let mut stored = self.stored_member(frame, &payload, time, from).await?;
+        let written_rows = stored.rows.len();
+        let hash = operation.hash.as_bytes().to_vec();
+        let state = collect_rows(self.conn.query(
+            "SELECT EXISTS(SELECT 1 FROM secure_applied WHERE hash=?1),EXISTS(SELECT 1 FROM secure_migration_frames WHERE hash=?1),EXISTS(SELECT 1 FROM secure_held_resolved WHERE id=?2),EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1 AND id=?2)",
+            [hash, id.to_vec()],
+        ).await?).await?;
+        let Some(
+            [
+                SqlValue::Integer(applied),
+                SqlValue::Integer(migration),
+                SqlValue::Integer(resolved),
+                SqlValue::Integer(known),
+            ],
+        ) = state.first().map(Vec::as_slice)
+        else {
+            return Err(Error::Corrupt("held member state".into()));
         };
-        for (frame, payload) in frames {
-            let operation = frame.operation_ref()?;
-            let scope = operation.header.extensions.scope;
-            let judged = match from {
-                HeldFrom::Arrival => {
-                    let grants = self.admitted_frame_authority(frame, time)?;
-                    if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
-                        return Err(denied("held change requires a readable held scope"));
-                    }
-                    Some((grants, self.authenticated_partition(scope)?))
-                }
-                HeldFrom::LeftLine => None,
-            };
-            if payload.is_record() {
-                continue;
-            }
-            if let Some(intent) = payload.intent() {
-                let extension = &operation.header.extensions;
-                stored.intents.push(StoredIntent {
-                    intent: HeldIntent {
-                        scope,
-                        table: item_name(&scope.table, &names),
-                        statements: intent.statements.clone(),
-                    },
-                    tip: extension.tip,
-                    author: *extension
-                        .author(&operation.header.public_key)
-                        .ok_or_else(|| denied("node author missing"))?
-                        .as_bytes(),
-                    sequence: extension.author_sequence,
-                });
-                stored.time = stored.time.min(operation.header.timestamp);
-                continue;
-            }
-            let writes = payload.clone().into_writes();
-            if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
-                return Err(denied("held row change quota"));
-            }
-            let source = self
-                .graph_for(scope.domain)?
-                .schema_any(operation.header.extensions.tip)
-                .map_err(credential)?;
-            let definition = self.definition_at(&source).ok_or_else(|| {
-                Error::Incompatible("held source tip schema is not installed".into())
-            })?;
-            let source_fields: BTreeSet<_> =
-                definition.fields.iter().map(|field| field.id).collect();
-            if definition.publisher != *self.config.publisher.as_bytes()
-                || definition.app != scope.domain.app
-                || !definition
-                    .domains
-                    .iter()
-                    .any(|domain| domain.domain == scope.domain.domain)
-                || !definition
-                    .entities
-                    .iter()
-                    .any(|table| table.id == scope.table)
-                || writes.iter().any(|write| {
-                    write
-                        .change
-                        .before
-                        .iter()
-                        .chain(&write.change.after)
-                        .any(|image| image.keys().any(|field| !source_fields.contains(field)))
-                })
-            {
-                return Err(denied(
-                    "held frame fields are outside its source tip schema",
-                ));
-            }
-            let owned;
-            let application: &dyn RowApplication = if source == self.manifest {
-                self.app.as_ref()
-            } else {
-                owned = self
-                    .app
-                    .source_application(definition)
-                    .map_err(Error::Incompatible)?;
-                if owned.manifest().hash() != source {
-                    return Err(Error::Incompatible(
-                        "held source validator has a different manifest".into(),
-                    ));
-                }
-                owned.as_ref()
-            };
-            let source_permissions = if source == self.manifest {
-                BTreeSet::new()
-            } else {
-                application.permission_fields()
-            };
-            for write in &writes {
-                if !write.valid()
-                    || write.change.scope != scope
-                    || write.published_fields().iter().any(|field| {
-                        self.permission_fields.contains(field) || source_permissions.contains(field)
-                    })
-                {
-                    return Err(denied("held row/field transition denied"));
-                }
-                if let Some((grants, partition)) = &judged
-                    && (!write.permitted_by(grants)
-                        || application
-                            .row_partition(&write.change)
-                            .map_err(|error| denied(&error))?
-                            .as_ref()
-                            != *partition)
-                {
-                    return Err(denied("held row/field transition denied"));
-                }
-                application
-                    .validate_write(write)
-                    .map_err(|error| denied(&error))?;
-                let row = match application
-                    .row_identity(&write.change)
-                    .map_err(|error| denied(&error))?
-                {
-                    Some(id) => super::identity::incarnation(id),
-                    None => write.change.row,
-                };
-                stored.rows.push(stored_row(write, row, &names));
-            }
-            stored.time = stored.time.min(operation.header.timestamp);
+        if *applied != 0 {
+            reseeds.insert(operation.header.extensions.scope);
         }
-        let mut migration = false;
-        for (frame, _) in frames {
-            let key = frame.id()?.as_bytes().to_vec();
-            if !collect_rows(
-                self.conn
-                    .query("SELECT 1 FROM secure_applied WHERE hash=?", [key])
-                    .await?,
-            )
-            .await?
-            .is_empty()
-            {
-                reseeds.insert(frame.operation_ref()?.header.extensions.scope);
-            }
-            migration |= !collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_migration_frames WHERE hash=?",
-                        [frame.id()?.as_bytes().to_vec()],
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty();
-        }
-        let dropped = self.dropped_with_all_of(id, frames).await?;
-        if !dropped && !migration && !stored.is_empty() {
+        let dropped = *resolved != 0 && *known != 0;
+        if !dropped && *migration == 0 && !stored.is_empty() {
             if let Some(earlier) = self.stored_held(id).await? {
                 stored.add_what_only_the_earlier_one_has(earlier);
+            } else if *resolved != 0 {
+                self.restore_dropped_members(id, &mut stored, time).await?;
             }
+            stored.rows.sort_unstable_by_key(StoredRow::write);
+            stored.intents.sort_unstable_by_key(|of| of.intent.scope);
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO secure_held VALUES(?,?)",
@@ -266,89 +269,78 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        for (frame, payload) in frames {
-            if let Some(record) = payload.verdicts() {
-                self.keep_verdicts(frame, record).await?;
-            }
-            let operation = frame.operation_ref()?;
-            if !migration {
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_held_frames VALUES(?,?,?,?,?)",
-                        bindings(vec![
-                            SqlValue::Blob(operation.hash.as_bytes().to_vec()),
-                            SqlValue::Blob(id.to_vec()),
-                            SqlValue::Blob(encode(&operation.header.extensions.scope)?),
-                            SqlValue::Blob(encode(frame)?),
-                            SqlValue::Integer(i64::from(
-                                payload.intent().is_some() || payload.is_record(),
-                            )),
-                        ]),
-                    )
-                    .await?;
-            }
+        if let Some(record) = payload.verdicts() {
+            self.keep_verdicts(frame, record).await?;
+        }
+        if *migration == 0 {
             self.conn
                 .execute(
-                    "UPDATE secure_operations SET status='held' WHERE hash=?",
-                    [operation.hash.as_bytes().to_vec()],
-                )
-                .await?;
-            self.clear_applied_cache();
-            self.note_settled(operation.hash);
-            self.conn
-                .execute(
-                    "DELETE FROM secure_outbox WHERE hash=?",
-                    [operation.hash.as_bytes().to_vec()],
+                    "INSERT OR IGNORE INTO secure_held_frames VALUES(?,?,?,?,?)",
+                    bindings(vec![
+                        SqlValue::Blob(operation.hash.as_bytes().to_vec()),
+                        SqlValue::Blob(id.to_vec()),
+                        SqlValue::Blob(encode(&operation.header.extensions.scope)?),
+                        SqlValue::Blob(encode(frame)?),
+                        SqlValue::Integer(i64::from(
+                            payload.intent().is_some() || payload.is_record(),
+                        )),
+                    ]),
                 )
                 .await?;
         }
+        self.conn
+            .execute(
+                "UPDATE secure_operations SET status='held' WHERE hash=?",
+                [operation.hash.as_bytes().to_vec()],
+            )
+            .await?;
+        self.clear_applied_cache();
+        self.note_settled(operation.hash);
+        self.conn
+            .execute(
+                "DELETE FROM secure_outbox WHERE hash=?",
+                [operation.hash.as_bytes().to_vec()],
+            )
+            .await?;
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
                 (),
             )
             .await?;
-        self.frames_written
-            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        self.frames_written.fetch_add(1, Ordering::Relaxed);
         self.rows_written
-            .fetch_add(stored.rows.len() as u64, Ordering::Relaxed);
+            .fetch_add(written_rows as u64, Ordering::Relaxed);
         Ok(())
     }
 
-    async fn hold_closed_frame(
+    async fn restore_dropped_members(
         &self,
-        frame: &EncryptedFrame,
+        id: Commitment,
+        stored: &mut Stored,
         time: u64,
-        reseeds: &mut BTreeSet<ResourceScope>,
-    ) -> Result<Outcome, Error> {
-        let payload = self.row_payload(frame)?;
-        if let Some(membership) = payload.membership() {
-            return self
-                .hold_closed_bundle(frame, membership, time, reseeds)
-                .await;
-        }
-        let frames = [(frame.clone(), payload)];
-        self.hold_members(&frames, time, HeldFrom::Arrival, reseeds)
+    ) -> Result<(), Error> {
+        let mut earlier = self
+            .conn
+            .query(
+                "SELECT frame FROM secure_held_frames WHERE id=? LIMIT ?",
+                bindings(vec![
+                    SqlValue::Blob(id.to_vec()),
+                    SqlValue::Integer(MAX_BUNDLE_FRAMES as i64),
+                ]),
+            )
             .await?;
-        Ok(Outcome::Applied)
-    }
-    async fn hold_frame_of_a_lost_line(
-        &self,
-        frame: &EncryptedFrame,
-        time: u64,
-        once_applied: bool,
-        reseeds: &mut BTreeSet<ResourceScope>,
-    ) -> Result<Outcome, Error> {
-        let payload = self.row_payload(frame)?;
-        if let Some(membership) = payload.membership() {
-            return self
-                .hold_bundle_of_a_lost_line(frame, membership, time, once_applied, reseeds)
-                .await;
+        while let Some(row) = earlier.next().await? {
+            let frame: EncryptedFrame = decode_bounded(&row.get::<Vec<u8>>(0)?, MAX_SECURE_FRAME)?;
+            let Ok(payload) = self.row_payload(&frame) else {
+                continue;
+            };
+            let old = self
+                .stored_member(&frame, &payload, time, HeldFrom::LeftLine)
+                .await?;
+            stored.add_what_only_the_earlier_one_has(old);
         }
-        let frames = [(frame.clone(), payload)];
-        self.hold_members(&frames, time, HeldFrom::LeftLine, reseeds)
-            .await?;
-        Ok(Outcome::Applied)
+        Ok(())
     }
     pub(in crate::replica) async fn hold_closed_one(
         &self,
@@ -357,14 +349,14 @@ impl<A: RowApplication> Inner<A> {
         once_applied: bool,
     ) -> Result<Outcome, Error> {
         let mut reseeds = BTreeSet::new();
-        let outcome = if once_applied {
-            self.hold_frame_of_a_lost_line(frame, time, true, &mut reseeds)
-                .await?
+        let from = if once_applied {
+            HeldFrom::LeftLine
         } else {
-            self.hold_closed_frame(frame, time, &mut reseeds).await?
+            HeldFrom::Arrival
         };
+        self.hold_member(frame, time, from, &mut reseeds).await?;
         self.reseed_held(reseeds).await?;
-        Ok(outcome)
+        Ok(Outcome::Applied)
     }
     async fn reseed_held(&self, scopes: BTreeSet<ResourceScope>) -> Result<(), Error> {
         for scope in scopes {
@@ -671,41 +663,19 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 match self
-                    .hold_frame_of_a_lost_line(&frame, now()?, once_applied, &mut reseeds)
+                    .hold_member(&frame, now()?, HeldFrom::LeftLine, &mut reseeds)
                     .await
                 {
-                    Ok(Outcome::Applied) => held += 1,
-                    Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_)) if !once_applied => {
+                    Ok(()) => held += 1,
+                    Err(Error::Rejected(_)) if !once_applied => {
                         self.reject(operation.hash).await?;
                     }
-                    Ok(_) => return Err(denied("cannot leave an incomplete held bundle")),
                     Err(error) => return Err(error),
                 }
             }
         }
     }
 
-    async fn dropped_with_all_of(
-        &self,
-        id: Commitment,
-        frames: &[(EncryptedFrame, RowPayload)],
-    ) -> Result<bool, Error> {
-        for (frame, _) in frames.iter().filter(|(_, payload)| !payload.is_record()) {
-            let set_aside_before_the_drop = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_held_resolved r JOIN secure_held_frames f ON f.id=r.id WHERE r.id=? AND f.hash=?",
-                        [id.to_vec(), frame.id()?.as_bytes().to_vec()],
-                    )
-                    .await?,
-            )
-            .await?;
-            if set_aside_before_the_drop.is_empty() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
     async fn stored_held(&self, id: Commitment) -> Result<Option<Stored>, Error> {
         let held = collect_rows(
             self.conn
@@ -719,12 +689,15 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("held change".into())),
         }
     }
-    pub(in crate::replica) async fn checked_before_applying(
-        &self,
-        frame: &EncryptedFrame,
-    ) -> Result<PendingWrite, Error> {
+    async fn checked_before_applying(&self, frame: &EncryptedFrame) -> Result<PendingWrite, Error> {
         if self.revoked_before_it_applied(frame).await? {
             return Ok(PendingWrite::Refused);
+        }
+        let operation = frame.operation_ref()?;
+        if self.clock_ahead(&operation.header)?.is_some()
+            && !self.applied_before(operation.hash).await?
+        {
+            return Ok(PendingWrite::Waits);
         }
         let Ok(opened) = self.open_payload(frame) else {
             return Ok(PendingWrite::Waits);
@@ -757,16 +730,31 @@ impl<A: RowApplication> Inner<A> {
             let was_valid_when_written = self.historical_frame_authority(frame).is_ok();
             return was_valid_when_written.then_some(false).ok_or(refused);
         }
-        Ok(!self.lacks_the_lost_version_of(frame).await?)
-    }
-    async fn lacks_the_lost_version_of(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
-        let header = &frame.operation_ref()?.header;
-        let line = &header.extensions;
-        Ok(self.needs_schema_to_hold(frame)?
-            || (self.frame_reach(frame)? == tips::FrameReach::Held
-                && self
-                    .lacks_migration_descriptor(line.scope.domain, line.tip)
-                    .await?))
+        let extension = &header.extensions;
+        let reach = self.frame_reach(frame)?;
+        if reach == tips::FrameReach::Held {
+            if self
+                .opening_key(extension.scope, extension.generation)
+                .is_none()
+            {
+                self.refuse_no_frames_contradiction_before_queueing(header)
+                    .await?;
+                return Ok(false);
+            }
+            return Ok(!self.needs_schema_to_hold(frame)?
+                && !self
+                    .lacks_migration_descriptor(extension.scope.domain, extension.tip)
+                    .await?);
+        }
+        if matches!(reach, tips::FrameReach::Live | tips::FrameReach::Sealed)
+            && extension.tip != self.workspace.tip
+            && self
+                .row_payload(frame)
+                .is_ok_and(|payload| payload.intent().is_some() || payload.is_record())
+        {
+            return Ok(true);
+        }
+        Err(denied("held transfer names a live or unrelated frame"))
     }
     pub(in crate::replica) async fn record_held_resolution(
         &self,
@@ -1071,22 +1059,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
             for frame in frames {
-                if !inner.can_be_set_aside_here(&frame, now()?).await? {
-                    continue;
+                if inner.can_be_set_aside_here(&frame, now()?).await? {
+                    acceptable.push(frame);
                 }
-                let late = || -> Result<bool, Error> {
-                    let operation = frame.operation_ref()?;
-                    Ok(operation.header.extensions.tip != inner.workspace.tip
-                        && inner
-                            .row_payload(&frame)
-                            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
-                };
-                match inner.frame_reach(&frame)? {
-                    tips::FrameReach::Held => {}
-                    tips::FrameReach::Live | tips::FrameReach::Sealed if late()? => {}
-                    _ => return Err(denied("held transfer names a live or unrelated frame")),
-                }
-                acceptable.push(frame);
             }
         }
         for status in self.receive_all(acceptable).await {

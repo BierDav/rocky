@@ -1,11 +1,19 @@
 use super::*;
 
 async fn seal_that_beats(lineage: &Lineage, replica: &Replica, losing: Commitment) -> SignedSeal {
+    seal_matching(lineage, replica, |id| id < losing).await
+}
+
+async fn seal_matching(
+    lineage: &Lineage,
+    replica: &Replica,
+    accepts: impl Fn(Commitment) -> bool,
+) -> SignedSeal {
     for attempt in 0..256 {
         let tip = replica.followed_tip().await;
         let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
         let seal = sign_seal(lineage, tip, frontier);
-        if seal.id().unwrap() < losing {
+        if accepts(seal.id().unwrap()) {
             return publish_seal(lineage, replica, seal).await;
         }
         insert(replica, &format!("n{attempt}"), "more").await;
@@ -661,7 +669,10 @@ async fn a_listed_checkpoint_displaced_after_its_last_page_cannot_supersede_a_fr
     let token = insert_x(&a).await;
     sync(&lineage, &a, &b, &keys[1]).await;
     sync(&lineage, &a, &c, &keys[2]).await;
-    let lost = seal(&lineage, &a).await.id().unwrap();
+    let lost = seal_matching(&lineage, &a, |id| id[0] >= 160)
+        .await
+        .id()
+        .unwrap();
     assert_eq!(
         a.compact(lineage.domain, 0).await.unwrap().compacted,
         Some(lost)
@@ -670,7 +681,10 @@ async fn a_listed_checkpoint_displaced_after_its_last_page_cannot_supersede_a_fr
         a.transaction_outcome(token).await.unwrap(),
         Some(TransactionOutcome::Applied { sealed: true })
     );
-    let first = seal_that_beats(&lineage, &b, lost).await.id().unwrap();
+    let first = seal_matching(&lineage, &b, |id| (80..160).contains(&id[0]))
+        .await
+        .id()
+        .unwrap();
     b.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(b.transaction_outcome(token).await.unwrap(), sealed_drop());
     list_checkpoints(&lineage, &b).await;

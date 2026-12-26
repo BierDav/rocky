@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const DEVICES: usize = 5;
 const ADMINS: usize = 2;
 const WRITERS: usize = 3;
-const INCLUDE_LOST_COMPACTED_SEAL_239: bool = false;
+const CHECK_COMPACTED_SEAL_RECOVERY_239: bool = false;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -372,7 +372,7 @@ impl History {
         );
         for i in 0..ADMINS {
             self.seal(i, close, false).await;
-            if INCLUDE_LOST_COMPACTED_SEAL_239 {
+            if CHECK_COMPACTED_SEAL_RECOVERY_239 {
                 self.replicas[i]
                     .compact(self.lineage.domain, 0)
                     .await
@@ -615,6 +615,12 @@ impl History {
                 let item = snapshot.1.iter().any(|row| row[0] == name);
                 let tag = snapshot.2.iter().any(|row| row[0] == name);
                 let applied = if index == 1 { tag } else { item };
+                if CHECK_COMPACTED_SEAL_RECOVERY_239 && applied {
+                    assert!(
+                        answer.is_some(),
+                        "device {i} has no answer for applied write {index}"
+                    );
+                }
                 if commit.frames.len() == 2 {
                     assert_eq!(item, tag, "device {i} split write {index}");
                 }
@@ -663,13 +669,22 @@ impl History {
 
     async fn converge(&mut self) {
         let mut graph = BTreeMap::new();
-        let mut removed = false;
+        let mut policy = RevocationSet::new();
         for i in 0..DEVICES {
             self.renew(i).await;
             self.rotate(i).await;
             self.restore(i).await;
             self.follow(i, "main").await;
-            removed |= self.replicas[i].revocations().await.has_revocations();
+            policy
+                .merge_in(
+                    &self.replicas[i].revocations().await,
+                    rocky_credentials::DatabaseContext {
+                        publisher: self.lineage.publisher().public_key(),
+                        scope: self.lineage.domain,
+                    },
+                    crate::now().unwrap(),
+                )
+                .unwrap();
             for statement in all_tip_statements(&self.replicas[i]).await {
                 graph.insert(statement.id().unwrap(), statement);
             }
@@ -677,9 +692,7 @@ impl History {
         let statements = graph.into_values().collect::<Vec<_>>();
         for i in 0..DEVICES {
             let replica = &self.replicas[i];
-            if removed {
-                replica.learn_revocations(&self.revoked).await.unwrap();
-            }
+            replica.learn_revocations(&policy).await.unwrap();
             replica.receive_tip_statements(&statements).await.unwrap();
             self.install(i).await;
         }
@@ -704,8 +717,10 @@ impl History {
                 let mut rows = Vec::new();
                 let mut held = Vec::new();
                 for (id, (frame, aside)) in &available {
-                    if removed
-                        && frame.operation_ref().unwrap().header.public_key == key(90).public_key()
+                    if policy
+                        .revoking(frame.chain().unwrap().credentials())
+                        .unwrap()
+                        .is_some()
                     {
                         continue;
                     }

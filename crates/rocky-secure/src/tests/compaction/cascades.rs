@@ -820,17 +820,17 @@ async fn a_forged_drop_list_is_refused_on_import() {
         assert!(b.begin_rebootstrap(forged).await.is_err());
         assert!(b.rebootstrap_progress(tag_scope).await.unwrap().is_none());
     }
-    b.seal_replayed_for_test(tag_scope)
-        .await
-        .expect("B's own records, made final as a seal B finalized itself would");
-    b.cover_for_test(tag_scope, &SealedOutcomes::default())
+    sync_scope(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(b.transaction_outcome(late).await.unwrap(), sealed_drop());
+    b.cover_for_test(tag_scope, &offered.statement.outcomes)
         .await
         .expect("a base stating B's own outcomes imports");
     assert!(
-        b.cover_for_test(tag_scope, &offered.statement.outcomes)
+        b.cover_for_test(tag_scope, &SealedOutcomes::default())
             .await
             .is_err(),
-        "a base that drops a tag B applied contradicts B's seal"
+        "a base that applies a tag B dropped contradicts B's seal"
     );
     assert_eq!(late, listed.transaction);
     let _ = kept;
@@ -2215,24 +2215,37 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
     let peer_key = PrivateKey::new();
     let replica = open(&lineage, &dir, "local", &local_key).await;
     follow_main(&lineage, &replica).await;
-    let local_txn = rocky_core::Commitment::from([0x11; 32]);
+    insert(&replica, "p", "parent").await;
+    let local_txn = tag(&replica, "first", "p").await;
+    tag(&replica, "second", "p").await;
+    replica
+        .set_retention_policy(
+            lineage.scope("tags"),
+            crate::RetentionPolicy {
+                copies: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seal(&lineage, &replica).await;
+    replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        scalar(
+            &replica,
+            &format!(
+                "SELECT COUNT(*) FROM secure_kept_outcomes WHERE txn=X'{}'",
+                hex(&local_txn)
+            )
+        )
+        .await,
+        1
+    );
     let peer_author = peer_key.public_key().as_bytes().to_vec();
     let cap = crate::replica::replay::KEPT_OUTCOMES;
     {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         let own = inner.config.node.public_key().as_bytes().to_vec();
-        inner
-            .conn
-            .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,1,1,NULL,1,NULL,0,NULL)",
-                crate::storage::bindings(vec![
-                    SqlValue::Blob(vec![0x11; 32]),
-                    SqlValue::Blob(local_txn.to_vec()),
-                    SqlValue::Blob(own.clone()),
-                ]),
-            )
-            .await
-            .unwrap();
         inner.conn.execute("BEGIN", ()).await.unwrap();
         for i in 0..(cap + 10) {
             let mut hash = [0u8; 32];

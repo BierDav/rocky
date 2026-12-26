@@ -74,7 +74,7 @@ async fn revoking_a_partition_preserves_a_saved_line_authors_drop_after_reopen()
     let token = transaction(frame, [1; 32], &f);
     let dropped = Some(TransactionOutcome::Dropped {
         reason: DropReason::Admission,
-        sealed: true,
+        sealed: false,
     });
     let time = crate::tests::lifetime().0 + rocky_credentials::DAY;
     let grant = Authority::owner(&f.publisher)

@@ -392,16 +392,49 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+pub(super) struct DecisionPath {
+    graph: std::sync::Weak<rocky_credentials::TipGraph>,
+    bookmark: String,
+    seals: HashSet<Commitment>,
+}
+
 impl<A: RowApplication> Inner<A> {
     fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
         let Some((domain, name)) = &self.workspace.followed else {
             return Ok(false);
         };
-        let graph = self.graph_for(*domain)?;
-        let Some(target) = graph.bookmark(name).map_err(credential)? else {
-            return Ok(false);
+        let graph = self
+            .graphs
+            .get(domain)
+            .ok_or_else(|| denied("unknown tip graph"))?;
+        let mut path = self
+            .decision_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(known) = path.as_ref()
+            && known.graph.as_ptr() == Arc::as_ptr(graph)
+            && known.bookmark == *name
+        {
+            return Ok(known.seals.contains(&seal));
+        }
+        let seals = match graph.bookmark(name).map_err(credential)? {
+            Some(target) => self.path_at(graph, target)?.ids.iter().copied().collect(),
+            None => HashSet::new(),
         };
-        Ok(self.path_at(graph, target)?.ids.contains(&seal))
+        let known = path.insert(DecisionPath {
+            graph: Arc::downgrade(graph),
+            bookmark: name.clone(),
+            seals,
+        });
+        Ok(known.seals.contains(&seal))
+    }
+
+    fn decision_stands(&self, deciding_seal: &SqlValue) -> Result<bool, Error> {
+        match deciding_seal {
+            SqlValue::Blob(seal) => self.follows_decision(checkpoint::row_of(seal)?),
+            SqlValue::Null => Ok(false),
+            _ => Err(Error::Corrupt("deciding seal".into())),
+        }
     }
 
     async fn outcome_of(
@@ -437,13 +470,7 @@ impl<A: RowApplication> Inner<A> {
                 _ => return Err(corrupt()),
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
-            let on_path = match deciding_seal {
-                SqlValue::Blob(seal) => {
-                    *sealed == 0 || self.follows_decision(checkpoint::row_of(seal)?)?
-                }
-                SqlValue::Null => true,
-                _ => return Err(corrupt()),
-            };
+            let on_path = self.decision_stands(deciding_seal)?;
             let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),

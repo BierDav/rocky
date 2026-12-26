@@ -268,6 +268,50 @@ async fn a_close_immediately_removes_the_excluded_rows_per_author_and_sequence()
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_close_is_accepted_without_the_key_of_the_rows_it_keeps() {
+    for holds_a_newer_key in [false, true] {
+        let (f, dir, a, frames, statement) = fixture().await;
+        let close = SignedSeal::sign(statement, &f.publisher).unwrap();
+        let first = KeyMaterial::new(f.public, 1, [11; 32]);
+        a.logout().await;
+        if holds_a_newer_key {
+            a.install_key(KeyMaterial::new(f.public, 2, [12; 32]))
+                .await
+                .unwrap();
+        }
+        a.receive_tip_statements(&[TipStatement::Seal(close)])
+            .await
+            .unwrap();
+        if holds_a_newer_key {
+            assert!(!a.snapshot(f.public).await.unwrap().complete);
+            a.install_key_epoch(first.clone()).await.unwrap();
+        } else {
+            a.install_key(first.clone()).await.unwrap();
+        }
+        let check = async |replica: &Replica, moment: &str| {
+            let moment = format!("{moment}, holds_a_newer_key={holds_a_newer_key}");
+            let rows = replica.snapshot(f.public).await.unwrap();
+            assert_eq!((rows.rows.len(), rows.complete), (2, true), "{moment}");
+            assert_eq!(
+                encoded(&page(replica, f.public).await.unwrap()),
+                encoded(&frames[2..]),
+                "{moment}"
+            );
+        };
+        check(&a, "key returned").await;
+        let mut config = f.config(&PrivateKey::from_bytes(&[101; 32]), f.full(), &[f.public]);
+        if holds_a_newer_key {
+            config.keys.push(KeyMaterial::new(f.public, 2, [12; 32]));
+        }
+        drop(a);
+        let a = EncryptedReplica::open(&dir.path().join("a.db"), f.app(), config)
+            .await
+            .unwrap();
+        check(&a, "reopened").await;
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn failed_later_hold_rolls_back_the_close_then_retry_and_reopen_agree() {
     let (f, dir, a, frames, statement) = fixture().await;
     let close = SignedSeal::sign(statement, &f.publisher).unwrap();

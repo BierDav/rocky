@@ -482,6 +482,23 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+struct Installing<'a, A> {
+    inner: &'a mut Inner<A>,
+    source: generation::Definition<A>,
+    projection: Option<Arc<typed::Typed>>,
+    authority: u64,
+    installed: bool,
+}
+
+impl<A> Drop for Installing<'_, A> {
+    fn drop(&mut self) {
+        if !self.installed && self.authority == self.inner.authority {
+            self.source.swap(self.inner);
+            self.inner.workspace.typed = self.projection.take();
+        }
+    }
+}
+
 async fn reinstall_switch_source<A: RowApplication>(
     inner: &mut Inner<A>,
     source: &mut generation::Definition<A>,
@@ -756,11 +773,16 @@ impl<A: RowApplication> Inner<A> {
         let mut definition = inner
             .switch_definition(tip, app, config.security, config.tables.as_ref())
             .await?;
-        let old_typed = inner.workspace.typed.clone();
-        definition.swap(inner);
-        inner.invalidate_context();
         let changes_before = inner.conn.connection().total_changes()?;
-        let staged = transaction!(inner, |inner| {
+        definition.swap(inner);
+        let mut switch = Installing {
+            projection: inner.workspace.typed.clone(),
+            authority: inner.authority,
+            source: definition,
+            inner,
+            installed: false,
+        };
+        let staged = transaction!(@without_wal_checkpoint switch.inner, |inner| {
             inner
                 .conn
                 .execute(
@@ -813,12 +835,15 @@ impl<A: RowApplication> Inner<A> {
         let in_place = match staged {
             Ok(in_place) => in_place,
             Err(error) => {
-                reinstall_switch_source(inner, &mut definition, old_typed).await?;
+                drop(switch);
+                inner.load_schemas().await?;
                 return Err(error);
             }
         };
         if in_place {
-            let changes = inner
+            switch.installed = true;
+            let changes = switch
+                .inner
                 .conn
                 .connection()
                 .total_changes()?
@@ -827,22 +852,31 @@ impl<A: RowApplication> Inner<A> {
                 i64::try_from(changes).unwrap_or(i64::MAX),
                 std::sync::atomic::Ordering::SeqCst,
             );
-        }
-        if !in_place {
-            inner.load_schemas().await?;
-            let finished = inner.finish_plan().await;
-            if !matches!(finished, Ok(Ok(()))) {
-                if inner.schema_switching().await? {
-                    reinstall_switch_source(inner, &mut definition, old_typed).await?;
-                    if matches!(finished, Ok(Err(_))) {
+        } else if config.tables.is_some() {
+            switch.inner.load_schemas().await?;
+            let failure = match switch.inner.finish_plan().await {
+                Ok(Ok(())) => None,
+                Ok(Err(broken)) => Some((broken.refuses(Rebuilding::SchemaProjection), true)),
+                Err(error) => Some((error, false)),
+            };
+            if let Some((error, withdraw)) = failure {
+                let restore = switch.inner.schema_switching().await?;
+                switch.installed = !restore;
+                drop(switch);
+                if restore {
+                    inner.load_schemas().await?;
+                    if withdraw {
                         transaction!(inner, |inner| {
                             inner.withdraw_schema_switch(scope, &name).await
                         })?;
                     }
                 }
-                finished?.map_err(|broken| broken.refuses(Rebuilding::SchemaProjection))?;
+                return Err(error);
             }
         }
+        switch.installed = true;
+        drop(switch);
+        inner.checkpoint_if_due().await;
         inner.load_schemas().await?;
         inner.load_partitions().await?;
         inner.start_events();

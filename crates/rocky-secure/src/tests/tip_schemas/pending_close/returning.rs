@@ -268,7 +268,7 @@ async fn removed_table_decisions_are_final_only_on_the_deciding_path() {
     }
 }
 
-fn winning_rival(cover: Option<AuthorMark>) -> (Lineage, SignedSeal) {
+fn ranked_rival(cover: Option<AuthorMark>, wins: bool) -> (Lineage, SignedSeal) {
     (1..=64)
         .find_map(|seed| {
             let lineage = Lineage::pinned(seed);
@@ -280,14 +280,14 @@ fn winning_rival(cover: Option<AuthorMark>) -> (Lineage, SignedSeal) {
                 continuation(&lineage)
             };
             let rival = seal_at_two(&lineage, tip, cover.into_iter().collect(), action);
-            (rival.id().unwrap() < close.id().unwrap()).then_some((lineage, rival))
+            ((rival.id().unwrap() < close.id().unwrap()) == wins).then_some((lineage, rival))
         })
-        .expect("a rival ranked above the empty close")
+        .expect("a ranked rival of the empty close")
 }
 
 #[tokio::test]
 async fn a_winning_continuation_of_the_same_tip_replays_excluded_writes() {
-    let (lineage, rival) = winning_rival(None);
+    let (lineage, rival) = ranked_rival(None, true);
     let dir = Scratch::new().await;
     let [a, b] = [83, 84].map(key);
     let writer = open(&lineage, &dir, "writer", &a).await;
@@ -373,19 +373,27 @@ async fn a_held_change_stays_listed_until_its_opening_epoch_returns() {
     let [a, b] = [83, 84].map(key);
     let writer = open(&lineage, &dir, "writer", &a).await;
     let reader = open(&lineage, &dir, "reader", &b).await;
-    let epoch = KeyMaterial::new(lineage.scope("tags"), 2, [7; 32]);
-    for device in [&writer, &reader] {
-        device.install_key_epoch(epoch.clone()).await.unwrap();
-    }
+    let epoch = KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]);
     let (txn, frame) = insert_tag(&writer).await;
     let stage = super::super::staging::candidate(&lineage, &reader).await;
     hold(&reader, &stage, vec![frame]).await;
     drop(reader);
-    let reader = lineage
-        .reopen(&dir.path().join("reader.db"), &b, 2, 2)
+    let reader = EncryptedReplica::open(
+        &dir.path().join("reader.db"),
+        lineage.app(2),
+        rotated(&lineage, &b, 2, false),
+    )
+    .await
+    .unwrap();
+    lineage
+        .follow(
+            &reader,
+            rotated(&lineage, &b, 3, false),
+            3,
+            &stage.statements,
+        )
         .await
         .unwrap();
-    migrate(&lineage, &reader, &b, &stage).await;
     assert_eq!(reader.transaction_outcome(txn).await.unwrap(), None);
     let listed = reader.held_changes().await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -398,10 +406,13 @@ async fn a_held_change_stays_listed_until_its_opening_epoch_returns() {
 #[tokio::test]
 async fn a_competing_close_covering_the_current_tip_skips_an_unknown_epoch() {
     let [a, b] = [83, 84].map(key);
-    let (lineage, rival) = winning_rival(Some(AuthorMark {
-        author: writer_of(&a),
-        sequence: 0,
-    }));
+    let (lineage, rival) = ranked_rival(
+        Some(AuthorMark {
+            author: writer_of(&a),
+            sequence: 0,
+        }),
+        true,
+    );
     let dir = Scratch::new().await;
     let writer = open(&lineage, &dir, "writer", &a).await;
     let reader = open(&lineage, &dir, "reader", &b).await;
@@ -434,4 +445,129 @@ async fn a_competing_close_covering_the_current_tip_skips_an_unknown_epoch() {
         scalar(&reader, "SELECT count(*) FROM secure_operations").await,
         0
     );
+}
+
+fn rotated(lineage: &Lineage, node: &PrivateKey, version: u32, restored: bool) -> SecureConfig {
+    let mut config = lineage.config(version, node);
+    config.manifest = lineage.config(2, node).manifest;
+    let tags = lineage.scope("tags");
+    if !restored {
+        config.keys.retain(|key| key.scope != tags);
+    }
+    config.keys.push(KeyMaterial::new(tags, 2, [7; 32]));
+    config
+}
+
+#[tokio::test]
+async fn shuffled_held_logs_converge_across_restarts_expiry_and_a_competing_seal() {
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    #[derive(Debug, Clone, Copy)]
+    enum Event {
+        Expire,
+        Restore,
+        Restart,
+        Rival,
+        Migrate,
+    }
+    let (lineage, rival) = ranked_rival(None, false);
+    let dir = Scratch::new().await;
+    let [a, b] = [83, 84].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let issuer = open(&lineage, &dir, "issuer", &b).await;
+    let expires = expires_soon(&lineage, &writer, &a).await;
+    let (txn, mut frames) = logged_pair(&lineage, (&writer, &a), (&issuer, &b)).await;
+    let stage = super::super::staging::candidate(&lineage, &issuer).await;
+    let rival = TipStatement::Seal(rival);
+    let mut rng = StdRng::seed_from_u64(239);
+    let mut reference = None;
+    let mut final_seal: Option<Vec<TipStatement>> = None;
+    for seed in 0..24 {
+        crate::CLOCK_SKEW.with(|skew| skew.set(0));
+        let node = key(100 + seed);
+        let name = format!("reader{seed}");
+        let path = dir.path().join(format!("{name}.db"));
+        let reader = open(&lineage, &dir, &name, &node).await;
+        frames.shuffle(&mut rng);
+        hold(&reader, &stage, frames.clone()).await;
+        assert!(crate::now().unwrap() < expires);
+        assert_eq!(reader.held_changes().await.unwrap()[0].intents.len(), 2);
+        drop(reader);
+        let mut version = 2;
+        let mut restored = false;
+        let reopen = |version, restored| {
+            EncryptedReplica::open(
+                &path,
+                lineage.app(version),
+                rotated(&lineage, &node, version, restored),
+            )
+        };
+        let mut reader = reopen(version, restored).await.unwrap();
+        let mut order = [
+            Event::Expire,
+            Event::Restore,
+            Event::Restart,
+            Event::Rival,
+            Event::Migrate,
+        ];
+        order.shuffle(&mut rng);
+        for event in order {
+            match event {
+                Event::Expire => crate::CLOCK_SKEW.with(|skew| skew.set(7200)),
+                Event::Restore => {
+                    reader
+                        .install_key_epoch(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+                        .await
+                        .unwrap();
+                    restored = true;
+                }
+                Event::Restart => {
+                    drop(reader);
+                    reader = reopen(version, restored).await.unwrap();
+                }
+                Event::Rival => {
+                    reader
+                        .receive_tip_statements(std::slice::from_ref(&rival))
+                        .await
+                        .unwrap();
+                }
+                Event::Migrate => {
+                    version = 3;
+                    lineage
+                        .follow(
+                            &reader,
+                            rotated(&lineage, &node, version, restored),
+                            version,
+                            &stage.statements,
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(reader.followed_tip().await, stage.target, "{order:?}");
+        if let Some(statements) = &final_seal {
+            reader.receive_tip_statements(statements).await.unwrap();
+        } else {
+            seal(&lineage, &reader).await;
+            final_seal = Some(crate::tests::all_tip_statements(&reader).await);
+        }
+        finalizes_without_waiting(&lineage, &reader).await;
+        drop(reader);
+        let reader = reopen(version, restored).await.unwrap();
+        assert!(reader.held_changes().await.unwrap().is_empty(), "{order:?}");
+        let rows=crate::tests::generations::select(&reader,"SELECT items.id,items.key,title,note,rank,tags.id,tags.key,label FROM items CROSS JOIN tags").await;
+        let answer = reader.transaction_outcome(txn).await.unwrap();
+        assert_eq!(rows.len(), 1, "{order:?}");
+        assert_eq!(
+            answer,
+            Some(TransactionOutcome::Applied { sealed: true }),
+            "{order:?}"
+        );
+        let state = (rows, answer);
+        assert_eq!(
+            reference.get_or_insert_with(|| state.clone()),
+            &state,
+            "{order:?}"
+        );
+    }
 }

@@ -1212,6 +1212,70 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn rebuilding_from_a_base_preserves_the_outcome_between_pruning_and_retirement() {
+    let lineage = Lineage::pinned(131);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[132; 32]);
+    let replica = open(&lineage, &dir, "writer", &key).await;
+    follow_main(&lineage, &replica).await;
+    let scope = lineage.scope("items");
+    replica
+        .set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let written = identity_insert(
+        &session(&replica).await,
+        "INSERT INTO items(key,title) VALUES('first','kept')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let token = replica.transaction_of(written.handle);
+    let applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
+    seal(&lineage, &replica).await;
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.pruned, 1);
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        1
+    );
+    assert_eq!(replica.transaction_outcome(token).await.unwrap(), applied);
+    replica.mark_rederive_for_test(scope).await.unwrap();
+    replica.rederive().await.unwrap();
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed_rederive").await,
+        0
+    );
+    assert_eq!(replica.transaction_outcome(token).await.unwrap(), applied);
+    assert_eq!(
+        titles(&replica).await,
+        vec![vec![text("first"), text("kept")]]
+    );
+    insert(&replica, "second", "later").await;
+    seal(&lineage, &replica).await;
+    replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        1
+    );
+    drop(replica);
+    let reopened = lineage
+        .reopen(&dir.path().join("writer.db"), &key, 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(reopened.transaction_outcome(token).await.unwrap(), applied);
+    reopened.audit(scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn pruning_drains_a_replayed_backlog_larger_than_a_step_on_an_idle_scope() {
     let lineage = Lineage::pinned(134);
     let dir = Scratch::new().await;
@@ -1344,7 +1408,16 @@ mod incremental;
 
 #[tokio::test]
 async fn losing_access_after_sealing_an_unacknowledged_write_preserves_the_decision() {
-    let lineage = Lineage::new();
+    access_loss(false).await;
+}
+
+#[tokio::test]
+async fn losing_access_before_learning_the_seal_leaves_the_drop_open() {
+    access_loss(true).await;
+}
+
+async fn access_loss(before_learning_seal: bool) {
+    let lineage = Lineage::pinned(170);
     let dir = Scratch::new().await;
     let [a, b] = [PrivateKey::new(), PrivateKey::new()];
     let writer = open(&lineage, &dir, "writer", &a).await;
@@ -1366,6 +1439,29 @@ async fn losing_access_after_sealing_an_unacknowledged_write_preserves_the_decis
         reader.receive(frame).await.unwrap();
     }
     seal(&lineage, &reader).await;
+    if before_learning_seal {
+        reader.finalize_path(lineage.domain).await.unwrap();
+        writer
+            .renew_credentials(lineage.credentials_over(&a, &["items"]))
+            .await
+            .unwrap();
+        writer
+            .receive_tip_statements(&all_tip_statements(&reader).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.transaction_outcome(txn).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+        );
+        assert_eq!(
+            writer.transaction_outcome(txn).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Dropped {
+                reason: rocky_core::replay::DropReason::Admission,
+                sealed: false
+            })
+        );
+        return;
+    }
     writer
         .receive_tip_statements(&all_tip_statements(&reader).await)
         .await
@@ -1396,4 +1492,38 @@ async fn losing_access_after_sealing_an_unacknowledged_write_preserves_the_decis
         assert_eq!(replica.transaction_outcome(txn).await.unwrap(), applied);
         assert!(replica.schema_drops().await.unwrap().is_empty());
     }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn sealed_outcome_lookups_share_a_single_bookmark_walk() {
+    use rocky_credentials::testing::bookmark_walks_on_this_thread;
+    let lineage = Lineage::pinned(171);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[172; 32]);
+    let replica = open(&lineage, &dir, "writer", &key).await;
+    follow_main(&lineage, &replica).await;
+    let mut tokens = Vec::new();
+    for index in 0..8 {
+        let written = identity_insert(
+            &session(&replica).await,
+            "INSERT INTO items(key,title) VALUES(?,'sealed')",
+            vec![text(&index.to_string())],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        tokens.push(replica.transaction_of(written.handle));
+        seal(&lineage, &replica).await;
+        replica.finalize_path(lineage.domain).await.unwrap();
+    }
+    let before = bookmark_walks_on_this_thread();
+    for token in &tokens {
+        assert_eq!(
+            replica.transaction_outcome(*token).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+        );
+    }
+    let walks = bookmark_walks_on_this_thread() - before;
+    assert!(walks <= 1, "{walks} walks for the same bookmark");
 }

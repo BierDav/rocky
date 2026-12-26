@@ -1460,6 +1460,8 @@ impl TipGraph {
         Ok(self.bookmark_walk(name)?.2)
     }
     fn bookmark_walk(&self, name: &str) -> Result<BookmarkWalk<'_>, Error> {
+        #[cfg(feature = "test-support")]
+        crate::testing::BOOKMARK_WALKS.with(|count| count.set(count.get() + 1));
         let mut cursor = None;
         let mut losers = Vec::new();
         let mut path = Vec::new();

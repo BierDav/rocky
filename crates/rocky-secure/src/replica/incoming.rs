@@ -536,6 +536,13 @@ impl<A: RowApplication> Inner<A> {
             self.hold_ahead(id, None);
             return Ok(false);
         }
+        let touched = self
+            .workspace
+            .queries
+            .touched
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .clone();
         self.conn.execute("SAVEPOINT quarantine", ()).await?;
         let outcome = Box::pin(self.apply_frame(frame, time)).await;
         let ahead = match &outcome {
@@ -550,6 +557,12 @@ impl<A: RowApplication> Inner<A> {
         };
         if failure.is_some() || outcome.is_err() {
             self.conn.execute("ROLLBACK TO quarantine", ()).await?;
+            *self
+                .workspace
+                .queries
+                .touched
+                .lock()
+                .map_err(|_| Error::Closed)? = touched;
             self.invalidate_context();
         }
         self.conn.execute("RELEASE quarantine", ()).await?;
@@ -601,7 +614,18 @@ impl<A: RowApplication> Inner<A> {
                 _ => {}
             }
             #[cfg(test)]
+            if DEFER_FRAME
+                .try_with(|hash| *hash == operation.hash)
+                .unwrap_or(false)
+            {
+                return Ok(Outcome::Waiting(WaitReason::Dependencies));
+            }
+            #[cfg(test)]
             if self.poisoned.contains(&operation.hash) {
+                self.touch_dropped(
+                    *operation.hash.as_bytes(),
+                    rocky_core::replay::DropReason::Admission,
+                );
                 return Err(Error::Corrupt("poisoned frame".into()));
             }
             let reach = self.frame_reach(frame)?;
@@ -633,7 +657,7 @@ impl<A: RowApplication> Inner<A> {
                     self.reject(operation.hash).await?;
                     return Ok(Outcome::Rejected(error.to_string()));
                 }
-                if let Some(stamp) = self.clock_ahead(&operation.header)? {
+                if !once_applied && let Some(stamp) = self.clock_ahead(&operation.header)? {
                     return Ok(Outcome::Ahead(stamp));
                 }
                 return self.hold_closed_one(frame, time, once_applied).await;

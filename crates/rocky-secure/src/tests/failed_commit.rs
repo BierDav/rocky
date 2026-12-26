@@ -84,3 +84,37 @@ async fn a_failed_sql_commit_changes_nothing_and_the_same_handle_retries_once() 
     );
     reopened.audit(lineage.scope("items")).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn quarantining_a_frame_rolls_back_its_drop_and_preserves_other_notifications() {
+    let lineage = Lineage::pinned(202);
+    let dir = Scratch::new().await;
+    let receiver = open(&lineage, &dir, "receiver", &PrivateKey::new()).await;
+    let mut frames = Vec::new();
+    for name in ["accepted", "quarantined"] {
+        let source = open(&lineage, &dir, name, &PrivateKey::new()).await;
+        let sql = session(&source).await;
+        begin_two(&sql).await;
+        let committed = sql.commit([202; 32]).await.unwrap().committed.unwrap();
+        assert_eq!(committed.frames.len(), 1);
+        frames.extend(committed.frames);
+    }
+    let failing = frames[1].id().unwrap();
+    receiver
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .poisoned
+        .insert(failing);
+    let mut observer = receiver.observe_tables(None).unwrap();
+    for received in receiver.receive_all(frames).await {
+        received.unwrap();
+    }
+    assert_eq!(
+        super::compaction::scalar(&receiver, "SELECT COUNT(*) FROM secure_quarantine").await,
+        1
+    );
+    let change = observer.try_next().unwrap().unwrap();
+    assert!(change.tables.contains("items"));
+    assert!(change.dropped.is_empty(), "{change:?}");
+}

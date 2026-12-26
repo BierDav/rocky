@@ -5,7 +5,7 @@ use crate::{
     sql::{SqlError, Unavailable},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Touched {
     tables: BTreeSet<String>,
     causes: BTreeSet<Cause>,

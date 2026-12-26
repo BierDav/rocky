@@ -429,46 +429,7 @@ async fn a_removal_before_the_switch_cannot_reject_a_half_applied_before_a_resta
     checkpoint_before_removal(true, true).await;
 }
 async fn checkpoint_before_removal(before_switch: bool, restart: bool) {
-    let mut line = LostTable::opened_unread(READS, "items").await;
-    line.learn_the_tips(LOSES, READS).await;
-    line.follow(READS).await;
-    line.write(LOSES, ONLY_THE_ADDED_TABLE).await;
-    line.publish(LOSES, ADDS_TAGS).await;
-    line.learn_the_tips(LOSES, READS).await;
-    line.follow(READS).await;
-    line.pull(LOSES, READS, &["tags"]).await;
-    let compacted = line.devices[LOSES].compact(line.lineage.domain, 0).await;
-    assert!(compacted.unwrap().compacted.is_some());
-
-    let never_arrives = [("never arrives", BOTH_TABLES[0].1)];
-    line.write(LOSES, &never_arrives).await;
-    let mut waits = line.write(LOSES, BOTH_TABLES).await;
-    line.pull(LOSES, READS, &["tags"]).await;
-    let reads = &line.devices[READS];
-    assert_eq!(scalar(reads, "SELECT COUNT(*) FROM tags").await, 2);
-    line.unread = None;
-    let [items, tags] = ["items", "tags"].map(|table| line.lineage.scope(table));
-    let mut keys = line.config(READS, ADDS_TAGS).keys;
-    keys.retain(|key| key.scope == items);
-    for key in keys {
-        line.devices[READS].install_key(key).await.unwrap();
-    }
-    let reads = &line.devices[READS];
-    waits.retain(|frame| frame.scope().unwrap() == items);
-    for received in reads.receive_all(waits).await {
-        assert_eq!(received.unwrap(), crate::ReceiveStatus::PendingDependencies);
-    }
-    let put_back = "SELECT COUNT(*) FROM secure_applied_before";
-    assert_eq!(scalar(reads, put_back).await, 0);
-    let credentials = line.lineage.credentials(ADDS_TAGS, &line.keys[READS]);
-    let (loses, key) = (&line.devices[LOSES], &line.keys[READS]);
-    import_checkpoint_with(credentials, loses, reads, key, tags).await;
-    assert!(scalar(reads, put_back).await > 0);
-
-    if restart {
-        line.reopen(READS).await;
-        assert!(scalar(&line.devices[READS], put_back).await > 0);
-    }
+    let line = applied_half_returned_to_pending(PendingOrder::Either, restart).await;
     line.learn_the_tips(WINS, READS).await;
     if before_switch {
         let reads = &line.devices[READS];
@@ -576,4 +537,165 @@ async fn a_held_sql_write_learns_the_table_name_when_its_schema_arrives() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, before[0].id);
     assert_eq!(after[0].intents[0].table, "tags");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PendingOrder {
+    AppliedFirst,
+    UnappliedFirst,
+    Missing,
+    Either,
+}
+
+async fn applied_half_returned_to_pending(order: PendingOrder, restart: bool) -> LostTable {
+    let mut line = LostTable::opened_unread(READS, "items").await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    line.write(LOSES, ONLY_THE_ADDED_TABLE).await;
+    if order == PendingOrder::UnappliedFirst {
+        line.write(LOSES, &[("earlier tag", BOTH_TABLES[1].1)])
+            .await;
+    }
+    line.publish(LOSES, ADDS_TAGS).await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    line.pull(LOSES, READS, &["tags"]).await;
+    let compacted = line.devices[LOSES].compact(line.lineage.domain, 0).await;
+    assert!(compacted.unwrap().compacted.is_some());
+
+    let never_arrives = [("never arrives", BOTH_TABLES[0].1)];
+    line.write(LOSES, &never_arrives).await;
+    if order == PendingOrder::AppliedFirst {
+        line.write(LOSES, &[("another gap", BOTH_TABLES[0].1)])
+            .await;
+    }
+    let mut waits = line.write(LOSES, BOTH_TABLES).await;
+    line.pull(LOSES, READS, &["tags"]).await;
+    let reads = &line.devices[READS];
+    let tags_before = scalar(reads, "SELECT COUNT(*) FROM tags").await;
+    assert_eq!(
+        tags_before,
+        2 + i64::from(order == PendingOrder::UnappliedFirst)
+    );
+    line.unread = None;
+    let [items, tags] = ["items", "tags"].map(|table| line.lineage.scope(table));
+    let mut keys = line.config(READS, ADDS_TAGS).keys;
+    keys.retain(|key| key.scope == items);
+    for key in keys {
+        line.devices[READS].install_key(key).await.unwrap();
+    }
+    let reads = &line.devices[READS];
+    let tag = waits
+        .iter()
+        .find(|frame| frame.scope().unwrap() == tags)
+        .unwrap();
+    let applied = tag.id().unwrap();
+    let tag_sequence = tag.operation_ref().unwrap().header.seq_num;
+    waits.retain(|frame| frame.scope().unwrap() == items);
+    let item_sequence = waits[0].operation_ref().unwrap().header.seq_num;
+    match order {
+        PendingOrder::AppliedFirst => assert!(tag_sequence < item_sequence),
+        PendingOrder::UnappliedFirst => assert!(item_sequence < tag_sequence),
+        PendingOrder::Missing => waits.clear(),
+        PendingOrder::Either => {}
+    }
+    for received in reads.receive_all(waits).await {
+        assert_eq!(received.unwrap(), crate::ReceiveStatus::PendingDependencies);
+    }
+    let put_back = "SELECT COUNT(*) FROM secure_applied_before";
+    assert_eq!(scalar(reads, put_back).await, 0);
+    let credentials = line.lineage.credentials(ADDS_TAGS, &line.keys[READS]);
+    let (loses, key) = (&line.devices[LOSES], &line.keys[READS]);
+    let import = import_checkpoint_with(credentials, loses, reads, key, tags);
+    crate::replica::DEFER_FRAME.scope(applied, import).await;
+    assert!(scalar(reads, put_back).await > 0);
+    if restart {
+        crate::replica::DEFER_FRAME
+            .scope(applied, line.reopen(READS))
+            .await;
+    }
+    let reads = &line.devices[READS];
+    let marked = format!(
+        "SELECT COUNT(*) FROM secure_applied_before WHERE hash=x'{}'",
+        applied.to_hex()
+    );
+    assert_eq!(scalar(reads, &marked).await, 1);
+    line
+}
+
+#[tokio::test]
+async fn an_applied_half_survives_removal_before_the_graph_in_either_pending_order() {
+    for order in [PendingOrder::AppliedFirst, PendingOrder::UnappliedFirst] {
+        for restart in [false, true] {
+            let line = applied_half_returned_to_pending(order, restart).await;
+            let reads = &line.devices[READS];
+            assert!(reads.pending_schema().await.unwrap().is_none());
+            reads
+                .learn_revocations(&line.loses_was_removed())
+                .await
+                .unwrap();
+            let query = "SELECT COUNT(*) FROM tags WHERE key='both tags'";
+            assert_eq!(
+                scalar(reads, query).await,
+                1,
+                "{order:?}, restart={restart}"
+            );
+            assert_eq!(
+                scalar(reads, "SELECT COUNT(*) FROM secure_applied_before").await,
+                0
+            );
+            line.learn_the_tips(WINS, READS).await;
+            line.try_follow(READS, |version| SecureConfig {
+                revocations: line.loses_was_removed(),
+                ..line.config(READS, version)
+            })
+            .await
+            .unwrap();
+            line.assert_holds_one_change_to(READS, &["tags"]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_applied_half_replays_while_its_sibling_is_missing_or_waiting() {
+    for order in [PendingOrder::Missing, PendingOrder::Either] {
+        let line = applied_half_returned_to_pending(order, false).await;
+        let reads = &line.devices[READS];
+        reads.settle().await.unwrap();
+        let query = "SELECT COUNT(*) FROM tags WHERE key='both tags'";
+        assert_eq!(scalar(reads, query).await, 1, "{order:?}");
+        assert_eq!(
+            scalar(reads, "SELECT COUNT(*) FROM secure_applied_before").await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn leaving_a_line_and_refreshing_wait_for_a_future_clock() {
+    let line = LostTable::opened_at(ADDS_TAGS, None).await;
+    line.learn_the_tips(LOSES, READS).await;
+    line.follow(READS).await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let frames = line.write(LOSES, ONLY_THE_ADDED_TABLE).await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    let reads = &line.devices[READS];
+    let [frame] = frames.as_slice() else {
+        panic!("one tag");
+    };
+    assert_eq!(
+        reads.receive(frame.clone()).await.unwrap(),
+        crate::ReceiveStatus::PendingDependencies
+    );
+    line.learn_the_tips(WINS, READS).await;
+    line.follow(READS).await;
+    let pending = "SELECT COUNT(*) FROM secure_operations WHERE status='pending'";
+    assert_eq!(scalar(reads, pending).await, 1);
+    assert!(line.held(READS).await.is_empty());
+    assert_eq!(scalar(reads, pending).await, 1);
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    reads.settle().await.unwrap();
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    line.assert_holds_one_change_to(READS, &["tags"]).await;
+    assert_eq!(scalar(reads, pending).await, 0);
 }

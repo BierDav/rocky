@@ -332,7 +332,7 @@ impl<A: RowApplication> Inner<A> {
                             },
                         )
                         .await?;
-                    self.record_replayed(&frame, recorded, None, &undo, None)
+                    self.record_replayed(&frame, recorded, None, &undo, None, None)
                         .await?;
                     replayed.push(authored.len());
                     authored.push(frame);
@@ -601,7 +601,13 @@ impl<A: RowApplication> Inner<A> {
         }
         let bundle_point = self.savepoint("bundle").await?;
         let result = async {
-            Box::pin(self.replay_members(&members, membership, time)).await?;
+            Box::pin(self.replay_members(
+                &members,
+                membership,
+                time,
+                once_applied.then_some(trigger.hash),
+            ))
+            .await?;
             #[cfg(test)]
             if WAIT_AFTER_REPLAY.with(|waiting| waiting.get() == Some(membership.transaction)) {
                 self.touch_dropped(
@@ -663,6 +669,7 @@ impl<A: RowApplication> Inner<A> {
         members: &[BundleMember],
         membership: &Membership,
         time: u64,
+        returning: Option<Hash>,
     ) -> Result<(), Error> {
         let mut intents = Vec::new();
         for (frame, payload, grants) in members {
@@ -678,7 +685,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         let transaction = (membership.transaction, membership.members.len() as u16);
-        Box::pin(self.replay_arrival(transaction, &intents, time)).await?;
+        Box::pin(self.replay_arrival(transaction, &intents, time, returning)).await?;
         for (frame, payload, _) in members
             .iter()
             .filter(|(_, payload, _)| payload.intent().is_some())

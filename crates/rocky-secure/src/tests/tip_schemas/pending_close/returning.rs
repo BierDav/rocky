@@ -118,6 +118,7 @@ async fn credentials_valid_on_arrival_can_expire_before_migration() {
     migrate(&lineage, &early, &b, &stage).await;
     crate::CLOCK_SKEW.with(|skew| skew.set(7200));
     assert!(crate::now().unwrap() > expires);
+    assert_eq!(late.receive(frame).await.unwrap(), ReceiveStatus::Duplicate);
     migrate(&lineage, &late, &c, &stage).await;
     for reader in [&early, &late] {
         assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
@@ -147,6 +148,11 @@ fn continuation(lineage: &Lineage) -> SealAction {
 
 #[tokio::test]
 async fn checkpoint_then_hold_preserves_an_applied_half_without_its_sibling() {
+    checkpoint_an_applied_half(false).await;
+    checkpoint_an_applied_half(true).await;
+}
+
+async fn checkpoint_an_applied_half(already_held: bool) {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [a, b, c] = [83, 84, 85].map(key);
@@ -199,9 +205,13 @@ async fn checkpoint_then_hold_preserves_an_applied_half_without_its_sibling() {
         .receive_tip_statements(&stage.statements[..1])
         .await
         .unwrap();
+    if already_held {
+        assert_eq!(reader.held_changes().await.unwrap().len(), 1);
+    }
     compaction::import_checkpoint_with(lineage.credentials(2, &c), &issuer, &reader, &c, tags)
         .await;
     assert_eq!(scalar(&reader, count).await, 0);
+    assert_eq!(scalar(&reader, "SELECT count(*) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE o.status='held'").await,0);
     assert_eq!(reader.held_changes().await.unwrap().len(), 1);
     reader
         .install_key(KeyMaterial::new(items, 1, [40; 32]))
@@ -548,7 +558,11 @@ async fn shuffled_held_logs_converge_across_restarts_expiry_and_a_competing_seal
         if let Some(statements) = &final_seal {
             reader.receive_tip_statements(statements).await.unwrap();
         } else {
-            seal(&lineage, &reader).await;
+            let mut frontier = reader.seal_frontier(lineage.domain, false).await.unwrap();
+            frontier.retain(|mark| mark.author == writer_of(&a));
+            assert_eq!(frontier.len(), 1);
+            let decision = sign_seal(&lineage, stage.target, frontier);
+            publish_seal(&lineage, &reader, decision).await;
             final_seal = Some(crate::tests::all_tip_statements(&reader).await);
         }
         finalizes_without_waiting(&lineage, &reader).await;
@@ -570,4 +584,40 @@ async fn shuffled_held_logs_converge_across_restarts_expiry_and_a_competing_seal
             "{order:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_cached_empty_listing_retries_a_new_clock_wait_after_its_deadline() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let [a, b] = [83, 84].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    let (_, first) = insert_tag(&writer).await;
+    reader.receive(first).await.unwrap();
+    let stage = super::super::staging::candidate(&lineage, &reader).await;
+    reader
+        .receive_tip_statements(&stage.statements[..1])
+        .await
+        .unwrap();
+    assert!(reader.held_changes().await.unwrap().is_empty());
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let late = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('late','t')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    assert_eq!(
+        reader.receive(only(late.frames)).await.unwrap(),
+        ReceiveStatus::PendingDependencies
+    );
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let listed = reader.held_changes().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, writer.transaction_of(late.handle));
 }

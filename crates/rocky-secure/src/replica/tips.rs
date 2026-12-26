@@ -266,7 +266,13 @@ impl<A: RowApplication> Inner<A> {
                 None => graph.schema_any(tip).is_ok(),
             }
         {
-            return Ok(FrameReach::Held);
+            return Ok(
+                if self.refresh_visible(graph, scope, tip, author, sequence, &mut context)? {
+                    FrameReach::Live
+                } else {
+                    FrameReach::Held
+                },
+            );
         }
         if !self.refresh_visible(graph, scope, tip, author, sequence, &mut context)?
             && match context.as_mut() {

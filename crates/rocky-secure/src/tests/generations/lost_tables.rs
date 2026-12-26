@@ -732,7 +732,9 @@ async fn a_restored_key_completes_the_reopened_listing_after_a_late_sibling() {
         .await
         .unwrap();
     line.assert_holds_one_change_to(READS, &["tags"]).await;
+    let authority = line.devices[READS].observe_authority().await;
     line.devices[READS].install_key(missing).await.unwrap();
+    assert!(authority.has_changed().unwrap());
     line.assert_holds_one_change_to(READS, &["items", "tags"])
         .await;
     line.reopen(READS).await;

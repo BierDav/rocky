@@ -644,20 +644,22 @@ impl<A: RowApplication> Inner<A> {
             let Some(key) = self.opening_key(extension.scope, extension.generation) else {
                 return Ok(Outcome::Waiting(WaitReason::OpeningKey));
             };
+            if self.revoked_before_it_applied(frame).await? {
+                self.reject(operation.hash).await?;
+                return Ok(Outcome::Rejected("the frame's author is revoked".into()));
+            }
+            if let Some(stamp) = self.clock_ahead(&operation.header)?
+                && !self.applied_before(operation.hash).await?
+            {
+                return Ok(Outcome::Ahead(stamp));
+            }
             if reach == tips::FrameReach::Held {
                 let once_applied = self.applied_before(operation.hash).await?;
                 if !once_applied && let Err(error) = self.admitted_frame_authority(frame) {
                     self.reject(operation.hash).await?;
                     return Ok(Outcome::Rejected(error.to_string()));
                 }
-                if !once_applied && let Some(stamp) = self.clock_ahead(&operation.header)? {
-                    return Ok(Outcome::Ahead(stamp));
-                }
                 return self.hold_closed_one(frame, time, once_applied).await;
-            }
-            if self.revoked_before_it_applied(frame).await? {
-                self.reject(operation.hash).await?;
-                return Ok(Outcome::Rejected("the frame's author is revoked".into()));
             }
             if !self
                 .own_chain_ready(&operation.header, &BTreeSet::new())
@@ -713,9 +715,6 @@ impl<A: RowApplication> Inner<A> {
                 && let Some(membership) = payload.membership()
             {
                 return Box::pin(self.apply_bundle(operation, membership, time)).await;
-            }
-            if let Some(stamp) = self.clock_ahead(&operation.header)? {
-                return Ok(Outcome::Ahead(stamp));
             }
             let pending_point = self.savepoint("pending").await?;
             let materialized = match &payload {

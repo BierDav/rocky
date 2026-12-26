@@ -63,7 +63,8 @@ async fn following_a_branch_replays_initially_held_history_in_causal_order() {
     );
     assert_eq!(
         scalar(&target, "SELECT max(sequence) FROM secure_logs").await,
-        0
+        2,
+        "ordinary intake advances the log through both inherited operations"
     );
     assert_eq!(target.frontier(f.public).await.unwrap().logs[0].applied, 3);
     target

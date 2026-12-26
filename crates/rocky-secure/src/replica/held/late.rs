@@ -64,6 +64,7 @@ impl TokenSource {
 impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn resume_visible_held(&mut self) -> Result<(), Error> {
         let mut returning = Vec::new();
+        let mut paths = BTreeMap::new();
         let mut candidates = self
             .conn
             .query(
@@ -74,20 +75,24 @@ impl<A: RowApplication> Inner<A> {
         while let Some(row) = candidates.next().await? {
             let header: Header<Extensions> = decode(&row.get::<Vec<u8>>(1)?)?;
             let e = &header.extensions;
-            if let Some(graph) = self.graphs.get(&e.scope.domain)
-                && self.visible_frame(
-                    graph,
-                    e.tip,
-                    e.author(&header.public_key)
-                        .ok_or_else(|| denied("node author missing"))?,
-                    e.author_sequence,
-                    self.workspace.tip,
-                )?
-            {
+            let Some(graph) = self.graphs.get(&e.scope.domain) else {
+                continue;
+            };
+            let paths = match paths.entry(e.scope.domain) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Self::target_frame_paths(graph, self.workspace.tip)?)
+                }
+            };
+            let author = e
+                .author(&header.public_key)
+                .ok_or_else(|| denied("node author missing"))?;
+            if paths.path::<A>(e.tip)?.admits(author, e.author_sequence)? {
                 returning.push(row.get::<Vec<u8>>(0)?);
             }
         }
         drop(candidates);
+        drop(paths);
         if returning.is_empty() {
             return Ok(());
         }

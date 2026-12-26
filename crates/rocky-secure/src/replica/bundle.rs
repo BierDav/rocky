@@ -574,21 +574,21 @@ impl<A: RowApplication> Inner<A> {
                 return self.reject_members(&hashes, &error.to_string()).await;
             }
         }
+        if !once_applied {
+            let mut ahead = None;
+            for (_, frame) in &pending {
+                ahead = ahead.max(self.clock_ahead(&frame.operation_ref()?.header)?);
+            }
+            if let Some(stamp) = ahead {
+                return Ok(Outcome::Ahead(stamp));
+            }
+        }
         let mut members = Vec::with_capacity(pending.len());
         for (index, frame) in &pending {
             match self.open_member(frame, *index, membership, &hashes).await {
                 Ok(Ok(member)) => members.push(member),
                 Ok(Err(reason)) => return Ok(Outcome::Waiting(reason)),
                 Err(error) => return self.reject_members(&hashes, &error.to_string()).await,
-            }
-        }
-        if !once_applied {
-            let mut ahead = None;
-            for (frame, ..) in &members {
-                ahead = ahead.max(self.clock_ahead(&frame.operation_ref()?.header)?);
-            }
-            if let Some(stamp) = ahead {
-                return Ok(Outcome::Ahead(stamp));
             }
         }
         if members

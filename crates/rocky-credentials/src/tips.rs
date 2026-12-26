@@ -1462,19 +1462,24 @@ impl TipGraph {
     fn bookmark_walk(&self, name: &str) -> Result<BookmarkWalk<'_>, Error> {
         #[cfg(feature = "test-support")]
         crate::testing::BOOKMARK_WALKS.with(|count| count.set(count.get() + 1));
+        let mut by_start = std::collections::HashMap::<_, Vec<_>>::new();
+        for movement in &self.moves {
+            #[cfg(feature = "test-support")]
+            crate::testing::BOOKMARK_MOVES.with(|count| count.set(count.get() + 1));
+            if movement.statement.scope == self.scope && movement.statement.name == name {
+                by_start
+                    .entry(movement.statement.from)
+                    .or_default()
+                    .push(movement);
+            }
+        }
         let mut cursor = None;
         let mut losers = Vec::new();
         let mut path = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
+        let mut visited = std::collections::HashSet::new();
         while visited.insert(cursor) {
             let mut candidates = Vec::new();
-            for movement in self.moves.iter().filter(|movement| {
-                #[cfg(feature = "test-support")]
-                crate::testing::BOOKMARK_MOVES.with(|count| count.set(count.get() + 1));
-                movement.statement.scope == self.scope
-                    && movement.statement.name == name
-                    && movement.statement.from == cursor
-            }) {
+            for movement in by_start.remove(&cursor).into_iter().flatten() {
                 let id = movement.id()?;
                 if self.revoked.contains(&id) {
                     continue;

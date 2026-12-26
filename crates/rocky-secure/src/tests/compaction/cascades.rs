@@ -1089,6 +1089,10 @@ async fn a_tip_switch_whose_replay_orphans_a_child_is_refused_and_changes_nothin
         replica.follow_bookmark(lineage.domain, "dev").await,
         "switching tips would replay rows",
     );
+    assert_eq!(
+        replica.followed_bookmark().await,
+        Some((lineage.domain, "main".into()))
+    );
     assert_eq!(visible(&replica).await, before);
 }
 

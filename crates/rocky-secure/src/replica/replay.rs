@@ -465,7 +465,6 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<(TransactionOutcome, Option<String>)>, Error> {
         let corrupt = || Error::Corrupt("replayed outcome".into());
         let mut decided: Option<(u8, Option<TransactionOutcome>, Option<String>)> = None;
-        let mut displaced = false;
         for row in collect_rows(
             self.conn
                 .query(OUTCOME_MEMBERS, [transaction.to_vec()])
@@ -494,7 +493,6 @@ impl<A: RowApplication> Inner<A> {
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
             let on_path = self.decision_stands(deciding_seal)?;
-            displaced |= !on_path && (*sealed != 0 || *based != 0);
             let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),
@@ -512,8 +510,7 @@ impl<A: RowApplication> Inner<A> {
         let Some((rank, outcome, violated)) = decided else {
             return self.checkpoint_listed_drop(transaction).await;
         };
-        if displaced
-            && rank > 1
+        if rank > 1
             && let Some(listed @ (TransactionOutcome::Dropped { sealed: true, .. }, _)) =
                 self.checkpoint_listed_drop(transaction).await?
         {

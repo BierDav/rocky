@@ -1,5 +1,7 @@
 use super::*;
 
+mod cuts;
+
 async fn seal_that_beats(lineage: &Lineage, replica: &Replica, losing: Commitment) -> SignedSeal {
     seal_matching(lineage, replica, |id| id < losing).await
 }
@@ -912,6 +914,15 @@ async fn tagged_insert(b: &Replica) -> Commitment {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_displaced_answer_in_a_former_table_yields_to_a_listed_drop() {
+    former_table_drop(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_open_answer_in_a_former_table_yields_to_a_listed_drop() {
+    former_table_drop(false).await;
+}
+
+async fn former_table_drop(displaced: bool) {
     let lineage = Lineage::pinned(184);
     let dir = Scratch::new().await;
     let keys = [185, 186, 187].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
@@ -931,21 +942,30 @@ async fn a_displaced_answer_in_a_former_table_yields_to_a_listed_drop() {
     for scope in [items, tag_scope] {
         sync_scope(&lineage, &b, &a, &keys[0], scope).await;
     }
-    let lost = seal(&lineage, &b).await.id().unwrap();
-    b.finalize_path(lineage.domain).await.unwrap();
+    let lost = if displaced {
+        let lost = seal(&lineage, &b).await.id().unwrap();
+        b.finalize_path(lineage.domain).await.unwrap();
+        Some(lost)
+    } else {
+        None
+    };
     sync_scope(&lineage, &b, &c, &keys[2], tag_scope).await;
     placements(&lineage, &b, &c, &keys[2]).await;
     c.finalize_path(lineage.domain).await.unwrap();
     assert_eq!(
         c.transaction_outcome(token).await.unwrap(),
-        Some(TransactionOutcome::Applied { sealed: true })
+        Some(TransactionOutcome::Applied { sealed: displaced })
     );
     let credentials = lineage.credentials_over(&keys[2], &["items"]);
     c.renew_credentials(credentials.clone()).await.unwrap();
     c.install_key(lineage.config(3, &keys[2]).keys.remove(0))
         .await
         .unwrap();
-    seal_that_beats(&lineage, &a, lost).await;
+    if let Some(lost) = lost {
+        seal_that_beats(&lineage, &a, lost).await;
+    } else {
+        seal(&lineage, &a).await;
+    }
     a.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(a.transaction_outcome(token).await.unwrap(), sealed_drop());
     list_checkpoints(&lineage, &a).await;
@@ -955,6 +975,16 @@ async fn a_displaced_answer_in_a_former_table_yields_to_a_listed_drop() {
         Some(TransactionOutcome::Applied { sealed: false })
     );
     import_checkpoint_with(credentials, &a, &c, &keys[2], items).await;
+    assert_eq!(c.transaction_outcome(token).await.unwrap(), sealed_drop());
+    assert_eq!(
+        c.transaction_violation(token).await.unwrap(),
+        a.transaction_violation(token).await.unwrap()
+    );
+    drop(c);
+    let c = lineage
+        .open_scoped(&dir.path().join("c.db"), &keys[2], false, &["items"])
+        .await
+        .unwrap();
     assert_eq!(c.transaction_outcome(token).await.unwrap(), sealed_drop());
     assert_eq!(
         c.transaction_violation(token).await.unwrap(),

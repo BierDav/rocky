@@ -397,11 +397,7 @@ impl<A: RowApplication> Inner<A> {
                 if !dropped_outcome_survives_in_base {
                     continue;
                 }
-                self.conn
-                    .execute(
-                        "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE hash=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
-                        [hash.clone()],
-                    )
+                self.keep_outcomes_where("hash=?1", vec![SqlValue::Blob(hash.clone())])
                     .await?;
                 self.conn
                     .execute("DELETE FROM secure_replayed WHERE hash=?", [hash.clone()])

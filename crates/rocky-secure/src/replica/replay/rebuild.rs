@@ -595,16 +595,29 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     async fn keep_outcomes(&self, id: i64) -> Result<(), Error> {
-        let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
-            return Ok(());
-        };
+        let own = self
+            .node_author
+            .as_ref()
+            .map_or(SqlValue::Null, |author| writer_value(author.writer));
+        self.keep_outcomes_where(
+            "scope=?1 AND (author=?2 OR NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash))",
+            vec![SqlValue::Integer(id), own],
+        )
+        .await?;
+        self.prune_kept_outcomes(KEPT_OUTCOMES).await
+    }
+    pub(in crate::replica) async fn keep_outcomes_where(
+        &self,
+        condition: &'static str,
+        values: Vec<SqlValue>,
+    ) -> Result<(), Error> {
         self.conn
             .execute(
-                "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE scope=? AND author=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0",
-                bindings(vec![SqlValue::Integer(id), writer_value(author)]),
+                format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {condition} ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0"),
+                bindings(values),
             )
             .await?;
-        self.prune_kept_outcomes(KEPT_OUTCOMES).await
+        Ok(())
     }
     pub(crate) async fn prune_kept_outcomes(&self, limit: i64) -> Result<(), Error> {
         let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
@@ -1240,24 +1253,41 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         let stated = self.sealed_without_deciding(&scopes).await?;
+        let mut kept_pruned = false;
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
             for record in collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.hash FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE (r.sealed=0 OR a.position IS NULL OR a.position>?) AND r.scope=?",
-                        [floor, *id],
+                        "SELECT r.hash,r.sealed,a.position,a.position IS NULL AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=?",
+                        [*id],
                     )
                     .await?,
             )
             .await?
             {
-                let [SqlValue::Blob(bytes)] = record.as_slice()
+                let [
+                    SqlValue::Blob(bytes),
+                    SqlValue::Integer(sealed),
+                    position,
+                    SqlValue::Integer(pruned),
+                ] = record.as_slice()
                 else {
                     return Err(corrupt());
                 };
+                let pruned = *pruned != 0;
+                let restored_with_the_base = *sealed != 0
+                    && match position {
+                        SqlValue::Integer(position) => *position <= floor,
+                        _ => pruned && floor > 0,
+                    };
                 let hash = super::super::checkpoint::hash_of(bytes)?;
-                if !kept_members.contains(&hash) {
+                if !restored_with_the_base && !kept_members.contains(&hash) {
+                    if pruned {
+                        self.keep_outcomes_where("hash=?1", vec![SqlValue::Blob(bytes.clone())])
+                            .await?;
+                        kept_pruned = true;
+                    }
                     self.conn
                         .execute(
                             "DELETE FROM secure_replayed WHERE hash=?",
@@ -1266,6 +1296,9 @@ impl<A: RowApplication> Inner<A> {
                         .await?;
                 }
             }
+        }
+        if kept_pruned {
+            self.prune_kept_outcomes(KEPT_OUTCOMES).await?;
         }
         for (id, _) in &scopes {
             self.reset_replay_ledger(*id, based.get(id).map_or(&[][..], Vec::as_slice))

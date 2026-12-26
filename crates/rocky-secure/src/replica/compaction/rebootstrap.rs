@@ -768,6 +768,22 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(installed)
     }
+    async fn has_sealed_writes_past_its_base(&self, id: i64) -> Result<bool, Error> {
+        let through = self
+            .checkpoint_record(id, true)
+            .await?
+            .map_or(0, |record| record.position);
+        Ok(!collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? LIMIT 1",
+                    [id, through],
+                )
+                .await?,
+        )
+        .await?
+        .is_empty())
+    }
     pub(in crate::replica) async fn settle_seal_rebootstrap(
         &mut self,
         domain: Scope,
@@ -797,17 +813,19 @@ impl<A: RowApplication> Inner<A> {
         ] {
             self.conn.execute(sql, [blob.clone()]).await?;
         }
-        let mut reordered = false;
+        let mut reopened = false;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
-                reordered |= self.join_open_era(id, 0).await?;
+                reopened |= self.join_open_era(id, 0).await?;
+                reopened |= self.has_sealed_writes_past_its_base(id).await?;
             }
-            self.conn
-                .execute(
-                    "UPDATE secure_kept_outcomes SET sealed=0,based=0,deciding_seal=NULL WHERE scope=?",
-                    [id],
-                )
-                .await?;
+            if let Some(base) = self
+                .checkpoint_record(id, true)
+                .await?
+                .and_then(|record| record.signed)
+            {
+                self.cover_kept(scope, id, &base.statement).await?;
+            }
             for table in ["secure_seal_bounds", "secure_seal_drops"] {
                 self.conn
                     .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
@@ -816,7 +834,7 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
         }
         self.rebuild_tip_workspace(domain).await?;
-        if reordered {
+        if reopened {
             self.replay_from_frames(now()?)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;

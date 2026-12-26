@@ -595,13 +595,9 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     async fn keep_outcomes(&self, id: i64) -> Result<(), Error> {
-        let own = self
-            .node_author
-            .as_ref()
-            .map_or(SqlValue::Null, |author| writer_value(author.writer));
         self.keep_outcomes_where(
-            "scope=?1 AND (author=?2 OR NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash))",
-            vec![SqlValue::Integer(id), own],
+            "scope=? AND (author IN (SELECT node FROM secure_author_sequences) OR NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash))",
+            vec![SqlValue::Integer(id)],
         )
         .await?;
         self.prune_kept_outcomes(KEPT_OUTCOMES).await
@@ -620,22 +616,13 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(crate) async fn prune_kept_outcomes(&self, limit: i64) -> Result<(), Error> {
-        let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes ORDER BY clock DESC,hash LIMIT -1 OFFSET ?)",
-                    [limit],
-                )
-                .await?;
-            return Ok(());
-        };
-        for filter in ["author=?1", "author!=?1"] {
+        for membership in ["IN", "NOT IN"] {
             self.conn
                 .execute(
                     format!(
-                        "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes WHERE {filter} ORDER BY clock DESC,hash LIMIT -1 OFFSET ?2)"
+                        "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_kept_outcomes WHERE author {membership} (SELECT node FROM secure_author_sequences) ORDER BY clock DESC,hash LIMIT -1 OFFSET ?)"
                     ),
-                    bindings(vec![writer_value(author), SqlValue::Integer(limit)]),
+                    [limit],
                 )
                 .await?;
         }

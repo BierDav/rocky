@@ -116,6 +116,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         transaction: Commitment,
     ) -> Result<Option<(TransactionOutcome, Option<String>)>, Error> {
+        let mut provisional = None;
         for row in rows(&self.conn, "SELECT DISTINCT scope FROM secure_checkpoints").await? {
             let [SqlValue::Integer(id)] = row.as_slice() else {
                 return Err(Error::Corrupt("checkpoint scope".into()));
@@ -140,16 +141,15 @@ impl<A: RowApplication> Inner<A> {
                     .statement
                     .seal
                     .ok_or_else(|| Error::Corrupt("checkpoint seal".into()))?;
-                return Ok(Some((
-                    TransactionOutcome::Dropped {
-                        reason,
-                        sealed: self.follows_decision(seal)?,
-                    },
-                    violation,
-                )));
+                let sealed = self.follows_decision(seal)?;
+                let answer = (TransactionOutcome::Dropped { reason, sealed }, violation);
+                if sealed {
+                    return Ok(Some(answer));
+                }
+                provisional.get_or_insert(answer);
             }
         }
-        Ok(None)
+        Ok(provisional)
     }
 
     fn keep_decision(
@@ -183,17 +183,13 @@ impl<A: RowApplication> Inner<A> {
         seal: Option<Commitment>,
     ) -> Result<(), Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
-        let Some(author) = self.node_author.as_ref().map(|author| author.writer) else {
-            return Ok(());
-        };
         let rows = collect_rows(
             self.conn
                 .query(
-                    "SELECT txn,clock,sequence,dropped,sealed,deciding_seal FROM secure_replayed WHERE hash=? AND scope=? AND author=?",
+                    "SELECT txn,author,clock,sequence,dropped,sealed,deciding_seal FROM secure_replayed WHERE hash=? AND scope=? AND author IN (SELECT node FROM secure_author_sequences)",
                     bindings(vec![
                         SqlValue::Blob(hash.to_vec()),
                         SqlValue::Integer(id),
-                        writer_value(author),
                     ]),
                 )
                 .await?,
@@ -202,6 +198,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(
             [
                 SqlValue::Blob(txn),
+                SqlValue::Blob(author),
                 SqlValue::Integer(clock),
                 SqlValue::Integer(sequence),
                 dropped,
@@ -213,6 +210,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         };
         let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+        let author = stored_writer(author)?;
         let stamp = Stamp {
             clock: stored_clock(*clock)?,
             author,

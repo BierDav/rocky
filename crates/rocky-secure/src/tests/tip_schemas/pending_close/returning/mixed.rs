@@ -970,3 +970,62 @@ async fn reopening_without_a_table_needs_no_previous_epoch_of_its_key() {
         1
     );
 }
+
+fn parts(sent: &str, limit: usize) -> Parts {
+    Parts {
+        graph: sent.contains('g'),
+        rows: sent.contains('r'),
+        held: sent.contains('h'),
+        policy: sent.contains('p'),
+        credentials: sent.contains('c'),
+        limit,
+    }
+}
+
+#[test]
+fn histories_that_once_failed_converge() {
+    let everything = usize::MAX;
+    let histories = [
+        (
+            4,
+            vec![
+                Step::Write(1, false),
+                Step::Close(1),
+                Step::Expire(3),
+                Step::Exchange(2, 1, parts("rc", everything)),
+                Step::Write(1, true),
+                Step::Exchange(2, 0, parts("ghpc", everything)),
+                Step::Exchange(1, 0, parts("grhp", 1)),
+                Step::Migrate(0),
+                Step::Write(0, true),
+                Step::Race(true, 0),
+            ],
+        ),
+        (
+            44,
+            vec![
+                Step::Exchange(2, 4, parts("rhc", 2)),
+                Step::Exchange(4, 1, parts("grh", 3)),
+                Step::Write(1, false),
+                Step::Race(true, 1),
+            ],
+        ),
+        (
+            54,
+            vec![
+                Step::Write(0, true),
+                Step::Race(false, 1),
+                Step::Migrate(1),
+                Step::Exchange(0, 3, parts("gr", everything)),
+                Step::Close(0),
+            ],
+        ),
+    ];
+    let failures = histories
+        .into_iter()
+        .filter_map(|(seed, mut events)| {
+            attempt(seed, &mut events, true).map(|failure| format!("seed {seed}: {failure}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{failures:#?}");
+}

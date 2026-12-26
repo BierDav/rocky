@@ -815,6 +815,76 @@ async fn an_unfollowed_held_frame_does_not_block_unrelated_rows() {
 }
 
 #[tokio::test]
+async fn a_sealed_write_does_not_wait_for_a_write_its_close_left_out() {
+    for left_out_arrives_first in [true, false] {
+        let lineage = Lineage::pinned(82);
+        let dir = Scratch::new().await;
+        let [a, b, c] = [83, 84, 85].map(key);
+        let early = open(&lineage, &dir, "early", &a).await;
+        let closer = open(&lineage, &dir, "closer", &b).await;
+        let reader = open(&lineage, &dir, "reader", &c).await;
+        insert(&early, "first", "never delivered").await;
+        let (_, left_out) = insert_tag(&early).await;
+        assert_eq!(
+            closer.receive(left_out.clone()).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+        let commit = identity_insert(
+            &session(&closer).await,
+            "INSERT INTO tags(key,label) VALUES('own','sealed')",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        let txn = closer.transaction_of(commit.handle);
+        let sealed = only(commit.frames);
+        assert!(
+            sealed
+                .operation_ref()
+                .unwrap()
+                .header
+                .previous
+                .contains(&hash(&left_out))
+        );
+        let stage = super::super::staging::candidate(&lineage, &closer).await;
+        let TipStatement::Seal(close) = &stage.statements[0] else {
+            unreachable!("a stage opens with its close")
+        };
+        let covered = &close.statement.advances;
+        assert!(covered.iter().any(|mark| mark.author == writer_of(&b)));
+        assert!(covered.iter().all(|mark| mark.author != writer_of(&a)));
+        reader
+            .receive_tip_statements(&stage.statements[..1])
+            .await
+            .unwrap();
+        let deliveries = if left_out_arrives_first {
+            [
+                (&left_out, ReceiveStatus::Held),
+                (&sealed, ReceiveStatus::Applied),
+            ]
+        } else {
+            [
+                (&sealed, ReceiveStatus::Applied),
+                (&left_out, ReceiveStatus::Held),
+            ]
+        };
+        for (frame, status) in deliveries {
+            assert_eq!(reader.receive(frame.clone()).await.unwrap(), status);
+        }
+        assert_eq!(
+            crate::tests::generations::select(&reader, "SELECT key,label FROM tags").await,
+            vec![vec![text("own"), text("sealed")]]
+        );
+        assert!(matches!(
+            reader.transaction_outcome(txn).await.unwrap(),
+            Some(TransactionOutcome::Applied { .. })
+        ));
+    }
+}
+
+#[tokio::test]
 async fn an_unchanged_second_sync_sends_no_settled_held_frames() {
     let (lineage, rival) = ranked_rival(None, true);
     let dir = Scratch::new().await;

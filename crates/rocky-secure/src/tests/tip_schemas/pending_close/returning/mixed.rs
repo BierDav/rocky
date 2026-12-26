@@ -1,4 +1,5 @@
 use super::*;
+use crate::EarlierEpochWrites;
 use crate::tests::{all_tip_statements, generations::select, stored_frames};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rocky_core::TipId;
@@ -9,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const DEVICES: usize = 5;
 const ADMINS: usize = 2;
 const WRITERS: usize = 3;
-const CHECK_COMPACTED_SEAL_RECOVERY_239: bool = false;
+const QUOTA: usize = MAX_SECURE_FRAME / 2;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -93,6 +94,7 @@ struct Device {
 
 struct Commit {
     id: Commitment,
+    writer: Option<usize>,
     frames: Vec<EncryptedFrame>,
 }
 
@@ -127,6 +129,7 @@ impl History {
         let (id, tag) = insert_tag(&author).await;
         let initial_tag = Commit {
             id,
+            writer: None,
             frames: vec![tag],
         };
         author.maintain().await;
@@ -271,7 +274,119 @@ impl History {
                 .unwrap();
         self.replicas.insert(i, replica);
     }
+    async fn awaits_a_base(&self, i: usize) -> bool {
+        let replica = &self.replicas[i];
+        let _ = replica.recover_locally().await;
+        replica.blockers().await.unwrap().iter().any(|blocker| {
+            matches!(
+                blocker.kind,
+                rocky_core::BlockerKind::LostCompaction
+                    | rocky_core::BlockerKind::SealRebootstrap { .. }
+            )
+        })
+    }
+    async fn sync(&self, to: usize, from: usize) -> Result<(), Error> {
+        let end = |i: usize| {
+            (
+                &self.replicas[i],
+                self.devices[i].key.clone(),
+                self.credentials(i),
+            )
+        };
+        let target = &self.replicas[to];
+        let (mut client, server) =
+            Box::pin(crate::network::link::testing::sessions(end(to), end(from))).await?;
+        let pull = async {
+            let outcome = async {
+                client.sync_tip_graph(target).await?;
+                client.rebootstrap_at_seals(target).await?;
+                client.pull_wanted_seals(target).await?;
+                for table in ["items", "tags"] {
+                    client
+                        .sync_scope(target, self.lineage.scope(table), QUOTA)
+                        .await?;
+                }
+                target.recover_locally().await
+            }
+            .await;
+            client.close().await?;
+            outcome
+        };
+        let serve = compaction::pruned_peers::serve(server, &self.replicas[from]);
+        let (outcome, ()) = Box::pin(async { tokio::join!(pull, serve) }).await;
+        outcome
+    }
+    async fn publish_for_members(&mut self, i: usize) -> Result<(), Error> {
+        let domain = self.lineage.domain;
+        if i >= ADMINS || self.replicas[i].pending_schema().await?.is_some() {
+            return Ok(());
+        }
+        let due = match self.replicas[i].earlier_epoch_writes(domain).await? {
+            EarlierEpochWrites::Unsealed => {
+                self.seal(i, false, false).await;
+                true
+            }
+            EarlierEpochWrites::Unbased => true,
+            EarlierEpochWrites::Covered => {
+                self.replicas[i].unserved_bases(domain).await?
+                    || !self.replicas[i]
+                        .compaction_status(domain)
+                        .await?
+                        .uncompacted
+                        .is_empty()
+            }
+        };
+        if due {
+            self.replicas[i].compact(domain, 0).await?;
+        }
+        compaction::list_checkpoints(&self.lineage, &self.replicas[i]).await;
+        Ok(())
+    }
+    async fn offers(&self, to: usize) -> Vec<String> {
+        let mut offers = Vec::new();
+        for need in self.replicas[to]
+            .seal_rebootstraps(self.lineage.domain)
+            .await
+            .unwrap()
+        {
+            for from in (0..DEVICES).filter(|from| *from != to) {
+                let offer = self.replicas[from]
+                    .checkpoint_offer(
+                        self.devices[to].key.public_key(),
+                        &self.credentials(to),
+                        need.scope,
+                    )
+                    .await
+                    .map(|offer| {
+                        offer.map(|signed| {
+                            (
+                                need.listed.contains(&signed.id().unwrap()),
+                                signed.statement.seal.map(|seal| [seal[0], seal[1]]),
+                                signed.statement.schema,
+                            )
+                        })
+                    });
+                offers.push(format!(
+                    "{} from {from}: {offer:?}",
+                    rocky_core::scope_label(&need.scope)
+                ));
+            }
+        }
+        for admin in 0..ADMINS {
+            let replica = &self.replicas[admin];
+            offers.push(format!(
+                "admin {admin}: {:?}, unserved={:?}, {:?}",
+                replica.compaction_status(self.lineage.domain).await,
+                replica.unserved_bases(self.lineage.domain).await,
+                replica.compact(self.lineage.domain, 0).await
+            ));
+        }
+        offers
+    }
     async fn write(&mut self, i: usize, pair: bool) {
+        if self.awaits_a_base(i).await {
+            return;
+        }
         let replica = &self.replicas[i];
         if self.devices[i].version == 4 || replica.pending_schema().await.unwrap().is_some() {
             return;
@@ -309,11 +424,15 @@ impl History {
                 .await
                 .unwrap();
         }
-        let txn = write(replica, self.commits.len(), pair).await;
+        let mut txn = write(replica, self.commits.len(), pair).await;
+        txn.writer = Some(i);
         self.commits.push(txn);
     }
 
     async fn seal(&mut self, i: usize, close: bool, migrate: bool) {
+        if self.awaits_a_base(i).await {
+            return;
+        }
         let lineage = &self.lineage;
         let replica = &self.replicas[i];
         let source = replica.followed_tip().await;
@@ -366,17 +485,27 @@ impl History {
         for i in 0..ADMINS {
             self.install(i).await
         }
+        for i in 0..ADMINS {
+            if self.awaits_a_base(i).await {
+                let _ = self.sync(i, 1 - i).await;
+                self.install(i).await;
+                if self.awaits_a_base(i).await {
+                    return;
+                }
+            }
+        }
         assert_eq!(
             self.replicas[0].followed_tip().await,
             self.replicas[1].followed_tip().await
         );
         for i in 0..ADMINS {
             self.seal(i, close, false).await;
-            if CHECK_COMPACTED_SEAL_RECOVERY_239 {
-                self.replicas[i]
-                    .compact(self.lineage.domain, 0)
-                    .await
-                    .unwrap();
+            let report = self.replicas[i]
+                .compact(self.lineage.domain, 0)
+                .await
+                .unwrap();
+            if i == author && report.compacted.is_some() {
+                compaction::list_checkpoints(&self.lineage, &self.replicas[i]).await;
             }
         }
         self.write(author, true).await;
@@ -557,15 +686,34 @@ impl History {
         }
     }
 
+    async fn held(&self, i: usize) -> BTreeSet<Commitment> {
+        self.replicas[i]
+            .held_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|change| change.id)
+            .collect()
+    }
+
     async fn answers(&mut self, i: usize) {
+        let held = self.held(i).await;
         for (index, commit) in self.commits.iter().enumerate() {
+            let answer = self.replicas[i]
+                .transaction_outcome(commit.id)
+                .await
+                .unwrap();
+            assert!(
+                answer.is_some()
+                    || commit.writer != Some(i)
+                    || held.contains(&commit.id)
+                    || self.awaits_a_base(i).await,
+                "device {i} forgot the answer for its own write {index}"
+            );
             if let Some(
                 answer @ (TransactionOutcome::Applied { sealed: true }
                 | TransactionOutcome::Dropped { sealed: true, .. }),
-            ) = self.replicas[i]
-                .transaction_outcome(commit.id)
-                .await
-                .unwrap()
+            ) = answer
             {
                 assert_eq!(
                     *self.decisions.entry(commit.id).or_insert(answer),
@@ -582,13 +730,7 @@ impl History {
         let mut listed = BTreeSet::<Commitment>::new();
         let mut decided = BTreeSet::new();
         for (i, replica) in self.replicas.iter().enumerate() {
-            let ids = replica
-                .held_changes()
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|change| change.id)
-                .collect::<BTreeSet<_>>();
+            let ids = self.held(i).await;
             listed.extend(&ids);
             assert_eq!(
                 scalar(replica, "SELECT count(*) FROM secure_held").await,
@@ -621,12 +763,10 @@ impl History {
                 let item = snapshot.1.iter().any(|row| row[0] == name);
                 let tag = snapshot.2.iter().any(|row| row[0] == name);
                 let applied = if index == 1 { tag } else { item };
-                if CHECK_COMPACTED_SEAL_RECOVERY_239 && applied {
-                    assert!(
-                        answer.is_some(),
-                        "device {i} has no answer for applied write {index}"
-                    );
-                }
+                assert!(
+                    answer.is_some() || commit.writer != Some(i) || held,
+                    "device {i} forgot the answer for its own write {index}, applied={applied}"
+                );
                 if commit.frames.len() == 2 {
                     assert_eq!(item, tag, "device {i} split write {index}");
                 }
@@ -715,60 +855,46 @@ impl History {
         }
         let mut last = None;
         for _ in 0..16 {
-            let mut available = BTreeMap::new();
-            let mut known = Vec::new();
-            for (i, replica) in self.replicas.iter().enumerate() {
-                let mut local = BTreeSet::new();
-                for frame in stored_frames(replica, LOG).await {
-                    local.insert(hash(&frame));
-                    available.insert(hash(&frame), (frame, false));
-                }
-                for frame in self.held_frames(i, (i + 1) % DEVICES).await {
-                    local.insert(hash(&frame));
-                    available.entry(hash(&frame)).or_insert((frame, true));
-                }
-                known.push(local);
-            }
             let mut state = Vec::new();
-            for (i, local) in known.iter().enumerate() {
-                let mut rows = Vec::new();
-                let mut held = Vec::new();
-                for (id, (frame, aside)) in &available {
-                    if policy
-                        .revoking(frame.chain().unwrap().credentials())
-                        .unwrap()
-                        .is_some()
-                    {
-                        continue;
+            for i in 0..DEVICES {
+                let mut refused = Vec::new();
+                for from in (0..DEVICES).filter(|from| *from != i) {
+                    if let Err(error) = self.sync(i, from).await {
+                        refused.push(format!("from {from}: {error:?}"));
                     }
-                    if !local.contains(id) {
-                        if *aside {
-                            held.push(frame.clone())
-                        } else {
-                            rows.push(frame.clone())
-                        }
-                    }
+                    self.install(i).await;
                 }
                 let replica = &self.replicas[i];
-                replica.receive_held_frames(held).await.unwrap();
-                for result in replica.receive_all(rows).await {
-                    result.unwrap();
+                if let Err(error) = replica.finalize_path(self.lineage.domain).await {
+                    refused.push(format!("finalizing: {error:?}"));
                 }
-                replica.settle().await.unwrap();
-                replica.finalize_path(self.lineage.domain).await.unwrap();
+                if let Err(error) = self.publish_for_members(i).await {
+                    refused.push(format!("publishing: {error:?}"));
+                }
+                let replica = &self.replicas[i];
+                for blocker in replica.blockers().await.unwrap() {
+                    if !matches!(blocker.kind, rocky_core::BlockerKind::LineNode { .. }) {
+                        refused.push(format!("{blocker:?}"));
+                    }
+                }
                 let inner = replica.inner.lock(crate::replica::Class::Background).await;
-                state.push(
-                    crate::storage::rows(
-                        &inner.conn,
-                        "SELECT hash,status FROM secure_operations ORDER BY hash",
-                    )
-                    .await
-                    .unwrap(),
-                );
+                let operations = crate::storage::rows(
+                    &inner.conn,
+                    "SELECT hash,status FROM secure_operations ORDER BY hash",
+                )
+                .await
+                .unwrap();
                 drop(inner);
+                state.push((operations, refused));
                 self.answers(i).await;
             }
             if last.as_ref() == Some(&state) {
+                for (i, (_, refused)) in state.iter().enumerate() {
+                    if !refused.is_empty() {
+                        let offers = self.offers(i).await;
+                        panic!("device {i} stays behind: {refused:#?}, offers={offers:#?}");
+                    }
+                }
                 self.check().await;
                 return;
             }
@@ -810,6 +936,7 @@ async fn write(replica: &Replica, index: usize, pair: bool) -> Commit {
     let txn = sql.run("COMMIT", vec![]).await.unwrap().committed.unwrap();
     Commit {
         id: replica.transaction_of(txn.handle),
+        writer: None,
         frames: txn.frames,
     }
 }

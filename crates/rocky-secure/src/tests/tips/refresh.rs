@@ -21,7 +21,18 @@ async fn held_refresh_does_not_decode_live_or_continued_history() {
             inner.stored_header_memo_limits(0, 0);
             inner.stored_header_memo_stats().2
         };
+        let measurements = a.lock_measurements();
+        measurements.start();
         assert!(page(&a, f.public).await.unwrap().is_empty());
+        let measured = measurements.stop();
+        if continued {
+            assert!(
+                measured
+                    .holders
+                    .values()
+                    .all(|holder| !holder.units.contains_key("held_refresh_record"))
+            );
+        }
         assert_eq!(
             a.inner
                 .lock(crate::replica::Class::Background)

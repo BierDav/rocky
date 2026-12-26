@@ -818,15 +818,20 @@ fn parameter(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |s| s.parse().unwrap())
 }
 
+fn repeatable(seed: u64) -> impl Drop {
+    let entropy = simulation::seed(seed);
+    simulation::freeze();
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    entropy
+}
+
 async fn schedule(seed: u64, events: &mut Vec<Step>, replay: bool) {
     let steps = if replay {
         events.len()
     } else {
         parameter("ROCKY_HELD_STEPS", 48) as usize
     };
-    let _entropy = simulation::seed(seed);
-    simulation::freeze();
-    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    let _entropy = repeatable(seed);
     let mut history = Box::pin(History::new(seed)).await;
     for n in 0..steps {
         if !replay {
@@ -945,6 +950,7 @@ fn mixed_held_history_sweep() {
 #[tokio::test]
 async fn a_lost_line_keeps_its_rows_until_the_device_installs_the_winning_schema() {
     for closed in [true, false] {
+        let _entropy = repeatable(54);
         let mut history = Box::pin(History::new(54)).await;
         for step in [
             Step::Write(0, true),

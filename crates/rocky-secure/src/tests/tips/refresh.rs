@@ -698,6 +698,27 @@ async fn held_refresh_pages_live_metadata_without_opening_its_bodies() {
             .values()
             .all(|holder| !holder.units.contains_key("held_refresh_frame"))
     );
+    let future = open(&f, &dir.path().join("future.db"), &PrivateKey::new()).await;
+    main(&f, &future).await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(3600));
+    let frame = insert(&f, &future, 161, "ahead").await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+    assert_eq!(
+        a.receive(frame).await.unwrap(),
+        ReceiveStatus::PendingDependencies
+    );
+    measurements.start();
+    for _ in 0..3 {
+        a.recover_locally().await.unwrap();
+        assert!(page(&a, f.public).await.unwrap().is_empty());
+    }
+    let retried = measurements.stop();
+    assert!(
+        retried
+            .holders
+            .values()
+            .all(|holder| !holder.units.contains_key("held_refresh_record"))
+    );
     let inner = a.inner.lock(crate::replica::Class::Background).await;
     let plan = crate::storage::collect_rows(inner.conn.query(
         "EXPLAIN QUERY PLAN SELECT o.hash,p.scope,p.tip,p.author,p.sequence,o.sequence,o.status FROM secure_operations o LEFT JOIN secure_position_sources p ON p.hash=o.hash AND p.kind=0 WHERE o.author=? AND o.scope=? AND o.sequence>? ORDER BY o.sequence LIMIT 64",

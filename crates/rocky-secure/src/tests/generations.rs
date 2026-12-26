@@ -583,7 +583,7 @@ impl Lineage {
         user: &PrivateKey,
         first: &PrivateKey,
     ) -> crate::LineNode {
-        let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
+        let key = PrivateKey::new();
         let mut chain = self.certified(version, user, first);
         let mut known = RevocationSet::new();
         known.link(chain.certificate().unwrap().clone()).unwrap();

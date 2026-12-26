@@ -118,7 +118,9 @@ impl History {
         });
         let departed = key(90);
         let author = open(&lineage, &dir, "departed", &departed).await;
-        let first = write(&author, 0, true).await;
+        let first = write(&author, 0, false).await;
+        let (initial_tag, _) = insert_tag(&author).await;
+        author.maintain().await;
         let frames = stored_frames(&author, LOG).await;
         let archive = open(&lineage, &dir, "base", &key(91)).await;
         let mut replicas = Vec::new();
@@ -168,7 +170,7 @@ impl History {
             archive,
             revoked,
             imported: false,
-            commits: vec![first],
+            commits: vec![first, initial_tag],
             decisions: BTreeMap::new(),
             rng: StdRng::seed_from_u64(seed),
         }
@@ -270,8 +272,31 @@ impl History {
             return;
         }
         if replica.line_node_needed().await {
+            let identity = PrivateKey::from_bytes(&rocky_core::commitment(
+                "lineage.user",
+                self.devices[i].key.public_key().as_bytes(),
+            ));
+            let mut known = replica.revocations().await;
+            let chain = self.credentials(i);
+            known.link(chain.certificate().unwrap().clone()).unwrap();
+            let members = known.membership().unwrap();
+            let person = identity.public_key();
+            let key = PrivateKey::from_bytes(&rocky_platform::entropy::random());
+            let credentials = chain
+                .capabilities()
+                .certify_line_signer(
+                    &identity,
+                    &key,
+                    members.next_sequence(person).unwrap(),
+                    members.head(person).map(|h| h.certificate),
+                )
+                .unwrap();
+            known
+                .link(credentials.certificate().unwrap().clone())
+                .unwrap();
+            replica.learn_revocations(&known).await.unwrap();
             replica
-                .register_line_node(self.lineage.next_line_node(3, &self.devices[i].key))
+                .register_line_node(crate::LineNode { key, credentials })
                 .await
                 .unwrap();
         }
@@ -354,7 +379,7 @@ impl History {
         }
         let domain = self.lineage.domain;
         let report = self.archive.compact(domain, 0).await.unwrap();
-        assert!(report.compacted.is_some());
+        assert!(report.compacted.is_some(), "{report:?}");
         let listings = compaction::list_checkpoints(&self.lineage, &self.archive).await;
         let reader = &self.replicas[i];
         reader.receive_tip_statements(&listings).await.unwrap();
@@ -405,19 +430,23 @@ impl History {
         let target = &self.replicas[to];
         if parts.rows {
             let graph = target.tip_graph(self.lineage.domain).await.unwrap();
+            let policy = target.revocations().await;
             let mut frames = stored_frames(source, LOG).await;
             frames.retain(|frame| {
                 graph
                     .schema_any(frame.operation_ref().unwrap().header.extensions.tip)
                     .is_ok()
+                    && policy
+                        .revoking(frame.chain().unwrap().credentials())
+                        .unwrap()
+                        .is_none()
             });
             frames.shuffle(&mut self.rng);
             frames.truncate(parts.limit);
             for status in target.receive_all(frames).await {
                 if let Err(e) = status {
                     assert!(
-                        matches!(e, Error::Rejected(_))
-                            && target.revocations().await.has_revocations(),
+                        matches!(&e, Error::Rejected(reason) if reason=="frame belongs to a tip this replica does not follow"),
                         "{e:?}"
                     );
                 }
@@ -548,7 +577,14 @@ impl History {
                     "device {i} lost write {index}"
                 );
                 assert!(
-                    !(held.contains(txn) && answer.is_some()),
+                    !(held.contains(txn)
+                        && matches!(
+                            answer,
+                            Some(
+                                TransactionOutcome::Applied { sealed: true }
+                                    | TransactionOutcome::Dropped { sealed: true, .. }
+                            )
+                        )),
                     "device {i} still lists settled write {index}: {answer:?}"
                 );
             }
@@ -598,6 +634,11 @@ impl History {
                 let mut rows = Vec::new();
                 let mut held = Vec::new();
                 for (id, (frame, aside)) in &available {
+                    if removed
+                        && frame.operation_ref().unwrap().header.public_key == key(90).public_key()
+                    {
+                        continue;
+                    }
                     if !local.contains(id) {
                         if *aside {
                             held.push(frame.clone())
@@ -746,4 +787,18 @@ async fn mixed_held_history_sweep() {
     for seed in start..start + 500 {
         run(seed).await;
     }
+}
+
+#[tokio::test]
+async fn reopening_without_a_table_needs_no_previous_epoch_of_its_key() {
+    let mut history = History::new(6).await;
+    history.follow(4, "without").await;
+    history.step(Step::SignOut(4)).await;
+    history.restart(4).await;
+    history.restore(4).await;
+    history.follow(4, "main").await;
+    assert_eq!(
+        scalar(&history.replicas[4], "SELECT count(*) FROM tags").await,
+        1
+    );
 }

@@ -115,11 +115,14 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        let mut bounds = self.seal_bounds(id).await?;
-        bounds.retain(|(_, bound)| *bound >= cursor && *bound <= through);
-        const FINAL_SEGMENT: i64 = i64::MAX;
-        bounds.push((FINAL_SEGMENT, through));
-        for (depth, end) in bounds {
+        let bounds = self.seal_bounds(id).await?;
+        let start = cursor;
+        for (cut, end) in bounds
+            .iter()
+            .filter(|cut| cut.position >= start && cut.position <= through)
+            .map(|cut| (Some(cut), cut.position))
+            .chain([(None, through)])
+        {
             while let Some(last) = self
                 .replay(
                     checkpoint::ReplayRequest {
@@ -140,8 +143,8 @@ impl<A: RowApplication> Inner<A> {
                 cursor = last;
             }
             cursor = end;
-            if depth != i64::MAX {
-                let drops = collect_rows(self.conn.query("SELECT d.row,d.fields FROM secure_seal_drops d JOIN secure_finalization_rows r ON r.scope=d.scope AND r.row=d.row WHERE d.scope=? AND d.depth=?", [id, depth]).await?).await?;
+            if let Some(cut) = cut {
+                let drops = collect_rows(self.conn.query("SELECT d.row,d.fields FROM secure_seal_drops d JOIN secure_finalization_rows r ON r.scope=d.scope AND r.row=d.row WHERE d.scope=? AND d.depth=? AND d.seal=?", bindings(vec![SqlValue::Integer(id),SqlValue::Integer(cut.depth),SqlValue::Blob(cut.seal.to_vec())])).await?).await?;
                 for drop in drops {
                     let [SqlValue::Blob(row), fields] = drop.as_slice() else {
                         return Err(Error::Corrupt("selected seal drop".into()));

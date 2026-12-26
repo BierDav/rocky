@@ -262,7 +262,7 @@ impl<A: RowApplication> Inner<A> {
                             .seal_bounds(id)
                             .await?
                             .iter()
-                            .any(|(depth, _)| *depth == last.depth),
+                            .any(|cut| cut.seal == last.seal),
                         None => false,
                     };
                     let based = match state {

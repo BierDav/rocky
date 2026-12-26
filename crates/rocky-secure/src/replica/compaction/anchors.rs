@@ -96,14 +96,9 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         id: i64,
     ) -> Result<Option<Arc<[AuthorMark]>>, Error> {
-        let bounds = collect_rows(self.conn.query(
-            "SELECT f.seal FROM secure_seal_bounds b JOIN secure_finalized f ON f.depth=b.depth WHERE b.scope=? AND f.domain=? ORDER BY b.depth DESC LIMIT 1",
-            bindings(vec![SqlValue::Integer(id), SqlValue::Blob(encode(&scope.domain)?)]),
-        ).await?).await?;
-        let seal = match bounds.first().map(Vec::as_slice) {
-            Some([SqlValue::Blob(bytes)]) => Some(checkpoint::row_of(bytes)?),
+        let seal = match self.latest_cut(id).await? {
+            Some(cut) => Some(cut.seal),
             None => self.base_seal(id).await?,
-            _ => return Err(Error::Corrupt("seal anchor bound".into())),
         };
         let Some(seal) = seal else {
             return Ok(None);

@@ -1315,19 +1315,17 @@ impl<A: RowApplication> Inner<A> {
         for (id, scope) in &scopes {
             self.reseed_ledger(*scope, *id).await?;
         }
-        let seals: BTreeMap<_, _> = self.finalized_seals(domain).await?.into_iter().collect();
         for (id, cuts) in bounds {
-            let Some((_, through)) = cuts.last() else {
-                continue;
-            };
-            self.seal_replayed(id, *through, None).await?;
-            for (depth, _) in cuts {
-                if let Some(seal) = seals.get(&depth) {
-                    self.conn.execute(
-                        "UPDATE secure_replayed SET deciding_seal=? WHERE scope=? AND era=? AND sealed=1 AND deciding_seal IS NULL",
-                        bindings(vec![SqlValue::Blob(seal.to_vec()),SqlValue::Integer(id),SqlValue::Integer(depth - 1)]),
-                    ).await?;
+            let mut after = 0;
+            for cut in cuts {
+                if cut.position > after {
+                    self.seal_replayed(id, after, cut.position, cut.seal)
+                        .await?;
+                    after = cut.position;
                 }
+            }
+            if after > 0 {
+                self.prune_shadowed_outcomes(Some(id)).await?;
             }
         }
         Ok(BTreeSet::new())
@@ -1416,23 +1414,7 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let mut plans = BTreeMap::new();
         for (id, scope) in component {
-            let mut covered = Vec::new();
-            for record in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT depth,position FROM secure_seal_bounds WHERE scope=? ORDER BY depth",
-                        [*id],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Integer(depth), SqlValue::Integer(position)] = record.as_slice()
-                else {
-                    return Err(corrupt());
-                };
-                covered.push((*depth, *position));
-            }
+            let covered = self.seal_bounds(*id).await?;
             let recorded: BTreeSet<Hash> = collect_rows(
                 self.conn
                     .query("SELECT hash FROM secure_replayed WHERE scope=?", [*id])
@@ -1568,11 +1550,10 @@ impl<A: RowApplication> Inner<A> {
 
     async fn covers_any(&self, plan: &Planned, seal: &SignedSeal) -> Result<bool, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
-        let cut = self
-            .finalized_cut(&plan.inputs, seal.id().map_err(credential)?)
-            .await?;
+        let seal_id = seal.id().map_err(credential)?;
+        let cut = plan.inputs.covered.iter().find(|cut| cut.seal == seal_id);
         for ((era, _), _, _, RedoMember { hash, .. }) in &plan.scanned.members {
-            if cut.is_some_and(|(depth, _)| *era >= depth) {
+            if cut.is_some_and(|cut| *era >= cut.depth) {
                 continue;
             }
             let frame = self
@@ -1727,21 +1708,6 @@ impl<A: RowApplication> Inner<A> {
         };
         self.replace_ledger(scope, ledger).await
     }
-    async fn finalized_cut(
-        &self,
-        inputs: &ScanInputs,
-        seal: Commitment,
-    ) -> Result<Option<(i64, i64)>, Error> {
-        let Some((depth, _)) = self
-            .finalized_seals(inputs.scope.domain)
-            .await?
-            .into_iter()
-            .find(|(_, known)| *known == seal)
-        else {
-            return Ok(None);
-        };
-        Ok(inputs.covered.iter().find(|(at, _)| *at == depth).copied())
-    }
     async fn scan_members(
         &self,
         id: i64,
@@ -1751,7 +1717,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<ScannedMembers>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let snapshot = match &start.seal {
-            Some((seal_id, seal)) => Some((seal, self.finalized_cut(inputs, *seal_id).await?)),
+            Some((seal_id, seal)) => {
+                Some((seal, inputs.covered.iter().find(|cut| cut.seal == *seal_id)))
+            }
             None => None,
         };
         let mut members = Vec::new();
@@ -1790,7 +1758,7 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             };
             if let Some((seal, cut)) = snapshot
-                && cut.is_none_or(|(_, bound)| *position <= bound)
+                && cut.is_none_or(|cut| *position <= cut.position)
                 && Self::covers_exact(
                     self.graph_for(extension.scope.domain)?,
                     extension.tip,
@@ -1807,8 +1775,8 @@ impl<A: RowApplication> Inner<A> {
                 kept.insert(hash);
                 continue;
             }
-            let cut = inputs.covered.partition_point(|(_, bound)| bound < position);
-            let era = inputs.covered.get(cut).map_or(open, |(depth, _)| depth - 1);
+            let cut = inputs.covered.partition_point(|cut| cut.position < *position);
+            let era = inputs.covered.get(cut).map_or(open, |cut| cut.depth - 1);
             members.push((
                 (era, stamp(&operation.header)),
                 id,
@@ -1835,7 +1803,7 @@ type Images = Vec<(Commitment, Vec<u8>)>;
 
 struct ScanInputs {
     scope: ResourceScope,
-    covered: Vec<(i64, i64)>,
+    covered: Vec<super::super::compaction::SealCut>,
     recorded: BTreeSet<Hash>,
 }
 

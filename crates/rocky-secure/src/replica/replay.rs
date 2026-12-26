@@ -224,7 +224,7 @@ pub(crate) fn order_bindings(scope: i64, (era, stamp): &Order) -> Result<Vec<Sql
     ])
 }
 
-const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHERE domain=?)";
+const OPEN_ERA: &str = "(SELECT MAX(COALESCE((SELECT MAX(depth) FROM secure_seal_bounds WHERE domain=d.id),0),COALESCE((SELECT depth FROM secure_finalized WHERE domain=d.id AND compacted=1 AND NOT EXISTS(SELECT 1 FROM secure_compaction_lost WHERE domain=d.id) LIMIT 1),0)) FROM (SELECT ? AS id) d)";
 
 pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
 
@@ -600,7 +600,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;
-        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX, None).await)
+        transaction!(inner, |inner| inner
+            .seal_replayed(id, 0, i64::MAX, [0; 32])
+            .await)
     }
 }
 
@@ -1606,19 +1608,21 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn seal_replayed(
         &self,
         scope: i64,
+        after: i64,
         through: i64,
-        seal: Option<Commitment>,
+        seal: Commitment,
     ) -> Result<(), Error> {
-        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
+        const SEALING: &str = "+scope=?1 AND +sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position>?2 AND position<=?3)";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
             for row in collect_rows(
                 self.conn
                     .query(
                         format!(
-                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?3"
+                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?4"
                         ),
                         bindings(vec![
                             SqlValue::Integer(scope),
+                            SqlValue::Integer(after),
                             SqlValue::Integer(through),
                             writer_value(author),
                         ]),
@@ -1640,22 +1644,22 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute(
                 format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {SEALING} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
-                [scope, through],
+                [scope, after, through],
             )
             .await?;
         self.conn
             .execute(
                 format!(
-                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?3 WHERE {SEALING}"
+                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4 WHERE {SEALING}"
                 ),
                 bindings(vec![
                     SqlValue::Integer(scope),
+                    SqlValue::Integer(after),
                     SqlValue::Integer(through),
-                    seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
+                    SqlValue::Blob(seal.to_vec()),
                 ]),
             )
             .await?;
-        self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;
         Ok(())
@@ -2284,7 +2288,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(eras.len() > 1)
     }
 
-    async fn open_era(&self, domain: rocky_core::Scope) -> Result<i64, Error> {
+    pub(super) async fn open_era(&self, domain: rocky_core::Scope) -> Result<i64, Error> {
         match collect_rows(
             self.conn
                 .query(format!("SELECT {OPEN_ERA}"), [encode(&domain)?])

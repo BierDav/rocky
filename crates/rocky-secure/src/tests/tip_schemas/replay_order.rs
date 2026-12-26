@@ -1205,7 +1205,7 @@ async fn an_imported_base_does_not_seal_the_outcome_of_an_edit_it_leaves_out() {
     inner
         .conn
         .execute(
-            format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE {own_edit}"),
+            format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {own_edit}"),
             (),
         )
         .await

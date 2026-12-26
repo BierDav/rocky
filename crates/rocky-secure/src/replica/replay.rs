@@ -26,7 +26,7 @@ pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
 
-const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
+const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_unsealed ON secure_replayed(txn) WHERE sealed=0";
 const REPLAYED_CLOCK_INDEX: &str =
@@ -34,7 +34,7 @@ const REPLAYED_CLOCK_INDEX: &str =
 const REPLAYED_AUTHOR_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_replayed_author ON secure_replayed(scope,era,author,sequence,clock)";
 pub(crate) const KEPT_OUTCOMES: i64 = 4096;
 pub(super) const UNSEALED_WRITES_OF_A_CUT: &str = "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE +scope=? AND +sealed=0 AND (era<>? OR dropped='admission') AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence";
-const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
+const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL,deciding_seal BLOB) WITHOUT ROWID";
 const REPLAYED_REDERIVE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS secure_replayed_rederive(scope INTEGER PRIMARY KEY)";
 const REPLAYED_STUCK_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed_stuck(id INTEGER PRIMARY KEY CHECK(id=1),inputs BLOB NOT NULL,violation TEXT NOT NULL)";
@@ -53,7 +53,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
 
 #[derive(Clone)]
 pub(super) struct Undo {
@@ -385,6 +385,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
+    fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
+        let Some((domain, _)) = &self.workspace.followed else {
+            return Ok(false);
+        };
+        Ok(self.path_index(*domain, seal)?.is_some())
+    }
+
     async fn outcome_of(
         &self,
         transaction: Commitment,
@@ -403,6 +410,7 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Integer(sealed),
                 violated,
                 SqlValue::Integer(based),
+                deciding_seal,
             ] = row.as_slice()
             else {
                 return Err(corrupt());
@@ -417,7 +425,12 @@ impl<A: RowApplication> Inner<A> {
                 _ => return Err(corrupt()),
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
-            let (rank, outcome) = match (reason, *sealed != 0, *based != 0) {
+            let on_path = match deciding_seal {
+                SqlValue::Blob(seal) => self.follows_decision(checkpoint::row_of(seal)?)?,
+                SqlValue::Null => true,
+                _ => return Err(corrupt()),
+            };
+            let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),
                 (None, false, true) => (2, None),
@@ -518,7 +531,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;
-        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX).await)
+        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX, None).await)
     }
 }
 
@@ -1517,7 +1530,12 @@ impl<A: RowApplication> Inner<A> {
         Ok(differing)
     }
 
-    pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
+    pub(super) async fn seal_replayed(
+        &self,
+        scope: i64,
+        through: i64,
+        seal: Option<Commitment>,
+    ) -> Result<(), Error> {
         const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
             for row in collect_rows(
@@ -1554,8 +1572,14 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         self.conn
             .execute(
-                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {SEALING}"),
-                [scope, through],
+                format!(
+                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?3 WHERE {SEALING}"
+                ),
+                bindings(vec![
+                    SqlValue::Integer(scope),
+                    SqlValue::Integer(through),
+                    seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
+                ]),
             )
             .await?;
         self.prune_shadowed_outcomes(Some(scope)).await?;
@@ -2266,7 +2290,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,0,?,?,NULL)"),
+                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,0,?,?,NULL,NULL)"),
                 bindings(vec![
                     SqlValue::Integer(id),
                     era.map_or(SqlValue::Null, SqlValue::Integer),

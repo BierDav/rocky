@@ -804,7 +804,7 @@ impl<A: RowApplication> Inner<A> {
             }
             self.conn
                 .execute(
-                    "UPDATE secure_kept_outcomes SET sealed=0,based=0 WHERE scope=?",
+                    "UPDATE secure_kept_outcomes SET sealed=0,based=0,deciding_seal=NULL WHERE scope=?",
                     [id],
                 )
                 .await?;

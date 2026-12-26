@@ -2958,7 +2958,8 @@ impl<A: RowApplication> Inner<A> {
                     }
                     covered.insert(hash_of(hash)?, header.timestamp);
                     self.place_superseded(&header, encoded).await?;
-                    self.keep_covered(id, hash, &statement.outcomes).await?;
+                    self.keep_covered(id, hash, &statement.outcomes, statement.seal)
+                        .await?;
                     for sql in [
                         "DELETE FROM secure_operations WHERE hash=?",
                         "DELETE FROM secure_outbox WHERE hash=?",

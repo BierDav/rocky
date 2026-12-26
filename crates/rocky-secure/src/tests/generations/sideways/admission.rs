@@ -2,6 +2,11 @@ use super::*;
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_to_a_removed_table_applies_once_its_path_returns() {
+    round_trip(false).await;
+    round_trip(true).await;
+}
+
+async fn round_trip(removed: bool) {
     let lineage = Lineage::pinned(131);
     let dir = Scratch::new().await;
     let identity = PrivateKey::from_bytes(&[132; 32]);
@@ -38,6 +43,10 @@ async fn a_write_to_a_removed_table_applies_once_its_path_returns() {
         (op.header.seq_num, op.header.extensions.author_sequence),
         (0, 0)
     );
+    if removed {
+        alice.receive(frame.clone()).await.unwrap();
+        assert_eq!(scalar(&alice, "SELECT count(*) FROM tags").await, 1);
+    }
     let first = super::super::super::compaction::sign_seal(
         &lineage,
         alice.followed_tip().await,
@@ -92,16 +101,29 @@ async fn a_write_to_a_removed_table_applies_once_its_path_returns() {
         .await
         .unwrap();
     let scope = lineage.scope("tags");
-    alice.receive(frame.clone()).await.unwrap();
+    if !removed {
+        alice.receive(frame.clone()).await.unwrap();
+    }
     drop(alice);
     alice = lineage.open_with(&path, security(), 4, None).await.unwrap();
     alice.audit(lineage.scope("items")).await.unwrap();
+    if removed {
+        let revoked = crate::tests::compaction::revoked_signers::node_revocation(
+            &lineage,
+            &keys[1],
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        );
+        alice.learn_revocations(&revoked).await.unwrap();
+    }
     follow(&lineage, &alice, (&identity, &keys[0]), "main", 3).await;
     let restored = vec![vec![text("late"), text("restored")]];
     assert_eq!(select(&alice, "SELECT key,label FROM tags").await, restored);
     alice.rebuild_projection(scope).await.unwrap();
     alice.audit(scope).await.unwrap();
-    alice.receive(frame.clone()).await.unwrap();
+    if !removed {
+        alice.receive(frame.clone()).await.unwrap();
+    }
     assert_eq!(
         select(&alice, "SELECT key,label FROM tags").await,
         restored,

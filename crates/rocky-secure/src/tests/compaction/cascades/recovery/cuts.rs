@@ -281,3 +281,41 @@ async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
     decided_by(&a, token, shared).await;
     a.audit(items).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
+    let lineage = Lineage::pinned(211);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[212; 32]);
+    let a = open(&lineage, &dir, "a", &key).await;
+    follow_main(&lineage, &a).await;
+    let token = insert_x(&a).await;
+    let shared = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "later").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    insert(&a, "tail", "unsealed after fork").await;
+    seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        scalar(
+            &a,
+            &format!(
+                "SELECT count(*) FROM secure_replayed_seals WHERE seal=X'{}'",
+                hex(&shared)
+            )
+        )
+        .await,
+        0
+    );
+    let (_, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    let a = restart(&lineage, &dir, &key, a, token, shared).await;
+    let report = a.compact(lineage.domain, 1).await.unwrap();
+    assert_eq!(report.compacted, Some(shared), "{report:?}");
+    let base = a.checkpoint(lineage.scope("items")).await.unwrap();
+    assert_eq!(base.statement.seal, Some(shared));
+    assert_eq!(base.statement.rows.count, 1);
+    a.audit(lineage.scope("items")).await.unwrap();
+}

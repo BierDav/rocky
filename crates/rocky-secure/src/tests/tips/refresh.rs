@@ -201,10 +201,10 @@ async fn snapshot(replica: &Replica) -> Vec<Vec<Vec<SqlValue>>> {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn metadata_close_is_discovered_lazily_per_author_and_sequence() {
+async fn a_close_immediately_removes_the_excluded_rows_per_author_and_sequence() {
     let (f, _dir, a, frames, statement) = fixture().await;
     let close = SignedSeal::sign(statement, &f.publisher).unwrap();
-    let before_rows = a.snapshot(f.public).await.unwrap().rows;
+    assert_eq!(a.snapshot(f.public).await.unwrap().rows.len(), 4);
     a.receive_tip_statements(&[TipStatement::Seal(close)])
         .await
         .unwrap();
@@ -214,11 +214,11 @@ async fn metadata_close_is_discovered_lazily_per_author_and_sequence() {
             "SELECT count(*) FROM secure_operations WHERE status='applied'"
         )
         .await,
-        4
+        2
     );
     assert_eq!(
         scalar(&a, "SELECT count(*) FROM secure_held_frames").await,
-        0
+        2
     );
     let checks: Vec<_> = frames
         .iter()
@@ -247,19 +247,7 @@ async fn metadata_close_is_discovered_lazily_per_author_and_sequence() {
         encoded(&page(&a, f.public).await.unwrap()),
         encoded(&frames[2..])
     );
-    assert_eq!(
-        scalar(
-            &a,
-            "SELECT count(*) FROM secure_operations WHERE status='applied'"
-        )
-        .await,
-        2
-    );
-    assert_eq!(
-        a.snapshot(f.public).await.unwrap().rows,
-        before_rows,
-        "holding records original writes without rewriting projection"
-    );
+    assert_eq!(a.snapshot(f.public).await.unwrap().rows.len(), 2);
     let once = snapshot(&a).await;
     assert_eq!(
         encoded(&page(&a, f.public).await.unwrap()),
@@ -269,12 +257,10 @@ async fn metadata_close_is_discovered_lazily_per_author_and_sequence() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn failed_later_hold_keeps_committed_bundles_then_retry_and_reopen_agree() {
+async fn failed_later_hold_rolls_back_the_close_then_retry_and_reopen_agree() {
     let (f, dir, a, frames, statement) = fixture().await;
     let close = SignedSeal::sign(statement, &f.publisher).unwrap();
-    a.receive_tip_statements(&[TipStatement::Seal(close.clone())])
-        .await
-        .unwrap();
+    let closing = [TipStatement::Seal(close.clone())];
     let later = frames[2..]
         .iter()
         .max_by_key(|frame| frame.operation_ref().unwrap().header.public_key)
@@ -299,57 +285,29 @@ async fn failed_later_hold_keeps_committed_bundles_then_retry_and_reopen_agree()
         .collect();
     a.inner.lock(crate::replica::Class::Background).await.conn.execute(&format!("CREATE TEMP TRIGGER fail_later_hold BEFORE UPDATE OF status ON secure_operations WHEN NEW.hash=X'{hex}' AND NEW.status='held' BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=X'{first_hex}') THEN RAISE(ABORT,'first candidate not held') END; SELECT RAISE(ABORT,'later hold failure'); END"), ()).await.unwrap();
     let before_rows = a.snapshot(f.public).await.unwrap();
-    let measurements = a.lock_measurements();
-    measurements.start();
-    let error = page(&a, f.public).await.unwrap_err();
+    let error = a.receive_tip_statements(&closing).await.unwrap_err();
     assert!(error.to_string().contains("later hold failure"), "{error}");
     assert_eq!(a.snapshot(f.public).await.unwrap().rows, before_rows.rows);
-    let held = a.inner.lock(crate::replica::Class::Background).await;
-    assert_eq!(
-        rows(
-            &held.conn,
-            "SELECT hash FROM secure_held_frames ORDER BY hash"
-        )
-        .await
-        .unwrap(),
-        vec![vec![SqlValue::Blob(first.as_bytes().to_vec())]]
-    );
-    for (hash, status) in [(first, "held"), (later, "applied")] {
-        assert_eq!(
-            crate::storage::collect_rows(
-                held.conn
-                    .query(
-                        "SELECT status FROM secure_operations WHERE hash=?",
-                        [hash.as_bytes().to_vec()]
-                    )
-                    .await
-                    .unwrap()
-            )
+    assert!(
+        a.tip_graph(f.public.domain)
             .await
-            .unwrap(),
-            vec![vec![SqlValue::Text(status.into())]]
-        );
-    }
-    drop(held);
-    let measured = measurements.stop();
-    for holder in measured.holders.values() {
-        assert!(
-            holder
-                .units
-                .get("held_refresh_record")
-                .into_iter()
-                .flatten()
-                .all(|(count, _)| *count <= 64)
-        );
-        assert!(
-            holder
-                .units
-                .get("held_refresh_frame")
-                .into_iter()
-                .flatten()
-                .all(|(count, _)| *count <= 1)
-        );
-    }
+            .unwrap()
+            .seal(close.statement.tip)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM secure_held_frames").await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &a,
+            "SELECT count(*) FROM secure_operations WHERE status='applied'"
+        )
+        .await,
+        4
+    );
     a.inner
         .lock(crate::replica::Class::Background)
         .await
@@ -357,6 +315,7 @@ async fn failed_later_hold_keeps_committed_bundles_then_retry_and_reopen_agree()
         .execute("DROP TRIGGER fail_later_hold", ())
         .await
         .unwrap();
+    a.receive_tip_statements(&closing).await.unwrap();
     assert_eq!(
         encoded(&page(&a, f.public).await.unwrap()),
         encoded(&frames[2..])
@@ -521,11 +480,9 @@ async fn refresh_checks_index_coordinates_and_only_opens_candidate_frames() {
         .await
         .unwrap();
     a.audit(f.public).await.unwrap();
-    a.receive_tip_statements(&[TipStatement::Seal(
+    let closing = [TipStatement::Seal(
         SignedSeal::sign(statement, &f.publisher).unwrap(),
-    )])
-    .await
-    .unwrap();
+    )];
     a.inner
         .lock(crate::replica::Class::Background)
         .await
@@ -538,7 +495,7 @@ async fn refresh_checks_index_coordinates_and_only_opens_candidate_frames() {
         .unwrap();
     let before_rows = a.snapshot(f.public).await.unwrap().rows;
     assert!(
-        page(&a, f.public).await.is_err(),
+        a.receive_tip_statements(&closing).await.is_err(),
         "held candidates must open and verify original frames"
     );
     assert_eq!(a.snapshot(f.public).await.unwrap().rows, before_rows);
@@ -571,7 +528,7 @@ async fn refresh_checks_index_coordinates_and_only_opens_candidate_frames() {
         .await
         .unwrap();
     assert!(
-        page(&a, f.public).await.is_err(),
+        a.receive_tip_statements(&closing).await.is_err(),
         "candidate headers remain verified"
     );
     a.inner
@@ -588,6 +545,7 @@ async fn refresh_checks_index_coordinates_and_only_opens_candidate_frames() {
         )
         .await
         .unwrap();
+    a.receive_tip_statements(&closing).await.unwrap();
     assert_eq!(
         encoded(&page(&a, f.public).await.unwrap()),
         encoded(&frames[2..])

@@ -156,14 +156,10 @@ async fn there_and_back(rebuild: Rebuild, dev_version: u32) {
     )
     .await;
     assert_eq!(select(&alice, TITLES).await, at_first);
-    assert!(alice.held_changes().await.unwrap().is_empty());
+    assert_eq!(alice.held_changes().await.unwrap().len(), 2);
     assert_eq!(scalar(&alice, "SELECT count(*) FROM secure_voids").await, 0);
-    let branch_node = PrivateKey::new();
     alice
-        .register_line_node(crate::LineNode {
-            credentials: lineage.certified(dev_version, &identity, &branch_node),
-            key: branch_node,
-        })
+        .register_line_node(lineage.next_line_node_for(dev_version, &identity, &alice_key))
         .await
         .unwrap();
     identity_insert(
@@ -187,7 +183,7 @@ async fn there_and_back(rebuild: Rebuild, dev_version: u32) {
         "a write on `dev`, by its own line node, stays there"
     );
     assert_eq!(crate::storage::rows(&alice.inner.lock(crate::replica::Class::Background).await.conn,"SELECT 'O',scope,author,sequence FROM secure_identity_own UNION ALL SELECT 'R',entry,bytes,chain FROM secure_admission_entries UNION ALL SELECT 'C',identity,entry,provenance FROM secure_admission_claims").await.unwrap(), journal);
-    assert!(alice.held_changes().await.unwrap().is_empty());
+    assert_eq!(alice.held_changes().await.unwrap().len(), 1);
     assert_eq!(scalar(&alice, "SELECT count(*) FROM secure_voids").await, 0);
     alice.audit(lineage.scope("items")).await.unwrap();
     dave.follow_bookmark(lineage.domain, "main")

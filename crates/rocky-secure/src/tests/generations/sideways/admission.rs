@@ -108,7 +108,10 @@ async fn a_write_to_a_removed_table_applies_once_its_path_returns() {
         "a duplicate changes nothing"
     );
     drop(alice);
-    let alice = lineage.reopen(&path, &keys[0], 3, 3).await.unwrap();
+    let alice = lineage
+        .open_certified(&path, (&identity, &keys[0]), 3, None)
+        .await
+        .unwrap();
     alice.audit(scope).await.unwrap();
     assert_eq!(select(&alice, "SELECT key,label FROM tags").await, restored);
 }

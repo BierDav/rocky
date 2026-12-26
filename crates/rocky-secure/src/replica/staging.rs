@@ -236,7 +236,7 @@ impl<A: RowApplication> Inner<A> {
         let result = transaction!(self, |inner| {
             inner.release_schema_stage(stage).await?;
             inner.load_tip_graphs().await?;
-            inner.reseed_domain_ledgers(stage.scope).await
+            inner.reconcile_domain(stage.scope).await
         });
         if result.is_err() {
             self.graphs = graphs;

@@ -386,10 +386,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 impl<A: RowApplication> Inner<A> {
     fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
-        let Some((domain, _)) = &self.workspace.followed else {
+        let Some((domain, name)) = &self.workspace.followed else {
             return Ok(false);
         };
-        Ok(self.path_index(*domain, seal)?.is_some())
+        let graph = self.graph_for(*domain)?;
+        let Some(target) = graph.bookmark(name).map_err(credential)? else {
+            return Ok(false);
+        };
+        Ok(self.path_at(graph, target)?.ids.contains(&seal))
     }
 
     async fn outcome_of(

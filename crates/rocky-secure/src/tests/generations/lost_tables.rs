@@ -405,9 +405,7 @@ async fn an_applied_half_leaves_the_lost_line_although_the_other_was_refused() {
         line.devices[READS].install_key(key).await.unwrap();
     }
     let reads = &line.devices[READS];
-    let refused = "SELECT COUNT(*) FROM secure_operations WHERE status='rejected'";
-    assert!(scalar(reads, refused).await > 0);
-
+    assert!(scalar(reads, "SELECT COUNT(*) FROM secure_revoked_heads").await > 0);
     let followed = line.try_follow(READS, |version| SecureConfig {
         revocations: revocations.clone(),
         ..line.config(READS, version)

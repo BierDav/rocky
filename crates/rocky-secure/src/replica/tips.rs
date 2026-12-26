@@ -862,7 +862,7 @@ impl<A: RowApplication> Inner<A> {
         }
         if changed {
             for domain in self.graphs.keys().copied().collect::<Vec<_>>() {
-                self.reseed_domain_ledgers(domain).await?;
+                self.reconcile_domain(domain).await?;
             }
         }
         Ok(changed)
@@ -1264,22 +1264,19 @@ impl<A: RowApplication> Inner<A> {
         target: TipId,
     ) -> Result<(), Error> {
         self.invalidate_context();
-        let moved = match self.pending_intent().await? {
-            Some((pending, bookmark, moved)) => moved && pending == scope && bookmark == name,
-            None => self
-                .workspace
-                .followed
-                .as_ref()
-                .is_some_and(|(followed, bookmark)| *followed == scope && bookmark == name),
-        };
         let graph = self.graph_for(scope)?;
         let schema = graph.schema(target).map_err(credential)?;
         if schema != self.manifest || !self.missing_live_schemas().await?.is_empty() {
             self.conn.execute(
-                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,bookmark=excluded.bookmark,tip=excluded.tip,manifest=excluded.manifest,moved=excluded.moved",
-                bindings(vec![SqlValue::Blob(encode(&scope)?), SqlValue::Text(name.into()), SqlValue::Blob(encode(&target)?), SqlValue::Blob(schema.to_vec()), SqlValue::Integer(i64::from(moved))]),
+                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,bookmark=excluded.bookmark,tip=excluded.tip,manifest=excluded.manifest",
+                bindings(vec![SqlValue::Blob(encode(&scope)?), SqlValue::Text(name.into()), SqlValue::Blob(encode(&target)?), SqlValue::Blob(schema.to_vec())]),
             ).await?;
-            self.reseed_domain_ledgers(scope).await?;
+            if !Self::closing_bound(graph, self.workspace.tip)?.is_empty()
+                && self.hold_line_writes(scope, self.workspace.tip).await? > 0
+            {
+                self.rebuild_tip_workspace(scope).await?;
+            }
+            self.reconcile_domain(scope).await?;
             return self.store_followed(scope, name, self.workspace.tip).await;
         }
         self.conn
@@ -1293,18 +1290,16 @@ impl<A: RowApplication> Inner<A> {
         let old_tip = self.workspace.tip;
         let old_author = self.node_author.clone();
         let old_nodes = self.line_nodes.clone();
-        if moved && !forward {
-            self.hold_line_writes(scope, self.workspace.tip, target)
-                .await?;
-        }
+        let closed = !Self::closing_bound(graph, target)?.is_empty();
+        let hidden = (!forward || closed) && self.hold_line_writes(scope, target).await? > 0;
         self.workspace.tip = target;
         let result = async {
             self.select_line(scope, target).await?;
-            if !forward {
+            if !forward || hidden {
                 self.rebuild_tip_workspace(scope).await?;
             }
             self.store_followed(scope, name, target).await?;
-            self.reseed_domain_ledgers(scope).await
+            self.reconcile_domain(scope).await
         }
         .await;
         if result.is_err() {
@@ -1543,6 +1538,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     ) -> Result<usize, Error> {
         let statements = &self.refuse_past_cut(statements).await?;
         if self.holds_all(statements).await? {
+            self.settle().await?;
             return Ok(0);
         }
         self.check_statements(statements).await?;
@@ -1716,6 +1712,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             new.push((id, statement));
         }
         if new.is_empty() {
+            drop(inner);
+            self.settle().await?;
             return Ok(0);
         }
         let changed: BTreeSet<Scope> = new.iter().map(|(_, statement)| statement.scope()).collect();
@@ -1810,7 +1808,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.revalidate_finalized(scope, true).await?;
             }
             for domain in graphs.keys() {
-                inner.reseed_domain_ledgers(*domain).await?;
+                inner.reconcile_domain(*domain).await?;
             }
             if inner.workspace.tip != old_tip
                 && old_followed.as_ref().is_some_and(|(scope, _)| {

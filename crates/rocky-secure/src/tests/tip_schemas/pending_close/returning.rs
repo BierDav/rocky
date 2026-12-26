@@ -197,6 +197,7 @@ async fn checkpoint_an_applied_half(already_held: bool) {
             .is_some()
     );
     let (_, _, tag) = write_pair(&lineage, &writer).await;
+    let tag_hash = hash(&tag);
     assert_eq!(reader.receive(tag).await.unwrap(), ReceiveStatus::Applied);
     let count = "SELECT count(*) FROM tags WHERE key='tag'";
     assert_eq!(scalar(&reader, count).await, 1);
@@ -208,8 +209,10 @@ async fn checkpoint_an_applied_half(already_held: bool) {
     if already_held {
         assert_eq!(reader.held_changes().await.unwrap().len(), 1);
     }
-    compaction::import_checkpoint_with(lineage.credentials(2, &c), &issuer, &reader, &c, tags)
-        .await;
+    let report =
+        compaction::import_checkpoint_with(lineage.credentials(2, &c), &issuer, &reader, &c, tags)
+            .await;
+    assert!(!report.reapplied.contains(&tag_hash));
     assert_eq!(scalar(&reader, count).await, 0);
     assert_eq!(scalar(&reader, "SELECT count(*) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE o.status='held'").await,0);
     assert_eq!(reader.held_changes().await.unwrap().len(), 1);
@@ -223,6 +226,15 @@ async fn checkpoint_an_applied_half(already_held: bool) {
 
 #[tokio::test]
 async fn removed_table_decisions_are_final_only_on_the_deciding_path() {
+    removed_table_decisions(false).await;
+}
+
+#[tokio::test]
+async fn a_pending_schema_uses_the_resolved_bookmark_for_finality() {
+    removed_table_decisions(true).await;
+}
+
+async fn removed_table_decisions(pending: bool) {
     let lineage = Lineage::pinned(86);
     let dir = Scratch::new().await;
     let [x, t, a, b] = [80, 81, 82, 83].map(key);
@@ -259,6 +271,10 @@ async fn removed_table_decisions_are_final_only_on_the_deciding_path() {
         ]
     };
     let readers = [&one, &both];
+    if pending {
+        let winner = usize::from(histories[1].0 < histories[0].0);
+        histories[winner].1 = lineage.publish(readers[winner], 5).await.unwrap();
+    }
     for (i, reader) in readers.iter().enumerate() {
         assert_eq!(
             reader.transaction_outcome(txn).await.unwrap(),
@@ -270,6 +286,25 @@ async fn removed_table_decisions_are_final_only_on_the_deciding_path() {
             .unwrap();
     }
     for (i, reader) in readers.iter().enumerate() {
+        let won = histories[i].0 < histories[1 - i].0;
+        assert_eq!(
+            reader.transaction_outcome(txn).await.unwrap(),
+            Some(answers(won)[i])
+        );
+    }
+    drop((one, both));
+    for (i, (name, k)) in [("a", &a), ("b", &b)].into_iter().enumerate() {
+        let mut config = lineage.config(4, k);
+        config.credentials = lineage.credentials(3, k);
+        config.manifest = lineage.config(3, k).manifest;
+        let reader = EncryptedReplica::open(
+            &dir.path().join(format!("{name}.db")),
+            lineage.app(4),
+            config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.pending_schema().await.unwrap().is_some(), pending);
         let won = histories[i].0 < histories[1 - i].0;
         assert_eq!(
             reader.transaction_outcome(txn).await.unwrap(),
@@ -297,6 +332,15 @@ fn ranked_rival(cover: Option<AuthorMark>, wins: bool) -> (Lineage, SignedSeal) 
 
 #[tokio::test]
 async fn a_winning_continuation_of_the_same_tip_replays_excluded_writes() {
+    winning_continuation(false).await;
+}
+
+#[tokio::test]
+async fn retrying_a_committed_graph_after_a_flush_failure_finishes_settlement() {
+    winning_continuation(true).await;
+}
+
+async fn winning_continuation(retry: bool) {
     let (lineage, rival) = ranked_rival(None, true);
     let dir = Scratch::new().await;
     let [a, b] = [83, 84].map(key);
@@ -307,13 +351,33 @@ async fn a_winning_continuation_of_the_same_tip_replays_excluded_writes() {
     assert_eq!(stage.source, rival.statement.tip);
     hold(&reader, &stage, vec![frame]).await;
     let next = rival.successor().unwrap().unwrap();
-    reader
-        .receive_tip_statements(&[
-            TipStatement::Seal(rival),
-            bookmark(&lineage, Some(stage.source), next),
-        ])
-        .await
-        .unwrap();
+    let statements = [
+        TipStatement::Seal(rival),
+        bookmark(&lineage, Some(stage.source), next),
+    ];
+    if retry {
+        reader.fail_flushes(1).await;
+        assert!(reader.receive_tip_statements(&statements).await.is_err());
+        assert_eq!(reader.followed_tip().await, next);
+        assert_eq!(
+            scalar(
+                &reader,
+                "SELECT count(*) FROM secure_operations WHERE status='pending'"
+            )
+            .await,
+            1
+        );
+        assert!(
+            reader
+                .frontier(lineage.scope("tags"))
+                .await
+                .unwrap()
+                .logs
+                .iter()
+                .all(|log| log.applied == 0)
+        );
+    }
+    reader.receive_tip_statements(&statements).await.unwrap();
     assert_eq!(reader.followed_tip().await, next);
     assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 1);
     assert!(reader.held_changes().await.unwrap().is_empty());
@@ -335,32 +399,12 @@ async fn following_a_same_schema_bookmark_settles_sql_before_returning() {
         from,
         writer.seal_frontier(lineage.domain, false).await.unwrap(),
     );
-    let opening = SignedTipOpening::sign(
-        TipOpeningStatement {
-            format: rocky_credentials::TIP_OPENING_FORMAT,
-            scope: lineage.domain,
-            seal: signed.id().unwrap(),
-            schema: lineage.definition(3).hash(),
-        },
-        lineage.publisher(),
-    )
-    .unwrap();
-    let dev = SignedBookmarkMove::sign(
-        BookmarkMoveStatement {
-            format: rocky_credentials::BOOKMARK_MOVE_FORMAT,
-            scope: lineage.domain,
-            name: "dev".into(),
-            from: None,
-            to: Some(opening.tip().unwrap()),
-        },
-        lineage.publisher(),
-    )
-    .unwrap();
+    let (opening, dev) = dev_opening(&lineage, &signed, 3);
     writer
         .receive_tip_statements(&[
             TipStatement::Seal(signed),
-            TipStatement::Opening(opening),
-            TipStatement::Bookmark(dev),
+            opening,
+            dev,
             bookmark(&lineage, Some(from), root),
         ])
         .await
@@ -455,6 +499,51 @@ async fn a_competing_close_covering_the_current_tip_skips_an_unknown_epoch() {
         scalar(&reader, "SELECT count(*) FROM secure_operations").await,
         0
     );
+}
+
+#[tokio::test]
+async fn a_held_page_takes_a_write_that_counts_again_on_the_current_tip() {
+    let (lineage, rival) = ranked_rival(None, true);
+    let [a, b] = [83, 84].map(key);
+    for readable in [true, false] {
+        let dir = Scratch::new().await;
+        let writer = open(&lineage, &dir, "writer", &a).await;
+        let reader = open(&lineage, &dir, "reader", &b).await;
+        if !readable {
+            writer
+                .install_key_epoch(KeyMaterial::new(lineage.scope("tags"), 2, [7; 32]))
+                .await
+                .unwrap();
+        }
+        let (_, frame) = insert_tag(&writer).await;
+        let stage = super::super::staging::candidate(&lineage, &reader).await;
+        reader
+            .receive_tip_statements(&stage.statements[..1])
+            .await
+            .unwrap();
+        reader
+            .receive_tip_statements(&[TipStatement::Seal(rival.clone())])
+            .await
+            .unwrap();
+        assert_eq!(reader.followed_tip().await, stage.source);
+        reader
+            .receive_held_frames(vec![frame.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(&reader, "SELECT count(*) FROM tags").await,
+            i64::from(readable)
+        );
+        if !readable {
+            reader
+                .install_key_epoch(KeyMaterial::new(lineage.scope("tags"), 2, [7; 32]))
+                .await
+                .unwrap();
+            reader.receive_held_frames(vec![frame]).await.unwrap();
+            assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 1);
+        }
+        assert!(reader.held_changes().await.unwrap().is_empty());
+    }
 }
 
 fn rotated(lineage: &Lineage, node: &PrivateKey, version: u32, restored: bool) -> SecureConfig {
@@ -620,4 +709,510 @@ async fn a_cached_empty_listing_retries_a_new_clock_wait_after_its_deadline() {
     let listed = reader.held_changes().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, writer.transaction_of(late.handle));
+}
+
+fn pinned_bookmark(lineage: &Lineage, name: &str, tip: rocky_core::TipId) -> TipStatement {
+    TipStatement::Bookmark(
+        SignedBookmarkMove::sign(
+            BookmarkMoveStatement {
+                format: rocky_credentials::BOOKMARK_MOVE_FORMAT,
+                scope: lineage.domain,
+                name: name.into(),
+                from: None,
+                to: Some(tip),
+            },
+            lineage.publisher(),
+        )
+        .unwrap(),
+    )
+}
+
+fn dev_opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatement, TipStatement) {
+    let opening = SignedTipOpening::sign(
+        TipOpeningStatement {
+            format: rocky_credentials::TIP_OPENING_FORMAT,
+            scope: lineage.domain,
+            seal: seal.id().unwrap(),
+            schema: lineage.definition(version).hash(),
+        },
+        lineage.publisher(),
+    )
+    .unwrap();
+    let dev = pinned_bookmark(lineage, "dev", opening.tip().unwrap());
+    (TipStatement::Opening(opening), dev)
+}
+
+#[tokio::test]
+async fn returning_to_a_continuation_replays_a_previously_positioned_write() {
+    return_after_losing_line(false).await;
+}
+
+#[tokio::test]
+async fn removing_the_writer_before_or_after_returning_keeps_prior_admission() {
+    return_after_losing_line(true).await;
+}
+
+async fn return_after_losing_line(remove: bool) {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let [a, b, c] = [83, 84, 85].map(key);
+    let writer = open_at_the_sealed_schema(&lineage, &dir, "writer", &a).await;
+    let early = open_at_the_sealed_schema(&lineage, &dir, "early", &b).await;
+    let late = open_at_the_sealed_schema(&lineage, &dir, "late", &c).await;
+    let root = writer.followed_tip().await;
+    seal(&lineage, &writer).await;
+    let (txn, frame) = insert_tag(&writer).await;
+    let from = writer.followed_tip().await;
+    let signed = sign_seal(
+        &lineage,
+        from,
+        writer.seal_frontier(lineage.domain, false).await.unwrap(),
+    );
+    let mut changes = vec![
+        TipStatement::Seal(signed.clone()),
+        bookmark(&lineage, Some(from), root),
+    ];
+    if remove {
+        let (opening, dev) = dev_opening(&lineage, &signed, 3);
+        changes.extend([opening, dev]);
+    } else {
+        changes.push(pinned_bookmark(&lineage, "dev", from));
+    }
+    let history = crate::tests::all_tip_statements(&writer).await;
+    let revoked = compaction::revoked_signers::node_revocation(
+        &lineage,
+        &a,
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    for (i, reader) in [&early, &late].into_iter().enumerate() {
+        reader.receive_tip_statements(&history).await.unwrap();
+        if remove || i == 0 {
+            reader.receive(frame.clone()).await.unwrap();
+            assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
+        }
+        reader.receive_tip_statements(&changes).await.unwrap();
+        assert_eq!(reader.followed_tip().await, root);
+        if !remove && i == 1 {
+            reader
+                .receive_held_frames(vec![frame.clone()])
+                .await
+                .unwrap();
+        }
+        assert_eq!(reader.held_changes().await.unwrap().len(), 1);
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 0);
+        if remove && i == 0 {
+            reader.learn_revocations(&revoked).await.unwrap();
+        }
+        reader.follow_bookmark(lineage.domain, "dev").await.unwrap();
+        if remove && i == 1 {
+            reader.learn_revocations(&revoked).await.unwrap();
+        }
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
+        assert!(reader.held_changes().await.unwrap().is_empty());
+        assert_eq!(
+            reader.transaction_outcome(txn).await.unwrap(),
+            Some(TransactionOutcome::Applied { sealed: false })
+        );
+    }
+}
+
+fn rival_history(lineage: &Lineage, rival: &SignedSeal) -> [TipStatement; 4] {
+    let (opening, dev) = dev_opening(lineage, rival, 2);
+    [
+        TipStatement::Seal(rival.clone()),
+        bookmark(
+            lineage,
+            Some(rival.statement.tip),
+            rival.successor().unwrap().unwrap(),
+        ),
+        opening,
+        dev,
+    ]
+}
+
+#[tokio::test]
+async fn a_return_waiting_for_a_key_survives_another_bookmark_switch() {
+    let (lineage, rival) = ranked_rival(None, true);
+    let dir = Scratch::new().await;
+    let [a, b] = [83, 84].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    let (txn, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &reader).await;
+    hold(&reader, &stage, vec![frame.clone()]).await;
+    drop(reader);
+    let reader = EncryptedReplica::open(
+        &dir.path().join("reader.db"),
+        lineage.app(2),
+        rotated(&lineage, &b, 2, false),
+    )
+    .await
+    .unwrap();
+    reader
+        .receive_tip_statements(&rival_history(&lineage, &rival))
+        .await
+        .unwrap();
+    for name in ["main", "dev", "main"] {
+        reader.follow_bookmark(lineage.domain, name).await.unwrap();
+        let held = reader.held_changes().await.unwrap();
+        assert_eq!(held.len(), 1, "{name}");
+        assert_eq!(held[0].id, txn);
+    }
+    reader
+        .install_key_epoch(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    reader.receive(frame).await.unwrap();
+    assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 1);
+    assert!(reader.held_changes().await.unwrap().is_empty());
+}
+
+async fn sync_tables(
+    lineage: &Lineage,
+    (client, c): (&Replica, &PrivateKey),
+    (server, s): (&Replica, &PrivateKey),
+) {
+    let (mut link, mut serving) = crate::network::link::testing::sessions(
+        (client, c.clone(), lineage.credentials(2, c)),
+        (server, s.clone(), lineage.credentials(2, s)),
+    )
+    .await
+    .unwrap();
+    let scopes = ["tags", "items"].map(|table| lineage.scope(table));
+    let quota = MAX_SECURE_FRAME / 2;
+    let (served, ()) = tokio::join!(serving.serve_to_end(server), async {
+        assert!(
+            !link
+                .sync_held_changes(client, &scopes, quota)
+                .await
+                .unwrap()
+        );
+        for scope in scopes {
+            link.trade(client, scope, quota).await.unwrap();
+            link.push(client, scope, quota).await.unwrap();
+        }
+        link.close().await.unwrap();
+    });
+    served.unwrap();
+}
+
+#[tokio::test]
+async fn an_unfollowed_held_frame_does_not_block_unrelated_rows() {
+    let (lineage, rival) = ranked_rival(None, true);
+    let dir = Scratch::new().await;
+    let [a, b, c] = [83, 84, 85].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let source = open(&lineage, &dir, "source", &b).await;
+    let reader = open(&lineage, &dir, "reader", &c).await;
+    let (_, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &source).await;
+    hold(&source, &stage, vec![frame.clone()]).await;
+    for replica in [&source, &reader] {
+        replica
+            .receive_tip_statements(&rival_history(&lineage, &rival))
+            .await
+            .unwrap();
+        replica
+            .follow_bookmark(lineage.domain, "dev")
+            .await
+            .unwrap();
+    }
+    source
+        .register_line_node(lineage.next_line_node(2, &b))
+        .await
+        .unwrap();
+    insert(&source, "live", "unrelated").await;
+    reader.receive_held_frames(vec![frame]).await.unwrap();
+    sync_tables(&lineage, (&reader, &c), (&source, &b)).await;
+    assert_eq!(items(&reader).await.len(), 1);
+    assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 0);
+}
+
+#[tokio::test]
+async fn an_unchanged_second_sync_sends_no_settled_held_frames() {
+    let (lineage, rival) = ranked_rival(None, true);
+    let dir = Scratch::new().await;
+    let [a, b, c] = [83, 84, 85].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let source = open(&lineage, &dir, "source", &b).await;
+    let reader = open(&lineage, &dir, "reader", &c).await;
+    let (_, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &source).await;
+    hold(&source, &stage, vec![frame.clone()]).await;
+    for replica in [&source, &reader] {
+        replica
+            .receive_tip_statements(&rival_history(&lineage, &rival))
+            .await
+            .unwrap();
+    }
+    reader.receive(frame).await.unwrap();
+    sync_tables(&lineage, (&reader, &c), (&source, &b)).await;
+    for replica in [&source, &reader] {
+        assert!(replica.held_changes().await.unwrap().is_empty());
+        assert_eq!(scalar(replica, "SELECT count(*) FROM tags").await, 1);
+    }
+    let ends = [source.lock_measurements(), reader.lock_measurements()];
+    for measurements in &ends {
+        measurements.start();
+    }
+    sync_tables(&lineage, (&reader, &c), (&source, &b)).await;
+    for measurements in ends {
+        let measured = measurements.stop();
+        let visited: u64 = measured
+            .holders
+            .values()
+            .flat_map(|holder| holder.units.get("held_page_record").into_iter().flatten())
+            .map(|(count, _)| *count)
+            .sum();
+        assert_eq!(visited, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_close_on_another_bookmark_removes_writes_on_the_pinned_tip() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let [a, b, c] = [83, 84, 85].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let early = open(&lineage, &dir, "early", &b).await;
+    let late = open(&lineage, &dir, "late", &c).await;
+    let (_, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &late).await;
+    for (i, reader) in [&early, &late].into_iter().enumerate() {
+        reader
+            .receive_tip_statements(&[pinned_bookmark(&lineage, "closed", stage.source)])
+            .await
+            .unwrap();
+        reader
+            .follow_bookmark(lineage.domain, "closed")
+            .await
+            .unwrap();
+        if i == 0 {
+            reader.receive(frame.clone()).await.unwrap();
+        }
+        reader
+            .receive_tip_statements(&stage.statements)
+            .await
+            .unwrap();
+        if i == 1 {
+            reader.receive(frame.clone()).await.unwrap();
+        }
+        assert_eq!(reader.followed_tip().await, stage.source);
+        assert_eq!(reader.held_changes().await.unwrap().len(), 1);
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_write_waiting_for_its_predecessor_survives_a_bookmark_round_trip() {
+    let (lineage, rival) = ranked_rival(None, true);
+    let dir = Scratch::new().await;
+    let [a, b] = [83, 84].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    for replica in [&writer, &reader] {
+        replica
+            .receive_tip_statements(&rival_history(&lineage, &rival))
+            .await
+            .unwrap();
+    }
+    let (_, first) = insert_tag(&writer).await;
+    let next = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('next','t')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let second = only(next.frames);
+    assert_eq!(
+        reader.receive(second.clone()).await.unwrap(),
+        ReceiveStatus::PendingDependencies
+    );
+    reader.follow_bookmark(lineage.domain, "dev").await.unwrap();
+    reader
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    reader.receive(first).await.unwrap();
+    reader.receive(second).await.unwrap();
+    assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 2);
+    assert!(reader.held_changes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prepared_schema_cannot_undo_a_removal_learned_before_installation() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let [a, b, c] = [83, 84, 85].map(key);
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let early = open(&lineage, &dir, "early", &b).await;
+    let late = open(&lineage, &dir, "late", &c).await;
+    let (_, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &early).await;
+    let revoked = compaction::revoked_signers::node_revocation(
+        &lineage,
+        &a,
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    for (reader, k, stale) in [(&early, &b, true), (&late, &c, false)] {
+        hold(reader, &stage, vec![frame.clone()]).await;
+        let mut config = lineage.config(3, k);
+        reader.learn_revocations(&revoked).await.unwrap();
+        let learned = reader.revocations().await;
+        if !stale {
+            config.revocations = learned.clone();
+        }
+        lineage
+            .follow(reader, config, 3, &stage.statements)
+            .await
+            .unwrap();
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 0);
+        assert!(reader.revocations().await == learned);
+        assert!(reader.held_changes().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn shuffled_held_logs_converge_across_pinned_and_moving_bookmarks_and_removal() {
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    #[derive(Debug, Clone, Copy)]
+    enum Event {
+        Restore,
+        Restart,
+        Remove,
+        Return,
+    }
+    let (lineage, rival) = ranked_rival(None, true);
+    let [a, b] = [83, 84].map(key);
+    let dir = Scratch::new().await;
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let peer = open(&lineage, &dir, "peer", &b).await;
+    let (txn, frame) = insert_tag(&writer).await;
+    let stage = super::super::staging::candidate(&lineage, &peer).await;
+    let pinned = pinned_bookmark(&lineage, "closed", stage.source);
+    let winning = rival_history(&lineage, &rival);
+    peer.receive_tip_statements(&stage.statements[..1])
+        .await
+        .unwrap();
+    peer.receive_tip_statements(&winning).await.unwrap();
+    peer.follow_bookmark(lineage.domain, "dev").await.unwrap();
+    peer.register_line_node(lineage.next_line_node(2, &b))
+        .await
+        .unwrap();
+    insert(&peer, "live", "unrelated").await;
+    let revoked = compaction::revoked_signers::node_revocation(
+        &lineage,
+        &a,
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    let tip = rival.successor().unwrap().unwrap();
+    let decision = seal_at_two(
+        &lineage,
+        tip,
+        vec![AuthorMark {
+            author: writer_of(&a),
+            sequence: 0,
+        }],
+        continuation(&lineage),
+    );
+    let mut rng = StdRng::seed_from_u64(541);
+    let mut reference = None;
+    for seed in 0..24 {
+        let node = key(100 + seed);
+        let name = format!("reader{seed}");
+        let path = dir.path().join(format!("{name}.db"));
+        let reader = open(&lineage, &dir, &name, &node).await;
+        reader
+            .receive_tip_statements(std::slice::from_ref(&pinned))
+            .await
+            .unwrap();
+        reader
+            .follow_bookmark(lineage.domain, "closed")
+            .await
+            .unwrap();
+        reader.receive(frame.clone()).await.unwrap();
+        reader
+            .receive_tip_statements(&stage.statements[..1])
+            .await
+            .unwrap();
+        assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 0);
+        assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
+        drop(reader);
+        let reopen = |restored| {
+            EncryptedReplica::open(&path, lineage.app(2), rotated(&lineage, &node, 2, restored))
+        };
+        let mut reader = reopen(false).await.unwrap();
+        reader.receive_tip_statements(&winning).await.unwrap();
+        for bookmark in ["main", "dev"] {
+            reader
+                .follow_bookmark(lineage.domain, bookmark)
+                .await
+                .unwrap();
+            assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
+        }
+        sync_tables(&lineage, (&reader, &node), (&peer, &b)).await;
+        assert_eq!(
+            items(&reader).await,
+            vec![vec![text("live"), text("unrelated")]]
+        );
+        let mut order = [Event::Restart, Event::Restore, Event::Remove, Event::Return];
+        order.shuffle(&mut rng);
+        let mut restored = false;
+        for event in order {
+            match event {
+                Event::Restore => {
+                    reader
+                        .install_key_epoch(KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+                        .await
+                        .unwrap();
+                    restored = true;
+                }
+                Event::Restart => {
+                    drop(reader);
+                    reader = reopen(restored).await.unwrap();
+                }
+                Event::Remove => {
+                    reader.learn_revocations(&revoked).await.unwrap();
+                }
+                Event::Return => {
+                    reader
+                        .follow_bookmark(lineage.domain, "main")
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(reader.followed_tip().await, tip, "{order:?}");
+        publish_seal(&lineage, &reader, decision.clone()).await;
+        finalizes_without_waiting(&lineage, &reader).await;
+        drop(reader);
+        let reader = reopen(true).await.unwrap();
+        let held = reader.held_changes().await.unwrap();
+        let rows =
+            crate::tests::generations::select(&reader, "SELECT id,key,label FROM tags ORDER BY id")
+                .await;
+        let answer = reader.transaction_outcome(txn).await.unwrap();
+        assert_eq!(rows.len(), 1, "{order:?}");
+        assert!(items(&reader).await.is_empty(), "{order:?}");
+        assert_eq!(held.len(), 1, "{order:?}");
+        assert_eq!(held[0].intents[0].scope, lineage.scope("items"));
+        assert_eq!(
+            answer,
+            Some(TransactionOutcome::Applied { sealed: true }),
+            "{order:?}"
+        );
+        let other_answer = reader.transaction_outcome(held[0].id).await.unwrap();
+        let state = (rows, held, answer, other_answer);
+        assert_eq!(
+            reference.get_or_insert_with(|| state.clone()),
+            &state,
+            "{order:?}"
+        );
+    }
 }

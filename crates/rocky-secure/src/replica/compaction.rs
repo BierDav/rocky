@@ -218,15 +218,22 @@ impl<A: RowApplication> Inner<A> {
         if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
             return Ok(Default::default());
         }
+        self.path_at(graph, self.workspace.tip)
+    }
+    pub(super) fn path_at(
+        &self,
+        graph: &rocky_credentials::TipGraph,
+        tip: TipId,
+    ) -> Result<super::tips::FollowedPath, Error> {
         let mut cache = self
             .graph_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (domain, self.workspace.tip);
+        let key = (graph.scope, tip);
         if let Some(path) = cache.paths.get(&key) {
             return Ok(path.clone());
         }
-        let seals = tip_path_seals(graph, self.workspace.tip)?;
+        let seals = tip_path_seals(graph, tip)?;
         let ids = seals
             .iter()
             .map(|seal| seal.id().map_err(credential))

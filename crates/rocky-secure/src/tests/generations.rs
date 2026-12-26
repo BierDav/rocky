@@ -573,10 +573,18 @@ impl Lineage {
         let user = rocky_core::commitment("lineage.user", node.public_key().as_bytes());
         self.certified(generation, &PrivateKey::from_bytes(&user), node)
     }
-    fn next_line_node(&self, version: u32, first: &PrivateKey) -> crate::LineNode {
+    pub(super) fn next_line_node(&self, version: u32, first: &PrivateKey) -> crate::LineNode {
         let user = rocky_core::commitment("lineage.user", first.public_key().as_bytes());
-        let (user, key) = (PrivateKey::from_bytes(&user), PrivateKey::new());
-        let mut chain = self.credentials(version, first);
+        self.next_line_node_for(version, &PrivateKey::from_bytes(&user), first)
+    }
+    pub(super) fn next_line_node_for(
+        &self,
+        version: u32,
+        user: &PrivateKey,
+        first: &PrivateKey,
+    ) -> crate::LineNode {
+        let key = PrivateKey::new();
+        let mut chain = self.certified(version, user, first);
         let mut known = RevocationSet::new();
         known.link(chain.certificate().unwrap().clone()).unwrap();
         chain.0.pop();
@@ -585,7 +593,7 @@ impl Lineage {
         let head = membership.head(user.public_key());
         let previous = head.map(|head| head.certificate);
         let credentials = chain
-            .certify_member(&user, &key, sequence, previous)
+            .certify_member(user, &key, sequence, previous)
             .unwrap();
         crate::LineNode { key, credentials }
     }

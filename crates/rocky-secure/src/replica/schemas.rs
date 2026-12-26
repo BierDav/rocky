@@ -6,7 +6,7 @@ use rocky_credentials::TipGraph;
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_tip_schemas(manifest BLOB PRIMARY KEY,definition BLOB NOT NULL,record BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_schema_switch(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,source BLOB NOT NULL,target BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS secure_pending_schema(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL,manifest BLOB NOT NULL,moved INTEGER NOT NULL CHECK(moved IN (0,1)))",
+    "CREATE TABLE IF NOT EXISTS secure_pending_schema(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL,manifest BLOB NOT NULL)",
 ];
 
 static IN_PLACE_SWITCH_CHANGES: std::sync::atomic::AtomicI64 =
@@ -265,26 +265,6 @@ impl<A: RowApplication> Inner<A> {
             [definition.hash().to_vec(), definition.canonical_body(), record.to_vec()],
         ).await?;
         Ok(())
-    }
-    pub(super) async fn pending_intent(&self) -> Result<Option<(Scope, String, bool)>, Error> {
-        match rows(
-            &self.conn,
-            "SELECT scope,bookmark,moved FROM secure_pending_schema WHERE id=1",
-        )
-        .await?
-        .first()
-        .map(Vec::as_slice)
-        {
-            Some(
-                [
-                    SqlValue::Blob(scope),
-                    SqlValue::Text(bookmark),
-                    SqlValue::Integer(moved),
-                ],
-            ) => Ok(Some((decode(scope)?, bookmark.clone(), *moved == 1))),
-            None => Ok(None),
-            _ => Err(Error::Corrupt("pending schema switch".into())),
-        }
     }
     pub(super) fn on_workspace_path(&self, scope: Scope, tip: TipId) -> Result<bool, Error> {
         let graph = self.graph_for(scope)?;
@@ -645,7 +625,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest",
+                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest",
                 bindings(vec![
                     SqlValue::Blob(encode(&scope)?),
                     SqlValue::Text(bookmark.into()),
@@ -733,6 +713,11 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         IN_PLACE_SWITCH_CHANGES.store(-1, std::sync::atomic::Ordering::SeqCst);
         let inner = self;
+        if !config.security.revocations.is_empty() {
+            inner
+                .merge_revocations(&config.security.revocations)
+                .await?;
+        }
         let manifest = app.manifest();
         if manifest.engine != inner.engine {
             return Err(Error::Incompatible(
@@ -950,6 +935,7 @@ impl<A: RowApplication> Inner<A> {
             }
             None => config_tables(&security, &manifest)?,
         };
+        security.revocations.clone_from(&self.config.revocations);
         check_config(&security, &manifest, &whole_tables)?;
         let (current, mut history) = keys::split(std::mem::take(&mut security.keys));
         security.keys = current;
@@ -1311,7 +1297,8 @@ impl<A: RowApplication> Inner<A> {
             }
             inner.forget_undeclared_scopes(stage.scope).await?;
             inner.restore_source(stage.scope, &stage.bookmark).await?;
-            inner.load_tip_graphs().await
+            inner.load_tip_graphs().await?;
+            inner.reconcile_domain(stage.scope).await
         });
         match (restored, reinstalled) {
             (Ok(()), reinstalled) => Ok(reinstalled.is_some()),

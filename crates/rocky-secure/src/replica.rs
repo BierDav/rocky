@@ -2290,7 +2290,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        self.verify_frame(frame, frame.operation_ref()?.header.timestamp / 1_000_000)
+        self.verify_frame_authority(frame, frame.operation_ref()?.header.timestamp / 1_000_000)
     }
     pub(super) fn historical_frame_authority(
         &self,

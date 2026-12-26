@@ -470,9 +470,13 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        self.switch_to_staged(scope, id, &signed, &sets, false, time)
+        let installed = self
+            .switch_to_staged(scope, id, &signed, &sets, false, time)
             .await?;
         self.drop_pulled(id).await?;
+        if installed.is_none() {
+            return Ok(PulledInstall::Refused);
+        }
         self.verified_at.remove(&id);
         self.installed_unlisted(scope, signed.id()?);
         Ok(PulledInstall::Installed)

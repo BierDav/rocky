@@ -2461,7 +2461,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .await
         });
         inner.load_direct().await?;
-        let report = report?;
+        let Some(report) = report? else {
+            inner.publish_revision().await?;
+            drop(flush_guard(inner, &self.inner).await?);
+            return Err(Error::Application(Box::new(
+                crate::network::CheckpointNoLongerRepairs,
+            )));
+        };
         inner.installed_unlisted(scope, checkpoint);
         inner.verified_at.remove(&id);
         inner.publish_revision().await?;
@@ -2499,7 +2505,17 @@ impl<A: RowApplication> Inner<A> {
         sets: &Sets,
         direct: bool,
         time: u64,
-    ) -> Result<RebootstrapReport, Error> {
+    ) -> Result<Option<RebootstrapReport>, Error> {
+        if let Some(seal) = signed.statement.seal
+            && !self.follows_decision(seal)?
+        {
+            if direct {
+                self.abort_direct(scope, id).await?;
+            } else {
+                self.clear_staging(id).await?;
+            }
+            return Ok(None);
+        }
         if !direct
             && let Some(previous) = self
                 .checkpoint_record(id, true)
@@ -2768,7 +2784,7 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         self.fault(Stage::Switch)?;
-        Ok(report)
+        Ok(Some(report))
     }
 }
 

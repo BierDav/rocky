@@ -91,6 +91,11 @@ struct Device {
     expired: bool,
 }
 
+struct Commit {
+    id: Commitment,
+    frames: Vec<EncryptedFrame>,
+}
+
 struct History {
     dir: Scratch,
     lineage: Lineage,
@@ -99,7 +104,7 @@ struct History {
     archive: Replica,
     revoked: RevocationSet,
     imported: bool,
-    commits: Vec<Commitment>,
+    commits: Vec<Commit>,
     decisions: BTreeMap<Commitment, TransactionOutcome>,
     rng: StdRng,
 }
@@ -119,7 +124,11 @@ impl History {
         let departed = key(90);
         let author = open(&lineage, &dir, "departed", &departed).await;
         let first = write(&author, 0, false).await;
-        let (initial_tag, _) = insert_tag(&author).await;
+        let (id, tag) = insert_tag(&author).await;
+        let initial_tag = Commit {
+            id,
+            frames: vec![tag],
+        };
         author.maintain().await;
         let frames = stored_frames(&author, LOG).await;
         let archive = open(&lineage, &dir, "base", &key(91)).await;
@@ -378,6 +387,12 @@ impl History {
             return;
         }
         let domain = self.lineage.domain;
+        if self.devices[i].rotated {
+            self.archive
+                .install_key_epoch(KeyMaterial::new(self.lineage.scope("tags"), 2, [7; 32]))
+                .await
+                .unwrap();
+        }
         let report = self.archive.compact(domain, 0).await.unwrap();
         assert!(report.compacted.is_some(), "{report:?}");
         let listings = compaction::list_checkpoints(&self.lineage, &self.archive).await;
@@ -539,9 +554,29 @@ impl History {
         }
     }
 
-    async fn answers(&mut self, i: usize, settled: bool) {
-        let replica = &self.replicas[i];
-        let held = if settled {
+    async fn answers(&mut self, i: usize) {
+        for (index, commit) in self.commits.iter().enumerate() {
+            if let Some(
+                answer @ (TransactionOutcome::Applied { sealed: true }
+                | TransactionOutcome::Dropped { sealed: true, .. }),
+            ) = self.replicas[i]
+                .transaction_outcome(commit.id)
+                .await
+                .unwrap()
+            {
+                assert_eq!(
+                    *self.decisions.entry(commit.id).or_insert(answer),
+                    answer,
+                    "device {i}, write {index}"
+                );
+            }
+        }
+    }
+
+    async fn check(&self) {
+        let mut reference = None;
+        let mut accounted = BTreeSet::new();
+        for (i, replica) in self.replicas.iter().enumerate() {
             let ids = replica
                 .held_changes()
                 .await
@@ -553,41 +588,76 @@ impl History {
                 scalar(replica, "SELECT count(*) FROM secure_held").await,
                 ids.len() as i64
             );
-            assert_eq!(scalar(replica,"SELECT count(*) FROM secure_held_frames f LEFT JOIN secure_operations o ON o.hash=f.hash WHERE o.status IS NOT 'held'").await,0);
-            ids
-        } else {
-            BTreeSet::new()
-        };
-        for (index, txn) in self.commits.iter().enumerate() {
-            let answer = replica.transaction_outcome(*txn).await.unwrap();
-            if let Some(
-                final_answer @ (TransactionOutcome::Applied { sealed: true }
-                | TransactionOutcome::Dropped { sealed: true, .. }),
-            ) = answer
-            {
-                assert_eq!(
-                    *self.decisions.entry(*txn).or_insert(final_answer),
-                    final_answer,
-                    "device {i}, write {index}"
-                );
-            }
-            if settled {
+            let stale = "SELECT count(*) FROM secure_held_frames f LEFT JOIN secure_operations o ON o.hash=f.hash WHERE o.status IS NOT 'held'";
+            assert_eq!(
+                scalar(replica, stale).await,
+                0,
+                "device {i} still offers settled frames"
+            );
+            let snapshot = (
+                replica.followed_tip().await,
+                select(replica, "SELECT key,id,title,note FROM items ORDER BY id").await,
+                select(
+                    replica,
+                    "SELECT key,id,item,label,also FROM tags ORDER BY id",
+                )
+                .await,
+            );
+            for (index, commit) in self.commits.iter().enumerate() {
+                let txn = commit.id;
+                let answer = replica.transaction_outcome(txn).await.unwrap();
+                let held = ids.contains(&txn);
+                let name = if index == 1 {
+                    text("tag")
+                } else {
+                    text(&format!("row{index}"))
+                };
+                let item = snapshot.1.iter().any(|row| row[0] == name);
+                let tag = snapshot.2.iter().any(|row| row[0] == name);
+                let applied = if index == 1 { tag } else { item };
+                if commit.frames.len() == 2 {
+                    assert_eq!(item, tag, "device {i} split write {index}");
+                }
+                let dropped = matches!(answer, Some(TransactionOutcome::Dropped { .. }));
                 assert!(
-                    answer.is_some() || held.contains(txn),
-                    "device {i} lost write {index}"
+                    !(applied && (held || dropped)),
+                    "device {i} applies write {index}, held={held}, answer={answer:?}"
                 );
                 assert!(
-                    !(held.contains(txn)
-                        && matches!(
-                            answer,
-                            Some(
-                                TransactionOutcome::Applied { sealed: true }
-                                    | TransactionOutcome::Dropped { sealed: true, .. }
-                            )
-                        )),
-                    "device {i} still lists settled write {index}: {answer:?}"
+                    !(held && self.decisions.contains_key(&txn)),
+                    "device {i} still lists final write {index}"
                 );
+                if applied || dropped || held {
+                    accounted.insert(txn);
+                } else {
+                    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+                    let reach = inner.frame_reach(&commit.frames[0]).unwrap();
+                    let mut status = Vec::new();
+                    for frame in &commit.frames {
+                        let sql = format!(
+                            "SELECT status FROM secure_operations WHERE hash=x'{}'",
+                            hash(frame).to_hex()
+                        );
+                        status.push(crate::storage::rows(&inner.conn, &sql).await.unwrap());
+                    }
+                    assert!(
+                        reach == crate::replica::tips::FrameReach::Unfollowed
+                            && status.iter().all(Vec::is_empty),
+                        "device {i} lost write {index}, reach={reach:?}, status={status:?}, answer={answer:?}"
+                    );
+                }
             }
+            assert_eq!(
+                reference.get_or_insert_with(|| snapshot.clone()),
+                &snapshot,
+                "device {i}"
+            );
+        }
+        for (index, commit) in self.commits.iter().enumerate() {
+            assert!(
+                accounted.contains(&commit.id),
+                "no device accounts for write {index}"
+            );
         }
     }
 
@@ -614,7 +684,7 @@ impl History {
             self.install(i).await;
         }
         let mut last = None;
-        for round in 0..16 {
+        for _ in 0..16 {
             let mut available = BTreeMap::new();
             let mut known = Vec::new();
             for (i, replica) in self.replicas.iter().enumerate() {
@@ -664,24 +734,10 @@ impl History {
                     .unwrap(),
                 );
                 drop(inner);
-                self.answers(i, false).await;
+                self.answers(i).await;
             }
             if last.as_ref() == Some(&state) {
-                let mut reference = None;
-                for i in 0..DEVICES {
-                    self.answers(i, true).await;
-                    let replica = &self.replicas[i];
-                    let snapshot = (
-                        replica.followed_tip().await,
-                        select(replica, "SELECT * FROM items ORDER BY id").await,
-                        select(replica, "SELECT * FROM tags ORDER BY id").await,
-                    );
-                    assert_eq!(
-                        reference.get_or_insert_with(|| snapshot.clone()),
-                        &snapshot,
-                        "device {i}, round {round}"
-                    );
-                }
+                self.check().await;
                 return;
             }
             last = Some(state);
@@ -692,7 +748,7 @@ impl History {
 
 const LOG: &str = "SELECT header,body FROM secure_operations WHERE status IN ('applied','pending') ORDER BY scope,author,sequence";
 
-async fn write(replica: &Replica, index: usize, pair: bool) -> Commitment {
+async fn write(replica: &Replica, index: usize, pair: bool) -> Commit {
     let sql = session(replica).await;
     sql.run("BEGIN", vec![]).await.unwrap();
     let name = text(&format!("row{index}"));
@@ -720,7 +776,10 @@ async fn write(replica: &Replica, index: usize, pair: bool) -> Commitment {
         .unwrap();
     }
     let txn = sql.run("COMMIT", vec![]).await.unwrap().committed.unwrap();
-    replica.transaction_of(txn.handle)
+    Commit {
+        id: replica.transaction_of(txn.handle),
+        frames: txn.frames,
+    }
 }
 
 fn opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatement, TipId) {
@@ -761,7 +820,7 @@ async fn schedule(seed: u64) {
         Box::pin(history.step(step)).await;
         let check = history.rng.random_range(0..DEVICES);
         if !history.devices[check].expired {
-            history.answers(check, false).await;
+            history.answers(check).await;
         }
     }
     eprintln!("{seed} exchanging until stable");
@@ -769,24 +828,52 @@ async fn schedule(seed: u64) {
     crate::CLOCK_SKEW.with(|skew| skew.set(0));
 }
 
-#[tokio::test]
-async fn mixed_held_histories_converge() {
-    if std::env::var_os("ROCKY_HELD_SEED").is_some() {
-        run(parameter("ROCKY_HELD_SEED", 0)).await;
-    } else {
-        for seed in 0..24 {
-            run(seed).await;
+fn run_seeds(start: u64, count: u64) {
+    let seeds = (start..start + count).collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    for batch in seeds.chunks(4) {
+        let workers = batch
+            .iter()
+            .map(|&seed| {
+                let handle = std::thread::Builder::new()
+                    .name(format!("held seed {seed}"))
+                    .stack_size(rocky_platform::task::THREAD_STACK)
+                    .spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap()
+                            .block_on(run(seed));
+                    })
+                    .unwrap();
+                (seed, handle)
+            })
+            .collect::<Vec<_>>();
+        for (seed, handle) in workers {
+            if handle.join().is_err() {
+                failures.push(seed);
+            }
         }
+    }
+    assert!(failures.is_empty(), "failed seeds {failures:?}");
+}
+
+#[test]
+fn mixed_held_histories_converge() {
+    if std::env::var_os("ROCKY_HELD_SEED").is_some() {
+        run_seeds(parameter("ROCKY_HELD_SEED", 0), 1);
+    } else {
+        run_seeds(0, 24);
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore]
-async fn mixed_held_history_sweep() {
-    let start = parameter("ROCKY_HELD_SEED", 0);
-    for seed in start..start + 500 {
-        run(seed).await;
-    }
+fn mixed_held_history_sweep() {
+    run_seeds(
+        parameter("ROCKY_HELD_SEED", 0),
+        parameter("ROCKY_HELD_SEEDS", 500),
+    );
 }
 
 #[tokio::test]

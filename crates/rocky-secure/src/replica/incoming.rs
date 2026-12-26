@@ -1031,6 +1031,7 @@ impl<A: RowApplication> Inner<A> {
                             *id,
                             &dependency,
                         )? => {}
+                    _ if self.left_out_by_the_followed_path(&predecessor.header)? => {}
                     _ => return Ok(Readiness::Dependency(*id)),
                 }
             }
@@ -1044,6 +1045,22 @@ impl<A: RowApplication> Inner<A> {
         dependency: &EncryptedFrame,
     ) -> Result<bool, Error> {
         Ok(header.backlink != Some(id) && self.revoked_chain(dependency.chain()?)?)
+    }
+    fn left_out_by_the_followed_path(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        let extension = &header.extensions;
+        let author = extension
+            .author(&header.public_key)
+            .ok_or_else(|| denied("node author missing"))?;
+        Ok(!self.visible_frame(
+            self.graph_for(extension.scope.domain)?,
+            extension.tip,
+            author,
+            extension.author_sequence,
+            self.workspace.tip,
+        )?)
     }
     async fn covered_heads(
         &self,

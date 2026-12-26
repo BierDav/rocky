@@ -260,62 +260,33 @@ impl<A: RowApplication> Inner<A> {
                 (tip, active) = (anchor, true);
             }
         }
+        let visible = self.refresh_visible(graph, scope, tip, author, sequence, &mut context)?;
         if !active
             && match context.as_mut() {
                 Some(context) => context.schema_ok(scope, tip, false)?,
                 None => graph.schema_any(tip).is_ok(),
             }
         {
-            return Ok(
-                if self.refresh_visible(graph, scope, tip, author, sequence, &mut context)? {
-                    FrameReach::Live
-                } else {
-                    FrameReach::Held
-                },
-            );
+            return Ok(match visible {
+                true => FrameReach::Live,
+                false => FrameReach::Held,
+            });
         }
-        if !self.refresh_visible(graph, scope, tip, author, sequence, &mut context)?
-            && match context.as_mut() {
-                Some(context) => context.abandoned(self, scope, tip, author, sequence)?,
-                None => self
-                    .abandoned_bounds(scope, graph, tip)?
-                    .iter()
-                    .any(|common| {
-                        !common
-                            .iter()
-                            .any(|mark| mark.author == author && sequence <= mark.sequence)
-                    }),
-            }
+        if !visible
+            && (tip == self.workspace.tip
+                || match context.as_mut() {
+                    Some(context) => context.abandoned(self, scope, tip, author, sequence)?,
+                    None => self
+                        .abandoned_bounds(scope, graph, tip)?
+                        .iter()
+                        .any(|common| {
+                            !common
+                                .iter()
+                                .any(|mark| mark.author == author && sequence <= mark.sequence)
+                        }),
+                })
         {
             return Ok(FrameReach::Held);
-        }
-        if tip == self.workspace.tip {
-            return Ok(
-                match match context.as_mut() {
-                    Some(context) => context.winner(scope, tip)?,
-                    None => graph.seal(tip).map_err(credential)?,
-                } {
-                    None => FrameReach::Live,
-                    Some(seal)
-                        if graph
-                            .seal_frontier(seal)
-                            .map_err(credential)?
-                            .iter()
-                            .any(|m| m.author == author && sequence <= m.sequence) =>
-                    {
-                        FrameReach::Sealed
-                    }
-                    Some(seal)
-                        if matches!(
-                            seal.statement.action,
-                            rocky_credentials::SealAction::Close
-                        ) =>
-                    {
-                        FrameReach::Held
-                    }
-                    Some(_) => FrameReach::Live,
-                },
-            );
         }
         let mut cursor = tip;
         let mut visited = BTreeSet::new();
@@ -324,39 +295,33 @@ impl<A: RowApplication> Inner<A> {
                 Some(context) => context.winner(scope, cursor)?,
                 None => graph.seal(cursor).map_err(credential)?,
             }) else {
-                return Ok(if cursor == self.workspace.tip {
-                    FrameReach::Live
-                } else {
-                    FrameReach::Unfollowed
-                });
+                break;
             };
-            let included = graph
-                .seal_frontier(seal)
-                .map_err(credential)?
-                .iter()
-                .any(|m| m.author == author && sequence <= m.sequence);
-            if included
-                && self.refresh_visible(graph, scope, tip, author, sequence, &mut context)?
+            if visible
+                && graph
+                    .seal_frontier(seal)
+                    .map_err(credential)?
+                    .iter()
+                    .any(|m| m.author == author && sequence <= m.sequence)
             {
                 return Ok(FrameReach::Sealed);
             }
-            if cursor == self.workspace.tip
-                && matches!(
-                    seal.statement.action,
-                    rocky_credentials::SealAction::Continue { .. }
-                )
-            {
-                return Ok(FrameReach::Live);
+            if visible && cursor == self.workspace.tip {
+                break;
             }
             match seal.successor().map_err(credential)? {
                 Some(next) => cursor = next,
                 None => match self.opened_after(scope, seal)? {
                     Some(next) => cursor = next,
+                    None if visible => break,
                     None => return Ok(FrameReach::Held),
                 },
             }
         }
-        Ok(FrameReach::Unfollowed)
+        Ok(match visible {
+            true => FrameReach::Live,
+            false => FrameReach::Unfollowed,
+        })
     }
     fn opened_after(&self, scope: Scope, seal: &SignedSeal) -> Result<Option<TipId>, Error> {
         let path = self.path_seals(scope)?;

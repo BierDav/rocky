@@ -48,11 +48,12 @@ pub(super) const SCHEMA: &[&str] = &[
     SEAL_BOUNDS,
     "CREATE INDEX IF NOT EXISTS secure_seal_era ON secure_seal_bounds(domain,depth)",
     "CREATE INDEX IF NOT EXISTS secure_seal_position ON secure_seal_bounds(scope,position,depth)",
+    "CREATE INDEX IF NOT EXISTS secure_unpositioned_cuts ON secure_seal_bounds(domain,scope) WHERE position IS NULL",
     SEAL_DROPS,
     COMPACTION_LOST,
 ];
 const FINALIZED: &str = "CREATE TABLE IF NOT EXISTS secure_finalized(domain BLOB NOT NULL,depth INTEGER NOT NULL,seal BLOB NOT NULL,compacted INTEGER NOT NULL,PRIMARY KEY(domain,depth)) WITHOUT ROWID";
-const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER NOT NULL,seal BLOB NOT NULL,domain BLOB NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
+const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER,seal BLOB NOT NULL,domain BLOB NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
 const SEAL_DROPS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_drops(scope INTEGER NOT NULL,depth INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB,seal BLOB NOT NULL,PRIMARY KEY(scope,depth,row)) WITHOUT ROWID";
 const COMPACTION_LOST: &str = "CREATE TABLE IF NOT EXISTS secure_compaction_lost(domain BLOB PRIMARY KEY,seal BLOB NOT NULL) WITHOUT ROWID";
 
@@ -377,16 +378,24 @@ impl<A: RowApplication> Inner<A> {
         Ok(seals)
     }
     pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
-        self.read_cuts(id, "ORDER BY depth").await
+        self.read_cuts(
+            vec![SqlValue::Integer(id)],
+            "AND position IS NOT NULL ORDER BY depth",
+        )
+        .await
     }
-    async fn read_cuts(&self, id: i64, order: &str) -> Result<Vec<SealCut>, Error> {
+    async fn read_cuts(
+        &self,
+        params: Vec<SqlValue>,
+        selection: &'static str,
+    ) -> Result<Vec<SealCut>, Error> {
         let records = collect_rows(
             self.conn
                 .query(
                     format!(
-                        "SELECT depth,position,seal FROM secure_seal_bounds WHERE scope=? {order}"
+                        "SELECT depth,position,seal FROM secure_seal_bounds WHERE scope=? {selection}"
                     ),
-                    [id],
+                    bindings(params),
                 )
                 .await?,
         )
@@ -408,9 +417,20 @@ impl<A: RowApplication> Inner<A> {
             .collect()
     }
     pub(super) async fn latest_cut(&self, id: i64) -> Result<Option<SealCut>, Error> {
-        self.read_cuts(id, "ORDER BY depth DESC LIMIT 1")
-            .await
-            .map(|mut cuts| cuts.pop())
+        self.read_cuts(
+            vec![SqlValue::Integer(id)],
+            "AND position IS NOT NULL ORDER BY depth DESC LIMIT 1",
+        )
+        .await
+        .map(|mut cuts| cuts.pop())
+    }
+    pub(super) async fn cut_at(&self, id: i64, depth: i64) -> Result<Option<SealCut>, Error> {
+        self.read_cuts(
+            vec![SqlValue::Integer(id), SqlValue::Integer(depth)],
+            "AND depth=? AND position IS NOT NULL",
+        )
+        .await
+        .map(|mut cuts| cuts.pop())
     }
     pub(super) async fn drop_seal_bounds(&self, id: i64, position: i64) -> Result<(), Error> {
         self.conn
@@ -525,8 +545,8 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(super) async fn last_bound(&self, id: i64) -> Result<i64, Error> {
-        if let Some(position) = self.latest_cut(id).await? {
-            return Ok(position.position);
+        if let Some(cut) = self.latest_cut(id).await? {
+            return Ok(cut.position);
         }
         Ok(self
             .checkpoint_record(id, true)
@@ -900,7 +920,7 @@ impl<A: RowApplication> Inner<A> {
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(domain, seal, &mut changes)
+        self.keep_transactions_whole(self.seal_depth(domain, seal).await?, seal, &mut changes)
             .await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
@@ -1798,12 +1818,17 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
-        let removed = self.discard_displaced_cuts(domain).await?;
         if let Some(compacted) = finalized[valid..]
             .iter()
             .rev()
             .find(|known| known.compacted)
         {
+            for (scope, id) in self.domain_scopes(domain).await? {
+                if self.base_seal(id).await?.is_none() {
+                    self.anchor_seal_coverage(scope, id).await?;
+                }
+            }
+            self.discard_displaced_cuts(domain).await?;
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO secure_compaction_lost VALUES(?,?)",
@@ -1815,6 +1840,7 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
+        let removed = self.discard_displaced_cuts(domain).await?;
         self.reopen_finalized(domain, &finalized, valid, restore, removed)
             .await
     }
@@ -2244,12 +2270,10 @@ impl<A: RowApplication> Inner<A> {
             .filter(|(_, signed)| signed.statement.seal.is_some());
         let mut cursor = base.map_or(0, |(position, _)| *position);
         let bound = self
-            .seal_bounds(id)
+            .cut_at(id, target.depth)
             .await?
-            .into_iter()
             .filter(|cut| cut.seal == target.seal)
-            .map(|cut| cut.position)
-            .next_back();
+            .map(|cut| cut.position);
         if bound.is_none()
             && base.is_none_or(|(_, signed)| signed.statement.seal != Some(target.seal))
         {

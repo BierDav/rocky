@@ -522,10 +522,9 @@ impl<A: RowApplication> Inner<A> {
             }
             let finalized_here = self.sealed_by_base(id, seal).await?
                 || self
-                    .seal_bounds(id)
+                    .cut_at(id, depth)
                     .await?
-                    .iter()
-                    .any(|cut| cut.seal == seal_id);
+                    .is_some_and(|cut| cut.seal == seal_id);
             if !finalized_here {
                 continue;
             }

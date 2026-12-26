@@ -641,11 +641,7 @@ impl<A: RowApplication> Inner<A> {
                     && (self.lists_checkpoints() || self.owns_key(signed.signer()))
             });
             let verified = match reader_depth {
-                Some(depth) => self
-                    .seal_bounds(id)
-                    .await?
-                    .iter()
-                    .any(|cut| cut.depth == depth),
+                Some(depth) => self.cut_at(id, depth).await?.is_some(),
                 _ => false,
             };
             if !publishes

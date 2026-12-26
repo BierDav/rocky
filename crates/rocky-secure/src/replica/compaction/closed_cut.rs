@@ -5,19 +5,15 @@ use rocky_credentials::AuthorMark;
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn keep_transactions_whole(
         &self,
-        domain: Scope,
+        depth: i64,
         seal: &SignedSeal,
         changes: &mut [SealChange],
     ) -> Result<(), Error> {
-        let depth = self.seal_depth(domain, seal).await?;
-        let skipped = self
-            .finalized(domain)
-            .await?
-            .last()
-            .is_some_and(|last| depth <= last.depth)
-            .then_some(depth);
+        let skipped = self.finalized_row("SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",vec![SqlValue::Blob(encode(&seal.statement.scope)?)]).await?.is_some_and(|(last,_)|depth<=last);
         loop {
-            let split = self.split_transactions(seal, skipped, changes).await?;
+            let split = self
+                .split_transactions(seal, depth, skipped, changes)
+                .await?;
             if split.is_empty() {
                 return Ok(());
             }
@@ -56,13 +52,13 @@ impl<A: RowApplication> Inner<A> {
     async fn split_transactions(
         &self,
         seal: &SignedSeal,
-        skipped: Option<i64>,
+        depth: i64,
+        skipped: bool,
         changes: &[SealChange],
     ) -> Result<Vec<Vec<u8>>, Error> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
         let graph = self.graph_for(seal.statement.scope)?;
         let mut held = BTreeSet::new();
-        let depth = self.seal_depth(seal.statement.scope, seal).await?;
         let mut moved = self.left_out_by_statement(seal, depth, changes).await?;
         for change in changes.iter().filter(|change| change.replayed) {
             let mut after = change.bound;
@@ -94,10 +90,8 @@ impl<A: RowApplication> Inner<A> {
                         Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
                             .admits(stored_writer(author)?, last_member)?;
                     held.insert(txn.clone());
-                    let left_open = match skipped {
-                        Some(depth) => self.left_open_elsewhere(txn, depth, changes).await?,
-                        None => false,
-                    };
+                    let left_open =
+                        skipped && self.left_open_elsewhere(txn, depth, changes).await?;
                     if !covers_every_member || left_open {
                         moved.insert(txn.clone());
                     }

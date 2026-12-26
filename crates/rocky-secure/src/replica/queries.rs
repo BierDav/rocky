@@ -11,6 +11,38 @@ pub(crate) struct Touched {
     causes: BTreeSet<Cause>,
     outcomes: crate::observe::Outcomes,
 }
+pub(super) struct Savepoint {
+    name: &'static str,
+    touched: Touched,
+}
+
+impl<A> Inner<A> {
+    pub(super) async fn savepoint(&self, name: &'static str) -> Result<Savepoint, Error> {
+        let touched = self
+            .workspace
+            .queries
+            .touched
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .clone();
+        self.conn.execute(format!("SAVEPOINT {name}"), ()).await?;
+        Ok(Savepoint { name, touched })
+    }
+
+    pub(super) async fn rollback_to(&self, point: &Savepoint) -> Result<(), Error> {
+        self.conn
+            .execute(format!("ROLLBACK TO {}", point.name), ())
+            .await?;
+        self.workspace
+            .queries
+            .touched
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .clone_from(&point.touched);
+        Ok(())
+    }
+}
+
 pub(crate) type Observable = Arc<std::sync::Mutex<Option<Arc<TableEvents>>>>;
 pub(crate) struct Queries {
     pub(super) cursors: Arc<CursorHost>,

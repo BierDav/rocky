@@ -536,14 +536,7 @@ impl<A: RowApplication> Inner<A> {
             self.hold_ahead(id, None);
             return Ok(false);
         }
-        let touched = self
-            .workspace
-            .queries
-            .touched
-            .lock()
-            .map_err(|_| Error::Closed)?
-            .clone();
-        self.conn.execute("SAVEPOINT quarantine", ()).await?;
+        let quarantine_point = self.savepoint("quarantine").await?;
         let outcome = Box::pin(self.apply_frame(frame, time)).await;
         let ahead = match &outcome {
             Ok(Outcome::Ahead(stamp)) => Some((frame.operation_ref()?.header.public_key, *stamp)),
@@ -556,13 +549,7 @@ impl<A: RowApplication> Inner<A> {
             _ => None,
         };
         if failure.is_some() || outcome.is_err() {
-            self.conn.execute("ROLLBACK TO quarantine", ()).await?;
-            *self
-                .workspace
-                .queries
-                .touched
-                .lock()
-                .map_err(|_| Error::Closed)? = touched;
+            self.rollback_to(&quarantine_point).await?;
             self.invalidate_context();
         }
         self.conn.execute("RELEASE quarantine", ()).await?;
@@ -724,7 +711,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(stamp) = self.clock_ahead(&operation.header)? {
                 return Ok(Outcome::Ahead(stamp));
             }
-            self.conn.execute("SAVEPOINT pending", ()).await?;
+            let pending_point = self.savepoint("pending").await?;
             let materialized = match &payload {
                 Ok(payload) if payload.is_record() => Ok((Vec::new(), Default::default())),
                 Ok(payload) => {
@@ -754,7 +741,7 @@ impl<A: RowApplication> Inner<A> {
                     .await;
                     match applied {
                         Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => {
-                            self.conn.execute("ROLLBACK TO pending", ()).await?;
+                            self.rollback_to(&pending_point).await?;
                             self.invalidate_context();
                             Ok(Outcome::Waiting(WaitReason::OpeningKey))
                         }
@@ -762,12 +749,12 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 Err(Error::Rejected(reason)) if reason == identity::LEDGER_WAITS => {
-                    self.conn.execute("ROLLBACK TO pending", ()).await?;
+                    self.rollback_to(&pending_point).await?;
                     self.invalidate_context();
                     Ok(Outcome::Waiting(WaitReason::Ledger))
                 }
                 Err(error) if identity::receipts::semantic_refusal(&error) => {
-                    self.conn.execute("ROLLBACK TO pending", ()).await?;
+                    self.rollback_to(&pending_point).await?;
                     self.invalidate_context();
                     self.reject(operation.hash)
                         .await
@@ -776,7 +763,7 @@ impl<A: RowApplication> Inner<A> {
                 Err(error) => Err(error),
             };
             if result.is_err() {
-                self.conn.execute("ROLLBACK TO pending", ()).await?;
+                self.rollback_to(&pending_point).await?;
                 self.invalidate_context();
             }
             self.conn.execute("RELEASE pending", ()).await?;

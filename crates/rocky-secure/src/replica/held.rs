@@ -1201,10 +1201,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let admitted = transaction!(inner, |inner| {
                 let mut results = Vec::with_capacity(records.len());
                 for record in records {
-                    inner.conn.execute("SAVEPOINT void", ()).await?;
+                    let void_point = inner.savepoint("void").await?;
                     let result = inner.admit_void(record, time).await;
                     if result.is_err() {
-                        inner.conn.execute("ROLLBACK TO void", ()).await?;
+                        inner.rollback_to(&void_point).await?;
                         inner.invalidate_context();
                     }
                     inner.conn.execute("RELEASE void", ()).await?;

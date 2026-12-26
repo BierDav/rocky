@@ -813,7 +813,6 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute("DELETE FROM secure_compaction_lost WHERE domain=?", [blob])
             .await?;
-        let mut snapshots = Vec::new();
         for (scope, id) in scopes {
             self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
             let base = self.checkpoint_record(id, true).await?;
@@ -821,14 +820,6 @@ impl<A: RowApplication> Inner<A> {
                 reopened |= self.join_open_era(id, open).await?;
                 let floor = base.as_ref().map_or(0, |record| record.position);
                 reopened |= !collect_rows(self.conn.query("SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? LIMIT 1",[id,floor]).await?).await?.is_empty();
-                if open > 0
-                    && self
-                        .latest_cut(id)
-                        .await?
-                        .is_some_and(|cut| cut.depth == open)
-                {
-                    snapshots.push((scope, id));
-                }
             }
             if let Some(base) = base.and_then(|record| record.signed) {
                 self.cover_kept(scope, id, &base.statement).await?;
@@ -836,15 +827,9 @@ impl<A: RowApplication> Inner<A> {
         }
         self.rebuild_tip_workspace(domain).await?;
         if reopened {
-            let unaligned = self
-                .replay_deferring_unaligned(now()?)
+            self.replay_from_frames(now()?)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
-            if let Some((_, seal)) = shared
-                && unaligned.is_empty()
-            {
-                self.take_seal_rows(seal, &snapshots).await?;
-            }
         }
         self.rederive_replayed(None, now()?).await?;
         Ok(true)

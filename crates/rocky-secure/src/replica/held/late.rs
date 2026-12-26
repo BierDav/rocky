@@ -254,7 +254,7 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         time: u64,
         from: HeldFrom,
-        reseeds: &mut BTreeSet<ResourceScope>,
+        reseeds: &mut BTreeMap<ResourceScope, i64>,
     ) -> Result<(), Error> {
         let operation = frame.operation_ref()?;
         let payload = self.row_payload(frame)?;
@@ -337,17 +337,25 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
         decoded: bool,
-        reseeds: &mut BTreeSet<ResourceScope>,
+        reseeds: &mut BTreeMap<ResourceScope, i64>,
     ) -> Result<(), Error> {
         let operation = frame.operation_ref()?;
         let hash = operation.hash.as_bytes().to_vec();
-        if self
+        if let Some(row) = self
             .conn
-            .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
+            .query(
+                "DELETE FROM secure_applied WHERE hash=? RETURNING position",
+                [hash.clone()],
+            )
             .await?
-            > 0
+            .next()
+            .await?
         {
-            reseeds.insert(operation.header.extensions.scope);
+            let position = row.get::<i64>(0)?;
+            reseeds
+                .entry(operation.header.extensions.scope)
+                .and_modify(|first| *first = (*first).min(position))
+                .or_insert(position);
         }
         let status = if decoded { "held" } else { "pending" };
         self.conn
@@ -410,7 +418,7 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
         once_applied: bool,
     ) -> Result<Outcome, Error> {
-        let mut reseeds = BTreeSet::new();
+        let mut reseeds = BTreeMap::new();
         let from = if once_applied {
             HeldFrom::LeftLine
         } else {
@@ -420,9 +428,10 @@ impl<A: RowApplication> Inner<A> {
         self.reseed_held(reseeds).await?;
         Ok(Outcome::Applied)
     }
-    async fn reseed_held(&self, scopes: BTreeSet<ResourceScope>) -> Result<(), Error> {
-        for scope in scopes {
+    async fn reseed_held(&self, scopes: BTreeMap<ResourceScope, i64>) -> Result<(), Error> {
+        for (scope, first) in scopes {
             if let Some(id) = self.find_scope_id(scope).await? {
+                self.invalidate_cuts_from(scope, id, first).await?;
                 self.reseed_ledger(scope, id).await?;
             }
         }
@@ -658,7 +667,7 @@ impl<A: RowApplication> Inner<A> {
         let graph = self.graph_for(scope)?;
         let mut paths = Self::target_frame_paths(graph, target)?;
         let mut held = 0;
-        let mut reseeds = BTreeSet::new();
+        let mut reseeds = BTreeMap::new();
         let mut after = (Vec::new(), Vec::new(), -1);
         loop {
             let records = collect_rows(

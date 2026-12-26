@@ -1145,6 +1145,9 @@ impl<A: RowApplication> Inner<A> {
                         return Ok(Err(broken));
                     }
                     let withheld = self.withhold_all_orphans().await?;
+                    if publish_outcomes && withheld.is_empty() {
+                        self.snapshot_rebuilt_cuts().await?;
+                    }
                     Ok(Ok(Replayed {
                         withheld,
                         unaligned,

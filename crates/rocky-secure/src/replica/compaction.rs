@@ -36,6 +36,7 @@ pub(crate) use verdicts::VERDICT_WAITS;
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 const MAX_IDLE_BASE_LAG: usize = 8;
+const SNAPSHOT_WAIT: &str = "compaction waits for the replayed rows at the seal";
 
 pub(super) const FIRST_DEAD_ROW: &str =
     "SELECT 1 FROM secure_rows INDEXED BY secure_rows_dead WHERE scope=? AND live=0 LIMIT 1";
@@ -2061,11 +2062,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 self.replayed_images(scope).await?
             }
-            None => {
-                return Err(Error::Corrupt(
-                    "a replayed scope's rows at its seal are missing".into(),
-                ));
-            }
+            None => return Err(Error::Rejected(SNAPSHOT_WAIT.into())),
         };
         let outcomes = match outcomes {
             Some(outcomes) => outcomes,
@@ -2782,10 +2779,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((inner, undisturbed))
     }
-    async fn deferred_until_renewal<'a>(
+    async fn deferred_compaction<'a>(
         &'a self,
         mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
         domain: Scope,
+        reason: String,
     ) -> Result<CompactReport, Error> {
         let finalized = inner.finalized(domain).await?;
         inner = flush_guard(inner, &self.inner).await?;
@@ -2797,7 +2795,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .rev()
                 .find(|known| known.compacted)
                 .map(|known| known.seal),
-            waiting: Some(DEVICE_CREDENTIAL_EXPIRED.into()),
+            waiting: Some(reason),
             ..CompactReport::default()
         })
     }
@@ -2814,7 +2812,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.require_device_credential(credential_time)?;
         let waiting = inner.finalize_ready(domain, credential_time).await?.waiting;
         if !inner.device_credential_valid(now()?) {
-            return self.deferred_until_renewal(inner, domain).await;
+            return self
+                .deferred_compaction(inner, domain, DEVICE_CREDENTIAL_EXPIRED.into())
+                .await;
         }
         let rederiving = inner
             .rederive_marked
@@ -2847,9 +2847,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .await
             {
                 Ok(compacted) => compacted,
-                Err(Error::Rejected(reason)) if reason == DEVICE_CREDENTIAL_EXPIRED => {
+                Err(Error::Rejected(reason))
+                    if matches!(reason.as_str(), DEVICE_CREDENTIAL_EXPIRED | SNAPSHOT_WAIT) =>
+                {
                     let inner = self.inner.lock(crate::replica::Class::Background).await;
-                    return self.deferred_until_renewal(inner, domain).await;
+                    return self.deferred_compaction(inner, domain, reason).await;
                 }
                 Err(error) => return Err(error),
             };

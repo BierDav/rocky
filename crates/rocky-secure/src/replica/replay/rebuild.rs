@@ -698,19 +698,9 @@ impl<A: RowApplication> Inner<A> {
                 if waiting.contains(&scope) {
                     return Ok(Rederived::Waiting("a scope needs a seal rebootstrap"));
                 }
-                if !collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_operations WHERE scope=? AND status='pending' LIMIT 1",
-                        [blob.clone()],
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty()
-            {
-                return Ok(Rederived::Waiting("a scope holds pending frames"));
-            }
+                if !self.pending_heads_on_the_path(scope).await?.is_empty() {
+                    return Ok(Rederived::Waiting("a scope holds pending frames"));
+                }
             }
             if self
                 .direct

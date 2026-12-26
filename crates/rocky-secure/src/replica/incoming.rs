@@ -1049,7 +1049,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         Ok(header.backlink != Some(id) && self.revoked_chain(dependency.chain()?)?)
     }
-    fn left_out_by_the_followed_path(
+    pub(super) fn left_out_by_the_followed_path(
         &self,
         header: &p2panda_core::Header<Extensions>,
     ) -> Result<bool, Error> {

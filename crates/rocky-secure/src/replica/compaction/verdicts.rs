@@ -541,8 +541,13 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND (?3=1 OR members>1)",
-                        [id, depth - 1, i64::from(linked)],
+                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND deciding_seal=?3 AND (?4=1 OR members>1)",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Integer(depth - 1),
+                            SqlValue::Blob(seal_id.to_vec()),
+                            SqlValue::Integer(i64::from(linked)),
+                        ]),
                     )
                     .await?,
             )
@@ -740,7 +745,7 @@ impl<A: RowApplication> Inner<A> {
         (depth, seal): (i64, Commitment),
         time: u64,
     ) -> Result<bool, Error> {
-        let still_final = self.path_index(domain, seal)?.is_some()
+        let still_final = self.follows_decision(seal)?
             && self
                 .finalized(domain)
                 .await?

@@ -399,7 +399,7 @@ pub(super) struct DecisionPath {
 }
 
 impl<A: RowApplication> Inner<A> {
-    fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
+    pub(super) fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
         let Some((domain, name)) = &self.workspace.followed else {
             return Ok(false);
         };

@@ -58,7 +58,7 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT clock,author,sequence,txn,dropped,violated FROM secure_replayed WHERE scope=? AND sealed=1 AND dropped IS NOT NULL",
+                    "SELECT clock,author,sequence,txn,dropped,violated,deciding_seal FROM secure_replayed WHERE scope=? AND sealed=1 AND dropped IS NOT NULL",
                     [id],
                 )
                 .await?,
@@ -72,10 +72,14 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Blob(txn),
                 SqlValue::Text(reason),
                 violated,
+                deciding_seal,
             ] = row.as_slice()
             else {
                 return Err(corrupt());
             };
+            if !self.decision_stands(deciding_seal)? {
+                continue;
+            }
             let stamp = Stamp {
                 clock: stored_clock(*clock)?,
                 author: stored_writer(author)?,
@@ -148,6 +152,29 @@ impl<A: RowApplication> Inner<A> {
         Ok(None)
     }
 
+    fn keep_decision(
+        &self,
+        sealed: i64,
+        deciding_seal: &SqlValue,
+        dropped: &SqlValue,
+        listed: Option<Option<&SealedOutcome>>,
+    ) -> Result<bool, Error> {
+        if sealed == 0 || !self.decision_stands(deciding_seal)? {
+            return Ok(false);
+        }
+        if let Some(stated) = listed {
+            let recorded = match dropped {
+                SqlValue::Text(reason) => Some(reason_named(reason)?),
+                SqlValue::Null => None,
+                _ => return Err(Error::Corrupt("sealed outcome".into())),
+            };
+            if stated.map(|SealedOutcome::Dropped { reason, .. }| *reason) != recorded {
+                return Err(denied("checkpoint outcomes contradict a sealed outcome"));
+            }
+        }
+        Ok(true)
+    }
+
     pub(in crate::replica) async fn keep_covered(
         &self,
         id: i64,
@@ -192,25 +219,13 @@ impl<A: RowApplication> Inner<A> {
             sequence: *sequence as u64,
         };
         let listed = outcomes.of(&stamp, &transaction);
-        let sealed_here = *sealed != 0;
-        if sealed_here {
-            let recorded = match dropped {
-                SqlValue::Text(reason) => Some(reason_named(reason)?),
-                _ => None,
-            };
-            let stated = match listed {
-                Some(Some(SealedOutcome::Dropped { reason, .. })) => Some(Some(*reason)),
-                Some(None) => Some(None),
-                None => None,
-            };
-            if stated.is_some_and(|stated| stated != recorded) {
-                return Err(denied("checkpoint outcomes contradict a sealed outcome"));
-            }
+        if self.keep_decision(*sealed, deciding_seal, dropped, listed)? {
+            return Ok(());
         }
         let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,?,1,COALESCE(?,?))",
+                "INSERT OR REPLACE INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,?,?,?,1,?)",
                 bindings(vec![
                     SqlValue::Blob(hash.to_vec()),
                     SqlValue::Blob(transaction.to_vec()),
@@ -221,7 +236,6 @@ impl<A: RowApplication> Inner<A> {
                     dropped,
                     SqlValue::Integer(sealed),
                     violated,
-                    deciding_seal.clone(),
                     seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
                 ]),
             )
@@ -242,55 +256,64 @@ impl<A: RowApplication> Inner<A> {
         let Ok(signed) = self.graph_for(scope.domain)?.seal_by_id(seal) else {
             return Ok(());
         };
-        for mark in self.resolved_frontier(signed)?.iter() {
-            let through = i64::try_from(mark.sequence).map_err(|_| corrupt())?;
-            for row in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT hash,txn,clock,sequence FROM secure_kept_outcomes WHERE scope=? AND author=? AND based=0 AND sealed=0 AND sequence<=?",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            writer_value(mark.author),
-                            SqlValue::Integer(through),
-                        ]),
-                    )
-                    .await?,
-            )
-            .await?
+        let through: HashMap<_, _> = self
+            .resolved_frontier(signed)?
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect();
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT hash,txn,author,clock,sequence,dropped,sealed,deciding_seal FROM secure_kept_outcomes WHERE scope=?",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(hash),
+                SqlValue::Blob(txn),
+                SqlValue::Blob(author),
+                SqlValue::Integer(clock),
+                SqlValue::Integer(sequence),
+                dropped,
+                SqlValue::Integer(sealed),
+                deciding_seal,
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let author = stored_writer(author)?;
+            let sequence = u64::try_from(*sequence).map_err(|_| corrupt())?;
+            if through.get(&author).is_none_or(|last| sequence > *last)
+                || statement.leaves_out(author, sequence)
             {
-                let [
-                    SqlValue::Blob(hash),
-                    SqlValue::Blob(txn),
-                    SqlValue::Integer(clock),
-                    SqlValue::Integer(sequence),
-                ] = row.as_slice()
-                else {
-                    return Err(corrupt());
-                };
-                if statement.leaves_out(mark.author, *sequence as u64) {
-                    continue;
-                }
-                let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
-                let stamp = Stamp {
-                    clock: stored_clock(*clock)?,
-                    author: mark.author,
-                    sequence: *sequence as u64,
-                };
-                let listed = statement.outcomes.of(&stamp, &transaction);
-                let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
-                self.conn
-                    .execute(
-                        "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1,deciding_seal=? WHERE hash=?",
-                        bindings(vec![
-                            dropped,
-                            SqlValue::Integer(sealed),
-                            violated,
-                            SqlValue::Blob(seal.to_vec()),
-                            SqlValue::Blob(hash.clone()),
-                        ]),
-                    )
-                    .await?;
+                continue;
             }
+            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+            let stamp = Stamp {
+                clock: stored_clock(*clock)?,
+                author,
+                sequence,
+            };
+            let listed = statement.outcomes.of(&stamp, &transaction);
+            if self.keep_decision(*sealed, deciding_seal, dropped, listed)? {
+                continue;
+            }
+            let (dropped, sealed, violated) = self.based_outcome(listed, transaction);
+            self.conn
+                .execute(
+                    "UPDATE secure_kept_outcomes SET dropped=?,sealed=?,violated=?,based=1,deciding_seal=? WHERE hash=?",
+                    bindings(vec![
+                        dropped,
+                        SqlValue::Integer(sealed),
+                        violated,
+                        SqlValue::Blob(seal.to_vec()),
+                        SqlValue::Blob(hash.clone()),
+                    ]),
+                )
+                .await?;
         }
         Ok(())
     }

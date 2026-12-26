@@ -1373,29 +1373,28 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT txn,dropped,violated FROM secure_replayed r WHERE scope=?1 AND sealed=1 AND (?2=0 OR members>(SELECT COUNT(*) FROM secure_replayed held WHERE held.txn=r.txn))",
+                        "SELECT txn,dropped,violated,deciding_seal FROM secure_replayed r WHERE scope=?1 AND sealed=1 AND (?2=0 OR members>(SELECT COUNT(*) FROM secure_replayed held WHERE held.txn=r.txn))",
                         [*id, i64::from(holds_every_linked_table)],
                     )
                     .await?,
             )
             .await?
             {
-                let (transaction, dropped) = match row.as_slice() {
-                    [SqlValue::Blob(transaction), SqlValue::Null, _] => (transaction, None),
-                    [
-                        SqlValue::Blob(transaction),
-                        SqlValue::Text(reason),
-                        violated,
-                    ] => (
-                        transaction,
-                        Some(Dropped {
-                            reason: reason_named(reason)?,
-                            violated: match violated {
-                                SqlValue::Text(violated) => Some(violated.clone()),
-                                _ => None,
-                            },
-                        }),
-                    ),
+                let [SqlValue::Blob(transaction), reason, violated, deciding_seal] = row.as_slice() else {
+                    return Err(Error::Corrupt("sealed outcome".into()));
+                };
+                if !self.decision_stands(deciding_seal)? {
+                    continue;
+                }
+                let dropped = match reason {
+                    SqlValue::Null => None,
+                    SqlValue::Text(reason) => Some(Dropped {
+                        reason: reason_named(reason)?,
+                        violated: match violated {
+                            SqlValue::Text(violated) => Some(violated.clone()),
+                            _ => None,
+                        },
+                    }),
                     _ => return Err(Error::Corrupt("sealed outcome".into())),
                 };
                 stated.insert(super::super::checkpoint::row_of(transaction)?, dropped);

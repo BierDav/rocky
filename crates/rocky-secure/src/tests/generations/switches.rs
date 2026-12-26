@@ -1625,6 +1625,57 @@ async fn a_replicated_field_back_as_a_local_one_starts_empty_on_any_path() {
 }
 
 #[tokio::test]
+async fn cancelling_a_busy_schema_switch_restores_the_installed_definition() {
+    let lineage = Lineage::pinned(88);
+    let dir = Scratch::new().await;
+    let path = dir.path().join("busy.db");
+    let key = PrivateKey::from_bytes(&[89; 32]);
+    let reader = lineage.open(&path, &key, 2, None).await.unwrap();
+    lineage.publish(&reader, 3).await.unwrap();
+    lineage.install_required(&reader).await;
+    let target = reader
+        .tip_graph(lineage.domain)
+        .await
+        .unwrap()
+        .bookmark("main")
+        .unwrap()
+        .unwrap();
+    let before = reader.generations().await.unwrap();
+    let tip = reader.followed_tip().await;
+    let blocker = rocky_storage::files::raw(&path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (send, mut busy) = tokio::sync::mpsc::unbounded_channel();
+    reader
+        .set_busy_hook(Some(Box::new(move |_| {
+            let _ = send.send(());
+        })))
+        .await;
+    let attempt = || {
+        let mut security = lineage.config(3, &key);
+        security.manifest = lineage.manifest(2);
+        reader.switch_schema(
+            target,
+            lineage.app(3),
+            crate::SchemaConfig {
+                security,
+                tables: Some(lineage.projection(3)),
+            },
+        )
+    };
+    tokio::select! {
+        result = attempt() => panic!("switch did not wait for the file: {result:?}"),
+        signal = busy.recv() => signal.unwrap(),
+    }
+    drop(blocker);
+    assert_eq!(reader.generations().await.unwrap(), before);
+    assert_eq!(reader.followed_tip().await, tip);
+    assert!(attempt().await.unwrap());
+    drop(reader);
+    let reader = lineage.reopen(&path, &key, 2, 3).await.unwrap();
+    assert_eq!(reader.followed_tip().await, target);
+}
+
+#[tokio::test]
 async fn removing_a_table_preserves_its_transaction_decisions_in_either_order() {
     removal_preserves_decisions(false).await;
 }

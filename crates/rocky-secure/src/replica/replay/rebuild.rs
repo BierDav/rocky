@@ -1250,28 +1250,24 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
         }
         let stated = self.sealed_without_deciding(&scopes).await?;
-        let mut admitted = BTreeSet::new();
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
             for record in collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.hash,r.dropped,r.sealed=0 OR a.position IS NULL OR a.position>? FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=?",
+                        "SELECT r.hash FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE (r.sealed=0 OR a.position IS NULL OR a.position>?) AND r.scope=?",
                         [floor, *id],
                     )
                     .await?,
             )
             .await?
             {
-                let [SqlValue::Blob(bytes), dropped, SqlValue::Integer(after)] = record.as_slice()
+                let [SqlValue::Blob(bytes)] = record.as_slice()
                 else {
                     return Err(corrupt());
                 };
                 let hash = super::super::checkpoint::hash_of(bytes)?;
-                if admitted_before(dropped) {
-                    admitted.insert(hash);
-                }
-                if *after != 0 && !kept_members.contains(&hash) {
+                if !kept_members.contains(&hash) {
                     self.conn
                         .execute(
                             "DELETE FROM secure_replayed WHERE hash=?",
@@ -1300,12 +1296,7 @@ impl<A: RowApplication> Inner<A> {
         }
         members.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let mut redo: Vec<Redo> = Vec::new();
-        for (order, _, transaction, (hash, member)) in members {
-            let member = RedoMember {
-                hash,
-                member,
-                admitted: admitted.contains(&hash),
-            };
+        for (order, _, transaction, member) in members {
             match redo.iter_mut().find(|redo| redo.transaction == transaction) {
                 Some(redo) => redo.members.push(member),
                 None => redo.push(Redo {
@@ -1581,7 +1572,7 @@ impl<A: RowApplication> Inner<A> {
         let cut = self
             .finalized_cut(&plan.inputs, seal.id().map_err(credential)?)
             .await?;
-        for ((era, _), _, _, (hash, _)) in &plan.scanned.members {
+        for ((era, _), _, _, RedoMember { hash, .. }) in &plan.scanned.members {
             if cut.is_some_and(|(depth, _)| *era >= depth) {
                 continue;
             }
@@ -1826,14 +1817,18 @@ impl<A: RowApplication> Inner<A> {
                 (era, stamp(&operation.header)),
                 id,
                 membership.transaction,
-                (hash, membership.index),
+                RedoMember {
+                    hash,
+                    member: membership.index,
+                    admitted: true,
+                },
             ));
         }
         Ok(Some(ScannedMembers { members, kept }))
     }
 }
 
-type Member = (Order, i64, Commitment, (Hash, u16));
+type Member = (Order, i64, Commitment, RedoMember);
 
 struct ScannedMembers {
     members: Vec<Member>,

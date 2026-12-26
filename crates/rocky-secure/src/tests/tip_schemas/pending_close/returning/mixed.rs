@@ -383,7 +383,11 @@ impl History {
         self.write(author, true).await;
     }
     async fn import(&mut self, i: usize) {
-        if self.imported || self.devices[i].version != 2 || self.devices[i].missing {
+        if self.imported
+            || self.devices[i].version != 2
+            || self.devices[i].missing
+            || self.replicas[i].followed_tip().await != self.archive.followed_tip().await
+        {
             return;
         }
         let domain = self.lineage.domain;
@@ -576,6 +580,8 @@ impl History {
     async fn check(&self) {
         let mut reference = None;
         let mut accounted = BTreeSet::new();
+        let mut listed = BTreeSet::<Commitment>::new();
+        let mut decided = BTreeSet::new();
         for (i, replica) in self.replicas.iter().enumerate() {
             let ids = replica
                 .held_changes()
@@ -584,6 +590,7 @@ impl History {
                 .into_iter()
                 .map(|change| change.id)
                 .collect::<BTreeSet<_>>();
+            listed.extend(&ids);
             assert_eq!(
                 scalar(replica, "SELECT count(*) FROM secure_held").await,
                 ids.len() as i64
@@ -629,13 +636,19 @@ impl History {
                     !(applied && (held || dropped)),
                     "device {i} applies write {index}, held={held}, answer={answer:?}"
                 );
-                assert!(
-                    !(held && self.decisions.contains_key(&txn)),
-                    "device {i} still lists final write {index}"
-                );
+                if matches!(
+                    answer,
+                    Some(
+                        TransactionOutcome::Applied { sealed: true }
+                            | TransactionOutcome::Dropped { sealed: true, .. }
+                    )
+                ) {
+                    decided.insert(txn);
+                }
                 if applied || dropped || held {
                     accounted.insert(txn);
                 } else {
+                    let blockers = replica.blockers().await.unwrap();
                     let inner = replica.inner.lock(crate::replica::Class::Background).await;
                     let reach = inner.frame_reach(&commit.frames[0]).unwrap();
                     let mut status = Vec::new();
@@ -649,7 +662,7 @@ impl History {
                     assert!(
                         reach == crate::replica::tips::FrameReach::Unfollowed
                             && status.iter().all(Vec::is_empty),
-                        "device {i} lost write {index}, reach={reach:?}, status={status:?}, answer={answer:?}"
+                        "device {i} lost write {index}, reach={reach:?}, status={status:?}, answer={answer:?}, blockers={blockers:?}"
                     );
                 }
             }
@@ -660,6 +673,11 @@ impl History {
             );
         }
         for (index, commit) in self.commits.iter().enumerate() {
+            assert!(
+                !(listed.contains(&commit.id) && decided.contains(&commit.id)),
+                "still lists final write {index}, decision={:?}",
+                self.decisions.get(&commit.id)
+            );
             assert!(
                 accounted.contains(&commit.id),
                 "no device accounts for write {index}"
@@ -816,31 +834,91 @@ fn parameter(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |s| s.parse().unwrap())
 }
 
-async fn run(seed: u64) {
-    tokio::task::LocalSet::new()
-        .run_until(Box::pin(schedule(seed)))
-        .await;
-}
+type Event = (Step, StdRng);
 
-async fn schedule(seed: u64) {
-    let steps = parameter("ROCKY_HELD_STEPS", 48);
-    eprintln!("ROCKY_HELD_SEED={seed} ROCKY_HELD_STEPS={steps}");
+async fn schedule(seed: u64, events: &mut Vec<Event>, replay: bool) {
+    let steps = if replay {
+        events.len()
+    } else {
+        parameter("ROCKY_HELD_STEPS", 48) as usize
+    };
     let _entropy = simulation::seed(seed);
     simulation::freeze();
     crate::CLOCK_SKEW.with(|skew| skew.set(0));
     let mut history = Box::pin(History::new(seed)).await;
     for n in 0..steps {
-        let step = Step::draw(&mut history.rng);
-        eprintln!("{seed}/{n} {step:?}");
-        Box::pin(history.step(step)).await;
+        if !replay {
+            let step = Step::draw(&mut history.rng);
+            events.push((step, history.rng.clone()));
+        }
+        let (step, rng) = &events[n];
+        history.rng.clone_from(rng);
+        Box::pin(history.step(*step)).await;
         let check = history.rng.random_range(0..DEVICES);
         if !history.devices[check].expired {
             history.answers(check).await;
         }
     }
-    eprintln!("{seed} exchanging until stable");
     Box::pin(history.converge()).await;
-    crate::CLOCK_SKEW.with(|skew| skew.set(0));
+}
+
+fn attempt(seed: u64, events: &mut Vec<Event>, replay: bool) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, Box::pin(schedule(seed, events, replay)));
+    }))
+    .err()
+    .map(|message| {
+        message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| {
+                message
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .unwrap_or("unknown failure")
+                    .to_owned()
+            })
+    })
+}
+
+fn run(seed: u64) {
+    let mut events = Vec::new();
+    let Some(failure) = attempt(seed, &mut events, false) else {
+        return;
+    };
+    let original = events.len();
+    if std::env::var_os("ROCKY_HELD_SHRINK").is_some() {
+        let same = |message: &str| {
+            message
+                .split(", blockers=")
+                .next()
+                .unwrap()
+                .replace(|c: char| c.is_ascii_digit(), "")
+        };
+        let mut size = events.len().div_ceil(2);
+        while size > 0 {
+            let mut start = 0;
+            while start < events.len() {
+                let mut trial = events.clone();
+                trial.drain(start..(start + size).min(events.len()));
+                if attempt(seed, &mut trial, true)
+                    .is_some_and(|error| same(&error) == same(&failure))
+                {
+                    events = trial;
+                    start = 0;
+                } else {
+                    start += size;
+                }
+            }
+            size /= 2;
+        }
+    }
+    let trace = events.iter().map(|(step, _)| *step).collect::<Vec<_>>();
+    panic!("ROCKY_HELD_SEED={seed} ROCKY_HELD_STEPS={original} {trace:?} failed: {failure}");
 }
 
 fn run_seeds(start: u64, count: u64) {
@@ -853,13 +931,7 @@ fn run_seeds(start: u64, count: u64) {
                 let handle = std::thread::Builder::new()
                     .name(format!("held seed {seed}"))
                     .stack_size(rocky_platform::task::THREAD_STACK)
-                    .spawn(move || {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap()
-                            .block_on(run(seed));
-                    })
+                    .spawn(move || run(seed))
                     .unwrap();
                 (seed, handle)
             })

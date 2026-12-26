@@ -1224,13 +1224,31 @@ async fn shuffled_held_logs_converge_across_pinned_and_moving_bookmarks_and_remo
 
 #[tokio::test]
 async fn closing_after_rotation_without_the_earlier_key() {
+    close_after_rotation(false).await;
+}
+
+#[tokio::test]
+async fn rebuilding_after_rotation_waits_for_the_key_of_the_surviving_row() {
+    close_after_rotation(true).await;
+}
+
+async fn close_after_rotation(kept: bool) {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [a, b] = [83, 84].map(key);
     let writer = open(&lineage, &dir, "writer", &a).await;
     let reader = open(&lineage, &dir, "reader", &b).await;
+    if kept {
+        identity_insert(
+            &session(&reader).await,
+            "INSERT INTO tags(key,label) VALUES('keep','t')",
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
     let stage = super::super::staging::candidate(&lineage, &reader).await;
-    let (_, frame) = insert_tag(&writer).await;
+    let (txn, frame) = insert_tag(&writer).await;
     assert_eq!(reader.receive(frame).await.unwrap(), ReceiveStatus::Applied);
     let tags = lineage.scope("tags");
     let current = KeyMaterial::new(tags, 2, [7; 32]);
@@ -1245,8 +1263,17 @@ async fn closing_after_rotation_without_the_earlier_key() {
         .install_key_epoch(KeyMaterial::new(tags, 1, [41; 32]))
         .await
         .unwrap();
-    assert_eq!(reader.held_changes().await.unwrap().len(), 1);
-    assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 0);
+    let held = reader.held_changes().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, txn);
+    assert_eq!(
+        scalar(&reader, "SELECT count(*) FROM tags WHERE key='tag'").await,
+        0
+    );
+    assert_eq!(
+        scalar(&reader, "SELECT count(*) FROM tags WHERE key='keep'").await,
+        i64::from(kept)
+    );
 }
 
 #[tokio::test]
@@ -1276,11 +1303,11 @@ async fn revoking_a_losing_continuation_removes_its_late_writes_from_the_winner(
         TipStatement::Seal(winner),
         bookmark(&lineage, Some(root), target),
     ];
-    let revoked = compaction::revoked_signers::node_revocation(
-        &lineage,
-        &admin,
-        rocky_credentials::RevocationMode::Lost,
-        Vec::new(),
+    let revoked = crate::tests::revoking(
+        lineage.publisher(),
+        lineage.domain.app,
+        &[credentials.principal().unwrap()],
+        &[],
     );
     for (i, reader) in [&early, &late].into_iter().enumerate() {
         reader.receive_tip_statements(&statements).await.unwrap();

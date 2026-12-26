@@ -2586,7 +2586,7 @@ impl<A: RowApplication> Inner<A> {
             true => Some(self.rewind_linked_replay(id).await?),
             false => None,
         };
-        let (reapply, reindex_held) = self.supersede(scope, &statement, &mut report).await?;
+        let reapply = self.supersede(scope, &statement, &mut report).await?;
         if let Some(linked) = linked {
             Box::pin(self.replace_replayed_with_staged(scope, statement.tip, id)).await?;
             Box::pin(self.redo_linked_replay(linked, time)).await?;
@@ -2772,37 +2772,6 @@ impl<A: RowApplication> Inner<A> {
                 | incoming::Outcome::Ahead(_) => report.pending.push(hash),
             }
         }
-        if !reindex_held.is_empty() {
-            for hash in reindex_held {
-                let frame = self
-                    .frame(hash)
-                    .await?
-                    .ok_or_else(|| Error::Corrupt("retained operation".into()))?;
-                self.conn
-                    .execute(
-                        "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(hash.as_bytes().to_vec()),
-                        ]),
-                    )
-                    .await?;
-                self.note_row_positions(id, &frame, &self.row_payload(&frame)?)
-                    .await?;
-            }
-            if replayed {
-                self.mark_rederive(Some(id)).await?;
-            } else {
-                self.rebuilding_tip = true;
-                self.tip_base = true;
-                let rebuilt = self.rebuild_rows(scope).await.and_then(|rebuilt| {
-                    rebuilt.map_err(|broken| broken.refuses(Rebuilding::TipSwitch))
-                });
-                self.rebuilding_tip = false;
-                self.tip_base = false;
-                rebuilt?;
-            }
-        }
         self.reseed_ledger(scope, id).await?;
         Box::pin(self.rederive_replayed(Some(scope), time)).await?;
         self.clear_staging(id).await?;
@@ -2919,10 +2888,9 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         statement: &CheckpointStatement,
         report: &mut RebootstrapReport,
-    ) -> Result<(Vec<Hash>, Vec<Hash>), Error> {
+    ) -> Result<Vec<Hash>, Error> {
         let id = self.scope_id(scope).await?;
         let mut reapply = Vec::new();
-        let mut reindex_held = Vec::new();
         let mut cursor = Vec::new();
         let mut bytes = 0;
         let mut covered = BTreeMap::new();
@@ -2995,13 +2963,10 @@ impl<A: RowApplication> Inner<A> {
                         .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
                         .await?;
                     reapply.push((*position, hash_of(hash)?));
-                } else if status == "held"
-                    && let SqlValue::Integer(position) = position
-                {
+                } else if status == "held" && matches!(position, SqlValue::Integer(_)) {
                     self.conn
                         .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
                         .await?;
-                    reindex_held.push((*position, hash_of(hash)?));
                 }
             }
         }
@@ -3021,11 +2986,7 @@ impl<A: RowApplication> Inner<A> {
             self.sweep_chains().await?;
         }
         reapply.sort();
-        reindex_held.sort();
-        Ok((
-            reapply.into_iter().map(|(_, hash)| hash).collect(),
-            reindex_held.into_iter().map(|(_, hash)| hash).collect(),
-        ))
+        Ok(reapply.into_iter().map(|(_, hash)| hash).collect())
     }
 }
 

@@ -1481,6 +1481,10 @@ async fn inherited_members_wait_for_the_whole_transaction_across_a_migration() {
             .reopen(&dir.path().join("early.db"), &c, 2, 3)
             .await
             .unwrap();
+        let waiting = early.held_changes().await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, txn);
+        assert_eq!(waiting[0].intents.len(), 1);
         assert!(items(&early).await.is_empty());
         assert_eq!(early.transaction_outcome(txn).await.unwrap(), None);
         let mut results = Vec::new();

@@ -426,7 +426,9 @@ impl<A: RowApplication> Inner<A> {
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
             let on_path = match deciding_seal {
-                SqlValue::Blob(seal) => self.follows_decision(checkpoint::row_of(seal)?)?,
+                SqlValue::Blob(seal) => {
+                    *sealed == 0 || self.follows_decision(checkpoint::row_of(seal)?)?
+                }
                 SqlValue::Null => true,
                 _ => return Err(corrupt()),
             };

@@ -663,8 +663,11 @@ impl<A: RowApplication> Inner<A> {
         if verified_on_arrival {
             return Ok(Staged::Duplicate);
         }
-        self.verify_frame(frame, time)?;
-        let operation = frame.operation_ref()?;
+        if held {
+            self.admitted_frame_authority(frame)?;
+        } else {
+            self.verify_frame(frame, time)?;
+        }
         self.refuse_no_frames_contradiction_in_storing_transaction(&operation.header)
             .await?;
         let extension = &operation.header.extensions;

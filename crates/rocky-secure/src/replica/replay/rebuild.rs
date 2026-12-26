@@ -1326,12 +1326,16 @@ impl<A: RowApplication> Inner<A> {
         }
         let seals: BTreeMap<_, _> = self.finalized_seals(domain).await?.into_iter().collect();
         for (id, cuts) in bounds {
-            let mut last = None;
-            for (depth, through) in cuts {
-                if last != Some(through) {
-                    self.seal_replayed(id, through, seals.get(&depth).copied())
-                        .await?;
-                    last = Some(through);
+            let Some((_, through)) = cuts.last() else {
+                continue;
+            };
+            self.seal_replayed(id, *through, None).await?;
+            for (depth, _) in cuts {
+                if let Some(seal) = seals.get(&depth) {
+                    self.conn.execute(
+                        "UPDATE secure_replayed SET deciding_seal=? WHERE scope=? AND era=? AND sealed=1 AND deciding_seal IS NULL",
+                        bindings(vec![SqlValue::Blob(seal.to_vec()),SqlValue::Integer(id),SqlValue::Integer(depth - 1)]),
+                    ).await?;
                 }
             }
         }

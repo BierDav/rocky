@@ -392,41 +392,63 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct DecisionPath {
     graph: std::sync::Weak<rocky_credentials::TipGraph>,
     bookmark: String,
-    seals: HashSet<Commitment>,
+    target: Option<TipId>,
+    seals: Option<HashSet<Commitment>>,
 }
 
 impl<A: RowApplication> Inner<A> {
-    pub(super) fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
-        let Some((domain, name)) = &self.workspace.followed else {
-            return Ok(false);
-        };
+    fn resolve_decision_path(
+        &self,
+        domain: rocky_core::Scope,
+        name: &str,
+    ) -> Result<std::sync::MutexGuard<'_, DecisionPath>, Error> {
         let graph = self
             .graphs
-            .get(domain)
+            .get(&domain)
             .ok_or_else(|| denied("unknown tip graph"))?;
         let mut path = self
             .decision_path
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(known) = path.as_ref()
-            && known.graph.as_ptr() == Arc::as_ptr(graph)
-            && known.bookmark == *name
-        {
-            return Ok(known.seals.contains(&seal));
+        if path.graph.as_ptr() != Arc::as_ptr(graph) || path.bookmark != name {
+            *path = DecisionPath {
+                graph: Arc::downgrade(graph),
+                bookmark: name.into(),
+                target: graph.bookmark(name).map_err(credential)?,
+                seals: None,
+            };
         }
-        let seals = match graph.bookmark(name).map_err(credential)? {
-            Some(target) => self.path_at(graph, target)?.ids.iter().copied().collect(),
-            None => HashSet::new(),
+        Ok(path)
+    }
+
+    pub(super) fn bookmark_target(
+        &self,
+        domain: rocky_core::Scope,
+        name: &str,
+    ) -> Result<Option<TipId>, Error> {
+        Ok(self.resolve_decision_path(domain, name)?.target)
+    }
+
+    pub(super) fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
+        let Some((domain, name)) = &self.workspace.followed else {
+            return Ok(false);
         };
-        let known = path.insert(DecisionPath {
-            graph: Arc::downgrade(graph),
-            bookmark: name.clone(),
-            seals,
-        });
-        Ok(known.seals.contains(&seal))
+        let mut path = self.resolve_decision_path(*domain, name)?;
+        let Some(target) = path.target else {
+            return Ok(false);
+        };
+        if let Some(seals) = &path.seals {
+            return Ok(seals.contains(&seal));
+        }
+        let ids = self.path_at(self.graph_for(*domain)?, target)?.ids;
+        Ok(path
+            .seals
+            .insert(ids.iter().copied().collect())
+            .contains(&seal))
     }
 
     fn decision_stands(&self, deciding_seal: &SqlValue) -> Result<bool, Error> {

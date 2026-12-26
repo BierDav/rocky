@@ -1590,9 +1590,12 @@ async fn publishing_and_finalizing_one_seal_compare_each_move_once_per_walk() {
         }
     }
     for &(moves, walks, compared, final_walks, final_compared) in &work {
+        eprintln!(
+            "{moves} moves, publication {walks} walks and {compared} comparisons, finalization {final_walks} walks and {final_compared} comparisons"
+        );
         assert!(
             walks > 0 && compared > 0 && compared <= walks * moves,
-            "moves, publication walks and comparisons, finalization walks and comparisons {work:?}"
+            "{work:?}"
         );
         assert_eq!((final_walks, final_compared), (0, 0), "{work:?}");
     }

@@ -1189,10 +1189,12 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.invalidate_context();
         let tip = self.workspace.tip;
+        let followed = self.workspace.followed.clone();
         let author = self.node_author.clone();
         let nodes = self.line_nodes.clone();
         let result = transaction!(self, |inner| {
             inner.workspace.tip = tip;
+            inner.workspace.followed = Some((scope, name.into()));
             inner.node_author = author.clone();
             inner.line_nodes = nodes.clone();
             match inner.schema_switch_intent().await? {
@@ -1217,11 +1219,11 @@ impl<A: RowApplication> Inner<A> {
         if let Err(error) = result {
             self.invalidate_context();
             self.workspace.tip = tip;
+            self.workspace.followed = followed;
             self.node_author = author;
             self.line_nodes = nodes;
             return Err(error);
         }
-        self.workspace.followed = Some((scope, name.into()));
         self.publish_revision().await?;
         Ok(())
     }
@@ -1929,9 +1931,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn follow_bookmark(&self, scope: Scope, name: &str) -> Result<TipId, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let target = inner
-            .graph_for(scope)?
-            .bookmark(name)
-            .map_err(credential)?
+            .bookmark_target(scope, name)?
             .ok_or_else(|| denied("bookmark does not exist"))?;
         inner.require_held_start(scope, target).await?;
         inner.follow_target(scope, name, target).await?;

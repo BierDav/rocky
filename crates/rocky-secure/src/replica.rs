@@ -479,7 +479,7 @@ pub(super) struct Inner<A> {
     catalog: BTreeMap<Commitment, rocky_core::ApplicationManifest>,
     path_fields: std::sync::Mutex<BTreeMap<(TipId, TipId), schemas::PathFields>>,
     graph_cache: std::sync::Mutex<tips::GraphCache>,
-    decision_path: std::sync::Mutex<Option<replay::DecisionPath>>,
+    decision_path: std::sync::Mutex<replay::DecisionPath>,
     pub(super) workspace: workspace::Workspace,
     line_nodes: BTreeMap<TipId, identity::NodeAuthor>,
     line_node_failure: Option<rocky_core::LineNodeFailure>,

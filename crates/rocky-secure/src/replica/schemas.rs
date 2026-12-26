@@ -1072,7 +1072,7 @@ impl<A: RowApplication> Inner<A> {
         {
             return self.reconcile_staged_switch().await;
         }
-        if let Some(target) = self.graph_for(scope)?.bookmark(name).map_err(credential)? {
+        if let Some(target) = self.bookmark_target(scope, name)? {
             self.switch_tip(scope, name, target).await?;
         }
         Ok(())

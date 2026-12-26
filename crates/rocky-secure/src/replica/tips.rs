@@ -450,7 +450,7 @@ impl<A: RowApplication> Inner<A> {
             source,
             target,
             Self::closing_bound(graph, target)?,
-            true,
+            false,
         )
     }
     fn closing_bound(graph: &TipGraph, tip: TipId) -> Result<Vec<SealFrontier>, Error> {
@@ -499,7 +499,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<TargetFramePaths<'_>, Error> {
         let bounds = Self::closing_bound(graph, target)?;
         let mut positions = BTreeMap::new();
-        let walk = Self::walk_back(graph, target, bounds, true, |cursor, bounds| {
+        let walk = Self::walk_back(graph, target, bounds, false, |cursor, bounds| {
             positions.insert(cursor, bounds.len());
             false
         })?;
@@ -520,7 +520,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<LedgerView, Error> {
         let bounds = Self::closing_bound(graph, tip)?;
         let mut tips = Vec::new();
-        let walk = Self::walk_back(graph, tip, bounds, true, |cursor, bounds| {
+        let walk = Self::walk_back(graph, tip, bounds, false, |cursor, bounds| {
             tips.push((cursor, bounds.len()));
             false
         })?;

@@ -331,6 +331,15 @@ async fn placements(lineage: &Lineage, source: &Replica, target: &Replica, key: 
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
+    recover_partial_child(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn local_recovery_orders_a_shared_child_before_an_offline_parent_deletion() {
+    recover_partial_child(true).await;
+}
+
+async fn recover_partial_child(shared: bool) {
     let mut lineage = Lineage::pinned(153);
     lineage.linked = true;
     lineage.coded = true;
@@ -381,6 +390,22 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     for scope in [items, tag_scope, lineage.scope("boards")] {
         sync_scope(&lineage, &b, &a, &keys[0], scope).await;
     }
+    let applied = Some(TransactionOutcome::Applied { sealed: true });
+    let expected = if shared { applied } else { sealed_drop() };
+    if shared {
+        seal(&lineage, &b).await;
+        b.finalize_path(lineage.domain).await.unwrap();
+        for scope in [items, tag_scope] {
+            sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+            sync_scope(&lineage, &b, &c, &keys[2], scope).await;
+        }
+        placements(&lineage, &b, &c, &keys[2]).await;
+        for replica in [&a, &c] {
+            replica.finalize_path(lineage.domain).await.unwrap();
+            assert_eq!(replica.transaction_outcome(child).await.unwrap(), applied);
+        }
+        insert(&b, "extra", "lost").await;
+    }
     let lost = seal(&lineage, &b).await.id().unwrap();
     b.finalize_path(lineage.domain).await.unwrap();
     for scope in [items, tag_scope] {
@@ -400,7 +425,7 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     assert!(tags(&c).await.is_empty());
     let winner = seal_that_beats(&lineage, &a, lost).await.id().unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(a.transaction_outcome(child).await.unwrap(), sealed_drop());
+    assert_eq!(a.transaction_outcome(child).await.unwrap(), expected);
     c.receive_tip_statements(&all_tip_statements(&a).await)
         .await
         .unwrap();
@@ -413,6 +438,9 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     for need in needs {
         assert_eq!(need.replay, crate::FrameReplay::Local);
         c.replay_at_seals(need.scope, false).await.unwrap();
+        if shared {
+            assert_eq!(c.transaction_outcome(child).await.unwrap(), applied);
+        }
     }
     assert!(c.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     for scope in [items, tag_scope] {
@@ -422,9 +450,13 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     c.finalize_path(lineage.domain).await.unwrap();
     let status = c.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, Some(winner), "{status:?}");
-    assert_eq!(c.transaction_outcome(child).await.unwrap(), sealed_drop());
+    assert_eq!(c.transaction_outcome(child).await.unwrap(), expected);
     assert_eq!(tags(&c).await, tags(&a).await);
-    assert_eq!(titles(&c).await, titles(&a).await);
+    if shared {
+        assert!(tags(&c).await.is_empty());
+    } else {
+        assert_eq!(titles(&c).await, titles(&a).await);
+    }
     c.audit(tag_scope).await.unwrap();
 }
 

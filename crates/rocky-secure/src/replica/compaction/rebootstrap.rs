@@ -768,21 +768,59 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(installed)
     }
-    async fn has_sealed_writes_past_its_base(&self, id: i64) -> Result<bool, Error> {
-        let through = self
-            .checkpoint_record(id, true)
+    async fn shared_finalization(
+        &self,
+        domain: Scope,
+        lost: Commitment,
+    ) -> Result<Option<(i64, Commitment)>, Error> {
+        let mut depth = self
+            .finalized_depth(domain, lost)
             .await?
-            .map_or(0, |record| record.position);
-        Ok(!collect_rows(
+            .ok_or_else(|| Error::Corrupt("lost compaction depth".into()))?;
+        let graph = self.graph_for(domain)?;
+        let mut child = graph.seal_by_id(lost).map_err(credential)?;
+        while depth > 1 {
+            let Some(parent) = graph.parent_seal(child.statement.tip).map_err(credential)? else {
+                break;
+            };
+            depth -= 1;
+            let seal = parent.id().map_err(credential)?;
+            if self.follows_decision(seal)? {
+                return Ok(Some((depth, seal)));
+            }
+            child = parent;
+        }
+        Ok(None)
+    }
+    async fn restore_replay_bounds(&self, id: i64, floor: i64, open: i64) -> Result<bool, Error> {
+        let cuts = collect_rows(
             self.conn
                 .query(
-                    "SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? LIMIT 1",
-                    [id, through],
+                    "SELECT r.era+1,r.deciding_seal,MAX(a.position) FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? GROUP BY r.era,r.deciding_seal",
+                    [id, floor],
                 )
                 .await?,
         )
-        .await?
-        .is_empty())
+        .await?;
+        for cut in &cuts {
+            let [
+                SqlValue::Integer(depth),
+                deciding_seal,
+                SqlValue::Integer(through),
+            ] = cut.as_slice()
+            else {
+                return Err(Error::Corrupt("retained replay bound".into()));
+            };
+            if *depth <= open && self.decision_stands(deciding_seal)? {
+                self.conn
+                    .execute(
+                        "INSERT INTO secure_seal_bounds VALUES(?,?,?) ON CONFLICT(scope,depth) DO UPDATE SET position=MAX(position,excluded.position)",
+                        [id, *depth, *through],
+                    )
+                    .await?;
+            }
+        }
+        Ok(!cuts.is_empty())
     }
     pub(in crate::replica) async fn settle_seal_rebootstrap(
         &mut self,
@@ -793,11 +831,14 @@ impl<A: RowApplication> Inner<A> {
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
-        if self.compaction_lost(domain).await?.is_none() {
+        let Some(lost) = self.compaction_lost(domain).await? else {
             self.rederive_replayed(None, now()?).await?;
             return Ok(true);
-        }
-        for (scope, id) in self.domain_scopes(domain).await? {
+        };
+        let shared = self.shared_finalization(domain, lost).await?;
+        let open = shared.map_or(0, |(depth, _)| depth);
+        let scopes = self.domain_scopes(domain).await?;
+        for &(scope, id) in &scopes {
             let based = match self.base_seal(id).await? {
                 Some(seal) => self.path_index(domain, seal)?.is_some(),
                 None => false,
@@ -807,37 +848,69 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let blob = encode(&domain)?;
-        for sql in [
-            "DELETE FROM secure_finalized WHERE domain=?",
-            "DELETE FROM secure_compaction_lost WHERE domain=?",
-        ] {
-            self.conn.execute(sql, [blob.clone()]).await?;
+        self.conn
+            .execute(
+                "DELETE FROM secure_finalized WHERE domain=? AND depth>?",
+                bindings(vec![SqlValue::Blob(blob.clone()), SqlValue::Integer(open)]),
+            )
+            .await?;
+        if let Some((depth, seal)) = shared {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_finalized VALUES(?,?,?,0)",
+                    bindings(vec![
+                        SqlValue::Blob(blob.clone()),
+                        SqlValue::Integer(depth),
+                        SqlValue::Blob(seal.to_vec()),
+                    ]),
+                )
+                .await?;
         }
+        self.conn
+            .execute("DELETE FROM secure_compaction_lost WHERE domain=?", [blob])
+            .await?;
         let mut reopened = false;
-        for (scope, id) in self.domain_scopes(domain).await? {
-            if self.replayed_scope(scope) {
-                reopened |= self.join_open_era(id, 0).await?;
-                reopened |= self.has_sealed_writes_past_its_base(id).await?;
-            }
-            if let Some(base) = self
-                .checkpoint_record(id, true)
-                .await?
-                .and_then(|record| record.signed)
-            {
-                self.cover_kept(scope, id, &base.statement).await?;
-            }
+        let mut snapshots = Vec::new();
+        for (scope, id) in scopes {
             for table in ["secure_seal_bounds", "secure_seal_drops"] {
                 self.conn
-                    .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
+                    .execute(
+                        format!("DELETE FROM {table} WHERE scope=? AND depth>?"),
+                        [id, open],
+                    )
                     .await?;
             }
             self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
+            let base = self.checkpoint_record(id, true).await?;
+            if self.replayed_scope(scope) {
+                reopened |= self.join_open_era(id, open).await?;
+                let floor = base.as_ref().map_or(0, |record| record.position);
+                reopened |= self.restore_replay_bounds(id, floor, open).await?;
+                if open > 0
+                    && self
+                        .seal_bounds(id)
+                        .await?
+                        .last()
+                        .is_some_and(|(depth, _)| *depth == open)
+                {
+                    snapshots.push((scope, id));
+                }
+            }
+            if let Some(base) = base.and_then(|record| record.signed) {
+                self.cover_kept(scope, id, &base.statement).await?;
+            }
         }
         self.rebuild_tip_workspace(domain).await?;
         if reopened {
-            self.replay_from_frames(now()?)
+            let unaligned = self
+                .replay_deferring_unaligned(now()?)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+            if let Some((_, seal)) = shared
+                && unaligned.is_empty()
+            {
+                self.take_seal_rows(seal, &snapshots).await?;
+            }
         }
         self.rederive_replayed(None, now()?).await?;
         Ok(true)

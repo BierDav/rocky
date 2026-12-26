@@ -1807,11 +1807,8 @@ impl<A: RowApplication> Inner<A> {
                 kept.insert(hash);
                 continue;
             }
-            let era = inputs
-                .covered
-                .iter()
-                .find(|(_, bound)| *position <= *bound)
-                .map_or(open, |(depth, _)| depth - 1);
+            let cut = inputs.covered.partition_point(|(_, bound)| bound < position);
+            let era = inputs.covered.get(cut).map_or(open, |(depth, _)| depth - 1);
             members.push((
                 (era, stamp(&operation.header)),
                 id,

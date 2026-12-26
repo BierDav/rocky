@@ -2043,10 +2043,11 @@ impl<A: RowApplication> Inner<A> {
         let rows = match taken {
             Some(rows) => rows,
             None if prepared.is_some() => Vec::new(),
-            None if base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) => {
-                return Ok(false);
+            None if realigned
+                || base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) =>
+            {
+                self.stored_images("secure_replayed_base", id, None).await?
             }
-            None if realigned => self.stored_images("secure_replayed_base", id, None).await?,
             None if collect_rows(
                 self.conn
                     .query(

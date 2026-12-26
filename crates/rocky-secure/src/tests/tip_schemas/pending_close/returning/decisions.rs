@@ -78,26 +78,23 @@ async fn return_in_order(order: [usize; 2], conflict: bool, on_path: bool) {
             if !on_path {
                 inner.conn.execute("UPDATE secure_replayed SET sealed=1,deciding_seal=?,undo=NULL WHERE hash=?",[seal.id().unwrap().to_vec(),hash.clone()]).await.unwrap();
             }
-            inner
-                .conn
-                .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
-                .await
-                .unwrap();
-            inner
-                .conn
-                .execute(
-                    "UPDATE secure_operations SET status='pending' WHERE hash=?",
-                    [hash],
-                )
-                .await
-                .unwrap();
+            for set_aside in [
+                "DELETE FROM secure_applied WHERE hash=?",
+                "UPDATE secure_operations SET status='held' WHERE hash=?",
+            ] {
+                inner.conn.execute(set_aside, [hash.clone()]).await.unwrap();
+            }
         }
         if on_path && conflict {
             inner.conn.execute("CREATE TEMP TRIGGER never_reopen BEFORE INSERT ON secure_replayed WHEN NEW.sealed=0 BEGIN SELECT RAISE(ABORT,'a returning decision became open'); END",()).await.unwrap();
         }
     }
+    let graph_change = pinned_bookmark(&lineage, "elsewhere", reader.followed_tip().await);
     crate::replica::DEFER_FRAME
-        .scope(hash(&writes[order[1]].1), reader.settle())
+        .scope(
+            hash(&writes[order[1]].1),
+            reader.receive_tip_statements(&[graph_change]),
+        )
         .await
         .unwrap();
     assert_eq!(

@@ -289,6 +289,13 @@ pub(crate) fn proven(
 }
 pub(crate) const LIFETIME_START: &str = "ROCKY_TEST_LIFETIME_START";
 pub(crate) fn lifetime() -> (u64, u64) {
+    if rocky_platform::entropy::simulation::installed() {
+        let today = rocky_platform::time::since_epoch().unwrap().as_secs();
+        return (
+            today - rocky_credentials::DAY,
+            today + 300 * rocky_credentials::DAY,
+        );
+    }
     static LIFETIME: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIFETIME.get_or_init(|| {
         let start = std::env::var(LIFETIME_START).ok().map_or_else(

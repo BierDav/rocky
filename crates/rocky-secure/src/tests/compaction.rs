@@ -1254,6 +1254,19 @@ async fn rebuilding_from_a_base_preserves_the_outcome_between_pruning_and_retire
         scalar(&replica, "SELECT count(*) FROM secure_replayed_rederive").await,
         0
     );
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        0,
+        "a pruned frame can return with the same hash"
+    );
+    assert_eq!(
+        scalar(
+            &replica,
+            "SELECT count(*) FROM secure_kept_outcomes WHERE deciding_seal IS NOT NULL"
+        )
+        .await,
+        1
+    );
     assert_eq!(replica.transaction_outcome(token).await.unwrap(), applied);
     assert_eq!(
         titles(&replica).await,

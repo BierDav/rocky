@@ -1259,31 +1259,20 @@ impl<A: RowApplication> Inner<A> {
             for record in collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.hash,r.sealed,a.position,a.position IS NULL AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=?",
-                        [*id],
+                        "SELECT r.hash,a.position IS NULL AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE (r.sealed=0 OR a.position IS NULL OR a.position>?) AND r.scope=?",
+                        [floor, *id],
                     )
                     .await?,
             )
             .await?
             {
-                let [
-                    SqlValue::Blob(bytes),
-                    SqlValue::Integer(sealed),
-                    position,
-                    SqlValue::Integer(pruned),
-                ] = record.as_slice()
+                let [SqlValue::Blob(bytes), SqlValue::Integer(pruned)] = record.as_slice()
                 else {
                     return Err(corrupt());
                 };
-                let pruned = *pruned != 0;
-                let restored_with_the_base = *sealed != 0
-                    && match position {
-                        SqlValue::Integer(position) => *position <= floor,
-                        _ => pruned && floor > 0,
-                    };
                 let hash = super::super::checkpoint::hash_of(bytes)?;
-                if !restored_with_the_base && !kept_members.contains(&hash) {
-                    if pruned {
+                if !kept_members.contains(&hash) {
+                    if *pruned != 0 {
                         self.keep_outcomes_where("hash=?1", vec![SqlValue::Blob(bytes.clone())])
                             .await?;
                         kept_pruned = true;

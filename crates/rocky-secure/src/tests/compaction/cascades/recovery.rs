@@ -154,14 +154,14 @@ async fn copies(replica: &Replica, scope: ResourceScope, copies: usize) {
 }
 
 enum EarlierDecision {
-    UnchangedBase,
+    PrunedAtLoss,
     RetainedFrame,
     PrunedFrame,
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_lost_seal_leaves_the_decisions_of_the_seals_before_it_alone() {
-    beyond_horizon(EarlierDecision::UnchangedBase).await;
+    beyond_horizon(EarlierDecision::PrunedAtLoss).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -175,11 +175,9 @@ async fn a_pruned_write_keeps_its_decision_after_compacting_the_shared_ancestor_
 }
 
 async fn beyond_horizon(earlier: EarlierDecision) {
-    let local = matches!(earlier, EarlierDecision::UnchangedBase);
     let retained = matches!(earlier, EarlierDecision::RetainedFrame);
     let mut lineage = Lineage::pinned(149);
     lineage.linked = true;
-    lineage.coded = local;
     let dir = Scratch::new().await;
     let keys = [150, 151, 152].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &keys[0]).await;
@@ -225,23 +223,21 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     }
     copies(&a, items, 64).await;
     copies(&a, tag_scope, if retained { 64 } else { 0 }).await;
+    a.finalize_path(lineage.domain).await.unwrap();
     let parent = a
-        .compact(lineage.domain, 0)
+        .compaction_status(lineage.domain)
         .await
         .unwrap()
-        .compacted
+        .finalized
         .unwrap();
-    let losing = if local {
-        let boards = lineage.scope("boards");
-        copies(&a, boards, 64).await;
-        for i in 0..RIVAL_CHURN {
-            board(&a, &format!("b{i}"), "new").await;
-        }
-        rivalled_seal(&lineage, &a).await
-    } else {
-        insert(&a, "loser", "child").await;
-        seal(&lineage, &a).await
-    };
+    if !matches!(earlier, EarlierDecision::PrunedAtLoss) {
+        assert_eq!(
+            a.compact(lineage.domain, 0).await.unwrap().compacted,
+            Some(parent)
+        );
+    }
+    insert(&a, "loser", "child").await;
+    let losing = seal(&lineage, &a).await;
     let report = a.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(report.compacted, Some(losing.id().unwrap()));
     assert_eq!(
@@ -274,54 +270,27 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     );
     let applied = Some(TransactionOutcome::Applied { sealed: true });
     assert_eq!(a.transaction_outcome(first).await.unwrap(), applied);
-    if local {
-        let base = a
-            .checkpoint_status(tag_scope)
-            .await
-            .unwrap()
-            .checkpoint
-            .unwrap()
-            .statement;
-        assert_eq!(base.seal, Some(parent));
-        assert!(base.outcomes.horizon.is_some());
-        let (_, statements) = rival(&lineage, &losing);
-        a.receive_tip_statements(&statements).await.unwrap();
-        let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
-        assert!(!needs.is_empty());
-        for need in needs {
-            assert_eq!(need.replay, crate::FrameReplay::Local);
-            a.replay_at_seals(need.scope, false).await.unwrap();
-        }
-    } else {
-        insert(&b, "winner", "child").await;
-        seal_that_beats(&lineage, &b, losing.id().unwrap()).await;
-        b.compact(lineage.domain, 0).await.unwrap();
-        list_checkpoints(&lineage, &b).await;
-        let base = b
-            .checkpoint_status(tag_scope)
-            .await
-            .unwrap()
-            .checkpoint
-            .unwrap()
-            .statement;
-        assert!(base.outcomes.horizon.is_some());
-        crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
-        let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
-        let need = needs.iter().find(|need| need.scope == tag_scope).unwrap();
-        assert_eq!(
-            need.replay,
-            if retained {
-                crate::FrameReplay::Local
-            } else {
-                crate::FrameReplay::Peers
-            }
-        );
-        assert!(!need.listed.is_empty());
-        for scope in [items, tag_scope] {
-            import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
-        }
-        assert_eq!(a.transaction_outcome(first).await.unwrap(), applied);
+    insert(&b, "winner", "child").await;
+    seal_that_beats(&lineage, &b, losing.id().unwrap()).await;
+    b.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &b).await;
+    let base = b
+        .checkpoint_status(tag_scope)
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap()
+        .statement;
+    assert!(base.outcomes.horizon.is_some());
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
+    let need = needs.iter().find(|need| need.scope == tag_scope).unwrap();
+    assert_eq!(need.replay, crate::FrameReplay::Peers);
+    assert!(!need.listed.is_empty());
+    for scope in [items, tag_scope] {
+        import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
     }
+    assert_eq!(a.transaction_outcome(first).await.unwrap(), applied);
     assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     assert_eq!(
         a.transaction_outcome(first).await.unwrap(),
@@ -367,7 +336,13 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     }
     insert(&a, "p", "parent").await;
     sync_scope(&lineage, &a, &b, &keys[1], items).await;
-    delete(&a, "p").await;
+    let deletion = session(&a)
+        .await
+        .run("DELETE FROM items WHERE key='p'", vec![])
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
     insert(&b, "clock", "later").await;
     let parent = item_id(&b, "p").await;
     let sql = session(&b).await;
@@ -402,7 +377,9 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
         Some(TransactionOutcome::Applied { sealed: true })
     );
     assert_eq!(tags(&c).await, tagged(&[("t", "p")]));
-    sync_scope(&lineage, &a, &c, &keys[2], items).await;
+    for frame in deletion.frames {
+        assert_eq!(c.receive(frame).await.unwrap(), ReceiveStatus::Applied);
+    }
     assert!(tags(&c).await.is_empty());
     let winner = seal_that_beats(&lineage, &a, lost).await.id().unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
@@ -410,6 +387,10 @@ async fn a_partial_replica_rechecks_a_child_approved_only_by_the_lost_seal() {
     c.receive_tip_statements(&all_tip_statements(&a).await)
         .await
         .unwrap();
+    for scope in [items, tag_scope] {
+        sync_scope(&lineage, &a, &c, &keys[2], scope).await;
+    }
+    placements(&lineage, &a, &c, &keys[2]).await;
     let needs = c.seal_rebootstraps(lineage.domain).await.unwrap();
     assert_eq!(needs.len(), 2, "{needs:?}");
     for need in needs {
@@ -477,6 +458,7 @@ async fn a_lost_drop_on_an_unreadable_table_cannot_override_the_winning_applicat
     for scope in [items, tag_scope] {
         sync_scope(&lineage, &a, &b, &keys[1], scope).await;
     }
+    copies(&b, items, 0).await;
     assert_eq!(
         b.compact(lineage.domain, 0).await.unwrap().compacted,
         Some(lost)

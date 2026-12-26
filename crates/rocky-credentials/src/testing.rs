@@ -214,8 +214,13 @@ pub fn signature_verifications_on_this_thread() -> u64 {
 }
 
 std::thread_local! {
+    pub(crate) static BOOKMARK_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static BOOKMARK_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 pub fn bookmark_walks_on_this_thread() -> u64 {
     BOOKMARK_WALKS.with(std::cell::Cell::get)
+}
+
+pub fn bookmark_moves_on_this_thread() -> u64 {
+    BOOKMARK_MOVES.with(std::cell::Cell::get)
 }

@@ -27,7 +27,7 @@ struct Refresh {
 }
 const TOKEN_RECORDS: usize = 64;
 const PAGE_RECORDS: usize = 32;
-pub(in crate::replica) const NEXT_KEPT_WRITES: &str = "SELECT scope,author,sequence,header,body FROM secure_operations INDEXED BY secure_operations_scope WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?";
+pub(in crate::replica) const NEXT_KEPT_WRITES: &str = "SELECT scope,author,sequence,header,hash FROM secure_operations INDEXED BY secure_operations_scope WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?";
 
 fn token_array_header(count: u64) -> Vec<u8> {
     match count {
@@ -62,9 +62,12 @@ impl TokenSource {
     }
 }
 impl<A: RowApplication> Inner<A> {
-    pub(in crate::replica) async fn resume_visible_held(&mut self) -> Result<(), Error> {
+    pub(in crate::replica) async fn reconcile_domain(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
         let mut returning = Vec::new();
-        let mut paths = BTreeMap::new();
+        let mut paths = None;
         let mut candidates = self
             .conn
             .query(
@@ -75,14 +78,15 @@ impl<A: RowApplication> Inner<A> {
         while let Some(row) = candidates.next().await? {
             let header: Header<Extensions> = decode(&row.get::<Vec<u8>>(1)?)?;
             let e = &header.extensions;
-            let Some(graph) = self.graphs.get(&e.scope.domain) else {
+            if e.scope.domain != domain {
                 continue;
-            };
-            let paths = match paths.entry(e.scope.domain) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(Self::target_frame_paths(graph, self.workspace.tip)?)
-                }
+            }
+            let paths = match &mut paths {
+                Some(paths) => paths,
+                None => paths.insert(Self::target_frame_paths(
+                    self.graph_for(domain)?,
+                    self.workspace.tip,
+                )?),
             };
             let author = e
                 .author(&header.public_key)
@@ -92,19 +96,15 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         drop(candidates);
-        drop(paths);
-        if returning.is_empty() {
-            return Ok(());
+        for hash in returning {
+            self.conn
+                .execute(
+                    "UPDATE secure_operations SET status='pending' WHERE hash=? AND status='held'",
+                    [hash],
+                )
+                .await?;
         }
-        transaction!(@without_wal_checkpoint self, |inner| {
-            for hash in &returning {
-                inner.conn.execute(
-                    "UPDATE secure_operations SET status=CASE WHEN EXISTS(SELECT 1 FROM secure_applied WHERE hash=?1) THEN 'applied' ELSE 'pending' END WHERE hash=?1 AND status='held'",
-                    [hash.clone()],
-                ).await?;
-            }
-            Ok(())
-        })
+        self.reseed_domain_ledgers(domain).await
     }
 
     pub(in crate::replica) fn authorize_held_reader(
@@ -294,6 +294,12 @@ impl<A: RowApplication> Inner<A> {
             return Err(Error::Corrupt("held member state".into()));
         };
         if *applied != 0 {
+            self.conn
+                .execute(
+                    "DELETE FROM secure_applied WHERE hash=?",
+                    [operation.hash.as_bytes().to_vec()],
+                )
+                .await?;
             reseeds.insert(operation.header.extensions.scope);
         }
         let dropped = *resolved != 0 && *known != 0;
@@ -627,19 +633,10 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn hold_line_writes(
         &self,
         scope: rocky_core::Scope,
-        source: TipId,
         target: TipId,
     ) -> Result<usize, Error> {
         let graph = self.graph_for(scope)?;
-        let mut line = BTreeSet::new();
-        let mut cursor = source;
-        while line.insert(cursor) {
-            match Self::tip_parent(graph, cursor)? {
-                Some((parent, _)) => cursor = parent,
-                None => break,
-            }
-        }
-        let mut paths = BTreeMap::new();
+        let mut paths = Self::target_frame_paths(graph, target)?;
         let mut held = 0;
         let mut reseeds = BTreeSet::new();
         let mut after = (Vec::new(), Vec::new(), -1);
@@ -675,28 +672,29 @@ impl<A: RowApplication> Inner<A> {
             };
             after = (log_scope.clone(), log_author.clone(), *sequence);
             for record in records {
-                let [_, _, _, SqlValue::Blob(header), SqlValue::Blob(body)] = record.as_slice()
+                let [_, _, _, SqlValue::Blob(header), SqlValue::Blob(bytes)] = record.as_slice()
                 else {
                     return Err(Error::Corrupt("held line frame".into()));
                 };
-                let frame = self.stored_frame(header.clone(), body.clone()).await?;
-                let operation = frame.operation_ref()?;
-                let extension = &operation.header.extensions;
-                if extension.scope.domain != scope || !line.contains(&extension.tip) {
+                let header: Header<Extensions> = decode(header)?;
+                let extension = &header.extensions;
+                if extension.scope.domain != scope {
                     continue;
                 }
                 let author = extension
-                    .author(&operation.header.public_key)
+                    .author(&header.public_key)
                     .ok_or_else(|| denied("node author missing"))?;
-                let path = match paths.entry(extension.tip) {
-                    std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(Self::frame_path(graph, extension.tip, target)?)
-                    }
-                };
-                if path.admits(author, extension.author_sequence)? {
+                if paths
+                    .path::<A>(extension.tip)?
+                    .admits(author, extension.author_sequence)?
+                {
                     continue;
                 }
+                let frame = self
+                    .frame(hash_of(bytes)?)
+                    .await?
+                    .ok_or_else(|| Error::Corrupt("held line frame".into()))?;
+                let operation = frame.operation_ref()?;
                 let applied = match self.stored_status(operation.hash).await?.as_deref() {
                     Some("applied") => true,
                     Some("pending") => false,
@@ -706,7 +704,15 @@ impl<A: RowApplication> Inner<A> {
                 if !applied {
                     match self.checked_before_applying(&frame).await? {
                         PendingWrite::Stands => {}
-                        PendingWrite::Waits | PendingWrite::Ahead => continue,
+                        PendingWrite::Waits | PendingWrite::Ahead => {
+                            if self.conn.execute(
+                                "UPDATE secure_operations SET status='held' WHERE hash=?1 AND EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1)",
+                                [operation.hash.as_bytes().to_vec()],
+                            ).await? > 0 {
+                                self.note_settled(operation.hash);
+                            }
+                            continue;
+                        }
                         PendingWrite::Refused => {
                             self.reject(operation.hash).await?;
                             continue;
@@ -777,37 +783,42 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let header = &frame.operation_ref()?.header;
         let credentials = frame.chain()?.credentials();
+        let extension = &header.extensions;
+        if self
+            .graph_for(extension.scope.domain)?
+            .schema_any(extension.tip)
+            .is_err()
+        {
+            return Ok(false);
+        }
         if let Err(refused) = self.verify_header_authority(header, credentials, time) {
             let was_valid_when_written = self.historical_frame_authority(frame).is_ok();
             return was_valid_when_written.then_some(false).ok_or(refused);
         }
-        let extension = &header.extensions;
         let reach = self.frame_reach(frame)?;
-        let returning = reach == tips::FrameReach::Sealed
-            || reach == tips::FrameReach::Live && extension.tip != self.workspace.tip;
-        if (reach == tips::FrameReach::Held || returning)
-            && self
-                .opening_key(extension.scope, extension.generation)
-                .is_none()
+        if reach == tips::FrameReach::Unfollowed {
+            return Ok(false);
+        }
+        if self
+            .opening_key(extension.scope, extension.generation)
+            .is_none()
         {
             self.refuse_no_frames_contradiction_before_queueing(header)
                 .await?;
             return Ok(false);
         }
-        if reach == tips::FrameReach::Held {
-            return Ok(!self.needs_schema_to_hold(frame)?
-                && !self
-                    .lacks_migration_descriptor(extension.scope.domain, extension.tip)
-                    .await?);
-        }
-        if returning
-            && self
-                .row_payload(frame)
-                .is_ok_and(|payload| payload.intent().is_some() || payload.is_record())
+        if self
+            .lacks_migration_descriptor(extension.scope.domain, extension.tip)
+            .await?
         {
-            return Ok(true);
+            return Ok(false);
         }
-        Err(denied("held transfer names a live or unrelated frame"))
+        if reach == tips::FrameReach::Held {
+            return Ok(!self.needs_schema_to_hold(frame)?);
+        }
+        Ok(self
+            .row_payload(frame)
+            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
     }
     pub(in crate::replica) async fn record_held_resolution(
         &self,

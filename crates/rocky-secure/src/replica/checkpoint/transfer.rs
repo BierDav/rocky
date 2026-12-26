@@ -2744,27 +2744,13 @@ impl<A: RowApplication> Inner<A> {
             if self.receipt_of(hash).await?.is_none() && !self.birth_marks(&frame)?.is_empty() {
                 return Err(Error::Corrupt(UNJOURNALED_BIRTH.into()));
             }
-            if self.frame_reach(&frame)? == tips::FrameReach::Unfollowed {
-                let operation = frame.operation_ref()?;
-                self.note_applied(id, operation).await?;
-                self.note_row_positions(id, &frame, &self.row_payload(&frame)?)
-                    .await?;
-                self.conn
-                    .execute(
-                        "UPDATE secure_operations SET status='applied' WHERE hash=?",
-                        [hash.as_bytes().to_vec()],
-                    )
-                    .await?;
-                let (rows, tombstones, digest, applied) = self.scope_state(id).await?;
-                self.store_scope_state(id, rows, tombstones, &digest, applied + 1)
-                    .await?;
-                report.reapplied.push(hash);
-                continue;
-            }
             match self.apply_frame(&frame, time).await? {
                 incoming::Outcome::Applied => match self.consumed(hash).await? {
                     Some(reason) => report.rejected.push((hash, reason)),
-                    None => report.reapplied.push(hash),
+                    None if self.stored_status(hash).await?.as_deref() == Some("applied") => {
+                        report.reapplied.push(hash)
+                    }
+                    None => {}
                 },
                 incoming::Outcome::Rejected(reason) => report.rejected.push((hash, reason)),
                 incoming::Outcome::Waiting(_)

@@ -707,10 +707,8 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
         .await
         .unwrap();
     let losing_tip = loser.operation().unwrap().header.extensions.tip;
-    assert!(
-        third.receive_held_frames(vec![loser]).await.is_err(),
-        "a losing continuation's write is a late write, not a held transfer"
-    );
+    third.receive_held_frames(vec![loser]).await.unwrap();
+    assert_eq!(third.snapshot(f.public).await.unwrap().rows.len(), 1);
     for write in [a_write, b_write] {
         third.receive(write).await.unwrap();
     }

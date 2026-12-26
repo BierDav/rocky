@@ -99,11 +99,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.inner.lock(Class::Background).await.pending_attempts
     }
     pub(crate) async fn settle(&self) -> Result<(), Error> {
-        self.inner
-            .lock(Class::Background)
-            .await
-            .resume_visible_held()
-            .await?;
         self.settle_pass(false).await
     }
     pub(super) async fn settle_received(&self) -> Result<(), Error> {
@@ -630,12 +625,6 @@ impl<A: RowApplication> Inner<A> {
             if !self.frame_schema_ready(frame)? {
                 return Ok(Outcome::Waiting(WaitReason::Schema));
             }
-            if reach == tips::FrameReach::Unfollowed {
-                self.reject(operation.hash).await?;
-                return Ok(Outcome::Rejected(
-                    "frame belongs to a tip this replica does not follow".into(),
-                ));
-            }
             let extension = &operation.header.extensions;
             if self.direct.contains(&extension.scope) {
                 return Ok(Outcome::Waiting(WaitReason::DirectImport));
@@ -658,7 +647,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Outcome::Ahead(stamp));
             }
-            if reach == tips::FrameReach::Held {
+            if matches!(reach, tips::FrameReach::Held | tips::FrameReach::Unfollowed) {
                 let once_applied = self.applied_before(operation.hash).await?;
                 if !once_applied && let Err(error) = self.admitted_frame_authority(frame) {
                     self.reject(operation.hash).await?;

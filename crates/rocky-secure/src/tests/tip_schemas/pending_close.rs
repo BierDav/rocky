@@ -1602,3 +1602,6 @@ async fn inherited_transfers_accept_a_pruned_position() {
     reader.receive_held_frames(vec![item]).await.unwrap();
     assert_eq!(items(&reader).await.len(), 1);
 }
+
+#[cfg(not(target_family = "wasm"))]
+mod returning;

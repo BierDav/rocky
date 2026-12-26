@@ -836,6 +836,8 @@ async fn a_forged_drop_list_is_refused_on_import() {
     let _ = kept;
 }
 
+mod recovery;
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn kept_outcomes_go_once_records_return_and_stay_bounded() {
     let lineage = linked();

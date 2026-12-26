@@ -212,3 +212,10 @@ pub fn chain_verifications_on_this_thread() -> u64 {
 pub fn signature_verifications_on_this_thread() -> u64 {
     crate::memo::SIGNATURE_VERIFICATIONS.with(std::cell::Cell::get)
 }
+
+std::thread_local! {
+    pub(crate) static BOOKMARK_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub fn bookmark_walks_on_this_thread() -> u64 {
+    BOOKMARK_WALKS.with(std::cell::Cell::get)
+}

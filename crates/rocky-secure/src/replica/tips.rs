@@ -849,6 +849,9 @@ impl<A: RowApplication> Inner<A> {
         self.revalidate_pulled().await?;
         if changed && let Some((scope, name)) = self.workspace.followed.clone() {
             self.follow_resolved(scope, &name).await?;
+            if self.hold_line_writes(scope, self.workspace.tip).await? > 0 {
+                self.rebuild_tip_workspace(scope).await?;
+            }
         }
         if changed {
             self.invalidate_context();

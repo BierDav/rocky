@@ -463,7 +463,7 @@ async fn a_transaction_whose_version_never_arrives_holds_up_no_later_write_of_it
     let on_the_shared_version = vec![text("0"), text("title")];
     assert_eq!(
         titles(skipped.reader()).await,
-        [on_the_shared_version.clone()]
+        std::slice::from_ref(&on_the_shared_version)
     );
     skipped.apart.gets_a_new_line_node(writer).await;
     let (seals_and_compacts, restarts) = (2, 3);
@@ -520,4 +520,39 @@ async fn a_new_device_keeps_a_write_of_a_version_it_never_installed_when_its_lin
     again.unwrap();
     assert_eq!(joins.held_changes().await.unwrap().len(), 1);
     assert_eq!(scalar(joins, WAITING).await, 0);
+}
+
+#[tokio::test]
+async fn the_reader_missing_a_lost_version_can_write_seal_finalize_and_compact() {
+    let (reader, writer) = (Skipped::READER, Skipped::WRITER);
+    let skipped = Skipped::a_transaction_waits_for_the_version_its_reader_skipped().await;
+    for device in [reader, writer] {
+        skipped.moves_to_the_winning_line(device).await;
+    }
+    let apart = &skipped.apart;
+    let (reads, lineage) = (skipped.reader(), &apart.lineage);
+    if reads.line_node_needed().await {
+        apart.gets_a_new_line_node(reader).await;
+    }
+    apart.write_to_both_tables(reader, 7).await;
+    let before = titles(reads).await;
+    assert!(before.contains(&vec![text("7"), text("title")]));
+    skipped.assert_the_transaction_waits_and_is_reported().await;
+    let tip = reads.followed_tip().await;
+    let seal = reads
+        .seal_contents(lineage.domain, tip, false)
+        .await
+        .unwrap();
+    assert!(!seal.advances.is_empty());
+    lineage.publish(reads, SHARED).await.unwrap();
+    let graph = reads.tip_graph(lineage.domain).await.unwrap();
+    let expected = graph.seal(tip).unwrap().unwrap().id().unwrap();
+    reads.finalize_path(lineage.domain).await.unwrap();
+    let status = reads.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!((status.finalized, status.waiting), (Some(expected), None));
+    let report = reads.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(expected), "{report:?}");
+    assert_eq!(report.waiting, None);
+    assert_eq!(titles(reads).await, before);
+    skipped.assert_the_transaction_waits_and_is_reported().await;
 }

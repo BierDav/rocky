@@ -713,7 +713,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                "UPDATE secure_seal_bounds SET position=0 WHERE scope=?",
+                "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",
                 [id],
             )
             .await?;
@@ -778,22 +778,19 @@ impl<A: RowApplication> Inner<A> {
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
-        let Some(_) = self.compaction_lost(domain).await? else {
+        let mut reopened = self.reposition_reset_cuts(domain).await?;
+        if self.compaction_lost(domain).await?.is_none() {
+            if reopened {
+                self.replay_from_frames(now()?)
+                    .await?
+                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+            }
             self.rederive_replayed(None, now()?).await?;
             return Ok(true);
-        };
+        }
         let shared = self.newest_cut(domain).await?;
         let open = shared.map_or(0, |(depth, _)| depth);
         let scopes = self.domain_scopes(domain).await?;
-        for &(scope, id) in &scopes {
-            let based = match self.base_seal(id).await? {
-                Some(seal) => self.path_index(domain, seal)?.is_some(),
-                None => false,
-            };
-            if !based {
-                self.anchor_seal_coverage(scope, id).await?;
-            }
-        }
         let blob = encode(&domain)?;
         self.conn
             .execute(
@@ -816,7 +813,6 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute("DELETE FROM secure_compaction_lost WHERE domain=?", [blob])
             .await?;
-        let mut reopened = false;
         let mut snapshots = Vec::new();
         for (scope, id) in scopes {
             self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
@@ -825,9 +821,6 @@ impl<A: RowApplication> Inner<A> {
                 reopened |= self.join_open_era(id, open).await?;
                 let floor = base.as_ref().map_or(0, |record| record.position);
                 reopened |= !collect_rows(self.conn.query("SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? LIMIT 1",[id,floor]).await?).await?.is_empty();
-                if base.is_none() {
-                    self.reposition_cuts(scope, id, 0).await?;
-                }
                 if open > 0
                     && self
                         .latest_cut(id)

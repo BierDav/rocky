@@ -86,20 +86,11 @@ impl<A: RowApplication> Inner<A> {
         let previous_marks = base
             .and_then(|record| record.signed.as_ref())
             .map_or(&[][..], |signed| signed.statement.identities.as_slice());
-        let bound = collect_rows(
-            self.conn
-                .query(
-                    "SELECT position FROM secure_seal_bounds WHERE scope=? AND depth=?",
-                    [id, target.depth],
-                )
-                .await?,
-        )
-        .await?;
-        let through = match bound.first().map(Vec::as_slice) {
-            Some([SqlValue::Integer(through)]) => *through,
-            None => position,
-            _ => return Err(Error::Corrupt("base history bound".into())),
-        };
+        let through = self
+            .cut_at(id, target.depth)
+            .await?
+            .filter(|cut| cut.seal == target.seal)
+            .map_or(position, |cut| cut.position);
         if through < position {
             return Err(Error::Conflict);
         }

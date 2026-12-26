@@ -56,21 +56,32 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         seal: Commitment,
     ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "UPDATE secure_seal_bounds SET position=0 WHERE scope=? AND position IS NULL",
+                [id],
+            )
+            .await?;
         let cuts = self.seal_bounds(id).await?;
         if cuts.is_empty() {
             return Ok(());
         }
-        let path = self.path_ids(scope.domain)?;
-        let covered = path
+        let (_, name) = self
+            .workspace
+            .followed
+            .as_ref()
+            .ok_or_else(|| Error::Corrupt("checkpoint bookmark".into()))?;
+        let target = self
+            .bookmark_target(scope.domain, name)?
+            .ok_or_else(|| Error::Corrupt("checkpoint path".into()))?;
+        let path = self.path_at(self.graph_for(scope.domain)?, target)?.ids;
+        let base = path
             .iter()
-            .take_while(|known| **known != seal)
-            .copied()
-            .collect::<BTreeSet<_>>();
+            .position(|known| *known == seal)
+            .ok_or_else(|| Error::Corrupt("checkpoint cut".into()))?;
+        let covered = path[..=base].iter().copied().collect::<BTreeSet<_>>();
         for cut in cuts {
-            if cut.seal == seal
-                || covered.contains(&cut.seal)
-                || !self.follows_decision(cut.seal)?
-            {
+            if covered.contains(&cut.seal) || !self.follows_decision(cut.seal)? {
                 self.remove_cut(id, cut.depth).await?;
             }
         }
@@ -85,6 +96,36 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.conn.execute("DELETE FROM secure_seal_bounds AS b WHERE scope=?1 AND depth<=?2 AND position>=?3 AND (position=0 OR EXISTS(SELECT 1 FROM secure_seal_bounds p WHERE p.scope=?1 AND p.position=b.position AND p.depth<b.depth) OR NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.scope=?1 AND a.position=b.position))",[id,depth,floor]).await?;
         Ok(())
+    }
+
+    pub(super) async fn reposition_reset_cuts(&self, domain: Scope) -> Result<bool, Error> {
+        let mut replay = false;
+        let resetting = collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT scope FROM secure_seal_bounds WHERE domain=? AND position IS NULL",
+                    [encode(&domain)?],
+                )
+                .await?,
+        ).await?;
+        for row in resetting {
+            let [SqlValue::Integer(id)] = row.as_slice() else {
+                return Err(Error::Corrupt("reset seal cut".into()));
+            };
+            let scope = self.scope_of_id(*id).await?;
+            if self.has_pending(scope).await? {
+                continue;
+            }
+            self.conn
+                .execute(
+                    "UPDATE secure_seal_bounds SET position=0 WHERE scope=? AND position IS NULL",
+                    [*id],
+                )
+                .await?;
+            self.reposition_cuts(scope, *id, 0).await?;
+            replay |= self.replayed_scope(scope);
+        }
+        Ok(replay)
     }
 
     pub(in crate::replica) async fn reposition_cuts(
@@ -106,7 +147,7 @@ impl<A: RowApplication> Inner<A> {
                 changed: false,
                 replayed: self.replayed_scope(scope),
             };
-            self.keep_transactions_whole(scope.domain, seal, std::slice::from_mut(&mut change))
+            self.keep_transactions_whole(cut.depth, seal, std::slice::from_mut(&mut change))
                 .await?;
             if change
                 .excluded

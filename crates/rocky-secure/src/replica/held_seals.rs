@@ -17,19 +17,8 @@ impl<A: RowApplication> Inner<A> {
             if !self.has_scope_key(scope) {
                 continue;
             }
-            let bound = match collect_rows(
-                self.conn
-                    .query(
-                        "SELECT position FROM secure_seal_bounds WHERE scope=? AND depth=?",
-                        [id, depth],
-                    )
-                    .await?,
-            )
-            .await?
-            .first()
-            .map(Vec::as_slice)
-            {
-                Some([SqlValue::Integer(position)]) => *position,
+            let bound = match self.cut_at(id, depth).await?.filter(|cut| cut.seal == seal) {
+                Some(cut) => cut.position,
                 None => match self.checkpoint_record(id, true).await? {
                     Some(record)
                         if record
@@ -42,7 +31,6 @@ impl<A: RowApplication> Inner<A> {
                     }
                     _ => return Ok(false),
                 },
-                _ => return Err(Error::Corrupt("seal bound".into())),
             };
             let beyond = collect_rows(
                 self.conn

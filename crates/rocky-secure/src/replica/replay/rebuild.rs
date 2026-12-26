@@ -731,7 +731,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Rederived::Stuck(violation.clone()));
             }
-            self.conn.execute("SAVEPOINT rederive", ()).await?;
+            let rederive_point = self.savepoint("rederive").await?;
             let rebuilt = async {
                 for id in &cleared {
                     self.conn
@@ -746,7 +746,7 @@ impl<A: RowApplication> Inner<A> {
                 .len()
                 > marked.len() - cleared.len();
             let undo = async || -> Result<(), Error> {
-                self.conn.execute("ROLLBACK TO rederive", ()).await?;
+                self.rollback_to(&rederive_point).await?;
                 self.conn.execute("RELEASE rederive", ()).await?;
                 self.clear_applied_cache();
                 Ok(())
@@ -1142,7 +1142,7 @@ impl<A: RowApplication> Inner<A> {
     fn replay_checked(&self, time: u64, publish_outcomes: bool) -> ReplayChecked<'_> {
         Box::pin(async move {
             self.deferring_foreign_keys_or_rollback(async || {
-                self.conn.execute("SAVEPOINT replay_checked", ()).await?;
+                let replay_checked_point = self.savepoint("replay_checked").await?;
                 let result = async {
                     let unaligned = Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
                     if !unaligned.is_empty() {
@@ -1167,13 +1167,13 @@ impl<A: RowApplication> Inner<A> {
                         Ok(Ok(replayed))
                     }
                     Ok(Err(broken)) => {
-                        self.conn.execute("ROLLBACK TO replay_checked", ()).await?;
+                        self.rollback_to(&replay_checked_point).await?;
                         self.conn.execute("RELEASE replay_checked", ()).await?;
                         self.clear_applied_cache();
                         Ok(Err(broken))
                     }
                     Err(error) => {
-                        let _ = self.conn.execute("ROLLBACK TO replay_checked", ()).await;
+                        let _ = self.rollback_to(&replay_checked_point).await;
                         let _ = self.conn.execute("RELEASE replay_checked", ()).await;
                         self.clear_applied_cache();
                         Err(error)

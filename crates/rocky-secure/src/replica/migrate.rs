@@ -296,9 +296,7 @@ impl<A: RowApplication> Inner<A> {
         let removed = !removed_tables.is_empty();
         let rebuilt = self
             .deferring_foreign_keys_or_rollback(async || {
-                self.conn
-                    .execute("SAVEPOINT install_projection", ())
-                    .await?;
+                let install_projection_point = self.savepoint("install_projection").await?;
                 let outcome = async {
                     for table in &removed_tables {
                         self.touch(&table.sql_name);
@@ -331,17 +329,12 @@ impl<A: RowApplication> Inner<A> {
                         Ok(Ok(()))
                     }
                     Ok(Err(refused)) => {
-                        self.conn
-                            .execute("ROLLBACK TO install_projection", ())
-                            .await?;
+                        self.rollback_to(&install_projection_point).await?;
                         self.conn.execute("RELEASE install_projection", ()).await?;
                         Ok(Err(refused))
                     }
                     Err(error) => {
-                        let _ = self
-                            .conn
-                            .execute("ROLLBACK TO install_projection", ())
-                            .await;
+                        let _ = self.rollback_to(&install_projection_point).await;
                         let _ = self.conn.execute("RELEASE install_projection", ()).await;
                         Err(error)
                     }

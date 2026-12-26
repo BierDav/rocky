@@ -538,11 +538,11 @@ impl<A: RowApplication> Inner<A> {
         let mut outcome = Outcome::default();
         let mut unapplied = false;
         for work in works {
+            let request_point = self.savepoint("request").await?;
             self.cause(match work {
                 Work::Receive(_) => crate::observe::Cause::Sync,
                 Work::Author { .. } | Work::Bundle { .. } => crate::observe::Cause::Local,
             });
-            self.conn.execute("SAVEPOINT request", ()).await?;
             let result = match work {
                 Work::Author {
                     handle,
@@ -581,7 +581,7 @@ impl<A: RowApplication> Inner<A> {
             match result {
                 Err(error) if retryable(&error) => return Err(error),
                 Err(error) => {
-                    self.conn.execute("ROLLBACK TO request", ()).await?;
+                    self.rollback_to(&request_point).await?;
                     self.invalidate_context();
                     self.conn.execute("RELEASE request", ()).await?;
                     if let Work::Receive(frame) = work {
@@ -599,9 +599,8 @@ impl<A: RowApplication> Inner<A> {
                         && matches!(staged, Staged::Stored(_) | Staged::Duplicate)
                         && let Work::Receive(frame) = work
                     {
-                        self.conn
-                            .execute("SAVEPOINT received_application", ())
-                            .await?;
+                        let received_application_point =
+                            self.savepoint("received_application").await?;
                         #[cfg(test)]
                         let before = self.applied_frames;
                         let applied = self.apply_received(frame, time).await;
@@ -612,12 +611,9 @@ impl<A: RowApplication> Inner<A> {
                             applied
                         };
                         if let Err(error) = applied {
-                            self.conn
-                                .execute("ROLLBACK TO received_application", ())
-                                .await?;
+                            self.rollback_to(&received_application_point).await?;
                             self.invalidate_context();
                             self.invalidate_held_refresh();
-                            self.untouch();
                             if retryable(&error) {
                                 return Err(error);
                             }

@@ -1031,7 +1031,7 @@ impl<A: RowApplication> Inner<A> {
         path: Option<&super::schemas::PathFields>,
     ) -> Result<Result<(), BrokenReference>, Error> {
         self.deferring_foreign_keys_or_rollback(async || {
-            self.conn.execute("SAVEPOINT rebuild_replayed", ()).await?;
+            let rebuild_replayed_point = self.savepoint("rebuild_replayed").await?;
             let result = async {
                 self.keep_trigger_bodies_on_rename(true).await?;
                 let set_aside = self.set_aside(installed, schema, tables, path).await;
@@ -1058,14 +1058,12 @@ impl<A: RowApplication> Inner<A> {
                     Ok(Ok(()))
                 }
                 Ok(Err(broken)) => {
-                    self.conn
-                        .execute("ROLLBACK TO rebuild_replayed", ())
-                        .await?;
+                    self.rollback_to(&rebuild_replayed_point).await?;
                     self.conn.execute("RELEASE rebuild_replayed", ()).await?;
                     Ok(Err(broken))
                 }
                 Err(error) => {
-                    let _ = self.conn.execute("ROLLBACK TO rebuild_replayed", ()).await;
+                    let _ = self.rollback_to(&rebuild_replayed_point).await;
                     let _ = self.conn.execute("RELEASE rebuild_replayed", ()).await;
                     Err(error)
                 }
@@ -1630,17 +1628,17 @@ impl<A: RowApplication> Inner<A> {
         check_unsettled: bool,
         decided: Decided,
     ) -> Result<(Vec<Replayed>, Option<Dropped>, bool), Error> {
-        self.conn.execute("SAVEPOINT intents", ()).await?;
+        let intents_point = self.savepoint("intents").await?;
         let outcome = async {
             let (mut replayed, dropped) =
                 self.replay_intents(intents, deferred_all, decided).await?;
             let mut withheld = false;
             if dropped.is_some() {
-                self.conn.execute("ROLLBACK TO intents", ()).await?;
+                self.rollback_to(&intents_point).await?;
                 self.clear_applied_cache();
                 replayed.clear();
             } else if check_unsettled && self.has_foreign_key_violation().await? {
-                self.conn.execute("ROLLBACK TO intents", ()).await?;
+                self.rollback_to(&intents_point).await?;
                 self.clear_applied_cache();
                 replayed.clear();
                 withheld = true;
@@ -1654,7 +1652,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(result)
             }
             Err(error) => {
-                let _ = self.conn.execute("ROLLBACK TO intents", ()).await;
+                let _ = self.rollback_to(&intents_point).await;
                 let _ = self.conn.execute("RELEASE intents", ()).await;
                 self.clear_applied_cache();
                 Err(error)
@@ -1669,9 +1667,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let (_, deferred_drop) = self
             .deferring_foreign_keys(async || {
-                self.conn.execute("SAVEPOINT intents_fk", ()).await?;
+                let intents_fk_point = self.savepoint("intents_fk").await?;
                 let res = self.replay_intents(intents, true, decided).await;
-                let rb = self.conn.execute("ROLLBACK TO intents_fk", ()).await;
+                let rb = self.rollback_to(&intents_fk_point).await;
                 let rel = self.conn.execute("RELEASE intents_fk", ()).await;
                 self.clear_applied_cache();
                 let res = res?;

@@ -2,6 +2,11 @@ use super::incoming::Outcome;
 use super::*;
 use rocky_core::replay::IntentStatement;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAIT_AFTER_REPLAY: std::cell::Cell<Option<Commitment>> = const { std::cell::Cell::new(None) };
+}
+
 pub const MAX_BUNDLE_FRAMES: usize = 64;
 pub const ROWS_PER_FRAME: usize = 32;
 pub const MAX_BUNDLE_ROWS: usize = MAX_BUNDLE_FRAMES * ROWS_PER_FRAME;
@@ -597,9 +602,17 @@ impl<A: RowApplication> Inner<A> {
                 .reject_members(&hashes, "a bundle mixes intents and rows")
                 .await;
         }
-        self.conn.execute("SAVEPOINT bundle", ()).await?;
+        let bundle_point = self.savepoint("bundle").await?;
         let result = async {
             Box::pin(self.replay_members(&members, membership, time)).await?;
+            #[cfg(test)]
+            if WAIT_AFTER_REPLAY.with(|waiting| waiting.get() == Some(membership.transaction)) {
+                self.touch_dropped(
+                    membership.transaction,
+                    rocky_core::replay::DropReason::Admission,
+                );
+                return Err(denied(super::replay::KEY_WAITS));
+            }
             let mut actual = Vec::new();
             for (frame, payload, grants) in members
                 .iter()
@@ -630,7 +643,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Outcome::Applied)
             }
             Err(error) => {
-                self.conn.execute("ROLLBACK TO bundle", ()).await?;
+                self.rollback_to(&bundle_point).await?;
                 self.invalidate_context();
                 self.conn.execute("RELEASE bundle", ()).await?;
                 match error {

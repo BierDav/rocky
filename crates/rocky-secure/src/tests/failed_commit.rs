@@ -118,3 +118,32 @@ async fn quarantining_a_frame_rolls_back_its_drop_and_preserves_other_notificati
     assert!(change.tables.contains("items"));
     assert!(change.dropped.is_empty(), "{change:?}");
 }
+
+#[tokio::test]
+async fn a_waiting_bundle_rolls_back_its_drop_and_preserves_earlier_changes() {
+    use crate::replica::bundle::WAIT_AFTER_REPLAY;
+    let lineage = Lineage::pinned(204);
+    let dir = Scratch::new().await;
+    let receiver = open(&lineage, &dir, "receiver", &PrivateKey::new()).await;
+    let mut frames = Vec::new();
+    let mut waiting = [0; 32];
+    for name in ["accepted", "waiting"] {
+        let source = open(&lineage, &dir, name, &PrivateKey::new()).await;
+        let sql = session(&source).await;
+        begin_two(&sql).await;
+        let committed = sql.commit([202; 32]).await.unwrap().committed.unwrap();
+        waiting = source.transaction_of(committed.handle);
+        frames.extend(committed.frames);
+    }
+    let mut observer = receiver.observe_tables(None).unwrap();
+    WAIT_AFTER_REPLAY.with(|txn| txn.set(Some(waiting)));
+    let received = receiver.receive_all(frames).await;
+    WAIT_AFTER_REPLAY.with(|txn| txn.set(None));
+    for status in received {
+        status.unwrap();
+    }
+    assert_eq!(receiver.transaction_outcome(waiting).await.unwrap(), None);
+    let change = observer.try_next().unwrap().unwrap();
+    assert!(change.tables.contains("items"));
+    assert!(change.dropped.is_empty(), "{change:?}");
+}

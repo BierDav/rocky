@@ -577,7 +577,12 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(false);
             }
             Ok(Outcome::Ahead(_)) => {
-                self.invalidate_held_refresh();
+                if self.frame_reach(frame)? == tips::FrameReach::Held {
+                    self.held_refresh
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&frame.operation_ref()?.header.extensions.scope);
+                }
                 self.wait(id, WaitReason::ClockAhead, None);
                 return Ok(false);
             }

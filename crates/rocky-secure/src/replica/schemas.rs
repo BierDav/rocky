@@ -1471,7 +1471,7 @@ impl<A: RowApplication> Inner<A> {
         {
             self.switch_tip(scope, bookmark, followed).await?;
         }
-        self.rebuild_voided_in_transaction().await?;
+        self.rebuild_queued_in_transaction().await?;
         self.conn
             .execute("DELETE FROM secure_schema_switch WHERE id=1", ())
             .await?;

@@ -506,7 +506,7 @@ impl<A: RowApplication> Inner<A> {
         self.ledger_marks(scope).await
     }
     async fn ledger_suspended(&self, scope: ResourceScope) -> Result<bool, Error> {
-        Ok(!self.ledger_readable(scope) || self.ledger_queued(scope).await?)
+        Ok(!self.ledger_readable(scope) || self.rebuild_queued(scope).await?)
     }
     pub(super) async fn ledger_waits(&self, scope: ResourceScope) -> Result<bool, Error> {
         if self.ledger_suspended(scope).await? {
@@ -632,12 +632,14 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn reseed_ledger(&self, scope: ResourceScope, id: i64) -> Result<(), Error> {
         if !self.ledger_readable(scope) {
-            return self.queue_ledger_rebuild(scope).await;
+            return self.queue_rebuild(scope).await;
         }
-        self.replace_ledger(scope, self.recomputed_ledger(scope, id).await?)
-            .await
+        match self.recomputed_ledger(scope, id).await {
+            Err(error) if crypto::waits_for_a_key(&error) => self.queue_rebuild(scope).await,
+            ledger => self.replace_ledger(scope, ledger?).await,
+        }
     }
-    pub(crate) async fn queue_ledger_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
+    pub(crate) async fn queue_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO secure_rebuild_scopes VALUES(?)",
@@ -649,7 +651,7 @@ impl<A: RowApplication> Inner<A> {
     fn ledger_readable(&self, scope: ResourceScope) -> bool {
         self.opening_keys().any(|key| key.scope == scope)
     }
-    async fn ledger_queued(&self, scope: ResourceScope) -> Result<bool, Error> {
+    pub(super) async fn rebuild_queued(&self, scope: ResourceScope) -> Result<bool, Error> {
         Ok(!collect_rows(
             self.conn
                 .query(
@@ -760,7 +762,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("identity ledger scope".into()));
             };
             let scope: ResourceScope = decode(scope)?;
-            if self.ledger_queued(scope).await? {
+            if self.rebuild_queued(scope).await? {
                 self.replace_ledger(scope, IdentityLedger::default())
                     .await?;
                 continue;
@@ -811,7 +813,7 @@ impl<A: RowApplication> Inner<A> {
             let scope: ResourceScope = decode(scope)?;
             let permanent = self.identity_marks(scope).await?;
             let ledger = self.ledger_marks(scope).await?;
-            let queued = self.ledger_queued(scope).await?;
+            let queued = self.rebuild_queued(scope).await?;
             let recomputed = match (queued, self.ledger_readable(scope)) {
                 (false, true) => Some(match rebuilt.remove(id) {
                     Some(rebuilt) => rebuilt,

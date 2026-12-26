@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const PAYLOAD_KEY_MISSING: &str = "row payload key unavailable";
+
 type PayloadEntries = BTreeMap<Hash, ([u8; 32], Arc<crate::wire::Opened>)>;
 const OPENED_FRAMES: usize = 256;
 const OPENED_BYTES: usize = 16 * 1024 * 1024;
@@ -255,7 +257,7 @@ impl<A: RowApplication> Inner<A> {
         let extension = &frame.operation_ref()?.header.extensions;
         let key = self
             .opening_key(extension.scope, extension.generation)
-            .ok_or_else(|| denied("row payload key unavailable"))?;
+            .ok_or_else(|| denied(PAYLOAD_KEY_MISSING))?;
         let opened = self.crypto.open(frame, key)?;
         if opened.partition.as_ref() != self.partitions.get(&extension.scope) {
             return Err(denied(
@@ -264,6 +266,9 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(opened)
     }
+}
+pub(super) fn waits_for_a_key(error: &Error) -> bool {
+    matches!(error, Error::Rejected(reason) if reason == PAYLOAD_KEY_MISSING || reason == replay::KEY_WAITS)
 }
 fn verify_signatures(frames: &[EncryptedFrame]) {
     for frame in frames {

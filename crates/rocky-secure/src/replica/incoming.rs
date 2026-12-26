@@ -129,6 +129,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             }
             if !result? {
+                if inner.rebuild_queued_scopes().await? {
+                    continue;
+                }
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
                     inner.retry_rederive(domain).await?;
                 }

@@ -1419,9 +1419,7 @@ impl<A: RowApplication> Inner<A> {
             }
             self.rebuilding_tip = true;
             self.tip_base = kept;
-            let rebuilt = self.rebuild_rows(scope).await.and_then(|rebuilt| {
-                rebuilt.map_err(|broken| broken.refuses(Rebuilding::TipSwitch))
-            });
+            let rebuilt = self.rebuild_or_queue(scope, Rebuilding::TipSwitch).await;
             self.rebuilding_tip = false;
             self.tip_base = false;
             rebuilt?;

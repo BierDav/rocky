@@ -814,21 +814,6 @@ async fn write(replica: &Replica, index: usize, pair: bool) -> Commit {
     }
 }
 
-fn opening(lineage: &Lineage, seal: &SignedSeal, version: u32) -> (TipStatement, TipId) {
-    let opening = SignedTipOpening::sign(
-        TipOpeningStatement {
-            format: rocky_credentials::TIP_OPENING_FORMAT,
-            scope: lineage.domain,
-            seal: seal.id().unwrap(),
-            schema: lineage.definition(version).hash(),
-        },
-        lineage.publisher(),
-    )
-    .unwrap();
-    let target = opening.tip().unwrap();
-    (TipStatement::Opening(opening), target)
-}
-
 fn parameter(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |s| s.parse().unwrap())
 }

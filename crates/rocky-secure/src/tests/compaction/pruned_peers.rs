@@ -2014,7 +2014,7 @@ async fn queuing_a_scope_for_a_rebuild_clears_its_ledger() {
     assert!(!ledger(&a, scope).await.is_empty());
     {
         let mut inner = a.inner.lock(crate::replica::Class::Background).await;
-        transaction!(inner, |inner| inner.queue_ledger_rebuild(scope).await).unwrap();
+        transaction!(inner, |inner| inner.queue_rebuild(scope).await).unwrap();
     }
     assert!(ledger(&a, scope).await.is_empty());
     assert_eq!(ledger_rebuilds(&a).await.len(), 1);

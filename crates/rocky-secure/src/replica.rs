@@ -523,6 +523,7 @@ pub(super) struct Inner<A> {
     context_epoch: AtomicU64,
     direct: BTreeSet<ResourceScope>,
     rederive_marked: std::sync::atomic::AtomicBool,
+    rebuilds_waiting_at: Option<(u64, u64)>,
     pragma_free_deferral: replay::PragmaFreeDeferral,
     recompacted: Option<compaction::Recompaction>,
     local_selectors: std::sync::Mutex<Option<LocalSelectors>>,
@@ -1268,6 +1269,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             context_epoch: AtomicU64::new(0),
             direct: BTreeSet::new(),
             rederive_marked: std::sync::atomic::AtomicBool::new(true),
+            rebuilds_waiting_at: None,
             pragma_free_deferral: Default::default(),
             recompacted: None,
             notifications,
@@ -1527,7 +1529,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.validate_keys(now()?)?;
         inner.adopt_keys().await?;
         inner.load_direct().await?;
-        inner.rebuild_voided().await?;
+        inner.rebuild_queued_scopes().await?;
         inner.verify_open().await.map_err(|error| match error {
             Error::Corrupt(reason) => Error::Application(Box::new(ReplicaDiverged { reason })),
             error => error,

@@ -551,7 +551,7 @@ impl<A: RowApplication> Inner<A> {
         self.sign_voids().await?;
         for scope in scopes {
             if self.tables.contains(&scope.table) {
-                self.queue_ledger_rebuild(scope).await?;
+                self.queue_rebuild(scope).await?;
             }
         }
         Ok(recorded)

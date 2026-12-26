@@ -160,33 +160,77 @@ impl<A: RowApplication> Inner<A> {
         self.store_scope_state(id, sets.rows, sets.tombstones, &sets.digest, applied)
             .await
     }
-    pub(super) async fn rebuild_voided_in_transaction(&self) -> Result<(), Error> {
+    pub(super) async fn queued_rebuilds(&self) -> Result<Vec<ResourceScope>, Error> {
+        let mut queued = Vec::new();
         for row in rows(&self.conn, "SELECT scope FROM secure_rebuild_scopes").await? {
             let [SqlValue::Blob(bytes)] = row.as_slice() else {
-                return Err(Error::Corrupt("voided scope".into()));
+                return Err(Error::Corrupt("queued rebuild".into()));
             };
             let scope: ResourceScope = decode(bytes)?;
-            if !self.config.keys.iter().any(|key| key.scope == scope) {
-                continue;
+            if self.config.keys.iter().any(|key| key.scope == scope) {
+                queued.push(scope);
             }
-            self.conn
-                .execute(
-                    "DELETE FROM secure_rebuild_scopes WHERE scope=?",
-                    [bytes.clone()],
-                )
-                .await?;
+        }
+        Ok(queued)
+    }
+    pub(super) async fn rebuild_queued_in_transaction(&self) -> Result<bool, Error> {
+        let mut rebuilt = false;
+        for scope in self.queued_rebuilds().await? {
             if self.tables.contains(&scope.table) {
-                self.rebuild_rows(scope)
-                    .await?
-                    .map_err(|broken| broken.refuses(Rebuilding::Projection))?;
+                rebuilt |= self.rebuild_or_queue(scope, Rebuilding::Projection).await?;
+            } else {
+                self.dequeue_rebuild(scope).await?;
             }
             if let Some(id) = self.find_scope_id(scope).await? {
                 self.reseed_ledger(scope, id).await?;
             }
         }
+        Ok(rebuilt)
+    }
+    pub(super) async fn rebuild_queued_scopes(&mut self) -> Result<bool, Error> {
+        if self.queued_rebuilds().await?.is_empty() {
+            return Ok(false);
+        }
+        let keys_and_history =
+            |inner: &Self| Some((inner.authority, inner.context_epoch.load(Ordering::Relaxed)));
+        if self.rebuilds_waiting_at == keys_and_history(self) {
+            return Ok(false);
+        }
+        let rebuilt = transaction!(self, |inner| inner.rebuild_queued_in_transaction().await)?;
+        if rebuilt {
+            self.publish_revision().await?;
+        }
+        self.rebuilds_waiting_at = keys_and_history(self);
+        Ok(rebuilt)
+    }
+    async fn dequeue_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM secure_rebuild_scopes WHERE scope=?",
+                [encode(&scope)?],
+            )
+            .await?;
         Ok(())
     }
-    pub(super) async fn rebuild_voided(&mut self) -> Result<(), Error> {
-        transaction!(self, |inner| inner.rebuild_voided_in_transaction().await)
+    pub(super) async fn rebuild_or_queue(
+        &self,
+        scope: ResourceScope,
+        rebuilding: Rebuilding,
+    ) -> Result<bool, Error> {
+        let before = self.savepoint("scope_rebuild").await?;
+        self.dequeue_rebuild(scope).await?;
+        let rebuilt = self.rebuild_rows(scope).await;
+        let waits = matches!(&rebuilt, Err(error) if crypto::waits_for_a_key(error));
+        if waits {
+            self.rollback_to(&before).await?;
+            self.clear_applied_cache();
+        }
+        self.conn.execute("RELEASE scope_rebuild", ()).await?;
+        if waits {
+            self.queue_rebuild(scope).await?;
+            return Ok(false);
+        }
+        rebuilt?.map_err(|broken| broken.refuses(rebuilding))?;
+        Ok(true)
     }
 }

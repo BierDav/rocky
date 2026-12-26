@@ -123,6 +123,7 @@ const STATE_TABLES: &[&str] = &[
     "secure_followed_tip",
     "secure_replayed_rederive",
     "secure_replayed_stuck",
+    "secure_rebuild_scopes",
     "secure_quarantine",
 ];
 
@@ -340,6 +341,20 @@ impl<A: RowApplication> Inner<A> {
                     },
                 ),
             );
+        }
+        for scope in self.queued_rebuilds().await? {
+            if scope.domain == domain {
+                readiness.add(
+                    scope,
+                    blocker(
+                        scope_label(&scope),
+                        BlockerKind::Rederiving {
+                            reason: Some(crypto::PAYLOAD_KEY_MISSING.into()),
+                        },
+                        ClearsBy::AnyPeer,
+                    ),
+                );
+            }
         }
         let mut rederiving = BTreeSet::new();
         for record in rows(

@@ -280,6 +280,7 @@ impl<A: RowApplication> Inner<A> {
             complete: has_key
                 && self.holds(scope).await?
                 && !self.pending_now(scope).await?
+                && !self.rebuild_queued(scope).await?
                 && !self.importing(scope).await?,
             next: None,
         };

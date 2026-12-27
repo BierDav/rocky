@@ -728,16 +728,15 @@ impl<A: RowApplication> Inner<A> {
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;
             let tip = TipId(tip.as_slice().try_into().map_err(|_| Error::Corrupt("log range tip".into()))?);
             let domain_author = stored_writer(domain_author)?;
-            let (start, mut end) = interval(*start,*end)?;
-            let path = paths.path::<A>(tip)?;
-            let domain_sequence = |n:u64| -> Result<u64,Error> { u64::try_from(i128::from(n)+i128::from(*delta)).map_err(|_| Error::Corrupt("log range coordinates".into())) };
-            if !path.admits(domain_author,domain_sequence(start)?)? { continue; }
-            if !path.admits(domain_author,domain_sequence(end)?)? {
-                end = last_admitted(start, end, |n| path.admits(domain_author, domain_sequence(n)?))?;
+            let (start, end) = interval(*start,*end)?;
+            let shifted = |n: u64, delta: i128| -> Result<u64, Error> { u64::try_from(i128::from(n) + delta).map_err(|_| Error::Corrupt("log range coordinates".into())) };
+            let delta = i128::from(*delta);
+            for (first, last) in paths.path::<A>(tip)?.admitted_runs(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
+                let (first, last) = (shifted(first, -delta)?, shifted(last, -delta)?);
+                let runs = positions.entry(author).or_default();
+                runs.0.insert(first, last);
+                if *applied != 0 { runs.1.insert(first, last); }
             }
-            let runs=positions.entry(author).or_default();
-            runs.0.insert(start,end);
-            if *applied != 0 { runs.1.insert(start,end); }
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {
@@ -798,24 +797,6 @@ impl<A: RowApplication> Inner<A> {
             excluded,
         })
     }
-}
-
-fn last_admitted(
-    start: u64,
-    end: u64,
-    mut admits: impl FnMut(u64) -> Result<bool, Error>,
-) -> Result<u64, Error> {
-    let mut low = start;
-    let mut high = end;
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if admits(middle)? {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    Ok(low)
 }
 
 fn interval(start: i64, end: i64) -> Result<(u64, u64), Error> {
@@ -1096,28 +1077,6 @@ mod source_scan_tests {
             }
         }
         check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
-    }
-}
-
-#[cfg(test)]
-mod prefix_tests {
-    use super::last_admitted;
-
-    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-    fn last_admitted_finds_the_end_of_an_admitted_prefix_probing_only_inside_the_range() {
-        for end in 3..12u64 {
-            for last in 3..=end {
-                let found = last_admitted(3, end, |position| {
-                    assert!(
-                        (3..=end).contains(&position),
-                        "probe {position} outside 3..={end}"
-                    );
-                    Ok(position <= last)
-                })
-                .unwrap();
-                assert_eq!(found, last, "admitted prefix 3..={last} of 3..={end}");
-            }
-        }
     }
 }
 

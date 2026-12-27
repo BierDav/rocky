@@ -1,6 +1,26 @@
 use super::*;
 use rocky_core::WriterId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealDecision {
+    pub kept: bool,
+    pub through: u64,
+}
+impl SealDecision {
+    pub fn of(sequence: u64, covered: u64, left_out: Option<u64>) -> Self {
+        match left_out {
+            Some(left_out) if sequence <= left_out => Self {
+                kept: false,
+                through: left_out.min(covered),
+            },
+            _ => Self {
+                kept: true,
+                through: covered,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mark {
     seal: usize,
@@ -31,23 +51,20 @@ impl Coverage {
     fn depth(&self, tip: TipId) -> Option<usize> {
         self.depths.get(&tip).copied()
     }
-    fn first_kept(
+    fn first_decision(
         &self,
         seals: std::ops::Range<usize>,
         author: WriterId,
         sequence: u64,
-    ) -> Option<bool> {
+    ) -> Option<SealDecision> {
         let writer = self.writers.get(&author)?;
         let from = writer
             .covered
             .partition_point(|mark| mark.seal < seals.start);
         let later = &writer.covered[from..];
         let first = later.get(later.partition_point(|mark| mark.sequence < sequence))?;
-        (first.seal < seals.end).then(|| {
-            writer
-                .left_out_by(first.seal)
-                .is_none_or(|left_out| sequence > left_out)
-        })
+        (first.seal < seals.end)
+            .then(|| SealDecision::of(sequence, first.sequence, writer.left_out_by(first.seal)))
     }
     fn truncate(&mut self, seals: usize) {
         for tip in self.seals.drain(seals..) {
@@ -96,17 +113,19 @@ impl Coverage {
 }
 
 impl TipGraph {
-    pub fn first_covering_seal_keeps(
+    pub fn first_seal_decision(
         &self,
         (after, target): (TipId, TipId),
         author: WriterId,
         sequence: u64,
-    ) -> Result<Option<bool>, Error> {
+    ) -> Result<Option<SealDecision>, Error> {
         let mut index = self.indexed()?;
         self.cover(&mut index, target)?;
         let coverage = &index.coverage;
         match (coverage.depth(after), coverage.depth(target)) {
-            (Some(after), Some(target)) => Ok(coverage.first_kept(after..target, author, sequence)),
+            (Some(after), Some(target)) => {
+                Ok(coverage.first_decision(after..target, author, sequence))
+            }
             _ => Err(denied("tip is not below the target")),
         }
     }

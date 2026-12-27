@@ -164,6 +164,10 @@ impl TipGraph {
                 self.indexed_authors(index, &self.seals[parent])
             })?
         {
+            let walked_every_seal = from == 0;
+            if walked_every_seal {
+                index.frontiers.kept.clear();
+            }
             index.frontiers.kept.extend(path.kept);
             index
                 .frontiers

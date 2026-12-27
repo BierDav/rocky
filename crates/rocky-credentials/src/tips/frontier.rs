@@ -5,16 +5,60 @@ use std::sync::Arc;
 pub(super) struct SealedAuthors {
     pub(super) marks: Arc<[AuthorMark]>,
     pub(super) abandoned: Arc<[AuthorMark]>,
-    pub(super) unkept_work: usize,
+    pub(super) stretch: Stretch,
 }
 
-pub(super) fn work_of(seal: &SignedSeal) -> usize {
-    1 + seal.statement.advances.len() + seal.statement.abandoned.len()
+#[derive(Clone, Default)]
+pub(super) struct Stretch {
+    work: usize,
+    halfway: Option<Halfway>,
 }
 
-pub(super) fn outweighs_keeping(unkept_work: usize, marks: usize) -> bool {
-    const SHORT_WALK: usize = 64;
-    unkept_work >= marks.max(SHORT_WALK)
+#[derive(Clone)]
+struct Halfway {
+    seal: Commitment,
+    marks: Arc<[AuthorMark]>,
+    abandoned: Arc<[AuthorMark]>,
+    work: usize,
+}
+
+pub(super) type Kept = (Commitment, SealedAuthors);
+
+impl Stretch {
+    pub(super) fn walk(
+        &mut self,
+        seal: &SignedSeal,
+        totals: usize,
+        copy: impl FnOnce() -> (Arc<[AuthorMark]>, Arc<[AuthorMark]>),
+    ) -> Result<Option<Kept>, Error> {
+        const SHORT_WALK: usize = 64;
+        let longest = SHORT_WALK.max(2 * totals);
+        self.work += 1 + seal.statement.advances.len() + seal.statement.abandoned.len();
+        let paid_by_its_second_half = match self.work >= longest {
+            true => self.halfway.take(),
+            false => None,
+        };
+        if let Some(halfway) = &paid_by_its_second_half {
+            self.work -= halfway.work;
+        }
+        if self.halfway.is_none() && self.work >= longest / 2 {
+            let (marks, abandoned) = copy();
+            self.halfway = Some(Halfway {
+                seal: seal.id()?,
+                marks,
+                abandoned,
+                work: self.work,
+            });
+        }
+        Ok(paid_by_its_second_half.map(|halfway| {
+            let authors = SealedAuthors {
+                marks: halfway.marks,
+                abandoned: halfway.abandoned,
+                stretch: Self::default(),
+            };
+            (halfway.seal, authors)
+        }))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -121,13 +165,7 @@ impl TipGraph {
                 self.indexed_authors(index, &self.seals[parent])
             })?
         {
-            for (node, authors) in path.kept {
-                let seal = match seals.get(node) {
-                    Some(seal) => seal,
-                    None => &self.seals[bases[node - seals.len() - 1]],
-                };
-                index.frontiers.kept.insert(seal.id()?, authors);
-            }
+            index.frontiers.kept.extend(path.kept);
             index
                 .frontiers
                 .remember(seals[path.last].id()?, path.authors);
@@ -217,8 +255,7 @@ impl TipGraph {
         let mut tip = seal.statement.tip;
         let mut marks = BTreeMap::new();
         let mut abandoned = BTreeMap::<_, u64>::new();
-        let mut unkept_work = 0;
-        let mut folded = None;
+        let mut stretch = Stretch::default();
         let genesis = self.genesis();
         while tip != genesis {
             let parent = self
@@ -232,25 +269,13 @@ impl TipGraph {
                 tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
                 marks.extend(base.marks.iter().map(|m| (m.author, m.sequence)));
                 abandoned.extend(base.abandoned.iter().map(|m| (m.author, m.sequence)));
-                unkept_work = base.unkept_work;
-                folded = Some(parent);
+                stretch = base.stretch.clone();
                 break;
             }
             chain.push(parent);
             tip = parent.statement.tip;
         }
         for signed in chain.into_iter().rev() {
-            if let Some(parent) = folded
-                && outweighs_keeping(unkept_work, marks.len() + abandoned.len())
-            {
-                unkept_work = 0;
-                let authors = SealedAuthors {
-                    marks: into_marks(marks.clone()),
-                    abandoned: into_marks(abandoned.clone()),
-                    unkept_work,
-                };
-                index.frontiers.kept.insert(parent.id()?, authors);
-            }
             #[cfg(test)]
             tests::history_cost::STEPS.update(|n| n + 1);
             #[cfg(any(test, feature = "test-support"))]
@@ -267,8 +292,10 @@ impl TipGraph {
                     return Err(denied("seal author sequence regressed"));
                 }
             }
-            unkept_work += work_of(signed);
-            folded = Some(signed);
+            let kept = stretch.walk(signed, marks.len() + abandoned.len(), || {
+                (into_marks(marks.clone()), into_marks(abandoned.clone()))
+            })?;
+            index.frontiers.kept.extend(kept);
         }
         #[cfg(test)]
         tests::history_cost::peak(
@@ -283,7 +310,7 @@ impl TipGraph {
         Ok(SealedAuthors {
             marks: into_marks(marks),
             abandoned: into_marks(abandoned),
-            unkept_work,
+            stretch,
         })
     }
 }
@@ -302,7 +329,7 @@ fn history_cost_remembering_a_frontier_refreshes_one_slot() {
     let authors = SealedAuthors {
         marks: Arc::default(),
         abandoned: Arc::default(),
-        unkept_work: 0,
+        stretch: Stretch::default(),
     };
     for key in 0..8 {
         frontiers.remember([key; 32], authors.clone());

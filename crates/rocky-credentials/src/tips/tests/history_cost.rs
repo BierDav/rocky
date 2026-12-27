@@ -792,7 +792,7 @@ fn history_cost_many_branches_from_one_seal_do_not_each_keep_its_totals() {
             .collect()
     };
     for (writers, step) in [(8, 1), (200, 25)] {
-        for shared in (1..=9).map(|part| part * step * 4) {
+        for shared in (1..=9).map(|part| part * step * 4 - 1) {
             let mut graph = empty();
             let mut tip = graph.genesis();
             tip = seal_on(

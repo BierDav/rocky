@@ -49,6 +49,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
 
+    pub(crate) async fn know_a_costly_wait_and_write_for_test(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        let inner = self.inner.lock(Class::Background).await;
+        let stamp = inner.alignment_stamp(domain)?;
+        inner.remember_rederive_wait(stamp, Rederived::Waiting("a test waits"), 5_000);
+        inner
+            .conn
+            .execute("UPDATE secure_applied SET position=position", ())
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn forget_why_frames_wait(&self) {
         self.inner.lock(Class::Background).await.waits.clear();
     }

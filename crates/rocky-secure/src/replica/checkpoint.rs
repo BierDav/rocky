@@ -1652,7 +1652,8 @@ impl<A: RowApplication> Inner<A> {
             .work(super::lock::WorkUnit::ReplayedFrame, records.len() as u64);
         let mut last = None;
         let finalized = self.seal_finalized(scope).await?;
-        let mut paths = HashMap::new();
+        let mut paths = tips::SealPaths::new(target);
+        let mut workspace = tips::SealPaths::new(self.workspace.tip);
         for record in records {
             let [
                 SqlValue::Integer(position),
@@ -1670,12 +1671,7 @@ impl<A: RowApplication> Inner<A> {
             let e = &operation.header.extensions;
             let visible = match self.graphs.get(&scope.domain) {
                 Some(graph) => {
-                    let path = match paths.entry(e.tip) {
-                        std::collections::hash_map::Entry::Occupied(path) => path.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(Self::frame_path(graph, e.tip, target)?)
-                        }
-                    };
+                    let path = paths.path::<A>(graph, e.tip)?;
                     path.admits(
                         e.author(&operation.header.public_key)
                             .ok_or_else(|| denied("node author missing"))?,
@@ -1684,7 +1680,17 @@ impl<A: RowApplication> Inner<A> {
                 }
                 None => true,
             };
-            if !self.replay_eligible(status, operation, self.rebuilding_tip)? || !visible {
+            if !self.replay_eligible_on(
+                status,
+                operation,
+                self.rebuilding_tip,
+                (e.scope.domain == scope.domain).then_some(if target == self.workspace.tip {
+                    &mut paths
+                } else {
+                    &mut workspace
+                }),
+            )? || !visible
+            {
                 last = Some(*position);
                 continue;
             }

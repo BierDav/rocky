@@ -1,5 +1,5 @@
 use super::abandoned_writes::SeenAuthors;
-use super::tips::SealPaths;
+use super::headers::HeaderPaths;
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -104,20 +104,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(headers)
     }
-    pub(super) fn visible_header(
-        &self,
-        graph: &TipGraph,
-        header: &headers::ScannedHeader,
-    ) -> Result<bool, Error> {
-        let author = header.author.ok_or_else(|| denied("node author missing"))?;
-        self.visible_frame(
-            graph,
-            header.tip,
-            author,
-            header.author_sequence,
-            self.workspace.tip,
-        )
-    }
     pub(crate) async fn seal_frontier(
         &self,
         scope: Scope,
@@ -129,19 +115,14 @@ impl<A: RowApplication> Inner<A> {
         if close {
             self.refuse_pruned_close(scope).await?;
         }
-        let graph = self.scope_graph(scope)?;
-        let inherited = self.inherited_marks(&graph)?;
+        let mut paths = HeaderPaths::new(self, scope)?;
+        let inherited = self.inherited_marks(&paths.graph)?;
         let mut seen = SeenAuthors::after(&inherited);
         let headers = self
             .domain_headers_from(scope, self.engine_matches())
             .await?;
-        self.fold_authors(
-            &graph,
-            &mut seen,
-            &mut SealPaths::new(self.workspace.tip),
-            headers,
-        )?;
-        self.gap_free_cut(&graph, scope, seen, inherited, close)
+        self.fold_authors(&mut seen, &mut paths, headers)?;
+        self.gap_free_cut(&paths.graph, scope, seen, inherited, close)
             .await
     }
     async fn gap_free_cut(
@@ -357,9 +338,8 @@ impl<A: RowApplication> Inner<A> {
     }
     fn fold_authors(
         &self,
-        graph: &TipGraph,
         seen: &mut SeenAuthors,
-        paths: &mut SealPaths,
+        paths: &mut HeaderPaths,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
         #[cfg(any(test, feature = "test-support"))]
@@ -368,7 +348,7 @@ impl<A: RowApplication> Inner<A> {
         HistoryCost::count(|c| c.cut_headers += headers.len());
         for header in headers {
             let author = header.author.ok_or_else(|| denied("node author missing"))?;
-            let visible = paths.admits::<A>(graph, header.tip, author, header.author_sequence)?;
+            let visible = paths.visible::<A>(&header, author)?;
             seen.add(author, &header, visible);
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -515,20 +495,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         self.fold_headers(
             scope,
-            |inner| {
-                let graph = inner.scope_graph(scope)?;
-                let inherited = inner.inherited_marks(&graph)?;
-                Ok((
-                    SeenAuthors::after(&inherited),
-                    inherited,
-                    graph,
-                    SealPaths::new(inner.workspace.tip),
-                ))
+            |inner, graph| {
+                let inherited = inner.inherited_marks(graph)?;
+                Ok((SeenAuthors::after(&inherited), inherited))
             },
-            async |inner, (seen, _, graph, paths), headers| {
-                inner.fold_authors(graph, seen, paths, headers)
-            },
-            async |inner, (seen, inherited, graph, _)| {
+            async |inner, (seen, _), paths, headers| inner.fold_authors(seen, paths, headers),
+            async |inner, (seen, inherited), graph| {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }
@@ -546,23 +518,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let found = self
             .fold_headers(
                 scope,
-                |inner| {
-                    let graph = inner.scope_graph(scope)?;
-                    let sealed = inner.sealed_baseline(&graph)?;
+                |inner, graph| {
                     Ok(EpochScan {
-                        graph,
-                        sealed,
+                        sealed: inner.sealed_baseline(graph)?,
                         bases: BTreeMap::new(),
                         found: EarlierEpochWrites::Covered,
                     })
                 },
-                async |inner, scan, headers| {
+                async |inner, scan, paths, headers| {
                     if scan.found != EarlierEpochWrites::Unsealed {
-                        inner.scan_earlier_epochs(scan, headers).await?;
+                        inner.scan_earlier_epochs(scan, paths, headers).await?;
                     }
                     Ok(())
                 },
-                async |inner, scan| {
+                async |inner, scan, _| {
                     inner
                         .earlier_epoch
                         .store(scan.found != EarlierEpochWrites::Covered, Ordering::Relaxed);
@@ -598,7 +567,6 @@ impl<A: RowApplication> Inner<A> {
 }
 
 struct EpochScan {
-    graph: Arc<TipGraph>,
     sealed: Arc<[AuthorMark]>,
     bases: BTreeMap<ResourceScope, Option<Arc<[AuthorMark]>>>,
     found: EarlierEpochWrites,
@@ -608,6 +576,7 @@ impl<A: RowApplication> Inner<A> {
     async fn scan_earlier_epochs(
         &mut self,
         scan: &mut EpochScan,
+        paths: &mut HeaderPaths,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
         for header in headers {
@@ -621,7 +590,7 @@ impl<A: RowApplication> Inner<A> {
                 .find(|key| key.scope == header.scope)
                 .map(|key| key.generation);
             if current.is_none_or(|current| header.generation >= current)
-                || !self.visible_header(&scan.graph, &header)?
+                || !paths.visible::<A>(&header, author)?
             {
                 continue;
             }
@@ -629,21 +598,27 @@ impl<A: RowApplication> Inner<A> {
                 scan.found = EarlierEpochWrites::Unsealed;
                 return Ok(());
             }
-            if !scan.bases.contains_key(&header.scope) {
-                let frontier = match self.served_checkpoint(header.scope).await? {
-                    Some((_, signed)) => match signed.statement.seal {
-                        Some(seal) => Some(
-                            scan.graph
-                                .seal_frontier(scan.graph.seal_by_id(seal).map_err(credential)?)
-                                .map_err(credential)?,
-                        ),
+            let base = match scan.bases.entry(header.scope) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let frontier = match self.served_checkpoint(header.scope).await? {
+                        Some((_, signed)) => match signed.statement.seal {
+                            Some(seal) => Some(
+                                paths
+                                    .graph
+                                    .seal_frontier(
+                                        paths.graph.seal_by_id(seal).map_err(credential)?,
+                                    )
+                                    .map_err(credential)?,
+                            ),
+                            None => None,
+                        },
                         None => None,
-                    },
-                    None => None,
-                };
-                scan.bases.insert(header.scope, frontier);
-            }
-            if let Some(Some(base)) = scan.bases.get(&header.scope)
+                    };
+                    entry.insert(frontier)
+                }
+            };
+            if let Some(base) = base
                 && !covers(base, &header, author)
             {
                 scan.found = EarlierEpochWrites::Unbased;
@@ -657,11 +632,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn tip_observation(&self, scope: Scope) -> Result<TipObservation, Error> {
         self.fold_headers(
             scope,
-            |inner| {
-                let graph = inner.scope_graph(scope)?;
-                Ok((inner.sealed_baseline(&graph)?, graph, None, 0))
-            },
-            async |inner, (baseline, graph, verdict_frames, operations), headers| {
+            |inner, graph| Ok((inner.sealed_baseline(graph)?, None, 0)),
+            async |inner, (baseline, verdict_frames, operations), paths, headers| {
                 let verdict_frames = match verdict_frames {
                     Some(known) => known,
                     None => verdict_frames.insert(inner.verdict_frames().await?),
@@ -671,14 +643,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     let writes = !verdict_frames.contains(&(author, header.author_sequence));
                     if writes
                         && !covers(baseline, &header, author)
-                        && inner.visible_header(graph, &header)?
+                        && paths.visible::<A>(&header, author)?
                     {
                         *operations += 1;
                     }
                 }
                 Ok(())
             },
-            async |inner, (_, _, _, operations_since_seal)| {
+            async |inner, (_, _, operations_since_seal), _| {
                 Ok(TipObservation {
                     bookmark: inner
                         .workspace

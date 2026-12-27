@@ -663,7 +663,7 @@ impl<A: RowApplication> Inner<A> {
         target: TipId,
     ) -> Result<usize, Error> {
         let graph = self.graph_for(scope)?;
-        let mut paths = tips::SealPaths::indexed::<A>(graph, target)?;
+        let mut paths = tips::SealPaths::new(target);
         let mut held = 0;
         let mut reseeds = BTreeMap::new();
         let mut after = (Vec::new(), Vec::new(), -1);
@@ -712,7 +712,7 @@ impl<A: RowApplication> Inner<A> {
                     .author(&header.public_key)
                     .ok_or_else(|| denied("node author missing"))?;
                 if paths
-                    .path::<A>(extension.tip)?
+                    .path::<A>(graph, extension.tip)?
                     .admits(author, extension.author_sequence)?
                 {
                     continue;

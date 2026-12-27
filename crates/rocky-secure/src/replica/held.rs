@@ -370,6 +370,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(0);
         }
         let graph = self.graph_for(scope)?;
+        let mut paths = tips::SealPaths::new(target);
         let mut removed_at = BTreeMap::<TipId, (HashSet<_>, HashSet<_>)>::new();
         let mut removed = Vec::with_capacity(frames.len());
         for frame in &frames {
@@ -378,13 +379,7 @@ impl<A: RowApplication> Inner<A> {
                 .author(&frame.header.public_key)
                 .ok_or_else(|| denied("node author missing"))?;
             if extension.scope.domain != scope
-                || !self.visible_frame(
-                    graph,
-                    extension.tip,
-                    author,
-                    extension.author_sequence,
-                    target,
-                )?
+                || !paths.admits::<A>(graph, extension.tip, author, extension.author_sequence)?
             {
                 removed.push(None);
                 continue;

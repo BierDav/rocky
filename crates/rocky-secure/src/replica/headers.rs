@@ -157,21 +157,51 @@ impl HeaderScan {
     }
 }
 
+pub(super) struct HeaderPaths {
+    pub(super) graph: Arc<TipGraph>,
+    paths: tips::SealPaths,
+}
+
+impl HeaderPaths {
+    pub(super) fn new<A: RowApplication>(inner: &Inner<A>, scope: Scope) -> Result<Self, Error> {
+        Ok(Self {
+            graph: inner.scope_graph(scope)?,
+            paths: tips::SealPaths::new(inner.workspace.tip),
+        })
+    }
+
+    pub(super) fn visible<A: RowApplication>(
+        &mut self,
+        header: &ScannedHeader,
+        author: WriterId,
+    ) -> Result<bool, Error> {
+        self.paths
+            .admits::<A>(&self.graph, header.tip, author, header.author_sequence)
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(super) async fn fold_headers<S, T>(
         &self,
         domain: Scope,
-        begin: impl Fn(&Inner<A>) -> Result<S, Error>,
-        visit: impl AsyncFnMut(&mut Inner<A>, &mut S, Vec<ScannedHeader>) -> Result<(), Error>,
-        finish: impl AsyncFnOnce(&mut Inner<A>, S) -> Result<T, Error>,
+        begin: impl Fn(&Inner<A>, &TipGraph) -> Result<S, Error>,
+        mut visit: impl AsyncFnMut(
+            &mut Inner<A>,
+            &mut S,
+            &mut HeaderPaths,
+            Vec<ScannedHeader>,
+        ) -> Result<(), Error>,
+        finish: impl AsyncFnOnce(&mut Inner<A>, S, Arc<TipGraph>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut visit = visit;
         self.fold_scan(
             domain,
             false,
-            begin,
-            async |inner, state, _, headers| visit(inner, state, headers).await,
-            finish,
+            |inner| {
+                let paths = HeaderPaths::new(inner, domain)?;
+                Ok((begin(inner, &paths.graph)?, paths))
+            },
+            async |inner, (state, paths), _, headers| visit(inner, state, paths, headers).await,
+            async |inner, (state, paths)| finish(inner, state, paths.graph).await,
         )
         .await
     }

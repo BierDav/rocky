@@ -881,6 +881,7 @@ impl<A: RowApplication> Inner<A> {
         indexed: bool,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let mut changes = Vec::new();
         for (scope, id) in scopes {
             let bound = self.last_bound(*id).await?;
@@ -925,7 +926,8 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if Self::sealed_frame_path(graph, e.tip, seal)?
+                    if paths
+                        .path::<A>(graph, e.tip)?
                         .admits(author, e.author_sequence)?
                     {
                         change.through = *position;

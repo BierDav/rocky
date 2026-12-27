@@ -30,36 +30,6 @@ impl LeftOutLogs {
     }
 }
 
-pub(super) struct SealCoverage<'a> {
-    graph: &'a rocky_credentials::TipGraph,
-    seal: &'a SignedSeal,
-    paths: BTreeMap<TipId, tips::FramePath>,
-}
-
-impl<'a> SealCoverage<'a> {
-    pub(super) fn new(graph: &'a rocky_credentials::TipGraph, seal: &'a SignedSeal) -> Self {
-        Self {
-            graph,
-            seal,
-            paths: BTreeMap::new(),
-        }
-    }
-    pub(super) fn covers<A: RowApplication>(
-        &mut self,
-        tip: TipId,
-        author: WriterId,
-        sequence: u64,
-    ) -> Result<bool, Error> {
-        let path = match self.paths.entry(tip) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Inner::<A>::sealed_frame_path(self.graph, tip, self.seal)?)
-            }
-        };
-        path.admits(author, sequence)
-    }
-}
-
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn left_out_logs(
         &self,
@@ -79,7 +49,8 @@ impl<A: RowApplication> Inner<A> {
             || (LeftOutLogs::default(), through),
             |history| (history.left_out.clone(), history.last.max(through)),
         );
-        let mut coverage = SealCoverage::new(self.graph_for(seal.statement.scope)?, seal);
+        let graph = self.graph_for(seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let positions = collect_rows(
             self.conn
                 .query(
@@ -106,7 +77,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let writer = stored_writer(author)?;
             let sequence = u64::try_from(*sequence).map_err(|_| corrupt())?;
-            if coverage.covers::<A>(TipId(checkpoint::row_of(tip)?), writer, sequence)? {
+            if paths.admits::<A>(graph, TipId(checkpoint::row_of(tip)?), writer, sequence)? {
                 let signer =
                     PublicKey::from_bytes(&checkpoint::row_of(signer)?).map_err(|_| corrupt())?;
                 logs.add(

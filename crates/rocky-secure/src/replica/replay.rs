@@ -2183,7 +2183,8 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(LeftOut::No);
         }
-        let path = Self::sealed_frame_path(graph, extension.tip, seal)?;
+        let mut paths = tips::SealPaths::sealed(seal);
+        let path = paths.path::<A>(graph, extension.tip)?;
         if !path.reaches_source() {
             return Ok(LeftOut::No);
         }

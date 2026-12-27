@@ -2160,3 +2160,65 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
         }
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_observation_and_cut_share_walks_for_returning_and_covered_writes() {
+    let mut measurements = Vec::new();
+    for rotated in [false, true] {
+        for depth in [8, 16] {
+            let f = Fixture::new();
+            let dir = Scratch::new().await;
+            let admin = open(&f, &dir.path().join("admin.db"), &PrivateKey::new()).await;
+            let offline = open(&f, &dir.path().join("offline.db"), &PrivateKey::new()).await;
+            let scope = f.public.domain;
+            main(&f, &admin).await;
+            main(&f, &offline).await;
+            let mut late = Vec::new();
+            for row in 1..=depth {
+                if rotated {
+                    insert(&f, &admin, row, "Covered").await;
+                } else {
+                    late.push(insert(&f, &offline, row, "Returning").await);
+                }
+                advance(&f, &admin).await;
+            }
+            if rotated {
+                admin
+                    .install_key_epoch(KeyMaterial::new(f.public, 2, [51; 32]))
+                    .await
+                    .unwrap();
+                assert!(admin.earlier_epoch_due().await);
+            }
+            for frame in late {
+                admin.receive(frame).await.unwrap();
+            }
+            let target = admin.followed_tip().await;
+            HistoryCost::take();
+            if rotated {
+                assert_eq!(
+                    admin.earlier_epoch_writes(scope).await.unwrap(),
+                    crate::EarlierEpochWrites::Covered
+                );
+            }
+            let seen = admin.tip_observation(scope).await.unwrap();
+            let before = HistoryCost::take();
+            let cut = admin.seal_contents(scope, target, false).await.unwrap();
+            let after = HistoryCost::take();
+            let hops = before.frame_hops + after.frame_hops;
+            println!(
+                "history-r9 rotated={rotated} depth={depth} observation={} cut={} total={hops}",
+                before.frame_hops, after.frame_hops
+            );
+            assert_eq!(
+                seen.operations_since_seal,
+                if rotated { 0 } else { u64::from(depth) }
+            );
+            assert_eq!(cut.advances.is_empty(), rotated);
+            assert_eq!(after.cut_headers, usize::from(depth));
+            measurements.push((depth, hops));
+        }
+    }
+    for (depth, hops) in measurements {
+        assert_eq!(hops, 2 * usize::from(depth));
+    }
+}

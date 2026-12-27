@@ -1457,11 +1457,7 @@ async fn relay_with_pages_of_two_signers(seed: u8) -> MixedRelay {
     let same_download = |base: &crate::CheckpointStatement| {
         (
             (base.seal, base.tip, base.schema, base.state.clone()),
-            (
-                base.rows.clone(),
-                base.creations.clone(),
-                base.moves.clone(),
-            ),
+            (base.rows, base.creations, base.moves),
             (base.tombstones, base.identities.clone()),
         )
     };

@@ -172,10 +172,21 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         seals: impl IntoIterator<Item = &'a Commitment>,
     ) -> Result<Vec<Commitment>, Error> {
+        self.listed_bases(graph, scope, seals, false)
+    }
+    fn listed_bases<'a>(
+        &self,
+        graph: &rocky_credentials::TipGraph,
+        scope: ResourceScope,
+        seals: impl IntoIterator<Item = &'a Commitment>,
+        own_too: bool,
+    ) -> Result<Vec<Commitment>, Error> {
         let mut listed = Vec::new();
         for seal in seals {
             for record in graph.checkpoints_at(*seal).map_err(credential)? {
-                if record.statement.table == scope && !self.owns_key(record.statement.signer) {
+                if record.statement.table == scope
+                    && (own_too || !self.owns_key(record.statement.signer))
+                {
                     listed.push(record.statement.checkpoint);
                 }
             }
@@ -442,10 +453,11 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<SealRebootstrap>, Error> {
         let (domain, path) = (plan.domain, &plan.path);
         let graph = self.graph_for(domain)?;
+        let lost = self.lost_its_base(scope).await?;
         if let Some(removing) = plan.removing
             && self.base_precedes(id, domain, removing).await?
         {
-            let listed = self.listed_at(graph, scope, path[removing..].iter().rev())?;
+            let listed = self.listed_bases(graph, scope, path[removing..].iter().rev(), lost)?;
             if !listed.is_empty() {
                 return Ok(Some(SealRebootstrap {
                     scope,
@@ -460,7 +472,7 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(Some(SealRebootstrap {
                 scope,
-                listed: self.listed_at(graph, scope, path[cut..].iter().rev())?,
+                listed: self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?,
                 replay: FrameReplay::Never,
                 alignment: Some(path[cut]),
             }));
@@ -468,7 +480,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(cut) = self.linked_cut(scope).await?
             && self.base_precedes(id, domain, cut).await?
         {
-            let listed = self.listed_at(graph, scope, path[cut..].iter().rev())?;
+            let listed = self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?;
             if !listed.is_empty() {
                 return Ok(Some(SealRebootstrap {
                     scope,
@@ -520,7 +532,7 @@ impl<A: RowApplication> Inner<A> {
         if !needed {
             return Ok(None);
         }
-        let listed = self.listed_at(graph, scope, path.iter().rev())?;
+        let listed = self.listed_bases(graph, scope, path.iter().rev(), lost)?;
         if unknown && !missing && base_stands_in_for_pruned {
             return Ok(None);
         }

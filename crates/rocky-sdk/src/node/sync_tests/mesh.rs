@@ -193,10 +193,16 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
     tokio::task::LocalSet::new()
         .run_until(async {
             let race = line_nodes::lose_a_seal_race_in(Schema::parse(SCHEMA)?).await?;
-            let (device, source) = (&race.loser, &race.winner);
+            let (lost, source) = (&race.loser, &race.winner);
             let domain = source.domain().scope;
             let items = source.app_scopes()[0];
+            let home = tempfile::tempdir()?;
+            let device =
+                &enrolled(home.path(), &race.hub, "device", Some((lost, writer()))).await?;
+            listing::joined(device, lost).await?;
+            pass(device).await?;
             started_import::compact_and_prune(device, items).await?;
+            lost.detach().await;
             source.compact_tips(0).await?;
             let root = tempfile::tempdir()?;
             let nearby =
@@ -219,7 +225,7 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 .checkpoint
                 .ok_or("the nearby base")?
                 .id()?;
-            race.hub.set_down("owner-a", "owner-b", false);
+            contact(device, source).await?;
             let key = contact(device, &nearby).await?;
             device
                 .configure(|settings| {

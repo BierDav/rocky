@@ -199,10 +199,17 @@ impl<A: RowApplication> Inner<A> {
                     })
             }
         };
-        Ok(
-            (matches && self.validates_retained_checkpoint(scope, snapshot)?)
-                .then(|| signed.clone()),
-        )
+        if !matches || !self.validates_retained_checkpoint(scope, snapshot)? {
+            return Ok(None);
+        }
+        if self.checkpoint_key(signed).is_none() {
+            for source in snapshot.sources.values() {
+                if !self.passes_page_source(signed, source)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(signed.clone()))
     }
 
     pub(super) fn validate_retained_export(

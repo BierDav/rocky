@@ -19,7 +19,6 @@ struct Halfway {
     seal: Commitment,
     marks: Arc<[AuthorMark]>,
     abandoned: Arc<[AuthorMark]>,
-    work: usize,
 }
 
 pub(super) type Kept = (Commitment, SealedAuthors);
@@ -38,8 +37,8 @@ impl Stretch {
             true => self.halfway.take(),
             false => None,
         };
-        if let Some(halfway) = &paid_by_its_second_half {
-            self.work -= halfway.work;
+        if paid_by_its_second_half.is_some() {
+            self.work = 0;
         }
         if self.halfway.is_none() && self.work >= longest / 2 {
             let (marks, abandoned) = copy();
@@ -47,7 +46,6 @@ impl Stretch {
                 seal: seal.id()?,
                 marks,
                 abandoned,
-                work: self.work,
             });
         }
         Ok(paid_by_its_second_half.map(|halfway| {
@@ -80,11 +78,12 @@ impl Frontiers {
     }
 
     fn get(&self, id: Commitment) -> Option<&SealedAuthors> {
-        self.recent
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, authors)| authors)
-            .or_else(|| self.kept.get(&id))
+        self.kept.get(&id).or_else(|| {
+            self.recent
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, authors)| authors)
+        })
     }
 
     #[cfg(test)]

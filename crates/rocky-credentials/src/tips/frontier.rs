@@ -207,3 +207,22 @@ fn into_marks(marks: BTreeMap<rocky_core::WriterId, u64>) -> Arc<[AuthorMark]> {
         .map(|(author, sequence)| AuthorMark { author, sequence })
         .collect()
 }
+
+#[cfg(test)]
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_remembering_a_frontier_refreshes_one_slot() {
+    let mut frontiers = Frontiers::default();
+    let authors = SealedAuthors {
+        marks: Arc::default(),
+        abandoned: Arc::default(),
+    };
+    for key in 0..8 {
+        frontiers.remember([key; 32], authors.clone());
+    }
+    frontiers.remember([1; 32], authors.clone());
+    let keys: Vec<_> = frontiers.recent.iter().map(|(id, _)| id[0]).collect();
+    assert_eq!(keys, [0, 2, 3, 4, 5, 6, 7, 1]);
+    frontiers.remember([8; 32], authors);
+    assert!(frontiers.get([0; 32]).is_none());
+    assert!(frontiers.get([1; 32]).is_some());
+}

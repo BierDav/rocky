@@ -1558,6 +1558,45 @@ async fn a_page_refused_until_approval_keeps_its_origin_for_the_next_attempt_of_
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_origin_whose_page_timed_out_is_sent_again_in_the_same_session() {
+    let mixed = relay_with_pages_of_two_signers(230).await;
+    let (lineage, relay, next) = (&mixed.lineage, &mixed.relay, &mixed.next);
+    let [_, _, relay_key, next_key] = &mixed.keys;
+    let items = lineage.scope("items");
+    next.set_lists_checkpoints(true).await;
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (next, next_key.clone(), lineage.credentials(3, next_key)),
+        (relay, relay_key.clone(), lineage.credentials(3, relay_key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            let interrupted = client
+                .bootstrap_scope(next, items, crate::network::MAX_PAGE_BYTES)
+                .await;
+            assert!(
+                matches!(&interrupted, Err(Error::Application(cause)) if matches!(
+                    cause.downcast_ref::<crate::network::RequestRefusal>(),
+                    Some(crate::network::RequestRefusal::Unavailable)
+                )),
+                "{interrupted:?}"
+            );
+            let imported = client
+                .bootstrap_scope(next, items, crate::network::MAX_PAGE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(imported.rebootstrap.unwrap().checkpoint, mixed.mixed);
+            client.close().await.unwrap();
+        },
+        server.serve_timing_out_after_the_first_origin(relay)
+    );
+    assert_eq!(server.sent_counts.checkpoint_origins, 2);
+    assert_eq!(titles(next).await, titles(relay).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_kept_export_is_offered_no_longer_once_a_signer_of_its_pages_is_removed() {
     let mixed = relay_with_pages_of_two_signers(231).await;
     let (lineage, relay, next) = (&mixed.lineage, &mixed.relay, &mixed.next);

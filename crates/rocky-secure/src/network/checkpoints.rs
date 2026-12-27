@@ -9,7 +9,16 @@ pub(super) struct PageOrigins {
     sent: KnownOrigins<()>,
     received: KnownOrigins<std::sync::Arc<SignedCheckpoint>>,
     #[cfg(test)]
-    stop_after_origin: bool,
+    after_origin: AfterOrigin,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+enum AfterOrigin {
+    #[default]
+    SendItsPage,
+    Stop,
+    TimeOut,
 }
 
 struct KnownOrigins<T> {
@@ -972,12 +981,20 @@ impl NativeSession {
         mut self,
         replica: &EncryptedReplica<A>,
     ) {
-        self.page_origins.stop_after_origin = true;
+        self.page_origins.after_origin = AfterOrigin::Stop;
         while self.sent_counts.checkpoint_origins == 0 {
             self.serve_once(replica).await.unwrap();
         }
         assert_eq!(self.sent_counts.checkpoint_pages, 0);
         self.close().await.unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) async fn serve_timing_out_after_the_first_origin<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+    ) {
+        self.page_origins.after_origin = AfterOrigin::TimeOut;
+        self.serve(replica).await.unwrap();
     }
     #[cfg(test)]
     pub(crate) async fn serve_pulls<A: RowApplication>(
@@ -1219,9 +1236,15 @@ impl NativeSession {
                             (),
                         );
                         #[cfg(test)]
-                        if self.page_origins.stop_after_origin {
-                            self.flush().await?;
-                            break;
+                        match std::mem::take(&mut self.page_origins.after_origin) {
+                            AfterOrigin::SendItsPage => {}
+                            AfterOrigin::Stop => {
+                                self.flush().await?;
+                                break;
+                            }
+                            AfterOrigin::TimeOut => {
+                                return Err(super::link::timed_out("request lifetime timeout"));
+                            }
                         }
                     }
                     after = page.next;

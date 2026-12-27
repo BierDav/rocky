@@ -33,35 +33,76 @@ struct Latest {
     depth: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Mark {
+    Sealed(WriterId),
+    Abandoned(WriterId),
+}
+
 #[derive(Default)]
 struct Path {
-    writers: BTreeMap<WriterId, Latest>,
-    undo: Vec<(WriterId, Option<Latest>)>,
+    latest: BTreeMap<Mark, Latest>,
+    undo: Vec<(Mark, Option<Latest>)>,
+}
+
+struct Fork {
+    sibling: usize,
+    undo: usize,
+    unkept_work: usize,
 }
 
 impl Path {
-    fn advance(&mut self, marks: &[AuthorMark], depth: usize) -> bool {
-        for &AuthorMark { author, sequence } in marks {
-            let previous = self.writers.insert(author, Latest { sequence, depth });
-            if previous.is_some_and(|prior| prior.sequence > sequence) {
+    fn advance(&mut self, sealed: &[AuthorMark], abandoned: &[AuthorMark], depth: usize) -> bool {
+        for mark in sealed {
+            let key = Mark::Sealed(mark.author);
+            let previous = self.latest.get(&key).copied();
+            if previous.is_some_and(|prior| prior.sequence > mark.sequence) {
                 return false;
             }
-            if depth != 0 && previous.is_none_or(|prior| prior.depth != depth) {
-                self.undo.push((author, previous));
-            }
+            self.replace(key, previous, mark.sequence, depth);
+        }
+        for mark in abandoned {
+            let key = Mark::Abandoned(mark.author);
+            let previous = self.latest.get(&key).copied();
+            let sequence =
+                previous.map_or(mark.sequence, |prior| prior.sequence.max(mark.sequence));
+            self.replace(key, previous, sequence, depth);
         }
         #[cfg(test)]
-        tests::history_cost::peak(self.writers.len(), self.undo.len());
+        tests::history_cost::peak(self.latest.len(), self.undo.len());
         true
     }
 
+    fn replace(&mut self, key: Mark, previous: Option<Latest>, sequence: u64, depth: usize) {
+        self.latest.insert(key, Latest { sequence, depth });
+        if depth != 0 && previous.is_none_or(|prior| prior.depth != depth) {
+            self.undo.push((key, previous));
+        }
+    }
+
+    fn authors(&self, unkept_work: usize) -> frontier::SealedAuthors {
+        let mut marks = Vec::new();
+        let mut abandoned = Vec::new();
+        for (key, &Latest { sequence, .. }) in &self.latest {
+            match *key {
+                Mark::Sealed(author) => marks.push(AuthorMark { author, sequence }),
+                Mark::Abandoned(author) => abandoned.push(AuthorMark { author, sequence }),
+            }
+        }
+        frontier::SealedAuthors {
+            marks: marks.into(),
+            abandoned: abandoned.into(),
+            unkept_work,
+        }
+    }
+
     fn restore(&mut self, checkpoint: usize) {
-        for (writer, previous) in self.undo.drain(checkpoint..) {
+        for (key, previous) in self.undo.drain(checkpoint..) {
             #[cfg(test)]
             tests::history_cost::RESTORES.update(|n| n + 1);
             match previous {
-                Some(prior) => self.writers.insert(writer, prior),
-                None => self.writers.remove(&writer),
+                Some(prior) => self.latest.insert(key, prior),
+                None => self.latest.remove(&key),
             };
         }
     }
@@ -69,8 +110,8 @@ impl Path {
 
 pub(super) struct CheckedPath {
     pub(super) last: usize,
-    pub(super) marks: Arc<[AuthorMark]>,
-    pub(super) abandoned: BTreeMap<WriterId, u64>,
+    pub(super) authors: frontier::SealedAuthors,
+    pub(super) kept: Vec<(usize, frontier::SealedAuthors)>,
 }
 
 pub(super) fn check(
@@ -78,7 +119,7 @@ pub(super) fn check(
     order: &[usize],
     parents: Vec<usize>,
     bases: &[usize],
-    inherit: impl Fn(usize) -> Result<frontier::SealedAuthors, Error>,
+    mut inherit: impl FnMut(usize) -> Result<frontier::SealedAuthors, Error>,
 ) -> Result<Option<CheckedPath>, Error> {
     let root = seals.len();
     let mut tree = vec![
@@ -105,14 +146,19 @@ pub(super) fn check(
     let mut current = tree[root].first;
     let mut visited = 0;
     let mut last = None;
-    let mut abandoned = BTreeMap::<WriterId, u64>::new();
+    let mut unkept_work = 0;
+    let mut kept = Vec::new();
     while current != root {
         let branch = tree[current];
         if branch.sibling != root {
-            forks.push((branch.sibling, path.undo.len()));
+            forks.push(Fork {
+                sibling: branch.sibling,
+                undo: path.undo.len(),
+                unkept_work,
+            });
         }
         let base;
-        let (marks, discarded) = if let Some(seal) = seals.get(current) {
+        let (sealed, abandoned) = if let Some(seal) = seals.get(current) {
             #[cfg(test)]
             {
                 tests::history_cost::STEPS.update(|n| n + 1);
@@ -124,6 +170,7 @@ pub(super) fn check(
             if forks.is_empty() {
                 last = Some(current);
             }
+            unkept_work += frontier::work_of(seal);
             (
                 seal.statement.advances.as_slice(),
                 seal.statement.abandoned.as_slice(),
@@ -132,31 +179,31 @@ pub(super) fn check(
             base = inherit(bases[current - root - 1])?;
             #[cfg(test)]
             tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
+            unkept_work = base.unkept_work;
             (base.marks.as_ref(), base.abandoned.as_ref())
         };
-        if !path.advance(marks, forks.len()) {
+        if !path.advance(sealed, abandoned, forks.len()) {
             return Ok(None);
         }
-        if forks.is_empty() {
-            for mark in discarded {
-                let prior = abandoned.entry(mark.author).or_default();
-                *prior = (*prior).max(mark.sequence);
-            }
+        if branch.first != root && frontier::outweighs_keeping(unkept_work, path.latest.len()) {
+            unkept_work = 0;
+            kept.push((current, path.authors(unkept_work)));
         }
         #[cfg(test)]
         tests::history_cost::depth(forks.len());
         current = branch.first;
         if current == root
-            && let Some((sibling, checkpoint)) = forks.pop()
+            && let Some(fork) = forks.pop()
         {
-            path.restore(checkpoint);
-            current = sibling;
+            path.restore(fork.undo);
+            unkept_work = fork.unkept_work;
+            current = fork.sibling;
         }
     }
     #[cfg(test)]
     {
-        let path_bytes = forks.capacity() * std::mem::size_of::<(usize, usize)>()
-            + path.undo.capacity() * std::mem::size_of::<(WriterId, Option<Latest>)>();
+        let path_bytes = forks.capacity() * std::mem::size_of::<Fork>()
+            + path.undo.capacity() * std::mem::size_of::<(Mark, Option<Latest>)>();
         tests::history_cost::VECTOR_BYTES.set(
             tree.capacity() * std::mem::size_of::<Branch>()
                 + std::mem::size_of_val(order)
@@ -168,14 +215,7 @@ pub(super) fn check(
     }
     Ok(last.map(|last| CheckedPath {
         last,
-        marks: path
-            .writers
-            .into_iter()
-            .map(|(author, latest)| AuthorMark {
-                author,
-                sequence: latest.sequence,
-            })
-            .collect(),
-        abandoned,
+        authors: path.authors(unkept_work),
+        kept,
     }))
 }

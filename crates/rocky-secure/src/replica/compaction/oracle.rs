@@ -64,7 +64,7 @@ impl<A: RowApplication> Inner<A> {
                 if actual != expected {
                     return Err(Error::Corrupt(format!(
                         "incremental finalization differs from full rebuild: {}",
-                        snapshot_difference(&expected, &actual)
+                        differing(&expected, &actual).collect::<Vec<_>>().join(", ")
                     )));
                 }
             }
@@ -75,13 +75,11 @@ impl<A: RowApplication> Inner<A> {
 
 type Snapshot = BTreeMap<String, Vec<Vec<SqlValue>>>;
 
-fn snapshot_difference(expected: &Snapshot, actual: &Snapshot) -> String {
+fn differing<'a>(expected: &'a Snapshot, actual: &'a Snapshot) -> impl Iterator<Item = &'a str> {
     expected
         .iter()
         .filter(|(key, value)| actual.get(*key) != Some(*value))
         .map(|(key, _)| key.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -230,16 +228,20 @@ impl<A: RowApplication> Inner<A> {
         self.invalidate_context();
         let actual = actual?;
         if expected != actual {
-            let waiting = self.scopes_to_rederive().await?;
-            if !waiting.is_empty() {
+            let waiting = self.waiting_to_rederive(scope.domain).await?;
+            if differing(&expected, &actual).all(|key| waiting.tables.contains(key)) {
                 return Err(Error::Blocked(
-                    self.rederiving_blockers(&waiting, None, rocky_core::ClearsBy::LocalWork)
-                        .await?,
+                    self.rederiving_blockers(
+                        &waiting.scopes,
+                        None,
+                        rocky_core::ClearsBy::LocalWork,
+                    )
+                    .await?,
                 ));
             }
             return Err(Error::Corrupt(format!(
                 "projection differs from full rebuild: {}",
-                snapshot_difference(&expected, &actual)
+                differing(&expected, &actual).collect::<Vec<_>>().join(", ")
             )));
         }
         Ok(())

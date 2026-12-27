@@ -583,3 +583,50 @@ fn historical_opening_checks_require_the_verified_publisher_and_graph() {
     graph.seals_mut().clear();
     assert!(known.verify_historic(publisher, &graph).is_err());
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_appended_seals_inherit_opened_paths_until_the_index_is_reset() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let mut tip = graph.genesis();
+    for sequence in 1..=5 {
+        tip = extend(&mut graph, &owner, tip, sequence, sequence == 5);
+    }
+    STEPS.set(0);
+    assert!(graph.prepare_seal_advances().unwrap());
+    assert_eq!(STEPS.get(), 5);
+    let mut twin = graph.clone();
+    let next = extend(&mut twin, &owner, tip, 8, false);
+    extend(&mut twin, &owner, next, 9, false);
+    for seal in twin.seals()[5..].iter().rev() {
+        graph.push_seal(seal.clone());
+    }
+    let leaf = &graph.seals()[5];
+    let expected = &twin.seals()[6];
+    let marks = twin.seal_frontier(expected).unwrap();
+    let abandoned = twin.abandoned_writes(expected).unwrap();
+    assert!(!abandoned.is_empty());
+    let indexed = INDEX_STEPS.get();
+    STEPS.set(0);
+    assert!(graph.prepare_seal_advances().unwrap());
+    verify(&graph, &owner, graph.seal_verification_order().unwrap());
+    assert_eq!(graph.seal_frontier(leaf).unwrap(), marks);
+    assert_eq!(graph.abandoned_writes(leaf).unwrap(), abandoned);
+    assert_eq!(STEPS.get(), 2);
+    assert_eq!(INDEX_STEPS.get() - indexed, 2);
+    let other = PrivateKey::from_bytes(&[2; 32]);
+    assert!(leaf.verify_historic(other.public_key(), &graph).is_err());
+    let mut changed = graph.clone();
+    changed.genesis_schema = [8; 32];
+    assert!(changed.seal_frontier(leaf).is_err());
+    assert!(leaf.verify_historic(owner.public_key(), &changed).is_err());
+    let mut missing = graph.clone();
+    missing.openings_mut().clear();
+    assert!(!missing.prepare_seal_advances().unwrap());
+    assert!(leaf.verify_historic(owner.public_key(), &missing).is_err());
+    graph.seals_mut().reverse();
+    STEPS.set(0);
+    assert!(graph.prepare_seal_advances().unwrap());
+    assert_eq!(STEPS.get(), graph.seals().len());
+    verify(&graph, &owner, graph.seal_verification_order().unwrap());
+}

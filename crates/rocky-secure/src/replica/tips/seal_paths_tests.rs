@@ -61,8 +61,8 @@ fn shared_seal_paths_match_single_walks_across_openings_closures_and_losing_sour
         for &source in tips.iter().rev().chain(&tips) {
             let single = Inner::<Employees>::frame_path(&graph, source, target).unwrap();
             let shared = paths.path::<Employees>(&graph, source).unwrap();
-            assert_eq!(single.bounds.as_slice(), shared.bounds);
-            assert!(single.end == shared.end);
+            assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
+            assert!(single.walk.end == shared.end);
         }
     }
     for seal in graph.seals() {
@@ -70,8 +70,8 @@ fn shared_seal_paths_match_single_walks_across_openings_closures_and_losing_sour
         for &source in tips.iter().chain(tips.iter().rev()) {
             let single = Inner::<Employees>::sealed_frame_path(&graph, source, seal).unwrap();
             let shared = paths.path::<Employees>(&graph, source).unwrap();
-            assert_eq!(single.bounds.as_slice(), shared.bounds);
-            assert!(single.end == shared.end);
+            assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
+            assert!(single.walk.end == shared.end);
         }
     }
 }

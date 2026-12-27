@@ -586,6 +586,45 @@ impl<A: RowApplication> Inner<A> {
         Ok(missing)
     }
 
+    async fn range_records(
+        &self,
+        scope: &[u8],
+        author: PublicKey,
+        mut start: u64,
+        end: u64,
+        excluded: Option<&positions::Runs>,
+    ) -> Result<Vec<Vec<SqlValue>>, Error> {
+        let mut records = Vec::new();
+        while start < end && records.len() <= RANGE_FRAMES {
+            if let Some((_, &last)) = excluded.and_then(|runs| runs.0.range(..=start).next_back())
+                && last >= start
+            {
+                start = last + 1;
+                continue;
+            }
+            let stop = excluded
+                .and_then(|runs| runs.0.range(start..end).next())
+                .map_or(end, |(&first, _)| first);
+            records.extend(collect_rows(
+                self.conn
+                    .query(
+                        "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
+                        bindings(vec![
+                            SqlValue::Blob(scope.to_vec()),
+                            SqlValue::Blob(author.as_bytes().to_vec()),
+                            SqlValue::Integer(start as i64),
+                            SqlValue::Integer(stop as i64),
+                            SqlValue::Integer((RANGE_FRAMES + 1 - records.len()) as i64),
+                        ]),
+                    )
+                    .await?,
+            )
+            .await?);
+            start = stop;
+        }
+        Ok(records)
+    }
+
     pub(super) async fn range_frames(
         &mut self,
         peer: PublicKey,
@@ -605,10 +644,11 @@ impl<A: RowApplication> Inner<A> {
         if !self.holds(scope).await? {
             return Err(denied("scope is not held by this replica"));
         }
+        let local = self.log_frontier(scope).await?;
         let own = match upper {
-            Some(upper) if upper.scope == scope => upper.clone(),
+            Some(upper) if upper.scope == scope => upper,
             Some(_) => return Err(denied("range upper scope")),
-            None => self.frontier(scope).await?,
+            None => &local.reported,
         };
         let mut page = RangePage {
             state: None,
@@ -644,21 +684,20 @@ impl<A: RowApplication> Inner<A> {
                     start = start.max(next);
                 }
             }
-            let records = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
-                        bindings(vec![
-                            SqlValue::Blob(blob.clone()),
-                            SqlValue::Blob(log.author.as_bytes().to_vec()),
-                            SqlValue::Integer(start as i64),
-                            SqlValue::Integer(if upper.is_some() { i64::try_from(log.held).map_err(|_| denied("range upper position"))? } else { i64::MAX }),
-                            SqlValue::Integer(RANGE_FRAMES as i64 + 1),
-                        ]),
-                    )
-                    .await?,
-            )
-            .await?;
+            let end = if upper.is_some() {
+                i64::try_from(log.held).map_err(|_| denied("range upper position"))? as u64
+            } else {
+                i64::MAX as u64
+            };
+            let records = self
+                .range_records(
+                    &blob,
+                    log.author,
+                    start,
+                    end,
+                    local.excluded.get(&log.author),
+                )
+                .await?;
             let mut voids = self
                 .voids_from(scope, log.author, start, RANGE_FRAMES + 1)
                 .await?

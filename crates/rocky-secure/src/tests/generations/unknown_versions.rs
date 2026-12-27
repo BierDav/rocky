@@ -605,7 +605,7 @@ async fn the_reader_missing_a_lost_version_can_write_seal_finalize_and_compact()
     skipped.assert_held_without_the_version().await;
 }
 
-async fn same_signer_after_a_held_write(known: bool) {
+async fn same_signer_after_a_held_write(known: bool) -> UnknownVersion {
     let (writer, winner) = (Skipped::WRITER, Skipped::WINNER);
     let mut apart = Skipped::losing_line(false).await;
     let first = apart.frames_of_an_item(writer).await;
@@ -658,6 +658,7 @@ async fn same_signer_after_a_held_write(known: bool) {
         titles(reads).await,
         [vec![text("later"), text("on the shared version")]]
     );
+    apart
 }
 #[tokio::test]
 async fn a_live_backlink_to_a_held_write_of_an_installed_version_can_apply() {
@@ -666,6 +667,29 @@ async fn a_live_backlink_to_a_held_write_of_an_installed_version_can_apply() {
 #[tokio::test]
 async fn a_live_backlink_to_a_held_write_of_a_skipped_version_can_apply() {
     same_signer_after_a_held_write(false).await;
+}
+
+#[tokio::test]
+async fn a_third_device_receives_the_live_write_after_the_held_one_by_sync() {
+    for known in [true, false] {
+        let apart = same_signer_after_a_held_write(known).await;
+        let (source, target) = (Skipped::READER, Skipped::WINNER);
+        let (offers, pulls) = (&apart.devices[source], &apart.devices[target]);
+        crate::tests::exchange_graphs(offers, pulls, apart.lineage.domain).await;
+        apart.follow(target, SHARED).await;
+        for _ in 0..3 {
+            apart.catches_up(target, source).await;
+        }
+        let items = apart.lineage.scope("items");
+        let sender = offers.frontier(items).await.unwrap();
+        let receiver = pulls.frontier(items).await.unwrap();
+        assert_eq!(apart.held(target).await, 1);
+        assert_eq!(
+            titles(pulls).await,
+            titles(offers).await,
+            "known={known} {sender:?} {receiver:?}"
+        );
+    }
 }
 
 #[tokio::test]

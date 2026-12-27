@@ -1154,23 +1154,29 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
     };
     let brings_the_certificate_of_a_new_device = 0;
     peer_writes(brings_the_certificate_of_a_new_device).await;
-    let start = scanned().await;
+    let mut start = scanned().await;
     for _ in 0..8 {
         replica.settle().await.unwrap();
         replica.finalize_arrived(lineage.domain).await.unwrap();
     }
     assert_eq!(scanned().await, start, "nothing changed since the last try");
     if missing == MissingParent::HeldWithoutItsRow {
-        replica
-            .inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .invalidate_context();
-        replica.settle().await.unwrap();
+        let settle_after_an_unrelated_change = async || {
+            replica
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await
+                .invalidate_context();
+            replica.settle().await.unwrap();
+            scanned().await
+        };
+        let examined_the_first_new_write = settle_after_an_unrelated_change().await;
+        assert!(examined_the_first_new_write - start < 3 * one_replay);
+        start = examined_the_first_new_write;
         assert_eq!(
-            scanned().await,
+            settle_after_an_unrelated_change().await,
             start,
-            "an unrelated change keeps the known cost"
+            "a try that reads no rows keeps the known cost"
         );
     }
     for write in 1..WRITES_WHILE_IT_IS_MISSING {

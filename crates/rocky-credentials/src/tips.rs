@@ -11,8 +11,6 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-mod coverage;
-pub use coverage::SealDecision;
 mod frontier;
 mod schema;
 use schema::Schemas;
@@ -538,7 +536,6 @@ struct Places {
     checkpoints: BTreeMap<Commitment, Vec<(usize, Commitment)>>,
     schemas: Schemas,
     frontiers: frontier::Frontiers,
-    coverage: coverage::Coverage,
 }
 impl Places {
     fn reset_active(&mut self) {

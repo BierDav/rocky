@@ -253,21 +253,16 @@ struct LogRuns {
     settled: Runs,
 }
 impl LogRuns {
-    fn insert(&mut self, (start, end): (u64, u64), on_the_path: &[(u64, u64)], applied: bool) {
+    fn insert(&mut self, (start, end): (u64, u64), on_the_path: Option<u64>, applied: bool) {
         self.retained.insert(start, end);
-        let mut next = start;
-        for &(first, last) in on_the_path {
-            self.on_the_path.insert(first, last);
-            if applied {
-                self.settled.insert(first, last);
-            }
-            if next < first {
-                self.settled.insert(next, first - 1);
-            }
-            next = last + 1;
+        if let Some(last) = on_the_path {
+            self.on_the_path.insert(start, last);
         }
-        if next <= end {
-            self.settled.insert(next, end);
+        let first_elsewhere = on_the_path.map_or(start, |last| last + 1);
+        if applied {
+            self.settled.insert(start, end);
+        } else if first_elsewhere <= end {
+            self.settled.insert(first_elsewhere, end);
         }
     }
     fn reach(&self, start: u64) -> (u64, u64) {
@@ -619,6 +614,8 @@ impl<A: RowApplication> Inner<A> {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
             if !close && self.awaits_application(range, &ready) {
+                let elsewhere = self.pending_elsewhere(range).await?;
+                accounted.entry(author).or_default().extend(elsewhere);
                 continue;
             }
             if range.kind == 2 && custody.contains(&scope) {
@@ -637,6 +634,49 @@ impl<A: RowApplication> Inner<A> {
     fn awaits_application(&self, range: &PositionRange, ready: &BTreeSet<ResourceScope>) -> bool {
         range.pending && ready.contains(&range.scope) && self.has_scope_key(range.scope)
     }
+    async fn pending_elsewhere(&self, range: &PositionRange) -> Result<Vec<(u64, u64)>, Error> {
+        let corrupt = || Error::Corrupt("pending log range".into());
+        let stored = |sequence: u64| i64::try_from(sequence).map_err(|_| corrupt());
+        let graph = self.graph_for(range.scope.domain)?;
+        let mut elsewhere = Vec::new();
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT tip,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND domain_author=? AND applied=0 AND start+delta<=? AND end+delta>=?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&range.scope)?),
+                        writer_value(range.author),
+                        SqlValue::Integer(stored(range.end)?),
+                        SqlValue::Integer(stored(range.start)?),
+                    ]),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(tip),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let (start, end) = interval(*start, *end)?;
+            let (start, end) = (start.max(range.start), end.min(range.end));
+            let path = Self::frame_path(
+                graph,
+                TipId(checkpoint::row_of(tip)?),
+                self.workspace.tip,
+            )?;
+            match path.admitted_through(range.author, (start, end))? {
+                Some(last) if last >= end => {}
+                Some(last) => elsewhere.push((last + 1, end)),
+                None => elsewhere.push((start, end)),
+            }
+        }
+        Ok(elsewhere)
+    }
     pub(super) async fn held_positions(
         &self,
         domain: Scope,
@@ -651,6 +691,13 @@ impl<A: RowApplication> Inner<A> {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
             if self.awaits_application(range, &ready) {
+                let elsewhere = self.pending_elsewhere(range).await?;
+                if let Some(&(_, end)) = elsewhere.iter().max_by_key(|(_, end)| *end) {
+                    last.entry((scope, author))
+                        .and_modify(|n| *n = (*n).max(end))
+                        .or_insert(end);
+                    held.entry(author).or_default().extend(elsewhere);
+                }
                 continue;
             }
             if range.kind == 2 && held_scopes.contains(&scope) && ready.contains(&scope) {
@@ -714,9 +761,10 @@ impl<A: RowApplication> Inner<A> {
         let blob = encode(&scope)?;
         for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
             let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
+            let (first, end) = interval(*start, *end)?;
             let covered = Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
-                .admitted_runs(stored_writer(author)?, interval(*start, *end)?)?;
-            for (first, last) in covered {
+                .admitted_through(stored_writer(author)?, (first, end))?;
+            if let Some(last) = covered {
                 let pending = collect_rows(self.conn.query("SELECT 1 FROM secure_position_sources WHERE scope=? AND tip=? AND author=? AND sequence BETWEEN ? AND ? AND kind=0 AND pending=1 LIMIT 1", bindings(vec![
                     SqlValue::Blob(blob.clone()),
                     SqlValue::Blob(tip.clone()),
@@ -769,11 +817,11 @@ impl<A: RowApplication> Inner<A> {
             let (start, end) = interval(*start,*end)?;
             let shifted = |n: u64, delta: i128| -> Result<u64, Error> { u64::try_from(i128::from(n) + delta).map_err(|_| Error::Corrupt("log range coordinates".into())) };
             let delta = i128::from(*delta);
-            let mut on_the_path = Vec::new();
-            for (first, last) in paths.path::<A>(tip)?.admitted_runs(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
-                on_the_path.push((shifted(first, -delta)?, shifted(last, -delta)?));
-            }
-            positions.entry(author).or_default().insert((start, end), &on_the_path, *applied != 0);
+            let on_the_path = match paths.path::<A>(tip)?.admitted_through(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
+                Some(last) => Some(shifted(last, -delta)?),
+                None => None,
+            };
+            positions.entry(author).or_default().insert((start, end), on_the_path, *applied != 0);
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {

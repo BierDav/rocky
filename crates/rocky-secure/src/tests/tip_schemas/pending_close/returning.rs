@@ -1327,22 +1327,22 @@ enum BeforeLearning {
 }
 
 #[tokio::test]
-async fn a_seal_keeps_a_later_write_of_a_lost_tip_whose_first_write_was_left_out() {
+async fn a_later_seal_takes_in_both_writes_of_a_lost_tip_although_one_was_named() {
     later_write_after_a_named_one(BeforeLearning::Nothing).await;
 }
 
 #[tokio::test]
-async fn a_named_write_stays_out_of_a_later_seal_finalized_before_the_removal_is_known() {
+async fn a_named_write_is_final_in_a_later_seal_finalized_before_the_removal_is_known() {
     later_write_after_a_named_one(BeforeLearning::Finalizes).await;
 }
 
 #[tokio::test]
-async fn a_named_write_stays_out_of_a_base_compacted_before_the_removal_is_known() {
+async fn a_named_write_stays_in_a_base_compacted_before_the_removal_is_known() {
     later_write_after_a_named_one(BeforeLearning::Compacts).await;
 }
 
 #[tokio::test]
-async fn a_write_named_on_the_followed_line_stays_out_of_every_later_seal() {
+async fn a_write_named_on_the_followed_line_is_taken_in_by_the_seal_that_covers_it() {
     let lineage = Lineage::pinned(89);
     let dir = Scratch::new().await;
     let writer = open_at_the_sealed_schema(&lineage, &dir, "writer", &key(84)).await;
@@ -1394,19 +1394,13 @@ async fn a_write_named_on_the_followed_line_stays_out_of_every_later_seal() {
     let tags = lineage.scope("tags");
     for replica in [&writer, &names, &applied] {
         replica.finalize_path(lineage.domain).await.unwrap();
-        assert_eq!(scalar(replica, "SELECT count(*) FROM tags").await, 1);
-        assert_eq!(
-            scalar(replica, "SELECT count(*) FROM tags WHERE key='later'").await,
-            1
-        );
-        assert_eq!(
-            replica.transaction_outcome(second).await.unwrap(),
-            Some(TransactionOutcome::Applied { sealed: true })
-        );
-        assert_eq!(
-            replica.transaction_outcome(first).await.unwrap(),
-            names.transaction_outcome(first).await.unwrap()
-        );
+        assert_eq!(scalar(replica, "SELECT count(*) FROM tags").await, 2);
+        for write in [first, second] {
+            assert_eq!(
+                replica.transaction_outcome(write).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true })
+            );
+        }
         replica.audit(tags).await.unwrap();
         assert_eq!(
             replica.frontier(tags).await.unwrap(),
@@ -1481,8 +1475,8 @@ async fn later_write_after_a_named_one(before: BeforeLearning) {
     let (keeps, moved) = seal_leaving_out(&lineage, &unaware, &[]).await;
     if before != BeforeLearning::Nothing {
         unaware.finalize_path(lineage.domain).await.unwrap();
-        assert_eq!(scalar(&unaware, "SELECT count(*) FROM tags").await, 1);
-        assert_ne!(
+        assert_eq!(scalar(&unaware, "SELECT count(*) FROM tags").await, 2);
+        assert_eq!(
             unaware.transaction_outcome(first).await.unwrap(),
             Some(TransactionOutcome::Applied { sealed: true })
         );
@@ -1499,26 +1493,16 @@ async fn later_write_after_a_named_one(before: BeforeLearning) {
     unaware.learn_revocations(&removal).await.unwrap();
     for reader in [&aware, &unaware] {
         reader.finalize_path(lineage.domain).await.unwrap();
-        let held = reader.held_changes().await.unwrap();
-        assert_eq!(
-            held.iter().map(|change| change.id).collect::<Vec<_>>(),
-            [first]
-        );
-        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
-        assert_eq!(
-            scalar(reader, "SELECT count(*) FROM tags WHERE key='later'").await,
-            1
-        );
-        assert_eq!(
-            reader.transaction_outcome(second).await.unwrap(),
-            Some(TransactionOutcome::Applied { sealed: true })
-        );
+        assert!(reader.held_changes().await.unwrap().is_empty());
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 2);
+        for write in [first, second] {
+            assert_eq!(
+                reader.transaction_outcome(write).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true })
+            );
+        }
         reader.audit(lineage.scope("tags")).await.unwrap();
     }
-    assert_eq!(
-        aware.transaction_outcome(first).await.unwrap(),
-        unaware.transaction_outcome(first).await.unwrap()
-    );
     let tags = lineage.scope("tags");
     assert_eq!(
         aware.frontier(tags).await.unwrap(),

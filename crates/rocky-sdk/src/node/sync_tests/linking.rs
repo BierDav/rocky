@@ -1,3 +1,5 @@
+mod admission_latency;
+
 use super::*;
 use crate::{
     Configuration, Database, Network, SyncMode,

@@ -89,6 +89,8 @@ pub struct Hub {
     link_messages: Mutex<HashMap<String, usize>>,
     #[cfg(test)]
     distances: Mutex<HashMap<[String; 2], distance::Path>>,
+    #[cfg(test)]
+    pub(crate) flights: distance::Flights,
     links: Mutex<Vec<OpenPipe>>,
     dial_events: tokio::sync::watch::Sender<()>,
     written: tokio::sync::watch::Sender<usize>,
@@ -145,6 +147,8 @@ impl Default for Hub {
             link_messages: Mutex::default(),
             #[cfg(test)]
             distances: Mutex::default(),
+            #[cfg(test)]
+            flights: Default::default(),
             links: Mutex::default(),
             dial_events: tokio::sync::watch::channel(()).0,
             written: tokio::sync::watch::channel(0).0,
@@ -940,7 +944,7 @@ impl Transport for Node {
                 .map_err(|_| "hub poisoned")?
                 .get(&pair(&self.name, address))
             {
-                Some(path) => path.across(far, &self.name),
+                Some(path) => path.across(far, &self.name, self.hub.flights.clone()),
                 None => far,
             };
             let taps = self.hub.taps([&self.name, address]);

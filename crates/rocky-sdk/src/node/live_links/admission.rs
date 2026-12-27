@@ -2,6 +2,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::{Arc, PoisonError},
     task::{Context, Poll},
 };
 use tokio::{
@@ -29,29 +30,56 @@ impl Admissions {
     }
 }
 
+enum Progress {
+    UntilStopped(Pin<Box<dyn Future<Output = ()> + Send>>),
+    Stopped,
+    Decided,
+}
+
+#[derive(Clone)]
+pub(super) struct Admission(Arc<std::sync::Mutex<Progress>>);
+
+impl Admission {
+    pub(super) fn new(mut active: watch::Receiver<()>) -> Self {
+        let stopped = Box::pin(async move {
+            let _ = active.changed().await;
+        });
+        Self(Arc::new(std::sync::Mutex::new(Progress::UntilStopped(
+            stopped,
+        ))))
+    }
+
+    pub(super) fn decided(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Progress::Decided;
+    }
+
+    fn check(&self, cx: &mut Context<'_>) -> io::Result<()> {
+        let mut progress = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *progress {
+            Progress::Decided => return Ok(()),
+            Progress::UntilStopped(stopped) if stopped.as_mut().poll(cx).is_pending() => {
+                return Ok(());
+            }
+            Progress::UntilStopped(_) | Progress::Stopped => {}
+        }
+        *progress = Progress::Stopped;
+        Err(io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
 pub(super) struct Stream {
     io: crate::transport::Stream,
-    stopped: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    admission: Admission,
 }
 
 impl Stream {
-    pub(super) fn new(io: crate::transport::Stream, mut active: watch::Receiver<()>) -> Self {
-        Self {
-            io,
-            stopped: Some(Box::pin(async move {
-                let _ = active.changed().await;
-            })),
-        }
+    pub(super) fn new(io: crate::transport::Stream, admission: Admission) -> Self {
+        Self { io, admission }
     }
 
     fn running(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut crate::transport::Stream>> {
-        if let Some(stopped) = &mut self.stopped
-            && stopped.as_mut().poll(cx).is_pending()
-        {
-            return Ok(Pin::new(&mut self.io));
-        }
-        self.stopped = None;
-        Err(io::ErrorKind::ConnectionAborted.into())
+        self.admission.check(cx)?;
+        Ok(Pin::new(&mut self.io))
     }
 }
 

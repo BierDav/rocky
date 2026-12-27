@@ -889,7 +889,8 @@ impl Node {
         let local = PrivateKey::from_bytes(&self.vault.get("node")?);
         let own = local.public_key();
         let lanes = stream.take_lanes();
-        let stream = admission::Stream::new(stream, active.clone());
+        let undecided = admission::Admission::new(active.clone());
+        let stream = admission::Stream::new(stream, undecided.clone());
         #[cfg(test)]
         let budget = service
             .live
@@ -1063,6 +1064,7 @@ impl Node {
                 };
                 old_direction_kept && (old.usable() || old.draining_short())
             });
+            undecided.decided();
             let mode = self.sync_mode();
             if mode == crate::SyncMode::Off {
                 Some(CloseReason::NetworkingDisabled)
@@ -1112,7 +1114,7 @@ impl Node {
                 None
             }
         };
-        drop(accepting);
+        drop((accepting, active));
         if let Some(reason) = refused {
             let _ = opened
                 .writer

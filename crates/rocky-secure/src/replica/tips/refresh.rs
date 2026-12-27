@@ -9,7 +9,7 @@ pub(in crate::replica) struct RefreshGraphContext<'a> {
     active: BTreeMap<(Scope, TipId), bool>,
     structural: BTreeMap<(Scope, TipId), bool>,
     winners: BTreeMap<(Scope, TipId), Option<&'a SignedSeal>>,
-    paths: BTreeMap<(Scope, TipId, TipId), FramePath>,
+    paths: BTreeMap<(Scope, TipId, TipId), FramePath<'a>>,
     abandoned: BTreeMap<(Scope, TipId), Vec<SealFrontier>>,
     entries: usize,
     bytes: usize,
@@ -136,13 +136,13 @@ impl<'a> RefreshGraphContext<'a> {
         author: WriterId,
         sequence: u64,
     ) -> Result<bool, Error> {
-        self.on_path::<A, _>(scope, source, |path| Ok(path.settles(author, sequence)))
+        self.on_path::<A, _>(scope, source, |path| path.settles(author, sequence))
     }
     fn on_path<A: RowApplication, R>(
         &mut self,
         scope: Scope,
         source: TipId,
-        read: impl FnOnce(&FramePath) -> Result<R, Error>,
+        read: impl FnOnce(&FramePath<'_>) -> Result<R, Error>,
     ) -> Result<R, Error> {
         let key = (scope, source, self.target);
         if let Some(path) = self.paths.get(&key) {
@@ -158,9 +158,9 @@ impl<'a> RefreshGraphContext<'a> {
         }
         let path = Inner::<A>::frame_path(self.graph(scope)?, source, self.target)?;
         let result = read(&path);
-        let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath)>()
+        let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath<'_>)>()
             + 48
-            + frontier_bytes(&path.bounds)
+            + frontier_bytes(&path.walk.bounds)
             + path.settled.as_ref().map_or(0, SettledWrites::size);
         if self.retain(bytes) {
             self.paths.insert(key, path);
@@ -277,11 +277,13 @@ mod tests {
         context.paths.insert(
             (scope, tip, tip),
             FramePath {
-                bounds: vec![Arc::from([rocky_credentials::AuthorMark {
-                    author: WriterId::from_bytes([1; 32]),
-                    sequence: 5,
-                }])],
-                end: PathEnd::Cyclic,
+                walk: Walk {
+                    bounds: vec![Arc::from([rocky_credentials::AuthorMark {
+                        author: WriterId::from_bytes([1; 32]),
+                        sequence: 5,
+                    }])],
+                    end: PathEnd::Cyclic,
+                },
                 settled: None,
             },
         );

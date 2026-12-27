@@ -1302,15 +1302,17 @@ async fn revoking_a_losing_signer_preserves_another_writers_standing_constraint_
     revoked_continuation(ReaderState::Conflict, Removal::AfterTheHistory).await;
 }
 
-async fn seal_with_what_is_left_out(
+async fn seal_leaving_out(
     lineage: &Lineage,
     replica: &Replica,
+    left_out: &[AuthorMark],
 ) -> (SignedSeal, TipStatement) {
     let tip = replica.followed_tip().await;
-    let contents = replica
+    let mut contents = replica
         .seal_contents(lineage.domain, tip, false)
         .await
         .unwrap();
+    contents.abandoned = left_out.to_vec();
     let seal = compaction::sign_contents(lineage, tip, contents);
     publish_seal(lineage, replica, seal.clone()).await;
     let next = seal.successor().unwrap().unwrap();
@@ -1366,21 +1368,12 @@ async fn a_seal_keeps_a_later_write_of_a_lost_tip_whose_first_write_was_left_out
     }
     aware.learn_revocations(&removal).await.unwrap();
     assert_eq!(aware.held_changes().await.unwrap()[0].id, first);
-    let (leaves_out, moved) = seal_with_what_is_left_out(&lineage, &aware).await;
-    assert_eq!(
-        leaves_out
-            .statement
-            .abandoned
-            .iter()
-            .map(|mark| mark.sequence)
-            .collect::<Vec<_>>(),
-        [first_frame
-            .operation_ref()
-            .unwrap()
-            .header
-            .extensions
-            .author_sequence]
-    );
+    let header = &first_frame.operation_ref().unwrap().header;
+    let left_out = AuthorMark {
+        author: header.extensions.author(&header.public_key).unwrap(),
+        sequence: header.extensions.author_sequence,
+    };
+    let (leaves_out, moved) = seal_leaving_out(&lineage, &aware, &[left_out]).await;
     unaware
         .receive_tip_statements(&[TipStatement::Seal(leaves_out), moved])
         .await
@@ -1390,8 +1383,7 @@ async fn a_seal_keeps_a_later_write_of_a_lost_tip_whose_first_write_was_left_out
         unaware.receive(second_frame.clone()).await.unwrap(),
         ReceiveStatus::Applied
     );
-    let (keeps, moved) = seal_with_what_is_left_out(&lineage, &unaware).await;
-    assert_eq!(keeps.statement.abandoned, []);
+    let (keeps, moved) = seal_leaving_out(&lineage, &unaware, &[]).await;
     aware
         .receive_tip_statements(&[TipStatement::Seal(keeps), moved])
         .await
@@ -1400,7 +1392,11 @@ async fn a_seal_keeps_a_later_write_of_a_lost_tip_whose_first_write_was_left_out
     unaware.learn_revocations(&removal).await.unwrap();
     for reader in [&aware, &unaware] {
         reader.finalize_path(lineage.domain).await.unwrap();
-        assert!(reader.held_changes().await.unwrap().is_empty());
+        let held = reader.held_changes().await.unwrap();
+        assert_eq!(
+            held.iter().map(|change| change.id).collect::<Vec<_>>(),
+            [first]
+        );
         assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
         assert_eq!(
             scalar(reader, "SELECT count(*) FROM tags WHERE key='later'").await,

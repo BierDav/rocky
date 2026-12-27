@@ -349,46 +349,61 @@ async fn import_while_a_frame_waits(
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
     sync_with_gap(lineage, &a, &b, &keys[1], items).await;
     import_checkpoint(lineage, &a, &b, &keys[1], items).await;
-    assert!(
-        !stored(&b, "SELECT 1 FROM secure_replayed_rederive")
-            .await
-            .is_empty()
-    );
     assert_eq!(
-        stored(&b, "SELECT key FROM tags ORDER BY key").await,
-        vec![vec![text("x")], vec![text("y")]],
-        "B's own tags redo after `l`, but the clear took `old`, a row of the `tags` base"
+        stored(
+            &b,
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        vec![vec![SqlValue::Integer(1)]]
     );
     let [key] = [keys[1].clone()];
     (a, b, key, late, expected)
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn children_return_when_a_frame_that_waited_through_an_import_arrives() {
+async fn children_return_though_a_waiting_frame_never_becomes_ready() {
     let lineage = linked();
     let dir = Scratch::new().await;
     let (a, b, key, late, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    let whole = async || {
+        assert!(!marked_for_rederive(&b).await);
+        assert_eq!(tags(&b).await, expected);
+        assert_eq!(
+            b.transaction_outcome(late).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: false })
+        );
+        b.audit(lineage.scope("tags")).await.unwrap();
+    };
+    whole().await;
+    b.mark_rederive_for_test(lineage.scope("items"))
+        .await
+        .unwrap();
+    b.settle().await.unwrap();
+    whole().await;
     sync_scope(&lineage, &a, &b, &key, lineage.scope("items")).await;
     b.settle().await.unwrap();
-    assert_eq!(tags(&b).await, expected);
-    assert!(
-        stored(&b, "SELECT 1 FROM secure_replayed_rederive")
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        b.transaction_outcome(late).await.unwrap(),
-        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: false })
-    );
-    b.audit(lineage.scope("tags")).await.unwrap();
+    whole().await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_audit_tells_rows_waiting_to_be_derived_again_from_a_divergence() {
     let lineage = linked();
     let dir = Scratch::new().await;
-    let (a, b, key, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
-    let waiting = b.audit(lineage.scope("tags")).await;
+    let (_a, b, _, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    let tag_scope = lineage.scope("tags");
+    let lose = async |sql: &str| {
+        let inner = b.inner.lock(crate::replica::Class::Background).await;
+        inner.conn.execute(sql, ()).await.unwrap();
+    };
+    lose("DELETE FROM tags WHERE key='old'").await;
+    let diverged = b.audit(tag_scope).await;
+    assert!(
+        matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
+        "{diverged:?}"
+    );
+    b.mark_rederive_for_test(tag_scope).await.unwrap();
+    let waiting = b.audit(tag_scope).await;
     assert!(
         matches!(&waiting, Err(Error::Blocked(blockers)) if blockers.iter().all(|blocker| matches!(
             blocker.kind,
@@ -396,21 +411,15 @@ async fn an_audit_tells_rows_waiting_to_be_derived_again_from_a_divergence() {
         ))),
         "{waiting:?}"
     );
-    sync_scope(&lineage, &a, &b, &key, lineage.scope("items")).await;
     b.settle().await.unwrap();
     assert_eq!(tags(&b).await, expected);
-    b.audit(lineage.scope("tags")).await.unwrap();
-    b.inner
-        .lock(crate::replica::Class::Background)
-        .await
-        .conn
-        .execute("DELETE FROM tags WHERE key='old'", ())
-        .await
-        .unwrap();
-    let diverged = b.audit(lineage.scope("tags")).await;
+    b.audit(tag_scope).await.unwrap();
+    b.mark_rederive_for_test(tag_scope).await.unwrap();
+    lose("UPDATE secure_scope_state SET rows=rows+1").await;
+    let diverged = b.audit(tag_scope).await;
     assert!(
         matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
-        "{diverged:?}"
+        "a waiting table excuses only its own rows: {diverged:?}"
     );
 }
 
@@ -419,6 +428,10 @@ async fn no_seal_finalizes_while_rows_wait_to_be_derived_again() {
     let lineage = linked();
     let dir = Scratch::new().await;
     let (a, b, key, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    b.mark_rederive_for_test(lineage.scope("items"))
+        .await
+        .unwrap();
+    b.forget_why_frames_wait().await;
     let before = b.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(b.finalize_arrived(lineage.domain).await.unwrap(), 0);
     let report = b.compact(lineage.domain, 0).await.unwrap();

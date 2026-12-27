@@ -47,6 +47,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    pub(crate) async fn forget_why_frames_wait(&self) {
+        self.inner.lock(Class::Background).await.waits.clear();
+    }
 }
 
 #[must_use]

@@ -5,6 +5,15 @@ struct ProposedGraph {
     graph: TipGraph,
 }
 
+impl ProposedGraph {
+    fn prepare_advances(&self) {
+        let added = &self.graph.seals()[self.base.seals().len()..];
+        if added.len() > 1 {
+            let _ = self.graph.seal_verification_order();
+        }
+    }
+}
+
 pub struct TipCandidate<'a> {
     pub(super) statements: &'a [TipStatement],
     scopes: BTreeMap<Scope, ProposedGraph>,
@@ -31,6 +40,9 @@ impl<'a> TipCandidate<'a> {
                 }
             };
             statement.append(&mut proposal.graph);
+        }
+        for proposal in scopes.values() {
+            proposal.prepare_advances();
         }
         Ok(Self {
             statements,
@@ -97,6 +109,9 @@ impl<'a> TipCandidate<'a> {
                     .get_mut(&statement.scope())
                     .ok_or(Error::Conflict)?;
                 statement.append(&mut proposal.graph);
+            }
+            for proposal in self.scopes.values() {
+                proposal.prepare_advances();
             }
         }
         for (scope, proposal) in self.scopes {

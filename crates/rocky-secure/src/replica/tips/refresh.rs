@@ -9,7 +9,7 @@ pub(in crate::replica) struct RefreshGraphContext<'a> {
     active: BTreeMap<(Scope, TipId), bool>,
     structural: BTreeMap<(Scope, TipId), bool>,
     winners: BTreeMap<(Scope, TipId), Option<&'a SignedSeal>>,
-    paths: BTreeMap<(Scope, TipId, TipId), FramePath<'a>>,
+    paths: BTreeMap<(Scope, TipId, TipId), FramePath>,
     abandoned: BTreeMap<(Scope, TipId), Vec<SealFrontier>>,
     entries: usize,
     bytes: usize,
@@ -142,7 +142,7 @@ impl<'a> RefreshGraphContext<'a> {
         &mut self,
         scope: Scope,
         source: TipId,
-        read: impl FnOnce(&FramePath<'_>) -> Result<R, Error>,
+        read: impl FnOnce(&FramePath) -> Result<R, Error>,
     ) -> Result<R, Error> {
         let key = (scope, source, self.target);
         if let Some(path) = self.paths.get(&key) {
@@ -158,10 +158,13 @@ impl<'a> RefreshGraphContext<'a> {
         }
         let path = Inner::<A>::frame_path(self.graph(scope)?, source, self.target)?;
         let result = read(&path);
-        let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath<'_>)>()
+        let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath)>()
             + 48
             + frontier_bytes(&path.walk.bounds)
-            + path.settled.as_ref().map_or(0, SettledWrites::size);
+            + path
+                .settled
+                .as_ref()
+                .map_or(0, |covered| frontier_bytes(covered));
         if self.retain(bytes) {
             self.paths.insert(key, path);
         }
@@ -278,7 +281,6 @@ mod tests {
         context.paths.insert(
             (scope, tip, tip),
             FramePath {
-                graph: &graph,
                 walk: Walk {
                     bounds: vec![Arc::from([rocky_credentials::AuthorMark {
                         author: WriterId::from_bytes([1; 32]),

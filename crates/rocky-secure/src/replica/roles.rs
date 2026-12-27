@@ -377,7 +377,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(self.restoration_guard(scope).await?.is_some())
     }
     pub(crate) async fn frontier(&self, scope: ResourceScope) -> Result<ScopeFrontier, Error> {
-        self.tip_frontier(scope).await
+        Ok(self.tip_frontier(scope).await?.as_ref().clone())
     }
 
     fn peer_grants(
@@ -590,39 +590,24 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: &[u8],
         author: PublicKey,
-        mut start: u64,
+        start: u64,
         end: u64,
-        excluded: Option<&positions::Runs>,
     ) -> Result<Vec<Vec<SqlValue>>, Error> {
-        let mut records = Vec::new();
-        while start < end && records.len() <= RANGE_FRAMES {
-            if let Some((_, &last)) = excluded.and_then(|runs| runs.0.range(..=start).next_back())
-                && last >= start
-            {
-                start = last + 1;
-                continue;
-            }
-            let stop = excluded
-                .and_then(|runs| runs.0.range(start..end).next())
-                .map_or(end, |(&first, _)| first);
-            records.extend(collect_rows(
-                self.conn
-                    .query(
-                        "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
-                        bindings(vec![
-                            SqlValue::Blob(scope.to_vec()),
-                            SqlValue::Blob(author.as_bytes().to_vec()),
-                            SqlValue::Integer(start as i64),
-                            SqlValue::Integer(stop as i64),
-                            SqlValue::Integer((RANGE_FRAMES + 1 - records.len()) as i64),
-                        ]),
-                    )
-                    .await?,
-            )
-            .await?);
-            start = stop;
-        }
-        Ok(records)
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
+                    bindings(vec![
+                        SqlValue::Blob(scope.to_vec()),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        SqlValue::Integer(start as i64),
+                        SqlValue::Integer(end as i64),
+                        SqlValue::Integer((RANGE_FRAMES + 1) as i64),
+                    ]),
+                )
+                .await?,
+        )
+        .await
     }
 
     pub(super) fn can_send_chain(&self, chain: &crate::wire::Chain) -> Result<bool, Error> {
@@ -717,11 +702,11 @@ impl<A: RowApplication> Inner<A> {
         if !self.holds(scope).await? {
             return Err(denied("scope is not held by this replica"));
         }
-        let local = self.log_frontier(scope).await?;
-        let own = match upper {
+        let local = self.tip_frontier(scope).await?;
+        let own: &ScopeFrontier = match upper {
             Some(upper) if upper.scope == scope => upper,
             Some(_) => return Err(denied("range upper scope")),
-            None => &local.reported,
+            None => &local,
         };
         let mut page = RangePage {
             state: None,
@@ -762,15 +747,7 @@ impl<A: RowApplication> Inner<A> {
             } else {
                 i64::MAX as u64
             };
-            let records = self
-                .range_records(
-                    &blob,
-                    log.author,
-                    start,
-                    end,
-                    local.excluded.get(&log.author),
-                )
-                .await?;
+            let records = self.range_records(&blob, log.author, start, end).await?;
             let mut voids = self
                 .voids_from(scope, log.author, start, RANGE_FRAMES + 1)
                 .await?
@@ -827,7 +804,9 @@ impl<A: RowApplication> Inner<A> {
                 }
 
                 let operation = frame.operation_ref()?;
-                if !self.visible_in_workspace(operation)?
+                let ends_the_log =
+                    *sequence as u64 >= log.held && !self.visible_in_workspace(operation)?;
+                if ends_the_log
                     || !self.offered(&operation.header).await?
                     || !self.can_send_chain(frame.chain()?)?
                 {

@@ -89,7 +89,7 @@ impl TipGraph {
         self.indexed_parent_seal(&index, tip)
     }
 
-    pub(super) fn indexed_parent_seal(
+    fn indexed_parent_seal(
         &self,
         index: &Places,
         tip: TipId,

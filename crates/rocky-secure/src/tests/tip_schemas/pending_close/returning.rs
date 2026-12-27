@@ -1446,6 +1446,214 @@ enum Removal {
     CutBeforeTheRace,
 }
 
+async fn seal_leaving_out(
+    lineage: &Lineage,
+    replica: &Replica,
+    left_out: &[AuthorMark],
+) -> (SignedSeal, TipStatement) {
+    let tip = replica.followed_tip().await;
+    let mut contents = replica
+        .seal_contents(lineage.domain, tip, false)
+        .await
+        .unwrap();
+    contents.abandoned = left_out.to_vec();
+    let seal = compaction::sign_contents(lineage, tip, contents);
+    publish_seal(lineage, replica, seal.clone()).await;
+    let next = seal.successor().unwrap().unwrap();
+    (seal, bookmark(lineage, Some(tip), next))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BeforeLearning {
+    Nothing,
+    Finalizes,
+    Compacts,
+}
+
+#[tokio::test]
+async fn a_later_seal_takes_in_both_writes_of_a_lost_tip_although_one_was_named() {
+    later_write_after_a_named_one(BeforeLearning::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_named_write_is_final_in_a_later_seal_finalized_before_the_removal_is_known() {
+    later_write_after_a_named_one(BeforeLearning::Finalizes).await;
+}
+
+#[tokio::test]
+async fn a_named_write_stays_in_a_base_compacted_before_the_removal_is_known() {
+    later_write_after_a_named_one(BeforeLearning::Compacts).await;
+}
+
+#[tokio::test]
+async fn a_write_named_on_the_followed_line_is_taken_in_by_the_seal_that_covers_it() {
+    let lineage = Lineage::pinned(89);
+    let dir = Scratch::new().await;
+    let writer = open_at_the_sealed_schema(&lineage, &dir, "writer", &key(84)).await;
+    let names = open_at_the_sealed_schema(&lineage, &dir, "names", &key(85)).await;
+    let applied = open_at_the_sealed_schema(&lineage, &dir, "applied", &key(86)).await;
+    let (first, first_frame) = insert_tag(&writer).await;
+    applied.receive(first_frame.clone()).await.unwrap();
+    let header = &first_frame.operation_ref().unwrap().header;
+    let named = AuthorMark {
+        author: header.extensions.author(&header.public_key).unwrap(),
+        sequence: header.extensions.author_sequence,
+    };
+    let (names_it, moved) = seal_leaving_out(&lineage, &names, &[named]).await;
+    for replica in [&writer, &applied] {
+        replica
+            .receive_tip_statements(&[TipStatement::Seal(names_it.clone()), moved.clone()])
+            .await
+            .unwrap();
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(scalar(replica, "SELECT count(*) FROM tags").await, 0);
+    }
+    let second = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('later','kept')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let (second, second_frame) = (writer.transaction_of(second.handle), only(second.frames));
+    applied.receive(second_frame.clone()).await.unwrap();
+    let (covers, moved) = seal_leaving_out(&lineage, &applied, &[]).await;
+    assert!(
+        covers
+            .statement
+            .advances
+            .iter()
+            .any(|mark| mark.author == named.author && mark.sequence > named.sequence)
+    );
+    for replica in [&writer, &names] {
+        replica
+            .receive_tip_statements(&[TipStatement::Seal(covers.clone()), moved.clone()])
+            .await
+            .unwrap();
+    }
+    names.receive(first_frame).await.unwrap();
+    names.receive(second_frame).await.unwrap();
+    let tags = lineage.scope("tags");
+    for replica in [&writer, &names, &applied] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(scalar(replica, "SELECT count(*) FROM tags").await, 2);
+        for write in [first, second] {
+            assert_eq!(
+                replica.transaction_outcome(write).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true })
+            );
+        }
+        replica.audit(tags).await.unwrap();
+        assert_eq!(
+            replica.frontier(tags).await.unwrap(),
+            names.frontier(tags).await.unwrap()
+        );
+    }
+}
+
+async fn later_write_after_a_named_one(before: BeforeLearning) {
+    let lineage = Lineage::pinned(89);
+    let dir = Scratch::new().await;
+    let admin = key(83);
+    let writer = open_at_the_sealed_schema(&lineage, &dir, "writer", &key(84)).await;
+    let aware = open_at_the_sealed_schema(&lineage, &dir, "aware", &key(85)).await;
+    let unaware = open_at_the_sealed_schema(&lineage, &dir, "unaware", &key(86)).await;
+    let root = writer.followed_tip().await;
+    let winner = sign_seal(&lineage, root, vec![]);
+    let target = winner.successor().unwrap().unwrap();
+    let credentials = lineage.admin_credentials(&admin, None);
+    let loser = SignedSeal::endorse_linked(
+        winner.statement.clone(),
+        rocky_credentials::Signer::node(&admin, &credentials).unwrap(),
+        &credentials.capabilities(),
+        Some(rocky_credentials::ChainLink::first(admin.public_key())),
+    )
+    .unwrap();
+    publish_seal(&lineage, &writer, loser.clone()).await;
+    let (first, first_frame) = insert_tag(&writer).await;
+    let second = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('later','kept')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let (second, second_frame) = (writer.transaction_of(second.handle), only(second.frames));
+    let statements = [
+        TipStatement::Seal(loser),
+        TipStatement::Seal(winner),
+        bookmark(&lineage, Some(root), target),
+    ];
+    let removal = crate::tests::revoking(
+        lineage.publisher(),
+        lineage.domain.app,
+        &[credentials.principal().unwrap()],
+        &[],
+    );
+    for reader in [&aware, &unaware] {
+        reader.receive_tip_statements(&statements).await.unwrap();
+        reader.receive(first_frame.clone()).await.unwrap();
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
+    }
+    aware.learn_revocations(&removal).await.unwrap();
+    assert_eq!(aware.held_changes().await.unwrap()[0].id, first);
+    let header = &first_frame.operation_ref().unwrap().header;
+    let left_out = AuthorMark {
+        author: header.extensions.author(&header.public_key).unwrap(),
+        sequence: header.extensions.author_sequence,
+    };
+    let (leaves_out, moved) = seal_leaving_out(&lineage, &aware, &[left_out]).await;
+    unaware
+        .receive_tip_statements(&[TipStatement::Seal(leaves_out), moved])
+        .await
+        .unwrap();
+    unaware.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        unaware.receive(second_frame.clone()).await.unwrap(),
+        ReceiveStatus::Applied
+    );
+    let (keeps, moved) = seal_leaving_out(&lineage, &unaware, &[]).await;
+    if before != BeforeLearning::Nothing {
+        unaware.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(scalar(&unaware, "SELECT count(*) FROM tags").await, 2);
+        assert_eq!(
+            unaware.transaction_outcome(first).await.unwrap(),
+            Some(TransactionOutcome::Applied { sealed: true })
+        );
+    }
+    if before == BeforeLearning::Compacts {
+        let compacted = unaware.compact(lineage.domain, 0).await.unwrap().compacted;
+        assert_eq!(compacted, Some(keeps.id().unwrap()));
+    }
+    aware
+        .receive_tip_statements(&[TipStatement::Seal(keeps), moved])
+        .await
+        .unwrap();
+    aware.receive(second_frame).await.unwrap();
+    unaware.learn_revocations(&removal).await.unwrap();
+    for reader in [&aware, &unaware] {
+        reader.finalize_path(lineage.domain).await.unwrap();
+        assert!(reader.held_changes().await.unwrap().is_empty());
+        assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 2);
+        for write in [first, second] {
+            assert_eq!(
+                reader.transaction_outcome(write).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true })
+            );
+        }
+        reader.audit(lineage.scope("tags")).await.unwrap();
+    }
+    let tags = lineage.scope("tags");
+    assert_eq!(
+        aware.frontier(tags).await.unwrap(),
+        unaware.frontier(tags).await.unwrap()
+    );
+}
+
 enum ReaderState {
     Open,
     Finalized,

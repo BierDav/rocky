@@ -2293,7 +2293,11 @@ impl<A: RowApplication> Inner<A> {
     fn needs_schema_to_hold(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
         let header = &frame.operation_ref()?.header;
         let schema = self.manifest_of_tip(header.extensions.tip)?;
-        Ok(self.definition_at(&schema).is_none()
+        let extension = &header.extensions;
+        Ok(self
+            .opening_key(extension.scope, extension.generation)
+            .is_some()
+            && self.definition_at(&schema).is_none()
             && self.frame_reach(frame)? == tips::FrameReach::Held
             && !self.can_hold_without_schema(frame)?)
     }

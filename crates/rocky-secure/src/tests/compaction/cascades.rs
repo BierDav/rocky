@@ -1139,6 +1139,7 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
     let one_replay = scanned().await - start;
     assert!(one_replay > 1_200, "{one_replay}");
     assert!(marked_for_rederive(&replica).await);
+    assert_eq!(replica.clock_wait().await.unwrap(), None);
     let peer_writes = async |write: usize| {
         identity_insert(
             &session(&peer).await,
@@ -1159,7 +1160,6 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
         replica.finalize_arrived(lineage.domain).await.unwrap();
     }
     assert_eq!(scanned().await, start, "nothing changed since the last try");
-    assert_eq!(replica.clock_wait().await.unwrap(), None);
     if missing == MissingParent::HeldWithoutItsRow {
         replica
             .inner

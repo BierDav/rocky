@@ -5,6 +5,7 @@ use rocky_secure::{
     network::link::{self, CloseReason, Frame, Message},
 };
 use std::collections::BTreeSet;
+mod admission;
 pub(super) mod io;
 mod liveness;
 mod scope_reading;
@@ -93,6 +94,7 @@ impl Entry {
     }
 }
 pub(super) struct Registry {
+    admissions: admission::Admissions,
     #[cfg(test)]
     pub(super) publishing: Mutex<()>,
     #[cfg(test)]
@@ -127,6 +129,7 @@ pub(super) struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            admissions: Default::default(),
             #[cfg(test)]
             publishing: Mutex::new(()),
             #[cfg(test)]
@@ -565,6 +568,9 @@ impl Registry {
             .filter(|entry| entry.usable())
             .map(|entry| entry.handle.clone())
     }
+    pub(super) async fn stop_admissions(&self) {
+        self.admissions.stop().await;
+    }
     pub async fn wait_empty(&self) {
         self.wait_while_registered(|_| true).await;
     }
@@ -806,6 +812,7 @@ impl Node {
     ) -> Result<(), Failure> {
         let mut sent = BTreeSet::new();
         loop {
+            let mut active = service.live.admissions.subscribe().await;
             let current = self.settings.lock().await.clone();
             let (id, contact) = guard.check(self, target, &current)?;
             if *service.stage.borrow() != Stage::Open
@@ -815,11 +822,17 @@ impl Node {
             {
                 return Err(Box::new(guard.stop(id)));
             }
-            let stream = transport
-                .session(&contact.addresses(transport), self.domain().scope)
-                .await
-                .map_err(ServiceError::dial_failed)?;
+            let addresses = contact.addresses(transport);
+            let stream = tokio::select! {
+                biased;
+                _ = active.changed() => return Err(Box::new(guard.stop(id))),
+                result = transport.session(&addresses, self.domain().scope) => result.map_err(ServiceError::dial_failed)?,
+            };
             let settings = self.settings.lock().await.clone();
+            if active.has_changed().unwrap_or(true) {
+                return Err(Box::new(guard.stop(id)));
+            }
+            drop(active);
             guard.check(self, target, &settings)?;
             attempt.stage(crate::AttemptStage::Admission);
             let result = self
@@ -850,6 +863,7 @@ impl Node {
         settings: Shared<Settings>,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), Failure> {
+        let active = service.live.admissions.subscribe().await;
         if !self.online.load(Ordering::SeqCst) || *service.stage.borrow() != Stage::Open {
             return Err("live links are disabled".into());
         }
@@ -875,6 +889,7 @@ impl Node {
         let local = PrivateKey::from_bytes(&self.vault.get("node")?);
         let own = local.public_key();
         let lanes = stream.take_lanes();
+        let stream = admission::Stream::new(stream, active.clone());
         #[cfg(test)]
         let budget = service
             .live
@@ -905,6 +920,7 @@ impl Node {
         let admitted = match opened {
             Err(rocky_secure::Error::Application(cause)) if cause.is::<link::HistoryAdvanced>() => {
                 self.absorb_revocations(None).await?;
+                drop(active);
                 if authority.has_changed()? {
                     return Err(Box::new(sync::Learned));
                 }
@@ -1052,6 +1068,8 @@ impl Node {
                 Some(CloseReason::NetworkingDisabled)
             } else if *service.stage.borrow() != Stage::Open {
                 Some(CloseReason::Detached)
+            } else if active.has_changed().unwrap_or(true) {
+                Some(CloseReason::NetworkingDisabled)
             } else if persistent && mode != crate::SyncMode::Live {
                 Some(CloseReason::WorkerDisabled)
             } else if authority.has_changed()? {

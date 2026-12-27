@@ -630,3 +630,128 @@ fn history_cost_appended_seals_inherit_opened_paths_until_the_index_is_reset() {
     assert_eq!(STEPS.get(), graph.seals().len());
     verify(&graph, &owner, graph.seal_verification_order().unwrap());
 }
+
+type Totals = BTreeMap<rocky_core::WriterId, u64>;
+
+fn walked_from_genesis(graph: &TipGraph, seal: &SignedSeal) -> (Totals, Totals) {
+    let mut path = vec![seal];
+    while let Some(parent) = graph
+        .parent_seal(path.last().unwrap().statement.tip)
+        .unwrap()
+    {
+        path.push(parent);
+    }
+    let (mut sealed, mut abandoned) = (Totals::new(), Totals::new());
+    for signed in path.into_iter().rev() {
+        for mark in &signed.statement.advances {
+            sealed.insert(mark.author, mark.sequence);
+        }
+        for mark in &signed.statement.abandoned {
+            let last = abandoned.entry(mark.author).or_default();
+            *last = mark.sequence.max(*last);
+        }
+    }
+    (sealed, abandoned)
+}
+
+fn totals(marks: &[AuthorMark]) -> Totals {
+    marks
+        .iter()
+        .map(|mark| (mark.author, mark.sequence))
+        .collect()
+}
+
+fn lookups_stay_short(graph: &TipGraph, shape: &str) {
+    let mut longest = 0;
+    for (position, seal) in graph.seals().iter().enumerate() {
+        let probe = graph.clone();
+        STEPS.set(0);
+        let sealed = probe.seal_frontier(seal).unwrap();
+        longest = longest.max(STEPS.get());
+        if position % 5 == 0 {
+            let abandoned = probe.abandoned_writes(seal).unwrap();
+            assert_eq!(
+                (totals(&sealed), totals(&abandoned)),
+                walked_from_genesis(graph, seal)
+            );
+        }
+    }
+    println!(
+        "history-lookup {shape} seals={} longest={longest}",
+        graph.seals().len()
+    );
+    assert!(
+        longest <= 64,
+        "{longest} folds for one of {} seals",
+        graph.seals().len()
+    );
+}
+
+fn straight(owner: &PrivateKey, seals: u64) -> TipGraph {
+    let mut graph = empty();
+    let mut tip = graph.genesis();
+    for sequence in 1..=seals {
+        tip = extend(&mut graph, owner, tip, sequence, sequence % 7 == 0);
+    }
+    graph
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_any_older_seal_is_a_short_walk_from_kept_totals() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    for seals in [300, 900] {
+        let graph = straight(&owner, seals);
+        assert!(graph.prepare_seal_advances().unwrap());
+        lookups_stay_short(&graph, "one batch");
+        let mut chunks = straight(&owner, 0);
+        let mut single = straight(&owner, 0);
+        for opening in graph.openings() {
+            chunks.push_opening(opening.clone());
+            single.push_opening(opening.clone());
+        }
+        for batch in graph.seals().chunks(50) {
+            for seal in batch {
+                chunks.push_seal(seal.clone());
+                single.push_seal(seal.clone());
+                single.check_seal_advances(seal).unwrap();
+            }
+            assert!(chunks.prepare_seal_advances().unwrap());
+        }
+        lookups_stay_short(&chunks, "chunks");
+        lookups_stay_short(&single, "one by one");
+        let unprepared = graph.seals().last().unwrap();
+        let mut reopened = graph.clone();
+        reopened.seals_mut();
+        reopened.seal_frontier(unprepared).unwrap();
+        lookups_stay_short(&reopened, "one walk");
+    }
+    for openings in [false, true] {
+        let graph = forked(&owner, 64, openings);
+        assert!(graph.prepare_seal_advances().unwrap());
+        lookups_stay_short(&graph, "forks");
+    }
+    let (graph, _) = racing_admins(&owner, 512);
+    assert!(graph.prepare_seal_advances().unwrap());
+    lookups_stay_short(&graph, "admins");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_a_branch_reaching_into_an_earlier_batch_does_not_walk_the_history() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = straight(&owner, 600);
+    let older = TipId(graph.seals()[298].id().unwrap());
+    let mut newest = graph.seals().last().unwrap().successor().unwrap().unwrap();
+    assert!(graph.prepare_seal_advances().unwrap());
+    let mut side = older;
+    for batch in 0..4 {
+        for step in 1..=20 {
+            newest = extend(&mut graph, &owner, newest, 600 + batch * 20 + step, false);
+        }
+        side = extend(&mut graph, &owner, side, 1000 + batch, false);
+        STEPS.set(0);
+        assert!(graph.prepare_seal_advances().unwrap());
+        let folds = STEPS.get();
+        assert!(folds <= 21 + 64, "{folds} folds for 21 new seals");
+    }
+    lookups_stay_short(&graph, "long side branch");
+}

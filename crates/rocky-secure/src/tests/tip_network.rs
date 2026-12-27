@@ -1107,6 +1107,34 @@ async fn history_cost_overlapping_batch_keeps_the_checked_parent() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_one_late_seal_after_a_long_catch_up_does_not_walk_it() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    for shared in [256_usize, 512] {
+        let name = format!("late-{shared}.db");
+        let mut replica = super::revocations::open(&f, &dir, &name, &key).await;
+        let batch = straight_batch(&f, replica.followed_tip().await, 1, shared as u64);
+        replica.receive_tip_statements(&batch).await.unwrap();
+        for reopened in [false, true] {
+            if reopened {
+                drop(replica);
+                replica = super::revocations::open(&f, &dir, &name, &key).await;
+            }
+            let behind = if reopened { 3 } else { 2 };
+            let parent = rocky_core::TipId(batch[shared - behind].id().unwrap());
+            let late = straight_batch(&f, parent, 2 * shared as u64, 1);
+            measure_history();
+            assert_eq!(replica.receive_tip_statements(&late).await.unwrap(), 1);
+            let work = take_history_work();
+            println!("history-late shared={shared} reopened={reopened} {work:?}");
+            assert!(work.frontier_folds <= 64, "{work:?}");
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn history_cost_reversed_forks_reuse_each_checked_parent_and_keep_its_marks() {
     use rocky_credentials::testing::{measure_history, take_history_work};
     let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));

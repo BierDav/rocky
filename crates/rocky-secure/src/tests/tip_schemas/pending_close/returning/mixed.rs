@@ -108,6 +108,7 @@ struct History {
     imported: bool,
     commits: Vec<Commit>,
     decisions: BTreeMap<Commitment, TransactionOutcome>,
+    final_here: BTreeSet<(usize, TipId, Option<Commitment>, Commitment)>,
     rng: StdRng,
 }
 
@@ -184,6 +185,7 @@ impl History {
             imported: false,
             commits: vec![first, initial_tag],
             decisions: BTreeMap::new(),
+            final_here: BTreeSet::new(),
             rng: StdRng::seed_from_u64(seed),
         }
     }
@@ -698,11 +700,13 @@ impl History {
 
     async fn answers(&mut self, i: usize) {
         let held = self.held(i).await;
+        let replica = &self.replicas[i];
+        let tip = replica.followed_tip().await;
+        let graph = replica.tip_graph(self.lineage.domain).await.unwrap();
+        let close = graph.seal(tip).unwrap().map(|seal| seal.id().unwrap());
         for (index, commit) in self.commits.iter().enumerate() {
-            let answer = self.replicas[i]
-                .transaction_outcome(commit.id)
-                .await
-                .unwrap();
+            let place = (i, tip, close, commit.id);
+            let answer = replica.transaction_outcome(commit.id).await.unwrap();
             assert!(
                 answer.is_some()
                     || commit.writer != Some(i)
@@ -710,18 +714,52 @@ impl History {
                     || self.awaits_a_base(i).await,
                 "device {i} forgot the answer for its own write {index}"
             );
-            if let Some(
-                answer @ (TransactionOutcome::Applied { sealed: true }
-                | TransactionOutcome::Dropped { sealed: true, .. }),
-            ) = answer
-            {
-                assert_eq!(
-                    *self.decisions.entry(commit.id).or_insert(answer),
-                    answer,
-                    "device {i}, write {index}"
-                );
+            match answer {
+                Some(
+                    answer @ (TransactionOutcome::Applied { sealed: true }
+                    | TransactionOutcome::Dropped { sealed: true, .. }),
+                ) => {
+                    self.final_here.insert(place);
+                    assert_eq!(
+                        *self.decisions.entry(commit.id).or_insert(answer),
+                        answer,
+                        "device {i}, write {index}"
+                    );
+                }
+                Some(open) => assert!(
+                    !self.final_here.contains(&place),
+                    "device {i} reopened the final answer of write {index} as {open:?}"
+                ),
+                None => {}
             }
         }
+    }
+
+    async fn applied_and_shown(&self, i: usize) -> Vec<Option<Vec<Vec<SqlValue>>>> {
+        let inner = self.replicas[i]
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        let mut contents = Vec::new();
+        for sql in [
+            "SELECT hash FROM secure_applied ORDER BY hash",
+            "SELECT key FROM items ORDER BY key",
+            "SELECT key FROM tags ORDER BY key",
+        ] {
+            contents.push(crate::storage::rows(&inner.conn, sql).await.ok());
+        }
+        contents
+    }
+
+    async fn asking_for_the_list_changes_nothing(&self, i: usize) {
+        let before = self.applied_and_shown(i).await;
+        self.replicas[i].held_changes().await.unwrap();
+        self.held_frames(i, (i + 1) % DEVICES).await;
+        assert_eq!(
+            self.applied_and_shown(i).await,
+            before,
+            "device {i} changed its rows for a list"
+        );
     }
 
     async fn check(&self) {
@@ -969,6 +1007,7 @@ async fn schedule(seed: u64, events: &mut Vec<Step>, replay: bool) {
         let check = history.rng.random_range(0..DEVICES);
         if !history.devices[check].expired {
             history.answers(check).await;
+            history.asking_for_the_list_changes_nothing(check).await;
         }
     }
     Box::pin(history.converge()).await;

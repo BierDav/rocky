@@ -19,6 +19,12 @@ mod transfer;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadStart {
+    Restart,
+    Resume,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplayMode {
     Mint,
     Check,

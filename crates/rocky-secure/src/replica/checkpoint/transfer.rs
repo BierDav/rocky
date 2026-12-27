@@ -1045,13 +1045,17 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         signed: &SignedCheckpoint,
         pull: bool,
+        start: DownloadStart,
     ) -> Result<(), Error> {
         let statement = &signed.statement;
         let scope = statement.scope;
         let bytes = signed.to_bytes()?;
         let mut patience = 1;
         if let Some(staging) = self.staging(id).await? {
-            if (!staging.direct || !pull) && staging.signed.statement.same_content(statement) {
+            if start == DownloadStart::Resume
+                && (!staging.direct || !pull)
+                && staging.signed.statement.same_content(statement)
+            {
                 staging.signed.verify_signature()?;
                 if staging.signed.id()? != signed.id()? {
                     self.conn
@@ -1067,12 +1071,23 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(());
             }
             if staging.cursor.is_some() && !staging.complete {
-                patience = staging.patience.saturating_mul(2);
+                if !staging.direct
+                    && self
+                        .separate_pulls(&staging.signed.statement, statement)
+                        .await?
+                {
+                    self.keep_pull(id, &staging, staging.cursor).await?;
+                } else {
+                    patience = staging.patience.saturating_mul(2);
+                }
             }
             if staging.direct {
                 self.abort_direct(scope, id).await?;
             }
             self.clear_staging(id).await?;
+        }
+        if start == DownloadStart::Resume && self.resume_pull(id, signed).await? {
+            return Ok(());
         }
         let direct = !pull && !statement.no_frames() && !self.holds_anything(scope, id).await?;
         if !pull {
@@ -1894,12 +1909,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 
     pub async fn begin_rebootstrap(&self, signed: SignedCheckpoint) -> Result<(), Error> {
-        self.begin_import(signed, false).await
+        self.begin_import(signed, false, DownloadStart::Restart)
+            .await
     }
     pub(crate) async fn begin_import(
         &self,
         signed: SignedCheckpoint,
         surface: bool,
+        start: DownloadStart,
     ) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.verify_import_statement(&signed).await?;
@@ -1915,7 +1932,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 identity::check_node_chain(&signed.credentials)?;
             }
             inner.check_frontier(id, &signed).await?;
-            inner.start_download(id, &signed, false).await
+            inner.start_download(id, &signed, false, start).await
         })?;
         Ok(())
     }
@@ -1956,6 +1973,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if staging.cursor.is_none()
             || staging.signed.id()? == signed.id()?
             || staging.signed.statement.same_content(&signed.statement)
+            || (!staging.direct
+                && inner
+                    .separate_pulls(&staging.signed.statement, &signed.statement)
+                    .await?)
         {
             return Ok(false);
         }

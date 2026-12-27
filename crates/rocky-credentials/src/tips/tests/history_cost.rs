@@ -248,3 +248,285 @@ fn history_cost_path_order_matches_id_order_with_forks_openings_removals_and_mov
         }
     }
 }
+
+thread_local! {
+    pub(in crate::tips) static UPDATES: Cell<usize> = const { Cell::new(0) };
+    pub(in crate::tips) static RESTORES: Cell<usize> = const { Cell::new(0) };
+    pub(in crate::tips) static VECTOR_BYTES: Cell<usize> = const { Cell::new(0) };
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static INHERITED: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+pub(in crate::tips) fn depth(level: usize) {
+    DEPTH.update(|peak| peak.max(level));
+}
+
+pub(in crate::tips) fn inherited(marks: usize) {
+    INHERITED.update(|total| total + marks);
+}
+
+pub(in crate::tips) fn peak(active: usize, saved: usize) {
+    PEAK.update(|(writers, slots)| (writers.max(active), slots.max(saved)));
+}
+
+fn racing_admins(owner: &PrivateKey, levels: u64) -> (TipGraph, TipId) {
+    let mut graph = empty();
+    let mut admins = [2, 3].map(|seed| {
+        let identity = PrivateKey::from_bytes(&[seed; 32]);
+        let node = PrivateKey::from_bytes(&[seed + 2; 32]);
+        let grant = CredentialChain(vec![
+            Authority::owner(owner)
+                .issue_trusted(identity.public_key(), graph.scope, 100)
+                .unwrap(),
+        ]);
+        let chain = grant.clone().certify(&identity, &node).unwrap();
+        let link = ChainLink::first(node.public_key());
+        (node, grant, chain, link)
+    });
+    let mut tip = graph.genesis();
+    movement(&mut graph, owner, "main", None, tip);
+    for sequence in 1..=levels {
+        let mut successors = Vec::new();
+        for (node, grant, chain, link) in &mut admins {
+            let signer = crate::Signer::node(node, chain).unwrap();
+            let seal = SignedSeal::endorse_linked(
+                SealStatement {
+                    format: SEAL_FORMAT,
+                    scope: graph.scope,
+                    tip,
+                    advances: vec![AuthorMark {
+                        author: rocky_core::WriterId::from_bytes([7; 32]),
+                        sequence,
+                    }],
+                    abandoned: Vec::new(),
+                    action: SealAction::Continue {
+                        schema: graph.genesis_schema,
+                    },
+                },
+                signer.clone(),
+                grant,
+                Some(*link),
+            )
+            .unwrap();
+            let next = seal.successor().unwrap().unwrap();
+            *link = link.next(seal.id().unwrap());
+            let moved = SignedBookmarkMove::endorse_linked(
+                BookmarkMoveStatement {
+                    format: BOOKMARK_MOVE_FORMAT,
+                    scope: graph.scope,
+                    name: "main".into(),
+                    from: Some(tip),
+                    to: Some(next),
+                },
+                signer,
+                grant,
+                Some(*link),
+            )
+            .unwrap();
+            *link = link.next(moved.id().unwrap());
+            graph.push_seal(seal);
+            graph.push_move(moved);
+            successors.push(next);
+        }
+        tip = successors.into_iter().min().unwrap();
+    }
+    by_id(&mut graph);
+    (graph, tip)
+}
+
+fn forked(owner: &PrivateKey, levels: u64, openings: bool) -> TipGraph {
+    let mut graph = empty();
+    let mut tip = graph.genesis();
+    for depth in 1..=levels {
+        let next = extend(&mut graph, owner, tip, depth, openings);
+        let mut side = if openings {
+            let seal = graph.seals().last().unwrap().id().unwrap();
+            let opening = SignedTipOpening::sign(
+                TipOpeningStatement {
+                    format: TIP_OPENING_FORMAT,
+                    scope: graph.scope,
+                    seal,
+                    schema: [9; 32],
+                },
+                owner,
+            )
+            .unwrap();
+            let opened = opening.tip().unwrap();
+            graph.push_opening(opening);
+            opened
+        } else {
+            tip
+        };
+        for step in 1..=12 {
+            side = extend(&mut graph, owner, side, levels + step, openings);
+        }
+        tip = next;
+    }
+    by_id(&mut graph);
+    graph
+}
+
+fn verify_cost(graph: &TipGraph, owner: &PrivateKey, shape: &str) {
+    STEPS.set(0);
+    DEPTH.set(0);
+    UPDATES.set(0);
+    RESTORES.set(0);
+    VECTOR_BYTES.set(0);
+    INHERITED.set(0);
+    PEAK.set((0, 0));
+    verify(graph, owner, graph.seal_verification_order().unwrap());
+    let steps = STEPS.get();
+    let inherited = INHERITED.get();
+    let (active, saved) = PEAK.get();
+    let depth = DEPTH.get();
+    let seals = graph.seals().len();
+    let height_limit = (seals + 1).ilog2() as usize;
+    let updates = UPDATES.get();
+    let restores = RESTORES.get();
+    let vector_bytes = VECTOR_BYTES.get();
+    assert_eq!(
+        updates,
+        graph
+            .seals()
+            .iter()
+            .map(|s| s.statement.advances.len())
+            .sum::<usize>()
+    );
+    assert!(restores <= updates);
+    assert_eq!(steps, seals);
+    assert_eq!(inherited, 0);
+    assert!(depth <= height_limit, "{depth} levels for {seals} seals");
+    assert!(
+        saved <= active * depth,
+        "{saved} saved entries for {active} writers at depth {depth}"
+    );
+    println!(
+        "history-race {shape} seals={} openings={} folds={steps} inherited={inherited} active={active} saved={saved} depth={depth} updates={updates} restores={restores} vector_bytes={vector_bytes}",
+        graph.seals().len(),
+        graph.openings().len()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_racing_admins_advance_the_winner_in_linear_steps() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    for levels in [512, 1024] {
+        let (graph, winner) = racing_admins(&owner, levels);
+        verify_cost(&graph, &owner, "admins");
+        assert_eq!(graph.bookmark("main").unwrap(), Some(winner));
+        let seal = graph.parent_seal(winner).unwrap().unwrap();
+        assert_eq!(graph.seal_frontier(seal).unwrap()[0].sequence, levels);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_deep_siblings_and_repeated_openings_restore_their_own_marks() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    for openings in [false, true] {
+        for levels in [64, 128] {
+            let graph = forked(&owner, levels, openings);
+            let twin = graph.clone();
+            let shape = if openings { "openings" } else { "forks" };
+            verify_cost(&graph, &owner, shape);
+            verify(&twin, &owner, 0..twin.seals().len());
+            for seal in graph.seals().iter().step_by(17) {
+                assert_eq!(
+                    graph.seal_frontier(seal).unwrap(),
+                    twin.seal_frontier(seal).unwrap()
+                );
+                assert_eq!(
+                    graph.abandoned_writes(seal).unwrap(),
+                    twin.abandoned_writes(seal).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_new_writer_on_every_seal_does_not_copy_the_prefix() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let mut tip = graph.genesis();
+    for sequence in 1_u64..=1000 {
+        let author = rocky_core::WriterId::from_bytes(rocky_core::commitment(
+            "test.writer",
+            &sequence.to_le_bytes(),
+        ));
+        let signed = SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope: graph.scope,
+                tip,
+                advances: vec![AuthorMark { author, sequence }],
+                abandoned: Vec::new(),
+                action: SealAction::Continue {
+                    schema: graph.genesis_schema,
+                },
+            },
+            &owner,
+        )
+        .unwrap();
+        tip = signed.successor().unwrap().unwrap();
+        graph.push_seal(signed);
+    }
+    by_id(&mut graph);
+    verify_cost(&graph, &owner, "writers");
+    assert_eq!(PEAK.get(), (1000, 0));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_balanced_tree_saves_one_value_per_writer_per_light_edge() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let mut leaves = vec![graph.genesis()];
+    for level in 1..=10 {
+        let mut next = Vec::new();
+        for tip in leaves {
+            for sequence in [level * 6, level * 6 + 3] {
+                next.push(extend(&mut graph, &owner, tip, sequence, level % 2 == 0));
+            }
+        }
+        leaves = next;
+    }
+    by_id(&mut graph);
+    verify_cost(&graph, &owner, "balanced");
+    assert_eq!(DEPTH.get(), 10);
+    assert_eq!(PEAK.get(), (1, 10));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_checked_advances_never_cover_a_replacement_or_an_unstored_seal() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let genesis = graph.genesis();
+    let opened = extend(&mut graph, &owner, genesis, 12, true);
+    extend(&mut graph, &owner, opened, 15, false);
+    verify_cost(&graph, &owner, "before-replacement");
+    let child = graph.seals()[1].clone();
+    let mut body = child.statement.clone();
+    body.advances[0].sequence = 9;
+    let regression = SignedSeal::sign(body, &owner).unwrap();
+    let rejected = |seal: &SignedSeal, graph: &TipGraph| {
+        assert!(
+            matches!(seal.verify_historic(owner.public_key(), graph), Err(Error::Denied(reason)) if reason == "seal author sequence regressed")
+        );
+    };
+    rejected(&regression, &graph);
+    let mut appended = graph.clone();
+    appended.push_seal(regression.clone());
+    rejected(&regression, &appended);
+    graph.seals_mut()[1] = regression.clone();
+    rejected(&regression, &graph);
+    graph.seal_verification_order().unwrap();
+    rejected(&regression, &graph);
+    graph.seals_mut()[1] = child;
+    graph.seal_verification_order().unwrap();
+    graph.openings_mut().clear();
+    assert!(
+        graph.seals()[1]
+            .verify_historic(owner.public_key(), &graph)
+            .is_err()
+    );
+}

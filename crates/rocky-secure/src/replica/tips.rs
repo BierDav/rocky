@@ -1378,11 +1378,7 @@ impl<A: RowApplication> Inner<A> {
             .map_err(credential)?
             .map(|seal| (seal.statement.tip, seal)))
     }
-    async fn replace_compacted_bases_off_path(
-        &mut self,
-        domain: Scope,
-        path: &BTreeSet<Commitment>,
-    ) -> Result<(), Error> {
+    async fn replace_compacted_bases_off_path(&mut self, domain: Scope) -> Result<(), Error> {
         let mut installed = false;
         let mut scopes = self.domain_scopes(domain).await?;
         if let Some(typed) = self.workspace.typed.as_ref() {
@@ -1401,10 +1397,6 @@ impl<A: RowApplication> Inner<A> {
         }
         for (scope, id) in scopes {
             if self.base_off_path(scope, id).await?
-                && self
-                    .pulled_seal(id)
-                    .await?
-                    .is_some_and(|seal| path.contains(&seal))
                 && self.install_pulled(scope, id).await?
                     == checkpoint::pulled::PulledInstall::Installed
             {
@@ -1425,7 +1417,7 @@ impl<A: RowApplication> Inner<A> {
             .collect::<Result<BTreeSet<_>, _>>()?;
         let lost = self.compaction_lost(domain).await?.is_some();
         if lost {
-            self.replace_compacted_bases_off_path(domain, &path).await?;
+            self.replace_compacted_bases_off_path(domain).await?;
         }
         let sideways = match self.schema_switch_intent().await? {
             Some((scope, _, source, target)) => {
@@ -1451,13 +1443,9 @@ impl<A: RowApplication> Inner<A> {
                 .and_then(|signed| signed.statement.seal)
                 .is_some_and(|seal| path.contains(&seal));
             let kept = kept
-                || match self.pulled_seal(id).await? {
-                    Some(seal) if path.contains(&seal) && self.has_pruned_prefix(scope).await? => {
-                        self.install_pulled(scope, id).await?
-                            == checkpoint::pulled::PulledInstall::Installed
-                    }
-                    _ => false,
-                };
+                || (self.has_pruned_prefix(scope).await?
+                    && self.install_pulled(scope, id).await?
+                        == checkpoint::pulled::PulledInstall::Installed);
             if !kept && self.has_pruned_prefix(scope).await? {
                 if let Some(seal) =
                     held_seals::bookmark_seal(self.graph_for(domain)?, self.workspace.tip)?

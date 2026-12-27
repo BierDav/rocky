@@ -58,8 +58,7 @@ impl<A: RowApplication> Inner<A> {
         let scopes = self.domain_scopes(domain).await?;
         let mut based = !scopes.is_empty();
         for (_, id) in scopes {
-            based &= self.base_seal(id).await? == Some(seal)
-                || self.available_pulled_seal(id).await? == Some(seal);
+            based &= self.base_seal(id).await? == Some(seal) || self.has_pulled(id, seal).await?;
         }
         Ok(based.then_some(HeldSeal::Checkpoint))
     }

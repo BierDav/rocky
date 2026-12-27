@@ -362,43 +362,6 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("finalized seal".into())),
         }
     }
-    pub(super) async fn finalized_seal_at(
-        &self,
-        domain: Scope,
-        depth: i64,
-    ) -> Result<Option<Commitment>, Error> {
-        let blob = SqlValue::Blob(encode(&domain)?);
-        if let Some((_, seal)) = self
-            .finalized_row(
-                "SELECT depth,seal FROM secure_finalized WHERE domain=? AND depth=?",
-                vec![blob.clone(), SqlValue::Integer(depth)],
-            )
-            .await?
-        {
-            return Ok(Some(seal));
-        }
-        let Some((oldest, seal)) = self
-            .finalized_row(
-                "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth LIMIT 1",
-                vec![blob],
-            )
-            .await?
-            .filter(|(oldest, _)| *oldest > depth)
-        else {
-            return Ok(None);
-        };
-        let Some(at) = self.path_index(domain, seal)? else {
-            return Ok(None);
-        };
-        let Some(index) = oldest
-            .checked_sub(depth)
-            .and_then(|behind| usize::try_from(behind).ok())
-            .and_then(|behind| at.checked_sub(behind))
-        else {
-            return Ok(None);
-        };
-        Ok(self.path_ids(domain)?.get(index).copied())
-    }
     pub(super) async fn finalized_seals(
         &self,
         domain: Scope,

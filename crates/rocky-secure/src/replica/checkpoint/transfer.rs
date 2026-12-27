@@ -3259,11 +3259,11 @@ impl<A: RowApplication> Inner<A> {
             return Ok(true);
         };
         let seal = statement.seal.and_then(|seal| graph.seal_by_id(seal).ok());
-        let path = match seal {
-            Some(seal) => Self::sealed_frame_path(graph, source, seal)?,
-            None => Self::frame_path(graph, source, statement.tip)?,
+        let mut paths = match seal {
+            Some(seal) => tips::SealPaths::sealed(seal),
+            None => tips::SealPaths::new(statement.tip),
         };
-        Ok(path.passes_its_source())
+        Ok(paths.path::<A>(graph, source)?.passes_its_source())
     }
     async fn supersede(
         &self,

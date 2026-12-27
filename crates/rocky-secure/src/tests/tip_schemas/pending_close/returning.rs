@@ -726,6 +726,80 @@ fn rival_history(lineage: &Lineage, rival: &SignedSeal) -> [TipStatement; 4] {
 }
 
 #[tokio::test]
+async fn writes_after_one_a_close_left_out_for_good_become_final() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let [a, b] = [83, 84].map(key);
+    let writer = open_at_the_sealed_schema(&lineage, &dir, "writer", &a).await;
+    let sealer = open_at_the_sealed_schema(&lineage, &dir, "sealer", &b).await;
+    let tags = lineage.scope("tags");
+    let root = writer.followed_tip().await;
+    let (left_out, left_out_frame) = insert_tag(&writer).await;
+    let close = seal_at_two(&lineage, root, vec![], SealAction::Close);
+    let (opening, target) = opening(&lineage, &close, 3);
+    let history = [
+        TipStatement::Seal(close),
+        opening,
+        bookmark(&lineage, Some(root), target),
+    ];
+    for replica in [&writer, &sealer] {
+        replica.receive_tip_statements(&history).await.unwrap();
+        assert_eq!(replica.followed_tip().await, target);
+    }
+    let later = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('later','kept')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let transaction = writer.transaction_of(later.handle);
+    assert_eq!(
+        sealer.receive(left_out_frame).await.unwrap(),
+        ReceiveStatus::Held
+    );
+    assert_eq!(
+        sealer.receive(only(later.frames)).await.unwrap(),
+        ReceiveStatus::Applied
+    );
+    let covered = AuthorMark {
+        author: writer_of(&a),
+        sequence: 1,
+    };
+    let signed = sign_seal(&lineage, target, vec![covered]);
+    let sealed = publish_seal(&lineage, &sealer, signed).await;
+    crate::tests::exchange_graphs(&sealer, &writer, lineage.domain).await;
+    let rows = vec![vec![text("later"), text("kept")]];
+    let agrees = async || {
+        for replica in [&writer, &sealer] {
+            replica.finalize_path(lineage.domain).await.unwrap();
+            assert_eq!(
+                replica.transaction_outcome(transaction).await.unwrap(),
+                Some(TransactionOutcome::Applied { sealed: true }),
+                "a write whose predecessor can never come back is final at its seal"
+            );
+            assert_eq!(
+                crate::tests::generations::select(replica, "SELECT key,label FROM tags").await,
+                rows
+            );
+            let held = replica.held_changes().await.unwrap();
+            assert_eq!(
+                held.iter().map(|change| change.id).collect::<Vec<_>>(),
+                [left_out],
+                "the left-out write stays available"
+            );
+        }
+    };
+    agrees().await;
+    let report = sealer.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(sealed.id().unwrap()));
+    compaction::import_checkpoint(&lineage, &sealer, &writer, &a, tags).await;
+    agrees().await;
+}
+
+#[tokio::test]
 async fn a_return_waiting_for_a_key_survives_another_bookmark_switch() {
     let (lineage, rival) = ranked_rival(None, true);
     let dir = Scratch::new().await;

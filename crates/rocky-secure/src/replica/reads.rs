@@ -1,8 +1,8 @@
 use super::*;
 
-pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM (SELECT author,min(sequence) AS sequence FROM secure_operations INDEXED BY secure_operations_pending WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
+pub(crate) const EARLIEST_PENDING_PER_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL,o.sequence,o.author FROM (SELECT author,min(sequence) AS sequence FROM secure_operations INDEXED BY secure_operations_pending WHERE scope=?1 AND status='pending' GROUP BY author) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=?1 AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash";
 
-const NEXT_PENDING_OF_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL FROM secure_operations o INDEXED BY secure_operations_pending LEFT JOIN secure_quarantine q ON q.hash=o.hash WHERE o.scope=? AND o.author=? AND o.sequence>? AND o.status='pending' ORDER BY o.sequence LIMIT 1";
+const NEXT_PENDING_OF_AUTHOR: &str = "SELECT o.hash,o.header,q.hash IS NOT NULL,o.sequence,o.author FROM secure_operations o INDEXED BY secure_operations_pending LEFT JOIN secure_quarantine q ON q.hash=o.hash WHERE o.scope=? AND o.author=? AND o.sequence>? AND o.status='pending' ORDER BY o.sequence LIMIT 1";
 
 pub(super) struct PendingHead {
     hash: Hash,
@@ -15,6 +15,7 @@ impl PendingHead {
             SqlValue::Blob(hash),
             SqlValue::Blob(header),
             SqlValue::Integer(quarantined),
+            ..,
         ] = record
         else {
             return Err(Error::Corrupt("pending operation".into()));
@@ -288,30 +289,39 @@ impl<A: RowApplication> Inner<A> {
         )
         .await?
         {
-            let mut next = Some(PendingHead::stored(&record)?);
-            while let Some(head) = next.take() {
-                #[cfg(test)]
-                self.pending_headers_read.fetch_add(1, Ordering::Relaxed);
-                if !self.left_out_by_the_followed_path(&head.header)? {
-                    heads.push(head);
+            let mut next = Some(record);
+            while let Some(record) = next.take() {
+                let [
+                    SqlValue::Blob(hash),
+                    _,
+                    _,
+                    SqlValue::Integer(sequence),
+                    SqlValue::Blob(signer),
+                ] = record.as_slice()
+                else {
+                    return Err(Error::Corrupt("pending operation".into()));
+                };
+                let item = (*sequence, hash.clone(), blob.clone(), signer.clone());
+                let Some(left_out) = self.left_out_through(&item).await? else {
+                    #[cfg(test)]
+                    self.pending_headers_read.fetch_add(1, Ordering::Relaxed);
+                    heads.push(PendingHead::stored(&record)?);
                     break;
-                }
+                };
                 next = collect_rows(
                     self.conn
                         .query(
                             NEXT_PENDING_OF_AUTHOR,
                             bindings(vec![
                                 SqlValue::Blob(blob.clone()),
-                                SqlValue::Blob(head.header.public_key.as_bytes().to_vec()),
-                                SqlValue::Integer(head.header.seq_num as i64),
+                                SqlValue::Blob(item.3),
+                                SqlValue::Integer(left_out),
                             ]),
                         )
                         .await?,
                 )
                 .await?
-                .first()
-                .map(|record| PendingHead::stored(record))
-                .transpose()?;
+                .pop();
             }
         }
         Ok(heads)

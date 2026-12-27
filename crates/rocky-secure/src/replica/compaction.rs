@@ -701,7 +701,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(id) = id
                 && self.has_scope_key(*scope)
                 && self.has_seal_anchor(*id).await?
-                && self.pending_at(*scope, &frontier).await?
+                && self.pending_at(*scope, seal, &frontier).await?
             {
                 return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                     *scope,

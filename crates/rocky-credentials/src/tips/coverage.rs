@@ -66,6 +66,21 @@ impl Coverage {
         (first.seal < seals.end)
             .then(|| SealDecision::of(sequence, first.sequence, writer.left_out_by(first.seal)))
     }
+    fn covers_a_named_write(&self, seals: &std::ops::Range<usize>) -> bool {
+        self.writers.values().any(|writer| {
+            let from = writer
+                .covered
+                .partition_point(|mark| mark.seal < seals.start);
+            (from..writer.covered.len())
+                .take_while(|at| writer.covered[*at].seal < seals.end)
+                .any(|at| {
+                    let before = at.checked_sub(1).map(|at| writer.covered[at].sequence);
+                    writer
+                        .left_out_by(writer.covered[at].seal)
+                        .is_some_and(|named| before.is_none_or(|before| named > before))
+                })
+        })
+    }
     fn truncate(&mut self, seals: usize) {
         for tip in self.seals.drain(seals..) {
             self.depths.remove(&tip);
@@ -128,6 +143,19 @@ impl TipGraph {
             }
             _ => Err(denied("tip is not below the target")),
         }
+    }
+
+    pub fn leaves_out_named_writes(&self, (after, target): (TipId, TipId)) -> Result<bool, Error> {
+        if after == target {
+            return Ok(false);
+        }
+        let mut index = self.indexed()?;
+        self.cover(&mut index, target)?;
+        let coverage = &index.coverage;
+        Ok(match (coverage.depth(after), coverage.depth(target)) {
+            (Some(after), Some(target)) => coverage.covers_a_named_write(&(after..target)),
+            _ => false,
+        })
     }
 
     fn cover(&self, index: &mut Places, target: TipId) -> Result<(), Error> {

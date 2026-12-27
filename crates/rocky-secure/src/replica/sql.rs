@@ -1524,7 +1524,7 @@ impl<A: RowApplication> SecureSql<A> {
     ) -> Result<(ScopeFrontier, usize), Error> {
         let lease = self.lease.lock().await;
         let held = lease.held.as_ref().ok_or(Error::Closed)?;
-        let frontier = held.inner.tip_frontier(scope).await?;
+        let frontier = held.inner.frontier(scope).await?;
         Ok((frontier, held.inner.frontier_cache_stats().1))
     }
 }

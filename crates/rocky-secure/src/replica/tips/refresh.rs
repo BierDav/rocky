@@ -138,6 +138,13 @@ impl<'a> RefreshGraphContext<'a> {
     ) -> Result<bool, Error> {
         self.on_path::<A, _>(scope, source, |path| path.settles(author, sequence))
     }
+    pub(super) fn reaches<A: RowApplication>(
+        &mut self,
+        scope: Scope,
+        source: TipId,
+    ) -> Result<bool, Error> {
+        self.on_path::<A, _>(scope, source, |path| Ok(path.reaches_source()))
+    }
     fn on_path<A: RowApplication, R>(
         &mut self,
         scope: Scope,

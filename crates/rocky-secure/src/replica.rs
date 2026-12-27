@@ -44,6 +44,7 @@ pub(crate) use replay::KEY_WAITS;
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
 pub use crash::CrashPoint;
+mod elsewhere;
 mod file;
 mod frontiers;
 pub(crate) mod generation;
@@ -509,6 +510,7 @@ pub(super) struct Inner<A> {
     importing: BTreeSet<ResourceScope>,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
+    elsewhere: std::sync::Mutex<elsewhere::Elsewhere>,
     settled: std::sync::Mutex<Option<BTreeSet<Hash>>>,
     #[cfg(test)]
     pending_attempts: u64,
@@ -1258,6 +1260,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             importing: BTreeSet::new(),
             waits: BTreeMap::new(),
             blocked: Default::default(),
+            elsewhere: Default::default(),
             settled: std::sync::Mutex::new(Some(BTreeSet::new())),
             #[cfg(test)]
             pending_attempts: 0,

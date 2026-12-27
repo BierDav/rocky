@@ -711,7 +711,7 @@ async fn a_third_device_receives_the_live_write_after_the_held_one_by_sync() {
         assert_eq!(sender, receiver);
         assert_eq!(sender.logs.len(), 1);
         assert_eq!(sender.logs[0].held, count as u64 + 1);
-        assert_eq!(sender.logs[0].applied, 0);
+        assert_eq!(sender.logs[0].applied, sender.logs[0].held);
     }
 }
 

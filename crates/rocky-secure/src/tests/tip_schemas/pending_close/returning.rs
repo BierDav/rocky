@@ -952,7 +952,14 @@ async fn a_sealed_write_does_not_wait_for_the_key_of_a_write_its_close_left_out(
             )
         };
         let without_the_key = view().await;
-        assert_eq!(without_the_key.0, vec![vec![text("own"), text("sealed")]]);
+        assert_eq!(
+            without_the_key,
+            (
+                vec![vec![text("own"), text("sealed")]],
+                Some(TransactionOutcome::Applied { sealed: false })
+            ),
+            "a write that builds on a left-out one stays open with it"
+        );
         reader
             .install_key_epoch(KeyMaterial::new(tags, 1, [41; 32]))
             .await

@@ -897,6 +897,55 @@ fn history_cost_many_branches_from_one_seal_do_not_each_keep_its_totals() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_checking_every_seal_again_replaces_the_totals_kept_before() {
+    const WRITERS: u16 = 40;
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let genesis = graph.genesis();
+    let check_last = |graph: &TipGraph| {
+        graph
+            .check_seal_advances(graph.seals().last().unwrap())
+            .unwrap();
+    };
+    let mut tip = seal_on(
+        &mut graph,
+        &owner,
+        genesis,
+        marks_of(0..WRITERS, 1),
+        Vec::new(),
+    );
+    check_last(&graph);
+    for _ in 1..WRITERS {
+        tip = seal_on(&mut graph, &owner, tip, Vec::new(), Vec::new());
+        check_last(&graph);
+    }
+    let first_side_seal = graph.seals().len();
+    for side in 0..8 {
+        seal_on(
+            &mut graph,
+            &owner,
+            genesis,
+            marks_of(100 + side..101 + side, 1),
+            Vec::new(),
+        );
+        check_last(&graph);
+    }
+    for _ in 0..12 {
+        for side in &graph.seals()[first_side_seal..first_side_seal + 8] {
+            graph.seal_frontier(side).unwrap();
+        }
+        for _ in 0..WRITERS {
+            tip = seal_on(&mut graph, &owner, tip, Vec::new(), Vec::new());
+            check_last(&graph);
+        }
+    }
+    lookups_stay_short(&graph, "forgotten recent totals");
+    seal_on(&mut graph, &owner, tip, Vec::new(), Vec::new());
+    graph.seal_verification_order().unwrap();
+    lookups_stay_short(&graph, "checked again");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn history_cost_a_branch_reaching_into_an_earlier_batch_does_not_walk_the_history() {
     let owner = PrivateKey::from_bytes(&[1; 32]);
     let mut graph = straight(&owner, 600);

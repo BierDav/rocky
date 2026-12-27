@@ -1,3 +1,4 @@
+use rocky_platform::time::{Instant, sleep_until};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -5,7 +6,6 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::mpsc,
-    time::{Instant, sleep_until},
 };
 
 const CHUNK: usize = 64 * 1024;

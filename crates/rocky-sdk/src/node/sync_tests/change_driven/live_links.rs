@@ -3087,8 +3087,14 @@ async fn switch_after_greeting(
             let (opened, theirs) = completing.ready(&b.replica, &greeting).await?;
             assert!(theirs.persistent);
             gate.entered.acquire().await?.forget();
-            a.set_sync(mode).await?;
+            let mut switching = Box::pin(a.set_sync(mode));
+            let switched = futures_util::poll!(&mut switching);
+            assert_eq!(a.sync_mode(), mode);
             gate.resume.add_permits(1);
+            match switched {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending => switching.await?,
+            }
             until(|| !service.live.accepts(peer)).await;
             assert_eq!(
                 service.live.len(),
@@ -3175,17 +3181,14 @@ async fn live_requested_while_off_drains_the_registry_takes_effect_last() -> Res
             let (a, b) = admission_pair(root.path(), &hub).await?;
             let service = a.current().ok_or("service")?;
             let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
-            a.worker_running.send_replace(true);
-            let off = a.set_sync(crate::SyncMode::Off);
-            tokio::pin!(off);
-            assert!(futures_util::poll!(&mut off).is_pending());
             let completing = completing_link(&b, &a).await?;
             let (request, _) = completing
                 .ready(&b.replica, &link::Greeting::default())
                 .await?;
             until(|| !service.live.accepts(peer)).await;
             assert!(service.live.inbound_short(peer));
-            a.worker_running.send_replace(false);
+            let off = a.set_sync(crate::SyncMode::Off);
+            tokio::pin!(off);
             assert!(futures_util::poll!(&mut off).is_pending());
             assert_eq!(a.sync_mode(), crate::SyncMode::Off);
             let live = a.set_sync(crate::SyncMode::Live);

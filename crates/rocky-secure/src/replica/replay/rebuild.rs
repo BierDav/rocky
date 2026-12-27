@@ -16,6 +16,7 @@ pub(in crate::replica) const NO_COMMON_SEAL: &str =
 pub(in crate::replica) enum Rederived {
     Unmarked,
     Done,
+    NotTried(&'static str),
     Waiting(&'static str),
     Stuck(String),
 }
@@ -23,7 +24,7 @@ impl Rederived {
     pub(in crate::replica) fn waits(&self) -> Option<String> {
         match self {
             Self::Unmarked | Self::Done => None,
-            Self::Waiting(reason) => Some(format!(
+            Self::NotTried(reason) | Self::Waiting(reason) => Some(format!(
                 "the replayed rows wait to be derived again: {reason}"
             )),
             Self::Stuck(violation) => Some(format!(
@@ -51,6 +52,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn forget_why_frames_wait(&self) {
         self.inner.lock(Class::Background).await.waits.clear();
     }
+}
+
+pub(in crate::replica) fn partition_rows(table: &str, scope: i64) -> String {
+    format!("{table} of scope {scope}")
 }
 
 #[must_use]
@@ -642,7 +647,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    fn scope_rows(
+    pub(in crate::replica) fn scope_rows(
         &self,
         scope: ResourceScope,
     ) -> Result<Option<(String, String, Vec<SqlValue>)>, Error> {
@@ -685,7 +690,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Rederived::Unmarked);
             }
             let Some(typed) = self.workspace.typed.as_ref() else {
-                return Ok(Rederived::Waiting("the replayed tables are not installed"));
+                return Ok(Rederived::NotTried("the replayed tables are not installed"));
             };
             let domain = typed.domain;
             let waiting: BTreeSet<ResourceScope> = self
@@ -710,10 +715,10 @@ impl<A: RowApplication> Inner<A> {
                 }
                 cleared.push(id);
                 if waiting.contains(&scope) {
-                    return Ok(Rederived::Waiting("a scope needs a seal rebootstrap"));
+                    return Ok(Rederived::NotTried("a scope needs a seal rebootstrap"));
                 }
                 if self.has_unexamined_frames(scope).await? {
-                    return Ok(Rederived::Waiting("a scope holds unexamined frames"));
+                    return Ok(Rederived::NotTried("a scope holds unexamined frames"));
                 }
             }
             if self
@@ -721,7 +726,7 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .any(|scope| scope.domain == domain && Some(*scope) != importing)
             {
-                return Ok(Rederived::Waiting("a direct import fills a scope"));
+                return Ok(Rederived::NotTried("a direct import fills a scope"));
             }
             let inputs = self.rederive_inputs().await?;
             if let Some([SqlValue::Blob(stuck), SqlValue::Text(violation)]) = rows(
@@ -852,6 +857,11 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok((false, None));
         }
+        let stamp = self.alignment_stamp(domain)?;
+        if let Some(known) = self.known_rederive_wait(&stamp) {
+            return Ok((false, known.waits()));
+        }
+        let work = self.replay_work();
         let result = transaction!(self, |inner| {
             let result = inner.rederive_replayed(None, time).await?;
             if result == Rederived::Done {
@@ -877,7 +887,12 @@ impl<A: RowApplication> Inner<A> {
                     .store(remaining, std::sync::atomic::Ordering::Relaxed);
                 self.publish_revision().await?;
             }
-            Rederived::Waiting(_) | Rederived::Stuck(_) => {}
+            Rederived::NotTried(_) => {}
+            Rederived::Waiting(_) | Rederived::Stuck(_) => self.remember_rederive_wait(
+                self.alignment_stamp(domain)?,
+                result.clone(),
+                self.replay_work().wrapping_sub(work),
+            ),
         }
         Ok((result == Rederived::Done, result.waits()))
     }
@@ -905,7 +920,7 @@ impl<A: RowApplication> Inner<A> {
         let stuck = rows(&self.conn, "SELECT violation FROM secure_replayed_stuck").await?;
         Ok(match stuck.first().map(Vec::as_slice) {
             Some([SqlValue::Text(violation)]) => Rederived::Stuck(violation.clone()),
-            _ => Rederived::Waiting("not tried yet"),
+            _ => Rederived::NotTried("not tried yet"),
         }
         .waits())
     }
@@ -1158,7 +1173,10 @@ impl<A: RowApplication> Inner<A> {
             for (id, scope) in component {
                 waiting.scopes.insert(id);
                 if let Some(projected) = typed.by_scope(scope) {
-                    waiting.tables.insert(projected.table.sql_name.clone());
+                    waiting.tables.insert(match typed.partitioned(projected) {
+                        true => partition_rows(&projected.table.sql_name, id),
+                        false => projected.table.sql_name.clone(),
+                    });
                 }
             }
         }
@@ -1246,7 +1264,7 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
-    async fn replay_scopes(
+    pub(in crate::replica) async fn replay_scopes(
         &self,
         domain: rocky_core::Scope,
     ) -> Result<Vec<(i64, ResourceScope)>, Error> {
@@ -1287,6 +1305,7 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(cuts);
         }
+        let work = self.replay_work();
         let scopes = self.replay_scopes(domain).await?;
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
@@ -1315,7 +1334,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if self.conn.is_autocommit()? {
-            self.remember_alignment(stamp, cuts.clone());
+            self.remember_alignment(stamp, cuts.clone(), self.replay_work().wrapping_sub(work));
         }
         Ok(cuts)
     }
@@ -1730,7 +1749,6 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(Start, ScannedMembers), Error> {
         let mut start = self.start_before(id, path, end).await?;
         loop {
-            #[cfg(test)]
             self.alignment_rows.fetch_add(
                 start.rows.as_ref().map_or(0, |(_, rows)| rows.len() as u64),
                 Ordering::Relaxed,
@@ -1740,9 +1758,6 @@ impl<A: RowApplication> Inner<A> {
                 None => true,
             };
             if serves && let Some(scanned) = self.scan_members(id, &start, inputs, open).await? {
-                #[cfg(test)]
-                self.alignment_rows
-                    .fetch_add(scanned.members.len() as u64, Ordering::Relaxed);
                 return Ok((start, scanned));
             }
             start = self.older_start(id, path, &start).await?;
@@ -1876,7 +1891,7 @@ impl<A: RowApplication> Inner<A> {
             .map(|(seal_id, seal)| (seal, inputs.covered.iter().find(|cut| cut.seal == *seal_id)));
         let mut members = Vec::new();
         let mut kept = BTreeSet::new();
-        for record in collect_rows(
+        let applied = collect_rows(
             self.conn
                 .query(
                     "SELECT position,hash FROM secure_applied WHERE scope=? AND position>? ORDER BY position",
@@ -1884,8 +1899,10 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?,
         )
-        .await?
-        {
+        .await?;
+        self.alignment_rows
+            .fetch_add(applied.len() as u64, Ordering::Relaxed);
+        for record in applied {
             let [SqlValue::Integer(position), SqlValue::Blob(hash)] = record.as_slice() else {
                 return Err(corrupt());
             };

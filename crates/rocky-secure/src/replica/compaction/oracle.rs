@@ -137,16 +137,45 @@ impl<A: RowApplication> Inner<A> {
         }
         snapshot.insert("seal drops".into(), drops);
         if let Some(typed) = &self.workspace.typed {
+            let scopes = self.replay_scopes(typed.domain).await?;
             for table in &typed.tables {
                 let order = (1..=table.table.fields.len())
                     .map(|n| n.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
-                let sql = format!(
-                    "SELECT * FROM {} ORDER BY {order}",
-                    typed::quoted(&table.table.sql_name)
+                let name = &table.table.sql_name;
+                let quoted = typed::quoted(name);
+                let sql = format!("SELECT * FROM {quoted} ORDER BY {order}");
+                let all = rows(&self.conn, &sql).await?;
+                if !typed.partitioned(table) || !self.replayed_scope(table.scope) {
+                    snapshot.insert(name.clone(), all);
+                    continue;
+                }
+                let mut in_no_partition = all.len();
+                for (id, scope) in &scopes {
+                    if typed
+                        .by_scope(*scope)
+                        .is_none_or(|projected| projected.table.sql_name != *name)
+                    {
+                        continue;
+                    }
+                    let Some((_, condition, values)) = self.scope_rows(*scope)? else {
+                        continue;
+                    };
+                    let sql = format!("SELECT * FROM {quoted} WHERE {condition} ORDER BY {order}");
+                    let held = collect_rows(
+                        self.conn
+                            .query(&sql, crate::storage::bindings(values))
+                            .await?,
+                    )
+                    .await?;
+                    in_no_partition = in_no_partition.saturating_sub(held.len());
+                    snapshot.insert(replay::partition_rows(name, *id), held);
+                }
+                snapshot.insert(
+                    format!("{name} in no partition"),
+                    vec![vec![SqlValue::Integer(in_no_partition as i64)]],
                 );
-                snapshot.insert(table.table.sql_name.clone(), rows(&self.conn, &sql).await?);
             }
         }
         Ok(snapshot)

@@ -161,13 +161,38 @@ const ALIGNMENT_TABLES: &[&str] = &[
 ];
 
 #[derive(PartialEq, Eq)]
-pub(super) struct AlignmentStamp {
+struct AlignmentCauses {
     domain: Scope,
     context: ReadinessContext,
     state: u64,
-    replay: u64,
     epoch: u64,
     keys: Vec<(ResourceScope, rocky_core::KeyEpoch)>,
+    direct: BTreeSet<ResourceScope>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct AlignmentStamp {
+    causes: AlignmentCauses,
+    written: u64,
+}
+
+const ROWS_REPEATED_AT_ANY_CHANGE: u64 = 1_024;
+const ROWS_EARNED_BY_A_RECOVERY_PASS: u64 = 4_096;
+
+struct CostlyAnswer<T> {
+    stamp: AlignmentStamp,
+    answer: T,
+    cost: u64,
+    earned: u64,
+}
+impl<T: Clone> CostlyAnswer<T> {
+    fn still_holds(&self, stamp: &AlignmentStamp) -> Option<T> {
+        let written = stamp.written.wrapping_sub(self.stamp.written);
+        let repeating_is_paid_for = written > 0
+            && (self.cost <= ROWS_REPEATED_AT_ANY_CHANGE
+                || written.saturating_add(self.earned) >= self.cost);
+        (self.stamp.causes == stamp.causes && !repeating_is_paid_for).then(|| self.answer.clone())
+    }
 }
 
 pub(crate) struct Readiness {
@@ -178,7 +203,8 @@ pub(crate) struct Readiness {
 }
 #[derive(Default)]
 struct ReadinessCache {
-    alignment: Option<(AlignmentStamp, BTreeMap<ResourceScope, usize>)>,
+    alignment: Option<CostlyAnswer<BTreeMap<ResourceScope, usize>>>,
+    rederived: Option<CostlyAnswer<replay::Rederived>>,
     generation: u64,
     domains: BTreeMap<Scope, (u64, u64, ReadinessContext, Arc<DomainReadiness>)>,
 }
@@ -267,23 +293,71 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn alignment_stamp(&self, domain: Scope) -> Result<AlignmentStamp, Error> {
         let readiness = &self.readiness;
         Ok(AlignmentStamp {
-            domain,
-            context: self.readiness_context(domain)?,
-            state: readiness.writes(),
-            replay: readiness.writes.selected_count(
-                readiness
-                    .alignment_tables
+            causes: AlignmentCauses {
+                domain,
+                context: self.readiness_context(domain)?,
+                state: readiness.writes(),
+                epoch: self.context_epoch.load(Ordering::Relaxed),
+                keys: self
+                    .config
+                    .keys
                     .iter()
-                    .map(|table| (table.as_str(), true)),
-            ),
-            epoch: self.context_epoch.load(Ordering::Relaxed),
-            keys: self
-                .config
-                .keys
-                .iter()
-                .map(|key| (key.scope, key.generation))
-                .collect(),
+                    .map(|key| (key.scope, key.generation))
+                    .collect(),
+                direct: self.direct.clone(),
+            },
+            written: self.replay_rows_written(),
         })
+    }
+    fn replay_rows_written(&self) -> u64 {
+        self.readiness.writes.selected_count(
+            self.readiness
+                .alignment_tables
+                .iter()
+                .map(|table| (table.as_str(), true)),
+        )
+    }
+    pub(super) fn replay_work(&self) -> u64 {
+        self.alignment_rows
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.replay_rows_written())
+    }
+    pub(super) fn known_rederive_wait(&self, stamp: &AlignmentStamp) -> Option<replay::Rederived> {
+        self.readiness
+            .cache()
+            .rederived
+            .as_ref()
+            .and_then(|known| known.still_holds(stamp))
+    }
+    pub(super) fn remember_rederive_wait(
+        &self,
+        stamp: AlignmentStamp,
+        answer: replay::Rederived,
+        cost: u64,
+    ) {
+        self.readiness.cache().rederived = Some(CostlyAnswer {
+            stamp,
+            answer,
+            cost,
+            earned: 0,
+        });
+    }
+    pub(super) fn earn_costly_repeats(&self) {
+        let mut cache = self.readiness.cache();
+        let ReadinessCache {
+            alignment,
+            rederived,
+            ..
+        } = &mut *cache;
+        for earned in [
+            alignment.as_mut().map(|known| &mut known.earned),
+            rederived.as_mut().map(|known| &mut known.earned),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *earned = earned.saturating_add(ROWS_EARNED_BY_A_RECOVERY_PASS);
+        }
     }
     pub(super) fn cached_alignment(
         &self,
@@ -293,15 +367,20 @@ impl<A: RowApplication> Inner<A> {
             .cache()
             .alignment
             .as_ref()
-            .filter(|(known, _)| known == stamp)
-            .map(|(_, cuts)| cuts.clone())
+            .and_then(|known| known.still_holds(stamp))
     }
     pub(super) fn remember_alignment(
         &self,
         stamp: AlignmentStamp,
-        cuts: BTreeMap<ResourceScope, usize>,
+        answer: BTreeMap<ResourceScope, usize>,
+        cost: u64,
     ) {
-        self.readiness.cache().alignment = Some((stamp, cuts));
+        self.readiness.cache().alignment = Some(CostlyAnswer {
+            stamp,
+            answer,
+            cost,
+            earned: 0,
+        });
     }
 
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {

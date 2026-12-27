@@ -1416,9 +1416,6 @@ impl<A: RowApplication> Inner<A> {
                 }
                 continue;
             }
-            if !kept && let Some(base) = self.checkpoint_record(id, true).await? {
-                self.drop_seal_bounds(id, base.position).await?;
-            }
             self.rebuilding_tip = true;
             self.tip_base = kept;
             let rebuilt = self.rebuild_or_queue(scope, Rebuilding::TipSwitch).await;

@@ -690,7 +690,7 @@ async fn trade(a: &Arc<Node>, b: &Arc<Node>) -> Result<(), Failure> {
 
 async fn loses_against(a: &Node, b: &Node) -> Result<bool, Failure> {
     let mut combined = a.replica.tip_graph(a.domain().scope).await?;
-    for statement in b.replica.tip_statements(None, 64).await? {
+    for statement in b.replica.tip_statements(None, 32).await? {
         statement.append(&mut combined);
     }
     let winning = combined.bookmark("main")?.ok_or("main")?;

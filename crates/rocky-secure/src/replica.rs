@@ -512,6 +512,8 @@ pub(super) struct Inner<A> {
     settled: std::sync::Mutex<Option<BTreeSet<Hash>>>,
     #[cfg(test)]
     pending_attempts: u64,
+    #[cfg(test)]
+    pub(crate) pending_headers_read: AtomicU64,
     ahead: BTreeMap<Hash, (PublicKey, u64)>,
     earlier_epoch: AtomicBool,
     owed_outcomes: Arc<replay::owed::OwedOutcomes>,
@@ -1259,6 +1261,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             settled: std::sync::Mutex::new(Some(BTreeSet::new())),
             #[cfg(test)]
             pending_attempts: 0,
+            #[cfg(test)]
+            pending_headers_read: AtomicU64::new(0),
             ahead: BTreeMap::new(),
             earlier_epoch: AtomicBool::new(false),
             owed_outcomes: Arc::new(replay::owed::OwedOutcomes::unknown_since_the_start()),

@@ -290,6 +290,8 @@ impl<A: RowApplication> Inner<A> {
         {
             let mut next = Some(PendingHead::stored(&record)?);
             while let Some(head) = next.take() {
+                #[cfg(test)]
+                self.pending_headers_read.fetch_add(1, Ordering::Relaxed);
                 if !self.left_out_by_the_followed_path(&head.header)? {
                     heads.push(head);
                     break;

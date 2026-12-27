@@ -652,7 +652,7 @@ pub(super) async fn lose_a_seal_race_in(schema: Schema) -> Result<LostSealRace, 
         &secrets_a,
         crate::enrollment::DEFAULT_TTL,
         identity.clone(),
-        &root_key,
+        &*root_key,
     )?;
     settings_a.save(&dir_a.join("rocky.sqlite")).await?;
     let vault_a = settings_a.vault(&secrets_a);

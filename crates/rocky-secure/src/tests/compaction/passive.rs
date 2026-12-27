@@ -1538,7 +1538,9 @@ async fn a_page_refused_until_approval_keeps_its_origin_for_the_next_attempt_of_
     tokio::join!(
         async {
             for _ in 0..2 {
-                let refused = client.bootstrap_scope(next, items, 248 * 1024).await;
+                let refused = client
+                    .bootstrap_scope(next, items, crate::network::MAX_PAGE_BYTES)
+                    .await;
                 assert!(
                     matches!(&refused, Err(error) if crate::network::refuses_candidate(error)),
                     "{refused:?}"
@@ -1546,7 +1548,7 @@ async fn a_page_refused_until_approval_keeps_its_origin_for_the_next_attempt_of_
             }
             assert!(next.approve_checkpoint(mixed.mixed).await.unwrap());
             let imported = client
-                .bootstrap_scope(next, items, 248 * 1024)
+                .bootstrap_scope(next, items, crate::network::MAX_PAGE_BYTES)
                 .await
                 .unwrap()
                 .unwrap();

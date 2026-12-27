@@ -746,6 +746,78 @@ async fn a_visible_suffix_cannot_acknowledge_an_absent_or_partly_held_prefix() {
 }
 
 #[tokio::test]
+async fn installing_the_current_key_retries_a_live_suffix_behind_an_excluded_pending_write() {
+    let (writer, winner) = (Skipped::WRITER, Skipped::WINNER);
+    let mut apart = Skipped::losing_line(false).await;
+    let first = apart.frames_of_an_item(writer).await;
+    let lost = apart.devices[writer].followed_tip().await;
+    apart
+        .lineage
+        .publish(&apart.devices[writer], SHARED)
+        .await
+        .unwrap();
+    apart.follow(writer, SHARED).await;
+    let reader = apart.a_new_device_joins_the_line_of(writer).await;
+    let items = apart.lineage.scope("items");
+    let current = || KeyMaterial::new(items, 2, [7; 32]);
+    let writes = &apart.devices[writer];
+    writes.install_key_epoch(current()).await.unwrap();
+    let later = identity_insert(
+        &session(writes).await,
+        "INSERT INTO items(key,title) VALUES('later','on the shared version')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap()
+    .frames;
+    let live = later[0].id().unwrap();
+    let excluded = first[0].id().unwrap();
+    assert_eq!(
+        later[0].operation_ref().unwrap().header.backlink,
+        Some(excluded)
+    );
+    let reads = &apart.devices[reader];
+    reads
+        .install_tip_schema(lost, apart.lineage.definition(LOST), b"checked".to_vec())
+        .await
+        .unwrap();
+    crate::tests::exchange_graphs(&apart.devices[winner], reads, apart.lineage.domain).await;
+    apart.follow(reader, SHARED).await;
+    reads.logout().await;
+    for frame in first.into_iter().chain(later) {
+        assert_eq!(
+            reads.receive(frame).await.unwrap(),
+            crate::ReceiveStatus::MissingKey
+        );
+    }
+    reads.install_key_epoch(current()).await.unwrap();
+    assert_eq!(
+        reads.receipt_status(excluded).await.unwrap(),
+        crate::ReceiveStatus::MissingKey
+    );
+    assert_eq!(
+        reads.receipt_status(live).await.unwrap(),
+        crate::ReceiveStatus::Applied
+    );
+    let visible = titles(reads).await;
+    assert_eq!(
+        visible,
+        [vec![text("later"), text("on the shared version")]]
+    );
+    reads
+        .install_key_epoch(KeyMaterial::new(items, 1, [40; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.receipt_status(excluded).await.unwrap(),
+        crate::ReceiveStatus::Held
+    );
+    assert_eq!(titles(reads).await, visible);
+}
+
+#[tokio::test]
 async fn a_forwarded_half_is_held_before_its_sibling_and_survives_rederive() {
     let apart = Skipped::losing_line(true).await;
     let skipped = Skipped::written_on_the_skipped_version(apart).await;

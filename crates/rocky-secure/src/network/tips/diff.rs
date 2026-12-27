@@ -1,44 +1,187 @@
 use super::*;
 
+const ADMISSION_LEVELS: u16 = 6;
+const ADMISSION_RANGES: usize = 64;
+const ADMISSION_IDS: usize = 4 * history::INVENTORY_PAGE;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::network) struct Summary {
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    digest: Commitment,
+    count: usize,
+}
+
+struct Range<'a> {
+    prefix: Commitment,
+    depth: u16,
+    ids: &'a [Commitment],
+}
+
+impl<'a> Range<'a> {
+    fn summary(&self) -> Result<Summary, Error> {
+        Ok(Summary {
+            digest: ids_digest(self.ids)?,
+            count: self.ids.len(),
+        })
+    }
+
+    fn children(&self) -> Result<Vec<Range<'a>>, Error> {
+        let mut children = Vec::with_capacity(16);
+        let depth = self.depth + 4;
+        for nibble in 0..16 {
+            let mut prefix = self.prefix;
+            prefix[usize::from(self.depth / 8)] |= nibble << (4 - self.depth % 8);
+            children.push(Range {
+                prefix,
+                depth,
+                ids: range_ids(self.ids, prefix, depth)?,
+            });
+        }
+        Ok(children)
+    }
+
+    fn validate(&self, remote: &[Commitment], summary: &Summary) -> Result<(), Error> {
+        if remote.len() != summary.count
+            || remote.windows(2).any(|p| p[0] >= p[1])
+            || remote
+                .iter()
+                .any(|id| !in_range(id, &self.prefix, self.depth))
+            || ids_digest(remote)? != summary.digest
+        {
+            return Err(denied("tip identifiers outside range"));
+        }
+        Ok(())
+    }
+}
+
 impl NativeSession {
+    async fn admission_difference(
+        &mut self,
+        initiator: bool,
+        snapshot: &GraphSnapshot,
+    ) -> Result<Option<history::Difference>, Error> {
+        let floor = self.remaining * 3 / 4;
+        let mut ranges = vec![Range {
+            prefix: [0; 32],
+            depth: 0,
+            ids: snapshot,
+        }];
+        let mut leaves = Vec::new();
+        let mut ids = 0;
+        for _ in 0..ADMISSION_LEVELS {
+            let budget = self.remaining.saturating_sub(floor);
+            if ranges.len() > ADMISSION_RANGES || ranges.len() * 512 > budget {
+                return Ok(None);
+            }
+            let summaries = ranges
+                .iter()
+                .map(Range::summary)
+                .collect::<Result<Vec<_>, _>>()?;
+            let TipMessage::Summaries(remote) = self
+                .swap_tips(initiator, TipMessage::Summaries(summaries.clone()))
+                .await?
+            else {
+                return Err(denied("expected tip range summaries"));
+            };
+            if remote.len() != ranges.len() {
+                return Err(denied("tip range summary count mismatch"));
+            }
+            let mut next = Vec::new();
+            for ((range, local), summary) in ranges.into_iter().zip(summaries).zip(remote) {
+                let count = local.count;
+                if local.digest == summary.digest {
+                    if count != summary.count {
+                        return Err(denied("tip range count mismatch"));
+                    }
+                    continue;
+                }
+                let larger = count.max(summary.count);
+                let gap = count.abs_diff(summary.count);
+                if gap > ADMISSION_IDS.min(budget / 128) {
+                    return Ok(None);
+                }
+                if larger <= PAGE || (gap > PAGE && larger <= history::INVENTORY_PAGE) {
+                    ids += larger;
+                    leaves.push((range, summary));
+                    if leaves.len() > ADMISSION_RANGES || ids > ADMISSION_IDS {
+                        return Ok(None);
+                    }
+                } else {
+                    if next.len() == ADMISSION_RANGES {
+                        return Ok(None);
+                    }
+                    next.extend(range.children()?);
+                }
+            }
+            if next.is_empty() {
+                if ids * 80 + leaves.len() * 512 > self.remaining.saturating_sub(floor) {
+                    return Ok(None);
+                }
+                return self.exchange_leaves(initiator, &leaves).await.map(Some);
+            }
+            ranges = next;
+        }
+        Ok(None)
+    }
+
+    async fn exchange_leaves(
+        &mut self,
+        initiator: bool,
+        leaves: &[(Range<'_>, Summary)],
+    ) -> Result<history::Difference, Error> {
+        let mut difference = history::Difference::default();
+        for sending in [initiator, !initiator] {
+            for (range, summary) in leaves {
+                let ids = range.ids;
+                if sending {
+                    self.send(TipMessage::Identifiers(ids.to_vec())).await?;
+                    continue;
+                }
+                let TipMessage::Identifiers(remote) = self.reply::<TipMessage>().await? else {
+                    return Err(denied("unexpected tip identifiers"));
+                };
+                range.validate(&remote, summary)?;
+                difference.wanted.extend(
+                    remote
+                        .iter()
+                        .filter(|id| ids.binary_search(id).is_err())
+                        .copied(),
+                );
+                difference.sending.extend(
+                    ids.iter()
+                        .filter(|id| remote.binary_search(id).is_err())
+                        .copied(),
+                );
+            }
+        }
+        Ok(difference)
+    }
+
     pub(in crate::network) async fn reconcile_graph<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         handshake: Option<bool>,
         snapshot: &GraphSnapshot,
     ) -> Result<(), Error> {
-        let mut learned = Vec::new();
-        let mut difference = history::Difference::default();
-        let mut pushed = false;
-        let discovery_floor = self.remaining * 3 / 4;
         replica
             .tip_graph_allowed(&self.presented, &self.credentials)
             .await?;
+        if let Some(initiator) = handshake {
+            let difference = self.admission_difference(initiator, snapshot).await?;
+            return self
+                .exchange_history(replica, initiator, snapshot, difference)
+                .await;
+        }
+        let mut learned = Vec::new();
+        let mut pushed = false;
         let mut ranges = vec![([0; 32], 0u16, snapshot.as_ref())];
         while let Some((prefix, depth, ids)) = ranges.pop() {
             let digest = ids_digest(ids)?;
-            let response = match handshake {
-                Some(initiator) => {
-                    self.swap_tips(
-                        initiator,
-                        TipMessage::Summary {
-                            digest,
-                            count: ids.len(),
-                            ordered: false,
-                        },
-                    )
-                    .await?
-                }
-                None => {
-                    self.send(TipMessage::Range { prefix, depth }).await?;
-                    self.reply::<TipMessage>().await?
-                }
-            };
+            self.send(TipMessage::Range { prefix, depth }).await?;
             let TipMessage::Summary {
                 digest: theirs,
                 count,
-                ordered: peer_ordered,
-            } = response
+            } = self.reply::<TipMessage>().await?
             else {
                 return Err(denied("unexpected tip range digest"));
             };
@@ -47,16 +190,6 @@ impl NativeSession {
                     return Err(denied("tip range count mismatch"));
                 }
                 continue;
-            }
-            if let Some(initiator) = handshake
-                && (peer_ordered
-                    || self.remaining < discovery_floor
-                    || ids.len().abs_diff(count)
-                        > (self.remaining / 128).min(history::INVENTORY_PAGE))
-            {
-                return self
-                    .exchange_history(replica, initiator, snapshot, None)
-                    .await;
             }
             if ids.len().max(count) > PAGE {
                 if depth >= 256 {
@@ -69,37 +202,23 @@ impl NativeSession {
                 ranges.push((prefix, depth + 1, &ids[..split]));
                 continue;
             }
-            let response = match handshake {
-                Some(initiator) => {
-                    self.swap_tips(initiator, TipMessage::Identifiers(ids.to_vec()))
-                        .await?
-                }
-                None => {
-                    self.send(TipMessage::Ids { prefix, depth }).await?;
-                    self.reply::<TipMessage>().await?
-                }
-            };
-            let TipMessage::Identifiers(remote) = response else {
+            self.send(TipMessage::Ids { prefix, depth }).await?;
+            let TipMessage::Identifiers(remote) = self.reply::<TipMessage>().await? else {
                 return Err(denied("unexpected tip identifiers"));
             };
-            if remote.len() != count
-                || remote.windows(2).any(|p| p[0] >= p[1])
-                || remote.iter().any(|id| !in_range(id, &prefix, depth))
-                || ids_digest(&remote)? != theirs
-            {
-                return Err(denied("tip identifiers outside range"));
-            }
+            Range { prefix, depth, ids }.validate(
+                &remote,
+                &Summary {
+                    digest: theirs,
+                    count,
+                },
+            )?;
             let wanted: Vec<_> = remote
                 .iter()
                 .filter(|id| !ids.contains(id))
                 .copied()
                 .collect();
             let outgoing = ids.iter().filter(|id| !remote.contains(id)).copied();
-            if handshake.is_some() {
-                difference.wanted.extend(wanted);
-                difference.sending.extend(outgoing);
-                continue;
-            }
             let outgoing = replica
                 .listed_tip_statements(&outgoing.collect::<Vec<_>>())
                 .await?;
@@ -144,11 +263,6 @@ impl NativeSession {
                     return Err(denied("unexpected tip acknowledgment"));
                 }
             }
-        }
-        if let Some(initiator) = handshake {
-            return self
-                .exchange_history(replica, initiator, snapshot, Some(difference))
-                .await;
         }
         if pushed {
             self.send(TipMessage::Push {

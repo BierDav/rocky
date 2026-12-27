@@ -28,8 +28,8 @@ pub(super) enum TipMessage {
         #[serde(with = "rocky_core::byte_arrays::one")]
         digest: Commitment,
         count: usize,
-        ordered: bool,
     },
+    Summaries(Vec<diff::Summary>),
     HistoryCount(usize),
     Ids {
         #[serde(with = "rocky_core::byte_arrays::one")]
@@ -112,7 +112,6 @@ impl NativeSession {
                 self.send(TipMessage::Summary {
                     digest: ids_digest(ids)?,
                     count: ids.len(),
-                    ordered: false,
                 })
                 .await
             }

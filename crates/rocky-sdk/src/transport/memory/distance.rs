@@ -10,6 +10,8 @@ use tokio::{
 
 const CHUNK: usize = 64 * 1024;
 
+pub(super) type Flights = Arc<Mutex<(bool, usize)>>;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Traffic {
     pub(crate) bytes: [usize; 2],
@@ -72,7 +74,12 @@ impl Path {
         queue.traffic.last_arrival = Some(Instant::now());
     }
 
-    pub(super) fn across(&self, near: DuplexStream, dialer: &str) -> DuplexStream {
+    pub(super) fn across(
+        &self,
+        near: DuplexStream,
+        dialer: &str,
+        flights: Flights,
+    ) -> DuplexStream {
         let (carried, far) = tokio::io::duplex(CHUNK);
         let direction = usize::from(dialer != self.origin);
         let path = self.clone();
@@ -80,8 +87,8 @@ impl Path {
             let (from_near, to_near) = tokio::io::split(near);
             let (from_far, to_far) = tokio::io::split(carried);
             tokio::join!(
-                path.travel(from_near, to_far, direction),
-                path.travel(from_far, to_near, 1 - direction)
+                path.travel(from_near, to_far, direction, (&flights, true)),
+                path.travel(from_far, to_near, 1 - direction, (&flights, false))
             );
         });
         far
@@ -92,12 +99,20 @@ impl Path {
         mut from: impl AsyncRead + Unpin,
         mut to: impl AsyncWrite + Unpin,
         direction: usize,
+        (flights, forward): (&Flights, bool),
     ) {
         let (depart, mut under_way) = mpsc::unbounded_channel();
         let departures = async move {
             let mut chunk = vec![0; CHUNK];
             loop {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
+                if read != 0 {
+                    let mut last = flights.lock().unwrap();
+                    if last.1 == 0 || last.0 != forward {
+                        last.0 = forward;
+                        last.1 += 1;
+                    }
+                }
                 let bytes = chunk[..read].to_vec();
                 let (arrives, hops) = self.depart(direction, read);
                 if depart.send((arrives, hops, bytes)).is_err() || read == 0 {

@@ -896,7 +896,7 @@ async fn offline_replica_learns_it_is_behind_and_rebootstraps_with_its_local_edi
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn an_imported_base_is_served_onward_but_never_back_to_its_signer() {
+async fn a_signer_is_offered_its_own_base_but_keeps_the_one_it_has() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
@@ -923,12 +923,15 @@ async fn an_imported_base_is_served_onward_but_never_back_to_its_signer() {
     b.stage_checkpoint_page(page).await.unwrap();
     b.finish_rebootstrap(f.public).await.unwrap();
     introduce(&b, &a, &a_key, &a_credentials).await;
+    let offered = b
+        .checkpoint_offer(a_key.public_key(), &a_credentials, f.public)
+        .await
+        .unwrap()
+        .expect("a signer that lost its base can only be repaired with an older one");
+    assert_eq!(offered.id().unwrap(), original.id().unwrap());
     assert!(
-        b.checkpoint_offer(a_key.public_key(), &a_credentials, f.public)
-            .await
-            .unwrap()
-            .is_none(),
-        "a base's signer is not offered its own signature back"
+        !a.takes_offer(&offered).await.unwrap(),
+        "a device whose base stands doesn't import its own signature"
     );
     let c_key = PrivateKey::new();
     let reader_grants = f

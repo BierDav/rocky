@@ -515,12 +515,10 @@ impl<A: RowApplication> Inner<A> {
             .get(index + 1)
             .map_or(self.workspace.tip, |next| next.statement.tip);
         let graph = self.graph_for(scope)?;
-        for opening in graph.openings() {
-            if opening.tip().map_err(credential)? == next {
-                return Ok(Self::migrates(graph, seal, opening)?.then_some(next));
-            }
-        }
-        Ok(None)
+        let Some(opening) = graph.opening(next).map_err(credential)? else {
+            return Ok(None);
+        };
+        Ok(Self::migrates(graph, seal, opening)?.then_some(next))
     }
     fn refresh_visible(
         &self,

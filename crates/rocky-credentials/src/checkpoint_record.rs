@@ -40,6 +40,10 @@ crate::tips::signed_statement!(
 );
 
 impl SignedCheckpointRecord {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        self.check(publisher, graph, None)
+    }
+
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
         graph.seal_by_id(self.statement.seal)?;
         Ok(())

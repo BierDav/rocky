@@ -732,6 +732,7 @@ impl Indexed for SignedSeal {
                 slot.insert(position);
                 if places.openings.contains_key(&tip) {
                     places.schemas.clear();
+                    places.frontiers = frontier::Frontiers::default();
                 }
             }
         }
@@ -959,6 +960,7 @@ impl TipGraph {
             };
         }
         lists!(seals, openings, moves, checkpoints);
+        index.frontiers.for_genesis(self.genesis_schema);
         Ok(index)
     }
     #[expect(

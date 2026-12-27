@@ -1,23 +1,6 @@
 use super::*;
 use rocky_core::WriterId;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct CheckedAdvances {
-    genesis: Commitment,
-    seals: usize,
-    openings: usize,
-}
-
-impl CheckedAdvances {
-    pub(super) fn version(graph: &TipGraph) -> Self {
-        Self {
-            genesis: graph.genesis_schema,
-            seals: graph.seals.len(),
-            openings: graph.openings.len(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Branch {
     first: usize,
@@ -57,14 +40,8 @@ struct Path {
 }
 
 impl Path {
-    fn advance(&mut self, seal: &SignedSeal, depth: usize) -> bool {
-        #[cfg(test)]
-        tests::history_cost::STEPS.update(|n| n + 1);
-        #[cfg(any(test, feature = "test-support"))]
-        crate::testing::count_history(|work| work.frontier_folds += 1);
-        for &AuthorMark { author, sequence } in &seal.statement.advances {
-            #[cfg(test)]
-            tests::history_cost::UPDATES.update(|n| n + 1);
+    fn advance(&mut self, marks: &[AuthorMark], depth: usize) -> bool {
+        for &AuthorMark { author, sequence } in marks {
             let previous = self.writers.insert(author, Latest { sequence, depth });
             if previous.is_some_and(|prior| prior.sequence > sequence) {
                 return false;
@@ -100,7 +77,9 @@ pub(super) fn check(
     seals: &[SignedSeal],
     order: &[usize],
     parents: Vec<usize>,
-) -> Option<CheckedPath> {
+    bases: &[usize],
+    inherit: impl Fn(usize) -> Result<frontier::SealedAuthors, Error>,
+) -> Result<Option<CheckedPath>, Error> {
     let root = seals.len();
     let mut tree = vec![
         Branch {
@@ -109,13 +88,17 @@ pub(super) fn check(
             sibling: root,
             size: 1
         };
-        root + 1
+        root + 1 + bases.len()
     ];
     for &child in order.iter().rev() {
         Branch::attach(&mut tree, parents[child], child, root);
     }
+    for base in root + 1..tree.len() {
+        Branch::attach(&mut tree, root, base, root);
+    }
     #[cfg(test)]
-    let parent_bytes = parents.capacity() * std::mem::size_of::<usize>();
+    let parent_bytes =
+        parents.capacity() * std::mem::size_of::<usize>() + std::mem::size_of_val(bases);
     drop(parents);
     let mut path = Path::default();
     let mut forks = Vec::new();
@@ -128,19 +111,40 @@ pub(super) fn check(
         if branch.sibling != root {
             forks.push((branch.sibling, path.undo.len()));
         }
-        if !path.advance(&seals[current], forks.len()) {
-            return None;
+        let base;
+        let (marks, discarded) = if let Some(seal) = seals.get(current) {
+            #[cfg(test)]
+            {
+                tests::history_cost::STEPS.update(|n| n + 1);
+                tests::history_cost::UPDATES.update(|n| n + seal.statement.advances.len());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            crate::testing::count_history(|work| work.frontier_folds += 1);
+            visited += 1;
+            if forks.is_empty() {
+                last = Some(current);
+            }
+            (
+                seal.statement.advances.as_slice(),
+                seal.statement.abandoned.as_slice(),
+            )
+        } else {
+            base = inherit(bases[current - root - 1])?;
+            #[cfg(test)]
+            tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
+            (base.marks.as_ref(), base.abandoned.as_ref())
+        };
+        if !path.advance(marks, forks.len()) {
+            return Ok(None);
         }
         if forks.is_empty() {
-            last = Some(current);
-            for mark in &seals[current].statement.abandoned {
+            for mark in discarded {
                 let prior = abandoned.entry(mark.author).or_default();
                 *prior = (*prior).max(mark.sequence);
             }
         }
         #[cfg(test)]
         tests::history_cost::depth(forks.len());
-        visited += 1;
         current = branch.first;
         if current == root
             && let Some((sibling, checkpoint)) = forks.pop()
@@ -160,10 +164,10 @@ pub(super) fn check(
         );
     }
     if visited != seals.len() {
-        return None;
+        return Ok(None);
     }
-    Some(CheckedPath {
-        last: last?,
+    Ok(last.map(|last| CheckedPath {
+        last,
         marks: path
             .writers
             .into_iter()
@@ -173,5 +177,5 @@ pub(super) fn check(
             })
             .collect(),
         abandoned,
-    })
+    }))
 }

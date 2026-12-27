@@ -272,11 +272,13 @@ mod tests {
             domain: rocky_core::DomainId([3; 16]),
         };
         let tip = TipId([4; 32]);
+        let graph = TipGraph::new(scope, [5; 32]);
         let graphs = BTreeMap::new();
         let mut context = RefreshGraphContext::new(&graphs, tip);
         context.paths.insert(
             (scope, tip, tip),
             FramePath {
+                graph: &graph,
                 walk: Walk {
                     bounds: vec![Arc::from([rocky_credentials::AuthorMark {
                         author: WriterId::from_bytes([1; 32]),

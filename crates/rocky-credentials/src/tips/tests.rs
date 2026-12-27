@@ -1025,10 +1025,10 @@ impl CoveredLine {
             };
             let mut advances = vec![mark(1, 2 * at)];
             if at.is_multiple_of(3) {
-                advances.push(mark(2, at));
+                advances.push(mark(2, 5 * at));
             }
             let abandoned = match at % 7 {
-                5 => vec![mark(1, 2 * at - 1)],
+                5 => vec![mark(1, 2 * at - 1), mark(2, 5 * at - 12)],
                 _ => Vec::new(),
             };
             let tip = self.tips[self.tips.len() - 1];
@@ -1041,19 +1041,25 @@ impl CoveredLine {
             let seals = (self.tips[anchor], self.tips[target]);
             for author in [1, 2, 3] {
                 let author = rocky_core::WriterId::from_bytes([author; 32]);
+                let walked = |sequence| {
+                    first_seal_by_walking(&self.graph, seals.1, seals.0, (author, sequence))
+                };
                 for sequence in 0..=2 * self.tips.len() as u64 {
+                    let decision = self
+                        .graph
+                        .first_seal_decision(seals, author, sequence)
+                        .unwrap();
                     assert_eq!(
-                        self.graph
-                            .first_covering_seal_keeps(seals, author, sequence)
-                            .unwrap(),
-                        first_seal_by_walking(
-                            &self.graph,
-                            self.tips[target],
-                            self.tips[anchor],
-                            (author, sequence)
-                        ),
+                        decision.map(|decision| decision.kept),
+                        walked(sequence),
                         "seals {anchor}..{target}, sequence {sequence}"
                     );
+                    if let Some(decision) = decision {
+                        assert!(decision.through >= sequence);
+                        for same in sequence..=decision.through {
+                            assert_eq!(walked(same), Some(decision.kept));
+                        }
+                    }
                 }
             }
         }
@@ -1071,7 +1077,7 @@ fn the_first_covering_seal_is_the_one_a_walk_finds_also_after_a_lost_race() {
         line.tips[10],
         vec![crate::AuthorMark {
             author: rocky_core::WriterId::from_bytes([2; 32]),
-            sequence: 11,
+            sequence: 47,
         }],
         Vec::new(),
     );
@@ -1080,7 +1086,7 @@ fn the_first_covering_seal_is_the_one_a_walk_finds_also_after_a_lost_race() {
     line.check(11);
     assert!(
         line.graph
-            .first_covering_seal_keeps(
+            .first_seal_decision(
                 (losing[0], rival),
                 rocky_core::WriterId::from_bytes([1; 32]),
                 1
@@ -1101,7 +1107,7 @@ fn a_new_seal_adds_one_step_to_the_coverage_of_a_long_path() {
     let ask = |line: &CoveredLine, target: TipId| {
         let author = rocky_core::WriterId::from_bytes([1; 32]);
         line.graph
-            .first_covering_seal_keeps((line.tips[0], target), author, 1)
+            .first_seal_decision((line.tips[0], target), author, 1)
             .unwrap()
     };
     let mut line = CoveredLine::new();

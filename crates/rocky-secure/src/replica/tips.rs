@@ -2567,6 +2567,14 @@ impl TargetFramePath<'_> {
     pub(super) fn passes_its_source(&self) -> bool {
         self.end != PathEnd::Hidden || self.settled.is_some()
     }
+    pub(super) fn open_to_a_later_seal(&self, author: WriterId) -> Option<u64> {
+        let bounds = match self.end {
+            PathEnd::Hidden => self.settled?,
+            PathEnd::Visible | PathEnd::Cyclic => self.bounds,
+        };
+        let earlier_closes = bounds.get(1..).unwrap_or_default();
+        reach_of(earlier_closes, author)
+    }
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
         Ok(self
             .admitted_through(author, (sequence, sequence))?

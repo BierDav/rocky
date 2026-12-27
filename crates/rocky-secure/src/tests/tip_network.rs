@@ -1080,7 +1080,7 @@ async fn history_cost_chunked_handshake_folds_only_the_received_seals() {
         received.unwrap();
         assert_eq!(ids(&a).await, ids(&b).await);
         assert_eq!(work.seal_checks, 2 * added as usize);
-        assert_eq!(work.graph_copies, added as usize / 50);
+        assert_eq!(work.graph_copies, 1);
         folds.push(work.frontier_folds);
     }
     assert_eq!(folds, [200, 400]);

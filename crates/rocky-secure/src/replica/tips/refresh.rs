@@ -127,28 +127,41 @@ impl<'a> RefreshGraphContext<'a> {
         author: WriterId,
         sequence: u64,
     ) -> Result<bool, Error> {
+        self.on_path::<A, _>(scope, source, |path| path.admits(author, sequence))
+    }
+    pub(super) fn settled<A: RowApplication>(
+        &mut self,
+        scope: Scope,
+        source: TipId,
+        author: WriterId,
+        sequence: u64,
+    ) -> Result<bool, Error> {
+        self.on_path::<A, _>(scope, source, |path| Ok(path.settles(author, sequence)))
+    }
+    fn on_path<A: RowApplication, R>(
+        &mut self,
+        scope: Scope,
+        source: TipId,
+        read: impl FnOnce(&FramePath) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let key = (scope, source, self.target);
         if let Some(path) = self.paths.get(&key) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            return path.admits(author, sequence);
+            return read(path);
         }
         #[cfg(test)]
         {
             self.misses += 1;
         }
         let path = Inner::<A>::frame_path(self.graph(scope)?, source, self.target)?;
-        let result = path.admits(author, sequence);
+        let result = read(&path);
         let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath)>()
             + 48
-            + path.bounds.capacity() * std::mem::size_of::<SealFrontier>()
-            + path
-                .bounds
-                .iter()
-                .map(|bound| std::mem::size_of_val(bound.as_ref()))
-                .sum::<usize>();
+            + frontier_bytes(&path.bounds)
+            + path.settled.as_ref().map_or(0, SettledWrites::size);
         if self.retain(bytes) {
             self.paths.insert(key, path);
         }
@@ -269,6 +282,7 @@ mod tests {
                     sequence: 5,
                 }])],
                 end: PathEnd::Cyclic,
+                settled: None,
             },
         );
         assert!(

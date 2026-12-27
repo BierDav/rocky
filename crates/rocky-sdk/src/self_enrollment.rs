@@ -258,7 +258,7 @@ impl Settings {
             .revocations
             .ends_node_of(identity, node.public_key(), false)
         {
-            rocky_platform::fs::remove_file(Intent::path(path))?;
+            Intent::finish(path)?;
             vault.forget(["node", "transport"].into_iter().map(String::from))?;
             return Err("the previous membership link is void; retry to link a fresh node".into());
         }
@@ -271,6 +271,7 @@ impl Settings {
         );
         settings.generation = bundle.record.generation;
         let source = crate::tip_schemas::PageSource {
+            path,
             transport,
             addresses: &addresses,
             database: record.database.scope,
@@ -348,7 +349,7 @@ impl Settings {
                 .revocations
                 .ends_node_of(identity, node.public_key(), false)
         {
-            rocky_platform::fs::remove_file(Intent::path(path))?;
+            Intent::finish(path)?;
             vault.forget(settings.roles())?;
             return Err("the membership link is void; retry to link a fresh node".into());
         }

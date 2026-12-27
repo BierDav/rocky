@@ -2,6 +2,9 @@ use crate::{Failure, domain::Domain, enrollment::Settings, schema::Schema};
 use rocky_core::{Commitment, TipId};
 use serde::{Deserialize, Serialize};
 
+mod download;
+pub(crate) use download::discard_download;
+
 const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -144,44 +147,6 @@ impl Inventory {
     pub(crate) fn digest(ids: &[Commitment]) -> Commitment {
         rocky_core::commitment("rocky.enrollment-tip-ids.v1", ids.as_flattened())
     }
-
-    async fn fetch(self, source: &PageSource<'_>) -> Result<Vec<Commitment>, Failure> {
-        let mut ids = Vec::new();
-        let count = usize::try_from(self.count)?;
-        while ids.len() < count {
-            let request = rocky_credentials::TipInventoryRequest::sign(
-                source.database,
-                self.digest,
-                ids.len() as u64,
-                source.node,
-            )?;
-            let reply = crate::enrollment::exchange(
-                source.transport,
-                source.addresses,
-                source.database,
-                &crate::peer::PeerRequest::TipInventory(Box::new(request)),
-            )
-            .await?;
-            let crate::peer::PeerReply::TipInventory(page) = reply else {
-                return Err("tip inventory reply kind".into());
-            };
-            let expected = (count - ids.len()).min(rocky_credentials::TIP_INVENTORY_PAGE);
-            if page.items().len() != expected {
-                return Err("incomplete tip inventory page".into());
-            }
-            for item in page.items() {
-                let id = item.into_array();
-                if ids.last().is_some_and(|last| *last >= id) {
-                    return Err("unordered tip inventory".into());
-                }
-                ids.push(id);
-            }
-        }
-        if Self::digest(&ids) != self.digest {
-            return Err("tip inventory differs from the enrollment".into());
-        }
-        Ok(ids)
-    }
 }
 
 pub(crate) fn enrollment_bytes<T: Serialize>(
@@ -242,6 +207,7 @@ fn statement_free(graph: &rocky_credentials::TipGraph) -> bool {
 }
 
 pub(crate) struct PageSource<'a> {
+    pub path: &'a std::path::Path,
     pub transport: &'a dyn crate::transport::Transport,
     pub addresses: &'a [String],
     pub database: rocky_core::Scope,
@@ -260,40 +226,10 @@ impl Bootstrap {
         if !statement_free(&self.graph) {
             return Err("a bootstrap that lists its tip statements carries none inline".into());
         }
-        let listed = listed.fetch(source).await?;
-        for ids in listed.chunks(rocky_credentials::TIP_STATEMENT_PAGE) {
-            let request =
-                rocky_credentials::TipStatementsRequest::sign(source.database, ids, source.node)?;
-            let reply = crate::enrollment::exchange(
-                source.transport,
-                source.addresses,
-                source.database,
-                &crate::peer::PeerRequest::TipStatements(Box::new(request)),
-            )
-            .await?;
-            let crate::peer::PeerReply::TipStatements(page) = reply else {
-                return Err("tip statement reply kind".into());
-            };
-            let mut wanted: std::collections::BTreeSet<Commitment> = ids.iter().copied().collect();
-            for bytes in page.items() {
-                let statement: rocky_secure::TipStatement = rocky_credentials::decode_bounded(
-                    bytes,
-                    rocky_credentials::MAX_PEER_RPC_MESSAGE,
-                )?;
-                if !wanted.remove(&statement.id()?) {
-                    return Err(
-                        "a tip statement page carries a statement it was not asked for".into(),
-                    );
-                }
-                if statement.scope() != self.graph.scope {
-                    return Err("a listed tip statement names another domain".into());
-                }
-                statement.append(&mut self.graph);
-            }
-            if !wanted.is_empty() {
-                return Err("the answering node withheld listed tip statements".into());
-            }
+        if self.graph.scope != source.database {
+            return Err("tip inventory belongs to another database".into());
         }
+        download::resume(source, listed, &mut self.graph).await?;
         Ok(self)
     }
     pub fn verify(&self, settings: &Settings) -> Result<(), Failure> {

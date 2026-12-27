@@ -1,4 +1,5 @@
 mod admission_latency;
+mod grant_progress;
 
 use super::*;
 use crate::{
@@ -439,6 +440,7 @@ impl Gate {
 }
 
 struct Intercepted {
+    observed: Option<Arc<grant_progress::Meter>>,
     inner: Arc<dyn rocky_core::net::Transport>,
     pages: Option<PageTamper>,
     before_link_enroll: Option<Arc<Gate>>,
@@ -479,7 +481,22 @@ impl rocky_core::net::Transport for Intercepted {
             {
                 gate.pass().await;
             }
-            let reply = self.inner.request(addresses, scope, request).await?;
+            let observed = match (&asked, &self.observed) {
+                (Ok(PeerRequest::TipStatements(request)), Some(observed)) => {
+                    observed.page(scope, request)?;
+                    Some(observed)
+                }
+                (Ok(PeerRequest::TipInventory(request)), Some(observed)) => {
+                    observed.inventory(request.offset)?;
+                    None
+                }
+                _ => None,
+            };
+            let reply = self.inner.request(addresses, scope, request).await;
+            if let Some(observed) = observed {
+                observed.returned();
+            }
+            let reply = reply?;
             let limit = crate::tip_schemas::enrollment_limit(scope);
             if reply.len() > limit {
                 return Err(format!("peer reply has {} bytes, limit {limit}", reply.len()).into());
@@ -527,6 +544,7 @@ impl Joiner {
     ) -> Result<Self, Failure> {
         let started = hub.connector("linked").start(false, [0; 32]).await?;
         let intercepted: Arc<dyn rocky_core::net::Transport> = Arc::new(Intercepted {
+            observed: None,
             inner: started.transport.clone(),
             pages,
             before_link_enroll,

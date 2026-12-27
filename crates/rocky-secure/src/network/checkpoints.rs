@@ -220,7 +220,7 @@ impl NativeSession {
     ) -> Result<Option<RebootstrapReport>, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         let signed = self
-            .checkpoint_offer(scope)
+            .checkpoint_offer(replica, scope)
             .await?
             .ok_or_else(|| denied("the peer offers no checkpoint"))?;
         self.import_within(replica, signed, quota, true).await
@@ -321,7 +321,7 @@ impl NativeSession {
 
         if !need.listed.is_empty()
             && shared
-            && let Some(signed) = self.checkpoint_offer(scope).await?
+            && let Some(signed) = self.checkpoint_offer(replica, scope).await?
             && (!empty_only || signed.statement.no_frames())
             && need.listed.contains(&signed.id()?)
             && replica.quarantine_replacement_allowed(&signed).await?
@@ -365,7 +365,7 @@ impl NativeSession {
     ) -> Result<bool, Error> {
         let signed = match at_seal {
             Some(signed) => signed,
-            None => match self.checkpoint_offer(scope).await? {
+            None => match self.checkpoint_offer(replica, scope).await? {
                 Some(signed) => signed,
                 None => return Ok(true),
             },
@@ -404,7 +404,7 @@ impl NativeSession {
         if listed.is_empty() || !self.try_scoped_holding(replica, &[scope], false).await? {
             return Ok(true);
         }
-        let Some(signed) = self.checkpoint_offer(scope).await? else {
+        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(true);
         };
         let replacement = self.replace_with_offered(replica, signed, &listed).await?;
@@ -444,7 +444,7 @@ impl NativeSession {
             .flat_map(|node| node.items)
             .collect();
         let scopes: Vec<_> = outdated.iter().map(|table| table.scope).collect();
-        let offers = self.checkpoint_offers_in_batches(&scopes).await?;
+        let offers = self.checkpoint_offers_in_batches(replica, &scopes).await?;
         let mut installed = Vec::new();
         for (table, offer) in outdated.iter().zip(offers) {
             let Ok(Some(signed)) = offer else {
@@ -526,7 +526,7 @@ impl NativeSession {
     ) -> Result<Vec<Result<Option<(Commitment, u64)>, Error>>, Error> {
         self.ensure_holding(replica, scopes).await?;
         let mut offered = Vec::with_capacity(scopes.len());
-        for signed in self.checkpoint_offers_in_batches(scopes).await? {
+        for signed in self.checkpoint_offers_in_batches(replica, scopes).await? {
             offered.push(match signed {
                 Ok(Some(signed))
                     if signed.statement.seal.is_some()
@@ -542,8 +542,9 @@ impl NativeSession {
         }
         Ok(offered)
     }
-    async fn checkpoint_offers_in_batches(
+    async fn checkpoint_offers_in_batches<A: RowApplication>(
         &mut self,
+        replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
     ) -> Result<Vec<Result<Option<Box<SignedCheckpoint>>, Error>>, Error> {
         let mut remaining = scopes;
@@ -566,19 +567,30 @@ impl NativeSession {
                 }
                 Err(error) => return Err(error),
             };
-            offers.extend(replies);
+            for reply in replies {
+                offers.push(match reply {
+                    Ok(Some(signed)) if !replica.takes_offer(&signed).await? => Ok(None),
+                    reply => reply,
+                });
+            }
             remaining = rest;
         }
         Ok(offers)
     }
-    async fn checkpoint_offer(
+    async fn checkpoint_offer<A: RowApplication>(
         &mut self,
+        replica: &EncryptedReplica<A>,
         scope: ResourceScope,
     ) -> Result<Option<Box<SignedCheckpoint>>, Error> {
-        self.checkpoint_offers(&[scope])
+        let offered = self
+            .checkpoint_offers(&[scope])
             .await?
             .pop()
-            .ok_or_else(|| denied("unexpected checkpoint offer response"))?
+            .ok_or_else(|| denied("unexpected checkpoint offer response"))??;
+        Ok(match offered {
+            Some(signed) if replica.takes_offer(&signed).await? => Some(signed),
+            _ => None,
+        })
     }
     pub(super) async fn checkpoint_offers(
         &mut self,
@@ -914,7 +926,7 @@ impl NativeSession {
             }));
         }
         self.ensure_holding(replica, &[scope]).await?;
-        let Some(signed) = self.checkpoint_offer(scope).await? else {
+        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(None);
         };
         if let Some(advice) = advice

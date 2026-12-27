@@ -172,6 +172,7 @@ impl<A: RowApplication> Inner<A> {
         let alignment = need.as_ref().and_then(|need| need.alignment);
         if signed.signer() == self.config.node.public_key()
             && (alignment.is_none() || alignment != signed.statement.seal)
+            && !self.lost_its_base(signed.statement.scope).await?
         {
             return Ok(InstallGate::NoLongerRepairs);
         }

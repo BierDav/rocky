@@ -135,6 +135,15 @@ impl<A: RowApplication> Inner<A> {
             }
         })
     }
+    pub(in crate::replica) async fn lost_its_base(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        match self.find_scope_id(scope).await? {
+            Some(id) => self.base_off_path(scope, id).await,
+            None => Ok(false),
+        }
+    }
     pub(in crate::replica) async fn require_scope_readable(
         &self,
         scope: ResourceScope,

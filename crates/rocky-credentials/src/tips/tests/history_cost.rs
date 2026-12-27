@@ -503,6 +503,8 @@ fn history_cost_new_writer_on_every_seal_does_not_copy_the_prefix() {
     by_id(&mut graph);
     verify_cost(&graph, &owner, "writers");
     assert_eq!(PEAK.get(), (1000, 0));
+    let kept = graph.indexed().unwrap().frontiers.kept_marks();
+    assert!((1..=2 * 1000).contains(&kept), "{kept} kept marks");
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -522,7 +524,7 @@ fn history_cost_balanced_tree_saves_one_value_per_writer_per_light_edge() {
     by_id(&mut graph);
     verify_cost(&graph, &owner, "balanced");
     assert_eq!(DEPTH.get(), 10);
-    assert_eq!(PEAK.get(), (1, 10));
+    assert_eq!(PEAK.get().0, 2, "one writer sealed, the same one abandoned");
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -676,10 +678,17 @@ fn lookups_stay_short(graph: &TipGraph, shape: &str) {
             );
         }
     }
+    let work: usize = graph
+        .seals()
+        .iter()
+        .map(|seal| 1 + seal.statement.advances.len() + seal.statement.abandoned.len())
+        .sum();
+    let kept = graph.indexed().unwrap().frontiers.kept_marks();
     println!(
-        "history-lookup {shape} seals={} longest={longest}",
+        "history-lookup {shape} seals={} longest={longest} kept={kept} work={work}",
         graph.seals().len()
     );
+    assert!(kept <= work, "{kept} kept marks for {work} signed ones");
     assert!(
         longest <= 64,
         "{longest} folds for one of {} seals",

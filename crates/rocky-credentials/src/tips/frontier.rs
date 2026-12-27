@@ -5,6 +5,16 @@ use std::sync::Arc;
 pub(super) struct SealedAuthors {
     pub(super) marks: Arc<[AuthorMark]>,
     pub(super) abandoned: Arc<[AuthorMark]>,
+    pub(super) unkept_work: usize,
+}
+
+pub(super) fn work_of(seal: &SignedSeal) -> usize {
+    1 + seal.statement.advances.len() + seal.statement.abandoned.len()
+}
+
+pub(super) fn outweighs_keeping(unkept_work: usize, marks: usize) -> bool {
+    const SHORT_WALK: usize = 64;
+    unkept_work >= marks.max(SHORT_WALK)
 }
 
 #[derive(Clone, Default)]
@@ -12,12 +22,14 @@ pub(super) struct Frontiers {
     genesis: Commitment,
     checked: usize,
     recent: std::collections::VecDeque<(Commitment, SealedAuthors)>,
+    kept: BTreeMap<Commitment, SealedAuthors>,
 }
 
 impl Frontiers {
     pub(super) fn for_genesis(&mut self, genesis: Commitment) {
         if self.genesis != genesis {
             self.recent.clear();
+            self.kept.clear();
             self.checked = 0;
             self.genesis = genesis;
         }
@@ -28,6 +40,15 @@ impl Frontiers {
             .iter()
             .find(|(key, _)| *key == id)
             .map(|(_, authors)| authors)
+            .or_else(|| self.kept.get(&id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_marks(&self) -> usize {
+        self.kept
+            .values()
+            .map(|authors| authors.marks.len() + authors.abandoned.len())
+            .sum()
     }
 
     fn remember(&mut self, id: Commitment, authors: SealedAuthors) {
@@ -100,13 +121,16 @@ impl TipGraph {
                 self.indexed_authors(index, &self.seals[parent])
             })?
         {
-            index.frontiers.remember(
-                seals[path.last].id()?,
-                SealedAuthors {
-                    marks: path.marks,
-                    abandoned: into_marks(path.abandoned),
-                },
-            );
+            for (node, authors) in path.kept {
+                let seal = match seals.get(node) {
+                    Some(seal) => seal,
+                    None => &self.seals[bases[node - seals.len() - 1]],
+                };
+                index.frontiers.kept.insert(seal.id()?, authors);
+            }
+            index
+                .frontiers
+                .remember(seals[path.last].id()?, path.authors);
             index.frontiers.checked = self.seals.len();
         }
         Ok(order)
@@ -166,7 +190,7 @@ impl TipGraph {
         if stored && let Some(authors) = index.frontiers.get(id) {
             return Ok(authors.clone());
         }
-        let resolved = self.fold_authors(&index, seal)?;
+        let resolved = self.fold_authors(&mut index, seal)?;
         if stored {
             index.frontiers.remember(id, resolved.clone());
             let checked = index.frontiers.checked;
@@ -177,18 +201,24 @@ impl TipGraph {
         Ok(resolved)
     }
 
-    fn indexed_authors(&self, index: &Places, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
+    fn indexed_authors(
+        &self,
+        index: &mut Places,
+        seal: &SignedSeal,
+    ) -> Result<SealedAuthors, Error> {
         if let Some(authors) = index.frontiers.get(seal.id()?) {
             return Ok(authors.clone());
         }
         self.fold_authors(index, seal)
     }
 
-    fn fold_authors(&self, index: &Places, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
+    fn fold_authors(&self, index: &mut Places, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
         let mut chain = vec![seal];
         let mut tip = seal.statement.tip;
         let mut marks = BTreeMap::new();
         let mut abandoned = BTreeMap::<_, u64>::new();
+        let mut unkept_work = 0;
+        let mut folded = None;
         let genesis = self.genesis();
         while tip != genesis {
             let parent = self
@@ -202,12 +232,25 @@ impl TipGraph {
                 tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
                 marks.extend(base.marks.iter().map(|m| (m.author, m.sequence)));
                 abandoned.extend(base.abandoned.iter().map(|m| (m.author, m.sequence)));
+                unkept_work = base.unkept_work;
+                folded = Some(parent);
                 break;
             }
             chain.push(parent);
             tip = parent.statement.tip;
         }
         for signed in chain.into_iter().rev() {
+            if let Some(parent) = folded
+                && outweighs_keeping(unkept_work, marks.len() + abandoned.len())
+            {
+                unkept_work = 0;
+                let authors = SealedAuthors {
+                    marks: into_marks(marks.clone()),
+                    abandoned: into_marks(abandoned.clone()),
+                    unkept_work,
+                };
+                index.frontiers.kept.insert(parent.id()?, authors);
+            }
             #[cfg(test)]
             tests::history_cost::STEPS.update(|n| n + 1);
             #[cfg(any(test, feature = "test-support"))]
@@ -224,6 +267,8 @@ impl TipGraph {
                     return Err(denied("seal author sequence regressed"));
                 }
             }
+            unkept_work += work_of(signed);
+            folded = Some(signed);
         }
         #[cfg(test)]
         tests::history_cost::peak(
@@ -238,6 +283,7 @@ impl TipGraph {
         Ok(SealedAuthors {
             marks: into_marks(marks),
             abandoned: into_marks(abandoned),
+            unkept_work,
         })
     }
 }
@@ -256,6 +302,7 @@ fn history_cost_remembering_a_frontier_refreshes_one_slot() {
     let authors = SealedAuthors {
         marks: Arc::default(),
         abandoned: Arc::default(),
+        unkept_work: 0,
     };
     for key in 0..8 {
         frontiers.remember([key; 32], authors.clone());

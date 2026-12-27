@@ -1138,3 +1138,25 @@ async fn history_cost_reversed_forks_reuse_each_checked_parent_and_keep_its_mark
         assert_eq!(ids(&replica).await, before);
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_an_inspected_preview_with_duplicates_keeps_the_base_index() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let replica = super::revocations::open(&f, &dir, "preview.db", &PrivateKey::new()).await;
+    let batch = straight_batch(&f, replica.followed_tip().await, 1, 130);
+    replica.receive_tip_statements(&batch[..128]).await.unwrap();
+    let preview = replica.preview_tip_statements(&batch[127..]).await.unwrap();
+    let last = rocky_core::TipId(batch[129].id().unwrap());
+    let graph = preview.graph(f.public.domain).unwrap();
+    assert_eq!(graph.seals().len(), 131);
+    graph.schema_any(last).unwrap();
+    measure_history();
+    assert_eq!(replica.publish_tip_candidate(preview).await.unwrap(), 2);
+    let work = take_history_work();
+    println!("history-h4 preview shared=128 new=2 {work:?}");
+    assert_eq!(work.frontier_folds, 2);
+    assert_eq!(work.seal_checks, 5);
+    assert_eq!(ids(&replica).await.len(), batch.len());
+}

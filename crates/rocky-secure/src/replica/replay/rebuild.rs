@@ -1125,19 +1125,44 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
+    pub(in crate::replica) async fn scopes_to_rederive(&self) -> Result<BTreeSet<i64>, Error> {
+        rows(&self.conn, "SELECT r.scope FROM secure_replayed_rederive r JOIN secure_scope_state s ON s.id=r.scope")
+            .await?
+            .iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Integer(id)] => Ok(*id),
+                _ => Err(Error::Corrupt("rederived scope".into())),
+            })
+            .collect()
+    }
+
     pub(in crate::replica) async fn unaligned_blockers(
         &self,
         unaligned: &BTreeSet<i64>,
     ) -> Result<Vec<rocky_core::Blocker>, Error> {
-        let mut blockers = Vec::with_capacity(unaligned.len());
-        for id in unaligned {
+        self.rederiving_blockers(
+            unaligned,
+            Some(NO_COMMON_SEAL),
+            rocky_core::ClearsBy::AnyPeer,
+        )
+        .await
+    }
+
+    pub(in crate::replica) async fn rederiving_blockers(
+        &self,
+        ids: &BTreeSet<i64>,
+        reason: Option<&str>,
+        clears_by: rocky_core::ClearsBy,
+    ) -> Result<Vec<rocky_core::Blocker>, Error> {
+        let mut blockers = Vec::with_capacity(ids.len());
+        for id in ids {
             let scope = self.scope_of_id(*id).await?;
             blockers.push(rocky_core::Blocker {
                 scope: rocky_core::scope_label(&scope),
                 kind: rocky_core::BlockerKind::Rederiving {
-                    reason: Some(NO_COMMON_SEAL.into()),
+                    reason: reason.map(str::to_owned),
                 },
-                clears_by: rocky_core::ClearsBy::AnyPeer,
+                clears_by: clears_by.clone(),
                 since: None,
             });
         }

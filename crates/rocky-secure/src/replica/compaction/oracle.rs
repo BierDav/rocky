@@ -230,6 +230,13 @@ impl<A: RowApplication> Inner<A> {
         self.invalidate_context();
         let actual = actual?;
         if expected != actual {
+            let waiting = self.scopes_to_rederive().await?;
+            if !waiting.is_empty() {
+                return Err(Error::Blocked(
+                    self.rederiving_blockers(&waiting, None, rocky_core::ClearsBy::LocalWork)
+                        .await?,
+                ));
+            }
             return Err(Error::Corrupt(format!(
                 "projection differs from full rebuild: {}",
                 snapshot_difference(&expected, &actual)

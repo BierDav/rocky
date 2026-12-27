@@ -79,9 +79,16 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .position(|known| *known == seal)
             .ok_or_else(|| Error::Corrupt("checkpoint cut".into()))?;
-        let covered = path[..=base].iter().copied().collect::<BTreeSet<_>>();
+        let covered = path[..base].iter().copied().collect::<BTreeSet<_>>();
         for cut in cuts {
-            if covered.contains(&cut.seal) || !self.follows_decision(cut.seal)? {
+            if cut.seal == seal {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_seal_drops WHERE scope=? AND depth=?",
+                        [id, cut.depth],
+                    )
+                    .await?;
+            } else if covered.contains(&cut.seal) || !self.follows_decision(cut.seal)? {
                 self.remove_cut(id, cut.depth).await?;
             }
         }
@@ -113,7 +120,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("reset seal cut".into()));
             };
             let scope = self.scope_of_id(*id).await?;
-            if self.has_pending(scope).await? {
+            if !self.pending_heads_on_the_path(scope).await?.is_empty() {
                 continue;
             }
             self.conn
@@ -179,8 +186,9 @@ impl<A: RowApplication> Inner<A> {
         first: i64,
     ) -> Result<(), Error> {
         let graph = self.graph_for(scope.domain)?;
+        let base = self.base_seal(id).await?;
         for cut in self.seal_bounds(id).await? {
-            if !self.follows_decision(cut.seal)? {
+            if Some(cut.seal) == base || !self.follows_decision(cut.seal)? {
                 continue;
             }
             if cut.position < first {

@@ -490,8 +490,10 @@ impl<A: RowApplication> Inner<A> {
             .ok_or_else(|| denied("missing pending operation"))?;
         pass.examined.insert(id);
         match self.pending_frame(pass, &frame, time).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(false) if !self.left_out_by_the_followed_path(&frame.operation_ref()?.header)? => {
+                return Ok(());
+            }
+            Ok(_) => {}
             Err(error)
                 if identity::receipts::semantic_refusal(&error)
                     && self.is_set_aside_row_write(&frame)? =>

@@ -258,6 +258,12 @@ impl Node {
             return linked;
         }
         let mut guard = self.sync_guard().await;
+        #[cfg(test)]
+        crate::pause::at(
+            self.path.parent().unwrap_or(&self.path),
+            crate::pause::Point::ResolvingSavedContacts,
+        )
+        .await;
         for (id, contact) in &ready {
             let mut attempt = self.observations.begin(
                 HEXLOWER.encode(id.as_bytes()),
@@ -349,13 +355,17 @@ impl Node {
                 }
             }
         }
-        let unresolved = self.settings.lock().await.unresolved_contacts();
+        let current = self.settings.lock().await.clone();
         let mut retries = self
             .resolution_retries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (id, _) in ready {
-            if unresolved.iter().any(|(peer, _)| peer == &id) {
+        for (id, contact) in ready {
+            if current.unresolved_contact(id).is_some()
+                && guard
+                    .check(self, live_links::DialTarget::Saved(id, &contact), &current)
+                    .is_ok()
+            {
                 retries.entry(id).or_default().failed();
             } else {
                 retries.remove(&id);

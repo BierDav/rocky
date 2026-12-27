@@ -96,6 +96,30 @@ impl Device {
     async fn restart(self) -> Result<Self, Failure> {
         self.stop().await?.start().await
     }
+    async fn restart_then_interrupt_resolution(self) -> Result<Self, Failure> {
+        let stopped = self.stop().await?;
+        let (resolving, resume) = crate::pause::arm(
+            &stopped.directory,
+            crate::pause::Point::ResolvingSavedContacts,
+        );
+        let recipient = stopped.start().await?;
+        tokio::select! {
+            result = recipient.database.first_pull_result() => return Err(format!("bootstrap ended before resolving the mailbox: {result:?}").into()),
+            ready = resolving => ready?,
+        }
+        let dials = recipient.hub.dials_to("custody");
+        recipient.online(false).await?;
+        resume
+            .send(())
+            .map_err(|_| "contact resolution ended early")?;
+        recipient.database.first_pull_result().await?;
+        assert_eq!(
+            recipient.hub.dials_to("custody"),
+            dials,
+            "Off cancelled the first pull"
+        );
+        Ok(recipient)
+    }
     async fn invite(&self, profile: crate::Access) -> Result<crate::InvitationCode, Failure> {
         Ok(self
             .database
@@ -613,6 +637,8 @@ async fn sweep(direct: bool, at: At, stage: fault::Stage) -> Result<(), Failure>
         At::Recipient => 2,
     };
     let mut restarted = false;
+    let interrupt_resolution = !direct && matches!(at, At::Recipient);
+    let mut retry_mailbox = false;
     for _ in 0..4 {
         for (from, to) in [(0, 2), (2, 0)] {
             let (Some(sender), Some(receiver)) = (&devices[from], &devices[to]) else {
@@ -622,7 +648,17 @@ async fn sweep(direct: bool, at: At, stage: fault::Stage) -> Result<(), Failure>
                 receiver.online(false).await?;
             }
             sender.online(true).await?;
-            let _ = snap::observe(sender.database.sync_now()).await;
+            let mailbox_dials =
+                || hub.protocol_dials("b", "custody", rocky_core::net::Protocol::Link);
+            let before = mailbox_dials();
+            let result = snap::observe(sender.database.sync_now()).await;
+            if retry_mailbox && from == index {
+                assert!(
+                    mailbox_dials() > before,
+                    "the first explicit sync skipped the mailbox after {stage:?}: {result:?}"
+                );
+                retry_mailbox = false;
+            }
             if !restarted && !pending()? {
                 restarted = true;
                 let device = devices[index].take().ok_or("stopped device")?;
@@ -643,11 +679,20 @@ async fn sweep(direct: bool, at: At, stage: fault::Stage) -> Result<(), Failure>
                         "a lost deposit answer keeps its durable mailbox reservation"
                     );
                 }
-                devices[index] = Some(device.restart().await?);
+                devices[index] = Some(if interrupt_resolution {
+                    retry_mailbox = true;
+                    device.restart_then_interrupt_resolution().await?
+                } else {
+                    device.restart().await?
+                });
             }
         }
     }
     assert!(restarted, "{stage:?} was never reached");
+    assert!(
+        !retry_mailbox,
+        "no explicit sync after reopening the recipient"
+    );
     let [Some(a), Some(custody), Some(b)] = devices else {
         return Err("a device is missing".into());
     };

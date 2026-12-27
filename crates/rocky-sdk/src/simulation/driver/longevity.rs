@@ -63,9 +63,25 @@ impl Simulation {
         if std::env::var_os("ROCKY_SIM_TRACE").is_some() {
             eprintln!("{step} {} {change:?}", node_name(device));
         }
-        self.change(device, step, &change)
-            .await
-            .map_err(|error| format!("step {step} {} {change:?}: {error}", node_name(device)))?;
+        if let Err(error) = self.change(device, step, &change).await {
+            if std::env::var_os("ROCKY_SIM_TRACE").is_some() {
+                let database = self.database(device)?;
+                for pass in 0..=3 {
+                    if pass > 0 {
+                        eprintln!("repair {pass} {:?}", self.sync(device).await);
+                    }
+                    eprintln!(
+                        "blocked step {step} pass {pass} {:?} {:?}",
+                        database.status().await?.blockers(),
+                        database.compaction().await?
+                    );
+                    if database.status().await?.blockers().is_empty() {
+                        break;
+                    }
+                }
+            }
+            return Err(format!("step {step} {} {change:?}: {error}", node_name(device)).into());
+        }
         Ok(())
     }
 

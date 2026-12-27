@@ -2913,6 +2913,7 @@ impl<A: RowApplication> Inner<A> {
         report: &mut RebootstrapReport,
     ) -> Result<Vec<Hash>, Error> {
         let id = self.scope_id(scope).await?;
+        let replayed = self.replayed_scope(scope);
         let mut reapply = Vec::new();
         let mut cursor = Vec::new();
         let mut bytes = 0;
@@ -2920,7 +2921,7 @@ impl<A: RowApplication> Inner<A> {
         let mut named = BTreeSet::new();
         loop {
             let records = collect_rows(self.conn.query(
-                "SELECT o.hash,o.header,o.status,LENGTH(o.header)+LENGTH(o.body),(SELECT position FROM secure_applied a WHERE a.hash=o.hash) FROM secure_operations o WHERE o.scope=? AND o.hash>? ORDER BY o.hash LIMIT 32",
+                "SELECT o.hash,o.header,o.status,LENGTH(o.header)+LENGTH(o.body),(SELECT position FROM secure_applied a WHERE a.hash=o.hash),(SELECT era FROM secure_replayed r WHERE r.hash=o.hash) FROM secure_operations o WHERE o.scope=? AND o.hash>? ORDER BY o.hash LIMIT 32",
                 [encode(&scope)?, cursor.clone()],
             ).await?).await?;
             if records.is_empty() {
@@ -2933,6 +2934,7 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Text(status),
                     SqlValue::Integer(size),
                     position,
+                    era,
                 ] = record.as_slice()
                 else {
                     return Err(Error::Corrupt("retained operation".into()));
@@ -2985,7 +2987,14 @@ impl<A: RowApplication> Inner<A> {
                     self.conn
                         .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
                         .await?;
-                    reapply.push((*position, hash_of(hash)?));
+                    let replayed = match (replayed, era) {
+                        (true, SqlValue::Integer(era)) => {
+                            Some((*era, super::super::replay::stamp(&header)))
+                        }
+                        (true, _) => Some((i64::MAX, super::super::replay::stamp(&header))),
+                        (false, _) => None,
+                    };
+                    reapply.push((replayed, *position, hash_of(hash)?));
                 } else if status == "held" && matches!(position, SqlValue::Integer(_)) {
                     self.conn
                         .execute("DELETE FROM secure_applied WHERE hash=?", [hash.clone()])
@@ -3009,7 +3018,7 @@ impl<A: RowApplication> Inner<A> {
             self.sweep_chains().await?;
         }
         reapply.sort();
-        Ok(reapply.into_iter().map(|(_, hash)| hash).collect())
+        Ok(reapply.into_iter().map(|(.., hash)| hash).collect())
     }
 }
 

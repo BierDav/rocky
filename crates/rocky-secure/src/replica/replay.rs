@@ -1884,9 +1884,8 @@ impl<A: RowApplication> Inner<A> {
                 withheld = true;
             }
             if deciding_seal.is_some() && dropped.is_some() {
-                return Err(denied(
-                    "a returning applied transaction cannot replay its sealed effect",
-                ));
+                dropped = None;
+                withheld = true;
             }
             if withheld {
                 for (frame, ..) in intents {

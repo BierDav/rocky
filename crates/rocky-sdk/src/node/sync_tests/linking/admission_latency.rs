@@ -5,31 +5,45 @@ use rocky_credentials::{
 
 #[tokio::test(start_paused = true)]
 async fn retained_listings_just_below_the_window_reach_a_distant_peer() -> Result<(), Failure> {
-    distant_peer(512, 4000, 20).await
+    let trips = distant_peer(512, 4000).await?;
+    assert!(trips <= 20, "{trips} round trips");
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn retained_listings_at_the_window_reach_a_distant_peer() -> Result<(), Failure> {
-    distant_peer(512, 4096, 20).await
+    let trips = distant_peer(512, 4096).await?;
+    assert!(trips <= 20, "{trips} round trips");
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn ten_thousand_missing_listings_and_a_queued_write_take_at_most_twenty_round_trips()
 -> Result<(), Failure> {
-    distant_peer(512, 10_000, 20).await
+    let trips = distant_peer(512, 10_000).await?;
+    assert!(trips <= 20, "{trips} round trips");
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_few_scattered_listings_are_found_in_a_long_shared_history() -> Result<(), Failure> {
-    distant_peer(20_000, 5, 10).await
+    let short = distant_peer(512, 5).await?;
+    let long = distant_peer(20_000, 5).await?;
+    assert!(
+        long <= short + 3,
+        "{long} round trips in a long shared history, {short} in a short one"
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn many_missing_listings_are_found_in_a_long_shared_history() -> Result<(), Failure> {
-    distant_peer(13_000, 4000, 20).await
+    let trips = distant_peer(13_000, 4000).await?;
+    assert!(trips <= 20, "{trips} round trips");
+    Ok(())
 }
 
-async fn distant_peer(shared: usize, count: usize, most_trips: usize) -> Result<(), Failure> {
+async fn distant_peer(shared: usize, count: usize) -> Result<usize, Failure> {
     tokio::task::LocalSet::new().run_until(async {
         let _random = rocky_platform::entropy::simulation::seed(52);
         let root = tempfile::tempdir()?;
@@ -93,14 +107,15 @@ async fn distant_peer(shared: usize, count: usize, most_trips: usize) -> Result<
         let trips = flights.div_ceil(2);
         let known = b.replica.tip_graph(scope).await?.checkpoints().len();
         let missing = expected.checkpoints().len() - known;
-        eprintln!("shared={shared} retained={count} flights={flights} trips={trips} missing={missing} links={} error={:?}", hub.protocol_dials("away","owner",Protocol::Link) - before, result.as_ref().err());
+        let links = hub.protocol_dials("away", "owner", Protocol::Link) - before;
+        eprintln!("shared={shared} retained={count} flights={flights} trips={trips} missing={missing} links={links} error={:?}", result.as_ref().err());
         result?;
         assert_eq!(missing, 0);
         assert_eq!(read_rows(&giver, "SELECT key FROM items WHERE key='99'").await?.len(), 1);
-        assert!(trips <= most_trips, "{trips} round trips for {count} missing listings");
+        assert_eq!(links, 1, "one link is enough for {count} missing listings");
         drop((b, giver));
         away.database.close().await?;
         owner.hosted.database.close().await?;
-        Ok(())
+        Ok(trips)
     }).await
 }

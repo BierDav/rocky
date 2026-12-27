@@ -136,7 +136,7 @@ impl<'a> RefreshGraphContext<'a> {
         author: WriterId,
         sequence: u64,
     ) -> Result<bool, Error> {
-        self.on_path::<A, _>(scope, source, |path| path.settles(author, sequence))
+        self.on_path::<A, _>(scope, source, |path| Ok(path.settles(author, sequence)))
     }
     fn on_path<A: RowApplication, R>(
         &mut self,
@@ -275,7 +275,6 @@ mod tests {
             domain: rocky_core::DomainId([3; 16]),
         };
         let tip = TipId([4; 32]);
-        let graph = TipGraph::new(scope, [5; 32]);
         let graphs = BTreeMap::new();
         let mut context = RefreshGraphContext::new(&graphs, tip);
         context.paths.insert(

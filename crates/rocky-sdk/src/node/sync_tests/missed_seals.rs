@@ -809,6 +809,10 @@ async fn a_saved_contact_cannot_fall_back_to_resolution_after_off() -> Result<()
                 assert!(resolving.await.is_empty());
                 assert_eq!(away.hub.dials_to("owner"), before);
                 assert!(
+                    !device.resolution_retries.lock().unwrap().contains_key(&id),
+                    "an interrupted admission is not a failed route"
+                );
+                assert!(
                     device
                         .settings
                         .lock()
@@ -817,6 +821,25 @@ async fn a_saved_contact_cannot_fall_back_to_resolution_after_off() -> Result<()
                         .is_some()
                 );
             }
+            away.hub.set_down("device", "owner", true);
+            device.set_sync(crate::SyncMode::Manual).await?;
+            let before = away.hub.dials_to("owner");
+            assert!(
+                device
+                    .resolve_saved_contacts(&*service.transport, ResolveBy::Link)
+                    .await
+                    .is_empty()
+            );
+            assert!(away.hub.dials_to("owner") > before);
+            assert!(
+                device
+                    .resolution_retries
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .is_some_and(crate::scheduling::Retry::failing),
+                "an unreachable route still enters backoff"
+            );
             away.detach().await;
             Ok(())
         })

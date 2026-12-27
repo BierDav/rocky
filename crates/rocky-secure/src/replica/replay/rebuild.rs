@@ -1795,12 +1795,10 @@ impl<A: RowApplication> Inner<A> {
         open: i64,
     ) -> Result<Option<ScannedMembers>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
-        let snapshot = match &start.seal {
-            Some((seal_id, seal)) => {
-                Some((seal, inputs.covered.iter().find(|cut| cut.seal == *seal_id)))
-            }
-            None => None,
-        };
+        let snapshot = start
+            .seal
+            .as_ref()
+            .map(|(seal_id, seal)| (seal, inputs.covered.iter().find(|cut| cut.seal == *seal_id)));
         let mut members = Vec::new();
         let mut kept = BTreeSet::new();
         for record in collect_rows(

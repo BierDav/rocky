@@ -1269,6 +1269,12 @@ impl TipGraph {
             .map(|opening| (opening, authority))
     }
     pub fn late_anchor(&self, tip: TipId) -> Result<TipId, Error> {
+        self.anchor_of_a_lost_tip(tip, false)
+    }
+    pub fn late_anchor_before_removals(&self, tip: TipId) -> Result<TipId, Error> {
+        self.anchor_of_a_lost_tip(tip, true)
+    }
+    fn anchor_of_a_lost_tip(&self, tip: TipId, before_removals: bool) -> Result<TipId, Error> {
         if self.schema(tip).is_ok() {
             return Ok(tip);
         }
@@ -1281,7 +1287,7 @@ impl TipGraph {
             let Some(seal) = self.continued(cursor)? else {
                 return Ok(tip);
             };
-            if self.revoked.contains(&cursor.0) {
+            if !before_removals && self.revoked.contains(&cursor.0) {
                 return Ok(tip);
             }
             cursor = seal.statement.tip;

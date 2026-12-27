@@ -308,7 +308,9 @@ impl<A: RowApplication> Inner<A> {
             return Ok(fields);
         }
         let graph = self.graph_for(scope)?;
-        let anchor = graph.late_anchor(source).map_err(credential)?;
+        let anchor = graph
+            .late_anchor_before_removals(source)
+            .map_err(credential)?;
         let mut path = Vec::new();
         let mut cursor = target;
         let mut visited = BTreeSet::new();

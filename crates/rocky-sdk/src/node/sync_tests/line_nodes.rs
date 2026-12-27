@@ -626,7 +626,7 @@ pub(super) struct LostSealRace {
     loser_name: &'static str,
     winner_dir: std::path::PathBuf,
     winner_secrets: Arc<dyn crate::SecretStore>,
-    winner_name: &'static str,
+    pub(super) winner_name: &'static str,
     pub(super) winner_peer: PublicKey,
     pub(super) winner_target: Contact,
     line_root: String,

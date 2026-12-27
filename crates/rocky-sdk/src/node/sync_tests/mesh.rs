@@ -187,6 +187,63 @@ async fn a_sufficient_local_peer_is_the_only_dial_and_reports_the_skipped_issuer
         })
         .await
 }
+#[tokio::test]
+async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_base()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let race = line_nodes::lose_a_seal_race_in(Schema::parse(SCHEMA)?).await?;
+            let (device, source) = (&race.loser, &race.winner);
+            let domain = source.domain().scope;
+            let items = source.app_scopes()[0];
+            started_import::compact_and_prune(device, items).await?;
+            source.compact_tips(0).await?;
+            let root = tempfile::tempdir()?;
+            let nearby =
+                enrolled(root.path(), &race.hub, "nearby", Some((source, writer()))).await?;
+            listing::joined(&nearby, source).await?;
+            pass(&nearby).await?;
+            add(source, 2).await?;
+            source.seal_followed(domain).await?;
+            pass(&nearby).await?;
+            started_import::compact_and_prune(&nearby, items).await?;
+            race.hub.set_down("owner-a", "owner-b", false);
+            let key = contact(device, &nearby).await?;
+            device
+                .configure(|settings| {
+                    settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
+                    Ok(())
+                })
+                .await?;
+            for _ in 0..2 {
+                pass(device).await?;
+            }
+            assert_eq!(
+                device.replica.seal_rebootstraps(domain).await?,
+                Vec::new(),
+                "{:?}",
+                device.replica.blockers().await?
+            );
+            add(device, 3).await?;
+            pass(device).await?;
+            assert_eq!(
+                read_rows(device, "SELECT key FROM items ORDER BY key").await?,
+                read_rows(&nearby, "SELECT key FROM items ORDER BY key").await?
+            );
+            let dials = race.hub.dials_to(race.winner_name);
+            pass(device).await?;
+            assert_eq!(
+                race.hub.dials_to(race.winner_name),
+                dials,
+                "a device that waits for nothing asks its nearby peer alone"
+            );
+            for node in [device, source, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
 async fn unreachable(root: &std::path::Path, hub: &Arc<Hub>) -> Result<Arc<Node>, Failure> {
     let a = enrolled(&root.join("a"), hub, "a", None).await?;
     let key = PrivateKey::new().public_key();

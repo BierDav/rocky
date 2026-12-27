@@ -9,7 +9,7 @@ pub(super) const NOTHING_REQUIRES_FRAMES: rocky_secure::RetentionPolicy =
         window: 0,
     };
 
-async fn compact_and_prune(node: &Node, scope: ResourceScope) -> Result<(), Failure> {
+pub(super) async fn compact_and_prune(node: &Node, scope: ResourceScope) -> Result<(), Failure> {
     node.replica
         .set_retention_policy(scope, NOTHING_REQUIRES_FRAMES)
         .await?;

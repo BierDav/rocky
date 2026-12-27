@@ -525,7 +525,7 @@ async fn an_analyzed_replay_table_reads_a_prefix_from_the_author_index() {
             db.execute_batch(sql).unwrap();
         }
         let mut insert = db
-            .prepare("INSERT INTO secure_replayed VALUES(?,?,?,?,?,randomblob(32),randomblob(32),0,1,NULL,?,?,NULL,NULL,NULL)")
+            .prepare("INSERT INTO secure_replayed VALUES(?,?,?,?,?,randomblob(32),randomblob(32),0,1,NULL,?,?,NULL,NULL,CASE WHEN ?6 THEN zeroblob(32) END)")
             .unwrap();
         let mut clock = 1_000;
         let mut sequences = [0i64; AUTHORS as usize];

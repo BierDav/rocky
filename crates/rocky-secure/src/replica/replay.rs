@@ -26,7 +26,7 @@ pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
 
-const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
+const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,CHECK(sealed=0 OR deciding_seal IS NOT NULL),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_unsealed ON secure_replayed(txn) WHERE sealed=0";
 const REPLAYED_CLOCK_INDEX: &str =

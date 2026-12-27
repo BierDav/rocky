@@ -1450,12 +1450,33 @@ async fn relay_with_pages_of_two_signers(seed: u8) -> MixedRelay {
     }
     exchange_graphs(&a, &relay, lineage.domain).await;
     let relay_credentials = lineage.credentials(3, relay_key);
-    let mut after = None;
+    let [from_a, from_b] = [
+        offered(&a, &lineage, relay_key, items).await.statement,
+        offered(&b, &lineage, relay_key, items).await.statement,
+    ];
+    let same_download = |base: &crate::CheckpointStatement| {
+        (
+            (base.seal, base.tip, base.schema, base.state.clone()),
+            (
+                base.rows.clone(),
+                base.creations.clone(),
+                base.moves.clone(),
+            ),
+            (base.tombstones, base.identities.clone()),
+        )
+    };
+    assert_eq!(
+        same_download(&from_a),
+        same_download(&from_b),
+        "two bases of one seal continue each other's download"
+    );
     let mut mixed = None;
     for (source, quota) in [(&a, ONE_ROW), (&b, 248 * 1024)] {
         let signed = offered(source, &lineage, relay_key, items).await;
         let id = signed.id().unwrap();
         relay.begin_rebootstrap(signed).await.unwrap();
+        let (_, mut after, _) = relay.rebootstrap_progress(items).await.unwrap().unwrap();
+        assert_eq!(after.is_some(), mixed.is_some());
         loop {
             let page = source
                 .checkpoint_page(

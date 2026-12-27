@@ -1213,13 +1213,10 @@ impl NativeSession {
                         .take()
                         .filter(|_| self.page_origins.sent.get(page.origin).is_none());
                     let source_bytes = match source.as_deref() {
-                        Some(source) => source.to_bytes()?.len(),
-                        None => 0,
+                        Some(source) => Some(source.to_bytes()?.len()),
+                        None => None,
                     };
-                    let proof_bytes = match source {
-                        Some(_) => source_bytes + FRAME_OVERHEAD,
-                        None => 0,
-                    };
+                    let proof_bytes = source_bytes.map_or(0, |bytes| bytes + FRAME_OVERHEAD);
                     let left = credit.saturating_sub(start - self.remaining);
                     if left < quota + proof_bytes + FRAME_OVERHEAD {
                         self.send(CheckpointMessage::CheckpointPaused).await?;
@@ -1230,11 +1227,6 @@ impl NativeSession {
                             signed: Box::new(std::sync::Arc::unwrap_or_clone(source)),
                         })
                         .await?;
-                        self.page_origins.sent.remember_as_the_other_side_does(
-                            page.origin,
-                            source_bytes,
-                            (),
-                        );
                         #[cfg(test)]
                         match std::mem::take(&mut self.page_origins.after_origin) {
                             AfterOrigin::SendItsPage => {}
@@ -1248,12 +1240,18 @@ impl NativeSession {
                         }
                     }
                     after = page.next;
+                    let origin = page.origin;
                     let last = after.is_none() || index + 1 == window || self.budget_low(quota);
                     self.send(CheckpointMessage::CheckpointRows {
                         page: Box::new(page),
                         last,
                     })
                     .await?;
+                    if let Some(bytes) = source_bytes {
+                        self.page_origins
+                            .sent
+                            .remember_as_the_other_side_does(origin, bytes, ());
+                    }
                     if last {
                         break;
                     }

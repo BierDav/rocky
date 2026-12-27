@@ -119,3 +119,81 @@ async fn return_in_order(order: [usize; 2], conflict: bool, on_path: bool) {
         0
     );
 }
+
+#[tokio::test]
+async fn returning_sealed_updates_of_one_row_keep_replay_order() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let one = open_at_the_sealed_schema(&lineage, &dir, "a", &key(83)).await;
+    let two = open_at_the_sealed_schema(&lineage, &dir, "b", &key(84)).await;
+    let reader = open_at_the_sealed_schema(&lineage, &dir, "reader", &key(85)).await;
+    let (_, initial) = insert_tag(&one).await;
+    for replica in [&two, &reader] {
+        replica.receive(initial.clone()).await.unwrap();
+    }
+    let mut updates = Vec::new();
+    for (replica, label, skew) in [(&one, "first", 1), (&two, "second", 2)] {
+        crate::CLOCK_SKEW.with(|clock| clock.set(skew));
+        let commit = session(replica)
+            .await
+            .run("UPDATE tags SET label=? WHERE key='tag'", vec![text(label)])
+            .await
+            .unwrap()
+            .committed
+            .unwrap();
+        let frame = only(commit.frames);
+        reader.receive(frame.clone()).await.unwrap();
+        updates.push((replica.transaction_of(commit.handle), hash(&frame)));
+    }
+    let signed = seal(&lineage, &reader).await;
+    reader.finalize_path(lineage.domain).await.unwrap();
+    let rows = "SELECT id,key,label FROM tags ORDER BY key";
+    let expected = select(&reader, rows).await;
+    assert_eq!(expected[0][2], text("second"));
+    let decided = Some(TransactionOutcome::Applied { sealed: true });
+    for (txn, _) in &updates {
+        assert_eq!(reader.transaction_outcome(*txn).await.unwrap(), decided);
+    }
+    {
+        let inner = reader.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("UPDATE tags SET label='t'", ())
+            .await
+            .unwrap();
+        for (_, hash) in &updates {
+            for sql in [
+                "DELETE FROM secure_applied WHERE hash=?",
+                "UPDATE secure_operations SET status='held' WHERE hash=?",
+            ] {
+                inner
+                    .conn
+                    .execute(sql, [hash.as_bytes().to_vec()])
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let graph_change = pinned_bookmark(&lineage, "elsewhere", reader.followed_tip().await);
+    crate::replica::DEFER_FRAME
+        .scope(updates[0].1, reader.receive_tip_statements(&[graph_change]))
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.transaction_outcome(updates[1].0).await.unwrap(),
+        decided
+    );
+    reader.settle().await.unwrap();
+    assert_eq!(select(&reader, rows).await, expected);
+    for (txn, _) in updates {
+        assert_eq!(reader.transaction_outcome(txn).await.unwrap(), decided);
+    }
+    assert_eq!(
+        reader
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(signed.id().unwrap())
+    );
+}

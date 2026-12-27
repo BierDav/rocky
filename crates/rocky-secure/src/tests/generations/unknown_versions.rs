@@ -1,3 +1,5 @@
+mod elsewhere;
+
 use super::super::compaction::{follow_main, scalar, titles};
 use super::*;
 
@@ -747,9 +749,35 @@ async fn a_visible_suffix_cannot_acknowledge_an_absent_or_partly_held_prefix() {
 
 #[tokio::test]
 async fn installing_the_current_key_retries_a_live_suffix_behind_an_excluded_pending_write() {
+    let (apart, excluded) = missing_old_key(1).await;
+    let reads = &apart.devices[Skipped::READER];
+    let items = apart.lineage.scope("items");
+    let visible = titles(reads).await;
+    reads
+        .install_key_epoch(KeyMaterial::new(items, 1, [40; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.receipt_status(excluded).await.unwrap(),
+        crate::ReceiveStatus::Held
+    );
+    assert_eq!(titles(reads).await, visible);
+}
+
+async fn missing_old_key(count: usize) -> (UnknownVersion, p2panda_core::Hash) {
     let (writer, winner) = (Skipped::WRITER, Skipped::WINNER);
     let mut apart = Skipped::losing_line(false).await;
-    let first = apart.frames_of_an_item(writer).await;
+    let mut first = apart.frames_of_an_item(writer).await;
+    for number in 1..count {
+        let written = identity_insert(
+            &session(&apart.devices[writer]).await,
+            "INSERT INTO items(key,title) VALUES(?,'early')",
+            vec![text(&number.to_string())],
+        )
+        .await
+        .unwrap();
+        first.extend(written.committed.unwrap().frames);
+    }
     let lost = apart.devices[writer].followed_tip().await;
     apart
         .lineage
@@ -773,7 +801,7 @@ async fn installing_the_current_key_retries_a_live_suffix_behind_an_excluded_pen
     .unwrap()
     .frames;
     let live = later[0].id().unwrap();
-    let excluded = first[0].id().unwrap();
+    let excluded = first.last().unwrap().id().unwrap();
     assert_eq!(
         later[0].operation_ref().unwrap().header.backlink,
         Some(excluded)
@@ -786,11 +814,9 @@ async fn installing_the_current_key_retries_a_live_suffix_behind_an_excluded_pen
     crate::tests::exchange_graphs(&apart.devices[winner], reads, apart.lineage.domain).await;
     apart.follow(reader, SHARED).await;
     reads.logout().await;
-    for frame in first.into_iter().chain(later) {
-        assert_eq!(
-            reads.receive(frame).await.unwrap(),
-            crate::ReceiveStatus::MissingKey
-        );
+    first.extend(later);
+    for result in reads.receive_all(first).await {
+        assert_eq!(result.unwrap(), crate::ReceiveStatus::MissingKey);
     }
     reads.install_key_epoch(current()).await.unwrap();
     assert_eq!(
@@ -806,17 +832,8 @@ async fn installing_the_current_key_retries_a_live_suffix_behind_an_excluded_pen
         visible,
         [vec![text("later"), text("on the shared version")]]
     );
-    reads
-        .install_key_epoch(KeyMaterial::new(items, 1, [40; 32]))
-        .await
-        .unwrap();
-    assert_eq!(
-        reads.receipt_status(excluded).await.unwrap(),
-        crate::ReceiveStatus::Held
-    );
-    assert_eq!(titles(reads).await, visible);
+    (apart, excluded)
 }
-
 #[tokio::test]
 async fn a_forwarded_half_is_held_before_its_sibling_and_survives_rederive() {
     let apart = Skipped::losing_line(true).await;

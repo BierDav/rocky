@@ -666,6 +666,16 @@ impl<A: RowApplication> Inner<A> {
         self.check_page_source(signed, source)?;
         Ok(source)
     }
+    pub(super) fn passes_page_source(
+        &self,
+        signed: &SignedCheckpoint,
+        source: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        match self.check_page_source(signed, source) {
+            Err(error) if semantic_refusal(&error) => Ok(false),
+            checked => checked.map(|()| true),
+        }
+    }
     fn check_page_source(
         &self,
         signed: &SignedCheckpoint,
@@ -1101,9 +1111,8 @@ impl<A: RowApplication> Inner<A> {
         ).await?;
         while let Some(row) = sources.next().await? {
             let origin = SignedCheckpoint::from_bytes(&row.get::<Vec<u8>>(0)?)?;
-            match self.check_page_source(signed, &origin) {
-                Err(error) if semantic_refusal(&error) => return Ok(false),
-                result => result?,
+            if !self.passes_page_source(signed, &origin)? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -1581,7 +1590,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if original.id()? != origin {
                 return Err(Error::Corrupt("incorrect checkpoint page source".into()));
             }
-            inner.check_page_source(&signed, &original)?;
+            if !inner.passes_page_source(&signed, &original)? {
+                return Err(Error::Application(Box::new(
+                    crate::network::CheckpointSourceChanged,
+                )));
+            }
             Some(Arc::new(original))
         } else {
             None

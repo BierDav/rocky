@@ -256,6 +256,7 @@ impl Link {
         (local, credentials): (PrivateKey, CredentialChain),
         expected: Option<PeerId>,
         version: u32,
+        byte_budget: usize,
     ) -> Result<Admitted, Error> {
         let side = if expected.is_some() {
             Side::Initiator
@@ -268,7 +269,7 @@ impl Link {
             replica,
             (local, credentials),
             (side, expected),
-            MAX_SECURE_BYTES,
+            byte_budget,
             version,
         )
         .await?;
@@ -433,7 +434,7 @@ impl NativeSession {
                     }
                 };
                 replica
-                    .admit_peer(self.peer, &self.credentials, followed)
+                    .admit_followed_tip(self.peer, &self.presented, &self.credentials, followed)
                     .await?;
             }
             _ => self.exchange_tips(replica, initiator).await?,

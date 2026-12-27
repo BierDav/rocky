@@ -301,6 +301,15 @@ impl Endorsement {
         }
         Ok(node)
     }
+    pub(crate) fn ended_for_tips(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let Some(identity) = Self::claimed_signer_of(&self.chain) else {
+            return Ok(false);
+        };
+        Ok(revocations.ends_chain(&self.chain)?
+            || self
+                .claimed_node()
+                .is_some_and(|node| revocations.ends_node_of(identity, node, false)))
+    }
     pub(crate) fn verify_tip_statement<T: Serialize>(
         &self,
         publisher: PublicKey,

@@ -1358,8 +1358,8 @@ async fn a_seal_after_a_close_abandons_what_the_close_left_out_of_a_removed_auth
     super::super::generations::write(&c, edit).await;
     receive(&lineage, (&c, &c_key), (&a, &a_key)).await;
     let stage = super::staging::candidate(&lineage, &a).await;
-    a.stage_schema(stage.clone()).await.unwrap();
-    c.receive_tip_statements(&stage.statements).await.unwrap();
+    a.publish_tip_statements(&stage.statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &c, lineage.domain).await;
     let revocations = super::super::compaction::revoked_signers::node_revocation(
         &lineage,
         &b_key,

@@ -1,4 +1,8 @@
 use super::*;
+mod candidate;
+pub use candidate::TipCandidate;
+mod opening;
+pub(super) use opening::OpeningTips;
 pub(super) mod refresh;
 use rocky_core::Scope;
 use rocky_credentials::{
@@ -10,67 +14,75 @@ type SealFrontier = Arc<[rocky_credentials::AuthorMark]>;
 
 pub(crate) const MAX_TIP_STATEMENT_BYTES: usize = SECURE_MESSAGE_BYTES - 1024;
 
-pub(super) fn graph_statements(graph: &TipGraph) -> Vec<TipStatement> {
-    graph
-        .seals()
-        .iter()
-        .cloned()
-        .map(TipStatement::Seal)
-        .chain(graph.openings().iter().cloned().map(TipStatement::Opening))
-        .chain(graph.moves().iter().cloned().map(TipStatement::Bookmark))
-        .chain(
-            graph
-                .checkpoints()
-                .iter()
-                .cloned()
-                .map(|record| TipStatement::Checkpoint(Box::new(record))),
-        )
-        .collect()
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ORDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static STORED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LISTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-const PAST_CUT_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_past_cut(scope BLOB NOT NULL,digest BLOB NOT NULL,identity BLOB NOT NULL,lane BLOB NOT NULL,PRIMARY KEY(scope,digest)) WITHOUT ROWID";
-pub(super) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS secure_tip_graphs(scope BLOB PRIMARY KEY,genesis BLOB NOT NULL) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS secure_tip_statements(digest BLOB PRIMARY KEY,statement BLOB NOT NULL,staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN(0,1))) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS secure_followed_tip(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS secure_node_tips(scope BLOB NOT NULL,node BLOB NOT NULL,tip BLOB NOT NULL,PRIMARY KEY(scope,node)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS secure_line_nodes(line BLOB PRIMARY KEY,node BLOB NOT NULL UNIQUE) WITHOUT ROWID",
-    PAST_CUT_TABLE,
-];
-const MAX_PAST_CUT_RECORDS: i64 = 256;
+pub(crate) struct StatementPage(Vec<Vec<SqlValue>>);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TipStatement {
-    Seal(SignedSeal),
-    Opening(SignedTipOpening),
-    Bookmark(SignedBookmarkMove),
-    Checkpoint(Box<SignedCheckpointRecord>),
+impl StatementPage {
+    pub(crate) fn decode(self) -> Result<Vec<TipStatement>, Error> {
+        self.0
+            .into_iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
+                _ => Err(Error::Corrupt("tip statement".into())),
+            })
+            .collect()
+    }
 }
-impl TipStatement {
-    pub fn id(&self) -> Result<Commitment, Error> {
-        if encode(self)?.len() > MAX_TIP_STATEMENT_BYTES {
-            return Err(Error::Quota {
-                resource: "tip statement",
-                limit: MAX_TIP_STATEMENT_BYTES,
-            });
-        }
+
+#[derive(Clone, Copy)]
+pub(crate) enum TipRecord<'a> {
+    Seal(&'a SignedSeal),
+    Opening(&'a SignedTipOpening),
+    Checkpoint(&'a SignedCheckpointRecord),
+    Bookmark(&'a SignedBookmarkMove),
+}
+
+impl<'a> TipRecord<'a> {
+    pub(crate) fn all(graph: &'a TipGraph) -> impl Iterator<Item = Self> {
+        graph
+            .seals()
+            .iter()
+            .map(Self::Seal)
+            .chain(graph.openings().iter().map(Self::Opening))
+            .chain(graph.moves().iter().map(Self::Bookmark))
+            .chain(graph.checkpoints().iter().map(Self::Checkpoint))
+    }
+
+    pub(crate) fn id(self) -> Result<Commitment, Error> {
         match self {
             Self::Seal(s) => s.id(),
             Self::Opening(s) => s.id(),
-            Self::Bookmark(s) => s.id(),
             Self::Checkpoint(s) => s.id(),
+            Self::Bookmark(s) => s.id(),
         }
         .map_err(credential)
     }
-    pub fn scope(&self) -> Scope {
+
+    pub(crate) fn statement(self) -> TipStatement {
         match self {
-            Self::Seal(s) => s.statement.scope,
-            Self::Opening(s) => s.statement.scope,
-            Self::Bookmark(s) => s.statement.scope,
-            Self::Checkpoint(s) => s.statement.scope,
+            Self::Seal(s) => TipStatement::Seal(s.clone()),
+            Self::Opening(s) => TipStatement::Opening(s.clone()),
+            Self::Checkpoint(s) => TipStatement::Checkpoint(Box::new(s.clone())),
+            Self::Bookmark(s) => TipStatement::Bookmark(s.clone()),
         }
     }
-    pub fn chain_place(&self) -> Option<(PublicKey, rocky_credentials::ChainLink)> {
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Dependency {
+    Statement(Commitment),
+    Seal(rocky_core::Scope, rocky_core::TipId),
+}
+
+impl TipRecord<'_> {
+    fn chain_place(self) -> Option<(PublicKey, rocky_credentials::ChainLink)> {
         let (link, chain) = match self {
             Self::Seal(s) => (s.link, &s.endorsement().chain),
             Self::Opening(s) => (s.link, &s.endorsement().chain),
@@ -81,6 +93,133 @@ impl TipStatement {
             rocky_credentials::Endorsement::claimed_signer_of(chain)?,
             link?,
         ))
+    }
+    pub(crate) fn dependencies(
+        self,
+        graph: &rocky_credentials::TipGraph,
+    ) -> Result<Vec<Dependency>, Error> {
+        let mut needs = Vec::with_capacity(3);
+        let mut tip = |tip: rocky_core::TipId| {
+            if tip != graph.genesis() {
+                needs.push(Dependency::Statement(tip.0));
+            }
+        };
+        let link = match self {
+            Self::Seal(seal) => {
+                tip(seal.statement.tip);
+                seal.link
+            }
+            Self::Opening(opening) => {
+                needs.push(Dependency::Statement(opening.statement.seal));
+                opening.link
+            }
+            Self::Checkpoint(record) => {
+                needs.push(Dependency::Statement(record.statement.seal));
+                record.link
+            }
+            Self::Bookmark(bookmark) => {
+                let from = bookmark.statement.from;
+                let to = bookmark.statement.to;
+                for endpoint in [from, to].into_iter().flatten() {
+                    tip(endpoint);
+                }
+                if let (Some(from), Some(to)) = (from, to)
+                    && !graph.continues_any(from, to).map_err(credential)?
+                {
+                    needs.push(Dependency::Seal(graph.scope, from));
+                }
+                bookmark.link
+            }
+        };
+        if let Some(previous) = link.and_then(|link| link.previous) {
+            needs.push(Dependency::Statement(previous));
+        }
+        Ok(needs)
+    }
+
+    fn check_dependencies(
+        self,
+        graph: &TipGraph,
+        staged: &BTreeSet<Commitment>,
+    ) -> Result<(), Error> {
+        if staged.is_empty() && !matches!(self, Self::Bookmark(_)) {
+            return Ok(());
+        }
+        for dependency in self.dependencies(graph)? {
+            let private = match dependency {
+                Dependency::Statement(id) => staged.contains(&id),
+                Dependency::Seal(_, tip) => {
+                    let seals = graph.seals_of(tip).map_err(credential)?;
+                    if seals.is_empty() {
+                        return Err(denied(
+                            "backward or sideways move needs a seal of the tip it leaves",
+                        ));
+                    }
+                    seals.iter().all(|id| staged.contains(id))
+                }
+            };
+            if private {
+                return Err(Error::Application(Box::new(MigrationPending)));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn graph_statements(graph: &TipGraph) -> Vec<TipStatement> {
+    TipRecord::all(graph).map(TipRecord::statement).collect()
+}
+
+pub(super) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS secure_tip_graphs(scope BLOB PRIMARY KEY,genesis BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_tip_statements(digest BLOB PRIMARY KEY,statement BLOB NOT NULL,staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN(0,1))) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS secure_listed_tips ON secure_tip_statements(staged,digest)",
+    "CREATE TABLE IF NOT EXISTS secure_followed_tip(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL,manifest BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS secure_node_tips(scope BLOB NOT NULL,node BLOB NOT NULL,tip BLOB NOT NULL,PRIMARY KEY(scope,node)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_line_nodes(line BLOB PRIMARY KEY,node BLOB NOT NULL UNIQUE) WITHOUT ROWID",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TipStatement {
+    Seal(SignedSeal),
+    Opening(SignedTipOpening),
+    Bookmark(SignedBookmarkMove),
+    Checkpoint(Box<SignedCheckpointRecord>),
+}
+#[derive(Clone, Copy)]
+pub(in crate::replica) enum TipOrigin<'a> {
+    Received(Option<(&'a CredentialChain, &'a CredentialChain)>),
+    Published,
+}
+
+impl TipStatement {
+    pub fn id(&self) -> Result<Commitment, Error> {
+        if encode(self)?.len() > MAX_TIP_STATEMENT_BYTES {
+            return Err(Error::Quota {
+                resource: "tip statement",
+                limit: MAX_TIP_STATEMENT_BYTES,
+            });
+        }
+        self.record().id()
+    }
+    pub(crate) fn record(&self) -> TipRecord<'_> {
+        match self {
+            Self::Seal(s) => TipRecord::Seal(s),
+            Self::Opening(s) => TipRecord::Opening(s),
+            Self::Bookmark(s) => TipRecord::Bookmark(s),
+            Self::Checkpoint(s) => TipRecord::Checkpoint(s),
+        }
+    }
+    pub fn scope(&self) -> Scope {
+        match self {
+            Self::Seal(s) => s.statement.scope,
+            Self::Opening(s) => s.statement.scope,
+            Self::Bookmark(s) => s.statement.scope,
+            Self::Checkpoint(s) => s.statement.scope,
+        }
+    }
+    pub fn chain_place(&self) -> Option<(PublicKey, rocky_credentials::ChainLink)> {
+        self.record().chain_place()
     }
     pub fn append(&self, graph: &mut TipGraph) {
         match self {
@@ -96,6 +235,8 @@ impl TipStatement {
         graph: &TipGraph,
         current: Option<(&RevocationSet, u64)>,
     ) -> Result<(), Error> {
+        #[cfg(test)]
+        VERIFICATIONS.update(|n| n + 1);
         match (self, current) {
             (Self::Seal(s), Some((r, t))) => s.verify_current(publisher, graph, r, t),
             (Self::Opening(s), Some((r, t))) => s.verify_current(publisher, graph, r, t),
@@ -138,6 +279,7 @@ pub(super) struct GraphCache {
 pub(super) struct FollowedPath {
     pub(super) seals: Arc<[SignedSeal]>,
     pub(super) ids: Arc<[Commitment]>,
+    pub(super) indices: Arc<HashMap<Commitment, usize>>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -157,6 +299,30 @@ struct WritableContext {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(crate) async fn listed_tip_page(&self, ids: &[Commitment]) -> Result<StatementPage, Error> {
+        if ids.is_empty() {
+            return Ok(StatementPage(Vec::new()));
+        }
+        if ids.len() > 32 {
+            return Err(denied("tip graph page quota"));
+        }
+        let parameters = vec!["?"; ids.len()].join(",");
+        let query = format!(
+            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters}) ORDER BY digest"
+        );
+        let keys = ids.iter().map(|id| SqlValue::Blob(id.to_vec())).collect();
+        let records = collect_rows(self.conn.query(query, bindings(keys)).await?).await?;
+        if records.len() != ids.len() {
+            return Err(Error::Conflict);
+        }
+        #[cfg(test)]
+        for record in &records {
+            if let [SqlValue::Blob(bytes)] = record.as_slice() {
+                LISTED_BYTES.update(|total| total + bytes.len());
+            }
+        }
+        Ok(StatementPage(records))
+    }
     pub(super) fn resolved_frontier(&self, seal: &SignedSeal) -> Result<SealFrontier, Error> {
         self.graph_for(seal.statement.scope)?
             .seal_frontier(seal)
@@ -191,7 +357,7 @@ impl<A: RowApplication> Inner<A> {
         self.graph_for(header.extensions.scope.domain)?;
         Ok(!self.private_schema().await?)
     }
-    async fn allow_tip_graph(
+    pub(super) async fn allow_tip_graph(
         &self,
         presented: &CredentialChain,
         peer: &CredentialChain,
@@ -391,7 +557,7 @@ impl<A: RowApplication> Inner<A> {
                     != opening.statement.schema,
         )
     }
-    fn line_continues(graph: &TipGraph, from: TipId, to: TipId) -> Result<bool, Error> {
+    pub(super) fn line_continues(graph: &TipGraph, from: TipId, to: TipId) -> Result<bool, Error> {
         let path = Self::walk_frame_path(graph, from, to, Vec::new(), false)?;
         Ok(matches!(path.end, PathEnd::Visible) && path.bounds.is_empty())
     }
@@ -699,8 +865,14 @@ impl<A: RowApplication> Inner<A> {
         Ok(ScopeFrontier { scope, logs })
     }
     pub(super) async fn load_tip_graphs(&mut self) -> Result<(), Error> {
+        self.load_opening_tips(&mut OpeningTips::default()).await
+    }
+    pub(super) async fn load_opening_tips(
+        &mut self,
+        opening: &mut OpeningTips,
+    ) -> Result<(), Error> {
         self.invalidate_context();
-        let mut graphs = BTreeMap::new();
+        let mut roots = BTreeMap::new();
         for record in rows(&self.conn, "SELECT scope,genesis FROM secure_tip_graphs").await? {
             let [SqlValue::Blob(scope), SqlValue::Blob(genesis)] = record.as_slice() else {
                 return Err(Error::Corrupt("tip graph".into()));
@@ -723,41 +895,18 @@ impl<A: RowApplication> Inner<A> {
                 ));
             }
             self.known(schema)?;
-            graphs.insert(scope, TipGraph::new(scope, schema));
+            roots.insert(scope, schema);
         }
-        let mut statements = Vec::new();
-        for record in rows(
-            &self.conn,
-            "SELECT digest,statement FROM secure_tip_statements ORDER BY digest",
-        )
-        .await?
-        {
-            let [SqlValue::Blob(digest), SqlValue::Blob(bytes)] = record.as_slice() else {
-                return Err(Error::Corrupt("tip statement".into()));
-            };
-            let statement: TipStatement = decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)?;
-            if statement.id()?.as_slice() != digest {
-                return Err(Error::Corrupt("tip statement digest".into()));
-            }
-            statement.append(
-                graphs
-                    .get_mut(&statement.scope())
-                    .ok_or_else(|| Error::Corrupt("tip statement graph".into()))?,
-            );
-            statements.push(statement);
+        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES).await?;
+        opening.check_store(&roots)?;
+        let mut graphs = BTreeMap::new();
+        for (scope, root) in roots {
+            let graph = opening
+                .verify(scope, root, self.config.publisher)?
+                .applying(&self.config.revocations)?;
+            graphs.insert(scope, graph.clone());
         }
-        for statement in statements {
-            statement.verify(self.config.publisher, &graphs[&statement.scope()], None)?;
-        }
-        for graph in graphs.values_mut() {
-            graph
-                .exclude_revoked(&self.config.revocations)
-                .map_err(credential)?;
-        }
-        self.graphs = graphs
-            .into_iter()
-            .map(|(scope, graph)| (scope, Arc::new(graph)))
-            .collect();
+        self.graphs = graphs;
         self.invalidate_context();
         self.workspace.followed = None;
         let root = self
@@ -769,7 +918,7 @@ impl<A: RowApplication> Inner<A> {
         self.workspace.tip = rocky_credentials::genesis_tip(root);
         if let Some(record) = rows(
             &self.conn,
-            "SELECT scope,bookmark,tip FROM secure_followed_tip WHERE id=1",
+            "SELECT scope,bookmark,tip,manifest FROM secure_followed_tip WHERE id=1",
         )
         .await?
         .first()
@@ -778,13 +927,16 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Blob(scope),
                 SqlValue::Text(name),
                 SqlValue::Blob(tip),
+                SqlValue::Blob(manifest),
             ] = record.as_slice()
             else {
                 return Err(Error::Corrupt("followed tip".into()));
             };
             let scope: Scope = decode(scope)?;
             let tip: TipId = decode(tip)?;
-            if self.graph_for(scope)?.schema_any(tip).map_err(credential)? != self.manifest {
+            if manifest.as_slice() != self.manifest
+                || self.graph_for(scope)?.schema_any(tip).map_err(credential)? != self.manifest
+            {
                 return Err(Error::Incompatible(
                     "installed application differs from workspace schema".into(),
                 ));
@@ -825,7 +977,6 @@ impl<A: RowApplication> Inner<A> {
                 .exclude_revoked(revocations)
                 .map_err(credential)?;
         }
-        changed |= self.prune_past_cut(revocations).await?;
         self.revalidate_pulled().await?;
         if changed && let Some((scope, name)) = self.workspace.followed.clone() {
             self.follow_resolved(scope, &name).await?;
@@ -850,132 +1001,21 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(changed)
     }
-    pub(in crate::replica) async fn prune_past_cut(
-        &mut self,
-        revocations: &rocky_credentials::RevocationSet,
-    ) -> Result<bool, Error> {
-        if revocations.cut_lanes().next().is_none() {
-            return Ok(false);
-        }
-        let pinned = self.pinned_statements().await?;
-        let mut changed = false;
-        for scope in self.graphs.keys().copied().collect::<Vec<_>>() {
-            let Some(graph) = self.graphs.get(&scope) else {
-                continue;
-            };
-            let prunable = graph.prunable(revocations, &pinned).map_err(credential)?;
-            let pruned: Vec<TipStatement> = match prunable.is_empty() {
-                true => Vec::new(),
-                false => graph_statements(graph)
-                    .into_iter()
-                    .filter(|statement| statement.id().is_ok_and(|id| prunable.contains(&id)))
-                    .collect(),
-            };
-            for statement in &pruned {
-                self.record_past_cut(scope, statement).await?;
-                self.conn
-                    .execute(
-                        "DELETE FROM secure_tip_statements WHERE digest=? AND staged=0",
-                        [statement.id()?.to_vec()],
-                    )
-                    .await?;
-            }
-            if prunable.is_empty() {
-                continue;
-            }
-            if let Some(graph) = self.graphs.get_mut(&scope) {
-                let graph = Arc::make_mut(graph);
-                graph.remove_statements(&prunable).map_err(credential)?;
-                graph.exclude_revoked(revocations).map_err(credential)?;
-            }
-            changed = true;
-        }
-        if changed {
-            self.invalidate_context();
-        }
-        Ok(changed)
-    }
-    async fn pinned_statements(&self) -> Result<BTreeSet<Commitment>, Error> {
-        let mut pinned: BTreeSet<Commitment> = [self.workspace.tip.0].into();
-        pinned.extend(self.line_nodes.keys().map(|tip| tip.0));
-        for query in [
-            "SELECT seal FROM secure_finalized",
-            "SELECT seal FROM secure_compaction_lost",
-            "SELECT seal FROM secure_replayed_seals",
-            "SELECT seal FROM secure_pulled",
-            "SELECT seal FROM secure_wanted_seals",
-            "SELECT digest FROM secure_tip_statements WHERE staged=1",
-        ] {
-            for record in rows(&self.conn, query).await? {
-                if let [SqlValue::Blob(bytes)] = record.as_slice()
-                    && let Ok(id) = Commitment::try_from(bytes.as_slice())
-                {
-                    pinned.insert(id);
-                }
-            }
-        }
-        Ok(pinned)
-    }
-    pub(in crate::replica) async fn record_past_cut(
-        &self,
-        scope: Scope,
-        statement: &TipStatement,
-    ) -> Result<(), Error> {
-        let Some((identity, link)) = statement.chain_place() else {
-            return Ok(());
-        };
-        self.record_past(scope, statement.id()?, identity, link.lane)
-            .await
-    }
-    async fn record_past(
-        &self,
-        scope: Scope,
-        id: Commitment,
-        identity: PublicKey,
-        lane: PublicKey,
-    ) -> Result<(), Error> {
-        let (scope, identity, lane) = (
-            encode(&scope)?,
-            identity.as_bytes().to_vec(),
-            lane.as_bytes().to_vec(),
-        );
-        let held = collect_rows(
-            self.conn
-                .query(
-                    "SELECT COUNT(*) FROM secure_past_cut WHERE scope=? AND identity=? AND lane=?",
-                    bindings(vec![
-                        SqlValue::Blob(scope.clone()),
-                        SqlValue::Blob(identity.clone()),
-                        SqlValue::Blob(lane.clone()),
-                    ]),
-                )
-                .await?,
-        )
-        .await?;
-        if matches!(held.first().map(Vec::as_slice), Some([SqlValue::Integer(count)]) if *count >= MAX_PAST_CUT_RECORDS)
-        {
-            return Ok(());
-        }
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO secure_past_cut VALUES(?,?,?,?)",
-                bindings(vec![
-                    SqlValue::Blob(scope),
-                    SqlValue::Blob(id.to_vec()),
-                    SqlValue::Blob(identity),
-                    SqlValue::Blob(lane),
-                ]),
-            )
-            .await?;
-        Ok(())
-    }
     pub(super) async fn store_followed(
         &self,
         scope: Scope,
         name: &str,
         tip: TipId,
     ) -> Result<(), Error> {
-        self.conn.execute("INSERT INTO secure_followed_tip VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,bookmark=excluded.bookmark,tip=excluded.tip",bindings(vec![SqlValue::Blob(encode(&scope)?),SqlValue::Text(name.into()),SqlValue::Blob(encode(&tip)?)] )).await?;
+        self.conn.execute(
+            "INSERT INTO secure_followed_tip VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,bookmark=excluded.bookmark,tip=excluded.tip,manifest=excluded.manifest",
+            bindings(vec![
+                SqlValue::Blob(encode(&scope)?),
+                SqlValue::Text(name.into()),
+                SqlValue::Blob(encode(&tip)?),
+                SqlValue::Blob(self.manifest.to_vec()),
+            ]),
+        ).await?;
         self.conn
             .execute(
                 "UPDATE secure_metadata SET identity=? WHERE id=1",
@@ -1422,12 +1462,7 @@ impl<A: RowApplication> Inner<A> {
                 if let Some(seal) =
                     held_seals::bookmark_seal(self.graph_for(domain)?, self.workspace.tip)?
                 {
-                    self.conn
-                        .execute(
-                            "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?)",
-                            [encode(&domain)?, seal.to_vec()],
-                        )
-                        .await?;
+                    self.want_bookmark_seal(domain, seal).await?;
                 }
                 continue;
             }
@@ -1510,24 +1545,55 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .clone()
     }
     pub async fn tip_graph(&self, scope: Scope) -> Result<TipGraph, Error> {
-        let graph = self
-            .inner
+        Ok(Arc::unwrap_or_clone(self.shared_tip_graph(scope).await?))
+    }
+    pub async fn shared_tip_graph(&self, scope: Scope) -> Result<Arc<TipGraph>, Error> {
+        self.inner
             .lock(crate::replica::Class::Background)
             .await
-            .scope_graph(scope)?;
-        Ok(Arc::unwrap_or_clone(graph))
+            .scope_graph(scope)
     }
     pub async fn receive_tip_statements(
         &self,
         statements: &[TipStatement],
     ) -> Result<usize, Error> {
-        let statements = &self.refuse_past_cut(statements).await?;
+        self.receive_tips(statements, None).await
+    }
+    pub(crate) async fn receive_tips(
+        &self,
+        statements: &[TipStatement],
+        session: Option<(&CredentialChain, &CredentialChain)>,
+    ) -> Result<usize, Error> {
         if self.holds_all(statements).await? {
             self.settle().await?;
+            if let Some((presented, peer)) = session {
+                self.tip_graph_allowed(presented, peer).await?;
+            }
             return Ok(0);
         }
-        self.check_statements(statements).await?;
-        self.admit_tip_statements(statements, None).await
+        let origin = TipOrigin::Received(session);
+        let candidate = {
+            let inner = self.inner.lock(crate::replica::Class::Background).await;
+            let candidate = TipCandidate::build(&inner, statements)?;
+            candidate.check(&inner, origin)?;
+            candidate
+        };
+        self.admit_tip_statements(candidate, None, origin).await
+    }
+    pub(crate) async fn held_tip_count(&self, statements: &[Commitment]) -> Result<usize, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut count = 0;
+        for chunk in statements.chunks(128) {
+            let ids: Vec<_> = chunk.iter().map(|id| SqlValue::Blob(id.to_vec())).collect();
+            let parameters = vec!["?"; ids.len()].join(",");
+            let query = format!(
+                "SELECT digest FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters})"
+            );
+            count += collect_rows(inner.conn.query(query, bindings(ids)).await?)
+                .await?
+                .len();
+        }
+        Ok(count)
     }
     async fn holds_all(&self, statements: &[TipStatement]) -> Result<bool, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -1548,134 +1614,34 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(true)
     }
-    async fn refuse_past_cut(
+    pub async fn preview_tip_statements<'a>(
         &self,
-        statements: &[TipStatement],
-    ) -> Result<Vec<TipStatement>, Error> {
+        statements: &'a [TipStatement],
+    ) -> Result<TipCandidate<'a>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let revocations = &inner.config.revocations;
-        let mut kept = Vec::with_capacity(statements.len());
-        for statement in statements {
-            let Some(graph) = inner.graphs.get(&statement.scope()) else {
-                kept.push(statement.clone());
-                continue;
-            };
-            let beyond = match statement.chain_place() {
-                Some((identity, link)) => graph
-                    .beyond_cut(revocations, &identity, &link, statement.id()?)
-                    .map_err(credential)?,
-                None => false,
-            };
-            match beyond {
-                true => inner.record_past_cut(statement.scope(), statement).await?,
-                false => kept.push(statement.clone()),
-            }
-        }
-        Ok(kept)
-    }
-    pub(in crate::replica) async fn check_statements(
-        &self,
-        statements: &[TipStatement],
-    ) -> Result<(), Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut graphs = BTreeMap::new();
-        for statement in statements {
-            statement.id()?;
-            let scope = statement.scope();
-            if let std::collections::btree_map::Entry::Vacant(entry) = graphs.entry(scope) {
-                entry.insert(inner.scope_graph(scope)?);
-            }
-            if let Some(graph) = graphs.get_mut(&scope) {
-                statement.append(Arc::make_mut(graph));
-            }
-        }
-        for statement in statements {
-            statement.verify(
-                inner.config.publisher,
-                &graphs[&statement.scope()],
-                Some((&inner.config.revocations, now()?)),
-            )?;
-        }
-        Ok(())
-    }
-    async fn refuse_after_stage(&self, statements: &[TipStatement]) -> Result<(), Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let staged: BTreeSet<Vec<u8>> = rows(
-            &inner.conn,
-            "SELECT digest FROM secure_tip_statements WHERE staged=1",
-        )
-        .await?
-        .into_iter()
-        .filter_map(|record| match record.as_slice() {
-            [SqlValue::Blob(digest)] => Some(digest.clone()),
-            _ => None,
-        })
-        .collect();
-        for statement in statements {
-            if let Some(previous) = statement.chain_place().and_then(|(_, link)| link.previous)
-                && staged.contains(previous.as_slice())
-            {
-                return Err(Error::Application(Box::new(MigrationPending)));
-            }
-        }
-        Ok(())
-    }
-    pub async fn past_cut_records(
-        &self,
-        scope: Scope,
-    ) -> Result<Vec<(PublicKey, PublicKey, u64)>, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut counts = Vec::new();
-        for record in collect_rows(
-            inner
-                .conn
-                .query(
-                    "SELECT identity,lane,COUNT(*) FROM secure_past_cut WHERE scope=? GROUP BY identity,lane",
-                    [encode(&scope)?],
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [
-                SqlValue::Blob(identity),
-                SqlValue::Blob(lane),
-                SqlValue::Integer(statements),
-            ] = record.as_slice()
-            else {
-                return Err(Error::Corrupt("past cut record".into()));
-            };
-            let key = |bytes: &[u8]| -> Result<PublicKey, Error> {
-                let bytes: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("past cut key".into()))?;
-                PublicKey::from_bytes(&bytes).map_err(|_| Error::Corrupt("past cut key".into()))
-            };
-            counts.push((
-                key(identity)?,
-                key(lane)?,
-                u64::try_from(*statements).unwrap_or_default(),
-            ));
-        }
-        Ok(counts)
+        TipCandidate::build(&inner, statements)
     }
     pub(in crate::replica) async fn admit_tip_statements(
         &self,
-        statements: &[TipStatement],
+        mut candidate: TipCandidate<'_>,
         stage: Option<&super::staging::SchemaStage>,
+        origin: TipOrigin<'_>,
     ) -> Result<usize, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        if let Some(stage) = stage {
-            inner.check_schema_stage(stage).await?;
+        if let TipOrigin::Received(Some((presented, peer))) = origin {
+            inner.allow_tip_graph(presented, peer).await?;
         }
-        let mut graphs = inner.graphs.clone();
+        candidate.refresh(&inner)?;
+        if let Some(stage) = stage {
+            inner.check_schema_stage(stage, &candidate).await?;
+        }
         let mut new = Vec::new();
-        for statement in statements {
-            let scope = statement.scope();
-            if let std::collections::btree_map::Entry::Vacant(entry) = graphs.entry(scope) {
-                entry.insert(inner.scope_graph(scope)?);
-            }
+        let mut seen = BTreeSet::new();
+        for statement in candidate.statements {
             let id = statement.id()?;
+            if !seen.insert(id) {
+                continue;
+            }
             let exists = collect_rows(
                 inner
                     .conn
@@ -1686,14 +1652,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .await?,
             )
             .await?;
-            if !exists.is_empty() || new.iter().any(|(known, _)| *known == id) {
+            if !exists.is_empty() {
                 continue;
             }
-            statement.append(Arc::make_mut(
-                graphs
-                    .get_mut(&scope)
-                    .ok_or_else(|| denied("unknown graph"))?,
-            ));
             new.push((id, statement));
         }
         if new.is_empty() {
@@ -1701,7 +1662,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
             self.settle().await?;
             return Ok(0);
         }
+        let staged = if stage.is_none() {
+            rows(
+                &inner.conn,
+                "SELECT digest FROM secure_tip_statements WHERE staged=1",
+            )
+            .await?
+            .into_iter()
+            .map(|record| match record.as_slice() {
+                [SqlValue::Blob(bytes)] => super::checkpoint::row_of(bytes),
+                _ => Err(Error::Corrupt("staged tip statement".into())),
+            })
+            .collect::<Result<BTreeSet<Commitment>, Error>>()?
+        } else {
+            BTreeSet::new()
+        };
         let changed: BTreeSet<Scope> = new.iter().map(|(_, statement)| statement.scope()).collect();
+        let mut graphs = inner.graphs.clone();
+        candidate.install_new(&mut graphs, &new, &changed)?;
         for scope in &changed {
             if let Some(graph) = graphs.get_mut(scope) {
                 Arc::make_mut(graph)
@@ -1709,26 +1687,37 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .map_err(credential)?;
             }
         }
-        for (_, statement) in &new {
-            statement.verify(
-                inner.config.publisher,
-                &graphs[&statement.scope()],
-                Some((&inner.config.revocations, now()?)),
-            )?;
-        }
-        for (_, statement) in &new {
-            if let TipStatement::Bookmark(movement) = statement
-                && let (Some(from), Some(to)) = (movement.statement.from, movement.statement.to)
-            {
-                let graph = &graphs[&movement.statement.scope];
-                if !graph.continues_any(from, to).map_err(credential)?
-                    && graph.seal(from).map_err(credential)?.is_none()
+        let mut effective = BTreeMap::<_, std::borrow::Cow<'_, RevocationSet>>::new();
+        for (id, statement) in &new {
+            let scope = statement.scope();
+            let graph = &graphs[&scope];
+            let full = &inner.config.revocations;
+            let current = match origin {
+                TipOrigin::Published => Some((full, now()?)),
+                TipOrigin::Received(_)
+                    if graph.revoked().contains(id)
+                        || statement.chain_place().is_some_and(|(identity, link)| {
+                            full.cut(&identity, &link.lane).is_some()
+                        }) =>
                 {
-                    return Err(denied(
-                        "backward or sideways move must include a close seal for the tip it leaves",
-                    ));
+                    None
                 }
-            }
+                TipOrigin::Received(_) => {
+                    let applicable: &RevocationSet = match effective.entry(scope) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(graph.effective_revocations(full).map_err(credential)?)
+                        }
+                    };
+                    Some((applicable, now()?))
+                }
+            };
+            statement.verify(inner.config.publisher, graph, current)?;
+        }
+        drop(effective);
+        for (_, statement) in &new {
+            let graph = graphs.get(&statement.scope()).ok_or(Error::Conflict)?;
+            statement.record().check_dependencies(graph, &staged)?;
         }
         let old_graphs = inner.graphs.clone();
         let old_tip = inner.workspace.tip;
@@ -1772,8 +1761,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if let Some(stage) = stage {
                 inner.record_schema_stage(stage).await?;
             }
-            let revocations = inner.config.revocations.clone();
-            inner.prune_past_cut(&revocations).await?;
             if let Some((scope, name)) = old_followed.clone() {
                 inner.follow_resolved(scope, &name).await?;
             }
@@ -1782,13 +1769,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     && let Some(seal) =
                         held_seals::bookmark_seal(inner.graph_for(scope)?, inner.workspace.tip)?
                 {
-                    inner
-                        .conn
-                        .execute(
-                            "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?)",
-                            [encode(&scope)?, seal.to_vec()],
-                        )
-                        .await?;
+                    inner.want_bookmark_seal(scope, seal).await?;
                 }
                 inner.revalidate_finalized(scope, true).await?;
             }
@@ -1806,6 +1787,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             {
                 inner.move_authority_on_commit();
             }
+            inner.public_tips_on_commit = stage.is_none();
             inner.publication_fault(3)
         });
         inner.untrack_seeded_ledgers();
@@ -1836,20 +1818,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("schema publication is private"));
         }
         inner = flush_guard(inner, &self.inner).await?;
-        let records=collect_rows(inner.conn.query("SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",bindings(vec![SqlValue::Blob(after.map(|v|v.to_vec()).unwrap_or_default()),SqlValue::Integer(limit as i64)])).await?).await?;
-        records
-            .into_iter()
-            .map(|record| match record.as_slice() {
-                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
-                _ => Err(Error::Corrupt("tip statement".into())),
-            })
-            .collect()
+        let cursor = after.map(|id| id.to_vec()).unwrap_or_default();
+        let records = collect_rows(inner.conn.query(
+            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",
+            bindings(vec![SqlValue::Blob(cursor), SqlValue::Integer(limit as i64)]),
+        ).await?).await?;
+        drop(inner);
+        StatementPage(records).decode()
     }
-    pub(crate) async fn tip_graph_snapshot(
+    pub(crate) async fn listed_tip_ids(
         &self,
         presented: &CredentialChain,
         peer: &CredentialChain,
-    ) -> Result<Vec<TipStatement>, Error> {
+    ) -> Result<Vec<Commitment>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let inner = flushed(inner, &self.inner).await?;
         inner.allow_tip_graph(presented, peer).await?;
@@ -1857,7 +1838,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner
                 .conn
                 .query(
-                    "SELECT statement FROM secure_tip_statements WHERE staged=0 ORDER BY digest",
+                    "SELECT digest FROM secure_tip_statements INDEXED BY secure_listed_tips WHERE staged=0 ORDER BY digest",
                     (),
                 )
                 .await?,
@@ -1865,12 +1846,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
         .await?;
         drop(inner);
         records
-            .into_iter()
+            .iter()
             .map(|record| match record.as_slice() {
-                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
-                _ => Err(Error::Corrupt("tip statement".into())),
+                [SqlValue::Blob(id)] => super::checkpoint::row_of(id),
+                _ => Err(Error::Corrupt("tip statement id".into())),
             })
             .collect()
+    }
+    pub(crate) async fn listed_tip_statements(
+        &self,
+        ids: &[Commitment],
+    ) -> Result<Vec<TipStatement>, Error> {
+        let page = self
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .listed_tip_page(ids)
+            .await?;
+        page.decode()
     }
     pub(crate) async fn allowed_followed_tip(
         &self,
@@ -1904,7 +1897,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("schema publication is private"));
         }
         inner = flush_guard(inner, &self.inner).await?;
-        let mut statements = Vec::with_capacity(ids.len());
+        let mut statements = Vec::new();
         for id in ids {
             let records = collect_rows(
                 inner
@@ -2170,7 +2163,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         lane: PublicKey,
     ) -> Result<(rocky_credentials::ChainLink, Vec<TipStatement>), Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut graph = Arc::unwrap_or_clone(inner.scope_graph(scope)?);
+        let graph = inner.scope_graph(scope)?;
         let staged: BTreeSet<Commitment> = rows(
             &inner.conn,
             "SELECT digest FROM secure_tip_statements WHERE staged=1",
@@ -2182,29 +2175,40 @@ impl<A: RowApplication> EncryptedReplica<A> {
             _ => None,
         })
         .collect();
-        graph.remove_statements(&staged).map_err(credential)?;
-        let next = graph.next_link(&identity, &lane).map_err(credential)?;
-        let statements = graph_statements(&graph)
-            .into_iter()
-            .filter(|statement| {
-                statement
-                    .chain_place()
-                    .is_some_and(|(signer, link)| signer == identity && link.lane == lane)
-            })
-            .collect();
+        let next = graph
+            .next_link_excluding(&identity, &lane, &staged)
+            .map_err(credential)?;
+        let mut statements = Vec::new();
+        for statement in TipRecord::all(&graph) {
+            if statement
+                .chain_place()
+                .is_some_and(|(signer, link)| signer == identity && link.lane == lane)
+                && !staged.contains(&statement.id()?)
+            {
+                statements.push(statement.statement());
+            }
+        }
         Ok((next, statements))
     }
     pub async fn publish_tip_statements(
         &self,
         statements: &[TipStatement],
     ) -> Result<usize, Error> {
-        self.refuse_after_stage(statements).await?;
-        self.check_statements(statements).await?;
-        self.inner
-            .lock(crate::replica::Class::Background)
+        let candidate = self.preview_tip_statements(statements).await?;
+        self.publish_tip_candidate(candidate).await
+    }
+    pub async fn publish_tip_candidate(
+        &self,
+        mut candidate: TipCandidate<'_>,
+    ) -> Result<usize, Error> {
+        {
+            let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+            candidate.refresh(&inner)?;
+            candidate.check(&inner, TipOrigin::Published)?;
+            inner.publication_fault(1)?;
+        }
+        self.admit_tip_statements(candidate, None, TipOrigin::Published)
             .await
-            .publication_fault(1)?;
-        self.admit_tip_statements(statements, None).await
     }
 }
 

@@ -44,8 +44,58 @@ pub async fn installed_tip_schema(
         .await
 }
 
+async fn schema_record(conn: &ScopedConnection, manifest: Commitment) -> Result<Vec<u8>, Error> {
+    let records = collect_rows(
+        conn.query(
+            "SELECT definition,record FROM secure_tip_schemas WHERE manifest=?",
+            [manifest.to_vec()],
+        )
+        .await?,
+    )
+    .await?;
+    let Some([SqlValue::Blob(definition), SqlValue::Blob(record)]) =
+        records.first().map(Vec::as_slice)
+    else {
+        return Err(Error::Corrupt("installed tip schema".into()));
+    };
+    if ApplicationManifest::from_body(definition)
+        .map_err(|error| Error::Corrupt(error.to_string()))?
+        .hash()
+        != manifest
+    {
+        return Err(Error::Corrupt("installed tip commitment".into()));
+    }
+    Ok(record.clone())
+}
+
+pub(super) async fn committed_schema_record(
+    conn: &ScopedConnection,
+    scope: Scope,
+    pending: Commitment,
+) -> Result<Option<Vec<u8>>, Error> {
+    let records = rows(
+        conn,
+        "SELECT scope,manifest FROM secure_followed_tip WHERE id=1",
+    )
+    .await?;
+    let Some(row) = records.first() else {
+        return Ok(None);
+    };
+    let [SqlValue::Blob(domain), SqlValue::Blob(manifest)] = row.as_slice() else {
+        return Err(Error::Corrupt("installed workspace schema".into()));
+    };
+    if decode::<Scope>(domain)? != scope {
+        return Err(denied("installed tip scope mismatch"));
+    }
+    if manifest.as_slice() != pending {
+        return Ok(None);
+    }
+    schema_record(conn, pending).await.map(Some)
+}
+
 pub(super) async fn installed_tip_schema_of(
     conn: &ScopedConnection,
+    opening: &mut tips::OpeningTips,
     scope: Scope,
     publisher: PublicKey,
     from: Option<TipId>,
@@ -80,48 +130,32 @@ pub(super) async fn installed_tip_schema_of(
         return Err(Error::Corrupt("installed tip root".into()));
     };
     let root = checkpoint::row_of(root)?;
-    let mut graph = rocky_credentials::TipGraph::new(scope, root);
-    let mut statements = Vec::new();
-    for row in rows(conn, "SELECT statement FROM secure_tip_statements").await? {
-        let [SqlValue::Blob(bytes)] = row.as_slice() else {
-            return Err(Error::Corrupt("installed tip statement".into()));
-        };
-        let statement: TipStatement = decode(bytes)?;
-        if statement.scope() == scope {
-            statement.append(&mut graph);
-            statements.push(statement);
+    opening.read(conn, MAX_SECURE_FRAME).await?;
+    let verified = opening.verify(scope, root, publisher)?;
+    let manifest = verified.graph.schema_any(tip).map_err(credential)?;
+    let record = schema_record(conn, manifest).await?;
+    let continues = match from {
+        None => false,
+        Some(source) if source == tip => true,
+        Some(source) => {
+            let metadata = rows(conn, "SELECT revocations FROM secure_metadata WHERE id=1").await?;
+            let Some([SqlValue::Blob(bytes)]) = metadata.first().map(Vec::as_slice) else {
+                return Err(Error::Corrupt("installed tip revocations".into()));
+            };
+            let removals = RevocationSet::from_bytes(bytes).map_err(credential)?;
+            removals
+                .verify_in(rocky_credentials::DatabaseContext { publisher, scope })
+                .map_err(credential)?;
+            verified
+                .applying(&removals)?
+                .continues(source, tip)
+                .unwrap_or(false)
         }
-    }
-    for statement in statements {
-        statement.verify(publisher, &graph, None)?;
-    }
-    let manifest = graph.schema_any(tip).map_err(credential)?;
-    let records = collect_rows(
-        conn.query(
-            "SELECT definition,record FROM secure_tip_schemas WHERE manifest=?",
-            [manifest.to_vec()],
-        )
-        .await?,
-    )
-    .await?;
-    let Some([SqlValue::Blob(definition), SqlValue::Blob(record)]) =
-        records.first().map(Vec::as_slice)
-    else {
-        return Err(Error::Corrupt("installed tip schema".into()));
     };
-    if ApplicationManifest::from_body(definition)
-        .map_err(|error| Error::Corrupt(error.to_string()))?
-        .hash()
-        != manifest
-    {
-        return Err(Error::Corrupt("installed tip commitment".into()));
-    }
-    let continues =
-        from.is_some_and(|from| from == tip || graph.continues(from, tip).unwrap_or(false));
     Ok(Some(InstalledTipSchema {
         tip,
         manifest,
-        record: record.clone(),
+        record,
         continues,
     }))
 }
@@ -355,7 +389,10 @@ impl<A: RowApplication> Inner<A> {
         let Some((scope, name)) = &self.workspace.followed else {
             return Ok(None);
         };
-        let graph = self.graph_for(*scope)?;
+        let graph = self
+            .graphs
+            .get(scope)
+            .ok_or_else(|| denied("unknown tip graph"))?;
         let Some(target) = graph.bookmark(name).map_err(credential)? else {
             return Ok(None);
         };
@@ -371,7 +408,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(Requirements {
             domain: *scope,
-            graph: graph.clone(),
+            graph: Arc::clone(graph),
             path,
             retained: BTreeSet::new(),
             required: BTreeSet::new(),
@@ -413,13 +450,15 @@ impl<A: RowApplication> Inner<A> {
             retained.insert(self.workspace.tip);
         }
         let mut genesis_base = scopes.is_empty();
-        for (_, id) in scopes {
+        for (scope, id) in scopes {
             if let Some(seal) = self.base_seal(id).await? {
                 retained.insert(graph.seal_by_id(seal).map_err(credential)?.statement.tip);
             } else {
                 genesis_base = true;
             }
-            if let Some(staging) = self.staging(id).await? {
+            if self.waits_for_direct_import(scope)
+                && let Some(staging) = self.staging(id).await?
+            {
                 retained.insert(staging.signed.statement.tip);
             }
         }
@@ -491,7 +530,7 @@ async fn reinstall_switch_source<A: RowApplication>(
 
 struct Requirements {
     domain: rocky_core::Scope,
-    graph: TipGraph,
+    graph: Arc<TipGraph>,
     path: Vec<TipId>,
     retained: BTreeSet<TipId>,
     required: BTreeSet<(TipId, Commitment)>,
@@ -724,6 +763,9 @@ impl<A: RowApplication> Inner<A> {
                 super::generation::ENGINE_UPGRADE_REQUIRED.into(),
             ));
         }
+        inner
+            .merge_revocations(&config.security.revocations)
+            .await?;
         let (scope, name) = inner
             .workspace
             .followed
@@ -1073,8 +1115,17 @@ impl<A: RowApplication> Inner<A> {
             return self.reconcile_staged_switch().await;
         }
         if let Some(target) = self.bookmark_target(scope, name)? {
-            self.switch_tip(scope, name, target).await?;
+            return self.switch_tip(scope, name, target).await;
         }
+        self.conn
+            .execute(
+                "DELETE FROM secure_pending_schema WHERE id=1 AND scope=? AND bookmark=?",
+                bindings(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Text(name.into()),
+                ]),
+            )
+            .await?;
         Ok(())
     }
     pub(super) async fn reconcile_staged_switch(&mut self) -> Result<(), Error> {
@@ -1522,6 +1573,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a partially authored schema publication never withdraws",
             ));
         }
+        inner
+            .merge_revocations(&config.security.revocations)
+            .await?;
         inner.withdraw_stage(&stage, app, config).await?;
         drop(inner);
         self.settle().await

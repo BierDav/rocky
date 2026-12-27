@@ -26,7 +26,7 @@ struct Bundle {
     record: crate::tip_schemas::Record,
     genesis: String,
     bootstrap: crate::tip_schemas::Bootstrap,
-    listed_statements: crate::tip_schemas::ListedStatements,
+    listed_statements: Option<crate::tip_schemas::Inventory>,
     revocations: RevocationSet,
     links: CredentialChain,
     access: crate::Access,

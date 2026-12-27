@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod distance;
+pub(crate) mod distance;
 #[cfg(any(test, feature = "test-support"))]
 mod faults;
 use super::{
@@ -88,7 +88,7 @@ pub struct Hub {
     protocol_dials: Mutex<HashMap<(String, String, Protocol), usize>>,
     link_messages: Mutex<HashMap<String, usize>>,
     #[cfg(test)]
-    distances: Mutex<HashMap<[String; 2], std::time::Duration>>,
+    distances: Mutex<HashMap<[String; 2], distance::Path>>,
     links: Mutex<Vec<OpenPipe>>,
     dial_events: tokio::sync::watch::Sender<()>,
     written: tokio::sync::watch::Sender<usize>,
@@ -192,11 +192,19 @@ impl Hub {
             .insert(pair(a, b), faults);
     }
     #[cfg(test)]
-    pub(crate) fn set_distance(&self, a: &str, b: &str, one_way: std::time::Duration) {
+    pub(crate) fn set_distance(
+        &self,
+        a: &str,
+        b: &str,
+        one_way: std::time::Duration,
+        bits_per_second: Option<u64>,
+    ) -> distance::Path {
+        let path = distance::Path::new(a, one_way, bits_per_second);
         self.distances
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(pair(a, b), one_way);
+            .insert(pair(a, b), path.clone());
+        path
     }
     /// Takes the link between two nodes down or back up; taking it down severs open streams.
     #[cfg(any(test, feature = "test-support"))]
@@ -932,7 +940,7 @@ impl Transport for Node {
                 .map_err(|_| "hub poisoned")?
                 .get(&pair(&self.name, address))
             {
-                Some(one_way) => distance::across(far, *one_way),
+                Some(path) => path.across(far, &self.name),
                 None => far,
             };
             let taps = self.hub.taps([&self.name, address]);

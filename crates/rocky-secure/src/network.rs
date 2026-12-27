@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 mod budgets;
 mod chains;
 mod checkpoints;
-pub use checkpoints::SealPull;
+pub use checkpoints::{SealImports, counts_against_checkpoint};
 mod contacts;
 pub mod link;
 pub use contacts::{ContactFuture, ContactHandler, ContactHint, ContactRequest, ContactResponse};
@@ -59,6 +59,7 @@ impl std::fmt::Display for Revoked {
 }
 impl std::error::Error for Revoked {}
 const AUTHENTICATION_FAILED: &str = "link authentication failed";
+const BUDGET_EXHAUSTED: &str = "native session byte budget exhausted";
 
 #[derive(Serialize, Deserialize)]
 struct Hello {
@@ -310,6 +311,7 @@ enum SessionIo {
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SentCounts {
+    pub placement_requests: usize,
     pub statements: usize,
     pub ranges: usize,
     pub acknowledgments: usize,
@@ -320,6 +322,8 @@ pub(crate) struct SentCounts {
     pub held_token_scopes: usize,
 }
 pub struct NativeSession {
+    #[cfg(test)]
+    pub(crate) disconnect_before_pull: bool,
     #[cfg(test)]
     pub(crate) sent_counts: SentCounts,
     #[cfg(test)]
@@ -457,6 +461,8 @@ impl NativeSession {
             tip_incoming: Vec::new(),
             tip_graph: None,
             #[cfg(test)]
+            disconnect_before_pull: false,
+            #[cfg(test)]
             sent_counts: SentCounts::default(),
             #[cfg(test)]
             settled_bytes: 0,
@@ -507,11 +513,21 @@ impl NativeSession {
         #[cfg(test)]
         match &message {
             Message::Tips(
-                TipMessage::Statements { statements, .. } | TipMessage::Push { statements, .. },
+                TipMessage::Statements { statements, .. }
+                | TipMessage::Push { statements, .. }
+                | TipMessage::History { statements, .. },
             ) => self.sent_counts.statements += statements.len(),
+            Message::Placements(PlacementMessage::Request(_)) => {
+                self.sent_counts.placement_requests += 1
+            }
             Message::Rows(RowMessage::Range { .. }) => self.sent_counts.ranges += 1,
             Message::Rows(RowMessage::Held { .. }) => self.sent_counts.acknowledgments += 1,
             Message::Checkpoints(CheckpointMessage::CheckpointPull { .. }) => {
+                if self.disconnect_before_pull
+                    && let SessionIo::Channel(channel) = &self.stream
+                {
+                    channel.disconnect();
+                }
                 self.sent_counts.checkpoint_requests += 1
             }
             Message::Checkpoints(CheckpointMessage::CheckpointRows { .. }) => {
@@ -737,7 +753,7 @@ impl NativeSession {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or_else(|| denied("native session byte budget exhausted"))?;
+            .ok_or_else(|| denied(BUDGET_EXHAUSTED))?;
         Ok(())
     }
     pub async fn serve<A: RowApplication>(
@@ -839,7 +855,10 @@ impl NativeSession {
             Message::Checkpoints(message) => self.answer_checkpoints(replica, message).await,
             Message::Frontiers(message) => self.answer_frontiers(replica, message).await,
             Message::HeldChanges(message) => self.answer_held(replica, message).await,
-            Message::Tips(message) => self.answer_tips(replica, message).await,
+            Message::Tips(message) => {
+                let result = self.answer_tips(replica, message).await;
+                self.finish_tip_request(result)
+            }
             Message::Placements(message) => self.answer_placements(replica, message).await,
             Message::Delivery(_) => Err(denied("this peer serves no envelope delivery")),
             _ => Err(denied("unexpected native request")),

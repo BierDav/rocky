@@ -24,6 +24,18 @@ pub struct SchemaStage {
     pub parents: Vec<String>,
 }
 
+impl SchemaStage {
+    pub fn check_size(&self) -> Result<(), Error> {
+        if encode(self)?.len() > MAX_SECURE_FRAME {
+            return Err(Error::Quota {
+                resource: "schema stage",
+                limit: MAX_SECURE_FRAME,
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn migration_parent_name(publication: Commitment, index: usize) -> String {
     let hex: String = publication
         .iter()
@@ -71,10 +83,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(super) async fn check_schema_stage(&self, stage: &SchemaStage) -> Result<(), Error> {
-        if stage.statements.len() > 3 || stage.statements.len() < 2 {
-            return Err(denied("schema statement count"));
-        }
+    pub(super) async fn check_schema_stage(
+        &self,
+        stage: &SchemaStage,
+        proposed: &TipCandidate<'_>,
+    ) -> Result<(), Error> {
         if self.private_schema().await? {
             return Err(denied("a schema publication is already pending"));
         }
@@ -88,13 +101,7 @@ impl<A: RowApplication> Inner<A> {
                 "schema publication must leave its followed open tip",
             ));
         }
-        let mut candidate = graph.clone();
-        for statement in &stage.statements {
-            if statement.scope() != stage.scope {
-                return Err(denied("schema publication scope"));
-            }
-            statement.append(&mut candidate);
-        }
+        let candidate = proposed.graph(stage.scope)?;
         if !candidate
             .succeeds(stage.source, stage.target)
             .map_err(credential)?
@@ -157,7 +164,10 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .is_empty())
     }
-    pub(super) async fn commit_schema_stage(&self, publication: Commitment) -> Result<(), Error> {
+    pub(super) async fn commit_schema_stage(
+        &mut self,
+        publication: Commitment,
+    ) -> Result<(), Error> {
         let records = collect_rows(
             self.conn
                 .query(
@@ -182,7 +192,7 @@ impl<A: RowApplication> Inner<A> {
         self.drop_migration_parents(&stage).await?;
         Ok(())
     }
-    pub(super) async fn release_schema_stage(&self, stage: &SchemaStage) -> Result<(), Error> {
+    pub(super) async fn release_schema_stage(&mut self, stage: &SchemaStage) -> Result<(), Error> {
         if stage
             .statements
             .iter()
@@ -210,12 +220,14 @@ impl<A: RowApplication> Inner<A> {
             return Err(denied("staged schema no longer wins its bookmark"));
         }
         for statement in &stage.statements {
-            self.conn
+            self.public_tips_on_commit |= self
+                .conn
                 .execute(
-                    "UPDATE secure_tip_statements SET staged=0 WHERE digest=?",
+                    "UPDATE secure_tip_statements SET staged=0 WHERE digest=? AND staged=1",
                     [statement.id()?.to_vec()],
                 )
-                .await?;
+                .await?
+                != 0;
         }
         self.conn
             .execute(
@@ -249,12 +261,20 @@ impl<A: RowApplication> Inner<A> {
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn stage_schema(&self, stage: SchemaStage) -> Result<(), Error> {
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .check_schema_stage(&stage)
-            .await?;
-        self.check_statements(&stage.statements).await?;
+        stage.check_size()?;
+        if !(2..=3).contains(&stage.statements.len()) {
+            return Err(denied("schema statement count"));
+        }
+        if stage.statements.iter().any(|s| s.scope() != stage.scope) {
+            return Err(denied("schema publication scope"));
+        }
+        let candidate = {
+            let inner = self.inner.lock(crate::replica::Class::Background).await;
+            let candidate = TipCandidate::build(&inner, &stage.statements)?;
+            inner.check_schema_stage(&stage, &candidate).await?;
+            candidate.check(&inner, super::tips::TipOrigin::Published)?;
+            candidate
+        };
         #[cfg(test)]
         let pause = self
             .inner
@@ -267,7 +287,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             pause.reached.send(()).map_err(|_| Error::InjectedFailure)?;
             pause.resume.await.map_err(|_| Error::InjectedFailure)?;
         }
-        self.admit_tip_statements(&stage.statements, Some(&stage))
+        self.admit_tip_statements(candidate, Some(&stage), super::tips::TipOrigin::Published)
             .await?;
         Ok(())
     }

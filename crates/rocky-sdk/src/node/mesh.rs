@@ -194,27 +194,25 @@ impl Node {
         transport: &dyn Transport,
         id: rocky_secure::PeerId,
         contact: &Contact,
+        guard: &SyncGuard,
         attempt: &mut crate::status::Attempt,
     ) -> Result<Option<live_links::HeldLink>, Failure> {
-        let addresses = contact.addresses(transport);
         let (Some(service), Some(owner)) = (
             self.current(),
             self.owner.get().and_then(std::sync::Weak::upgrade),
         ) else {
             return Ok(None);
         };
-        let settings = self.settings.lock().await.clone();
-        if addresses.is_empty() || settings.expires() <= now()? {
+        if contact.addresses(transport).is_empty() || self.settings.lock().await.expires() <= now()?
+        {
             return Ok(None);
         }
         attempt.stage(crate::AttemptStage::Dial);
-        let stream = transport
-            .session(&addresses, self.domain().scope)
-            .await
-            .map_err(ServiceError::dial_failed)?;
-        attempt.stage(crate::AttemptStage::Admission);
-        match Box::pin(owner.admit_link(service.clone(), stream, Some(id), settings, None)).await {
-            Err(error) if error.is::<ServiceError>() => Err(error),
+        let target = live_links::DialTarget::Saved(id, contact);
+        match Box::pin(owner.dial_link(&service, transport, target, guard, attempt)).await {
+            Err(error) if error.is::<ServiceError>() || error.is::<SyncTargetChanged>() => {
+                Err(error)
+            }
             Err(error) => {
                 let _the_pass_renews_and_reports = self.absorb_revocations(Some(&error)).await;
                 Ok(None)
@@ -256,7 +254,10 @@ impl Node {
                 .take(crate::enrollment::MAX_DIALED)
                 .collect()
         };
-        let saved = self.settings.lock().await.clone();
+        if ready.is_empty() {
+            return linked;
+        }
+        let mut guard = self.sync_guard().await;
         for (id, contact) in &ready {
             let mut attempt = self.observations.begin(
                 HEXLOWER.encode(id.as_bytes()),
@@ -265,7 +266,7 @@ impl Node {
             );
             if by == ResolveBy::Link {
                 match self
-                    .link_saved_contact(transport, *id, contact, &mut attempt)
+                    .link_saved_contact(transport, *id, contact, &guard, &mut attempt)
                     .await
                 {
                     Ok(Some(link)) => {
@@ -281,10 +282,24 @@ impl Node {
                     }
                 }
             }
+            let target = live_links::DialTarget::Saved(*id, contact);
+            let saved = match self.revalidate_retry(&mut guard, target).await {
+                Ok(saved) => saved,
+                Err(error) => {
+                    let failure = crate::status::failure(&error, &attempt.current_stage());
+                    attempt.finish(Some(failure));
+                    continue;
+                }
+            };
             match saved.resolve_saved_route(transport, *id).await {
                 Ok(Some(node)) => {
-                    self.settings.lock().await.bind_saved_contact(node);
-                    attempt.finish(None);
+                    let mut settings = self.settings.lock().await;
+                    if guard.check(self, target, &settings).is_ok() {
+                        settings.bind_saved_contact(node);
+                        attempt.finish(None);
+                    } else {
+                        attempt.finish_empty();
+                    }
                 }
                 Ok(None) => {
                     attempt.finish_empty();
@@ -297,17 +312,14 @@ impl Node {
                 }
             }
         }
-        for (id, _) in ready
+        for (id, contact) in ready
             .iter()
             .filter(|(_, contact)| contact.routes.is_empty())
         {
-            if !self
-                .settings
-                .lock()
-                .await
-                .unresolved_contacts()
-                .iter()
-                .any(|(peer, _)| peer == id)
+            let saved = self.settings.lock().await.clone();
+            if guard
+                .check(self, live_links::DialTarget::Saved(*id, contact), &saved)
+                .is_err()
             {
                 continue;
             }

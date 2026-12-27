@@ -6,6 +6,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_position_sources(hash BLOB NOT NULL,kind INTEGER NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,signer BLOB NOT NULL,tip BLOB NOT NULL,log_sequence INTEGER NOT NULL,pending INTEGER NOT NULL,applied INTEGER NOT NULL,PRIMARY KEY(hash,kind)) WITHOUT ROWID",
     "CREATE INDEX secure_position_sources_seal ON secure_position_sources(scope,tip,author,sequence,kind,hash)",
     "CREATE INDEX secure_position_sources_domain ON secure_position_sources(scope,author,sequence,kind,pending)",
+    "CREATE INDEX secure_position_sources_endpoint ON secure_position_sources(scope,author,signer,log_sequence) WHERE kind<>2",
     "CREATE INDEX secure_position_sources_log ON secure_position_sources(scope,signer,tip,author,applied,log_sequence)",
     "CREATE TABLE secure_position_ranges(scope BLOB NOT NULL,author BLOB NOT NULL,kind INTEGER NOT NULL,pending INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,CHECK(start<=end),PRIMARY KEY(scope,author,kind,pending,start)) WITHOUT ROWID",
     "CREATE TABLE secure_log_ranges(scope BLOB NOT NULL,author BLOB NOT NULL,tip BLOB NOT NULL,applied INTEGER NOT NULL,domain_author BLOB NOT NULL,delta INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,CHECK(start<=end),PRIMARY KEY(scope,author,tip,applied,domain_author,delta,start)) WITHOUT ROWID",
@@ -556,6 +557,14 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+pub(super) struct LogSpan {
+    pub(super) signer: PublicKey,
+    pub(super) author: WriterId,
+    pub(super) first: u64,
+    pub(super) last: u64,
+    pub(super) position: u64,
+}
+
 type Positions = (
     BTreeMap<WriterId, Runs>,
     BTreeMap<(ResourceScope, WriterId), u64>,
@@ -643,6 +652,90 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(result)
+    }
+
+    pub(super) async fn other_table_positions(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<BTreeMap<WriterId, Runs>, Error> {
+        let mut positions = BTreeMap::<WriterId, Vec<(u64, u64)>>::new();
+        for range in self
+            .position_ranges(scope.domain)
+            .await?
+            .iter()
+            .filter(|range| range.scope != scope)
+        {
+            positions
+                .entry(range.author)
+                .or_default()
+                .push((range.start, range.end));
+        }
+        Ok(positions
+            .into_iter()
+            .map(|(author, ranges)| (author, Runs::union(ranges)))
+            .collect())
+    }
+
+    pub(super) async fn contiguous_position(
+        &self,
+        scope: ResourceScope,
+        author: WriterId,
+    ) -> Result<u64, Error> {
+        let keyed = self.has_scope_key(scope);
+        let mut last = 0;
+        for log in self.frontier(scope).await?.logs {
+            let through = if keyed { log.applied } else { log.held };
+            if through == 0 {
+                continue;
+            }
+            let mut rows = self.conn.query(
+                "SELECT sequence FROM secure_position_sources WHERE scope=? AND author=? AND signer=? AND log_sequence<? AND kind<>2 ORDER BY log_sequence DESC LIMIT 1",
+                bindings(vec![SqlValue::Blob(encode(&scope)?), writer_value(author), SqlValue::Blob(log.author.as_bytes().to_vec()), SqlValue::Integer(i64::try_from(through).unwrap_or(i64::MAX))]),
+            ).await?;
+            if let Some(row) = rows.next().await? {
+                let position = u64::try_from(row.get::<i64>(0)?)
+                    .map_err(|_| Error::Corrupt("log position".into()))?;
+                last = last.max(position);
+            }
+        }
+        Ok(last)
+    }
+
+    pub(in crate::replica) async fn log_spans(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<LogSpan>, Error> {
+        let spans = collect_rows(self.conn.query(
+            "SELECT author,domain_author,start,end,start+delta FROM secure_log_ranges WHERE scope=?",
+            [encode(&scope)?],
+        ).await?).await?;
+        #[cfg(test)]
+        self.span_rows
+            .fetch_add(spans.len() as u64, Ordering::Relaxed);
+        spans
+            .into_iter()
+            .map(|row| {
+                let [
+                    SqlValue::Blob(signer),
+                    SqlValue::Blob(author),
+                    SqlValue::Integer(start),
+                    SqlValue::Integer(end),
+                    SqlValue::Integer(position),
+                ] = row.as_slice()
+                else {
+                    return Err(Error::Corrupt("log span".into()));
+                };
+                let (first, last) = interval(*start, *end)?;
+                Ok(LogSpan {
+                    signer: crate::writer::writer_key(stored_writer(signer)?)?,
+                    author: stored_writer(author)?,
+                    first,
+                    last,
+                    position: u64::try_from(*position)
+                        .map_err(|_| Error::Corrupt("log position".into()))?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn pending_at(

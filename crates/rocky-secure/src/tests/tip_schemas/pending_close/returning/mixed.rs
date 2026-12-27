@@ -444,7 +444,7 @@ impl History {
             .seal_contents(lineage.domain, source, close)
             .await
             .unwrap();
-        let mut statement = compaction::sign_contents(lineage, source, contents).statement;
+        let mut statement = compaction::sign_contents(lineage, source, contents).into_statement();
         statement.action = if close {
             SealAction::Close
         } else {

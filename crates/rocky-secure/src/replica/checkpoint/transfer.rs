@@ -1,4 +1,5 @@
 use super::*;
+use crate::replica::identity::receipts::semantic_refusal;
 
 mod exports;
 pub(in crate::replica) use exports::ExportLeases;
@@ -129,7 +130,7 @@ struct OpenedPage {
     headers: Vec<Arc<crypto::CreationHeader>>,
     authors: stamp_authors::Authors,
     next: Option<Commitment>,
-    signature: Signature,
+    signature: Option<Signature>,
 }
 struct ExportSource {
     authority: u64,
@@ -154,8 +155,25 @@ enum PageMetadata<'a> {
 struct PageStep {
     rows: Vec<(Commitment, PageRow, Materialized)>,
     next: Option<Commitment>,
-    signature: Signature,
+    signature: Option<Signature>,
     delta: Sets,
+}
+fn resumed_signature(
+    cut: Option<Commitment>,
+    after: Option<Commitment>,
+    signature: Signature,
+    rows: impl Iterator<Item = Commitment>,
+) -> Result<Option<Signature>, Error> {
+    if cut == after {
+        return Ok(Some(signature));
+    }
+    let mut rows = rows.skip_while(|row| Some(*row) < after);
+    if cut > after || rows.next() != after || rows.next().is_none() {
+        return Err(denied(
+            "checkpoint page does not cross the requested cursor",
+        ));
+    }
+    Ok(None)
 }
 fn open_page(
     page: CheckpointPage,
@@ -167,7 +185,6 @@ fn open_page(
     crypto: &crypto::Cache,
 ) -> Result<OpenedPage, Error> {
     if plain.checkpoint != page.checkpoint
-        || plain.after != page.after
         || plain.next != page.next
         || plain.rows.is_empty() && plain.next.is_some()
         || plain.rows.len() > PAGE_ROWS
@@ -247,7 +264,7 @@ fn open_page(
             return Err(denied("checkpoint page repeats a creation header"));
         }
     }
-    let mut last = cursor;
+    let mut last = plain.after;
     let mut clocks = BTreeMap::new();
     let mut rows = Vec::with_capacity(plain.rows.len());
     for row in plain.rows {
@@ -331,6 +348,13 @@ fn open_page(
     if sets.values().any(|named| !named) {
         return Err(denied("checkpoint page carries unnamed author bindings"));
     }
+    let signature = resumed_signature(
+        plain.after,
+        cursor,
+        plain.signature,
+        rows.iter().map(|(row, ..)| *row),
+    )?;
+    rows.retain(|(row, ..)| Some(*row) > cursor);
     Ok(OpenedPage {
         rows,
         authors: plain.authors,
@@ -345,7 +369,7 @@ fn open_page(
             .map(|set| set.into_vec())
             .collect(),
         next: plain.next,
-        signature: plain.signature,
+        signature,
     })
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,6 +386,7 @@ pub(in crate::replica) struct Staging {
     pub(in crate::replica) complete: bool,
     pub(super) sets: Sets,
     pub(super) direct: bool,
+    pub(super) patience: i64,
 }
 
 fn expect_page(staging: &Staging, page: &CheckpointPage) -> Result<(), Error> {
@@ -380,7 +405,7 @@ fn expect_page(staging: &Staging, page: &CheckpointPage) -> Result<(), Error> {
 struct ReplayedPage {
     after: Option<Commitment>,
     next: Option<Commitment>,
-    signature: Signature,
+    signature: Option<Signature>,
     rows: Vec<(Commitment, Vec<u8>)>,
 }
 
@@ -390,13 +415,12 @@ fn open_replayed_page(
     staging: &Staging,
 ) -> Result<ReplayedPage, Error> {
     let plain: PagePlain = decode(&page.rows.open(key)?)?;
-    let rows = plain
+    let mut rows = plain
         .rows
         .iter()
         .map(|row| Ok((row_of(&row.row)?, row.fields.clone())))
         .collect::<Result<Vec<_>, Error>>()?;
     if plain.checkpoint != page.checkpoint
-        || plain.after != page.after
         || plain.next != page.next
         || rows.len() > PAGE_ROWS
         || plain.next.is_some() && plain.next != rows.last().map(|(row, _)| *row)
@@ -417,17 +441,24 @@ fn open_replayed_page(
     {
         return Err(denied("checkpoint page signature mismatch"));
     }
-    let mut last = staging.cursor;
+    let mut last = plain.after;
     for (row, _) in &rows {
         if last.is_some_and(|last| *row <= last) {
             return Err(denied("checkpoint rows out of order"));
         }
         last = Some(*row);
     }
+    let signature = resumed_signature(
+        plain.after,
+        staging.cursor,
+        plain.signature,
+        rows.iter().map(|(row, _)| *row),
+    )?;
+    rows.retain(|(row, _)| Some(*row) > staging.cursor);
     Ok(ReplayedPage {
         after: page.after,
         next: plain.next,
-        signature: plain.signature,
+        signature,
         rows,
     })
 }
@@ -492,7 +523,7 @@ impl<A: RowApplication> Inner<A> {
         let mut result = self
             .conn
             .query(
-                "SELECT signed,cursor,complete,sets,direct FROM secure_rebootstrap WHERE scope=?",
+                "SELECT signed,cursor,complete,sets,direct,patience FROM secure_rebootstrap WHERE scope=?",
                 [id],
             )
             .await?;
@@ -508,6 +539,7 @@ impl<A: RowApplication> Inner<A> {
             complete: row.get::<i64>(2)? == 1,
             sets: Sets::from_bytes(&row.get::<Vec<u8>>(3)?)?,
             direct: row.get::<i64>(4)? == 1,
+            patience: row.get::<i64>(5)?,
         }))
     }
     pub(in crate::replica) async fn verify_import_statement(
@@ -576,35 +608,11 @@ impl<A: RowApplication> Inner<A> {
             .is_ok_and(|seal| seal.statement.tip == statement.tip)
             && self.path_index(statement.scope.domain, sealed)?.is_some())
     }
-    pub(crate) async fn importing(&self, scope: ResourceScope) -> Result<bool, Error> {
-        let Some(id) = self.find_scope_id(scope).await? else {
-            return Ok(self.importing.contains(&scope));
-        };
-        if self.importing.contains(&scope) {
-            let mut held = match self.replayed_scope(scope) {
-                true => {
-                    self.conn
-                        .query("SELECT 1 FROM secure_applied WHERE scope=? LIMIT 1", [id])
-                        .await?
-                }
-                false => {
-                    self.conn
-                        .query(
-                            "SELECT 1 FROM secure_row_records WHERE scope=? LIMIT 1",
-                            [encode(&scope)?],
-                        )
-                        .await?
-                }
-            };
-            if held.next().await?.is_none() {
-                return Ok(true);
-            }
+    pub(crate) async fn import_incomplete(&self, scope: ResourceScope) -> Result<bool, Error> {
+        if self.waits_for_direct_import(scope) {
+            return Ok(true);
         }
-        let mut staged = self
-            .conn
-            .query("SELECT 1 FROM secure_rebootstrap WHERE scope=?", [id])
-            .await?;
-        Ok(staged.next().await?.is_some())
+        Ok(self.bootstrap_intent.contains(&scope) && !self.holds_scope(scope).await?)
     }
     async fn expected_page(&self, page: &CheckpointPage) -> Result<([u8; 32], Staging), Error> {
         let scope = page.scope;
@@ -817,21 +825,12 @@ impl<A: RowApplication> Inner<A> {
             row.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec()))
         };
         if finished {
-            self.conn
-                .execute(
-                    "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(after.map(|row| row.to_vec()).unwrap_or_default()),
-                        row(page.next),
-                        SqlValue::Blob(page.signature.to_bytes().to_vec()),
-                    ]),
-                )
+            self.store_page_signature(id, after, page.next, page.signature)
                 .await?;
         }
         self.conn
             .execute(
-                "UPDATE secure_rebootstrap SET cursor=?,complete=?,sets=? WHERE scope=?",
+                "UPDATE secure_rebootstrap SET cursor=?,complete=?,sets=?,misses=0,session=NULL WHERE scope=?",
                 bindings(vec![
                     row(cursor),
                     SqlValue::Integer(i64::from(finished && page.next.is_none())),
@@ -934,7 +933,22 @@ impl<A: RowApplication> Inner<A> {
         }
         self.reproject(scope).await?;
         self.reseed_ledger(scope, id).await?;
-        self.clear_staging(id).await
+        self.clear_staging(id).await?;
+        self.direct_on_commit.insert(scope, false);
+        Ok(())
+    }
+    pub(crate) fn update_direct_if_committed(&mut self, committed: bool) {
+        let changes = std::mem::take(&mut self.direct_on_commit);
+        if !committed {
+            return;
+        }
+        for (scope, direct) in changes {
+            if direct {
+                self.direct.insert(scope);
+            } else {
+                self.released_direct |= self.direct.remove(&scope);
+            }
+        }
     }
     pub(in crate::replica) async fn load_direct(&mut self) -> Result<(), Error> {
         let mut direct = BTreeSet::new();
@@ -956,15 +970,41 @@ impl<A: RowApplication> Inner<A> {
         self.direct = direct;
         Ok(())
     }
+    async fn store_page_signature(
+        &self,
+        id: i64,
+        after: Option<Commitment>,
+        next: Option<Commitment>,
+        signature: Option<Signature>,
+    ) -> Result<(), Error> {
+        if let Some(signature) = signature {
+            self.conn
+                .execute(
+                    "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(id),
+                        SqlValue::Blob(after.map(|row| row.to_vec()).unwrap_or_default()),
+                        next.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec())),
+                        SqlValue::Blob(signature.to_bytes().to_vec()),
+                    ]),
+                )
+                .await?;
+        } else {
+            self.conn
+                .execute("DELETE FROM secure_rebootstrap_pages WHERE scope=?", [id])
+                .await?;
+        }
+        Ok(())
+    }
     async fn page_record(
         &self,
         id: i64,
         after: Option<Commitment>,
-    ) -> Result<Option<(Option<Commitment>, Signature)>, Error> {
+    ) -> Result<Option<(Option<Commitment>, PageCut)>, Error> {
         let record = collect_rows(
             self.conn
                 .query(
-                    "SELECT next,signature FROM secure_checkpoint_pages WHERE scope=? AND after=?",
+                    "SELECT after,next,signature FROM secure_checkpoint_pages WHERE scope=? AND after<=? ORDER BY after DESC LIMIT 1",
                     bindings(vec![
                         SqlValue::Integer(id),
                         SqlValue::Blob(after.map(|row| row.to_vec()).unwrap_or_default()),
@@ -975,9 +1015,74 @@ impl<A: RowApplication> Inner<A> {
         .await?;
         match record.first().map(Vec::as_slice) {
             None => Ok(None),
-            Some([next, SqlValue::Blob(signature)]) => Ok(Some(page_cut(next, signature)?)),
+            Some([SqlValue::Blob(after), next, SqlValue::Blob(signature)]) => Ok(Some((
+                if after.is_empty() {
+                    None
+                } else {
+                    Some(row_of(after)?)
+                },
+                page_cut(next, signature)?,
+            ))),
             Some(_) => Err(Error::Corrupt("checkpoint page record".into())),
         }
+    }
+    pub(in crate::replica) async fn passes_on(
+        &self,
+        id: i64,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        match signed.verify_authority(self, now()?) {
+            Err(error) if semantic_refusal(&error) => return Ok(false),
+            verified => verified?,
+        }
+        let signs_its_pages = self.checkpoint_key(signed).is_some();
+        Ok(signed.statement.no_frames()
+            || signs_its_pages
+            || self.page_record(id, None).await?.is_some())
+    }
+    pub(super) async fn start_download(
+        &mut self,
+        id: i64,
+        signed: &SignedCheckpoint,
+        pull: bool,
+    ) -> Result<(), Error> {
+        let statement = &signed.statement;
+        let scope = statement.scope;
+        let bytes = signed.to_bytes()?;
+        let mut patience = 1;
+        if let Some(staging) = self.staging(id).await? {
+            if (!staging.direct || !pull) && staging.signed.statement.same_content(statement) {
+                staging.signed.verify_signature()?;
+                if staging.signed.id()? != signed.id()? {
+                    self.conn
+                        .execute("DELETE FROM secure_rebootstrap_pages WHERE scope=?", [id])
+                        .await?;
+                    self.conn
+                        .execute(
+                            "UPDATE secure_rebootstrap SET signed=? WHERE scope=?",
+                            bindings(vec![SqlValue::Blob(bytes), SqlValue::Integer(id)]),
+                        )
+                        .await?;
+                }
+                return Ok(());
+            }
+            if staging.cursor.is_some() && !staging.complete {
+                patience = staging.patience.saturating_mul(2);
+            }
+            if staging.direct {
+                self.abort_direct(scope, id).await?;
+            }
+            self.clear_staging(id).await?;
+        }
+        let direct = !pull && !statement.no_frames() && !self.holds_anything(scope, id).await?;
+        if !pull {
+            self.direct_on_commit.insert(scope, direct);
+        }
+        self.conn.execute(
+            "INSERT INTO secure_rebootstrap(scope,signed,complete,sets,direct,patience) VALUES(?,?,?,?,?,?)",
+            bindings(vec![SqlValue::Integer(id), SqlValue::Blob(bytes), SqlValue::Integer(i64::from(statement.no_frames())), SqlValue::Blob(Sets::new().to_bytes()), SqlValue::Integer(i64::from(direct)), SqlValue::Integer(patience)])
+        ).await?;
+        Ok(())
     }
     pub(super) async fn clear_staging(&self, id: i64) -> Result<(), Error> {
         for table in [
@@ -1014,7 +1119,7 @@ impl<A: RowApplication> Inner<A> {
         if partitioned_table_scope {
             return Ok(None);
         }
-        if self.importing.contains(&scope) || self.importing(scope).await? {
+        if self.import_incomplete(scope).await? {
             return Ok(None);
         }
         let time = now()?;
@@ -1087,7 +1192,9 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(None);
         }
-        signed.verify_authority(self, now()?)?;
+        if !self.passes_on(id, &signed).await? {
+            return Ok(None);
+        }
         if signed.statement.no_frames() {
             self.check_no_frames(&signed).await?;
             return Ok(Some((id, signed)));
@@ -1107,6 +1214,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
         scope: ResourceScope,
         after: Option<PublicKey>,
     ) -> Result<PrunedPage, Error> {
+        let (page, gaps) = self.history_page(peer, credentials, scope, after).await?;
+        if !gaps.is_empty() {
+            return Err(Error::Application(Box::new(
+                crate::network::RequestRefusal::Unavailable,
+            )));
+        }
+        Ok(page)
+    }
+    pub(crate) async fn history_page(
+        &self,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        scope: ResourceScope,
+        after: Option<PublicKey>,
+    ) -> Result<(PrunedPage, Vec<rocky_credentials::AuthorMark>), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner = flushed(inner, &self.inner).await?;
         inner.authorize_peer(peer, credentials, scope)?;
@@ -1114,13 +1236,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Some(id) => inner.pruned_log_page(id, after, STEP_ROWS + 1).await?,
             None => vec![],
         };
+        let gaps = if after.is_none() && logs.is_empty() {
+            inner.history_gaps(peer, scope).await?
+        } else {
+            Vec::new()
+        };
         let more = logs.len() > STEP_ROWS;
         logs.truncate(STEP_ROWS);
-        Ok(PrunedPage {
-            scope,
-            next: logs.last().filter(|_| more).map(|(author, _)| *author),
-            logs,
-        })
+        Ok((
+            PrunedPage {
+                scope,
+                next: logs.last().filter(|_| more).map(|(author, _)| *author),
+                logs,
+            },
+            gaps,
+        ))
     }
     pub async fn behind_pruned(&self, pruned_prefix: &PrunedPage) -> Result<bool, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -1334,27 +1464,28 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     }
         };
         let signer = inner.checkpoint_key(&signed);
-        let stored = match signer {
-            Some(_) => None,
+        let (cut, stored) = match signer {
+            Some(_) => (after, None),
             None => {
                 let cut = match id {
                     Some(id) => inner.page_record(id, after).await?,
                     None => inner
                         .checkpoint_exports
                         .retained(request)
-                        .and_then(|snapshot| snapshot.cuts.get(&after))
-                        .copied(),
+                        .and_then(|snapshot| snapshot.cuts.range(..=after).next_back())
+                        .map(|(cut, page)| (*cut, *page)),
                 };
-                Some(cut.ok_or_else(|| {
+                let (cut, page) = cut.ok_or_else(|| {
                     Error::Application(Box::new(crate::network::CheckpointPageUnavailable))
-                })?)
+                })?;
+                (cut, Some(page))
             }
         };
         let through = stored.as_ref().and_then(|(next, _)| *next);
         let replayed = inner.replayed_scope(scope);
         let mut plain = PagePlain {
             checkpoint,
-            after,
+            after: cut,
             next: None,
             rows: vec![],
             legend: vec![],
@@ -1372,7 +1503,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut legend_origins = BTreeSet::new();
         let mut legend_creations = BTreeSet::new();
         let mut used = encode(&plain)?.len();
-        let mut scanned = after;
+        let mut scanned = cut;
         let mut had_records = false;
         'records: loop {
             drop(inner);
@@ -1461,7 +1592,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                                         )
                                     })?,
                             };
-                            (Some(first) > after).then(|| (digest, header_bytes[&digest].clone()))
+                            (Some(first) > cut).then(|| (digest, header_bytes[&digest].clone()))
                         }
                     }
                     None => None,
@@ -1748,7 +1879,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         scope: ResourceScope,
         checkpoint: Commitment,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
         let Some(id) = inner.find_scope_id(scope).await? else {
             return Ok(());
         };
@@ -1758,20 +1889,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if staging.signed.id()? != checkpoint {
             return Ok(());
         }
-        transaction!(inner, |inner| {
-            if staging.direct {
-                inner.abort_direct(scope, id).await?;
-            } else {
-                inner.clear_staging(id).await?;
-            }
-            Ok(())
-        })?;
-        inner.load_direct().await?;
-        inner = flush_guard(inner, &self.inner).await?;
-        inner.publish_revision().await?;
-        drop(inner);
-        self.settle().await?;
-        Ok(())
+        self.discard_imports(inner, &[(scope, id, staging.direct)])
+            .await
     }
 
     pub async fn begin_rebootstrap(&self, signed: SignedCheckpoint) -> Result<(), Error> {
@@ -1786,71 +1905,23 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.verify_import_statement(&signed).await?;
         let statement = &signed.statement;
         let scope = statement.scope;
-        if signed.signer() == inner.config.node.public_key() {
-            return Err(denied(
-                "checkpoint definition/generation/key epoch mismatch",
-            ));
-        }
         let holds = inner.holds_scope(scope).await?;
         if let Some(refused) = inner.install_gate(&signed, holds, surface).await?.refusal() {
             return Err(refused);
         }
-        let bytes = signed.to_bytes()?;
-        if statement.no_frames() {
-            transaction!(inner, |inner| {
-                let id = inner.scope_id(scope).await?;
-                inner.check_frontier(id, &signed).await?;
-                if inner
-                    .staging(id)
-                    .await?
-                    .is_some_and(|staging| staging.direct)
-                {
-                    inner.abort_direct(scope, id).await?;
-                }
-                inner.clear_staging(id).await?;
-                inner
-                    .conn
-                    .execute(
-                        "INSERT INTO secure_rebootstrap VALUES(?,?,NULL,1,?,0)",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(bytes.clone()),
-                            SqlValue::Blob(Sets::new().to_bytes()),
-                        ]),
-                    )
-                    .await?;
-                Ok(())
-            })?;
-            return inner.load_direct().await;
-        }
         transaction!(inner, |inner| {
             let id = inner.scope_id(scope).await?;
-            identity::check_node_chain(&signed.credentials)?;
-            inner.check_frontier(id, &signed).await?;
-            if inner
-                .staging(id)
-                .await?
-                .is_some_and(|staging| staging.direct)
-            {
-                inner.abort_direct(scope, id).await?;
+            if !statement.no_frames() {
+                identity::check_node_chain(&signed.credentials)?;
             }
-            inner.clear_staging(id).await?;
-            let direct = !inner.holds_anything(scope, id).await?;
-            inner
-                .conn
-                .execute(
-                    "INSERT INTO secure_rebootstrap VALUES(?,?,NULL,0,?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(bytes.clone()),
-                        SqlValue::Blob(Sets::new().to_bytes()),
-                        SqlValue::Integer(i64::from(direct)),
-                    ]),
-                )
-                .await?;
-            Ok(())
+            inner.check_frontier(id, &signed).await?;
+            inner.start_download(id, &signed, false).await
         })?;
-        inner.load_direct().await
+        Ok(())
+    }
+    pub async fn imports_directly(&self, scope: ResourceScope) -> bool {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.direct.contains(&scope)
     }
     pub async fn rebootstrap_progress(
         &self,
@@ -1869,18 +1940,72 @@ impl<A: RowApplication> EncryptedReplica<A> {
             None => Ok(None),
         }
     }
-    pub async fn rebootstrap_signer(
+    pub(crate) async fn defer_competing_checkpoint(
+        &self,
+        signed: &SignedCheckpoint,
+        session: Commitment,
+    ) -> Result<bool, Error> {
+        let mut inner = self.inner.lock(Class::Background).await;
+        let scope = signed.statement.scope;
+        let Some(id) = inner.find_scope_id(scope).await? else {
+            return Ok(false);
+        };
+        let Some(staging) = inner.staging(id).await? else {
+            return Ok(false);
+        };
+        if staging.cursor.is_none()
+            || staging.signed.id()? == signed.id()?
+            || staging.signed.statement.same_content(&signed.statement)
+        {
+            return Ok(false);
+        }
+        let deferred = transaction!(inner, |inner| {
+            let changed = inner.conn.execute(
+                "UPDATE secure_rebootstrap SET misses=misses+1,session=?1 WHERE scope=?2 AND session IS NOT ?1 AND misses<patience",
+                bindings(vec![SqlValue::Blob(session.to_vec()),SqlValue::Integer(id)]),
+            ).await?;
+            Ok(changed != 0
+                || !collect_rows(
+                    inner
+                        .conn
+                        .query(
+                            "SELECT 1 FROM secure_rebootstrap WHERE scope=? AND session=?",
+                            bindings(vec![
+                                SqlValue::Integer(id),
+                                SqlValue::Blob(session.to_vec()),
+                            ]),
+                        )
+                        .await?,
+                )
+                .await?
+                .is_empty())
+        })?;
+        Ok(deferred)
+    }
+    pub(crate) async fn remember_import_source(
         &self,
         scope: ResourceScope,
-    ) -> Result<Option<PublicKey>, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let Some(id) = inner.find_scope_id(scope).await? else {
-            return Ok(None);
-        };
-        Ok(inner
-            .staging(id)
-            .await?
-            .map(|staging| staging.signed.signer()))
+        checkpoint: Commitment,
+        peer: PublicKey,
+    ) {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .import_sources
+            .insert(scope, ImportSource { checkpoint, peer });
+    }
+    pub async fn rebootstrap_source(
+        &self,
+        scope: ResourceScope,
+        checkpoint: Commitment,
+    ) -> Option<PublicKey> {
+        self.inner
+            .lock(Class::Background)
+            .await
+            .import_sources
+            .get(&scope)
+            .filter(|source| source.checkpoint == checkpoint)
+            .map(|source| source.peer)
     }
     pub async fn stage_checkpoint_page(&self, page: CheckpointPage) -> Result<(), Error> {
         self.stage_checkpoint_pages(vec![page]).await
@@ -2320,23 +2445,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .await?;
                 }
                 inner
-                    .conn
-                    .execute(
-                        "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(id),
-                            SqlValue::Blob(page.after.map(|row| row.to_vec()).unwrap_or_default()),
-                            row(page.next),
-                            SqlValue::Blob(page.signature.to_bytes().to_vec()),
-                        ]),
-                    )
+                    .store_page_signature(id, page.after, page.next, page.signature)
                     .await?;
                 inner.fault(Stage::Import)?;
             }
             inner
                 .conn
                 .execute(
-                    "UPDATE secure_rebootstrap SET cursor=?,complete=?,sets=? WHERE scope=?",
+                    "UPDATE secure_rebootstrap SET cursor=?,complete=?,sets=?,misses=0,session=NULL WHERE scope=?",
                     bindings(vec![
                         row(staging.cursor),
                         SqlValue::Integer(i64::from(staging.complete)),
@@ -2378,6 +2494,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<RebootstrapReport, Error> {
+        self.finish_import(scope, false).await
+    }
+    pub(crate) async fn finish_import(
+        &self,
+        scope: ResourceScope,
+        surface: bool,
+    ) -> Result<RebootstrapReport, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let time = now()?;
         let generation = inner
@@ -2399,13 +2522,29 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let direct = staging.direct;
         signed.verify_authority(&inner, time)?;
         let checkpoint = signed.id()?;
-        let holds = !direct || inner.applied_any(id).await?;
-        if let Some(refused) = inner.install_gate(&signed, holds, false).await?.refusal() {
+        let holds = if direct {
+            inner.applied_any(id).await?
+        } else {
+            inner.holds_anything(scope, id).await?
+        };
+        let follows = inner
+            .workspace
+            .followed
+            .as_ref()
+            .is_some_and(|(domain, _)| *domain == scope.domain);
+        let gate = if follows && !inner.sealed_on_path(&signed.statement)? {
+            crate::replica::compaction::InstallGate::NoLongerRepairs
+        } else {
+            inner.install_gate_at(&signed, holds, surface, time).await?
+        };
+        if let Some(refused) = gate.refusal() {
+            if !direct && matches!(gate, crate::replica::compaction::InstallGate::HeldBack) {
+                return Err(refused);
+            }
             transaction!(inner, |inner| match direct {
                 true => inner.abort_direct(scope, id).await,
                 false => inner.clear_staging(id).await,
             })?;
-            inner.load_direct().await?;
             inner.publish_revision().await?;
             drop(flush_guard(inner, &self.inner).await?);
             return Err(refused);
@@ -2416,7 +2555,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             if matches!(error, Error::Rejected(_) | Error::Protocol(_)) {
                 transaction!(inner, |inner| inner.clear_staging(id).await)?;
-                inner.load_direct().await?;
                 drop(flush_guard(inner, &self.inner).await?);
             }
             return Err(error);
@@ -2426,7 +2564,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 true => inner.abort_direct(scope, id).await,
                 false => inner.clear_staging(id).await,
             })?;
-            inner.load_direct().await?;
             drop(flush_guard(inner, &self.inner).await?);
             return Err(denied(
                 "with a tip graph an imported checkpoint sits at a seal",
@@ -2447,20 +2584,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 true => inner.abort_direct(scope, id).await,
                 false => inner.clear_staging(id).await,
             })?;
-            inner.load_direct().await?;
             inner.publish_revision().await?;
             return Err(Error::Corrupt(
                 "checkpoint rows differ from the signed checkpoint".into(),
             ));
         }
         let sets = staging.sets;
-        inner.direct.remove(&scope);
         let report = transaction!(inner, |inner| {
+            if direct {
+                inner.direct_on_commit.insert(scope, false);
+            }
             inner
                 .switch_to_staged(scope, id, &signed, &sets, direct, time)
                 .await
         });
-        inner.load_direct().await?;
         let Some(report) = report? else {
             inner.publish_revision().await?;
             drop(flush_guard(inner, &self.inner).await?);

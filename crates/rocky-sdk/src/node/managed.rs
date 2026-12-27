@@ -597,7 +597,8 @@ impl Node {
         drop(settings);
         if rotated {
             Box::pin(self.complete_revocation()).await?;
-            self.seal_for_members().await?;
+            self.seal_for_members(super::tips::SealMode::AllowEmpty)
+                .await?;
             self.prepare_recovery_base().await?;
         }
         self.wake_sync();

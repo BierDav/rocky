@@ -122,7 +122,7 @@ async fn candidate_kind(n: usize, tags: bool, issuer: bool) -> (Candidate, Optio
         )
         .await
         .unwrap();
-    let writer = l.next_line_node_for(3, signer, &key);
+    let writer = replica.enroll_line_node(signer).await.unwrap();
     let author = crate::writer::writer(&writer.key.public_key());
     replica.register_line_node(writer).await.unwrap();
     let scopes = [l.scope("items"), l.scope("tags")].into();

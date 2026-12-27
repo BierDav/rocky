@@ -1,3 +1,5 @@
+mod longevity;
+
 use super::{
     cluster::Member,
     relational::{self, Authored, Position},
@@ -109,23 +111,7 @@ pub(super) async fn run_steps(
     }
     let root = tempfile::tempdir()?;
     let fixture = scenario.fixture;
-    let mut simulation = Simulation {
-        hub: Arc::new(Hub::seeded(seed)),
-        fixture,
-        lists: Vec::new(),
-        authored: Vec::new(),
-        may_vanish: BTreeSet::new(),
-        positions: BTreeMap::new(),
-        coverage: BTreeMap::new(),
-        members: (0..scenario.nodes)
-            .map(|node| Member::new(root.path(), &node_name(node), fixture.schema()))
-            .collect(),
-        synced: vec![false; scenario.nodes],
-        scope_local: 0,
-        watches: BTreeMap::new(),
-        mesh_watches: BTreeMap::new(),
-        identities: BTreeMap::new(),
-    };
+    let mut simulation = Simulation::new(root.path(), seed, fixture, scenario.nodes);
     let mut report = Report {
         seed,
         steps: Vec::new(),
@@ -209,6 +195,26 @@ fn short(message: &str) -> String {
 }
 
 impl Simulation {
+    fn new(root: &std::path::Path, seed: u64, fixture: Fixture, nodes: usize) -> Self {
+        Simulation {
+            hub: Arc::new(Hub::seeded(seed)),
+            fixture,
+            lists: Vec::new(),
+            authored: Vec::new(),
+            may_vanish: BTreeSet::new(),
+            positions: BTreeMap::new(),
+            coverage: BTreeMap::new(),
+            members: (0..nodes)
+                .map(|node| Member::new(root, &node_name(node), fixture.schema()))
+                .collect(),
+            synced: vec![false; nodes],
+            scope_local: 0,
+            watches: BTreeMap::new(),
+            mesh_watches: BTreeMap::new(),
+            identities: BTreeMap::new(),
+        }
+    }
+
     async fn setup(&mut self) -> Result<(), Failure> {
         self.members[0].create(&self.hub).await?;
         self.invite(0, 1).await?;

@@ -223,7 +223,10 @@ impl<A: RowApplication> Inner<A> {
     pub(crate) fn move_authority_on_commit(&mut self) {
         self.authority_moves_on_commit = true;
     }
-    pub(crate) fn move_authority_if_committed(&mut self, committed: bool) {
+    pub(crate) fn signal_commit(&mut self, committed: bool) {
+        if std::mem::take(&mut self.public_tips_on_commit) && committed {
+            self.tip_inserts.send_replace(());
+        }
         if std::mem::take(&mut self.authority_moves_on_commit) && committed {
             self.bump_authority();
         }

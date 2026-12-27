@@ -213,7 +213,9 @@ impl<A: RowApplication> Inner<A> {
         };
         match record {
             Some(record) if !record.deleted => Ok(Companion::Present(record.fields)),
-            Some(_) if !self.pending_now(scope).await? && !self.importing(scope).await? => {
+            Some(_)
+                if !self.pending_now(scope).await? && !self.import_incomplete(scope).await? =>
+            {
                 Ok(Companion::Deleted)
             }
             _ => Ok(Companion::Unavailable),
@@ -330,7 +332,7 @@ impl<A: RowApplication> Inner<A> {
                 && self.holds(scope).await?
                 && !self.pending_now(scope).await?
                 && !self.rebuild_queued(scope).await?
-                && !self.importing(scope).await?,
+                && !self.import_incomplete(scope).await?,
             next: None,
         };
         if !has_key {

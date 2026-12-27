@@ -238,14 +238,11 @@ impl Node {
             .collect())
     }
     async fn tip_chain_alerts(&self) -> Result<Vec<Alert>, Failure> {
-        let graph = match self.replica.tip_graph(self.domain().scope).await {
+        let graph = match self.replica.shared_tip_graph(self.domain().scope).await {
             Ok(graph) => graph,
             Err(_graph_not_installed) => return Ok(Vec::new()),
         };
         let mut past: BTreeMap<(PublicKey, PublicKey), u64> = BTreeMap::new();
-        for (identity, lane, statements) in self.replica.past_cut_records(graph.scope).await? {
-            *past.entry((identity, lane)).or_default() += statements;
-        }
         for item in &graph.past_cut {
             *past.entry((item.identity, item.link.lane)).or_default() += 1;
         }

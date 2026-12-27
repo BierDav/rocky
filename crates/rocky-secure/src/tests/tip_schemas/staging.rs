@@ -258,3 +258,36 @@ async fn a_source_move_between_preflight_and_admission_refuses_the_stage_atomica
     assert!(a.staged_schema().await.unwrap().is_none());
     a.audit(lineage.scope("items")).await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_entire_schema_stage_must_fit_before_anything_is_saved() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let a = lineage
+        .open(&dir.path().join("a.db"), &key, 2, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &a).await;
+    let mut stage = candidate(&lineage, &a).await;
+    stage.program.resize(crate::MAX_SECURE_FRAME, 1);
+    let excess = encode(&stage).unwrap().len() - crate::MAX_SECURE_FRAME;
+    stage.program.truncate(stage.program.len() - excess + 1);
+    assert_eq!(encode(&stage).unwrap().len(), crate::MAX_SECURE_FRAME + 1);
+    let before = graph(&a, &lineage).await;
+    let result = a.stage_schema(stage.clone()).await;
+    assert!(
+        matches!(result, Err(crate::Error::Quota { .. })),
+        "saved {result:?}, read back {:?}",
+        a.staged_schema().await.map(|stage| stage.is_some())
+    );
+    assert_eq!(before, graph(&a, &lineage).await);
+    assert!(!a.schema_stage_recorded(stage.publication).await.unwrap());
+    stage.program.pop();
+    assert_eq!(encode(&stage).unwrap().len(), crate::MAX_SECURE_FRAME);
+    a.stage_schema(stage.clone()).await.unwrap();
+    assert_eq!(
+        a.staged_schema().await.unwrap().unwrap().0.program,
+        stage.program
+    );
+}

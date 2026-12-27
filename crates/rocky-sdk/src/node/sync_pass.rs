@@ -38,7 +38,6 @@ struct RetryStamp {
     work_generation: u64,
 }
 
-#[derive(Clone)]
 struct Target {
     peer: PublicKey,
     contact: Contact,
@@ -61,7 +60,11 @@ impl PassProgress {
     }
     fn record(&mut self, attempted: Attempted) {
         if let Ok(exchanged) = &attempted.result {
-            self.covered.extend(exchanged.transfer.held.iter().copied());
+            let transfer = &exchanged.transfer;
+            self.covered.extend(&transfer.held);
+            self.covered.retain(|scope| {
+                !transfer.open_imports.contains(scope) && !transfer.unfinished.contains(scope)
+            });
         }
         self.attempts.push(attempted);
     }
@@ -75,15 +78,26 @@ impl PassProgress {
             .min_by_key(|attempted| !settings.issuers.contains(&attempted.target.peer))
             .map(|attempted| attempted.target.peer)
     }
-    fn take_reruns(&mut self, rerun: Rerun, admitted: &BTreeSet<PublicKey>) -> Vec<Target> {
+    fn take_reruns(
+        &mut self,
+        rerun: Rerun,
+        admitted: &BTreeMap<PublicKey, Contact>,
+    ) -> Vec<Target> {
         self.attempts
-            .retain(|attempted| admitted.contains(&attempted.target.peer));
+            .retain(|attempted| admitted.contains_key(&attempted.target.peer));
         self.covered.clear();
         let targets = self
             .attempts
             .iter()
             .filter(|attempted| rerun.includes(&attempted.result))
-            .map(|attempted| attempted.target.clone())
+            .filter_map(|attempted| {
+                let peer = attempted.target.peer;
+                Some(Target {
+                    peer,
+                    contact: admitted.get(&peer)?.clone(),
+                    stamp: attempted.target.stamp,
+                })
+            })
             .collect();
         self.attempts
             .retain(|attempted| !rerun.includes(&attempted.result));
@@ -108,7 +122,7 @@ impl Rerun {
 fn fails_beyond_service(result: &Result<Exchanged, Failure>) -> bool {
     result
         .as_ref()
-        .is_err_and(|error| !error.is::<ServiceError>())
+        .is_err_and(|error| !error.is::<ServiceError>() && !error.is::<SyncTargetChanged>())
 }
 fn learned_statements(result: &Result<Exchanged, Failure>) -> bool {
     result
@@ -449,14 +463,8 @@ impl Node {
                 None => self.renew_for_rights_notice(pass).await?,
             }
         {
-            let admitted: BTreeSet<_> = self
-                .settings
-                .lock()
-                .await
-                .targets()
-                .into_iter()
-                .map(|(peer, _)| peer)
-                .collect();
+            let admitted: BTreeMap<_, _> =
+                self.settings.lock().await.targets().into_iter().collect();
             let again = progress.take_reruns(rerun, &admitted);
             self.reconcile_batches(pass, again, &mut progress).await?;
             self.ensure_not_revoked().await?;
@@ -542,7 +550,7 @@ impl Node {
             if batch.is_empty() {
                 break;
             }
-            if progress.covers(&pass.needed) {
+            if progress.covers(&pass.needed) && !self.replica.has_open_import(&pass.needed).await? {
                 batch = self
                     .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass.report)
                     .await?;
@@ -591,6 +599,8 @@ impl Node {
         automatic: bool,
     ) -> Result<Exchanged, Failure> {
         let peer = target.peer;
+        let dial = live_links::DialTarget::Known(peer, &target.contact);
+        let mut guard = self.sync_guard().await;
         let mut result = self
             .reconcile(transport, peer, &target.contact, automatic)
             .await;
@@ -600,22 +610,24 @@ impl Node {
                 Some(rocky_secure::Error::Conflict)
             )
         }) {
+            self.revalidate_retry(&mut guard, dial).await?;
             result = self
                 .reconcile(transport, peer, &target.contact, automatic)
                 .await;
         }
         let settings = self.settings.lock().await.clone();
         let sources = settings.epoch_sources();
-        let owes_epochs = settings.issuer()
+        let owes_epochs = self.sync_mode() != crate::SyncMode::Off
+            && settings.issuer()
             && sources.contains(&peer)
-            && !result
-                .as_ref()
-                .is_err_and(|error| error.is::<ServiceError>());
+            && (result.is_ok() || fails_beyond_service(&result));
         if !owes_epochs {
             return result;
         }
+        self.revalidate_retry(&mut guard, dial).await?;
         match self.renew(Some(transport), true, Some(peer), true).await {
             Ok(true) => {
+                self.revalidate_retry(&mut guard, dial).await?;
                 self.reconcile(transport, peer, &target.contact, automatic)
                     .await
             }
@@ -768,7 +780,17 @@ mod tests {
 
     #[test]
     fn no_needed_scope_means_peers_are_never_skipped_as_covered() {
-        let scope = ResourceScope {
+        let scope = test_scope();
+        let mut progress = PassProgress::default();
+        assert!(!progress.covers(&[]));
+        assert!(!progress.covers(&[scope]));
+        progress.covered.insert(scope);
+        assert!(!progress.covers(&[]));
+        assert!(progress.covers(&[scope]));
+    }
+
+    fn test_scope() -> ResourceScope {
+        ResourceScope {
             domain: rocky_core::Scope {
                 mesh: rocky_core::MeshId([1; 16]),
                 app: rocky_core::AppId([2; 16]),
@@ -776,12 +798,31 @@ mod tests {
             },
             encryption: [4; 32],
             table: [5; 32],
-        };
+        }
+    }
+
+    #[test]
+    fn an_import_opened_by_a_second_peer_invalidates_earlier_coverage() {
+        let scope = test_scope();
         let mut progress = PassProgress::default();
-        assert!(!progress.covers(&[]));
-        assert!(!progress.covers(&[scope]));
-        progress.covered.insert(scope);
-        assert!(!progress.covers(&[]));
-        assert!(progress.covers(&[scope]));
+        for open in [false, true] {
+            let mut result = exchanged().unwrap();
+            result.transfer.held.push(scope);
+            if open {
+                result.transfer.open_imports.insert(scope);
+            }
+            progress.record(Attempted {
+                target: Target {
+                    peer: PrivateKey::new().public_key(),
+                    contact: Contact::default(),
+                    stamp: RetryStamp {
+                        generation: 0,
+                        work_generation: 0,
+                    },
+                },
+                result: Ok(result),
+            });
+            assert_eq!(progress.covers(&[scope]), !open);
+        }
     }
 }

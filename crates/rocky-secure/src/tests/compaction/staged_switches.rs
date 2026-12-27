@@ -606,7 +606,7 @@ async fn a_revoked_target_withdraws_the_staged_switch() {
         unreachable!()
     };
     let moved = SignedBookmarkMove::endorse(
-        unsigned.statement,
+        unsigned.into_statement(),
         rocky_credentials::testing::lane_for(&issuer, &chain),
         &chain,
     )
@@ -653,7 +653,7 @@ async fn an_own_publication_withdraws_with_its_staged_switch() {
         source,
         a.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(4).hash(),
     };

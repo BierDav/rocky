@@ -15,6 +15,10 @@ pub(crate) enum Stage {
     SyncReconciled,
     SchemasAcquired,
     SchemaFollow,
+    #[cfg(test)]
+    SchemaPrepared,
+    #[cfg(test)]
+    SchemaInstalled,
     TipsSettled,
     FollowWait,
     DeferredBegin,

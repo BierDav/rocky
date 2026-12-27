@@ -1,0 +1,900 @@
+use super::pruned_peers::{base, offered, rebootstrap, serve};
+use super::*;
+use crate::tests::exchange_graphs;
+
+async fn tag(replica: &Replica, key: &str) {
+    identity_insert(
+        &session(replica).await,
+        "INSERT INTO tags(key,label) VALUES(?,'tag')",
+        vec![text(key)],
+    )
+    .await
+    .unwrap();
+}
+
+async fn first_page(lineage: &Lineage, source: &Replica, device: &Replica, key: &PrivateKey) {
+    let scope = lineage.scope("items");
+    let signed = offered(source, lineage, key, scope).await;
+    let id = signed.id().unwrap();
+    device.begin_rebootstrap(signed).await.unwrap();
+    let page = source
+        .checkpoint_page(
+            key.public_key(),
+            &lineage.credentials(3, key),
+            scope,
+            id,
+            None,
+            4096,
+        )
+        .await
+        .unwrap();
+    assert!(page.next.is_some());
+    device.stage_checkpoint_page(page).await.unwrap();
+    assert!(!device.imports_directly(scope).await);
+}
+
+async fn assert_prefix(device: &Replica, scope: ResourceScope, installed: Commitment, rows: i64) {
+    assert_eq!(base(device, scope).await, Some(installed));
+    assert!(
+        !device
+            .checkpoint_status(scope)
+            .await
+            .unwrap()
+            .pruned_prefix
+            .is_empty()
+    );
+    assert_eq!(scalar(device, "SELECT count(*) FROM items").await, rows);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_peer_with_only_the_suffix_preserves_the_installed_prefix_across_reopen() {
+    subscribed_after_finalization(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_table_subscribed_after_finalization_resumes_its_listed_replacement() {
+    subscribed_after_finalization(true).await;
+}
+
+async fn subscribed_after_finalization(listed: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, archive_key, suffix_key, key] = std::array::from_fn(|_| PrivateKey::new());
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let archive = open(&lineage, &dir, "archive", &archive_key).await;
+    let suffix = open(&lineage, &dir, "suffix", &suffix_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &host).await;
+    exchange_graphs(&host, &suffix, lineage.domain).await;
+    tag(&suffix, "second").await;
+    insert(&suffix, "last", "suffix").await;
+    let size = if listed { 100_000 } else { 1000 };
+    for n in 0..8 {
+        insert(&host, &n.to_string(), &n.to_string().repeat(size)).await;
+    }
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &host).await;
+    exchange_graphs(&host, &archive, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &archive, &archive_key, items).await;
+    exchange_graphs(&host, &suffix, lineage.domain).await;
+    sync(&lineage, &suffix, &host, &host_key).await;
+    sync_scope(&lineage, &suffix, &host, &host_key, tags).await;
+    let second = seal(&lineage, &host).await.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    if listed {
+        list_checkpoints(&lineage, &host).await;
+    }
+    for peer in [&suffix, &archive] {
+        exchange_graphs(&host, peer, lineage.domain).await;
+    }
+    device
+        .set_role(crate::RoleConfig {
+            role: crate::ReplicaRole::Partial,
+        })
+        .await
+        .unwrap();
+    device.subscribe(tags).await.unwrap();
+    exchange_graphs(&host, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &device, &key, tags).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        device
+            .finalized_through(lineage.domain, second)
+            .await
+            .unwrap()
+    );
+    device.subscribe(items).await.unwrap();
+    let installed = import_checkpoint(&lineage, &archive, &device, &key, items).await;
+    if listed {
+        assert!(
+            device
+                .wanted_seals(lineage.domain)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let checkpoint = offered(&host, &lineage, &key, items).await.id().unwrap();
+        let mut previous = 0;
+        for _ in 0..6 {
+            device.drop_abandoned_imports().await.unwrap();
+            planning_session(&lineage, (&device, &key), (&host, &host_key), items, false).await;
+            if base(&device, items).await == Some(checkpoint) {
+                break;
+            }
+            let rows = device.imported_rows(items, checkpoint).await.unwrap();
+            assert!(rows > previous, "still at {rows} rows");
+            previous = rows;
+        }
+        assert!(previous > 0);
+        assert_prefix(&device, items, checkpoint, 9).await;
+        assert_eq!(titles(&device).await, titles(&host).await);
+        return;
+    }
+    first_page(&lineage, &host, &device, &key).await;
+    let progress = device.rebootstrap_progress(items).await.unwrap();
+    assert_prefix(&device, items, installed, 8).await;
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .iter()
+            .any(|need| need.scope == items && need.replay == crate::FrameReplay::Peers)
+    );
+    assert!(
+        suffix
+            .checkpoint_status(items)
+            .await
+            .unwrap()
+            .pruned_prefix
+            .is_empty()
+    );
+    assert_eq!(
+        suffix
+            .frontier(items)
+            .await
+            .unwrap()
+            .logs
+            .iter()
+            .map(|log| log.held)
+            .sum::<u64>(),
+        1
+    );
+    rebootstrap(&lineage, (&device, &key), (&suffix, &suffix_key))
+        .await
+        .unwrap();
+    assert_prefix(&device, items, installed, 8).await;
+    assert_eq!(device.rebootstrap_progress(items).await.unwrap(), progress);
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    assert_prefix(&device, items, installed, 8).await;
+    sync(&lineage, &suffix, &device, &key).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert_prefix(&device, items, installed, 9).await;
+    assert!(
+        device
+            .finalized_through(lineage.domain, second)
+            .await
+            .unwrap()
+    );
+    assert_eq!(titles(&device).await, titles(&host).await);
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_pruned_base_finalizes_and_compacts_while_a_wanted_replacement_is_staged() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, key] = std::array::from_fn(|_| PrivateKey::new());
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    follow_main(&lineage, &host).await;
+    for n in 0..8 {
+        insert(&host, &n.to_string(), &format!("{n:0>1000}")).await;
+    }
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &device, lineage.domain).await;
+    let installed = import_checkpoint(&lineage, &host, &device, &key, items).await;
+    import_checkpoint(&lineage, &host, &device, &key, lineage.scope("tags")).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    insert(&host, "next", "sealed").await;
+    let second = seal(&lineage, &host).await.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &device, lineage.domain).await;
+    first_page(&lineage, &host, &device, &key).await;
+    device.want_seal(lineage.domain, second).await.unwrap();
+    device.set_importing([items].into()).await;
+    sync(&lineage, &host, &device, &key).await;
+    device.drop_unneeded_import(items).await.unwrap();
+    assert_prefix(&device, items, installed, 9).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        device
+            .finalized_through(lineage.domain, second)
+            .await
+            .unwrap()
+    );
+    assert!(
+        device
+            .snapshot_page(items, None, 32)
+            .await
+            .unwrap()
+            .complete
+    );
+    assert!(device.blockers().await.unwrap().is_empty());
+    assert!(device.incomplete_imports().await.unwrap().is_empty());
+    assert!(device.has_open_import(&[items]).await.unwrap());
+    assert_eq!(
+        device.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(second)
+    );
+    assert!(device.rebootstrap_progress(items).await.unwrap().is_some());
+    let reader = PrivateKey::new();
+    let available = offered(&device, &lineage, &reader, items).await;
+    assert_eq!(available.statement.seal, Some(second));
+    assert!(
+        device
+            .seal_checkpoint_offer(
+                reader.public_key(),
+                &lineage.credentials(3, &reader),
+                items,
+                second
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    device.drop_abandoned_imports().await.unwrap();
+    assert_eq!(device.rebootstrap_progress(items).await.unwrap(), None);
+}
+
+async fn alternating_peers(compact_first: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, other_key, key] = std::array::from_fn(|_| PrivateKey::new());
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let other = open(&lineage, &dir, "other", &other_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    follow_main(&lineage, &host).await;
+    insert(&host, "initial", "first").await;
+    seal(&lineage, &host).await;
+    for (peer, peer_key) in [(&device, &key), (&other, &other_key)] {
+        exchange_graphs(&host, peer, lineage.domain).await;
+        sync(&lineage, &host, peer, peer_key).await;
+        peer.finalize_path(lineage.domain).await.unwrap();
+    }
+    if compact_first {
+        assert!(
+            device
+                .compact(lineage.domain, 0)
+                .await
+                .unwrap()
+                .compacted
+                .is_some()
+        );
+    }
+    for n in 0..7 {
+        insert(&host, &n.to_string(), &"x".repeat(100_000)).await;
+    }
+    tag(&host, "missing").await;
+    let wanted = seal(&lineage, &host).await.id().unwrap();
+    for peer in [&device, &other] {
+        exchange_graphs(&host, peer, lineage.domain).await;
+    }
+    sync(&lineage, &host, &other, &other_key).await;
+    sync(&lineage, &other, &device, &key).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    device.want_seal(lineage.domain, wanted).await.unwrap();
+    let mut previous = 0;
+    for _ in 0..6 {
+        let (client, server) = crate::network::link::testing::sessions(
+            (&device, key.clone(), lineage.credentials(3, &key)),
+            (&host, host_key.clone(), lineage.credentials(3, &host_key)),
+        )
+        .await
+        .unwrap();
+        let mut client = client.with_budget(600 * 1024);
+        let (report, ()) = tokio::join!(
+            async {
+                let report = client
+                    .pull_wanted_seals_for_scopes(&device, &[items])
+                    .await
+                    .unwrap();
+                client.close().await.unwrap();
+                report
+            },
+            serve(server, &host)
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        if !report.exhausted {
+            break;
+        }
+        let progress = device.rebootstrap_progress(items).await.unwrap();
+        let (checkpoint, Some(_), false) = progress.unwrap() else {
+            panic!("no page")
+        };
+        let downloaded = device.imported_rows(items, checkpoint).await.unwrap();
+        assert!(downloaded > previous);
+        previous = downloaded;
+        sync(&lineage, &other, &device, &key).await;
+        device.drop_unneeded_import(items).await.unwrap();
+        device.drop_abandoned_imports().await.unwrap();
+        assert_eq!(device.rebootstrap_progress(items).await.unwrap(), progress);
+    }
+    assert!(previous > 0);
+    assert!(
+        !device
+            .seal_pull_scopes(lineage.domain, wanted)
+            .await
+            .unwrap()
+            .contains(&items)
+    );
+    sync_scope(&lineage, &host, &device, &key, lineage.scope("tags")).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        device
+            .finalized_through(lineage.domain, wanted)
+            .await
+            .unwrap()
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn alternating_peers_resume_the_wanted_table_while_another_table_is_missing() {
+    alternating_peers(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn alternating_peers_resume_a_wanted_table_after_an_earlier_compaction() {
+    alternating_peers(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn random_page_interruptions_between_seals_leave_both_tables_recoverable() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    let mut random = StdRng::seed_from_u64(0x5ea1_2629);
+    let lineage = Lineage::pinned(50);
+    let dir = Scratch::new().await;
+    let [writer, full_key, suffix_key, key] =
+        [51, 52, 53, 54].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let source = open(&lineage, &dir, "source", &writer).await;
+    let full = open(&lineage, &dir, "full", &full_key).await;
+    let suffix = open(&lineage, &dir, "suffix", &suffix_key).await;
+    let mut device = open(&lineage, &dir, "device", &key).await;
+    let tables = [lineage.scope("items"), lineage.scope("tags")];
+    follow_main(&lineage, &source).await;
+    for peer in [&full, &suffix, &device] {
+        exchange_graphs(&source, peer, lineage.domain).await;
+    }
+    for scope in tables {
+        source
+            .set_retention_policy(
+                scope,
+                crate::RetentionPolicy {
+                    copies: 0,
+                    window: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for n in 0..14 {
+        let title = format!("{n:0>1500}");
+        insert(&source, &n.to_string(), &title).await;
+        tag(&source, &title).await;
+    }
+    let first = seal(&lineage, &source).await.id().unwrap();
+    for scope in tables {
+        sync_scope(&lineage, &source, &full, &full_key, scope).await;
+    }
+    full.finalize_path(lineage.domain).await.unwrap();
+    assert!(full.finalized_through(lineage.domain, first).await.unwrap());
+    source.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&source, &device, lineage.domain).await;
+    sync(&lineage, &full, &device, &key).await;
+    for scope in tables {
+        assert!(
+            !source
+                .checkpoint_status(scope)
+                .await
+                .unwrap()
+                .pruned_prefix
+                .is_empty()
+        );
+        assert!(
+            full.checkpoint_status(scope)
+                .await
+                .unwrap()
+                .pruned_prefix
+                .is_empty()
+        );
+        let signed = offered(&source, &lineage, &key, scope).await;
+        device.begin_rebootstrap(signed).await.unwrap();
+    }
+    let credentials = lineage.credentials(3, &key);
+    let mut last = first;
+    for round in 0..4 {
+        let mut order = tables;
+        if random.random() {
+            order.reverse();
+        }
+        for scope in order {
+            for _ in 0..random.random_range(1..=3) {
+                let Some((id, cursor, false)) = device.rebootstrap_progress(scope).await.unwrap()
+                else {
+                    break;
+                };
+                let page = source
+                    .checkpoint_page(key.public_key(), &credentials, scope, id, cursor, 4096)
+                    .await
+                    .unwrap();
+                device.stage_checkpoint_page(page).await.unwrap();
+            }
+            if random.random() {
+                device.close().await;
+                device = open(&lineage, &dir, "device", &key).await;
+            }
+        }
+        insert(&suffix, &format!("extra{round}"), "later").await;
+        tag(&suffix, &format!("later{round}")).await;
+        exchange_graphs(&full, &suffix, lineage.domain).await;
+        for scope in order {
+            sync_scope(&lineage, &suffix, &full, &full_key, scope).await;
+        }
+        last = seal(&lineage, &full).await.id().unwrap();
+        for peer in [&device, &source, &suffix] {
+            exchange_graphs(&full, peer, lineage.domain).await;
+        }
+        sync_scope(&lineage, &suffix, &device, &key, order[0]).await;
+        device.drop_abandoned_imports().await.unwrap();
+        device.finalize_path(lineage.domain).await.unwrap();
+    }
+    let tags = tables[1];
+    {
+        let (mut client, server) = crate::network::link::testing::sessions(
+            (&device, key.clone(), lineage.credentials(3, &key)),
+            (&source, writer.clone(), lineage.credentials(3, &writer)),
+        )
+        .await
+        .unwrap();
+        let (result, ()) = tokio::join!(
+            async {
+                let result = client.rebootstrap(&device, tags, 4096).await;
+                client.close().await.unwrap();
+                result
+            },
+            serve(server, &source)
+        );
+        result.unwrap();
+    }
+    for scope in tables {
+        sync_scope(&lineage, &suffix, &device, &key, scope).await;
+    }
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), lineage.credentials(3, &key)),
+        (&full, full_key.clone(), lineage.credentials(3, &full_key)),
+    )
+    .await
+    .unwrap();
+    let ((), ()) = tokio::join!(
+        async {
+            client.pull_placements(&device).await.unwrap();
+            client.close().await.unwrap();
+        },
+        serve(server, &full)
+    );
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        device
+            .finalized_through(lineage.domain, last)
+            .await
+            .unwrap(),
+        "{:?} {:?}",
+        device.compaction_status(lineage.domain).await.unwrap(),
+        device.blockers().await.unwrap()
+    );
+    device.drop_abandoned_imports().await.unwrap();
+    assert_eq!(titles(&device).await, titles(&full).await);
+    let sql = "SELECT key,label FROM tags ORDER BY key";
+    assert_eq!(select(&device, sql).await, select(&full, sql).await);
+    for scope in tables {
+        assert!(
+            device
+                .snapshot_page(scope, None, 32)
+                .await
+                .unwrap()
+                .complete
+        );
+        assert!(device.rebootstrap_progress(scope).await.unwrap().is_none());
+    }
+}
+
+pub(super) async fn planning_session(
+    lineage: &Lineage,
+    (device, key): (&Replica, &PrivateKey),
+    (source, source_key): (&Replica, &PrivateKey),
+    scope: ResourceScope,
+    wanted: bool,
+) -> usize {
+    let (client, mut server) = crate::network::link::testing::sessions(
+        (device, key.clone(), lineage.credentials(3, key)),
+        (
+            source,
+            source_key.clone(),
+            lineage.credentials(3, source_key),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut client = client.with_budget(600 * 1024);
+    let ((), pages) = tokio::join!(
+        async {
+            let report = if wanted {
+                client.pull_wanted_seals_for_scopes(device, &[scope]).await
+            } else {
+                client.rebootstrap_scopes_at_seals(device, &[scope]).await
+            }
+            .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            client.close().await.unwrap();
+        },
+        server.serve_counting_pages(source)
+    );
+    pages
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    Alternating,
+    Disconnect,
+    Grouped,
+    Control,
+}
+async fn competing_offers(wanted: bool, schedule: Schedule) {
+    let lineage = Lineage::pinned(190);
+    let dir = Scratch::new().await;
+    let [a_key, b_key, key] = [191, 192, 193].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &a).await;
+    let (rows, size) = match schedule {
+        Schedule::Control | Schedule::Grouped => (6, 28_000),
+        _ => (7, 100_000),
+    };
+    for n in 0..rows {
+        insert(&a, &n.to_string(), &"x".repeat(size)).await;
+    }
+    tag(&a, "one").await;
+    let seal = seal(&lineage, &a).await.id().unwrap();
+    exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in [items, tags] {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
+    for source in [&a, &b] {
+        assert_eq!(
+            source.compact(lineage.domain, 0).await.unwrap().compacted,
+            Some(seal)
+        );
+        list_checkpoints(&lineage, source).await;
+        exchange_graphs(source, &device, lineage.domain).await;
+    }
+    let first = offered(&a, &lineage, &key, items).await.id().unwrap();
+    let second = offered(&b, &lineage, &key, items).await.id().unwrap();
+    assert_ne!(first, second);
+    if schedule == Schedule::Control {
+        let mut left = offered(&a, &lineage, &key, items).await.statement;
+        let right = offered(&b, &lineage, &key, items).await.statement;
+        assert_ne!(left.handles, right.handles);
+        left.handles = right.handles;
+        assert_eq!(left, right);
+        let mut cuts = Vec::new();
+        for (source, id, quota) in [
+            (&a, first, 248 * 1024),
+            (&b, second, 248 * 1024),
+            (&b, second, 40 * 1024),
+        ] {
+            let page = source
+                .checkpoint_page(
+                    key.public_key(),
+                    &lineage.credentials(3, &key),
+                    items,
+                    id,
+                    None,
+                    quota,
+                )
+                .await
+                .unwrap();
+            cuts.push(page.next.unwrap());
+        }
+        assert_eq!(cuts[0], cuts[1]);
+        assert_ne!(cuts[0], cuts[2]);
+    }
+    if wanted {
+        sync(&lineage, &a, &device, &key).await;
+        device.want_seal(lineage.domain, seal).await.unwrap();
+        assert!(
+            device
+                .seal_pull_scopes(lineage.domain, seal)
+                .await
+                .unwrap()
+                .contains(&items)
+        );
+    } else {
+        import_checkpoint(&lineage, &a, &device, &key, tags).await;
+    }
+    let mut sessions = 0;
+    for pass in 0..10 {
+        let from_a = match schedule {
+            Schedule::Alternating => pass % 2 == 0,
+            Schedule::Disconnect => pass == 0,
+            Schedule::Grouped => matches!(pass % 4, 0 | 3),
+            Schedule::Control => true,
+        };
+        let source = if from_a { (&a, &a_key) } else { (&b, &b_key) };
+        planning_session(&lineage, (&device, &key), source, items, wanted).await;
+        sessions += 1;
+        if pass == 0 {
+            assert!(
+                matches!(device.rebootstrap_progress(items).await.unwrap(), Some((id, Some(_), false)) if id == first)
+            );
+        }
+        if !device
+            .seal_pull_scopes(lineage.domain, seal)
+            .await
+            .unwrap()
+            .contains(&items)
+            && !device.imports_directly(items).await
+        {
+            break;
+        }
+    }
+    assert!(
+        device.rebootstrap_progress(items).await.unwrap().is_none(),
+        "a download must finish"
+    );
+    assert!(
+        !device
+            .seal_pull_scopes(lineage.domain, seal)
+            .await
+            .unwrap()
+            .contains(&items)
+    );
+    if matches!(schedule, Schedule::Control | Schedule::Grouped) {
+        assert_eq!(sessions, 2);
+    }
+    if !wanted {
+        let expected = if matches!(schedule, Schedule::Control)
+            || (schedule == Schedule::Alternating && sessions % 2 == 1)
+        {
+            first
+        } else {
+            second
+        };
+        assert_eq!(base(&device, items).await, Some(expected));
+        if expected == second {
+            let credentials = lineage.credentials(3, &a_key);
+            device
+                .admit_peer(a_key.public_key(), &credentials, a.followed_tip().await)
+                .await
+                .unwrap();
+            assert!(
+                device
+                    .checkpoint_offer(a_key.public_key(), &credentials, items)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(titles(&device).await, titles(&a).await);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn alternating_signers_finish_the_same_wanted_seal() {
+    competing_offers(true, Schedule::Alternating).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn alternating_signers_finish_the_same_listed_repair() {
+    competing_offers(false, Schedule::Alternating).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_alternate_signer_takes_over_when_the_first_disappears() {
+    competing_offers(true, Schedule::Disconnect).await;
+    competing_offers(false, Schedule::Disconnect).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn successive_automatic_seal_requests_do_not_displace_a_completed_table_each_pass() {
+    successive_seals(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_explicit_request_for_an_earlier_seal_survives_a_newer_automatic_request() {
+    successive_seals(true).await;
+}
+
+async fn successive_seals(explicit: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, archive_key, key] = std::array::from_fn(|_| PrivateKey::new());
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let archive = open(&lineage, &dir, "archive", &archive_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    follow_main(&lineage, &host).await;
+    tag(&host, "known").await;
+    sync_scope(&lineage, &host, &device, &key, lineage.scope("tags")).await;
+    insert(&host, "initial", "row").await;
+    tag(&host, "missing").await;
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &device, &key, items).await;
+    insert(&host, "second", "row").await;
+    let first = seal(&lineage, &host).await.id().unwrap();
+    sync(&lineage, &host, &device, &key).await;
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .contains(&first)
+    );
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &archive, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &archive, &archive_key, items).await;
+    if explicit {
+        device.want_seal(lineage.domain, first).await.unwrap();
+    }
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    insert(&host, "third", "row").await;
+    let second = seal(&lineage, &host).await.id().unwrap();
+    sync(&lineage, &host, &device, &key).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &archive, lineage.domain).await;
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .contains(&second)
+    );
+    assert_eq!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .contains(&first),
+        explicit
+    );
+    if explicit {
+        assert_eq!(
+            planning_session(
+                &lineage,
+                (&device, &key),
+                (&archive, &archive_key),
+                items,
+                true
+            )
+            .await,
+            1
+        );
+        assert!(
+            !device
+                .seal_pull_scopes(lineage.domain, first)
+                .await
+                .unwrap()
+                .contains(&items)
+        );
+        return;
+    }
+    let mut pages = Vec::new();
+    for source in [(&archive, &archive_key), (&host, &host_key)]
+        .into_iter()
+        .cycle()
+        .take(4)
+    {
+        pages.push(planning_session(&lineage, (&device, &key), source, items, true).await);
+    }
+    assert!(pages[1] > 0, "{pages:?}");
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .iter()
+            .any(|need| need.scope == lineage.scope("tags")),
+        "{pages:?}"
+    );
+    assert_eq!(&pages[2..], &[0, 0], "{pages:?}");
+    assert!(
+        !device
+            .seal_pull_scopes(lineage.domain, second)
+            .await
+            .unwrap()
+            .contains(&items)
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn grouped_signers_complete_a_two_session_want() {
+    competing_offers(true, Schedule::Control).await;
+    competing_offers(true, Schedule::Grouped).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn grouped_signers_complete_a_two_session_repair() {
+    competing_offers(false, Schedule::Control).await;
+    competing_offers(false, Schedule::Grouped).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_relay_resumes_inside_its_stored_signed_page_after_a_quota_change() {
+    let lineage = Lineage::pinned(194);
+    let dir = Scratch::new().await;
+    let [writer_key, relay_key, key] = [195, 196, 197].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let relay = open(&lineage, &dir, "relay", &relay_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    follow_main(&lineage, &writer).await;
+    for n in 0..6 {
+        insert(&writer, &n.to_string(), &"x".repeat(28_000)).await;
+    }
+    seal(&lineage, &writer).await;
+    writer.compact(lineage.domain, 0).await.unwrap();
+    for target in [&relay, &device] {
+        exchange_graphs(&writer, target, lineage.domain).await;
+    }
+    let id = import_checkpoint(&lineage, &writer, &relay, &relay_key, items).await;
+    device
+        .begin_rebootstrap(offered(&writer, &lineage, &key, items).await)
+        .await
+        .unwrap();
+    let credentials = lineage.credentials(3, &key);
+    let page = writer
+        .checkpoint_page(key.public_key(), &credentials, items, id, None, 40 * 1024)
+        .await
+        .unwrap();
+    let mut after = page.next;
+    device.stage_checkpoint_page(page).await.unwrap();
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let signed = offered(&relay, &lineage, &key, items).await;
+    assert_eq!(signed.id().unwrap(), id);
+    while after.is_some() {
+        let page = relay
+            .checkpoint_page(key.public_key(), &credentials, items, id, after, 248 * 1024)
+            .await
+            .unwrap();
+        after = page.next;
+        device.stage_checkpoint_page(page).await.unwrap();
+    }
+    device.finish_rebootstrap(items).await.unwrap();
+    assert_eq!(titles(&device).await, titles(&writer).await);
+}

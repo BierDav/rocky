@@ -211,7 +211,7 @@ impl Node {
         }
         let recorded = self.bootstrap_intent.load_recorded().await?;
         let bootstrap_pending =
-            recorded.is_some() || imports.iter().any(|scope| scope.checkpoint.is_some());
+            recorded.is_some() || !self.replica.incomplete_imports().await?.is_empty();
         let renewal_routes = settings.renewal_routes();
         let revision = *self.replica.observe_revision().borrow();
         let mut blockers = self.blockers_with(recorded.as_ref()).await?;
@@ -576,8 +576,9 @@ impl Node {
                 peers = tracing::field::Empty,
                 outcome = tracing::field::Empty
             );
+            let guard = self.sync_guard().await;
             let result = tracing::Instrument::instrument(
-                async {
+                SYNC_PASS.scope(guard, async {
                     let before = self.replica.followed_tip().await;
                     let result = self
                         .run_sync_pass(transport, automatic, retry_only, &peers, first_attempt_id)
@@ -596,7 +597,7 @@ impl Node {
                     } else {
                         result
                     }
-                },
+                }),
                 span.clone(),
             )
             .await;
@@ -692,17 +693,17 @@ fn scope_outcomes(
         Some((_, known)) => *known = outcome,
         None => outcomes.push((scope, outcome)),
     };
-    let reached = if interrupted {
-        ScopeSyncOutcome::Interrupted
-    } else {
-        ScopeSyncOutcome::Synced
-    };
     for scope in transfer
         .held
         .iter()
         .chain(transfer.scopes.iter().map(|(scope, _)| scope))
     {
-        set(*scope, reached.clone());
+        let outcome = if interrupted || transfer.open_imports.contains(scope) {
+            ScopeSyncOutcome::Interrupted
+        } else {
+            ScopeSyncOutcome::Synced
+        };
+        set(*scope, outcome);
     }
     for scope in &transfer.unfinished {
         set(*scope, ScopeSyncOutcome::Interrupted);

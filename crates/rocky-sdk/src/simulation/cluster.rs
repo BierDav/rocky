@@ -49,6 +49,24 @@ impl Member {
             admin_stale_after: None,
         }
     }
+    pub(super) fn copy_closed(&self, root: &Path) -> Result<Self, Failure> {
+        use rocky_credentials::KeyProvider;
+        assert!(self.running.is_none());
+        let mut copy = Self::new(root, &self.name, self.schema);
+        std::fs::create_dir(&copy.directory)?;
+        let file = crate::enrollment::REPLICA_FILE;
+        for name in [file.to_owned(), format!("{file}-wal")] {
+            let from = self.directory.join(&name);
+            if from.exists() {
+                std::fs::copy(from, copy.directory.join(name))?;
+            }
+        }
+        for (name, secret) in self.keys.secrets() {
+            copy.keys.store(&name, &secret)?;
+        }
+        copy.identity = self.identity.clone();
+        Ok(copy)
+    }
     pub(super) async fn start(&mut self, hub: &Arc<Hub>, install: Install) -> Result<(), Failure> {
         let secrets: Arc<dyn SecretStore> = self.keys.clone();
         let schema = crate::Schema::parse(self.schema)?;

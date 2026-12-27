@@ -51,7 +51,7 @@ async fn a_node_that_follows_no_bookmark_pulls_the_seal_it_wants() {
     );
 }
 
-async fn pull_wanted(
+pub(super) async fn pull_wanted(
     lineage: &Lineage,
     keys: &[PrivateKey; 2],
     target: &Replica,
@@ -76,7 +76,7 @@ async fn pull_wanted(
     pulled
 }
 
-async fn pulled_seal(replica: &Replica, scope: ResourceScope) -> Option<Commitment> {
+pub(super) async fn pulled_seal(replica: &Replica, scope: ResourceScope) -> Option<Commitment> {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
     let records = crate::storage::collect_rows(
         inner

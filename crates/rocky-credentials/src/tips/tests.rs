@@ -64,7 +64,7 @@ fn chain(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-fn pruning_judges_only_the_lanes_a_cut_names_and_what_arrived_since() {
+fn a_cut_excludes_only_its_lane_even_after_other_statements_arrive() {
     let scope = Scope {
         mesh: MeshId([1; 16]),
         app: AppId([2; 16]),
@@ -94,30 +94,12 @@ fn pruning_judges_only_the_lanes_a_cut_names_and_what_arrived_since() {
     let revocations =
         RevocationSet::try_from(vec![Authority::owner(&owner).revoke(statement).unwrap()]).unwrap();
     let past: BTreeSet<Commitment> = cut[1..].iter().map(|m| m.id().unwrap()).collect();
-    assert_eq!(
-        graph.prunable(&revocations, &BTreeSet::new()).unwrap(),
-        past
-    );
-
-    let before = ids_computed();
-    assert_eq!(
-        graph.prunable(&revocations, &BTreeSet::new()).unwrap(),
-        past,
-        "warm, only the lists' last items are hashed to see they still hold"
-    );
-    let warm = ids_computed() - before;
-    assert!(warm <= 6, "{warm} IDs computed");
-
-    let late = chain(&mut graph, &owner, &PrivateKey::new(), 1);
-    let before = ids_computed();
-    assert_eq!(
-        graph.prunable(&revocations, &BTreeSet::new()).unwrap(),
-        past,
-        "a statement admitted since is indexed once"
-    );
-    let admitted = ids_computed() - before;
-    assert!(admitted <= 8, "{admitted} IDs computed");
-    assert!(!past.contains(&late[0].id().unwrap()));
+    graph.exclude_revoked(&revocations).unwrap();
+    assert_eq!(graph.revoked(), &past);
+    chain(&mut graph, &owner, &PrivateKey::new(), 1);
+    graph.exclude_revoked(&revocations).unwrap();
+    assert_eq!(graph.revoked(), &past);
+    assert_eq!(graph.moves().len(), 54);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -178,8 +160,7 @@ fn a_line_of_seals_reads_each_listed_checkpoint_once_however_the_lists_change() 
     graph.revoked_mut().clear();
     assert_eq!(read_line(&graph), 121, "its return needs no new index");
 
-    let first = graph.checkpoints()[0].id().unwrap();
-    graph.remove_statements(&[first].into()).unwrap();
+    graph.checkpoints_mut().remove(0);
     assert_eq!(read_line(&graph), 120, "one was removed");
 }
 
@@ -349,11 +330,8 @@ fn a_trusted_identity_keeps_both_lanes_through_unlink_and_root_cuts() {
         reverse.cut(&identity.public_key(), &nodes[1].public_key()),
         revocations.cut(&identity.public_key(), &nodes[1].public_key())
     );
-    assert_eq!(
-        graph.prunable(&revocations, &BTreeSet::new()).unwrap(),
-        [after_unlink, after_root].into()
-    );
     graph.exclude_revoked(&revocations).unwrap();
+    assert_eq!(graph.revoked(), &[after_unlink, after_root].into());
     assert!(kept.iter().all(|id| !graph.revoked().contains(id)));
     assert!(!graph.revoked().contains(&survivor));
     assert_eq!(revocations.pruned(u64::MAX).cut_lanes().count(), 2);
@@ -946,3 +924,160 @@ fn later_seals_inherit_abandoned_writes() {
         assert!(sign(tip, unordered).is_err());
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn complete_cuts_keep_exactly_the_ancestors_of_their_heads_across_forks_and_stages() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let signer = PrivateKey::from_bytes(&[2; 32]);
+    let credentials = CredentialChain(vec![
+        Authority::owner(&owner)
+            .issue_trusted(signer.public_key(), scope, 100)
+            .unwrap(),
+    ]);
+    let node = crate::testing::signer(&signer, &credentials);
+    let lane = node.signing_node().unwrap();
+    for seed in [17_u64, 71, 79, 181, 379, 569] {
+        let mut state = seed;
+        let mut choose = |count: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as usize) % count
+        };
+        let mut graph = TipGraph::new(scope, [4; 32]);
+        let mut links = BTreeMap::new();
+        let mut tips = Vec::new();
+        for n in 0..64 {
+            let mut link = if tips.is_empty() {
+                ChainLink::first(lane)
+            } else {
+                let parent = if n % 5 == 0 {
+                    choose(tips.len())
+                } else {
+                    tips.len() - 1
+                };
+                let (id, previous): (Commitment, ChainLink) = tips[parent];
+                previous.next(id)
+            };
+            let statement = SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip: graph.genesis(),
+                advances: vec![crate::AuthorMark {
+                    author: rocky_core::WriterId::from_bytes([1; 32]),
+                    sequence: n,
+                }],
+                abandoned: Vec::new(),
+                action: SealAction::Continue {
+                    schema: graph.genesis_schema,
+                },
+            };
+            if n % 7 == 1 {
+                link = link.branch(&statement).unwrap();
+            }
+            graph
+                .check_predecessor(
+                    signer.public_key(),
+                    &link,
+                    Some(ChainLink::stage_of(&statement).unwrap()),
+                )
+                .unwrap();
+            let seal =
+                SignedSeal::endorse_linked(statement, node.clone(), &credentials, Some(link))
+                    .unwrap();
+            let id = seal.id().unwrap();
+            graph.push_seal(seal);
+            tips.push((id, link));
+            links.insert(id, link);
+        }
+        let mut heads = BTreeSet::new();
+        for _ in 0..4 {
+            let (id, link) = tips[choose(tips.len())];
+            heads.insert(Head {
+                id,
+                sequence: link.sequence,
+            });
+        }
+        let mut kept = BTreeSet::new();
+        for head in &heads {
+            let mut cursor = Some(head.id);
+            while let Some(id) = cursor {
+                kept.insert(id);
+                cursor = links[&id].previous;
+            }
+        }
+        let statement = Revocation {
+            app: scope.app,
+            issuer: owner.public_key(),
+            time: 200,
+            nodes: Default::default(),
+            identities: [signer.public_key()].into(),
+            capabilities: Default::default(),
+            cut: vec![Cut {
+                identity: signer.public_key(),
+                lane,
+                statements: heads.into_iter().collect(),
+            }],
+            mode: crate::RevocationMode::Lost,
+        };
+        let revocations =
+            RevocationSet::try_from(vec![Authority::owner(&owner).revoke(statement).unwrap()])
+                .unwrap();
+        graph.exclude_revoked(&revocations).unwrap();
+        for (id, _) in tips {
+            assert_eq!(
+                graph.revoked().contains(&id),
+                !kept.contains(&id),
+                "seed {seed}"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn one_removal_waits_for_a_complete_walk_on_every_lane_it_names() {
+    let scope = Scope {
+        mesh: MeshId([1; 16]),
+        app: AppId([2; 16]),
+        domain: DomainId([3; 16]),
+    };
+    let mut graph = TipGraph::new(scope, [4; 32]);
+    let (owner, first, second) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
+    let a = chain(&mut graph, &owner, &first, 2);
+    let b = chain(&mut graph, &owner, &second, 3);
+    let head = |signer: &PrivateKey, item: &SignedBookmarkMove| Cut {
+        identity: signer.public_key(),
+        lane: item.link.unwrap().lane,
+        statements: vec![Head {
+            id: item.id().unwrap(),
+            sequence: item.link.unwrap().sequence,
+        }],
+    };
+    let mut cut = vec![head(&first, &a[0]), head(&second, &b[2])];
+    cut.sort_by_key(|cut| cut.identity);
+    let signed = Authority::owner(&owner)
+        .revoke(Revocation {
+            app: scope.app,
+            issuer: owner.public_key(),
+            time: 200,
+            nodes: Default::default(),
+            identities: [first.public_key(), second.public_key()].into(),
+            capabilities: Default::default(),
+            cut,
+            mode: crate::RevocationMode::Lost,
+        })
+        .unwrap();
+    let revocations = RevocationSet::try_from(vec![signed]).unwrap();
+    graph.moves_mut().remove(a.len() + 1);
+    graph.exclude_revoked(&revocations).unwrap();
+    assert!(graph.revoked().is_empty());
+    assert!(graph.past_cut.is_empty());
+    graph.push_move(b[1].clone());
+    graph.exclude_revoked(&revocations).unwrap();
+    assert_eq!(graph.revoked(), &[a[1].id().unwrap()].into());
+}
+
+pub(super) mod history_cost;

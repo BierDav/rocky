@@ -3,12 +3,12 @@ use crate::TipStatement;
 
 const PAGE: usize = 32;
 mod diff;
+mod history;
 pub(super) use diff::GraphSnapshot;
-use diff::{graph_statements, ids_digest, range_ids};
+use diff::{ids_digest, range_ids};
 
-pub(super) fn graph_digest(graph: &GraphSnapshot) -> Result<Commitment, Error> {
-    let ids: Vec<_> = graph.iter().map(|(id, _)| *id).collect();
-    ids_digest(&ids)
+pub(super) fn graph_digest(graph: &[Commitment]) -> Result<Commitment, Error> {
+    ids_digest(graph)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,7 +28,9 @@ pub(super) enum TipMessage {
         #[serde(with = "rocky_core::byte_arrays::one")]
         digest: Commitment,
         count: usize,
+        ordered: bool,
     },
+    HistoryCount(usize),
     Ids {
         #[serde(with = "rocky_core::byte_arrays::one")]
         prefix: Commitment,
@@ -44,6 +46,11 @@ pub(super) enum TipMessage {
         last: bool,
     },
     Stored,
+    History {
+        statements: Vec<TipStatement>,
+        end: history::End,
+    },
+    Progress(usize),
 }
 
 impl NativeSession {
@@ -56,14 +63,38 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
     ) -> Result<(), Error> {
-        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
+        let result = self.refresh_tips(replica).await;
+        self.finish_tip_request(result)
+    }
+
+    pub(super) fn finish_tip_request(&self, result: Result<(), Error>) -> Result<(), Error> {
+        if let Err(Error::Rejected(reason)) = &result
+            && reason == BUDGET_EXHAUSTED
+            && let SessionIo::Channel(channel) = &self.stream
+        {
+            channel.require_readmission();
+            return Err(link::ended(link::LinkEnded::Link));
+        }
+        result
+    }
+
+    async fn refresh_tips<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+    ) -> Result<(), Error> {
+        let graph = diff::snapshot(replica, &self.presented, &self.credentials).await?;
         self.reconcile_graph(replica, None, &graph).await?;
-        self.send(TipMessage::Followed(replica.followed_tip().await))
+        let ours = replica
+            .allowed_followed_tip(&self.presented, &self.credentials)
             .await?;
+        self.send(TipMessage::Followed(ours)).await?;
         let TipMessage::Followed(tip) = self.reply::<TipMessage>().await? else {
             return Err(denied("unexpected followed tip response"));
         };
-        replica.admit_peer(self.peer, &self.credentials, tip).await
+        replica
+            .admit_followed_tip(self.peer, &self.presented, &self.credentials, tip)
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn answer_tips<A: RowApplication>(
@@ -79,8 +110,9 @@ impl NativeSession {
                 let graph = self.served_graph(replica).await?;
                 let ids = range_ids(&graph, prefix, depth)?;
                 self.send(TipMessage::Summary {
-                    digest: ids_digest(&ids)?,
+                    digest: ids_digest(ids)?,
                     count: ids.len(),
+                    ordered: false,
                 })
                 .await
             }
@@ -90,18 +122,18 @@ impl NativeSession {
                 if ids.len() > PAGE {
                     return Err(denied("tip identifiers quota"));
                 }
-                self.send(TipMessage::Identifiers(ids)).await
+                self.send(TipMessage::Identifiers(ids.to_vec())).await
             }
             TipMessage::Fetch { ids } => {
                 if ids.len() > PAGE || ids.windows(2).any(|p| p[0] >= p[1]) {
                     return Err(denied("tip fetch quota or order"));
                 }
                 let graph = self.served_graph(replica).await?;
-                let statements = graph
-                    .iter()
-                    .filter(|(id, _)| ids.contains(id))
-                    .map(|(_, s)| s.clone())
+                let held: Vec<_> = ids
+                    .into_iter()
+                    .filter(|id| graph.binary_search(id).is_ok())
                     .collect();
+                let statements = replica.listed_tip_statements(&held).await?;
                 let mut pages = statement_pages(statements)?;
                 if pages.is_empty() {
                     pages.push(Vec::new());
@@ -125,7 +157,9 @@ impl NativeSession {
                 self.tip_incoming.extend(statements);
                 if last {
                     let statements = std::mem::take(&mut self.tip_incoming);
-                    replica.receive_tip_statements(&statements).await?;
+                    replica
+                        .receive_tips(&statements, Some((&self.presented, &self.credentials)))
+                        .await?;
                     self.tip_graph = None;
                 }
                 self.send(TipMessage::Stored).await
@@ -135,11 +169,10 @@ impl NativeSession {
                 if !self.tip_incoming.is_empty() {
                     return Err(denied("tip graph push is incomplete"));
                 }
-                replica
-                    .admit_peer(self.peer, &self.credentials, tip)
+                let ours = replica
+                    .admit_followed_tip(self.peer, &self.presented, &self.credentials, tip)
                     .await?;
-                self.send(TipMessage::Followed(replica.followed_tip().await))
-                    .await
+                self.send(TipMessage::Followed(ours)).await
             }
             _ => Err(denied("unexpected tip graph request")),
         }
@@ -150,7 +183,7 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         initiator: bool,
     ) -> Result<(), Error> {
-        let graph = self.graph_snapshot(replica).await?;
+        let graph = diff::snapshot(replica, &self.presented, &self.credentials).await?;
         let digest = graph_digest(&graph)?;
         let TipMessage::Digest(theirs) = self
             .swap_tips(initiator, TipMessage::Digest(digest))
@@ -163,14 +196,17 @@ impl NativeSession {
                 .await?;
         }
         let tip = self.swap_followed(replica, initiator).await?;
-        replica.admit_peer(self.peer, &self.credentials, tip).await
+        replica
+            .admit_followed_tip(self.peer, &self.presented, &self.credentials, tip)
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn graph_snapshot<A: RowApplication>(
         &self,
         replica: &EncryptedReplica<A>,
     ) -> Result<GraphSnapshot, Error> {
-        graph_statements(replica, &self.presented, &self.credentials).await
+        diff::snapshot(replica, &self.presented, &self.credentials).await
     }
 
     pub(super) async fn swap_followed<A: RowApplication>(
@@ -212,7 +248,7 @@ impl NativeSession {
             }
             return Ok(graph);
         }
-        let graph = graph_statements(replica, &self.presented, &self.credentials).await?;
+        let graph = diff::snapshot(replica, &self.presented, &self.credentials).await?;
         self.tip_graph = Some(graph.clone());
         Ok(graph)
     }

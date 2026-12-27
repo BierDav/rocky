@@ -31,6 +31,34 @@ impl Frontiers {
 }
 
 impl TipGraph {
+    pub fn seal_verification_order(&self) -> Result<Vec<usize>, Error> {
+        let index = self.indexed()?;
+        let mut scheduled = vec![false; self.seals.len()];
+        let mut order = Vec::with_capacity(self.seals.len());
+        let genesis = self.genesis();
+        for start in 0..self.seals.len() {
+            let first = order.len();
+            let mut position = start;
+            while !scheduled[position] {
+                scheduled[position] = true;
+                order.push(position);
+                let tip = self.seals[position].statement.tip;
+                if tip == genesis {
+                    break;
+                }
+                let Some(parent) = self.indexed_parent_seal(&index, tip)? else {
+                    break;
+                };
+                position = *index
+                    .seals
+                    .get(&parent.id()?)
+                    .ok_or_else(|| denied("unknown parent seal"))?;
+            }
+            order[first..].reverse();
+        }
+        Ok(order)
+    }
+
     pub fn parent_seal(&self, tip: TipId) -> Result<Option<&SignedSeal>, Error> {
         let index = self.indexed()?;
         self.indexed_parent_seal(&index, tip)
@@ -95,6 +123,8 @@ impl TipGraph {
             tip = parent.statement.tip;
         }
         for signed in chain.into_iter().rev() {
+            #[cfg(test)]
+            tests::history_cost::STEPS.update(|n| n + 1);
             for mark in &signed.statement.abandoned {
                 let last = abandoned.entry(mark.author).or_default();
                 *last = mark.sequence.max(*last);

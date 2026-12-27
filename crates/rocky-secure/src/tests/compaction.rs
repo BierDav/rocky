@@ -564,6 +564,7 @@ async fn a_seal_left_uncompacted_that_loses_is_rebuilt_and_a_compacted_one_reboo
             scope,
             listed: Vec::new(),
             replay: crate::FrameReplay::Local,
+            alignment: None,
         }],
         "with no checkpoint listed at the winner, a device holding every frame replays them"
     );
@@ -1397,6 +1398,7 @@ async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched(
     assert_eq!(rows.rows, vec![vec![text("kept")]]);
 }
 
+mod abandoned_imports;
 mod anchors;
 pub(in crate::tests) mod audit;
 #[cfg(not(target_family = "wasm"))]
@@ -1410,9 +1412,11 @@ mod lost_bases;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;
 mod open_members;
+mod outdated_bases;
 mod own;
 mod own_frames;
 mod partial_reads;
+mod passive;
 pub(super) mod pruned_peers;
 mod readiness;
 mod receipts;

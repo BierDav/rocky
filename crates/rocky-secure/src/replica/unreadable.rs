@@ -187,6 +187,9 @@ impl<A: RowApplication> Inner<A> {
                 .execute(format!("DELETE FROM {table} WHERE scope=?"), [blob.clone()])
                 .await?;
         }
+        if self.direct.contains(&scope) {
+            self.direct_on_commit.insert(scope, false);
+        }
         Ok(id)
     }
     async fn settle_forgotten(
@@ -199,7 +202,6 @@ impl<A: RowApplication> Inner<A> {
         }
         self.lose_keys(|key| scopes.contains(&key.scope));
         self.publish_revision().await?;
-        self.load_direct().await?;
         let domains: BTreeSet<_> = scopes.iter().map(|scope| scope.domain).collect();
         for domain in domains {
             self.retry_rederive(domain).await?;
@@ -402,7 +404,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.secure_delete(false).await?;
         forgotten?;
         inner.publish_revision().await?;
-        inner.load_direct().await?;
         inner.scrub().await
     }
 }

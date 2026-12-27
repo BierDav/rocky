@@ -185,7 +185,8 @@ async fn an_empty_advance_never_excuses_an_inherited_missing_frame() {
         target
             .receive_placements_from(key.public_key(), request, page)
             .await
-            .unwrap(),
+            .unwrap()
+            .stored,
         0
     );
     assert_eq!(

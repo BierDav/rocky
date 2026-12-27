@@ -115,7 +115,7 @@ impl Node {
             .await
             .renews_from_issuer()
             .then_some(revocations);
-        let keep = |scope, signer, cursor| self.keeps_import_source(scope, signer, cursor);
+        let keep = |scope, peer, cursor| self.keeps_import_source(scope, peer, cursor);
         let control_generation = *self.sync_control.borrow();
         let (control_link, refresh_control) = service.live.begin_control(
             peer,
@@ -341,11 +341,11 @@ impl Node {
         peer: PublicKey,
         importing: &[ResourceScope],
     ) -> Result<Vec<ResourceScope>, Failure> {
-        let eligible: Vec<_> = self
-            .unpartitioned_scopes()
-            .into_iter()
-            .filter(|scope| !importing.contains(scope))
-            .collect();
+        let mut eligible = self.unpartitioned_scopes();
+        if !importing.is_empty() {
+            let incomplete = self.replica.incomplete_imports().await?;
+            eligible.retain(|scope| !importing.contains(scope) || !incomplete.contains(scope));
+        }
         match self.selected_repair(peer) {
             Some(selected) => Ok(self
                 .replica

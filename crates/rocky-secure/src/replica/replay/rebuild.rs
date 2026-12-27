@@ -9,7 +9,8 @@ type ReplayChecked<'a> = std::pin::Pin<
 >;
 use rocky_credentials::SignedSeal;
 
-const NO_COMMON_SEAL: &str = "linked scopes have no common seal to replay from";
+pub(in crate::replica) const NO_COMMON_SEAL: &str =
+    "linked tables need a peer checkpoint at a common seal or later";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Rederived {
@@ -753,13 +754,21 @@ impl<A: RowApplication> Inner<A> {
                     self.prune_shadowed_outcomes(None).await?;
                     Ok(Rederived::Done)
                 }
-                Ok(Ok(Replayed { withheld, .. })) if !withheld.is_empty() || marked_again => {
+                Ok(Ok(Replayed {
+                    withheld,
+                    unaligned,
+                })) => {
                     undo().await?;
-                    Ok(Rederived::Waiting("a referenced parent is not ready"))
-                }
-                Ok(Ok(_)) => {
-                    undo().await?;
-                    Ok(Rederived::Waiting(NO_COMMON_SEAL))
+                    for id in &unaligned {
+                        self.mark_rederive(Some(*id)).await?;
+                    }
+                    Ok(Rederived::Waiting(
+                        if !withheld.is_empty() || marked_again {
+                            "a referenced parent is not ready"
+                        } else {
+                            NO_COMMON_SEAL
+                        },
+                    ))
                 }
                 Ok(Err(BrokenReference(violation))) => {
                     undo().await?;
@@ -876,6 +885,9 @@ impl<A: RowApplication> Inner<A> {
                 .is_empty()
         {
             return Ok(None);
+        }
+        if !self.alignment_cuts(domain).await?.is_empty() {
+            return Ok(Rederived::Waiting(NO_COMMON_SEAL).waits());
         }
         let stuck = rows(&self.conn, "SELECT violation FROM secure_replayed_stuck").await?;
         Ok(match stuck.first().map(Vec::as_slice) {
@@ -1177,6 +1189,73 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
+    async fn replay_scopes(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<Vec<(i64, ResourceScope)>, Error> {
+        let mut scopes = Vec::new();
+        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
+                return Err(Error::Corrupt("replayed history".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if scope.domain == domain && self.replayed_scope(scope) {
+                scopes.push((*id, scope));
+            }
+        }
+        Ok(scopes)
+    }
+
+    pub(in crate::replica) async fn alignment_cuts(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<BTreeMap<ResourceScope, usize>, Error> {
+        let mut cuts = BTreeMap::new();
+        if !self.rederive_marked.load(Ordering::Relaxed)
+            || self
+                .workspace
+                .typed
+                .as_ref()
+                .is_none_or(|typed| typed.domain != domain)
+        {
+            return Ok(cuts);
+        }
+        if rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+            .await?
+            .is_empty()
+        {
+            return Ok(cuts);
+        }
+        let scopes = self.replay_scopes(domain).await?;
+        let open = self.open_era(domain).await?;
+        let path = self.path_seals(domain)?;
+        for component in self.linked_components(&scopes).await? {
+            if component.len() < 2
+                || component
+                    .iter()
+                    .any(|(_, scope)| self.waits_for_direct_import(*scope))
+            {
+                continue;
+            }
+            let mut bases = BTreeSet::new();
+            for (id, _) in &component {
+                bases.insert(self.base_path_index(domain, *id).await?);
+            }
+            if bases.len() < 2 {
+                continue;
+            }
+            match self.aligned_starts(&component, &path, open).await {
+                Ok(Alignment::Behind { scope, cut }) => {
+                    cuts.insert(scope, cut);
+                }
+                Ok(Alignment::Ready(_)) => {}
+                Err(Error::Rejected(reason)) if reason == KEY_WAITS => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(cuts)
+    }
+
     async fn replay_unchecked(
         &self,
         time: u64,
@@ -1187,24 +1266,15 @@ impl<A: RowApplication> Inner<A> {
             return Ok(BTreeSet::new());
         };
         let domain = typed.domain;
-        let mut scopes = Vec::new();
-        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
-            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
-                return Err(corrupt());
-            };
-            let scope: ResourceScope = decode(scope)?;
-            if scope.domain == domain && self.replayed_scope(scope) {
-                scopes.push((*id, scope));
-            }
-        }
+        let scopes = self.replay_scopes(domain).await?;
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
         let mut planned = BTreeMap::new();
         let mut unaligned = BTreeSet::new();
         for component in self.linked_components(&scopes).await? {
             match self.aligned_starts(&component, &path, open).await? {
-                Some(starts) => planned.extend(starts),
-                None => unaligned.extend(component.iter().map(|(id, _)| *id)),
+                Alignment::Ready(starts) => planned.extend(starts),
+                Alignment::Behind { .. } => unaligned.extend(component.iter().map(|(id, _)| *id)),
             }
         }
         if !unaligned.is_empty() {
@@ -1413,7 +1483,7 @@ impl<A: RowApplication> Inner<A> {
         component: &[(i64, ResourceScope)],
         path: &[SignedSeal],
         open: i64,
-    ) -> Result<Option<Vec<(i64, Planned)>>, Error> {
+    ) -> Result<Alignment, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let mut plans = BTreeMap::new();
         for (id, scope) in component {
@@ -1489,11 +1559,14 @@ impl<A: RowApplication> Inner<A> {
                 let stale_cascade = !behind.start.empty()
                     && self.cascades_by_reusable_key(behind.inputs.scope, ahead.inputs.scope);
                 if stale_cascade || self.covers_any(behind, seal).await? {
-                    return Ok(None);
+                    return Ok(Alignment::Behind {
+                        scope: behind.inputs.scope,
+                        cut: base - 1,
+                    });
                 }
             }
         }
-        Ok(Some(plans.into_iter().collect()))
+        Ok(Alignment::Ready(plans))
     }
 
     fn cascades_by_reusable_key(&self, child: ResourceScope, parent: ResourceScope) -> bool {
@@ -1808,6 +1881,11 @@ struct ScanInputs {
     scope: ResourceScope,
     covered: Vec<super::super::compaction::SealCut>,
     recorded: BTreeSet<Hash>,
+}
+
+enum Alignment {
+    Ready(BTreeMap<i64, Planned>),
+    Behind { scope: ResourceScope, cut: usize },
 }
 
 struct Planned {

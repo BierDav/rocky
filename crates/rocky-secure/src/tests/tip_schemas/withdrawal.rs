@@ -64,7 +64,7 @@ async fn stage(
         source,
         replica.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(generations.staged).hash(),
     };

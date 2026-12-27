@@ -5,50 +5,59 @@ struct ProposedGraph {
     graph: TipGraph,
 }
 
-impl ProposedGraph {
-    fn prepare_advances(&self) {
-        let added = &self.graph.seals()[self.base.seals().len()..];
-        if added.len() > 1 {
-            let _ = self.graph.seal_verification_order();
-        }
-    }
-}
-
 pub struct TipCandidate<'a> {
-    pub(super) statements: &'a [TipStatement],
+    statements: &'a [TipStatement],
     scopes: BTreeMap<Scope, ProposedGraph>,
     removals: Commitment,
 }
 
+pub(in crate::replica) struct PreparedCandidate<'a> {
+    pub(in crate::replica) candidate: TipCandidate<'a>,
+    pub(super) new: Vec<(Commitment, &'a TipStatement)>,
+}
+
 impl<'a> TipCandidate<'a> {
-    pub(in crate::replica) fn build<A: RowApplication>(
+    pub(super) fn preview<A: RowApplication>(
+        inner: &Inner<A>,
+        statements: &'a [TipStatement],
+    ) -> Result<Self, Error> {
+        let mut candidate = Self::base(inner, statements)?;
+        for statement in statements {
+            statement.id()?;
+            candidate.append(statement)?;
+        }
+        Ok(candidate)
+    }
+
+    pub(super) fn base<A: RowApplication>(
         inner: &Inner<A>,
         statements: &'a [TipStatement],
     ) -> Result<Self, Error> {
         let mut scopes = BTreeMap::new();
         for statement in statements {
-            statement.id()?;
             let scope = statement.scope();
-            let proposal = match scopes.entry(scope) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let base = inner.scope_graph(scope)?;
-                    entry.insert(ProposedGraph {
-                        graph: (*base).clone(),
-                        base,
-                    })
-                }
-            };
-            statement.append(&mut proposal.graph);
-        }
-        for proposal in scopes.values() {
-            proposal.prepare_advances();
+            if let std::collections::btree_map::Entry::Vacant(entry) = scopes.entry(scope) {
+                let base = inner.scope_graph(scope)?;
+                entry.insert(ProposedGraph {
+                    graph: (*base).clone(),
+                    base,
+                });
+            }
         }
         Ok(Self {
             statements,
             scopes,
             removals: inner.config.revocations.fingerprint().map_err(credential)?,
         })
+    }
+
+    fn append(&mut self, statement: &TipStatement) -> Result<(), Error> {
+        let proposal = self
+            .scopes
+            .get_mut(&statement.scope())
+            .ok_or(Error::Conflict)?;
+        statement.append(&mut proposal.graph);
+        Ok(())
     }
 
     pub fn graph(&self, scope: Scope) -> Result<&TipGraph, Error> {
@@ -58,16 +67,112 @@ impl<'a> TipCandidate<'a> {
             .ok_or_else(|| denied("unknown tip graph"))
     }
 
-    pub(super) fn refresh<A: RowApplication>(&mut self, inner: &Inner<A>) -> Result<(), Error> {
-        if self.removals != inner.config.revocations.fingerprint().map_err(credential)?
-            || self.scopes.iter().any(|(scope, proposal)| {
+    fn current<A: RowApplication>(&self, inner: &Inner<A>) -> Result<bool, Error> {
+        Ok(
+            self.removals == inner.config.revocations.fingerprint().map_err(credential)?
+                && self.scopes.iter().all(|(scope, proposal)| {
+                    inner
+                        .graphs
+                        .get(scope)
+                        .is_some_and(|graph| Arc::ptr_eq(graph, &proposal.base))
+                }),
+        )
+    }
+
+    pub(super) fn install(
+        self,
+        graphs: &mut BTreeMap<Scope, Arc<TipGraph>>,
+        changed: &BTreeSet<Scope>,
+    ) {
+        for (scope, proposal) in self.scopes {
+            if changed.contains(&scope) {
+                graphs.insert(scope, Arc::new(proposal.graph));
+            }
+        }
+    }
+}
+
+impl<'a> PreparedCandidate<'a> {
+    pub(super) async fn missing<A: RowApplication>(
+        inner: &Inner<A>,
+        statements: &'a [TipStatement],
+    ) -> Result<Vec<(Commitment, &'a TipStatement)>, Error> {
+        let mut new = Vec::new();
+        let mut seen = BTreeSet::new();
+        for statement in statements {
+            let id = statement.id()?;
+            if !seen.insert(id) {
+                continue;
+            }
+            let exists = collect_rows(
                 inner
-                    .graphs
-                    .get(scope)
-                    .is_none_or(|graph| !Arc::ptr_eq(graph, &proposal.base))
-            })
-        {
-            *self = Self::build(inner, self.statements)?;
+                    .conn
+                    .query(
+                        "SELECT 1 FROM secure_tip_statements WHERE digest=?",
+                        [id.to_vec()],
+                    )
+                    .await?,
+            )
+            .await?;
+            if exists.is_empty() {
+                new.push((id, statement));
+            }
+        }
+        Ok(new)
+    }
+
+    pub(in crate::replica) async fn build<A: RowApplication>(
+        inner: &Inner<A>,
+        statements: &'a [TipStatement],
+    ) -> Result<Self, Error> {
+        let new = Self::missing(inner, statements).await?;
+        Self::from_new(TipCandidate::base(inner, statements)?, new)
+    }
+
+    pub(super) async fn from_preview<A: RowApplication>(
+        inner: &Inner<A>,
+        mut preview: TipCandidate<'a>,
+    ) -> Result<Self, Error> {
+        if !preview.current(inner)? {
+            return Self::build(inner, preview.statements).await;
+        }
+        let new = Self::missing(inner, preview.statements).await?;
+        if new.len() == preview.statements.len() {
+            return Ok(Self::prepared(preview, new));
+        }
+        for proposal in preview.scopes.values_mut() {
+            if !proposal.graph.truncate_unindexed_after(&proposal.base) {
+                proposal.graph = (*proposal.base).clone();
+            }
+        }
+        Self::from_new(preview, new)
+    }
+
+    pub(super) fn from_new(
+        mut candidate: TipCandidate<'a>,
+        new: Vec<(Commitment, &'a TipStatement)>,
+    ) -> Result<Self, Error> {
+        for (_, statement) in &new {
+            candidate.append(statement)?;
+        }
+        Ok(Self::prepared(candidate, new))
+    }
+
+    fn prepared(candidate: TipCandidate<'a>, new: Vec<(Commitment, &'a TipStatement)>) -> Self {
+        for proposal in candidate.scopes.values() {
+            if proposal.graph.seals().len() > proposal.base.seals().len() + 1 {
+                let _ = proposal.graph.prepare_seal_advances();
+            }
+        }
+        Self { candidate, new }
+    }
+
+    pub(super) async fn refresh<A: RowApplication>(
+        &mut self,
+        inner: &Inner<A>,
+    ) -> Result<(), Error> {
+        if !self.candidate.current(inner)? {
+            *self = Self::build(inner, self.candidate.statements).await?;
         }
         Ok(())
     }
@@ -77,47 +182,15 @@ impl<'a> TipCandidate<'a> {
         inner: &Inner<A>,
         origin: TipOrigin<'_>,
     ) -> Result<(), Error> {
-        for statement in self.statements {
+        for statement in self.candidate.statements {
             statement.verify(
                 inner.config.publisher,
-                self.graph(statement.scope())?,
+                self.candidate.graph(statement.scope())?,
                 match origin {
                     TipOrigin::Received(_) => None,
                     TipOrigin::Published => Some((&inner.config.revocations, now()?)),
                 },
             )?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn install_new(
-        mut self,
-        graphs: &mut BTreeMap<Scope, Arc<TipGraph>>,
-        new: &[(Commitment, &TipStatement)],
-        changed: &BTreeSet<Scope>,
-    ) -> Result<(), Error> {
-        if new.len() != self.statements.len() {
-            for ProposedGraph { base, graph } in self.scopes.values_mut() {
-                graph.seals_mut().truncate(base.seals().len());
-                graph.openings_mut().truncate(base.openings().len());
-                graph.moves_mut().truncate(base.moves().len());
-                graph.checkpoints_mut().truncate(base.checkpoints().len());
-            }
-            for (_, statement) in new {
-                let proposal = self
-                    .scopes
-                    .get_mut(&statement.scope())
-                    .ok_or(Error::Conflict)?;
-                statement.append(&mut proposal.graph);
-            }
-            for proposal in self.scopes.values() {
-                proposal.prepare_advances();
-            }
-        }
-        for (scope, proposal) in self.scopes {
-            if changed.contains(&scope) {
-                graphs.insert(scope, Arc::new(proposal.graph));
-            }
         }
         Ok(())
     }

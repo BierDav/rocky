@@ -279,10 +279,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         let candidate = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            let candidate = TipCandidate::build(&inner, &stage.statements)?;
-            inner.check_schema_stage(&stage, &candidate).await?;
-            candidate.check(&inner, super::tips::TipOrigin::Published)?;
-            candidate
+            let prepared = tips::PreparedCandidate::build(&inner, &stage.statements).await?;
+            inner
+                .check_schema_stage(&stage, &prepared.candidate)
+                .await?;
+            prepared.check(&inner, super::tips::TipOrigin::Published)?;
+            prepared
         };
         #[cfg(test)]
         let pause = self

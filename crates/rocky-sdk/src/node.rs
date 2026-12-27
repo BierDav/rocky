@@ -108,7 +108,12 @@ impl SyncGuard {
         if !self.current(node) {
             return Err(self.stop(id));
         }
-        let contact = target.checked(settings).ok_or_else(|| self.stop(id))?;
+        let Some(contact) = target.checked(settings) else {
+            if target.already_resolved(settings) {
+                return Err(SyncTargetChanged);
+            }
+            return Err(self.stop(id));
+        };
         let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
         let route = targets.entry(id).or_insert_with(|| Some(contact.clone()));
         if route.as_ref() != Some(contact) {

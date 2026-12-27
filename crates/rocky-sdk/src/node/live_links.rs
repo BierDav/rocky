@@ -32,6 +32,15 @@ impl DialTarget<'_> {
             Self::Saved(id, _) => id,
         }
     }
+    pub(super) fn already_resolved(self, settings: &Settings) -> bool {
+        let Self::Saved(id, expected) = self else {
+            return false;
+        };
+        settings.resolved_refs.contains(&id)
+            && settings.peers.keys().any(|peer| {
+                PeerId::of(*peer) == id && Self::Known(*peer, expected).checked(settings).is_some()
+            })
+    }
     pub(super) fn checked(self, settings: &Settings) -> Option<&Contact> {
         let (expected, current) = match self {
             Self::Known(peer, expected)

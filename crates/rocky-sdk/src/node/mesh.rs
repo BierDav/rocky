@@ -265,6 +265,10 @@ impl Node {
         )
         .await;
         for (id, contact) in &ready {
+            let target = live_links::DialTarget::Saved(*id, contact);
+            if target.already_resolved(&*self.settings.lock().await) {
+                continue;
+            }
             let mut attempt = self.observations.begin(
                 HEXLOWER.encode(id.as_bytes()),
                 crate::AttemptOperation::ResolveContact,
@@ -288,7 +292,6 @@ impl Node {
                     }
                 }
             }
-            let target = live_links::DialTarget::Saved(*id, contact);
             let saved = match self.revalidate_retry(&mut guard, target).await {
                 Ok(saved) => saved,
                 Err(error) => {

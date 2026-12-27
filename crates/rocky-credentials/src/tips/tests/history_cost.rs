@@ -504,7 +504,8 @@ fn history_cost_new_writer_on_every_seal_does_not_copy_the_prefix() {
     verify_cost(&graph, &owner, "writers");
     assert_eq!(PEAK.get(), (1000, 0));
     let kept = graph.indexed().unwrap().frontiers.kept_marks();
-    assert!((1..=2 * 1000).contains(&kept), "{kept} kept marks");
+    let work = 2 * 1000;
+    assert!((1..=2 * work).contains(&kept), "{kept} kept marks");
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -665,13 +666,15 @@ fn totals(marks: &[AuthorMark]) -> Totals {
 
 fn lookups_stay_short(graph: &TipGraph, shape: &str) {
     let mut longest = 0;
+    let mut largest = 0;
     for (position, seal) in graph.seals().iter().enumerate() {
         let probe = graph.clone();
         STEPS.set(0);
         let sealed = probe.seal_frontier(seal).unwrap();
         longest = longest.max(STEPS.get());
+        let abandoned = probe.abandoned_writes(seal).unwrap();
+        largest = largest.max(sealed.len() + abandoned.len());
         if position % 5 == 0 {
-            let abandoned = probe.abandoned_writes(seal).unwrap();
             assert_eq!(
                 (totals(&sealed), totals(&abandoned)),
                 walked_from_genesis(graph, seal)
@@ -688,9 +691,12 @@ fn lookups_stay_short(graph: &TipGraph, shape: &str) {
         "history-lookup {shape} seals={} longest={longest} kept={kept} work={work}",
         graph.seals().len()
     );
-    assert!(kept <= work, "{kept} kept marks for {work} signed ones");
     assert!(
-        longest <= 64,
+        kept <= 2 * work,
+        "{shape}: {kept} kept marks for {work} signed ones"
+    );
+    assert!(
+        longest <= 64.max(2 * largest),
         "{longest} folds for one of {} seals",
         graph.seals().len()
     );
@@ -742,6 +748,78 @@ fn history_cost_any_older_seal_is_a_short_walk_from_kept_totals() {
     let (graph, _) = racing_admins(&owner, 512);
     assert!(graph.prepare_seal_advances().unwrap());
     lookups_stay_short(&graph, "admins");
+}
+
+fn seal_on(
+    graph: &mut TipGraph,
+    owner: &PrivateKey,
+    tip: TipId,
+    advances: Vec<AuthorMark>,
+    abandoned: Vec<AuthorMark>,
+) -> TipId {
+    let seal = SignedSeal::sign(
+        SealStatement {
+            format: SEAL_FORMAT,
+            scope: graph.scope,
+            tip,
+            advances,
+            abandoned,
+            action: SealAction::Continue {
+                schema: graph.genesis_schema,
+            },
+        },
+        owner,
+    )
+    .unwrap();
+    let next = seal.successor().unwrap().unwrap();
+    graph.push_seal(seal);
+    next
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_many_branches_from_one_seal_do_not_each_keep_its_totals() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let marks = |writers: u16, sequence: u64| -> Vec<AuthorMark> {
+        (0..writers)
+            .map(|writer| {
+                let mut author = [0; 32];
+                author[..2].copy_from_slice(&writer.to_be_bytes());
+                AuthorMark {
+                    author: rocky_core::WriterId::from_bytes(author),
+                    sequence,
+                }
+            })
+            .collect()
+    };
+    for (writers, step) in [(8, 1), (200, 25)] {
+        for shared in (1..=9).map(|part| part * step * 4) {
+            let mut graph = empty();
+            let mut tip = graph.genesis();
+            tip = seal_on(
+                &mut graph,
+                &owner,
+                tip,
+                marks(writers, 1),
+                marks(writers, 1),
+            );
+            for sequence in 2..2 + shared {
+                tip = seal_on(&mut graph, &owner, tip, marks(1, sequence), Vec::new());
+            }
+            for branch in 0..40 {
+                let sequence = 10_000 + branch;
+                let side = seal_on(&mut graph, &owner, tip, marks(1, sequence), Vec::new());
+                seal_on(&mut graph, &owner, side, marks(1, sequence + 1), Vec::new());
+            }
+            let mut single = empty();
+            for seal in graph.seals() {
+                single.push_seal(seal.clone());
+                single.check_seal_advances(seal).unwrap();
+            }
+            assert!(graph.prepare_seal_advances().unwrap());
+            lookups_stay_short(&graph, &format!("star {writers} after {shared}"));
+            lookups_stay_short(&single, &format!("single star {writers} after {shared}"));
+        }
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

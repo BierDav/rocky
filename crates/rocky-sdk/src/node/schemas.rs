@@ -33,8 +33,9 @@ impl Node {
         let mut guard = self.sync_guard().await;
         let required = self.replica.required_schemas().await?;
         let mut missing = BTreeMap::new();
+        let mut checked = BTreeSet::new();
         for (tip, manifest) in required {
-            if self.replica.tip_schema(manifest).await?.is_none() {
+            if checked.insert(manifest) && self.replica.tip_schema(manifest).await?.is_none() {
                 let record = Record::new(
                     &self.declared,
                     self.declared.version,
@@ -170,8 +171,9 @@ impl Node {
             }
         }
         let mut unavailable = BTreeSet::new();
+        checked.clear();
         for (_, manifest) in self.replica.required_schemas().await? {
-            if self.replica.tip_schema(manifest).await?.is_none() {
+            if checked.insert(manifest) && self.replica.tip_schema(manifest).await?.is_none() {
                 unavailable.insert(manifest);
             }
         }

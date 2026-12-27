@@ -192,7 +192,10 @@ impl<A: RowApplication> Inner<A> {
         self.drop_migration_parents(&stage).await?;
         Ok(())
     }
-    pub(super) async fn release_schema_stage(&mut self, stage: &SchemaStage) -> Result<(), Error> {
+    async fn release_schema_stage(
+        &mut self,
+        stage: &SchemaStage,
+    ) -> Result<rocky_credentials::TipGraph, Error> {
         if stage
             .statements
             .iter()
@@ -241,14 +244,20 @@ impl<A: RowApplication> Inner<A> {
                 (),
             )
             .await?;
-        Ok(())
+        Ok(graph)
     }
     pub(super) async fn release_and_reload(&mut self, stage: &SchemaStage) -> Result<(), Error> {
         let (graphs, tip) = (self.graphs.clone(), self.workspace.tip);
         let result = transaction!(self, |inner| {
-            inner.release_schema_stage(stage).await?;
-            inner.load_tip_graphs().await?;
-            inner.reconcile_domain(stage.scope).await
+            let released = inner.release_schema_stage(stage).await?;
+            let mut opening = tips::OpeningTips::after_release(
+                &inner.graphs,
+                released,
+                inner.config.publisher,
+                &inner.config.revocations,
+            )?;
+            inner.load_opening_tips(&mut opening).await?;
+            inner.reseed_domain_ledgers(stage.scope).await
         });
         if result.is_err() {
             self.graphs = graphs;

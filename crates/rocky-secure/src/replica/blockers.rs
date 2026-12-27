@@ -148,13 +148,37 @@ impl DomainReadiness {
     }
 }
 
+const ALIGNMENT_TABLES: &[&str] = &[
+    "secure_replayed",
+    "secure_replayed_base_rows",
+    "secure_replayed_base_source",
+    "secure_replayed_seals",
+    "secure_replayed_seal_rows",
+    "secure_replayed_fields",
+    "secure_applied",
+    "secure_operations",
+    "secure_keys",
+];
+
+#[derive(PartialEq, Eq)]
+pub(super) struct AlignmentStamp {
+    domain: Scope,
+    context: ReadinessContext,
+    state: u64,
+    replay: u64,
+    epoch: u64,
+    keys: Vec<(ResourceScope, rocky_core::KeyEpoch)>,
+}
+
 pub(crate) struct Readiness {
     writes: Arc<crate::sqlite::Writes>,
     tables: Vec<(String, bool)>,
+    alignment_tables: Vec<String>,
     cache: std::sync::Mutex<ReadinessCache>,
 }
 #[derive(Default)]
 struct ReadinessCache {
+    alignment: Option<(AlignmentStamp, BTreeMap<ResourceScope, usize>)>,
     generation: u64,
     domains: BTreeMap<Scope, (u64, u64, ReadinessContext, Arc<DomainReadiness>)>,
 }
@@ -176,9 +200,16 @@ impl Readiness {
             .map(|table| (physical(table), true))
             .chain([(physical("secure_scope_state"), false)])
             .collect::<Vec<_>>();
+        let alignment_tables: Vec<_> = ALIGNMENT_TABLES.iter().map(|name| physical(name)).collect();
         Ok(Self {
-            writes: conn.connection().watch_writes(tables.iter().cloned())?,
+            writes: conn.connection().watch_writes(
+                tables
+                    .iter()
+                    .cloned()
+                    .chain(alignment_tables.iter().cloned().map(|name| (name, true))),
+            )?,
             tables,
+            alignment_tables,
             cache: Default::default(),
         })
     }
@@ -233,6 +264,46 @@ impl Readiness {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn alignment_stamp(&self, domain: Scope) -> Result<AlignmentStamp, Error> {
+        let readiness = &self.readiness;
+        Ok(AlignmentStamp {
+            domain,
+            context: self.readiness_context(domain)?,
+            state: readiness.writes(),
+            replay: readiness.writes.selected_count(
+                readiness
+                    .alignment_tables
+                    .iter()
+                    .map(|table| (table.as_str(), true)),
+            ),
+            epoch: self.context_epoch.load(Ordering::Relaxed),
+            keys: self
+                .config
+                .keys
+                .iter()
+                .map(|key| (key.scope, key.generation))
+                .collect(),
+        })
+    }
+    pub(super) fn cached_alignment(
+        &self,
+        stamp: &AlignmentStamp,
+    ) -> Option<BTreeMap<ResourceScope, usize>> {
+        self.readiness
+            .cache()
+            .alignment
+            .as_ref()
+            .filter(|(known, _)| known == stamp)
+            .map(|(_, cuts)| cuts.clone())
+    }
+    pub(super) fn remember_alignment(
+        &self,
+        stamp: AlignmentStamp,
+        cuts: BTreeMap<ResourceScope, usize>,
+    ) {
+        self.readiness.cache().alignment = Some((stamp, cuts));
+    }
+
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
         let time = now()?;
         let custody = if self.device_credential_valid(time) {

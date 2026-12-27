@@ -360,6 +360,8 @@ impl Node {
             )?;
             self.replica.admit_migration_publication(signed).await?;
         }
+        #[cfg(test)]
+        self.check_fault(crate::database::fault::Stage::MigrationEndorsed)?;
         self.replica
             .release_committed_schema(stage.publication)
             .await?;

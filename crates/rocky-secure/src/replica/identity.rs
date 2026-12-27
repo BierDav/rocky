@@ -143,13 +143,35 @@ impl<A: RowApplication> Inner<A> {
         operation: &p2panda_core::Operation<Extensions>,
         workspace: bool,
     ) -> Result<bool, Error> {
-        Ok(status != "abandoned"
-            && (status != "held" || self.visible_held_in_workspace(operation)?)
-            && (!workspace
-                || !self
-                    .graphs
-                    .contains_key(&operation.header.extensions.scope.domain)
-                || self.visible_in_workspace(operation)?))
+        self.replay_eligible_on(status, operation, workspace, None)
+    }
+    fn replay_eligible_on(
+        &self,
+        status: &str,
+        operation: &p2panda_core::Operation<Extensions>,
+        workspace: bool,
+        paths: Option<&mut tips::SealPaths>,
+    ) -> Result<bool, Error> {
+        if status == "abandoned" {
+            return Ok(false);
+        }
+        let e = &operation.header.extensions;
+        let Some(graph) = self.graphs.get(&e.scope.domain) else {
+            return Ok(status != "held");
+        };
+        if !workspace && status != "held" {
+            return Ok(true);
+        }
+        let Some(paths) = paths else {
+            return self.visible_in_workspace(operation);
+        };
+        paths.admits::<A>(
+            graph,
+            e.tip,
+            e.author(&operation.header.public_key)
+                .ok_or_else(|| denied("node author missing"))?,
+            e.author_sequence,
+        )
     }
 
     pub(super) async fn reserve_author_sequence(&self, node: PublicKey) -> Result<u64, Error> {
@@ -552,6 +574,7 @@ impl<A: RowApplication> Inner<A> {
             }
             (None, None) => (0, IdentityLedger::default()),
         };
+        let mut paths = tips::SealPaths::new(self.workspace.tip);
         loop {
             let records = collect_rows(self.conn.query(
                 "SELECT a.position,o.header,o.body,o.status FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT 256",
@@ -575,8 +598,15 @@ impl<A: RowApplication> Inner<A> {
                 };
                 after = *position;
                 let frame = self.chained_frame(header.clone(), body.clone()).await?;
-                if self.replay_eligible(status, frame.operation_ref()?, true)? {
-                    if !frame.operation_ref()?.header.extensions.births.is_empty() {
+                let operation = frame.operation_ref()?;
+                let same_domain = operation.header.extensions.scope.domain == scope.domain;
+                if self.replay_eligible_on(
+                    status,
+                    operation,
+                    true,
+                    same_domain.then_some(&mut paths),
+                )? {
+                    if !operation.header.extensions.births.is_empty() {
                         for birth in self.birth_marks(&frame)? {
                             if !birth.carried {
                                 ledger.merge(birth.mark)?;

@@ -1223,6 +1223,10 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(cuts);
         }
+        let stamp = self.alignment_stamp(domain)?;
+        if let Some(cached) = self.cached_alignment(&stamp) {
+            return Ok(cached);
+        }
         if rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
             .await?
             .is_empty()
@@ -1255,6 +1259,9 @@ impl<A: RowApplication> Inner<A> {
                 Err(Error::Rejected(reason)) if reason == KEY_WAITS => {}
                 Err(error) => return Err(error),
             }
+        }
+        if self.conn.is_autocommit()? {
+            self.remember_alignment(stamp, cuts.clone());
         }
         Ok(cuts)
     }
@@ -1539,7 +1546,7 @@ impl<A: RowApplication> Inner<A> {
             }
             for id in ahead {
                 let plan = plans.get_mut(&id).ok_or_else(corrupt)?;
-                if let Some(((base, _), _)) = self.path_base(id, path).await?
+                if let Some(((base, _), _)) = self.path_base(id).await?
                     && cut <= base
                     && plan.newest > base
                 {
@@ -1667,11 +1674,19 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(Start, ScannedMembers), Error> {
         let mut start = self.start_before(id, path, end).await?;
         loop {
+            #[cfg(test)]
+            self.alignment_rows.fetch_add(
+                start.rows.as_ref().map_or(0, |(_, rows)| rows.len() as u64),
+                Ordering::Relaxed,
+            );
             let serves = match &start.rows {
                 Some((tip, rows)) => self.images_serve(inputs.scope, *tip, rows)?,
                 None => true,
             };
             if serves && let Some(scanned) = self.scan_members(id, &start, inputs, open).await? {
+                #[cfg(test)]
+                self.alignment_rows
+                    .fetch_add(scanned.members.len() as u64, Ordering::Relaxed);
                 return Ok((start, scanned));
             }
             start = self.older_start(id, path, &start).await?;
@@ -1694,23 +1709,25 @@ impl<A: RowApplication> Inner<A> {
             )),
         }
     }
-    async fn path_base(
-        &self,
-        id: i64,
-        path: &[SignedSeal],
-    ) -> Result<Option<((usize, i64), SignedCheckpoint)>, Error> {
-        Ok(self.checkpoint_record(id, true).await?.and_then(|record| {
-            let signed = record.signed?;
-            let seal = signed.statement.seal?;
-            let index = path
-                .iter()
-                .position(|known| known.id().ok() == Some(seal))?;
-            Some(((index, record.position), signed))
-        }))
+    async fn path_base(&self, id: i64) -> Result<Option<((usize, i64), SignedCheckpoint)>, Error> {
+        let Some(record) = self.checkpoint_record(id, true).await? else {
+            return Ok(None);
+        };
+        let Some(signed) = record.signed else {
+            return Ok(None);
+        };
+        let Some(seal) = signed.statement.seal else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        self.alignment_visits.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .path_index(signed.statement.scope.domain, seal)?
+            .map(|index| ((index, record.position), signed)))
     }
     async fn start_before(&self, id: i64, path: &[SignedSeal], end: usize) -> Result<Start, Error> {
         let base = self
-            .path_base(id, path)
+            .path_base(id)
             .await?
             .filter(|((index, _), _)| *index < end);
         let floor = base.as_ref().map_or(0, |((_, position), _)| *position);
@@ -1722,6 +1739,8 @@ impl<A: RowApplication> Inner<A> {
             if base.as_ref().is_some_and(|((at, _), _)| *at >= index) {
                 break;
             }
+            #[cfg(test)]
+            self.alignment_visits.fetch_add(1, Ordering::Relaxed);
             let seal = &path[index];
             let seal_id = seal.id().map_err(credential)?;
             if let Some(rows) = self.seal_rows(id, seal_id).await? {

@@ -228,6 +228,8 @@ pub fn bookmark_moves_on_this_thread() -> u64 {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HistoryWork {
     pub graph_copies: usize,
+    pub seal_checks: usize,
+    pub frontier_folds: usize,
     pub statement_bytes: usize,
     pub moves: usize,
 }

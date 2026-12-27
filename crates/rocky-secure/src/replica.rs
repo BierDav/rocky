@@ -460,6 +460,10 @@ pub(super) struct Inner<A> {
     frontier_headers: std::sync::Mutex<tips::StoredHeaders>,
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
     #[cfg(test)]
+    pub(crate) alignment_visits: AtomicU64,
+    #[cfg(test)]
+    pub(crate) alignment_rows: AtomicU64,
+    #[cfg(test)]
     pub(crate) span_rows: AtomicU64,
     #[cfg(test)]
     pub(crate) finalized_expansions: AtomicU64,
@@ -1214,6 +1218,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             frontier_headers: Default::default(),
             migration_syntax: Default::default(),
             #[cfg(test)]
+            alignment_visits: AtomicU64::new(0),
+            #[cfg(test)]
+            alignment_rows: AtomicU64::new(0),
+            #[cfg(test)]
             span_rows: AtomicU64::new(0),
             #[cfg(test)]
             finalized_expansions: AtomicU64::new(0),
@@ -1484,9 +1492,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         return Err(denied("enrollment genesis mismatch"));
                     }
                     let statements = tips::graph_statements(graph);
-                    for statement in &statements {
-                        statement.verify(inner.config.publisher, graph, None)?;
-                    }
+                    tips::verify_history(graph, inner.config.publisher, statements.iter())?;
                     let mut graph = graph.clone();
                     graph
                         .exclude_revoked(&inner.config.revocations)

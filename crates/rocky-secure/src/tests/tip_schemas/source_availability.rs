@@ -166,7 +166,25 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .admit_migration_publication(descriptor.clone())
         .await
         .unwrap();
+    source.inner.lock(crate::replica::Class::Background).await.conn.execute(
+        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        (),
+    ).await.unwrap();
+    assert!(matches!(
+        source.release_committed_schema(publication).await,
+        Err(Error::Rejected(_) | Error::Corrupt(_))
+    ));
+    assert!(source.staged_schema().await.unwrap().unwrap().1);
+    source
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute("DROP TRIGGER damage_release", ())
+        .await
+        .unwrap();
     source.release_committed_schema(publication).await.unwrap();
+    assert!(source.staged_schema().await.unwrap().is_none());
     let frames = identity_insert(
         &session(&source).await,
         "INSERT INTO items(key,title,note) VALUES('held','source3','exact source note')",

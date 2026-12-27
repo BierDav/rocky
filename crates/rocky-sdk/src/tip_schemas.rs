@@ -305,7 +305,12 @@ impl Bootstrap {
         {
             return Err("enrollment graph differs from the domain root".into());
         }
-        for seal in self.graph.seals() {
+        for position in self.graph.seal_verification_order()? {
+            let seal = self
+                .graph
+                .seals()
+                .get(position)
+                .ok_or("invalid enrollment seal order")?;
             seal.verify_historic(settings.publisher, &self.graph)?;
         }
         for opening in self.graph.openings() {

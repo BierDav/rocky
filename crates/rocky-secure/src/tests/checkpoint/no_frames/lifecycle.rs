@@ -372,10 +372,13 @@ async fn tampered_no_frames_records_fail_open_and_audit_in_their_own_store() {
         replica.audit(f.private).await.unwrap();
     }
     drop((a, staged, pulled));
-    let page = format!("INSERT INTO secure_checkpoint_pages VALUES({PRIVATE},x'00',NULL,x'00')");
+    let page = format!(
+        "INSERT INTO secure_checkpoint_pages VALUES({PRIVATE},x'00',NULL,x'00',NULL,x'00',NULL)"
+    );
     refused_when_tampered(&f, &a_path, &keys[0], &[&page], vec![]).await;
-    let staged_page =
-        format!("INSERT INTO secure_rebootstrap_pages VALUES({PRIVATE},x'00',NULL,x'00')");
+    let staged_page = format!(
+        "INSERT INTO secure_rebootstrap_pages VALUES({PRIVATE},x'00',NULL,x'00',NULL,x'00',NULL)"
+    );
     refused_when_tampered(
         &f,
         &staged_path,
@@ -393,7 +396,9 @@ async fn tampered_no_frames_records_fail_open_and_audit_in_their_own_store() {
     forged.statement.sequence += 1;
     let pulled_tampers = [
         format!("INSERT INTO secure_pulled_rows VALUES({PRIVATE_PULL},x'00',x'00')"),
-        format!("INSERT INTO secure_pulled_pages VALUES({PRIVATE_PULL},x'00',NULL,x'00')"),
+        format!(
+            "INSERT INTO secure_pulled_pages VALUES({PRIVATE_PULL},x'00',NULL,x'00',NULL,x'00',NULL)"
+        ),
         format!("INSERT INTO secure_pulled_stubs VALUES({PRIVATE_PULL},zeroblob(32),0)"),
         "UPDATE secure_pulled SET sets=x'00'".to_string(),
         "UPDATE secure_pulled SET signed=?".to_string(),

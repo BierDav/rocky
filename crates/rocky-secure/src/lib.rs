@@ -3,7 +3,11 @@ mod transaction;
 use rocky_storage::{
     capture, cursor, database, observe, scoped_connection, sql, sqlite, statement, storage,
 };
+#[cfg(any(test, feature = "test-support"))]
+mod history_cost;
 pub mod network;
+#[cfg(any(test, feature = "test-support"))]
+pub use history_cost::HistoryCost;
 mod replica;
 mod store;
 mod wire;

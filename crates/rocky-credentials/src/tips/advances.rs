@@ -60,6 +60,8 @@ impl Path {
     fn advance(&mut self, seal: &SignedSeal, depth: usize) -> bool {
         #[cfg(test)]
         tests::history_cost::STEPS.update(|n| n + 1);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.frontier_folds += 1);
         for &AuthorMark { author, sequence } in &seal.statement.advances {
             #[cfg(test)]
             tests::history_cost::UPDATES.update(|n| n + 1);

@@ -38,21 +38,9 @@ pub(super) struct HeaderScan {
     versions: Vec<u64>,
     authority: u64,
     tip: TipId,
-    graph: [usize; 5],
+    graph: Option<Arc<TipGraph>>,
     table: usize,
     after: Vec<u8>,
-}
-
-fn graph_shape(graph: Option<&TipGraph>) -> [usize; 5] {
-    graph.map_or([usize::MAX; 5], |graph| {
-        [
-            graph.seals().len(),
-            graph.openings().len(),
-            graph.moves().len(),
-            graph.checkpoints().len(),
-            graph.revoked().len(),
-        ]
-    })
 }
 
 impl HeaderScan {
@@ -86,15 +74,20 @@ impl HeaderScan {
             tables,
             authority: inner.authority,
             tip: inner.workspace.tip,
-            graph: graph_shape(inner.graphs.get(&domain).map(Arc::as_ref)),
+            graph: inner.graphs.get(&domain).cloned(),
             table: 0,
             after: Vec::new(),
         })
     }
     pub(super) fn check<A: RowApplication>(&self, inner: &Inner<A>) -> Result<(), Error> {
+        let same_graph = match (&self.graph, inner.graphs.get(&self.domain)) {
+            (Some(start), Some(current)) => Arc::ptr_eq(start, current),
+            (None, None) => true,
+            _ => false,
+        };
         if self.authority != inner.authority
             || self.tip != inner.workspace.tip
-            || self.graph != graph_shape(inner.graphs.get(&self.domain).map(Arc::as_ref))
+            || !same_graph
             || self
                 .tables
                 .iter()

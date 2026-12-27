@@ -60,8 +60,12 @@ impl TipGraph {
             }
             order[first..].reverse();
         }
-        if complete && advances::check(&self.seals, &order, parents) {
-            index.frontiers.checked = Some(advances::CheckedAdvances::version(self));
+        let version = advances::CheckedAdvances::version(self);
+        if complete
+            && index.frontiers.checked != Some(version)
+            && advances::check(&self.seals, &order, parents)
+        {
+            index.frontiers.checked = Some(version);
         }
         Ok(order)
     }
@@ -148,6 +152,8 @@ impl TipGraph {
         for signed in chain.into_iter().rev() {
             #[cfg(test)]
             tests::history_cost::STEPS.update(|n| n + 1);
+            #[cfg(any(test, feature = "test-support"))]
+            crate::testing::count_history(|work| work.frontier_folds += 1);
             for mark in &signed.statement.abandoned {
                 let last = abandoned.entry(mark.author).or_default();
                 *last = mark.sequence.max(*last);

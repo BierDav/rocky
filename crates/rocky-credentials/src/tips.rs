@@ -421,6 +421,8 @@ signed_statement!(
 
 impl SignedSeal {
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.seal_checks += 1);
         graph.schema_any(self.statement.tip)?;
         graph.check_seal_advances(self)
     }

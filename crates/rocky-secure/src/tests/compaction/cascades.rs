@@ -2624,20 +2624,29 @@ async fn a_repaired_link_to_a_table_without_a_grant_holds_no_seal_up() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_bases_recover_the_older_table_when_its_intervening_writes_cannot_replay() {
-    recover_linked_parent(false, false).await;
+    recover_linked_parent(false, false, 0).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_bases_can_recover_the_exact_checkpoint_a_peer_saved_from_this_device() {
-    recover_linked_parent(true, false).await;
+    recover_linked_parent(true, false, 0).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_earlier_explicit_pull_survives_alignment_at_a_later_seal() {
-    recover_linked_parent(false, true).await;
+    recover_linked_parent(false, true, 0).await;
 }
 
-async fn recover_linked_parent(restored: bool, archive: bool) {
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unchanged_alignment_plans_skip_old_seals_and_base_images() {
+    let mut work = Vec::new();
+    for prefix in [4, 16] {
+        work.push(recover_linked_parent(false, false, prefix).await);
+    }
+    assert_eq!(work, [(0, 0), (0, 0)]);
+}
+
+async fn recover_linked_parent(restored: bool, archive: bool, prefix: usize) -> (u64, u64) {
     let mut lineage = Lineage::pinned(172);
     lineage.linked = true;
     let dir = Scratch::new().await;
@@ -2646,6 +2655,15 @@ async fn recover_linked_parent(restored: bool, archive: bool) {
     let device = open(&lineage, &dir, "device", &key).await;
     let (items, children) = (lineage.scope("items"), lineage.scope("tags"));
     follow_main(&lineage, &writer).await;
+    for n in 0..prefix {
+        insert(&writer, "old", &n.to_string()).await;
+        delete(&writer, "old").await;
+        seal(&lineage, &writer).await;
+        writer.finalize_path(lineage.domain).await.unwrap();
+    }
+    if prefix > 0 {
+        writer.compact(lineage.domain, 0).await.unwrap();
+    }
     insert(&writer, "p", "first").await;
     tag(&writer, "t", "p").await;
     let first = seal(&lineage, &writer).await.id().unwrap();
@@ -2735,6 +2753,44 @@ async fn recover_linked_parent(restored: bool, archive: bool) {
                 && matches!(&blocker.kind, crate::BlockerKind::Rederiving { reason: Some(reason) } if reason.contains("seal"))
         }), "{blockers:?}");
     }
+    let work = async || {
+        let inner = device.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner
+                .alignment_visits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            inner
+                .alignment_rows
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    let mut before = work().await;
+    if prefix > 0 {
+        let other_key = PrivateKey::from_bytes(&[220; 32]);
+        let other = open(&lineage, &dir, "no-offer", &other_key).await;
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        for pass in 0..3 {
+            assert_eq!(
+                super::passive::planning_session(
+                    &lineage,
+                    (&device, &key),
+                    (&other, &other_key),
+                    items,
+                    false
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                device.seal_rebootstraps(lineage.domain).await.unwrap(),
+                needs
+            );
+            if pass == 0 {
+                before = work().await;
+            }
+        }
+    }
+    let after = work().await;
     let mut device = device;
     if let Some((middle, other, other_key)) = archive {
         crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
@@ -2809,6 +2865,7 @@ async fn recover_linked_parent(restored: bool, archive: bool) {
     if let Some(answer) = device.transaction_outcome(q).await.unwrap() {
         assert_eq!(Some(answer), writer.transaction_outcome(q).await.unwrap());
     }
+    (after.0 - before.0, after.1 - before.1)
 }
 
 async fn insert_between(writer: &Replica) -> Commitment {

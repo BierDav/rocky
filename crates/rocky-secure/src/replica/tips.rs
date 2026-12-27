@@ -2,13 +2,20 @@ use super::*;
 mod candidate;
 pub use candidate::TipCandidate;
 mod opening;
-pub(super) use opening::OpeningTips;
+pub(super) use opening::{OpeningTips, verify_history};
 pub(super) mod refresh;
+#[cfg(test)]
+mod seal_paths_tests;
 use rocky_core::Scope;
 use rocky_credentials::{
     SignedBookmarkMove, SignedCheckpointRecord, SignedSeal, SignedTipOpening, TipGraph,
 };
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VISITED_TIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 type SealFrontier = Arc<[rocky_credentials::AuthorMark]>;
 
@@ -237,6 +244,11 @@ impl TipStatement {
     ) -> Result<(), Error> {
         #[cfg(test)]
         VERIFICATIONS.update(|n| n + 1);
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| match current {
+            None => c.historic_checks += 1,
+            Some(_) => c.current_checks += 1,
+        });
         match (self, current) {
             (Self::Seal(s), Some((r, t))) => s.verify_current(publisher, graph, r, t),
             (Self::Opening(s), Some((r, t))) => s.verify_current(publisher, graph, r, t),
@@ -280,6 +292,7 @@ pub(super) struct FollowedPath {
     pub(super) seals: Arc<[SignedSeal]>,
     pub(super) ids: Arc<[Commitment]>,
     pub(super) indices: Arc<HashMap<Commitment, usize>>,
+    pub(super) continuations: Arc<HashMap<TipId, (usize, usize)>>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -601,6 +614,33 @@ impl<A: RowApplication> Inner<A> {
         let bounds = vec![graph.seal_frontier(seal).map_err(credential)?];
         Self::walk_frame_path(graph, source, seal.statement.tip, bounds, true)
     }
+    pub(super) fn covers_on_followed_path(
+        &self,
+        source: TipId,
+        author: WriterId,
+        sequence: u64,
+        seal: &SignedSeal,
+    ) -> Result<bool, Error> {
+        let domain = seal.statement.scope;
+        let graph = self.graph_for(domain)?;
+        let path = self.followed_path(domain)?;
+        if let Some(&(from, _)) = path.continuations.get(&source)
+            && let Some(&(to, start)) = path.continuations.get(&seal.statement.tip)
+            && (start..=to).contains(&from)
+            && path.ids.get(to) == Some(&seal.id().map_err(credential)?)
+            && graph.schema(source).is_ok()
+        {
+            #[cfg(test)]
+            VISITED_TIPS.with(|tips| tips.set(tips.get() + 1));
+            return admits_bounds(
+                &[self.resolved_frontier(seal)?],
+                PathEnd::Visible,
+                author,
+                sequence,
+            );
+        }
+        Self::covers_exact(graph, source, author, sequence, seal)
+    }
     pub(super) fn covers_exact(
         graph: &TipGraph,
         source: TipId,
@@ -674,52 +714,54 @@ impl<A: RowApplication> Inner<A> {
         let mut cursor = target;
         let mut visited = BTreeSet::new();
         while visited.insert(cursor) {
+            #[cfg(test)]
+            VISITED_TIPS.with(|tips| tips.set(tips.get() + 1));
             if reached(cursor, &bounds) {
                 return Ok(FramePath {
                     bounds,
                     end: PathEnd::Visible,
                 });
             }
-            if let Some(seal) = graph.continuing(cursor).map_err(credential)? {
-                if canonical
-                    && graph
-                        .seal(seal.statement.tip)
-                        .map_err(credential)?
-                        .is_none_or(|winner| winner != seal)
-                {
-                    return Ok(FramePath {
-                        bounds,
-                        end: PathEnd::Hidden,
-                    });
-                }
-                cursor = seal.statement.tip;
-                continue;
-            }
-            let mut parent = None;
-            if let Some(opening) = graph.opening(cursor).map_err(credential)? {
-                let seal = graph
-                    .seal_by_id(opening.statement.seal)
-                    .map_err(credential)?;
-                if !Self::migrates(graph, seal, opening)? {
-                    bounds.push(graph.seal_frontier(seal).map_err(credential)?);
-                }
-                parent = Some(seal.statement.tip);
-            }
-            match parent {
-                Some(tip) => cursor = tip,
-                None => {
-                    return Ok(FramePath {
-                        bounds,
-                        end: PathEnd::Hidden,
-                    });
-                }
-            }
+            let Some(parent) = Self::frame_parent(graph, cursor, &mut bounds, canonical)? else {
+                return Ok(FramePath {
+                    bounds,
+                    end: PathEnd::Hidden,
+                });
+            };
+            cursor = parent;
         }
         Ok(FramePath {
             bounds,
             end: PathEnd::Cyclic,
         })
     }
+    fn frame_parent(
+        graph: &TipGraph,
+        cursor: TipId,
+        bounds: &mut Vec<SealFrontier>,
+        canonical: bool,
+    ) -> Result<Option<TipId>, Error> {
+        let parent = if let Some(seal) = graph.continuing(cursor).map_err(credential)? {
+            if canonical && graph.seal(seal.statement.tip).map_err(credential)? != Some(seal) {
+                return Ok(None);
+            }
+            seal.statement.tip
+        } else if let Some(opening) = graph.opening(cursor).map_err(credential)? {
+            let seal = graph
+                .seal_by_id(opening.statement.seal)
+                .map_err(credential)?;
+            if !Self::migrates(graph, seal, opening)? {
+                bounds.push(graph.seal_frontier(seal).map_err(credential)?);
+            }
+            seal.statement.tip
+        } else {
+            return Ok(None);
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.frame_hops += 1);
+        Ok(Some(parent))
+    }
+
     pub(super) fn ensure_tip_writable(&self, scope: Scope) -> Result<(), Error> {
         if !self.engine_matches() {
             return Err(denied(super::generation::ENGINE_AWAITS_OWNER));
@@ -897,7 +939,7 @@ impl<A: RowApplication> Inner<A> {
             self.known(schema)?;
             roots.insert(scope, schema);
         }
-        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES).await?;
+        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES)?;
         opening.check_store(&roots)?;
         let mut graphs = BTreeMap::new();
         for (scope, root) in roots {
@@ -2323,6 +2365,98 @@ pub(super) struct FramePath {
     bounds: Vec<SealFrontier>,
     end: PathEnd,
 }
+pub(super) struct SealPaths {
+    cursor: TipId,
+    positions: HashMap<TipId, usize>,
+    anchors: HashMap<TipId, TipId>,
+    bounds: Vec<SealFrontier>,
+    end: Option<PathEnd>,
+}
+
+impl SealPaths {
+    pub(super) fn new(target: TipId) -> Self {
+        Self {
+            cursor: target,
+            positions: HashMap::new(),
+            anchors: HashMap::new(),
+            bounds: Vec::new(),
+            end: None,
+        }
+    }
+
+    pub(super) fn sealed(graph: &TipGraph, seal: &SignedSeal) -> Result<Self, Error> {
+        let mut paths = Self::new(seal.statement.tip);
+        paths
+            .bounds
+            .push(graph.seal_frontier(seal).map_err(credential)?);
+        paths.positions.insert(paths.cursor, 1);
+        Ok(paths)
+    }
+
+    pub(super) fn admits<A: RowApplication>(
+        &mut self,
+        graph: &TipGraph,
+        source: TipId,
+        author: WriterId,
+        sequence: u64,
+    ) -> Result<bool, Error> {
+        self.path::<A>(graph, source)?.admits(author, sequence)
+    }
+
+    pub(super) fn path<A: RowApplication>(
+        &mut self,
+        graph: &TipGraph,
+        source: TipId,
+    ) -> Result<TargetFramePath<'_>, Error> {
+        if self.positions.is_empty() {
+            self.bounds = Inner::<A>::closing_bound(graph, self.cursor)?;
+            self.positions.insert(self.cursor, self.bounds.len());
+        }
+        let anchor = if let Some(&known) = self.anchors.get(&source) {
+            known
+        } else {
+            let anchor = graph.late_anchor(source).map_err(credential)?;
+            if anchor != source {
+                self.anchors.insert(source, anchor);
+            }
+            anchor
+        };
+        loop {
+            let len = self
+                .positions
+                .get(&source)
+                .into_iter()
+                .chain(self.positions.get(&anchor))
+                .min();
+            if let Some(&len) = len {
+                return Ok(TargetFramePath {
+                    bounds: &self.bounds[..len],
+                    end: PathEnd::Visible,
+                });
+            }
+            if let Some(end) = self.end {
+                return Ok(TargetFramePath {
+                    bounds: &self.bounds,
+                    end,
+                });
+            }
+            let Some(parent) =
+                Inner::<A>::frame_parent(graph, self.cursor, &mut self.bounds, true)?
+            else {
+                self.end = Some(PathEnd::Hidden);
+                continue;
+            };
+            match self.positions.entry(parent) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(self.bounds.len());
+                    self.cursor = parent;
+                }
+                std::collections::hash_map::Entry::Occupied(_) => self.end = Some(PathEnd::Cyclic),
+            }
+        }
+    }
+}
+
 pub(super) struct TargetFramePaths<'a> {
     graph: &'a TipGraph,
     target: TipId,

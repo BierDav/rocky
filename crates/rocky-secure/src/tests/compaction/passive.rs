@@ -571,9 +571,12 @@ enum Schedule {
     Control,
 }
 async fn competing_offers(wanted: bool, schedule: Schedule) {
-    let lineage = Lineage::pinned(190);
+    let mut lineage = Lineage::pinned(190);
     let dir = Scratch::new().await;
     let [a_key, b_key, key] = [191, 192, 193].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    if !wanted {
+        lineage.only_reads = Some((key.public_key(), "items"));
+    }
     let a = open(&lineage, &dir, "a", &a_key).await;
     let b = open(&lineage, &dir, "b", &b_key).await;
     let device = open(&lineage, &dir, "device", &key).await;
@@ -693,22 +696,86 @@ async fn competing_offers(wanted: bool, schedule: Schedule) {
             second
         };
         assert_eq!(base(&device, items).await, Some(expected));
-        if expected == second {
-            let credentials = lineage.credentials(3, &a_key);
-            device
-                .admit_peer(a_key.public_key(), &credentials, a.followed_tip().await)
-                .await
-                .unwrap();
-            assert!(
-                device
-                    .checkpoint_offer(a_key.public_key(), &credentials, items)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
+        let source = if expected == second {
+            (&b, &b_key)
+        } else {
+            (&a, &a_key)
+        };
+        planning_session(&lineage, (&device, &key), source, items, false).await;
         assert_eq!(titles(&device).await, titles(&a).await);
+        device.close().await;
+        verify_relay(&lineage, &dir, &key, items, seal, expected).await;
     }
+}
+
+async fn verify_relay(
+    lineage: &Lineage,
+    dir: &Scratch,
+    key: &PrivateKey,
+    items: ResourceScope,
+    seal: Commitment,
+    expected: Commitment,
+) {
+    let device = open(lineage, dir, "device", key).await;
+    let next_key = PrivateKey::from_bytes(&[202; 32]);
+    let next = open(lineage, dir, "next", &next_key).await;
+    exchange_graphs(&device, &next, lineage.domain).await;
+    let credentials = lineage.credentials(3, &next_key);
+    device
+        .admit_peer(
+            next_key.public_key(),
+            &credentials,
+            next.followed_tip().await,
+        )
+        .await
+        .unwrap();
+    let exact = device
+        .requested_seal_checkpoint(next_key.public_key(), &credentials, items, seal)
+        .await
+        .unwrap();
+    let ordinary = device
+        .checkpoint_offer(next_key.public_key(), &credentials, items)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            exact.map(|signed| signed.id().unwrap()),
+            ordinary.as_ref().map(|signed| signed.id().unwrap())
+        ),
+        (Some(expected), Some(expected))
+    );
+    let mut first = device
+        .checkpoint_page(
+            next_key.public_key(),
+            &credentials,
+            items,
+            expected,
+            None,
+            248 * 1024,
+        )
+        .await
+        .unwrap();
+    if first.source.take().is_some() {
+        next.begin_rebootstrap(ordinary.unwrap()).await.unwrap();
+        assert!(next.stage_checkpoint_page(first).await.is_err());
+        assert_eq!(next.imported_rows(items, expected).await.unwrap(), 0);
+    }
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&next, next_key.clone(), credentials),
+        (&device, key.clone(), lineage.credentials(3, key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            let report = client.rebootstrap(&next, items, 248 * 1024).await.unwrap();
+            assert_eq!(report.checkpoint, expected);
+            client.close().await.unwrap();
+        },
+        serve(server, &device)
+    );
+    assert_eq!(next.scope_base_seal(items).await, Some(seal));
+    assert_eq!(titles(&next).await, titles(&device).await);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -947,9 +1014,10 @@ async fn grouped_signers_complete_a_two_session_repair() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_relay_resumes_inside_its_stored_signed_page_after_a_quota_change() {
-    let lineage = Lineage::pinned(194);
+    let mut lineage = Lineage::pinned(194);
     let dir = Scratch::new().await;
     let [writer_key, relay_key, key] = [195, 196, 197].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    lineage.only_reads = Some((key.public_key(), "items"));
     let writer = open(&lineage, &dir, "writer", &writer_key).await;
     let relay = open(&lineage, &dir, "relay", &relay_key).await;
     let device = open(&lineage, &dir, "device", &key).await;
@@ -958,7 +1026,7 @@ async fn a_relay_resumes_inside_its_stored_signed_page_after_a_quota_change() {
     for n in 0..6 {
         insert(&writer, &n.to_string(), &"x".repeat(28_000)).await;
     }
-    seal(&lineage, &writer).await;
+    let sealed = seal(&lineage, &writer).await.id().unwrap();
     writer.compact(lineage.domain, 0).await.unwrap();
     for target in [&relay, &device] {
         exchange_graphs(&writer, target, lineage.domain).await;
@@ -989,4 +1057,122 @@ async fn a_relay_resumes_inside_its_stored_signed_page_after_a_quota_change() {
     }
     device.finish_rebootstrap(items).await.unwrap();
     assert_eq!(titles(&device).await, titles(&writer).await);
+    device.close().await;
+    verify_relay(&lineage, &dir, &key, items, sealed, id).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn losing_the_link_before_a_replacements_first_page_keeps_the_prior_cursor() {
+    interrupted_replacement(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn exhausting_the_budget_before_a_replacements_first_page_keeps_the_prior_cursor() {
+    interrupted_replacement(false).await;
+}
+
+async fn interrupted_replacement(disconnect: bool) {
+    let lineage = Lineage::pinned(206);
+    let dir = Scratch::new().await;
+    let [host_key, archive_key, mid_key, key] =
+        [207, 208, 209, 210].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let archive = open(&lineage, &dir, "archive", &archive_key).await;
+    let middle = open(&lineage, &dir, "middle", &mid_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &host).await;
+    insert(&host, "old", "base").await;
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &host).await;
+    exchange_graphs(&host, &archive, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &archive, &archive_key, items).await;
+    for n in 0..6 {
+        insert(&host, &n.to_string(), &"x".repeat(28_000)).await;
+    }
+    tag(&host, "known").await;
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &host).await;
+    exchange_graphs(&host, &middle, lineage.domain).await;
+    let large = import_checkpoint(&lineage, &host, &middle, &mid_key, items).await;
+    super::super::generations::write(&host, "UPDATE items SET title='small'").await;
+    tag(&host, "recent").await;
+    let final_seal = seal(&lineage, &host).await.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &host).await;
+    device
+        .set_role(crate::RoleConfig {
+            role: crate::ReplicaRole::Partial,
+        })
+        .await
+        .unwrap();
+    device.subscribe(tags).await.unwrap();
+    for peer in [&device, &middle, &archive] {
+        exchange_graphs(&host, peer, lineage.domain).await;
+    }
+    import_checkpoint(&lineage, &host, &device, &key, tags).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        device
+            .finalized_through(lineage.domain, final_seal)
+            .await
+            .unwrap()
+    );
+    device.subscribe(items).await.unwrap();
+    import_checkpoint(&lineage, &archive, &device, &key, items).await;
+    let small = offered(&host, &lineage, &key, items).await.id().unwrap();
+    let needs = device.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert!(
+        needs.iter().any(|need| need.scope == items
+            && need.listed.contains(&large)
+            && need.listed.contains(&small)),
+        "{needs:?}"
+    );
+    let from_middle = (&middle, &mid_key);
+    assert_eq!(
+        planning_session(&lineage, (&device, &key), from_middle, items, false).await,
+        1
+    );
+    let before = device.rebootstrap_progress(items).await.unwrap();
+    assert!(matches!(before,Some((id,Some(_),false)) if id==large));
+    assert_eq!(
+        planning_session(&lineage, (&device, &key), (&host, &host_key), items, false).await,
+        0
+    );
+    let (client, server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), lineage.credentials(3, &key)),
+        (&host, host_key.clone(), lineage.credentials(3, &host_key)),
+    )
+    .await
+    .unwrap();
+    let mut client = client.with_budget(if disconnect { 600 * 1024 } else { 200 * 1024 });
+    client.disconnect_before_pull = disconnect;
+    let scopes = [items];
+    let result = tokio::select! {
+        result = client.rebootstrap_scopes_at_seals(&device,&scopes) => result,
+        () = serve(server,&host) => panic!("worker ended first"),
+    };
+    if disconnect {
+        assert!(
+            matches!(result,Err(Error::Application(ref cause)) if cause.is::<crate::network::link::LinkEnded>()),
+            "{result:?}"
+        );
+    } else {
+        assert!(result.unwrap().exhausted);
+    }
+    drop(client);
+    device.drop_abandoned_imports().await.unwrap();
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let retained = device.rebootstrap_progress(items).await.unwrap();
+    planning_session(&lineage, (&device, &key), from_middle, items, false).await;
+    assert_eq!(
+        (retained, base(&device, items).await),
+        (before, Some(large))
+    );
+    planning_session(&lineage, (&device, &key), (&host, &host_key), items, false).await;
+    assert_eq!(base(&device, items).await, Some(small));
+    assert_eq!(titles(&device).await, titles(&host).await);
 }

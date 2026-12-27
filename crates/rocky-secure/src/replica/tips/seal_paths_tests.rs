@@ -1,0 +1,77 @@
+use super::*;
+use crate::tests::employees_app::Employees;
+use rocky_credentials::{
+    AuthorMark, SEAL_FORMAT, SealAction, SealStatement, TIP_OPENING_FORMAT, TipOpeningStatement,
+};
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn shared_seal_paths_match_single_walks_across_openings_closures_and_losing_sources() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let scope = Scope {
+        mesh: rocky_core::MeshId([2; 16]),
+        app: rocky_core::AppId([3; 16]),
+        domain: rocky_core::DomainId([4; 16]),
+    };
+    let schema = [5; 32];
+    let mut graph = TipGraph::new(scope, schema);
+    let author = WriterId::from_bytes([6; 32]);
+    let seal = |tip, sequence, action| {
+        SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope,
+                tip,
+                advances: vec![AuthorMark { author, sequence }],
+                abandoned: Vec::new(),
+                action,
+            },
+            &owner,
+        )
+        .unwrap()
+    };
+    let genesis = graph.genesis();
+    let mut race = [3, 5].map(|n| seal(genesis, n, SealAction::Continue { schema }));
+    race.sort_by_key(|s| s.id().unwrap());
+    let [winner, loser] = race;
+    let won = winner.successor().unwrap().unwrap();
+    let lost = loser.successor().unwrap().unwrap();
+    graph.push_seal(winner);
+    graph.push_seal(loser);
+    let close = seal(won, 7, SealAction::Close);
+    graph.push_seal(close.clone());
+    let mut tips = vec![genesis, won, lost, TipId([8; 32])];
+    for schema in [schema, [9; 32]] {
+        let opening = SignedTipOpening::sign(
+            TipOpeningStatement {
+                format: TIP_OPENING_FORMAT,
+                scope,
+                schema,
+                seal: close.id().unwrap(),
+            },
+            &owner,
+        )
+        .unwrap();
+        let tip = opening.tip().unwrap();
+        graph.push_opening(opening);
+        graph.push_seal(seal(tip, 10, SealAction::Close));
+        tips.push(tip);
+    }
+    for &target in &tips {
+        let mut paths = SealPaths::new(target);
+        for &source in tips.iter().rev().chain(&tips) {
+            let single = Inner::<Employees>::frame_path(&graph, source, target).unwrap();
+            let shared = paths.path::<Employees>(&graph, source).unwrap();
+            assert_eq!(single.bounds.as_slice(), shared.bounds);
+            assert!(single.end == shared.end);
+        }
+    }
+    for seal in graph.seals() {
+        let mut paths = SealPaths::sealed(&graph, seal).unwrap();
+        for &source in tips.iter().chain(tips.iter().rev()) {
+            let single = Inner::<Employees>::sealed_frame_path(&graph, source, seal).unwrap();
+            let shared = paths.path::<Employees>(&graph, source).unwrap();
+            assert_eq!(single.bounds.as_slice(), shared.bounds);
+            assert!(single.end == shared.end);
+        }
+    }
+}

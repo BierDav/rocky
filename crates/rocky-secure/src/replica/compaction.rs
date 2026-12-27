@@ -228,7 +228,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn path_ids(&self, domain: Scope) -> Result<Arc<[Commitment]>, Error> {
         Ok(self.followed_path(domain)?.ids)
     }
-    fn followed_path(&self, domain: Scope) -> Result<super::tips::FollowedPath, Error> {
+    pub(super) fn followed_path(&self, domain: Scope) -> Result<super::tips::FollowedPath, Error> {
         let Some(graph) = self.graphs.get(&domain) else {
             return Ok(Default::default());
         };
@@ -255,8 +255,23 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .map(|seal| seal.id().map_err(credential))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut continuations = HashMap::new();
+        let mut start = 0;
+        for (index, seal) in seals.iter().enumerate() {
+            if index > 0 {
+                let prior = &seals[index - 1].statement;
+                if seal.statement.tip != TipId(ids[index - 1])
+                    || !matches!(prior.action,rocky_credentials::SealAction::Continue { schema }
+                        if graph.schema_any(prior.tip).ok() == Some(schema))
+                {
+                    start = index;
+                }
+            }
+            continuations.insert(seal.statement.tip, (index, start));
+        }
         let path = super::tips::FollowedPath {
             seals: seals.into(),
+            continuations: Arc::new(continuations),
             indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
             ids: ids.into(),
         };

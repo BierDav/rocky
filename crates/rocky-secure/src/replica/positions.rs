@@ -852,10 +852,12 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("pending log range".into());
         let graph = self.graph_for(scope.domain)?;
         let blob = encode(&scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
             let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
             let (first, end) = interval(*start, *end)?;
-            let covered = Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+            let covered = paths
+                .path::<A>(graph, TipId(checkpoint::row_of(tip)?))?
                 .admitted_through(stored_writer(author)?, (first, end))?;
             if let Some(last) = covered {
                 let pending = collect_rows(self.conn.query("SELECT 1 FROM secure_position_sources WHERE scope=? AND tip=? AND author=? AND sequence BETWEEN ? AND ? AND kind=0 AND pending=1 LIMIT 1", bindings(vec![

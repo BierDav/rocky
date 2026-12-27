@@ -2562,9 +2562,6 @@ impl FramePath {
     pub(super) fn reaches_source(&self) -> bool {
         self.view().reaches_source()
     }
-    pub(super) fn passes_its_source(&self) -> bool {
-        self.view().passes_its_source()
-    }
 }
 impl TargetFramePath<'_> {
     pub(super) fn reaches_source(&self) -> bool {

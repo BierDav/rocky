@@ -12,6 +12,7 @@ use std::{
 };
 
 mod coverage;
+pub use coverage::SealDecision;
 mod frontier;
 mod schema;
 use schema::Schemas;

@@ -605,11 +605,21 @@ async fn the_reader_missing_a_lost_version_can_write_seal_finalize_and_compact()
     skipped.assert_held_without_the_version().await;
 }
 
-async fn same_signer_after_a_held_write(known: bool) -> UnknownVersion {
+async fn same_signer_after_held_writes(known: bool, count: usize) -> UnknownVersion {
     let (writer, winner) = (Skipped::WRITER, Skipped::WINNER);
     let mut apart = Skipped::losing_line(false).await;
-    let first = apart.frames_of_an_item(writer).await;
     let writes = &apart.devices[writer];
+    let mut first = Vec::new();
+    for number in 0..count {
+        let insert = identity_insert(
+            &session(writes).await,
+            "INSERT INTO items(key,title) VALUES(?,'title')",
+            vec![text(&format!("early-{number}"))],
+        )
+        .await
+        .unwrap();
+        first.extend(insert.committed.unwrap().frames);
+    }
     let lost = writes.followed_tip().await;
     apart.lineage.publish(writes, SHARED).await.unwrap();
     apart.follow(writer, SHARED).await;
@@ -623,7 +633,10 @@ async fn same_signer_after_a_held_write(known: bool) -> UnknownVersion {
     .unwrap();
     let later = later.committed.unwrap().frames;
     let operation = later[0].operation_ref().unwrap();
-    assert_eq!(operation.header.backlink, Some(first[0].id().unwrap()));
+    assert_eq!(
+        operation.header.backlink,
+        Some(first.last().unwrap().id().unwrap())
+    );
     assert_eq!(
         operation.header.public_key,
         first[0].operation_ref().unwrap().header.public_key
@@ -646,7 +659,11 @@ async fn same_signer_after_a_held_write(known: bool) -> UnknownVersion {
     crate::tests::exchange_graphs(&apart.devices[winner], reads, apart.lineage.domain).await;
     apart.follow(reader, SHARED).await;
     let statuses = reads.receive_all(later).await;
-    assert_eq!(apart.held(reader).await, 1, "known={known} {statuses:?}");
+    assert_eq!(
+        apart.held(reader).await,
+        count,
+        "known={known} {statuses:?}"
+    );
     for received in statuses {
         assert_eq!(
             received.unwrap(),
@@ -662,17 +679,17 @@ async fn same_signer_after_a_held_write(known: bool) -> UnknownVersion {
 }
 #[tokio::test]
 async fn a_live_backlink_to_a_held_write_of_an_installed_version_can_apply() {
-    same_signer_after_a_held_write(true).await;
+    same_signer_after_held_writes(true, 1).await;
 }
 #[tokio::test]
 async fn a_live_backlink_to_a_held_write_of_a_skipped_version_can_apply() {
-    same_signer_after_a_held_write(false).await;
+    same_signer_after_held_writes(false, 1).await;
 }
 
 #[tokio::test]
 async fn a_third_device_receives_the_live_write_after_the_held_one_by_sync() {
-    for known in [true, false] {
-        let apart = same_signer_after_a_held_write(known).await;
+    for (known, count) in [(true, 1), (false, 1), (false, 40)] {
+        let apart = same_signer_after_held_writes(known, count).await;
         let (source, target) = (Skipped::READER, Skipped::WINNER);
         let (offers, pulls) = (&apart.devices[source], &apart.devices[target]);
         crate::tests::exchange_graphs(offers, pulls, apart.lineage.domain).await;
@@ -683,13 +700,49 @@ async fn a_third_device_receives_the_live_write_after_the_held_one_by_sync() {
         let items = apart.lineage.scope("items");
         let sender = offers.frontier(items).await.unwrap();
         let receiver = pulls.frontier(items).await.unwrap();
-        assert_eq!(apart.held(target).await, 1);
+        assert_eq!(apart.held(target).await, count);
         assert_eq!(
             titles(pulls).await,
             titles(offers).await,
             "known={known} {sender:?} {receiver:?}"
         );
+        assert_eq!(sender, receiver);
+        assert_eq!(sender.logs.len(), 1);
+        assert_eq!(sender.logs[0].held, count as u64 + 1);
+        assert_eq!(sender.logs[0].applied, 0);
     }
+}
+
+#[tokio::test]
+async fn a_visible_suffix_cannot_acknowledge_an_absent_or_partly_held_prefix() {
+    let apart = same_signer_after_held_writes(false, 2).await;
+    let (source, target) = (Skipped::READER, Skipped::WINNER);
+    let (offers, pulls) = (&apart.devices[source], &apart.devices[target]);
+    crate::tests::exchange_graphs(offers, pulls, apart.lineage.domain).await;
+    apart.follow(target, SHARED).await;
+    let items = apart.lineage.scope("items");
+    let mut frames = crate::tests::stored_frames(
+        offers,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let last = frames.pop().unwrap();
+    assert_eq!(last.operation_ref().unwrap().header.seq_num, 2);
+    pulls.receive(last).await.unwrap();
+    assert_eq!(
+        scalar(pulls, "SELECT count(*) FROM secure_operations").await,
+        1
+    );
+    assert!(pulls.frontier(items).await.unwrap().logs.is_empty());
+    pulls
+        .receive_held_frames(vec![frames.remove(0)])
+        .await
+        .unwrap();
+    assert_eq!(apart.held(target).await, 1);
+    assert!(pulls.frontier(items).await.unwrap().logs.is_empty());
+    pulls.receive_held_frames(frames).await.unwrap();
+    assert_eq!(apart.held(target).await, 2);
+    assert_eq!(pulls.frontier(items).await.unwrap().logs[0].held, 3);
 }
 
 #[tokio::test]

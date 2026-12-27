@@ -599,11 +599,17 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(super) async fn tip_frontier(&self, scope: ResourceScope) -> Result<ScopeFrontier, Error> {
+        Ok(self.log_frontier(scope).await?.reported.clone())
+    }
+    pub(super) async fn log_frontier(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Arc<frontiers::LogFrontier>, Error> {
         let committed = self.conn.connection().is_autocommit()?;
         if committed && let Some(frontier) = self.cached_frontier(scope) {
             return Ok(frontier);
         }
-        let frontier = self.compute_tip_frontier(scope).await?;
+        let frontier = Arc::new(self.compute_log_frontier(scope).await?);
         if committed && self.conn.connection().is_autocommit()? {
             self.cache_frontier(&frontier);
         }
@@ -615,6 +621,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
     ) -> Result<ScopeFrontier, Error> {
         let mut positions = BTreeMap::<PublicKey, BTreeMap<u64, bool>>::new();
+        let mut excluded = BTreeSet::new();
         let records=collect_rows(self.conn.query("SELECT hash,header,status FROM secure_operations WHERE scope=?1 UNION ALL SELECT hash,header,'applied' FROM secure_voids WHERE scope=?1",[encode(&scope)?]).await?).await?;
         let graph = self.graph_for(scope.domain)?;
         let mut paths = BTreeMap::<TipId, FramePath>::new();
@@ -648,6 +655,8 @@ impl<A: RowApplication> Inner<A> {
                     header.seq_num,
                     matches!(status.as_str(), "applied" | "abandoned" | "held"),
                 );
+            } else if status == "held" {
+                excluded.insert((header.public_key, header.seq_num));
             }
         }
         let mut starts = BTreeMap::new();
@@ -666,11 +675,17 @@ impl<A: RowApplication> Inner<A> {
             let mut held = starts.get(&author).copied().unwrap_or(0);
             let mut applied = held;
             if let Some(positions) = positions.get(&author) {
-                while let Some(is_applied) = positions.get(&held) {
-                    if *is_applied && applied == held {
-                        applied += 1;
+                let mut next = held;
+                loop {
+                    if let Some(is_applied) = positions.get(&next) {
+                        if *is_applied && applied == next {
+                            applied += 1;
+                        }
+                        held = next + 1;
+                    } else if !excluded.contains(&(author, next)) {
+                        break;
                     }
-                    held += 1;
+                    next += 1;
                 }
             }
             if held > 0 {

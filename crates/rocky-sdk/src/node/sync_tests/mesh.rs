@@ -1,7 +1,7 @@
 use super::*;
 use rocky_secure::network::{ContactHandler, ContactHint, ContactRequest, ContactResponse};
 
-async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure> {
+pub(super) async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure> {
     let link = to.network.read().await;
     let uri = to
         .settings
@@ -13,7 +13,7 @@ async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure> {
     from.configure(|settings| settings.add_peer(&from.vault, &uri))
         .await
 }
-async fn pass(node: &Node) -> Result<Value, Failure> {
+pub(super) async fn pass(node: &Node) -> Result<Value, Failure> {
     let link = node.network.read().await;
     Ok(node.sync(&*link.as_ref().ok_or("link")?.transport).await?.0)
 }
@@ -25,7 +25,7 @@ async fn background(node: &Node) -> Result<Value, Failure> {
         .await?;
     Ok(serde_json::to_value(report)?)
 }
-fn writer() -> crate::Access {
+pub(super) fn writer() -> crate::Access {
     crate::Access::Full
 }
 

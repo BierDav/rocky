@@ -197,23 +197,36 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
             let (lost, source) = (&race.loser, &race.winner);
             let domain = source.domain().scope;
             let items = source.app_scopes()[0];
-            let home = tempfile::tempdir()?;
-            let device =
-                &enrolled(home.path(), &race.hub, "device", Some((lost, writer()))).await?;
-            listing::joined(device, lost).await?;
-            pass(device).await?;
-            started_import::compact_and_prune(device, items).await?;
-            lost.detach().await;
             let root = tempfile::tempdir()?;
-            let nearby =
-                enrolled(root.path(), &race.hub, "nearby", Some((source, writer()))).await?;
-            listing::joined(&nearby, source).await?;
-            pass(&nearby).await?;
-            listing::promote(source, &race.root_key, &nearby).await?;
+            let mut followers = Vec::new();
+            for name in ["device", "nearby"] {
+                let follower = enrolled(
+                    &root.path().join(name),
+                    &race.hub,
+                    name,
+                    Some((lost, writer())),
+                )
+                .await?;
+                listing::joined(&follower, lost).await?;
+                pass(&follower).await?;
+                followers.push(follower);
+            }
+            let (device, nearby) = (&followers[0], &followers[1]);
+            listing::promote(lost, &race.root_key, nearby).await?;
+            for follower in [device, nearby] {
+                started_import::compact_and_prune(follower, items).await?;
+            }
+            lost.detach().await;
             source.compact_tips(0).await?;
-            assert_eq!(read_rows(&nearby, KEYS).await?, read_rows(source, KEYS).await?);
+            for follower in [device, nearby] {
+                listing::joined(follower, source).await?;
+                assert!(
+                    !follower.replica.seal_rebootstraps(domain).await?.is_empty(),
+                    "both lost their base with the losing seal"
+                );
+            }
             contact(device, source).await?;
-            let key = contact(device, &nearby).await?;
+            let key = contact(device, nearby).await?;
             device
                 .configure(|settings| {
                     settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
@@ -221,26 +234,17 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 })
                 .await?;
             let first = pass(device).await?;
-            for resource in nearby.app_scopes() {
-                let status = nearby.replica.checkpoint_status(resource).await?;
-                assert!(
-                    status.checkpoint.is_none(),
-                    "the nearby peer has the whole history but no base to offer"
-                );
-            }
-            pass(device).await?;
             assert_eq!(
                 device.replica.seal_rebootstraps(domain).await?,
                 Vec::new(),
                 "{:?}: {first}",
                 device.replica.blockers().await?
             );
-            add(device, 3).await?;
-            pass(device).await?;
             assert_eq!(
                 read_rows(device, KEYS).await?,
-                read_rows(&nearby, KEYS).await?
+                read_rows(source, KEYS).await?
             );
+            add(device, 3).await?;
             let dials = race.hub.dials_to(race.winner_name);
             let waiting = device.replica.blockers().await?;
             let report = pass(device).await?;
@@ -250,7 +254,7 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 "a device that waits for nothing asks its nearby peer alone: {waiting:?}, then {:?}: {report}",
                 device.replica.blockers().await?
             );
-            for node in [device, source, &nearby] {
+            for node in [device, source, nearby] {
                 node.detach().await;
             }
             Ok(())

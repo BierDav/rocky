@@ -33,7 +33,7 @@ impl LeftOutLogs {
 pub(super) struct SealCoverage<'a> {
     graph: &'a rocky_credentials::TipGraph,
     seal: &'a SignedSeal,
-    paths: BTreeMap<TipId, tips::FramePath>,
+    paths: BTreeMap<TipId, tips::FramePath<'a>>,
 }
 
 impl<'a> SealCoverage<'a> {

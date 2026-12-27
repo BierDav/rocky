@@ -368,9 +368,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         match context.as_mut() {
             Some(context) => context.settled::<A>(scope, source, author, sequence),
-            None => {
-                Ok(Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence))
-            }
+            None => Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence),
         }
     }
     fn abandoned_bounds(
@@ -412,7 +410,7 @@ impl<A: RowApplication> Inner<A> {
     }
     fn line_continues(graph: &TipGraph, from: TipId, to: TipId) -> Result<bool, Error> {
         let path = Self::walk_frame_path(graph, from, to, None, false)?;
-        Ok(matches!(path.end, PathEnd::Visible) && path.bounds.is_empty())
+        Ok(path.reaches_source() && path.walk.bounds.is_empty())
     }
     pub(super) fn visible_frame(
         &self,
@@ -428,7 +426,7 @@ impl<A: RowApplication> Inner<A> {
         graph: &TipGraph,
         source: TipId,
         target: TipId,
-    ) -> Result<FramePath, Error> {
+    ) -> Result<FramePath<'_>, Error> {
         Self::walk_frame_path(
             graph,
             source,
@@ -448,11 +446,11 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .collect()
     }
-    pub(super) fn sealed_frame_path(
-        graph: &TipGraph,
+    pub(super) fn sealed_frame_path<'g>(
+        graph: &'g TipGraph,
         source: TipId,
         seal: &SignedSeal,
-    ) -> Result<FramePath, Error> {
+    ) -> Result<FramePath<'g>, Error> {
         Self::walk_frame_path(graph, source, seal.statement.tip, Some(seal), true)
     }
     pub(super) fn covers_exact(
@@ -465,61 +463,45 @@ impl<A: RowApplication> Inner<A> {
         Self::walk_frame_path(graph, source, seal.statement.tip, Some(seal), false)?
             .admits(author, sequence)
     }
-    fn walk_frame_path(
-        graph: &TipGraph,
+    fn walk_frame_path<'g>(
+        graph: &'g TipGraph,
         source: TipId,
         target: TipId,
         last: Option<&SignedSeal>,
         canonical: bool,
-    ) -> Result<FramePath, Error> {
+    ) -> Result<FramePath<'g>, Error> {
         let anchor = graph.late_anchor(source).map_err(credential)?;
         let bounds = Self::bound_of(graph, last)?;
-        let mut path = Self::walk_back(graph, target, bounds, canonical, |cursor, _| {
+        let walk = Self::walk_back(graph, target, bounds, canonical, |cursor, _| {
             cursor == source || cursor == anchor
         })?;
-        if path.end == PathEnd::Hidden {
-            path.settled = Self::settled_writes(graph, source, target, last, canonical)?;
-        }
-        Ok(path)
+        let settled = match walk.end {
+            PathEnd::Hidden => Self::settled_writes(graph, source, target, last, canonical)?,
+            PathEnd::Visible | PathEnd::Cyclic => None,
+        };
+        Ok(FramePath { walk, settled })
     }
-    fn settled_writes(
-        graph: &TipGraph,
+    fn settled_writes<'g>(
+        graph: &'g TipGraph,
         source: TipId,
         target: TipId,
         last: Option<&SignedSeal>,
         canonical: bool,
-    ) -> Result<Option<SettledWrites>, Error> {
+    ) -> Result<Option<SettledWrites<'g>>, Error> {
         let anchor = graph
             .late_anchor_before_removals(source)
             .map_err(credential)?;
         if anchor == source {
             return Ok(None);
         }
-        let mut entered = Vec::new();
         let bounds = Self::bound_of(graph, last)?;
-        let path = Self::walk_back(graph, target, bounds, canonical, |cursor, _| {
-            let reached = cursor == anchor;
-            if !reached {
-                entered.push(cursor);
-            }
-            reached
+        let walk = Self::walk_back(graph, target, bounds, canonical, |cursor, _| {
+            cursor == anchor
         })?;
-        if path.end != PathEnd::Visible {
+        if walk.end != PathEnd::Visible {
             return Ok(None);
         }
-        let mut settled = SettledWrites {
-            bounds: path.bounds,
-            decisions: Vec::new(),
-        };
-        for tip in entered.into_iter().rev() {
-            if let Some(seal) = graph.parent_seal(tip).map_err(credential)? {
-                settled.record(graph, seal)?;
-            }
-        }
-        if let Some(seal) = last {
-            settled.record(graph, seal)?;
-        }
-        Ok(Some(settled))
+        SettledWrites::between(graph, (anchor, target), walk.bounds, last).map(Some)
     }
     pub(super) fn target_frame_paths(
         graph: &TipGraph,
@@ -568,15 +550,14 @@ impl<A: RowApplication> Inner<A> {
         mut bounds: Vec<SealFrontier>,
         canonical: bool,
         mut reached: impl FnMut(TipId, &[SealFrontier]) -> bool,
-    ) -> Result<FramePath, Error> {
+    ) -> Result<Walk, Error> {
         let mut cursor = target;
         let mut visited = BTreeSet::new();
         while visited.insert(cursor) {
             if reached(cursor, &bounds) {
-                return Ok(FramePath {
+                return Ok(Walk {
                     bounds,
                     end: PathEnd::Visible,
-                    settled: None,
                 });
             }
             if let Some(seal) = graph.continuing(cursor).map_err(credential)? {
@@ -586,10 +567,9 @@ impl<A: RowApplication> Inner<A> {
                         .map_err(credential)?
                         .is_none_or(|winner| winner != seal)
                 {
-                    return Ok(FramePath {
+                    return Ok(Walk {
                         bounds,
                         end: PathEnd::Hidden,
-                        settled: None,
                     });
                 }
                 cursor = seal.statement.tip;
@@ -608,18 +588,16 @@ impl<A: RowApplication> Inner<A> {
             match parent {
                 Some(tip) => cursor = tip,
                 None => {
-                    return Ok(FramePath {
+                    return Ok(Walk {
                         bounds,
                         end: PathEnd::Hidden,
-                        settled: None,
                     });
                 }
             }
         }
-        Ok(FramePath {
+        Ok(Walk {
             bounds,
             end: PathEnd::Cyclic,
-            settled: None,
         })
     }
     pub(super) fn ensure_tip_writable(&self, scope: Scope) -> Result<(), Error> {
@@ -692,7 +670,7 @@ impl<A: RowApplication> Inner<A> {
         let mut excluded = BTreeSet::new();
         let records=collect_rows(self.conn.query("SELECT hash,header,status FROM secure_operations WHERE scope=?1 UNION ALL SELECT hash,header,'applied' FROM secure_voids WHERE scope=?1",[encode(&scope)?]).await?).await?;
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = BTreeMap::<TipId, FramePath>::new();
+        let mut paths = BTreeMap::<TipId, FramePath<'_>>::new();
         for record in records {
             let [
                 SqlValue::Blob(hash),
@@ -2395,52 +2373,76 @@ pub(super) enum PathEnd {
     Cyclic,
 }
 #[derive(PartialEq)]
-pub(super) struct FramePath {
+struct Walk {
     bounds: Vec<SealFrontier>,
     end: PathEnd,
-    settled: Option<SettledWrites>,
 }
-#[derive(PartialEq)]
-struct SettledWrites {
+pub(super) struct FramePath<'g> {
+    walk: Walk,
+    settled: Option<SettledWrites<'g>>,
+}
+struct SettledWrites<'g> {
+    graph: &'g TipGraph,
+    seals: (TipId, TipId),
     bounds: Vec<SealFrontier>,
-    decisions: Vec<SettledThrough>,
+    last: Option<LastSeal>,
 }
-#[derive(PartialEq)]
-struct SettledThrough {
-    author: WriterId,
-    through: u64,
-    left_out_through: Option<u64>,
+struct LastSeal {
+    covered: Vec<rocky_credentials::AuthorMark>,
+    left_out: SealFrontier,
 }
-impl SettledWrites {
-    fn record(&mut self, graph: &TipGraph, seal: &SignedSeal) -> Result<(), Error> {
-        let left_out = graph.abandoned_writes(seal).map_err(credential)?;
-        for mark in &seal.statement.advances {
-            self.decisions.push(SettledThrough {
-                author: mark.author,
-                through: mark.sequence,
-                left_out_through: left_out
-                    .binary_search_by_key(&mark.author, |mark| mark.author)
-                    .ok()
-                    .map(|at| left_out[at].sequence),
-            });
-        }
-        Ok(())
+impl LastSeal {
+    fn keeps(&self, author: WriterId, sequence: u64) -> bool {
+        let reaches = |marks: &[rocky_credentials::AuthorMark]| {
+            marks
+                .iter()
+                .any(|mark| mark.author == author && sequence <= mark.sequence)
+        };
+        reaches(&self.covered) && !reaches(&self.left_out)
     }
-    fn admits(&self, author: WriterId, sequence: u64) -> bool {
-        let first_to_decide = self
-            .decisions
-            .iter()
-            .find(|decision| decision.author == author && sequence <= decision.through);
-        within(&self.bounds, author, sequence)
-            && first_to_decide.is_some_and(|decision| {
-                decision
-                    .left_out_through
-                    .is_none_or(|through| sequence > through)
+}
+impl<'g> SettledWrites<'g> {
+    fn between(
+        graph: &'g TipGraph,
+        seals: (TipId, TipId),
+        bounds: Vec<SealFrontier>,
+        last: Option<&SignedSeal>,
+    ) -> Result<Self, Error> {
+        let last = last
+            .map(|seal| {
+                Ok::<_, Error>(LastSeal {
+                    covered: seal.statement.advances.clone(),
+                    left_out: graph.abandoned_writes(seal).map_err(credential)?,
+                })
             })
+            .transpose()?;
+        Ok(Self {
+            graph,
+            seals,
+            bounds,
+            last,
+        })
+    }
+    fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
+        if !within(&self.bounds, author, sequence) {
+            return Ok(false);
+        }
+        let kept = self
+            .graph
+            .first_covering_seal_keeps(self.seals, author, sequence)
+            .map_err(credential)?;
+        Ok(kept.unwrap_or_else(|| {
+            self.last
+                .as_ref()
+                .is_some_and(|last| last.keeps(author, sequence))
+        }))
     }
     fn size(&self) -> usize {
         frontier_bytes(&self.bounds)
-            + self.decisions.capacity() * std::mem::size_of::<SettledThrough>()
+            + self.last.as_ref().map_or(0, |last| {
+                std::mem::size_of_val(last.covered.as_slice())
+                    + std::mem::size_of_val(last.left_out.as_ref())
+            })
     }
 }
 pub(super) struct TargetFramePaths<'a> {
@@ -2450,18 +2452,18 @@ pub(super) struct TargetFramePaths<'a> {
     end: PathEnd,
     positions: BTreeMap<TipId, usize>,
     anchors: BTreeMap<TipId, Option<usize>>,
-    settled: BTreeMap<TipId, Option<SettledWrites>>,
-    cyclic: BTreeMap<TipId, FramePath>,
+    settled: BTreeMap<TipId, Option<SettledWrites<'a>>>,
+    cyclic: BTreeMap<TipId, FramePath<'a>>,
 }
 pub(super) struct TargetFramePath<'a> {
     bounds: &'a [SealFrontier],
     end: PathEnd,
-    settled: Option<&'a SettledWrites>,
+    settled: Option<&'a SettledWrites<'a>>,
 }
 #[derive(PartialEq)]
 pub(super) struct LedgerView {
     tips: Vec<(TipId, usize)>,
-    walk: FramePath,
+    walk: Walk,
     seals: Vec<rocky_credentials::SignedSeal>,
 }
 fn frontier_bytes(bounds: &[SealFrontier]) -> usize {
@@ -2481,11 +2483,13 @@ fn within(bounds: &[SealFrontier], author: WriterId, sequence: u64) -> bool {
 fn admits_bounds(
     bounds: &[SealFrontier],
     end: PathEnd,
-    settled: Option<&SettledWrites>,
+    settled: Option<&SettledWrites<'_>>,
     author: WriterId,
     sequence: u64,
 ) -> Result<bool, Error> {
-    if settled.is_some_and(|settled| settled.admits(author, sequence)) {
+    if let Some(settled) = settled
+        && settled.admits(author, sequence)?
+    {
         return Ok(true);
     }
     if !within(bounds, author, sequence) {
@@ -2497,23 +2501,24 @@ fn admits_bounds(
         PathEnd::Cyclic => Err(denied("cyclic tip graph")),
     }
 }
-impl FramePath {
+impl FramePath<'_> {
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
         admits_bounds(
-            &self.bounds,
-            self.end,
+            &self.walk.bounds,
+            self.walk.end,
             self.settled.as_ref(),
             author,
             sequence,
         )
     }
-    fn settles(&self, author: WriterId, sequence: u64) -> bool {
-        self.settled
-            .as_ref()
-            .is_some_and(|settled| settled.admits(author, sequence))
+    fn settles(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
+        match &self.settled {
+            Some(settled) => settled.admits(author, sequence),
+            None => Ok(false),
+        }
     }
     pub(super) fn reaches_source(&self) -> bool {
-        self.end == PathEnd::Visible
+        self.walk.end == PathEnd::Visible
     }
 }
 impl TargetFramePaths<'_> {
@@ -2529,8 +2534,8 @@ impl TargetFramePaths<'_> {
                 }
             };
             return Ok(TargetFramePath {
-                bounds: &path.bounds,
-                end: path.end,
+                bounds: &path.walk.bounds,
+                end: path.walk.end,
                 settled: path.settled.as_ref(),
             });
         }
@@ -2560,13 +2565,19 @@ impl TargetFramePaths<'_> {
                 settled: match self.settled.entry(source) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(Inner::<A>::settled_writes(
-                            self.graph,
-                            source,
-                            self.target,
-                            Inner::<A>::closing_seal(self.graph, self.target)?,
-                            false,
-                        )?)
+                        let anchor = self
+                            .graph
+                            .late_anchor_before_removals(source)
+                            .map_err(credential)?;
+                        entry.insert(match self.positions.get(&anchor) {
+                            Some(&len) if anchor != source => Some(SettledWrites::between(
+                                self.graph,
+                                (anchor, self.target),
+                                self.bounds[..len].to_vec(),
+                                Inner::<A>::closing_seal(self.graph, self.target)?,
+                            )?),
+                            _ => None,
+                        })
                     }
                 }
                 .as_ref(),

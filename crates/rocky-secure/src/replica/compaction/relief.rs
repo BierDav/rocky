@@ -103,9 +103,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .await
                 {
                     Ok((inner, _)) => inner,
-                    Err(Error::Rejected(reason)) if reason == DEVICE_CREDENTIAL_EXPIRED => {
+                    Err(Error::Rejected(reason))
+                        if matches!(reason.as_str(), DEVICE_CREDENTIAL_EXPIRED | SNAPSHOT_WAIT) =>
+                    {
                         let inner = self.inner.lock(Class::Background).await;
-                        return self.deferred_until_renewal(inner, domain).await;
+                        return self.deferred_compaction(inner, domain, reason).await;
                     }
                     Err(error) => return Err(error),
                 };

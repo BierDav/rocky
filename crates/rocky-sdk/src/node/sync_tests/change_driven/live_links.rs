@@ -415,6 +415,46 @@ async fn authority_offline_disable_and_detach_end_owned_links() -> Result<(), Fa
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_linked_peer_learns_that_networking_was_switched_off() -> Result<(), Failure> {
+    for dialer_switches_off in [true, false] {
+        tokio::task::LocalSet::new()
+            .run_until(frozen(async {
+                let root = tempfile::tempdir()?;
+                let hub = Arc::new(Hub::default());
+                let (a, b) = pair(root.path(), &hub).await?;
+                let service = a.current().ok_or("service")?;
+                let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+                let a_dialed = service.live.dialed(peer).ok_or("link")?;
+                let (off, linked) = match a_dialed == dialer_switches_off {
+                    true => (&a, &b),
+                    false => (&b, &a),
+                };
+                let before = linked.activity.after(0).token;
+                snap::value(off.set_sync(crate::SyncMode::Off)).await?;
+                until(|| linked.current().is_some_and(|s| s.live.len() == 0)).await;
+                let closed: Vec<_> = linked
+                    .activity
+                    .after(before)
+                    .events
+                    .into_iter()
+                    .filter_map(|event| match event.detail {
+                        crate::activity::ActivityKind::LinkClosed { reason, error, .. } => {
+                            Some((reason, error))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(closed, [("networking_disabled".to_owned(), None)]);
+                a.detach().await;
+                b.detach().await;
+                Ok::<_, Failure>(())
+            }))
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_idle_linked_pair_dials_nothing_for_an_hour() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(frozen(async {

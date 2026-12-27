@@ -329,6 +329,24 @@ impl Node {
         Ok(())
     }
 
+    pub(super) async fn check_installation_listing(
+        &self,
+        id: EnrollmentId,
+        node: PublicKey,
+    ) -> Result<(), Failure> {
+        if self
+            .installations(id)
+            .await?
+            .slots
+            .get(&id)
+            .and_then(Slot::node)
+            != Some(node)
+        {
+            return Err(refused("the installation no longer holds this enrollment"));
+        }
+        Ok(())
+    }
+
     async fn inspect_slot(&self, slot: &Slot) -> Result<Inspection, Failure> {
         let identity = slot.person.key();
         let mut settings = self.settings.lock().await.clone();
@@ -712,7 +730,7 @@ impl Node {
         self.commit(changes).await?;
         self.see(device.identity, device.node).await?;
         self.replica.flush().await?;
-        self.grant_listed_statements(device.node, device.identity, listed);
+        self.grant_listed_statements(device.node, device.identity, listed, Some(id));
         Ok(answer)
     }
 }

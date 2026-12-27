@@ -557,6 +557,9 @@ impl Intent {
                     vault,
                 });
             }
+            if previous.identity != identity {
+                crate::tip_schemas::discard_download(path)?;
+            }
             rocky_platform::fs::remove_file(path)?;
             vault.forget(["node", "transport"].into_iter().map(String::from))?;
         }
@@ -574,6 +577,7 @@ impl Intent {
         Ok(Prepared { intent, vault })
     }
     pub(crate) fn finish(path: &Path) -> Result<(), Failure> {
+        crate::tip_schemas::discard_download(path)?;
         Ok(rocky_platform::fs::remove_file(Self::path(path))?)
     }
 }

@@ -546,7 +546,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         match context.as_mut() {
             Some(context) => context.settled::<A>(scope, source, author, sequence),
-            None => Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence),
+            None => {
+                Ok(Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence))
+            }
         }
     }
     fn abandoned_bounds(
@@ -1632,13 +1634,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         statements: &[TipStatement],
         session: Option<(&CredentialChain, &CredentialChain)>,
     ) -> Result<usize, Error> {
-        if self.holds_all(statements).await? {
-            self.settle().await?;
-            if let Some((presented, peer)) = session {
-                self.tip_graph_allowed(presented, peer).await?;
-            }
-            return Ok(0);
-        }
         let origin = TipOrigin::Received(session);
         let candidate = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -1647,6 +1642,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 if let Some((presented, peer)) = session {
                     inner.allow_tip_graph(presented, peer).await?;
                 }
+                drop(inner);
+                self.settle().await?;
                 return Ok(0);
             }
             let candidate =

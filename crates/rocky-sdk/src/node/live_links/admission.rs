@@ -55,12 +55,13 @@ impl Admission {
 
     fn check(&self, cx: &mut Context<'_>) -> io::Result<()> {
         let mut progress = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match &mut *progress {
-            Progress::Decided => return Ok(()),
-            Progress::UntilStopped(stopped) if stopped.as_mut().poll(cx).is_pending() => {
-                return Ok(());
-            }
-            Progress::UntilStopped(_) | Progress::Stopped => {}
+        let running = match &mut *progress {
+            Progress::UntilStopped(stopped) => stopped.as_mut().poll(cx).is_pending(),
+            Progress::Stopped => false,
+            Progress::Decided => true,
+        };
+        if running {
+            return Ok(());
         }
         *progress = Progress::Stopped;
         Err(io::ErrorKind::ConnectionAborted.into())

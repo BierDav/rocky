@@ -420,7 +420,8 @@ async fn a_revoked_exact_request_is_retired_and_cannot_be_queued_again() {
         host.followed_tip().await,
         host.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .statement
+    .clone();
     let rival = SignedSeal::endorse(
         statement,
         rocky_credentials::testing::lane_for(&issuer, &chain),

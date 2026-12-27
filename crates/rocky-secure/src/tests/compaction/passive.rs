@@ -1393,3 +1393,214 @@ async fn relay_pages_fit_with_a_full_list_of_sealed_outcomes() {
     assert_eq!(select(&final_device, query).await, select(&b, query).await);
     assert_eq!(final_device.scope_base_seal(items).await, Some(sealed));
 }
+
+struct MixedRelay {
+    lineage: Lineage,
+    _dir: Scratch,
+    keys: [PrivateKey; 4],
+    b: Replica,
+    relay: Replica,
+    next: Replica,
+    earlier: (crate::SignedCheckpoint, crate::CheckpointPage),
+    mixed: Commitment,
+}
+
+async fn relay_with_pages_of_two_signers(seed: u8) -> MixedRelay {
+    const ONE_ROW: usize = 40 * 1024;
+    let mut lineage = Lineage::pinned(seed);
+    let dir = Scratch::new().await;
+    let keys = [1, 2, 3, 4].map(|n| PrivateKey::from_bytes(&[seed + n; 32]));
+    let [a_key, b_key, relay_key, next_key] = &keys;
+    lineage.only_reads = Some((relay_key.public_key(), "items"));
+    let a = open(&lineage, &dir, "a", a_key).await;
+    let b = open(&lineage, &dir, "b", b_key).await;
+    let relay = open(&lineage, &dir, "relay", relay_key).await;
+    let next = open(&lineage, &dir, "next", next_key).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let credentials = lineage.credentials(3, next_key);
+    follow_main(&lineage, &a).await;
+    for n in 0..6 {
+        insert(&a, &n.to_string(), &"x".repeat(28_000)).await;
+    }
+    let mut earlier = None;
+    for pass in 0..2 {
+        if pass == 1 {
+            insert(&a, "later", "row").await;
+        }
+        let sealed = seal(&lineage, &a).await.id().unwrap();
+        exchange_graphs(&a, &b, lineage.domain).await;
+        for scope in [items, tags] {
+            sync_scope(&lineage, &a, &b, b_key, scope).await;
+        }
+        for source in [&a, &b] {
+            assert_eq!(
+                source.compact(lineage.domain, 0).await.unwrap().compacted,
+                Some(sealed)
+            );
+        }
+        if pass == 0 {
+            exchange_graphs(&a, &next, lineage.domain).await;
+            let signed = offered(&a, &lineage, next_key, items).await;
+            let page = a
+                .checkpoint_page(
+                    next_key.public_key(),
+                    &credentials,
+                    items,
+                    signed.id().unwrap(),
+                    None,
+                    ONE_ROW,
+                )
+                .await
+                .unwrap();
+            assert!(page.next.is_some());
+            earlier = Some((signed, page));
+        }
+    }
+    exchange_graphs(&a, &relay, lineage.domain).await;
+    let relay_credentials = lineage.credentials(3, relay_key);
+    let mut after = None;
+    let mut mixed = None;
+    for (source, quota) in [(&a, ONE_ROW), (&b, 248 * 1024)] {
+        let signed = offered(source, &lineage, relay_key, items).await;
+        let id = signed.id().unwrap();
+        relay.begin_rebootstrap(signed).await.unwrap();
+        loop {
+            let page = source
+                .checkpoint_page(
+                    relay_key.public_key(),
+                    &relay_credentials,
+                    items,
+                    id,
+                    after,
+                    quota,
+                )
+                .await
+                .unwrap();
+            after = page.next;
+            relay.stage_checkpoint_page(page).await.unwrap();
+            if mixed.is_none() || after.is_none() {
+                break;
+            }
+        }
+        mixed = Some(id);
+    }
+    relay.finish_rebootstrap(items).await.unwrap();
+    exchange_graphs(&relay, &next, lineage.domain).await;
+    MixedRelay {
+        lineage,
+        _dir: dir,
+        keys,
+        b,
+        relay,
+        next,
+        earlier: earlier.unwrap(),
+        mixed: mixed.unwrap(),
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_page_refused_until_approval_keeps_its_origin_for_the_next_attempt_of_the_session() {
+    let mixed = relay_with_pages_of_two_signers(226).await;
+    let (lineage, relay, next) = (&mixed.lineage, &mixed.relay, &mixed.next);
+    let [_, _, relay_key, next_key] = &mixed.keys;
+    let items = lineage.scope("items");
+    let (signed, page) = mixed.earlier;
+    next.begin_rebootstrap(signed).await.unwrap();
+    next.stage_checkpoint_page(page).await.unwrap();
+    assert!(next.imports_directly(items).await);
+    next.set_lists_checkpoints(true).await;
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (next, next_key.clone(), lineage.credentials(3, next_key)),
+        (relay, relay_key.clone(), lineage.credentials(3, relay_key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            for _ in 0..2 {
+                let refused = client.bootstrap_scope(next, items, 248 * 1024).await;
+                assert!(
+                    matches!(&refused, Err(error) if crate::network::refuses_candidate(error)),
+                    "{refused:?}"
+                );
+            }
+            assert!(next.approve_checkpoint(mixed.mixed).await.unwrap());
+            let imported = client
+                .bootstrap_scope(next, items, 248 * 1024)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(imported.rebootstrap.unwrap().checkpoint, mixed.mixed);
+            client.close().await.unwrap();
+        },
+        server.serve_counting_pages(relay)
+    );
+    assert_eq!(server.sent_counts.checkpoint_origins, 1);
+    assert_eq!(titles(next).await, titles(relay).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_kept_export_is_offered_no_longer_once_a_signer_of_its_pages_is_removed() {
+    let mixed = relay_with_pages_of_two_signers(231).await;
+    let (lineage, relay, next) = (&mixed.lineage, &mixed.relay, &mixed.next);
+    let [a_key, _, relay_key, next_key] = &mixed.keys;
+    let items = lineage.scope("items");
+    let credentials = lineage.credentials(3, next_key);
+    let old = offered(relay, lineage, next_key, items).await;
+    assert_eq!(old.id().unwrap(), mixed.mixed);
+    next.begin_rebootstrap(old).await.unwrap();
+    let first = relay
+        .checkpoint_page(
+            next_key.public_key(),
+            &credentials,
+            items,
+            mixed.mixed,
+            None,
+            248 * 1024,
+        )
+        .await
+        .unwrap();
+    assert!(first.source.is_some() && first.next.is_some());
+    next.stage_checkpoint_page(first).await.unwrap();
+    insert(&mixed.b, "newest", "row").await;
+    seal(lineage, &mixed.b).await;
+    mixed.b.compact(lineage.domain, 0).await.unwrap();
+    for peer in [relay, next] {
+        exchange_graphs(&mixed.b, peer, lineage.domain).await;
+    }
+    let newer = import_checkpoint(lineage, &mixed.b, relay, relay_key, items).await;
+    assert_eq!(
+        offered(relay, lineage, next_key, items).await.id().unwrap(),
+        mixed.mixed
+    );
+    let removal = super::revoked_signers::node_revocation(
+        lineage,
+        a_key,
+        rocky_credentials::RevocationMode::Lost,
+        Vec::new(),
+    );
+    relay.learn_revocations(&removal).await.unwrap();
+    let refused = relay
+        .checkpoint_page(
+            next_key.public_key(),
+            &credentials,
+            items,
+            mixed.mixed,
+            None,
+            248 * 1024,
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Application(cause)) if cause.is::<crate::network::CheckpointSourceChanged>()),
+        "{refused:?}"
+    );
+    assert_eq!(
+        offered(relay, lineage, next_key, items).await.id().unwrap(),
+        newer
+    );
+    assert_eq!(
+        import_checkpoint(lineage, relay, next, next_key, items).await,
+        newer
+    );
+    assert_eq!(titles(next).await, titles(relay).await);
+}

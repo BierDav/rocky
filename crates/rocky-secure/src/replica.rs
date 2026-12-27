@@ -463,7 +463,6 @@ pub(super) struct Inner<A> {
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
     #[cfg(test)]
     pub(crate) alignment_visits: AtomicU64,
-    #[cfg(test)]
     pub(crate) alignment_rows: AtomicU64,
     #[cfg(test)]
     pub(crate) span_rows: AtomicU64,
@@ -1225,7 +1224,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             migration_syntax: Default::default(),
             #[cfg(test)]
             alignment_visits: AtomicU64::new(0),
-            #[cfg(test)]
             alignment_rows: AtomicU64::new(0),
             #[cfg(test)]
             span_rows: AtomicU64::new(0),

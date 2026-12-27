@@ -40,6 +40,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn rederive(&self) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.earn_costly_repeats();
         if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
             inner.retry_rederive(domain).await?;
         }

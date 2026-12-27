@@ -901,7 +901,7 @@ impl<A: RowApplication> Inner<A> {
                     .store(remaining, std::sync::atomic::Ordering::Relaxed);
                 self.publish_revision().await?;
             }
-            Rederived::NotTried(_) => {}
+            Rederived::NotTried(_) => self.forget_rederive_wait(),
             Rederived::Waiting(_) | Rederived::Stuck(_) => self.remember_rederive_wait(
                 self.alignment_stamp(domain)?,
                 result.clone(),

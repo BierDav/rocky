@@ -362,6 +362,9 @@ impl<A: RowApplication> Inner<A> {
             earned: 0,
         });
     }
+    pub(super) fn forget_rederive_wait(&self) {
+        self.readiness.cache().rederived = None;
+    }
     pub(super) fn postponed_repeat(&self) -> Result<Option<std::time::Duration>, Error> {
         let marked = self.rederive_marked.load(Ordering::Relaxed);
         let Some(typed) = self.workspace.typed.as_ref().filter(|_| marked) else {

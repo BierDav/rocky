@@ -1018,3 +1018,90 @@ async fn history_cost_racing_batch_filters_duplicates_and_rechecks_invalid_advan
     assert_eq!(replica.receive_tip_statements(&added).await.unwrap(), 1);
     assert_eq!(take_history_work().frontier_folds, 1);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_two_more_seals_on_an_existing_link_ignore_the_shared_prefix() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let mut folds = Vec::new();
+    for shared in [256, 512] {
+        let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+        let dir = Scratch::new().await;
+        let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+        let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+        let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+        let batch = straight_batch(&f, a.followed_tip().await, 1, shared + 2);
+        let (prefix, added) = batch.split_at(shared as usize);
+        for replica in [&a, &b] {
+            replica.receive_tip_statements(prefix).await.unwrap();
+        }
+        let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+        let (mut client, mut server) =
+            crate::network::link::testing::requests((right.unwrap(), &b), (left.unwrap(), &a))
+                .await
+                .unwrap();
+        a.receive_tip_statements(added).await.unwrap();
+        measure_history();
+        let (synced, served) = tokio::join!(
+            async {
+                client.sync_tip_graph(&b).await?;
+                client.close().await
+            },
+            server.serve_to_end(&a),
+        );
+        synced.unwrap();
+        served.unwrap();
+        let work = take_history_work();
+        println!("history-h4 existing shared={shared} new=2 {work:?}");
+        assert_eq!(ids(&a).await, ids(&b).await);
+        assert_eq!(work.seal_checks, 4);
+        folds.push(work.frontier_folds);
+    }
+    assert_eq!(folds, [2, 2]);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_chunked_handshake_folds_only_the_received_seals() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let mut folds = Vec::new();
+    for added in [200, 400] {
+        let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+        let dir = Scratch::new().await;
+        let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+        let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+        let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+        let batch = straight_batch(&f, a.followed_tip().await, 1, 100 + added);
+        a.receive_tip_statements(&batch).await.unwrap();
+        b.receive_tip_statements(&batch[..100]).await.unwrap();
+        measure_history();
+        let (sent, received) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+        let work = take_history_work();
+        println!("history-h4 handshake shared=100 new={added} {work:?}");
+        assert_eq!(sent.unwrap().statements_sent, added as usize);
+        received.unwrap();
+        assert_eq!(ids(&a).await, ids(&b).await);
+        assert_eq!(work.seal_checks, 2 * added as usize);
+        assert_eq!(work.graph_copies, added as usize / 50);
+        folds.push(work.frontier_folds);
+    }
+    assert_eq!(folds, [200, 400]);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_overlapping_batch_keeps_the_checked_parent() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let replica = super::revocations::open(&f, &dir, "batch.db", &PrivateKey::new()).await;
+    let batch = straight_batch(&f, replica.followed_tip().await, 1, 257);
+    replica.receive_tip_statements(&batch[..256]).await.unwrap();
+    measure_history();
+    assert_eq!(
+        replica.receive_tip_statements(&batch[255..]).await.unwrap(),
+        1
+    );
+    let work = take_history_work();
+    println!("history-h4 overlap shared=256 new=1 {work:?}");
+    assert_eq!(ids(&replica).await.len(), batch.len());
+    assert_eq!(work.graph_copies, 1);
+    assert_eq!(work.frontier_folds, 1);
+}

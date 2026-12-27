@@ -1678,13 +1678,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn clock_wait(&self) -> Result<Option<std::time::Duration>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let postponed = inner.postponed_repeat()?;
         let Some(stamp) = inner.ahead.values().map(|(_, stamp)| *stamp).min() else {
-            return Ok(None);
+            return Ok(postponed);
         };
         let due = stamp.saturating_sub(MAX_CLOCK_AHEAD.as_micros() as u64);
-        Ok(Some(std::time::Duration::from_micros(
-            due.saturating_sub(micros()?),
-        )))
+        let ahead = std::time::Duration::from_micros(due.saturating_sub(micros()?));
+        Ok(Some(
+            postponed.map_or(ahead, |postponed| postponed.min(ahead)),
+        ))
     }
     pub fn observe_revision(&self) -> watch::Receiver<u64> {
         self.revisions.clone()

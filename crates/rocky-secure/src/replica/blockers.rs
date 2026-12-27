@@ -178,6 +178,8 @@ pub(super) struct AlignmentStamp {
 
 const ROWS_REPEATED_AT_ANY_CHANGE: u64 = 1_024;
 const ROWS_EARNED_BY_A_RECOVERY_PASS: u64 = 4_096;
+const REPEATS_EARNED_BEFORE_ONE_WITHOUT_A_CHANGE: u64 = 16;
+const POSTPONED_REPEAT_WAKES_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct CostlyAnswer<T> {
     stamp: AlignmentStamp,
@@ -186,11 +188,24 @@ struct CostlyAnswer<T> {
     earned: u64,
 }
 impl<T: Clone> CostlyAnswer<T> {
+    fn rows_written_until(&self, stamp: &AlignmentStamp) -> u64 {
+        stamp.written.wrapping_sub(self.stamp.written)
+    }
+    fn postpones_a_repeat(&self, stamp: &AlignmentStamp) -> bool {
+        self.stamp.causes == stamp.causes && self.rows_written_until(stamp) > 0
+    }
     fn still_holds(&self, stamp: &AlignmentStamp) -> Option<T> {
-        let written = stamp.written.wrapping_sub(self.stamp.written);
-        let repeating_is_paid_for = written > 0
-            && (self.cost <= ROWS_REPEATED_AT_ANY_CHANGE
-                || written.saturating_add(self.earned) >= self.cost);
+        let written = self.rows_written_until(stamp);
+        let repeating_is_paid_for = match written {
+            0 => {
+                self.earned / REPEATS_EARNED_BEFORE_ONE_WITHOUT_A_CHANGE
+                    >= self.cost.max(ROWS_REPEATED_AT_ANY_CHANGE)
+            }
+            _ => {
+                self.cost <= ROWS_REPEATED_AT_ANY_CHANGE
+                    || written.saturating_add(self.earned) >= self.cost
+            }
+        };
         (self.stamp.causes == stamp.causes && !repeating_is_paid_for).then(|| self.answer.clone())
     }
 }
@@ -335,12 +350,34 @@ impl<A: RowApplication> Inner<A> {
         answer: replay::Rederived,
         cost: u64,
     ) {
-        self.readiness.cache().rederived = Some(CostlyAnswer {
+        let mut cache = self.readiness.cache();
+        let cost = match &cache.rederived {
+            Some(known) if known.answer == answer => cost.max(known.cost),
+            _ => cost,
+        };
+        cache.rederived = Some(CostlyAnswer {
             stamp,
             answer,
             cost,
             earned: 0,
         });
+    }
+    pub(super) fn postponed_repeat(&self) -> Result<Option<std::time::Duration>, Error> {
+        let marked = self.rederive_marked.load(Ordering::Relaxed);
+        let Some(typed) = self.workspace.typed.as_ref().filter(|_| marked) else {
+            return Ok(None);
+        };
+        let stamp = self.alignment_stamp(typed.domain)?;
+        let cache = self.readiness.cache();
+        let postponed = cache
+            .rederived
+            .as_ref()
+            .is_some_and(|known| known.postpones_a_repeat(&stamp))
+            || cache
+                .alignment
+                .as_ref()
+                .is_some_and(|known| known.postpones_a_repeat(&stamp));
+        Ok(postponed.then_some(POSTPONED_REPEAT_WAKES_AFTER))
     }
     pub(super) fn earn_costly_repeats(&self) {
         let mut cache = self.readiness.cache();

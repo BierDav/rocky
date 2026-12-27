@@ -989,7 +989,10 @@ impl<A: RowApplication> Inner<A> {
                     .await?
                     .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
             }
-            self.rederive_replayed(None, now()?).await?;
+            let stamp = self.alignment_stamp(domain)?;
+            if reopened || self.known_rederive_wait(&stamp).is_none() {
+                self.rederive_replayed(None, now()?).await?;
+            }
             return Ok(true);
         }
         let shared = self.newest_cut(domain).await?;

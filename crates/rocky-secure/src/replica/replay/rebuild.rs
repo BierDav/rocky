@@ -1585,6 +1585,8 @@ impl<A: RowApplication> Inner<A> {
                 _ => Err(corrupt()),
             })
             .collect::<Result<_, _>>()?;
+            self.alignment_rows
+                .fetch_add(recorded.len() as u64, Ordering::Relaxed);
             let inputs = ScanInputs {
                 scope: *scope,
                 covered,
@@ -1944,7 +1946,9 @@ impl<A: RowApplication> Inner<A> {
                 kept.insert(hash);
                 continue;
             }
-            let cut = inputs.covered.partition_point(|cut| cut.position < *position);
+            let cut = inputs
+                .covered
+                .partition_point(|cut| cut.position < *position);
             let era = inputs.covered.get(cut).map_or(open, |cut| cut.depth - 1);
             members.push((
                 (era, stamp(&operation.header)),

@@ -2,22 +2,23 @@ use super::*;
 use std::sync::Arc;
 
 #[derive(Clone)]
-struct SealedAuthors {
-    marks: Arc<[AuthorMark]>,
-    abandoned: Arc<[AuthorMark]>,
+pub(super) struct SealedAuthors {
+    pub(super) marks: Arc<[AuthorMark]>,
+    pub(super) abandoned: Arc<[AuthorMark]>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Frontiers {
     genesis: Commitment,
-    checked: Option<advances::CheckedAdvances>,
+    checked: usize,
     recent: std::collections::VecDeque<(Commitment, SealedAuthors)>,
 }
 
 impl Frontiers {
-    fn for_genesis(&mut self, genesis: Commitment) {
+    pub(super) fn for_genesis(&mut self, genesis: Commitment) {
         if self.genesis != genesis {
             self.recent.clear();
+            self.checked = 0;
             self.genesis = genesis;
         }
     }
@@ -43,47 +44,70 @@ impl Frontiers {
 impl TipGraph {
     pub fn seal_verification_order(&self) -> Result<Vec<usize>, Error> {
         let mut index = self.indexed()?;
-        let mut parents = vec![usize::MAX; self.seals.len()];
+        self.seal_order(&mut index, 0)
+    }
+
+    pub fn prepare_seal_advances(&self) -> Result<bool, Error> {
+        let mut index = self.indexed()?;
+        let checked = index.frontiers.checked;
+        self.seal_order(&mut index, checked)?;
+        Ok(index.frontiers.checked == self.seals.len())
+    }
+
+    fn seal_order(&self, index: &mut Places, from: usize) -> Result<Vec<usize>, Error> {
+        let seals = &self.seals[from..];
+        let mut parents = vec![usize::MAX; seals.len()];
+        let mut bases = Vec::new();
+        let mut roots = BTreeMap::new();
         let mut complete = true;
-        let mut order = Vec::with_capacity(self.seals.len());
+        let mut order = Vec::with_capacity(seals.len());
         let genesis = self.genesis();
-        for start in 0..self.seals.len() {
+        for start in 0..seals.len() {
             let first = order.len();
             let mut position = start;
             while parents[position] == usize::MAX {
-                parents[position] = self.seals.len();
+                parents[position] = seals.len();
                 order.push(position);
-                let tip = self.seals[position].statement.tip;
+                let statement = &seals[position].statement;
+                complete &= statement.scope == self.scope;
+                let tip = statement.tip;
                 if tip == genesis {
                     break;
                 }
-                let Some(parent) = self.indexed_parent_seal(&index, tip)? else {
+                let Some(parent) = self.indexed_parent_seal(index, tip)? else {
                     complete = false;
                     break;
                 };
-                parents[position] = *index
+                let parent = *index
                     .seals
                     .get(&parent.id()?)
                     .ok_or_else(|| denied("unknown parent seal"))?;
+                if parent < from {
+                    parents[position] = *roots.entry(parent).or_insert_with(|| {
+                        bases.push(parent);
+                        seals.len() + bases.len()
+                    });
+                    break;
+                }
+                parents[position] = parent - from;
                 position = parents[position];
             }
             order[first..].reverse();
         }
-        let version = advances::CheckedAdvances::version(self);
         if complete
-            && index.frontiers.checked != Some(version)
-            && let Some(path) = advances::check(&self.seals, &order, parents)
+            && index.frontiers.checked != self.seals.len()
+            && let Some(path) = advances::check(seals, &order, parents, &bases, |parent| {
+                self.indexed_authors(index, &self.seals[parent])
+            })?
         {
-            let frontier = &mut index.frontiers;
-            frontier.for_genesis(self.genesis_schema);
-            frontier.remember(
-                self.seals[path.last].id()?,
+            index.frontiers.remember(
+                seals[path.last].id()?,
                 SealedAuthors {
                     marks: path.marks,
                     abandoned: into_marks(path.abandoned),
                 },
             );
-            frontier.checked = Some(version);
+            index.frontiers.checked = self.seals.len();
         }
         Ok(order)
     }
@@ -91,10 +115,11 @@ impl TipGraph {
     pub(super) fn check_seal_advances(&self, seal: &SignedSeal) -> Result<(), Error> {
         {
             let index = self.indexed()?;
-            if index.frontiers.checked == Some(advances::CheckedAdvances::version(self))
-                && self
-                    .indexed_seal(&index, seal.id()?)
-                    .is_some_and(|stored| Arc::ptr_eq(&stored.0, &seal.0) || stored == seal)
+            if let Some(&position) = index.seals.get(&seal.id()?)
+                && position < index.frontiers.checked
+                && let Some(stored) = self.seals.get(position)
+                && stored.statement.scope == self.scope
+                && (Arc::ptr_eq(&stored.0, &seal.0) || stored == seal)
             {
                 return Ok(());
             }
@@ -134,7 +159,6 @@ impl TipGraph {
     fn sealed_authors(&self, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
         self.check_scope(seal.statement.scope)?;
         let mut index = self.indexed()?;
-        index.frontiers.for_genesis(self.genesis_schema);
         let id = seal.id()?;
         let stored = self
             .indexed_seal(&index, id)
@@ -142,6 +166,25 @@ impl TipGraph {
         if stored && let Some(authors) = index.frontiers.get(id) {
             return Ok(authors.clone());
         }
+        let resolved = self.fold_authors(&index, seal)?;
+        if stored {
+            index.frontiers.remember(id, resolved.clone());
+            let checked = index.frontiers.checked;
+            if checked + 1 == self.seals.len() && index.seals.get(&id) == Some(&checked) {
+                index.frontiers.checked += 1;
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn indexed_authors(&self, index: &Places, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
+        if let Some(authors) = index.frontiers.get(seal.id()?) {
+            return Ok(authors.clone());
+        }
+        self.fold_authors(index, seal)
+    }
+
+    fn fold_authors(&self, index: &Places, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
         let mut chain = vec![seal];
         let mut tip = seal.statement.tip;
         let mut marks = BTreeMap::new();
@@ -149,7 +192,7 @@ impl TipGraph {
         let genesis = self.genesis();
         while tip != genesis {
             let parent = self
-                .indexed_parent_seal(&index, tip)?
+                .indexed_parent_seal(index, tip)?
                 .ok_or_else(|| denied("missing seal ancestry"))?;
             if chain.len() > self.seals.len() {
                 return Err(denied("cyclic seal ancestry"));
@@ -192,14 +235,10 @@ impl TipGraph {
                 .map(|(_, f)| f.marks.len() + f.abandoned.len())
                 .sum(),
         );
-        let resolved = SealedAuthors {
+        Ok(SealedAuthors {
             marks: into_marks(marks),
             abandoned: into_marks(abandoned),
-        };
-        if stored {
-            index.frontiers.remember(id, resolved.clone());
-        }
-        Ok(resolved)
+        })
     }
 }
 

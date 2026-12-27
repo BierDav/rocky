@@ -1081,7 +1081,16 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
     tag(&replica, "old", "p").await;
     seal(&lineage, &replica).await;
     replica.compact(lineage.domain, 0).await.unwrap();
-    churn(&replica, 400, "c").await;
+    let writes = session(&replica).await;
+    for row in 0..1_200 {
+        identity_insert(
+            &writes,
+            "INSERT INTO items(key,title) VALUES(?,'history')",
+            vec![text(&format!("c{row}"))],
+        )
+        .await
+        .unwrap();
+    }
     let before = tags(&replica).await;
     let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
     let peer = open(&lineage, &dir, "peer", &keys[1]).await;
@@ -1128,15 +1137,9 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
     let start = scanned().await;
     replica.settle().await.unwrap();
     let one_replay = scanned().await - start;
-    assert!(one_replay >= 800, "{one_replay}");
+    assert!(one_replay > 1_200, "{one_replay}");
     assert!(marked_for_rederive(&replica).await);
-    let start = scanned().await;
-    for _ in 0..8 {
-        replica.settle().await.unwrap();
-        replica.finalize_arrived(lineage.domain).await.unwrap();
-    }
-    assert_eq!(scanned().await, start, "nothing changed since the last try");
-    for write in 0..WRITES_WHILE_IT_IS_MISSING {
+    let peer_writes = async |write: usize| {
         identity_insert(
             &session(&peer).await,
             "INSERT INTO tags(key,label) VALUES(?,'peer')",
@@ -1147,12 +1150,37 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
         sync_scope(&lineage, &peer, &replica, &keys[0], tag_scope).await;
         replica.settle().await.unwrap();
         replica.finalize_arrived(lineage.domain).await.unwrap();
+    };
+    let brings_the_certificate_of_a_new_device = 0;
+    peer_writes(brings_the_certificate_of_a_new_device).await;
+    let start = scanned().await;
+    for _ in 0..8 {
+        replica.settle().await.unwrap();
+        replica.finalize_arrived(lineage.domain).await.unwrap();
+    }
+    assert_eq!(scanned().await, start, "nothing changed since the last try");
+    assert_eq!(replica.clock_wait().await.unwrap(), None);
+    if missing == MissingParent::HeldWithoutItsRow {
+        replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .invalidate_context();
+        replica.settle().await.unwrap();
+        assert_eq!(
+            scanned().await,
+            start,
+            "an unrelated change keeps the known cost"
+        );
+    }
+    for write in 1..WRITES_WHILE_IT_IS_MISSING {
+        peer_writes(write).await;
     }
     assert!(marked_for_rederive(&replica).await);
-    let repeated = scanned().await - start;
-    assert!(
-        repeated <= 2 * one_replay,
-        "{missing:?}: {repeated} rows for {WRITES_WHILE_IT_IS_MISSING} writes, {one_replay} for one replay"
+    assert_eq!(
+        scanned().await,
+        start,
+        "{missing:?}: {WRITES_WHILE_IT_IS_MISSING} writes do not pay for {one_replay} rows"
     );
     for (table, rows) in base.iter().zip(kept) {
         for row in rows {
@@ -1169,9 +1197,16 @@ async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent
             replica.settle().await.unwrap();
         }
         MissingParent::HeldWithoutItsRow => {
-            for _ in 0..2 {
-                replica.rederive().await.unwrap();
+            let mut passes = 0;
+            while replica.clock_wait().await.unwrap().is_some() {
+                replica.recover_locally().await.unwrap();
+                passes += 1;
+                assert!(passes <= 8, "a quiet device pays for the repeat by itself");
             }
+            assert!(
+                passes > 1,
+                "one pass alone does not pay for {one_replay} rows"
+            );
         }
     }
     assert!(!marked_for_rederive(&replica).await, "{missing:?}");

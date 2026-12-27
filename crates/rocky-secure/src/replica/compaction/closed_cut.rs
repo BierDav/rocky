@@ -152,13 +152,20 @@ impl<A: RowApplication> Inner<A> {
         excluded: &mut BTreeMap<i64, Vec<u8>>,
     ) -> Result<bool, Error> {
         let heads = self.left_out_heads(id, seal).await?;
-        if excluded.is_empty() && heads.is_empty()
+        let abandoned = self
+            .graph_for(seal.statement.scope)?
+            .abandoned_writes(seal)
+            .map_err(credential)?;
+        let naming = self
+            .writes_naming_a_left_out_head((id, bound), seal, |head| names(&abandoned, head))
+            .await?;
+        if excluded.is_empty() && heads.is_empty() && naming.is_empty()
             || self.last_included(id, bound, excluded).await? == bound
         {
             return Ok(false);
         }
         let suffix = self
-            .unsealed_suffix((id, bound), seal, excluded, heads)
+            .unsealed_suffix((id, bound), seal, excluded, (heads, &naming))
             .await?;
         let mut holds = HashMap::new();
         let mut grew = false;
@@ -211,7 +218,7 @@ impl<A: RowApplication> Inner<A> {
         (id, bound): (i64, i64),
         seal: &SignedSeal,
         excluded: &BTreeMap<i64, Vec<u8>>,
-        heads: HashMap<Hash, SuffixFrame>,
+        (heads, naming): (HashMap<Hash, SuffixFrame>, &HashSet<Hash>),
     ) -> Result<Suffix, Error> {
         let graph = self.graph_for(seal.statement.scope)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
@@ -240,7 +247,9 @@ impl<A: RowApplication> Inner<A> {
                     ));
                 };
                 let header: p2panda_core::Header<Extensions> = decode(header)?;
+                let hash = checkpoint::hash_of(hash)?;
                 let standing = match excluded.contains_key(position) {
+                    false if naming.contains(&hash) => Standing::LeftOut,
                     false => Standing::Covered,
                     true => {
                         let place = match (member, members) {
@@ -262,7 +271,6 @@ impl<A: RowApplication> Inner<A> {
                         .copied()
                         .collect(),
                 };
-                let hash = checkpoint::hash_of(hash)?;
                 suffix.order.push((*position, hash));
                 suffix.frames.insert(
                     hash,

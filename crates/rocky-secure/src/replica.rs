@@ -48,6 +48,7 @@ mod elsewhere;
 mod file;
 mod frontiers;
 pub(crate) mod generation;
+mod left_out_heads;
 pub use file::ReplicaFile;
 mod schemas;
 mod staging;
@@ -864,6 +865,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::VERDICT_SCHEMA,
         roles::SCHEMA,
         applied_before::SCHEMA,
+        left_out_heads::SCHEMA,
         keys::SCHEMA,
         chains::SCHEMA,
         publication::SCHEMA,

@@ -321,6 +321,39 @@ async fn a_partial_holder_drops_its_member_when_a_full_holders_record_says_so() 
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_waiting_partition_excuses_no_difference_in_another_partition() {
+    let root = Scratch::new().await;
+    let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
+    let path = root.path().join("audit.sqlite");
+    let replica = f
+        .open(&path, PrivateKey::new(), f.grant(None, &all()))
+        .await;
+    f.key(&replica, "A", [1; 32]).await;
+    f.key(&replica, "B", [2; 32]).await;
+    let rows = [("A", "a", 1), ("A", "c", 2), ("B", "b", 3), ("B", "d", 4)];
+    insert(&f, &replica, &["A", "B"], &rows, 1).await;
+    replica.audit(f.scope("A")).await.unwrap();
+    replica.mark_rederive_for_test(f.scope("A")).await.unwrap();
+    let lose = async |key: &str| {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DELETE FROM items WHERE key=?", [key.to_owned()])
+            .await
+            .unwrap();
+    };
+    lose("a").await;
+    let waiting = replica.audit(f.scope("A")).await;
+    assert!(matches!(waiting, Err(Error::Blocked(_))), "{waiting:?}");
+    lose("b").await;
+    let diverged = replica.audit(f.scope("A")).await;
+    assert!(
+        matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
+        "{diverged:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_rewind_waits_for_its_partition_keys_and_records_only_changed_outcomes() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::build_class(false, PrivateKey::new(), "replayed");

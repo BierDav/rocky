@@ -228,6 +228,18 @@ async fn resetting_a_pruned_table_preserves_another_tables_cut_at_every_restart(
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
+    install_ancestor(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn installing_an_older_base_replays_a_sealed_delete_before_its_replacement() {
+    install_ancestor(true).await;
+}
+
+async fn install_ancestor(replacing: bool) {
+    use rocky_platform::entropy::simulation;
+    let _seed = simulation::seed(208);
+    simulation::freeze();
     let lineage = Lineage::pinned(208);
     let dir = Scratch::new().await;
     let keys = [209, 210].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
@@ -237,7 +249,7 @@ async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
     for replica in [&a, &b] {
         follow_main(&lineage, replica).await;
     }
-    insert(&a, "base", "early").await;
+    insert(&a, if replacing { "x" } else { "base" }, "early").await;
     let base = seal(&lineage, &a).await.id().unwrap();
     sync(&lineage, &a, &b, &keys[1]).await;
     assert_eq!(
@@ -246,8 +258,65 @@ async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
     );
     list_checkpoints(&lineage, &b).await;
     let checkpoint = b.checkpoint(items).await.unwrap().id().unwrap();
-    let token = insert_x(&a).await;
-    let retained = last_operation(&a, items).await;
+    let (token, retained, deleted) = if replacing {
+        let c_key = PrivateKey::from_bytes(&[211; 32]);
+        let d_key = PrivateKey::from_bytes(&[212; 32]);
+        let c = open(&lineage, &dir, "c", &c_key).await;
+        let d = open(&lineage, &dir, "d", &d_key).await;
+        follow_main(&lineage, &c).await;
+        follow_main(&lineage, &d).await;
+        sync(&lineage, &a, &d, &d_key).await;
+        crate::tests::exchange_graphs(&a, &c, lineage.domain).await;
+        let deletion = session(&d)
+            .await
+            .run("DELETE FROM items WHERE key='x'", vec![])
+            .await
+            .unwrap()
+            .committed
+            .unwrap();
+        let prior = d.transaction_of(deletion.handle);
+        simulation::pass(std::time::Duration::from_secs(1));
+        let insertion = identity_insert(
+            &session(&c).await,
+            "INSERT INTO items(key,title) VALUES('x','mine')",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        let token = c.transaction_of(insertion.handle);
+        let retained = insertion.frames[0].id().unwrap();
+        let removed = deletion.frames[0].id().unwrap();
+        assert!(
+            deletion.frames[0].operation_ref().unwrap().header.timestamp
+                < insertion.frames[0]
+                    .operation_ref()
+                    .unwrap()
+                    .header
+                    .timestamp
+        );
+        for received in a.receive_all(insertion.frames).await {
+            received.unwrap();
+        }
+        for received in a.receive_all(deletion.frames).await {
+            received.unwrap();
+        }
+        let position = |hash: Hash| {
+            format!(
+                "SELECT position FROM secure_applied WHERE hash=X'{}'",
+                hex(hash.as_bytes())
+            )
+        };
+        assert!(scalar(&a, &position(retained)).await < scalar(&a, &position(removed)).await);
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            [vec![text("mine")]]
+        );
+        (token, retained, Some(prior))
+    } else {
+        (insert_x(&a).await, last_operation(&a, items).await, None)
+    };
     let shared = seal(&lineage, &a).await.id().unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
     churn(&a, RIVAL_CHURN, "lost").await;
@@ -264,8 +333,12 @@ async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
             .any(|need| need.scope == items && need.listed.contains(&checkpoint))
     );
     decided_by(&a, token, shared).await;
+    if let Some(prior) = deleted {
+        decided_by(&a, prior, shared).await;
+    }
     let report = import_checkpoint_report(&lineage, &b, &a, &keys[0], items).await;
     assert_eq!(report.checkpoint, checkpoint);
+    assert!(report.rejected.is_empty(), "{report:?}");
     assert!(report.reapplied.contains(&retained), "{report:?}");
     let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
     for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
@@ -279,6 +352,13 @@ async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
         Some(winner.id().unwrap())
     );
     decided_by(&a, token, shared).await;
+    if let Some(prior) = deleted {
+        decided_by(&a, prior, shared).await;
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            [vec![text("mine")]]
+        );
+    }
     a.audit(items).await.unwrap();
 }
 

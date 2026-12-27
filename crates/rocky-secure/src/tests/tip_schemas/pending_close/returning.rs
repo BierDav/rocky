@@ -1284,15 +1284,35 @@ async fn close_after_rotation(kept: bool) {
 
 #[tokio::test]
 async fn revoking_a_losing_continuation_removes_its_late_writes_from_the_winner() {
-    revoked_continuation(false).await;
+    revoked_continuation(ReaderState::Open).await;
 }
 
 #[tokio::test]
 async fn revoking_a_losing_signer_invalidates_the_winners_snapshot_of_a_late_write() {
-    revoked_continuation(true).await;
+    revoked_continuation(ReaderState::Finalized).await;
 }
 
-async fn revoked_continuation(finalized: bool) {
+#[tokio::test]
+async fn revoking_a_losing_signer_cannot_leave_its_held_row_in_a_compacted_base() {
+    revoked_continuation(ReaderState::Compacted).await;
+}
+
+#[tokio::test]
+async fn revoking_a_losing_signer_preserves_another_writers_standing_constraint_drop() {
+    revoked_continuation(ReaderState::Conflict).await;
+}
+
+enum ReaderState {
+    Open,
+    Finalized,
+    Compacted,
+    Conflict,
+}
+
+async fn revoked_continuation(state: ReaderState) {
+    use rocky_platform::entropy::simulation;
+    let _seed = simulation::seed(83);
+    simulation::freeze();
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [admin, c, d, e] = [83, 84, 85, 86].map(key);
@@ -1324,7 +1344,7 @@ async fn revoked_continuation(finalized: bool) {
         &[credentials.principal().unwrap()],
         &[],
     );
-    if finalized {
+    if !matches!(state, ReaderState::Open) {
         for reader in [&early, &late] {
             reader.receive_tip_statements(&statements).await.unwrap();
             reader.finalize_path(lineage.domain).await.unwrap();
@@ -1333,6 +1353,22 @@ async fn revoked_continuation(finalized: bool) {
                 ReceiveStatus::Applied
             );
         }
+        let conflict = if matches!(state, ReaderState::Conflict) {
+            let other = open_at_the_sealed_schema(&lineage, &dir, "other", &key(87)).await;
+            other.receive_tip_statements(&statements).await.unwrap();
+            simulation::pass(std::time::Duration::from_secs(1));
+            let (token, later) = insert_tag(&other).await;
+            assert!(
+                later.operation_ref().unwrap().header.timestamp
+                    > frame.operation_ref().unwrap().header.timestamp
+            );
+            for reader in [&early, &late] {
+                reader.receive(later.clone()).await.unwrap();
+            }
+            Some(token)
+        } else {
+            None
+        };
         let shared = seal(&lineage, &early).await;
         crate::tests::exchange_graphs(&early, &late, lineage.domain).await;
         early.finalize_path(lineage.domain).await.unwrap();
@@ -1344,6 +1380,21 @@ async fn revoked_continuation(finalized: bool) {
             late.transaction_outcome(txn).await.unwrap(),
             Some(TransactionOutcome::Applied { sealed: false })
         );
+        let dropped = Some(TransactionOutcome::Dropped {
+            reason: DropReason::Constraint,
+            sealed: true,
+        });
+        if let Some(token) = conflict {
+            assert_eq!(early.transaction_outcome(token).await.unwrap(), dropped);
+        }
+        if matches!(state, ReaderState::Compacted) {
+            let compacted = early.compact(lineage.domain, 0).await.unwrap();
+            assert_eq!(compacted.compacted, Some(shared.id().unwrap()));
+            assert_eq!(compacted.pruned, 0);
+            let base = early.checkpoint(lineage.scope("tags")).await.unwrap();
+            assert_eq!(base.statement.seal, Some(shared.id().unwrap()));
+            assert_eq!(base.statement.rows.count, 1);
+        }
         for reader in [&early, &late] {
             assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 1);
             reader.learn_revocations(&revoked).await.unwrap();
@@ -1352,6 +1403,10 @@ async fn revoked_continuation(finalized: bool) {
                 shared.successor().unwrap().unwrap()
             );
             assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
+            if let Some(token) = conflict {
+                reader.finalize_path(lineage.domain).await.unwrap();
+                assert_eq!(reader.transaction_outcome(token).await.unwrap(), dropped);
+            }
             assert_eq!(scalar(reader, "SELECT count(*) FROM tags").await, 0);
         }
         drop((early, late));
@@ -1363,6 +1418,9 @@ async fn revoked_continuation(finalized: bool) {
             reader.finalize_path(lineage.domain).await.unwrap();
             assert_eq!(reader.held_changes().await.unwrap()[0].id, txn);
             assert_eq!(scalar(&reader, "SELECT count(*) FROM tags").await, 0);
+            if let Some(token) = conflict {
+                assert_eq!(reader.transaction_outcome(token).await.unwrap(), dropped);
+            }
             reader.audit(lineage.scope("tags")).await.unwrap();
         }
         return;

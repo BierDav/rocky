@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+mod advances;
 mod frontier;
 mod schema;
 use schema::Schemas;
@@ -421,8 +422,7 @@ signed_statement!(
 impl SignedSeal {
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
         graph.schema_any(self.statement.tip)?;
-        graph.seal_frontier(self)?;
-        Ok(())
+        graph.check_seal_advances(self)
     }
     pub fn successor(&self) -> Result<Option<TipId>, Error> {
         match self.statement.action {

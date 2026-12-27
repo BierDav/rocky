@@ -950,12 +950,10 @@ impl<A: RowApplication> Inner<A> {
             let Some(id) = self.find_scope_id(need.scope).await? else {
                 continue;
             };
-            if let Some(seal) = self.pulled_seal(id).await?
-                && self.path_index(domain, seal)?.is_some()
-            {
-                installed |= self.install_pulled_at(need.scope, id, time).await?
-                    == checkpoint::pulled::PulledInstall::Installed;
-            }
+            installed |= self
+                .install_pulled_at(need.scope, id, need.alignment, time)
+                .await?
+                == checkpoint::pulled::PulledInstall::Installed;
         }
         Ok(installed)
     }

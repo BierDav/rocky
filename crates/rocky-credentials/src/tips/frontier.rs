@@ -10,6 +10,7 @@ struct SealedAuthors {
 #[derive(Clone, Default)]
 pub(super) struct Frontiers {
     genesis: Commitment,
+    checked: Option<advances::CheckedAdvances>,
     recent: std::collections::VecDeque<(Commitment, SealedAuthors)>,
 }
 
@@ -32,31 +33,51 @@ impl Frontiers {
 
 impl TipGraph {
     pub fn seal_verification_order(&self) -> Result<Vec<usize>, Error> {
-        let index = self.indexed()?;
-        let mut scheduled = vec![false; self.seals.len()];
+        let mut index = self.indexed()?;
+        let mut parents = vec![usize::MAX; self.seals.len()];
+        let mut complete = true;
         let mut order = Vec::with_capacity(self.seals.len());
         let genesis = self.genesis();
         for start in 0..self.seals.len() {
             let first = order.len();
             let mut position = start;
-            while !scheduled[position] {
-                scheduled[position] = true;
+            while parents[position] == usize::MAX {
+                parents[position] = self.seals.len();
                 order.push(position);
                 let tip = self.seals[position].statement.tip;
                 if tip == genesis {
                     break;
                 }
                 let Some(parent) = self.indexed_parent_seal(&index, tip)? else {
+                    complete = false;
                     break;
                 };
-                position = *index
+                parents[position] = *index
                     .seals
                     .get(&parent.id()?)
                     .ok_or_else(|| denied("unknown parent seal"))?;
+                position = parents[position];
             }
             order[first..].reverse();
         }
+        if complete && advances::check(&self.seals, &order, parents) {
+            index.frontiers.checked = Some(advances::CheckedAdvances::version(self));
+        }
         Ok(order)
+    }
+
+    pub(super) fn check_seal_advances(&self, seal: &SignedSeal) -> Result<(), Error> {
+        {
+            let index = self.indexed()?;
+            if index.frontiers.checked == Some(advances::CheckedAdvances::version(self))
+                && self
+                    .indexed_seal(&index, seal.id()?)
+                    .is_some_and(|stored| Arc::ptr_eq(&stored.0, &seal.0) || stored == seal)
+            {
+                return Ok(());
+            }
+        }
+        self.seal_frontier(seal).map(drop)
     }
 
     pub fn parent_seal(&self, tip: TipId) -> Result<Option<&SignedSeal>, Error> {
@@ -115,6 +136,8 @@ impl TipGraph {
                 return Err(denied("cyclic seal ancestry"));
             }
             if let Some(base) = index.frontiers.get(parent.id()?) {
+                #[cfg(test)]
+                tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
                 marks.extend(base.marks.iter().map(|m| (m.author, m.sequence)));
                 abandoned.extend(base.abandoned.iter().map(|m| (m.author, m.sequence)));
                 break;
@@ -138,6 +161,16 @@ impl TipGraph {
                 }
             }
         }
+        #[cfg(test)]
+        tests::history_cost::peak(
+            marks.len() + abandoned.len(),
+            index
+                .frontiers
+                .recent
+                .iter()
+                .map(|(_, f)| f.marks.len() + f.abandoned.len())
+                .sum(),
+        );
         let resolved = SealedAuthors {
             marks: into_marks(marks),
             abandoned: into_marks(abandoned),

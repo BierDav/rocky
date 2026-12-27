@@ -2624,15 +2624,20 @@ async fn a_repaired_link_to_a_table_without_a_grant_holds_no_seal_up() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_bases_recover_the_older_table_when_its_intervening_writes_cannot_replay() {
-    recover_linked_parent(false).await;
+    recover_linked_parent(false, false).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_bases_can_recover_the_exact_checkpoint_a_peer_saved_from_this_device() {
-    recover_linked_parent(true).await;
+    recover_linked_parent(true, false).await;
 }
 
-async fn recover_linked_parent(restored: bool) {
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_earlier_explicit_pull_survives_alignment_at_a_later_seal() {
+    recover_linked_parent(false, true).await;
+}
+
+async fn recover_linked_parent(restored: bool, archive: bool) {
     let mut lineage = Lineage::pinned(172);
     lineage.linked = true;
     let dir = Scratch::new().await;
@@ -2649,9 +2654,20 @@ async fn recover_linked_parent(restored: bool) {
     for table in [items, children] {
         import_checkpoint(&lineage, &writer, &device, &key, table).await;
     }
-    insert(&writer, "q", "between").await;
+    let q = insert_between(&writer).await;
     sync_scope(&lineage, &writer, &device, &key, items).await;
     assert_eq!(titles(&device).await.len(), 2);
+    let archive = if archive {
+        let middle = seal(&lineage, &writer).await.id().unwrap();
+        writer.compact(lineage.domain, 0).await.unwrap();
+        let other_key = PrivateKey::from_bytes(&[182; 32]);
+        let other = open(&lineage, &dir, "archive", &other_key).await;
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        import_checkpoint(&lineage, &writer, &other, &other_key, items).await;
+        Some((middle, other, other_key))
+    } else {
+        None
+    };
     insert(&writer, "r", "last").await;
     tag(&writer, "u", "r").await;
     let newer = seal(&lineage, &writer).await.id().unwrap();
@@ -2719,6 +2735,37 @@ async fn recover_linked_parent(restored: bool) {
                 && matches!(&blocker.kind, crate::BlockerKind::Rederiving { reason: Some(reason) } if reason.contains("seal"))
         }), "{blockers:?}");
     }
+    let mut device = device;
+    if let Some((middle, other, other_key)) = archive {
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        device.want_seal(lineage.domain, middle).await.unwrap();
+        let mut pages = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                device.close().await;
+                device = open(&lineage, &dir, "device", &key).await;
+            }
+            pages.push(
+                super::passive::planning_session(
+                    &lineage,
+                    (&device, &key),
+                    (&other, &other_key),
+                    items,
+                    true,
+                )
+                .await,
+            );
+            assert_eq!(device.scope_base_seal(items).await, Some(first));
+        }
+        assert_eq!(pages, [1, 0, 0]);
+        assert!(
+            !device
+                .seal_pull_scopes(lineage.domain, middle)
+                .await
+                .unwrap()
+                .contains(&items)
+        );
+    }
     for pass in 0..2 {
         let (mut client, mut server) = crate::network::link::testing::sessions(
             (&device, key.clone(), lineage.credentials(3, &key)),
@@ -2759,6 +2806,20 @@ async fn recover_linked_parent(restored: bool) {
     );
     assert_eq!(titles(&device).await, titles(&writer).await);
     assert_eq!(tags(&device).await, tags(&writer).await);
+    if let Some(answer) = device.transaction_outcome(q).await.unwrap() {
+        assert_eq!(Some(answer), writer.transaction_outcome(q).await.unwrap());
+    }
+}
+
+async fn insert_between(writer: &Replica) -> Commitment {
+    let rows = identity_insert(
+        &session(writer).await,
+        "INSERT INTO items(key,title) VALUES('q','between')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    transaction(writer, rows).await
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -2856,17 +2917,6 @@ async fn linked_bases_with_a_common_replay_start_keep_the_older_table() {
     );
     assert_eq!(titles(&device).await.len(), 2);
     assert_eq!(tags(&device).await, tags(&writer).await);
-}
-
-async fn insert_between(writer: &Replica) -> Commitment {
-    let rows = identity_insert(
-        &session(writer).await,
-        "INSERT INTO items(key,title) VALUES('q','between')",
-        vec![],
-    )
-    .await
-    .unwrap();
-    transaction(writer, rows).await
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

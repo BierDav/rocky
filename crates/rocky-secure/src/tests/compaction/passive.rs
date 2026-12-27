@@ -729,18 +729,36 @@ async fn an_alternate_signer_takes_over_when_the_first_disappears() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn successive_automatic_seal_requests_do_not_displace_a_completed_table_each_pass() {
-    successive_seals(false).await;
+    successive_seals(Requests::Automatic).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_explicit_request_for_an_earlier_seal_survives_a_newer_automatic_request() {
-    successive_seals(true).await;
+    successive_seals(Requests::Explicit).await;
 }
 
-async fn successive_seals(explicit: bool) {
-    let lineage = Lineage::new();
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn partial_archives_resume_independently_of_repairs_after_reopening() {
+    successive_seals(Requests::Partial).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_displaced_download_doubles_the_sessions_without_progress() {
+    successive_seals(Requests::Displaced).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Requests {
+    Automatic,
+    Explicit,
+    Partial,
+    Displaced,
+}
+async fn successive_seals(requests: Requests) {
+    let explicit = matches!(requests, Requests::Explicit | Requests::Partial);
+    let lineage = Lineage::pinned(198);
     let dir = Scratch::new().await;
-    let [host_key, archive_key, key] = std::array::from_fn(|_| PrivateKey::new());
+    let [host_key, archive_key, key] = [199, 200, 201].map(|n| PrivateKey::from_bytes(&[n; 32]));
     let host = open(&lineage, &dir, "host", &host_key).await;
     let archive = open(&lineage, &dir, "archive", &archive_key).await;
     let device = open(&lineage, &dir, "device", &key).await;
@@ -750,10 +768,15 @@ async fn successive_seals(explicit: bool) {
     sync_scope(&lineage, &host, &device, &key, lineage.scope("tags")).await;
     insert(&host, "initial", "row").await;
     tag(&host, "missing").await;
-    seal(&lineage, &host).await;
+    let initial = seal(&lineage, &host).await.id().unwrap();
     host.compact(lineage.domain, 0).await.unwrap();
     exchange_graphs(&host, &device, lineage.domain).await;
     import_checkpoint(&lineage, &host, &device, &key, items).await;
+    if matches!(requests, Requests::Partial | Requests::Displaced) {
+        for n in 0..6 {
+            insert(&host, &n.to_string(), &"x".repeat(28_000)).await;
+        }
+    }
     insert(&host, "second", "row").await;
     let first = seal(&lineage, &host).await.id().unwrap();
     sync(&lineage, &host, &device, &key).await;
@@ -792,34 +815,91 @@ async fn successive_seals(explicit: bool) {
             .contains(&first),
         explicit
     );
-    if explicit {
-        assert_eq!(
-            planning_session(
-                &lineage,
-                (&device, &key),
-                (&archive, &archive_key),
-                items,
-                true
-            )
-            .await,
-            1
-        );
-        assert!(
-            !device
-                .seal_pull_scopes(lineage.domain, first)
+    let mut device = device;
+    if requests == Requests::Displaced {
+        let older = offered(&archive, &lineage, &key, items).await;
+        let newer = offered(&host, &lineage, &key, items).await;
+        for (index, (source, current, other)) in [
+            (&archive, &older, &newer),
+            (&host, &newer, &older),
+            (&archive, &older, &newer),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            device.begin_seal_pull(current.clone()).await.unwrap();
+            let page = source
+                .checkpoint_page(
+                    key.public_key(),
+                    &lineage.credentials(3, &key),
+                    items,
+                    current.id().unwrap(),
+                    None,
+                    248 * 1024,
+                )
                 .await
-                .unwrap()
-                .contains(&items)
-        );
+                .unwrap();
+            device.stage_checkpoint_page(page).await.unwrap();
+            for attempt in 0..(1 << index) {
+                for _ in 0..2 {
+                    assert!(
+                        device
+                            .defer_competing_checkpoint(other, [attempt; 32])
+                            .await
+                            .unwrap()
+                    );
+                }
+            }
+            device.close().await;
+            device = open(&lineage, &dir, "device", &key).await;
+            assert!(
+                !device
+                    .defer_competing_checkpoint(other, [9; 32])
+                    .await
+                    .unwrap()
+            );
+        }
         return;
     }
+    if requests == Requests::Partial {
+        device.want_seal(lineage.domain, initial).await.unwrap();
+        assert!(
+            device
+                .wanted_seals(lineage.domain)
+                .await
+                .unwrap()
+                .contains(&initial)
+        );
+        assert!(
+            device
+                .seal_pull_scopes(lineage.domain, initial)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let mut pages = Vec::new();
-    for source in [(&archive, &archive_key), (&host, &host_key)]
-        .into_iter()
-        .cycle()
-        .take(4)
-    {
-        pages.push(planning_session(&lineage, (&device, &key), source, items, true).await);
+    let passes = if requests == Requests::Partial { 3 } else { 2 };
+    for pass in 0..passes {
+        for source in [(&archive, &archive_key), (&host, &host_key)] {
+            pages.push(planning_session(&lineage, (&device, &key), source, items, true).await);
+        }
+        if pass == 0 {
+            device.close().await;
+            device = open(&lineage, &dir, "device", &key).await;
+        }
+    }
+    if explicit {
+        assert_eq!(pages[0], 1);
+        for id in [first, second] {
+            assert!(
+                device
+                    .wanted_seals(lineage.domain)
+                    .await
+                    .unwrap()
+                    .contains(&id)
+            );
+        }
     }
     assert!(pages[1] > 0, "{pages:?}");
     assert!(
@@ -831,7 +911,19 @@ async fn successive_seals(explicit: bool) {
             .any(|need| need.scope == lineage.scope("tags")),
         "{pages:?}"
     );
-    assert_eq!(&pages[2..], &[0, 0], "{pages:?}");
+    if requests == Requests::Partial {
+        assert_eq!(&pages[..4], &[1, 1, 1, 1], "{pages:?}");
+    }
+    assert_eq!(&pages[pages.len() - 2..], &[0, 0], "{pages:?}");
+    if explicit {
+        assert!(
+            !device
+                .seal_pull_scopes(lineage.domain, first)
+                .await
+                .unwrap()
+                .contains(&items)
+        );
+    }
     assert!(
         !device
             .seal_pull_scopes(lineage.domain, second)

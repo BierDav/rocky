@@ -242,7 +242,7 @@ impl<A: RowApplication> Inner<A> {
         };
         Ok(eligible && self.repair_clears(signed, true, time).await?)
     }
-    fn reaches_alignment(
+    pub(in crate::replica) fn reaches_alignment(
         &self,
         signed: &SignedCheckpoint,
         minimum: Commitment,

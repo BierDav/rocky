@@ -1,4 +1,5 @@
 use super::*;
+use crate::replica::checkpoint::DownloadStart;
 use crate::replica::roles::MAX_FRONTIER_SCOPES;
 use rocky_core::Scope;
 use rows::{CatchUp, ScopeSync};
@@ -118,7 +119,9 @@ impl NativeSession {
                 let progress = match staged {
                     Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
                     _ => {
-                        replica.begin_seal_pull(*signed).await?;
+                        replica
+                            .prepare_seal_pull(*signed, DownloadStart::Resume)
+                            .await?;
                         replaced(&span, checkpoint, staged.as_ref());
                         staged_progress(replica, scope).await?
                     }
@@ -632,7 +635,9 @@ impl NativeSession {
                 let progress = match staged {
                     Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
                     _ => {
-                        replica.begin_import(*signed, surface).await?;
+                        replica
+                            .begin_import(*signed, surface, DownloadStart::Resume)
+                            .await?;
                         replaced(&span, checkpoint, staged.as_ref());
                         staged_progress(replica, scope).await?
                     }

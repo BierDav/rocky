@@ -200,6 +200,7 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
             let root = tempfile::tempdir()?;
             let mut followers = Vec::new();
             for name in ["device", "nearby"] {
+                race.hub.set_down(name, race.winner_name, true);
                 let follower = enrolled(
                     &root.path().join(name),
                     &race.hub,
@@ -225,6 +226,7 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                     "both lost their base with the losing seal"
                 );
             }
+            race.hub.set_down("device", race.winner_name, false);
             contact(device, source).await?;
             let key = contact(device, nearby).await?;
             device

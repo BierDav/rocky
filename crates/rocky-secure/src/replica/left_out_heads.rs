@@ -1,5 +1,5 @@
 use super::*;
-use rocky_credentials::AuthorMark;
+use rocky_credentials::{AuthorMark, SignedSeal};
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_left_out_heads(hash BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(hash,author,sequence)) WITHOUT ROWID",

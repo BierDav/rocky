@@ -967,22 +967,18 @@ async fn a_signer_is_offered_its_own_base_but_keeps_the_one_it_has() {
     introduce(&c, &a, &a_key, &a_credentials).await;
     share_graph(&f, &b, (&c, &b_key, &b_credentials)).await;
     introduce(&c, &b, &b_key, &b_credentials).await;
-    assert!(
-        c.checkpoint_offer(a_key.public_key(), &a_credentials, f.public)
+    for (peer, credentials) in [(&a_key, &a_credentials), (&b_key, &b_credentials)] {
+        let forwarded = c
+            .checkpoint_offer(peer.public_key(), credentials, f.public)
             .await
             .unwrap()
-            .is_none()
-    );
-    let forwarded = c
-        .checkpoint_offer(b_key.public_key(), &b_credentials, f.public)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        forwarded.id().unwrap(),
-        original.id().unwrap(),
-        "a read-only holder serves the base onward unchanged"
-    );
+            .unwrap();
+        assert_eq!(
+            forwarded.id().unwrap(),
+            original.id().unwrap(),
+            "a read-only holder serves the base onward unchanged"
+        );
+    }
     assert!(a.begin_rebootstrap(original).await.is_err());
 }
 

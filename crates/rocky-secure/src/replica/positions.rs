@@ -901,7 +901,7 @@ impl<A: RowApplication> Inner<A> {
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
         let mut positions = BTreeMap::<[u8; 32], LogRuns>::new();
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = Self::target_frame_paths(graph, self.workspace.tip)?;
+        let mut paths = tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?;
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(author),SqlValue::Blob(tip),SqlValue::Integer(applied),SqlValue::Blob(domain_author),SqlValue::Integer(delta),SqlValue::Integer(start),SqlValue::Integer(end)] = row.as_slice() else { return Err(Error::Corrupt("log range".into())); };
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;
@@ -910,7 +910,7 @@ impl<A: RowApplication> Inner<A> {
             let (start, end) = interval(*start,*end)?;
             let shifted = |n: u64, delta: i128| -> Result<u64, Error> { u64::try_from(i128::from(n) + delta).map_err(|_| Error::Corrupt("log range coordinates".into())) };
             let delta = i128::from(*delta);
-            let on_the_path = match paths.path::<A>(tip)?.admitted_through(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
+            let on_the_path = match paths.path::<A>(graph, tip)?.admitted_through(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
                 Some(last) => Some(shifted(last, -delta)?),
                 None => None,
             };

@@ -729,27 +729,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(covered)
     }
-    pub(super) fn target_frame_paths(
-        graph: &TipGraph,
-        target: TipId,
-    ) -> Result<TargetFramePaths<'_>, Error> {
-        let bounds = Self::bound_of(graph, Self::closing_seal(graph, target)?)?;
-        let mut positions = BTreeMap::new();
-        let walk = Self::walk_back(graph, target, bounds, false, |cursor, bounds| {
-            positions.insert(cursor, bounds.len());
-            false
-        })?;
-        Ok(TargetFramePaths {
-            graph,
-            target,
-            bounds: walk.bounds,
-            end: walk.end,
-            positions,
-            anchors: BTreeMap::new(),
-            settled: BTreeMap::new(),
-            cyclic: BTreeMap::new(),
-        })
-    }
     pub(super) fn ledger_view(
         graph: &TipGraph,
         tip: TipId,
@@ -2424,11 +2403,11 @@ struct Walk {
 }
 pub(super) struct SealPaths {
     target: TipId,
+    canonical: bool,
     closed: bool,
     settled: HashMap<TipId, Option<Vec<SealFrontier>>>,
     cursor: TipId,
     positions: HashMap<TipId, usize>,
-    anchors: HashMap<TipId, TipId>,
     bounds: Vec<SealFrontier>,
     end: Option<PathEnd>,
 }
@@ -2437,14 +2416,31 @@ impl SealPaths {
     pub(super) fn new(target: TipId) -> Self {
         Self {
             target,
+            canonical: false,
             closed: false,
             settled: HashMap::new(),
             cursor: target,
             positions: HashMap::new(),
-            anchors: HashMap::new(),
             bounds: Vec::new(),
             end: None,
         }
+    }
+
+    pub(super) fn indexed<A: RowApplication>(
+        graph: &TipGraph,
+        target: TipId,
+    ) -> Result<Self, Error> {
+        let closing = Inner::<A>::closing_seal(graph, target)?;
+        let bounds = Inner::<A>::bound_of(graph, closing)?;
+        let mut paths = Self::new(target);
+        paths.closed = closing.is_some();
+        let walk = Inner::<A>::walk_back(graph, target, bounds, false, |cursor, bounds| {
+            paths.positions.insert(cursor, bounds.len());
+            false
+        })?;
+        paths.bounds = walk.bounds;
+        paths.end = Some(walk.end);
+        Ok(paths)
     }
 
     pub(super) fn sealed(graph: &TipGraph, seal: &SignedSeal) -> Result<Self, Error> {
@@ -2452,6 +2448,7 @@ impl SealPaths {
         paths
             .bounds
             .push(graph.seal_frontier(seal).map_err(credential)?);
+        paths.canonical = true;
         paths.closed = true;
         paths.positions.insert(paths.cursor, 1);
         Ok(paths)
@@ -2478,15 +2475,7 @@ impl SealPaths {
             self.closed = closing.is_some();
             self.positions.insert(self.cursor, self.bounds.len());
         }
-        let anchor = if let Some(&known) = self.anchors.get(&source) {
-            known
-        } else {
-            let anchor = graph.late_anchor(source).map_err(credential)?;
-            if anchor != source {
-                self.anchors.insert(source, anchor);
-            }
-            anchor
-        };
+        let anchor = graph.late_anchor(source).map_err(credential)?;
         loop {
             let len = self
                 .positions
@@ -2510,7 +2499,7 @@ impl SealPaths {
                 });
             }
             let Some(parent) =
-                Inner::<A>::frame_parent(graph, self.cursor, &mut self.bounds, true)?
+                Inner::<A>::frame_parent(graph, self.cursor, &mut self.bounds, self.canonical)?
             else {
                 self.end = Some(PathEnd::Hidden);
                 continue;
@@ -2549,16 +2538,6 @@ impl SealPaths {
 pub(super) struct FramePath {
     walk: Walk,
     settled: Option<Vec<SealFrontier>>,
-}
-pub(super) struct TargetFramePaths<'a> {
-    graph: &'a TipGraph,
-    target: TipId,
-    bounds: Vec<SealFrontier>,
-    end: PathEnd,
-    positions: BTreeMap<TipId, usize>,
-    anchors: BTreeMap<TipId, Option<usize>>,
-    settled: BTreeMap<TipId, Option<Vec<SealFrontier>>>,
-    cyclic: BTreeMap<TipId, FramePath>,
 }
 pub(super) struct TargetFramePath<'a> {
     bounds: &'a [SealFrontier],
@@ -2615,62 +2594,6 @@ impl FramePath {
     }
     pub(super) fn passes_its_source(&self) -> bool {
         self.walk.end != PathEnd::Hidden || self.settled.is_some()
-    }
-}
-impl TargetFramePaths<'_> {
-    pub(super) fn path<A: RowApplication>(
-        &mut self,
-        source: TipId,
-    ) -> Result<TargetFramePath<'_>, Error> {
-        if self.end == PathEnd::Cyclic {
-            let path = match self.cyclic.entry(source) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(Inner::<A>::frame_path(self.graph, source, self.target)?)
-                }
-            };
-            return Ok(path.view());
-        }
-        let visible = match self.positions.get(&source) {
-            Some(&len) => Some(len),
-            None => match self.anchors.entry(source) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let anchor = self.graph.late_anchor(source).map_err(credential)?;
-                    *entry.insert(self.positions.get(&anchor).copied())
-                }
-            },
-        };
-        if let Some(len) = visible {
-            return Ok(TargetFramePath {
-                bounds: &self.bounds[..len],
-                end: PathEnd::Visible,
-                settled: None,
-            });
-        }
-        let settled = match self.settled.entry(source) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let anchor = self
-                    .graph
-                    .late_anchor_before_removals(source)
-                    .map_err(credential)?;
-                entry.insert(match self.positions.get(&anchor) {
-                    Some(&len) if anchor != source => Some(Inner::<A>::covered_by_a_seal(
-                        self.graph,
-                        (anchor, self.target),
-                        &self.bounds[..len],
-                        Inner::<A>::closing_seal(self.graph, self.target)?.is_some(),
-                    )?),
-                    _ => None,
-                })
-            }
-        };
-        Ok(TargetFramePath {
-            bounds: &self.bounds,
-            end: PathEnd::Hidden,
-            settled: settled.as_deref(),
-        })
     }
 }
 impl TargetFramePath<'_> {

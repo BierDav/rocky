@@ -66,6 +66,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
     ) -> Result<(), Error> {
+        let graph = self.graph_for(domain)?;
         let mut returning = Vec::new();
         let mut paths = None;
         let mut candidates = self
@@ -83,15 +84,12 @@ impl<A: RowApplication> Inner<A> {
             }
             let paths = match &mut paths {
                 Some(paths) => paths,
-                None => paths.insert(Self::target_frame_paths(
-                    self.graph_for(domain)?,
-                    self.workspace.tip,
-                )?),
+                None => paths.insert(tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?),
             };
             let author = e
                 .author(&header.public_key)
                 .ok_or_else(|| denied("node author missing"))?;
-            if paths.path::<A>(e.tip)?.admits(author, e.author_sequence)? {
+            if paths.admits::<A>(graph, e.tip, author, e.author_sequence)? {
                 returning.push(row.get::<Vec<u8>>(0)?);
             }
         }
@@ -665,7 +663,7 @@ impl<A: RowApplication> Inner<A> {
         target: TipId,
     ) -> Result<usize, Error> {
         let graph = self.graph_for(scope)?;
-        let mut paths = Self::target_frame_paths(graph, target)?;
+        let mut paths = tips::SealPaths::indexed::<A>(graph, target)?;
         let mut held = 0;
         let mut reseeds = BTreeMap::new();
         let mut after = (Vec::new(), Vec::new(), -1);

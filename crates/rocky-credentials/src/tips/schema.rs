@@ -1,5 +1,5 @@
 use super::{
-    BTreeMap, BTreeSet, Commitment, Error, Places, SealAction, TipAuthority, TipGraph, TipId,
+    Arc, BTreeMap, BTreeSet, Commitment, Error, Places, SealAction, TipAuthority, TipGraph, TipId,
     denied,
 };
 
@@ -21,11 +21,25 @@ impl From<PathError> for Error {
 
 type PathSchema = Result<Commitment, PathError>;
 
+#[derive(Clone, Copy)]
+struct AnchorEnd {
+    tip: TipId,
+    reason: AnchorStop,
+}
+
+#[derive(Clone, Copy)]
+enum AnchorStop {
+    Active(Commitment),
+    Revoked,
+    Opening,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Schemas {
     genesis: Commitment,
     historic: BTreeMap<TipId, Commitment>,
     active: BTreeMap<TipId, PathSchema>,
+    anchors: Arc<BTreeMap<TipId, AnchorEnd>>,
 }
 
 impl Schemas {
@@ -36,6 +50,7 @@ impl Schemas {
 
     pub(super) fn clear_active(&mut self) {
         self.active.clear();
+        self.anchors = Arc::default();
     }
 
     fn get(&self, tip: TipId, active: bool) -> Option<PathSchema> {
@@ -62,6 +77,56 @@ impl TipGraph {
 
     pub fn schema_any(&self, tip: TipId) -> Result<Commitment, Error> {
         self.schema_inner(tip, false)
+    }
+
+    pub fn late_anchor(&self, tip: TipId) -> Result<TipId, Error> {
+        if self.schema(tip).is_ok() {
+            return Ok(tip);
+        }
+        let Ok(schema) = self.schema_any(tip) else {
+            return Ok(tip);
+        };
+        let genesis = self.genesis();
+        let mut index = self.indexed()?;
+        let mut cursor = tip;
+        let mut path = Vec::new();
+        let end = loop {
+            if let Some(&known) = index.schemas.anchors.get(&cursor) {
+                break known;
+            }
+            path.push(cursor);
+            let Some(seal) = self.indexed_continuation(&index, cursor) else {
+                break AnchorEnd {
+                    tip: cursor,
+                    reason: AnchorStop::Opening,
+                };
+            };
+            if self.revoked.contains(&cursor.0) {
+                break AnchorEnd {
+                    tip: cursor,
+                    reason: AnchorStop::Revoked,
+                };
+            }
+            if path.len() > self.seals.len() {
+                return Err(denied("cyclic tip graph"));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            crate::testing::count_history(|work| work.source_hops += 1);
+            cursor = seal.statement.tip;
+            if let Ok(active) = self.resolve_schema(&mut index, genesis, cursor, true) {
+                break AnchorEnd {
+                    tip: cursor,
+                    reason: AnchorStop::Active(active),
+                };
+            }
+        };
+        for source in path {
+            Arc::make_mut(&mut index.schemas.anchors).insert(source, end);
+        }
+        Ok(match end.reason {
+            AnchorStop::Active(active) if active == schema => end.tip,
+            _ => tip,
+        })
     }
 
     fn schema_inner(&self, tip: TipId, active: bool) -> Result<Commitment, Error> {

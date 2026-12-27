@@ -552,7 +552,17 @@ fn a_losing_continuation_anchors_its_line_at_the_tip_both_seals_continue() {
         other_schema,
         "a losing line under another schema keeps its own tip"
     );
+    let back = continue_at(other_schema, 4, schema);
+    let returned = back.successor().unwrap().unwrap();
+    graph.push_seal(back);
+    assert_eq!(graph.late_anchor(returned).unwrap(), genesis);
+    assert_eq!(graph.late_anchor(other_schema).unwrap(), other_schema);
     let mut revoked = graph.clone();
+    revoked.revoked_mut().insert(losing.id().unwrap());
+    assert_eq!(revoked.late_anchor(returned).unwrap(), returned);
+    assert_eq!(revoked.late_anchor(further).unwrap(), further);
+    revoked.revoked_mut().clear();
+    assert_eq!(revoked.late_anchor(returned).unwrap(), genesis);
     revoked.revoked_mut().insert(losing.id().unwrap());
     assert_eq!(
         revoked.late_anchor(lost).unwrap(),

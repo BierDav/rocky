@@ -230,6 +230,7 @@ pub struct HistoryWork {
     pub graph_copies: usize,
     pub seal_checks: usize,
     pub frontier_folds: usize,
+    pub source_hops: usize,
     pub statement_bytes: usize,
     pub moves: usize,
 }

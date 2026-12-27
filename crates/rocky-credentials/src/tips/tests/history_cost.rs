@@ -5,6 +5,29 @@ thread_local! {
 }
 
 impl TipGraph {
+    fn independent_anchor(&self, tip: TipId) -> Result<TipId, Error> {
+        if self.schema(tip).is_ok() {
+            return Ok(tip);
+        }
+        let Ok(schema) = self.schema_any(tip) else {
+            return Ok(tip);
+        };
+        let mut cursor = tip;
+        let mut visited = BTreeSet::new();
+        while visited.insert(cursor) {
+            let Some(seal) = self.continued(cursor)? else {
+                return Ok(tip);
+            };
+            if self.revoked.contains(&cursor.0) {
+                return Ok(tip);
+            }
+            cursor = seal.statement.tip;
+            if let Ok(active) = self.schema(cursor) {
+                return Ok(if active == schema { cursor } else { tip });
+            }
+        }
+        Err(denied("cyclic tip graph"))
+    }
     fn scan_bookmark(&self, name: &str) -> Result<BookmarkWalk<'_>, Error> {
         let mut cursor = None;
         let mut losers = Vec::new();
@@ -219,6 +242,12 @@ fn history_cost_path_order_matches_id_order_with_forks_openings_removals_and_mov
         verify(&twin, &owner, 0..twin.seals().len());
         verify(&graph, &owner, graph.seal_verification_order().unwrap());
         for _ in 0..6 {
+            for &tip in tips.iter().rev().chain(&tips) {
+                assert_eq!(
+                    graph.late_anchor(tip).unwrap(),
+                    twin.independent_anchor(tip).unwrap()
+                );
+            }
             for name in ["main", "other", "absent"] {
                 assert_eq!(
                     graph.bookmark_walk(name).unwrap(),

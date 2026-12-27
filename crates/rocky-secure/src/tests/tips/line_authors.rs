@@ -706,3 +706,75 @@ async fn a_device_expiring_before_the_last_scope_compacts_does_not_advance_the_m
         Some(crate::replica::DEVICE_CREDENTIAL_EXPIRED)
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_each_losing_continuation_is_resolved_once_across_header_pages() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let mut measurements = Vec::new();
+    for depth in [8, 16] {
+        let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+        let dir = Scratch::new().await;
+        let winner = open(&f, &dir.path().join("won.db"), &PrivateKey::new()).await;
+        let loser = open(&f, &dir.path().join("lost.db"), &PrivateKey::new()).await;
+        let scope = f.public.domain;
+        main(&f, &winner).await;
+        main(&f, &loser).await;
+        let winning = seal(&f, &winner).await;
+        let losing = issuer_endorsed(&f, winning.statement.clone());
+        let target = winning.successor().unwrap().unwrap();
+        winner
+            .receive_tip_statements(&moved_to(&f, &winning))
+            .await
+            .unwrap();
+        let mut history = moved_to(&f, &losing);
+        loser.receive_tip_statements(&history).await.unwrap();
+        let mut frames = Vec::new();
+        for row in 1..=depth {
+            frames.push(insert(&f, &loser, row, "Lost").await);
+            if row < depth {
+                history.extend(advance(&f, &loser).await);
+            }
+        }
+        winner.receive_tip_statements(&history).await.unwrap();
+        assert_eq!(winner.followed_tip().await, target);
+        let last = frames.last().unwrap().operation().unwrap();
+        let writer = last
+            .header
+            .extensions
+            .author(&last.header.public_key)
+            .unwrap();
+        let sequence = last.header.extensions.author_sequence;
+        for frame in frames {
+            winner.receive(frame).await.unwrap();
+        }
+        winner
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .reload_frontier_graphs()
+            .await
+            .unwrap();
+        measure_history();
+        HistoryCost::take();
+        let cut = winner.seal_contents(scope, target, false).await.unwrap();
+        let cost = HistoryCost::take();
+        let work = take_history_work();
+        println!(
+            "history-r8 depth={depth} headers={} source={} target={}",
+            cost.cut_headers, work.source_hops, cost.frame_hops
+        );
+        assert_eq!(cost.cut_headers, usize::from(depth));
+        assert_eq!(
+            cut.advances,
+            vec![AuthorMark {
+                author: writer,
+                sequence
+            }]
+        );
+        measurements.push((depth, work.source_hops, cost.frame_hops));
+    }
+    for (depth, source, target) in measurements {
+        assert_eq!(source, usize::from(depth));
+        assert_eq!(target, 1);
+    }
+}

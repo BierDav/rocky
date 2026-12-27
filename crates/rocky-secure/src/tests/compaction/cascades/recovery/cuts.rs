@@ -239,7 +239,6 @@ async fn installing_an_older_base_replays_a_sealed_delete_before_its_replacement
 async fn install_ancestor(replacing: bool) {
     use rocky_platform::entropy::simulation;
     let _seed = simulation::seed(208);
-    simulation::freeze();
     let lineage = Lineage::pinned(208);
     let dir = Scratch::new().await;
     let keys = [209, 210].map(|seed| PrivateKey::from_bytes(&[seed; 32]));

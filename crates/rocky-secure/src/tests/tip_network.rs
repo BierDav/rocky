@@ -1105,3 +1105,36 @@ async fn history_cost_overlapping_batch_keeps_the_checked_parent() {
     assert_eq!(work.graph_copies, 1);
     assert_eq!(work.frontier_folds, 1);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_reversed_forks_reuse_each_checked_parent_and_keep_its_marks() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let replica = super::revocations::open(&f, &dir, "forks.db", &PrivateKey::new()).await;
+    let prefix = straight_batch(&f, replica.followed_tip().await, 1, 96);
+    replica.receive_tip_statements(&prefix).await.unwrap();
+    let earlier = rocky_core::TipId(prefix[31].id().unwrap());
+    let last = rocky_core::TipId(prefix[95].id().unwrap());
+    let mut batch = straight_batch(&f, last, 97, 64);
+    for start in [40, 50, 60] {
+        batch.extend(straight_batch(&f, earlier, start, 8));
+    }
+    batch.reverse();
+    measure_history();
+    assert_eq!(
+        replica.receive_tip_statements(&batch).await.unwrap(),
+        batch.len()
+    );
+    let work = take_history_work();
+    println!("history-h4 forks shared=96 new={} {work:?}", batch.len());
+    assert_eq!(work.seal_checks, 2 * batch.len());
+    assert!(work.frontier_folds <= 32 + batch.len());
+    let before = ids(&replica).await;
+    for (parent, regressed) in [(earlier, 31), (last, 95)] {
+        let mut invalid = straight_batch(&f, parent, regressed, 2);
+        invalid.reverse();
+        assert!(replica.receive_tip_statements(&invalid).await.is_err());
+        assert_eq!(ids(&replica).await, before);
+    }
+}

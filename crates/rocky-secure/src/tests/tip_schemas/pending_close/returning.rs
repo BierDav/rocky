@@ -727,6 +727,11 @@ fn rival_history(lineage: &Lineage, rival: &SignedSeal) -> [TipStatement; 4] {
 
 #[tokio::test]
 async fn writes_after_one_a_close_left_out_for_good_become_final() {
+    write_after_a_close_left_one_out(false).await;
+    write_after_a_close_left_one_out(true).await;
+}
+
+async fn write_after_a_close_left_one_out(continues_its_log: bool) {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [a, b] = [83, 84].map(key);
@@ -746,6 +751,16 @@ async fn writes_after_one_a_close_left_out_for_good_become_final() {
         replica.receive_tip_statements(&history).await.unwrap();
         assert_eq!(replica.followed_tip().await, target);
     }
+    if continues_its_log {
+        let node = crate::LineNode {
+            key: a.clone(),
+            credentials: lineage.credentials(3, &a),
+        };
+        writer.select_line_node_unchecked(node).await.unwrap();
+    } else {
+        let node = lineage.next_line_node(3, &a);
+        writer.register_line_node(node).await.unwrap();
+    }
     let later = identity_insert(
         &session(&writer).await,
         "INSERT INTO tags(key,label) VALUES('later','kept')",
@@ -760,13 +775,13 @@ async fn writes_after_one_a_close_left_out_for_good_become_final() {
         sealer.receive(left_out_frame).await.unwrap(),
         ReceiveStatus::Held
     );
-    assert_eq!(
-        sealer.receive(only(later.frames)).await.unwrap(),
-        ReceiveStatus::Applied
-    );
+    let later = only(later.frames);
+    let header = later.operation_ref().unwrap().header.clone();
+    assert_eq!(header.backlink.is_some(), continues_its_log);
+    assert_eq!(sealer.receive(later).await.unwrap(), ReceiveStatus::Applied);
     let covered = AuthorMark {
-        author: writer_of(&a),
-        sequence: 1,
+        author: crate::writer::writer(&header.public_key),
+        sequence: header.extensions.author_sequence,
     };
     let signed = sign_seal(&lineage, target, vec![covered]);
     let sealed = publish_seal(&lineage, &sealer, signed).await;
@@ -778,7 +793,7 @@ async fn writes_after_one_a_close_left_out_for_good_become_final() {
             assert_eq!(
                 replica.transaction_outcome(transaction).await.unwrap(),
                 Some(TransactionOutcome::Applied { sealed: true }),
-                "a write whose predecessor can never come back is final at its seal"
+                "final at its seal though a predecessor can never come back, same log: {continues_its_log}"
             );
             assert_eq!(
                 crate::tests::generations::select(replica, "SELECT key,label FROM tags").await,

@@ -123,7 +123,7 @@ impl TipGraph {
         self.cover(&mut index, target)?;
         let coverage = &index.coverage;
         match (coverage.depth(after), coverage.depth(target)) {
-            (Some(after), Some(target)) => {
+            (Some(after), Some(target)) if after <= target => {
                 Ok(coverage.first_decision(after..target, author, sequence))
             }
             _ => Err(denied("tip is not below the target")),
@@ -160,7 +160,9 @@ impl TipGraph {
         if missing.is_empty() {
             return Ok(());
         }
-        index.coverage.truncate(shared);
+        if shared < index.coverage.seals.len() {
+            index.coverage.truncate(shared);
+        }
         for (successor, seal) in missing.into_iter().rev() {
             if let Err(error) = index.coverage.append(successor, seal) {
                 index.coverage = Coverage::default();

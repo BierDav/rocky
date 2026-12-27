@@ -2737,6 +2737,12 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        if let Some(seal) = statement.seal {
+            self.conn.execute(
+                "UPDATE secure_seal_bounds SET position=(SELECT position FROM secure_checkpoints WHERE scope=?1) WHERE scope=?1 AND seal=?2",
+                bindings(vec![SqlValue::Integer(id),SqlValue::Blob(seal.to_vec())]),
+            ).await?;
+        }
         if let Some((generation, key)) = key {
             self.conn
                 .execute(
@@ -2772,7 +2778,11 @@ impl<A: RowApplication> Inner<A> {
                 | incoming::Outcome::Ahead(_) => report.pending.push(hash),
             }
         }
-        if self.latest_cut(id).await?.is_some() {
+        if self
+            .latest_cut(id)
+            .await?
+            .is_some_and(|cut| Some(cut.seal) != statement.seal)
+        {
             let floor = self
                 .checkpoint_record(id, true)
                 .await?

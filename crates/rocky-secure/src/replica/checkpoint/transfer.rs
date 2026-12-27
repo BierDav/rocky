@@ -2087,28 +2087,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.verify_import_statement(signed).await?;
         Ok(true)
     }
-    pub(crate) async fn staged_page_origin(
-        &self,
-        scope: ResourceScope,
-        origin: Commitment,
-    ) -> Result<Arc<SignedCheckpoint>, Error> {
-        let inner = self.inner.lock(Class::Background).await;
-        let id = inner
-            .find_scope_id(scope)
-            .await?
-            .ok_or_else(|| denied("missing checkpoint staging"))?;
-        let mut sources=inner.conn.query(
-            "SELECT statement FROM secure_rebootstrap_pages WHERE scope=? AND origin=? AND statement IS NOT NULL",
-            bindings(vec![SqlValue::Integer(id),SqlValue::Blob(origin.to_vec())])
-        ).await?;
-        let row = sources
-            .next()
-            .await?
-            .ok_or_else(|| denied("checkpoint origin not staged"))?;
-        Ok(Arc::new(SignedCheckpoint::from_bytes(
-            &row.get::<Vec<u8>>(0)?,
-        )?))
-    }
     pub(crate) async fn verify_replacement_page(
         &self,
         signed: &SignedCheckpoint,

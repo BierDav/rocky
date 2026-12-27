@@ -1352,14 +1352,6 @@ async fn relay_pages_fit_with_a_full_list_of_sealed_outcomes() {
     next.close().await;
     let next = open(&lineage, &dir, "next", &next_key).await;
     assert_eq!(next.imported_rows(items, last_id).await.unwrap(), 1);
-    assert_eq!(
-        next.staged_page_origin(items, first_id)
-            .await
-            .unwrap()
-            .id()
-            .unwrap(),
-        first_id
-    );
     next.close().await;
     device.close().await;
     verify_relay(&lineage, &dir, &key, items, sealed, last_id).await;

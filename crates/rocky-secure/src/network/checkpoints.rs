@@ -6,12 +6,43 @@ use rows::{CatchUp, ScopeSync};
 
 #[derive(Default)]
 pub(super) struct PageOrigins {
-    sent: std::collections::BTreeSet<Commitment>,
-    received: std::collections::BTreeSet<Commitment>,
+    sent: KnownOrigins<()>,
+    received: KnownOrigins<std::sync::Arc<SignedCheckpoint>>,
     #[cfg(test)]
     stop_after_origin: bool,
 }
 
+struct KnownOrigins<T> {
+    oldest_first: std::collections::VecDeque<(Commitment, usize, T)>,
+    bytes: usize,
+}
+impl<T> Default for KnownOrigins<T> {
+    fn default() -> Self {
+        Self {
+            oldest_first: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+impl<T> KnownOrigins<T> {
+    fn get(&self, origin: Commitment) -> Option<&T> {
+        self.oldest_first
+            .iter()
+            .find(|(known, _, _)| *known == origin)
+            .map(|(_, _, held)| held)
+    }
+    fn remember_as_the_other_side_does(&mut self, origin: Commitment, bytes: usize, held: T) {
+        self.oldest_first.push_back((origin, bytes, held));
+        self.bytes += bytes;
+        while self.bytes > KNOWN_ORIGIN_BYTES && self.oldest_first.len() > 1 {
+            if let Some((_, bytes, _)) = self.oldest_first.pop_front() {
+                self.bytes -= bytes;
+            }
+        }
+    }
+}
+
+const KNOWN_ORIGIN_BYTES: usize = 2 * MAX_SECURE_FRAME;
 const PAGES_PER_STAGING_TRANSACTION: usize = 16;
 const FRAME_OVERHEAD: usize = MAX_SECURE_FRAME - SECURE_MESSAGE_BYTES;
 const WINDOW_OVERHEAD: usize = 2 * FRAME_OVERHEAD;
@@ -840,28 +871,12 @@ impl NativeSession {
     async fn stage_received_pages<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        mut pages: Vec<CheckpointPage>,
+        pages: Vec<CheckpointPage>,
     ) -> Result<(), Error> {
         let Some(first) = pages.first() else {
             return Ok(());
         };
         let (scope, checkpoint) = (first.scope, first.checkpoint);
-        let mut sources = std::collections::BTreeMap::new();
-        for page in &mut pages {
-            if page.origin == page.checkpoint {
-                continue;
-            }
-            let source = match sources.entry(page.origin) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(match page.source.take() {
-                        Some(source) => source,
-                        None => replica.staged_page_origin(scope, page.origin).await?,
-                    })
-                }
-            };
-            page.source = Some(source.clone());
-        }
         replica.stage_checkpoint_pages(pages).await?;
         replica
             .remember_import_source(scope, checkpoint, self.peer)
@@ -891,16 +906,27 @@ impl NativeSession {
         if let Some(source) = source {
             if page.origin == page.checkpoint
                 || source.id()? != page.origin
-                || !self.page_origins.received.insert(page.origin)
+                || self.page_origins.received.get(page.origin).is_some()
             {
                 return Err(denied("unexpected checkpoint origin"));
             }
-            page.source = Some(source.into());
-        } else if page.origin != page.checkpoint
-            && !self.page_origins.received.contains(&page.origin)
-        {
-            return Err(denied("checkpoint origin missing before page"));
+            let bytes = source.to_bytes()?.len();
+            self.page_origins.received.remember_as_the_other_side_does(
+                page.origin,
+                bytes,
+                source.into(),
+            );
         }
+        page.source = match page.origin == page.checkpoint {
+            true => None,
+            false => Some(
+                self.page_origins
+                    .received
+                    .get(page.origin)
+                    .ok_or_else(|| denied("checkpoint origin missing before page"))?
+                    .clone(),
+            ),
+        };
         *left = match (last, *left) {
             (true, _) => 0,
             (false, remaining) if remaining > 1 => remaining - 1,
@@ -1168,9 +1194,13 @@ impl NativeSession {
                     let source = page
                         .source
                         .take()
-                        .filter(|_| !self.page_origins.sent.contains(&page.origin));
-                    let proof_bytes = match source.as_deref() {
-                        Some(source) => source.to_bytes()?.len() + FRAME_OVERHEAD,
+                        .filter(|_| self.page_origins.sent.get(page.origin).is_none());
+                    let source_bytes = match source.as_deref() {
+                        Some(source) => source.to_bytes()?.len(),
+                        None => 0,
+                    };
+                    let proof_bytes = match source {
+                        Some(_) => source_bytes + FRAME_OVERHEAD,
                         None => 0,
                     };
                     let left = credit.saturating_sub(start - self.remaining);
@@ -1183,7 +1213,11 @@ impl NativeSession {
                             signed: Box::new(std::sync::Arc::unwrap_or_clone(source)),
                         })
                         .await?;
-                        self.page_origins.sent.insert(page.origin);
+                        self.page_origins.sent.remember_as_the_other_side_does(
+                            page.origin,
+                            source_bytes,
+                            (),
+                        );
                         #[cfg(test)]
                         if self.page_origins.stop_after_origin {
                             self.flush().await?;
@@ -1281,6 +1315,38 @@ pub fn counts_against_checkpoint(error: &Error) -> bool {
 #[cfg(test)]
 mod format_tests {
     use super::*;
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn both_sides_forget_the_same_origins_and_keep_the_newest_oversized_one() {
+        let (mut sent, mut received) = (KnownOrigins::default(), KnownOrigins::default());
+        let quarter = KNOWN_ORIGIN_BYTES / 4;
+        let sizes = [
+            quarter,
+            quarter,
+            quarter,
+            quarter,
+            1,
+            2 * KNOWN_ORIGIN_BYTES,
+        ];
+        let kept = [
+            vec![0],
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![0, 1, 2, 3],
+            vec![1, 2, 3, 4],
+            vec![5],
+        ];
+        for ((origin, bytes), kept) in (0u8..).zip(sizes).zip(kept) {
+            sent.remember_as_the_other_side_does([origin; 32], bytes, ());
+            received.remember_as_the_other_side_does([origin; 32], bytes, origin);
+            for known in 0..6 {
+                assert_eq!(sent.get([known; 32]).is_some(), kept.contains(&known));
+                assert_eq!(
+                    received.get([known; 32]).copied(),
+                    kept.contains(&known).then_some(known)
+                );
+            }
+        }
+    }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn an_ended_session_or_a_failing_store_ends_the_pass_instead_of_one_table() {
         use crate::network::link::{self, LinkEnded};

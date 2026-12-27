@@ -5,21 +5,31 @@ use rocky_credentials::{
 
 #[tokio::test(start_paused = true)]
 async fn retained_listings_just_below_the_window_reach_a_distant_peer() -> Result<(), Failure> {
-    distant_peer(4000, 175).await
+    distant_peer(512, 4000, 20).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn retained_listings_at_the_window_reach_a_distant_peer() -> Result<(), Failure> {
-    distant_peer(4096, 175).await
+    distant_peer(512, 4096, 20).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn ten_thousand_missing_listings_and_a_queued_write_take_at_most_twenty_round_trips()
 -> Result<(), Failure> {
-    distant_peer(10_000, 5).await
+    distant_peer(512, 10_000, 20).await
 }
 
-async fn distant_peer(count: usize, one_way: u64) -> Result<(), Failure> {
+#[tokio::test(start_paused = true)]
+async fn a_few_scattered_listings_are_found_in_a_long_shared_history() -> Result<(), Failure> {
+    distant_peer(20_000, 5, 10).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_missing_listings_are_found_in_a_long_shared_history() -> Result<(), Failure> {
+    distant_peer(13_000, 4000, 20).await
+}
+
+async fn distant_peer(shared: usize, count: usize, most_trips: usize) -> Result<(), Failure> {
     tokio::task::LocalSet::new().run_until(async {
         let _random = rocky_platform::entropy::simulation::seed(52);
         let root = tempfile::tempdir()?;
@@ -32,11 +42,11 @@ async fn distant_peer(count: usize, one_way: u64) -> Result<(), Failure> {
         let seal = giver.replica.tip_graph(scope).await?.seals().last().ok_or("seal")?.id()?;
         let lister = running(&admin)?;
         copy_tip_statements(&giver, &lister).await?;
-        let publish = async |node: &Node, amount: usize| -> Result<Vec<rocky_secure::TipStatement>, Failure> {
+        let publish = async |node: &Node, indexes: std::ops::Range<usize>| -> Result<Vec<rocky_secure::TipStatement>, Failure> {
             let signer = node.hold_chain(node.tip_signer(scope).await?, scope).await?;
             let table = node.app_scopes()[0];
             let mut records = Vec::new();
-            for index in 0..amount {
+            for index in indexes {
                 let record = signer.endorse::<SignedCheckpointRecord>(CheckpointRecordStatement {
                     format: CHECKPOINT_RECORD_FORMAT, scope, seal, table,
                     checkpoint: rocky_core::commitment("rocky.test.retained", &index.to_le_bytes()),
@@ -48,14 +58,19 @@ async fn distant_peer(count: usize, one_way: u64) -> Result<(), Failure> {
             node.replica.publish_tip_statements(&records).await?;
             Ok(records)
         };
-        publish(&giver, 512).await?;
+        for first in (0..shared).step_by(2000) {
+            publish(&giver, first..shared.min(first + 2000)).await?;
+        }
         let invitation = owner.hosted.database.invite(crate::Invite::new(crate::Access::Full)).await?;
         let config = configuration(&root.path().join("away"), &hub, "away")?.identity(Arc::new(crate::IdentityKey::generate()));
         let away = Database::host(&config, Install::Invited { code: invitation.code.clone() }, Arc::default()).await?;
         away.database.first_pull_result().await?;
         let b = running(&away)?;
         write_items(&away.database, 99..=99).await?;
-        let listings = publish(&lister, count).await?;
+        let mut listings = Vec::new();
+        for first in (0..count).step_by(2000) {
+            listings.extend(publish(&lister, first..count.min(first + 2000)).await?);
+        }
         for chunk in listings.chunks(1000) {
             giver.replica.receive_tip_statements(chunk).await?;
         }
@@ -71,18 +86,18 @@ async fn distant_peer(count: usize, one_way: u64) -> Result<(), Failure> {
         assert!(expected.revoked().contains(&listings.last().ok_or("listing")?.id()?));
         let (peer, contact) = super::super::listing::contact_of(&b, &giver).await?;
         let before = hub.protocol_dials("away", "owner", Protocol::Link);
-        hub.set_distance("away", "owner", Duration::from_millis(one_way), None);
+        hub.set_distance("away", "owner", Duration::from_millis(175), None);
         let transport = b.current().ok_or("service")?.transport.clone();
         let result = b.reconcile(&*transport, peer, &contact, false).await;
         let flights = hub.flights.lock().unwrap().1;
         let trips = flights.div_ceil(2);
         let known = b.replica.tip_graph(scope).await?.checkpoints().len();
         let missing = expected.checkpoints().len() - known;
-        eprintln!("retained={count} flights={flights} trips={trips} missing={missing} links={} error={:?}", hub.protocol_dials("away","owner",Protocol::Link) - before, result.as_ref().err());
+        eprintln!("shared={shared} retained={count} flights={flights} trips={trips} missing={missing} links={} error={:?}", hub.protocol_dials("away","owner",Protocol::Link) - before, result.as_ref().err());
         result?;
         assert_eq!(missing, 0);
         assert_eq!(read_rows(&giver, "SELECT key FROM items WHERE key='99'").await?.len(), 1);
-        assert!(trips <= 20, "{trips} round trips for {count} missing listings");
+        assert!(trips <= most_trips, "{trips} round trips for {count} missing listings");
         drop((b, giver));
         away.database.close().await?;
         owner.hosted.database.close().await?;

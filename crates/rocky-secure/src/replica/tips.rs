@@ -1,5 +1,6 @@
 use super::*;
 mod candidate;
+pub(super) use candidate::PreparedCandidate;
 pub use candidate::TipCandidate;
 mod opening;
 pub(super) use opening::{OpeningTips, verify_history};
@@ -1639,7 +1640,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let origin = TipOrigin::Received(session);
         let candidate = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            let candidate = TipCandidate::build(&inner, statements)?;
+            let new = PreparedCandidate::missing(&inner, statements).await?;
+            if new.is_empty() {
+                if let Some((presented, peer)) = session {
+                    inner.allow_tip_graph(presented, peer).await?;
+                }
+                return Ok(0);
+            }
+            let candidate =
+                PreparedCandidate::from_new(TipCandidate::base(&inner, statements)?, new)?;
             candidate.check(&inner, origin)?;
             candidate
         };
@@ -1660,35 +1669,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(count)
     }
-    async fn holds_all(&self, statements: &[TipStatement]) -> Result<bool, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        for statement in statements {
-            let found = collect_rows(
-                inner
-                    .conn
-                    .query(
-                        "SELECT 1 FROM secure_tip_statements WHERE digest=?",
-                        [statement.id()?.to_vec()],
-                    )
-                    .await?,
-            )
-            .await?;
-            if found.is_empty() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
     pub async fn preview_tip_statements<'a>(
         &self,
         statements: &'a [TipStatement],
     ) -> Result<TipCandidate<'a>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        TipCandidate::build(&inner, statements)
+        TipCandidate::preview(&inner, statements)
     }
     pub(in crate::replica) async fn admit_tip_statements(
         &self,
-        mut candidate: TipCandidate<'_>,
+        mut prepared: PreparedCandidate<'_>,
         stage: Option<&super::staging::SchemaStage>,
         origin: TipOrigin<'_>,
     ) -> Result<usize, Error> {
@@ -1696,31 +1686,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if let TipOrigin::Received(Some((presented, peer))) = origin {
             inner.allow_tip_graph(presented, peer).await?;
         }
-        candidate.refresh(&inner)?;
+        prepared.refresh(&inner).await?;
+        let PreparedCandidate { candidate, new } = prepared;
         if let Some(stage) = stage {
             inner.check_schema_stage(stage, &candidate).await?;
-        }
-        let mut new = Vec::new();
-        let mut seen = BTreeSet::new();
-        for statement in candidate.statements {
-            let id = statement.id()?;
-            if !seen.insert(id) {
-                continue;
-            }
-            let exists = collect_rows(
-                inner
-                    .conn
-                    .query(
-                        "SELECT 1 FROM secure_tip_statements WHERE digest=?",
-                        [id.to_vec()],
-                    )
-                    .await?,
-            )
-            .await?;
-            if !exists.is_empty() {
-                continue;
-            }
-            new.push((id, statement));
         }
         if new.is_empty() {
             drop(inner);
@@ -1744,7 +1713,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         };
         let changed: BTreeSet<Scope> = new.iter().map(|(_, statement)| statement.scope()).collect();
         let mut graphs = inner.graphs.clone();
-        candidate.install_new(&mut graphs, &new, &changed)?;
+        candidate.install(&mut graphs, &changed);
         for scope in &changed {
             if let Some(graph) = graphs.get_mut(scope) {
                 Arc::make_mut(graph)
@@ -2262,16 +2231,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let candidate = self.preview_tip_statements(statements).await?;
         self.publish_tip_candidate(candidate).await
     }
-    pub async fn publish_tip_candidate(
-        &self,
-        mut candidate: TipCandidate<'_>,
-    ) -> Result<usize, Error> {
-        {
+    pub async fn publish_tip_candidate(&self, preview: TipCandidate<'_>) -> Result<usize, Error> {
+        let candidate = {
             let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-            candidate.refresh(&inner)?;
+            let candidate = PreparedCandidate::from_preview(&inner, preview).await?;
             candidate.check(&inner, TipOrigin::Published)?;
             inner.publication_fault(1)?;
-        }
+            candidate
+        };
         self.admit_tip_statements(candidate, None, TipOrigin::Published)
             .await
     }

@@ -886,6 +886,22 @@ impl TipGraph {
     pub fn push_checkpoint(&mut self, checkpoint: SignedCheckpointRecord) {
         self.checkpoints.push(checkpoint);
     }
+    pub fn truncate_unindexed_after(&mut self, prefix: &Self) -> bool {
+        let index = self.index.places();
+        if index.prefix.seals > prefix.seals.len()
+            || index.prefix.openings > prefix.openings.len()
+            || index.prefix.moves > prefix.moves.len()
+            || index.bookmarks.indexed > prefix.moves.len()
+            || index.prefix.checkpoints > prefix.checkpoints.len()
+        {
+            return false;
+        }
+        self.seals.truncate(prefix.seals.len());
+        self.openings.truncate(prefix.openings.len());
+        self.moves.truncate(prefix.moves.len());
+        self.checkpoints.truncate(prefix.checkpoints.len());
+        true
+    }
     pub fn seals_mut(&mut self) -> &mut Vec<SignedSeal> {
         self.index.reset();
         &mut self.seals

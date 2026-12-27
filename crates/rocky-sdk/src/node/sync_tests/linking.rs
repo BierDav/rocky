@@ -1,5 +1,6 @@
 mod admission_latency;
 mod grant_progress;
+mod identical_handover;
 
 use super::*;
 use crate::{

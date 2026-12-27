@@ -1284,22 +1284,22 @@ async fn close_after_rotation(kept: bool) {
 
 #[tokio::test]
 async fn revoking_a_losing_continuation_removes_its_late_writes_from_the_winner() {
-    revoked_continuation(ReaderState::Open).await;
+    revoked_continuation(ReaderState::Open, Removal::AfterTheHistory).await;
 }
 
 #[tokio::test]
 async fn a_late_write_the_winner_sealed_stays_after_its_losing_signer_is_revoked() {
-    revoked_continuation(ReaderState::Finalized).await;
+    revoked_continuation(ReaderState::Finalized, Removal::AfterTheHistory).await;
 }
 
 #[tokio::test]
 async fn a_late_write_in_a_compacted_base_stays_after_its_losing_signer_is_revoked() {
-    revoked_continuation(ReaderState::Compacted).await;
+    revoked_continuation(ReaderState::Compacted, Removal::AfterTheHistory).await;
 }
 
 #[tokio::test]
 async fn revoking_a_losing_signer_preserves_another_writers_standing_constraint_drop() {
-    revoked_continuation(ReaderState::Conflict).await;
+    revoked_continuation(ReaderState::Conflict, Removal::AfterTheHistory).await;
 }
 
 async fn seal_with_what_is_left_out(
@@ -1423,6 +1423,33 @@ async fn a_seal_keeps_a_later_write_of_a_lost_tip_whose_first_write_was_left_out
     );
 }
 
+#[tokio::test]
+async fn a_late_write_the_winner_sealed_stays_when_a_new_device_learns_the_removal_first() {
+    revoked_continuation(ReaderState::Finalized, Removal::BeforeTheHistory).await;
+}
+
+#[tokio::test]
+async fn a_late_write_the_winner_sealed_stays_when_the_removal_cuts_off_the_losing_seal() {
+    revoked_continuation(ReaderState::Finalized, Removal::CutBeforeTheRace).await;
+}
+
+#[tokio::test]
+async fn a_late_write_in_a_compacted_base_stays_when_the_removal_cuts_off_the_losing_seal() {
+    revoked_continuation(ReaderState::Compacted, Removal::CutBeforeTheRace).await;
+}
+
+#[tokio::test]
+async fn a_removal_that_cuts_off_the_losing_seal_preserves_a_standing_constraint_drop() {
+    revoked_continuation(ReaderState::Conflict, Removal::CutBeforeTheRace).await;
+}
+
+#[derive(PartialEq)]
+enum Removal {
+    AfterTheHistory,
+    BeforeTheHistory,
+    CutBeforeTheRace,
+}
+
 enum ReaderState {
     Open,
     Finalized,
@@ -1430,7 +1457,7 @@ enum ReaderState {
     Conflict,
 }
 
-async fn revoked_continuation(state: ReaderState) {
+async fn revoked_continuation(state: ReaderState, removal: Removal) {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [admin, c, d, e] = [83, 84, 85, 86].map(key);
@@ -1456,11 +1483,26 @@ async fn revoked_continuation(state: ReaderState) {
         TipStatement::Seal(winner),
         bookmark(&lineage, Some(root), target),
     ];
-    let revoked = crate::tests::revoking(
+    let identity = credentials.principal().unwrap();
+    let revoked = crate::tests::signed_removal(
         lineage.publisher(),
-        lineage.domain.app,
-        &[credentials.principal().unwrap()],
-        &[],
+        rocky_credentials::Revocation {
+            app: lineage.domain.app,
+            issuer: lineage.publisher().public_key(),
+            time: crate::tests::now().unwrap(),
+            nodes: Default::default(),
+            identities: [identity].into(),
+            capabilities: Default::default(),
+            cut: match removal {
+                Removal::CutBeforeTheRace => vec![rocky_credentials::Cut {
+                    identity,
+                    lane: admin.public_key(),
+                    statements: Vec::new(),
+                }],
+                Removal::AfterTheHistory | Removal::BeforeTheHistory => Vec::new(),
+            },
+            mode: rocky_credentials::RevocationMode::Lost,
+        },
     );
     if !matches!(state, ReaderState::Open) {
         for reader in [&early, &late] {
@@ -1525,6 +1567,9 @@ async fn revoked_continuation(state: ReaderState) {
             reader.finalize_path(lineage.domain).await.unwrap();
         }
         let newcomer = open_at_the_sealed_schema(&lineage, &dir, "newcomer", &key(88)).await;
+        if removal != Removal::AfterTheHistory {
+            newcomer.learn_revocations(&revoked).await.unwrap();
+        }
         crate::tests::exchange_graphs(&early, &newcomer, lineage.domain).await;
         newcomer.learn_revocations(&revoked).await.unwrap();
         newcomer.receive(frame.clone()).await.unwrap();

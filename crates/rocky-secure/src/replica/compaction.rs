@@ -10,7 +10,7 @@ mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
 mod cuts;
-pub(super) use closed_cut::{author_mark, names_its_transaction};
+pub(super) use closed_cut::{author_mark, names, names_its_transaction, waits_for_a_later_seal};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;

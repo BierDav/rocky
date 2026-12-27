@@ -1,3 +1,4 @@
+use super::compaction::waits_for_a_later_seal;
 use super::*;
 use rocky_credentials::{AuthorMark, SignedSeal};
 
@@ -72,10 +73,7 @@ impl<A: RowApplication> Inner<A> {
                     path.insert(Self::sealed_frame_path(graph, tip, seal)?)
                 }
             };
-            if path.passes_its_source()
-                && !path.admits(head.author, head.sequence)?
-                && !abandoned(head)
-            {
+            if waits_for_a_later_seal(path, head)? && !abandoned(head) {
                 naming.insert(checkpoint::hash_of(hash)?);
             }
         }

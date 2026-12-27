@@ -1003,7 +1003,7 @@ impl CoveredLine {
         let seal = SignedSeal::sign(
             SealStatement {
                 format: SEAL_FORMAT,
-                scope: self.graph.scope(),
+                scope: self.graph.scope,
                 tip,
                 advances,
                 abandoned,
@@ -1044,7 +1044,7 @@ impl CoveredLine {
                 let walked = |sequence| {
                     first_seal_by_walking(&self.graph, seals.1, seals.0, (author, sequence))
                 };
-                for sequence in 0..=2 * self.tips.len() as u64 {
+                for sequence in 0..=5 * self.tips.len() as u64 {
                     let decision = self
                         .graph
                         .first_seal_decision(seals, author, sequence)
@@ -1056,9 +1056,7 @@ impl CoveredLine {
                     );
                     if let Some(decision) = decision {
                         assert!(decision.through >= sequence);
-                        for same in sequence..=decision.through {
-                            assert_eq!(walked(same), Some(decision.kept));
-                        }
+                        assert_eq!(walked(decision.through), Some(decision.kept));
                     }
                 }
             }
@@ -1093,6 +1091,16 @@ fn the_first_covering_seal_is_the_one_a_walk_finds_also_after_a_lost_race() {
             )
             .is_err(),
         "a tip of the losing side has no place on the winning path"
+    );
+    assert!(
+        line.graph
+            .first_seal_decision(
+                (rival, line.tips[3]),
+                rocky_core::WriterId::from_bytes([1; 32]),
+                1
+            )
+            .is_err(),
+        "a path does not lead backwards"
     );
     line.extend(6);
     line.check(17);

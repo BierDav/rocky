@@ -203,10 +203,22 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 enrolled(root.path(), &race.hub, "nearby", Some((source, writer()))).await?;
             listing::joined(&nearby, source).await?;
             pass(&nearby).await?;
+            listing::promote(source, &race.root_key, &nearby).await?;
             add(source, 2).await?;
             source.seal_followed(domain).await?;
             pass(&nearby).await?;
-            started_import::compact_and_prune(&nearby, items).await?;
+            nearby
+                .replica
+                .set_retention_policy(items, started_import::NOTHING_REQUIRES_FRAMES)
+                .await?;
+            nearby.replica.compact(domain, 0).await?;
+            let unlisted = nearby
+                .replica
+                .checkpoint_status(items)
+                .await?
+                .checkpoint
+                .ok_or("the nearby base")?
+                .id()?;
             race.hub.set_down("owner-a", "owner-b", false);
             let key = contact(device, &nearby).await?;
             device
@@ -215,13 +227,20 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                     Ok(())
                 })
                 .await?;
-            for _ in 0..2 {
-                pass(device).await?;
-            }
+            let first = pass(device).await?;
+            assert!(
+                !nearby
+                    .replica
+                    .tip_graph(domain)
+                    .await?
+                    .checkpoints().iter().any(|record| record.statement.checkpoint == unlisted),
+                "the nearby base stays unlisted"
+            );
+            pass(device).await?;
             assert_eq!(
                 device.replica.seal_rebootstraps(domain).await?,
                 Vec::new(),
-                "{:?}",
+                "{:?}: {first}",
                 device.replica.blockers().await?
             );
             add(device, 3).await?;

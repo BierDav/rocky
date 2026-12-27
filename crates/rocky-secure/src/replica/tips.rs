@@ -642,16 +642,18 @@ impl<A: RowApplication> Inner<A> {
         let domain = seal.statement.scope;
         let graph = self.graph_for(domain)?;
         let path = self.followed_path(domain)?;
-        if let Some(&(from, _)) = path.continuations.get(&source)
-            && let Some(&(to, start)) = path.continuations.get(&seal.statement.tip)
-            && (start..=to).contains(&from)
+        if let Some(&(from, source_start)) = path.continuations.get(&source)
+            && let Some(&(to, target_start)) = path.continuations.get(&seal.statement.tip)
+            && source_start == target_start
             && path.ids.get(to) == Some(&seal.id().map_err(credential)?)
             && graph.schema(source).is_ok()
         {
             #[cfg(test)]
             VISITED_TIPS.with(|tips| tips.set(tips.get() + 1));
+            if from > to {
+                return Ok(false);
+            }
             return TargetFramePath {
-                graph,
                 bounds: &[self.resolved_frontier(seal)?],
                 end: PathEnd::Visible,
                 settled: None,

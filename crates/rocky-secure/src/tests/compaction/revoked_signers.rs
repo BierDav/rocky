@@ -626,6 +626,16 @@ async fn a_root_cut_that_overrides_an_unlink_cut_unpins_a_listing_beyond_it() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn an_open_revoked_write_does_not_expand_forgotten_seals_on_idle_checks() {
+    check_later_writer(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_revoked_write_at_an_unfinalized_seal_skips_the_finalized_prefix() {
+    check_later_writer(true).await;
+}
+
+async fn check_later_writer(sealed: bool) {
+    use crate::replica::tips::VISITED_TIPS;
     let mut counts = Vec::new();
     for seals in [4, 16] {
         let lineage = Lineage::pinned(123);
@@ -655,6 +665,15 @@ async fn an_open_revoked_write_does_not_expand_forgotten_seals_on_idle_checks() 
         crate::tests::exchange_graphs(&device, &writer, lineage.domain).await;
         insert(&writer, "new", "open").await;
         sync(&lineage, &writer, &device, &key).await;
+        if sealed {
+            let later = seal(&lineage, &device).await.id().unwrap();
+            assert!(
+                !device
+                    .finalized_through(lineage.domain, later)
+                    .await
+                    .unwrap()
+            );
+        }
         device
             .learn_revocations(&node_revocation(
                 &lineage,
@@ -676,7 +695,14 @@ async fn an_open_revoked_write_does_not_expand_forgotten_seals_on_idle_checks() 
                 .finalized_expansions
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
+        assert!(
+            device
+                .holds_unfinalized_revoked_frames(items)
+                .await
+                .unwrap()
+        );
         let before = counter().await;
+        VISITED_TIPS.with(|tips| tips.set(0));
         for _ in 0..2 {
             assert!(
                 device
@@ -685,9 +711,12 @@ async fn an_open_revoked_write_does_not_expand_forgotten_seals_on_idle_checks() 
                     .unwrap()
             );
         }
-        counts.push(counter().await - before);
+        counts.push((
+            counter().await - before,
+            VISITED_TIPS.with(std::cell::Cell::get),
+        ));
     }
-    assert_eq!(counts, [2, 2]);
+    assert_eq!(counts, [(2, 2), (2, 2)]);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

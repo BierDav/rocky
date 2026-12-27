@@ -257,17 +257,26 @@ impl<A: RowApplication> Inner<A> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut continuations = HashMap::new();
         let mut start = 0;
-        for (index, seal) in seals.iter().enumerate() {
+        let open = seals
+            .last()
+            .is_none_or(|last| last.statement.tip != tip)
+            .then_some(tip);
+        for (index, current) in seals
+            .iter()
+            .map(|seal| seal.statement.tip)
+            .chain(open)
+            .enumerate()
+        {
             if index > 0 {
                 let prior = &seals[index - 1].statement;
-                if seal.statement.tip != TipId(ids[index - 1])
+                if current != TipId(ids[index - 1])
                     || !matches!(prior.action,rocky_credentials::SealAction::Continue { schema }
                         if graph.schema_any(prior.tip).ok() == Some(schema))
                 {
                     start = index;
                 }
             }
-            continuations.insert(seal.statement.tip, (index, start));
+            continuations.insert(current, (index, start));
         }
         let path = super::tips::FollowedPath {
             seals: seals.into(),

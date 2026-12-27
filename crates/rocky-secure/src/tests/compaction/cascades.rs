@@ -384,6 +384,37 @@ async fn children_return_when_a_frame_that_waited_through_an_import_arrives() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_audit_tells_rows_waiting_to_be_derived_again_from_a_divergence() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let (a, b, key, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    let waiting = b.audit(lineage.scope("tags")).await;
+    assert!(
+        matches!(&waiting, Err(Error::Blocked(blockers)) if blockers.iter().all(|blocker| matches!(
+            blocker.kind,
+            rocky_core::BlockerKind::Rederiving { .. }
+        ))),
+        "{waiting:?}"
+    );
+    sync_scope(&lineage, &a, &b, &key, lineage.scope("items")).await;
+    b.settle().await.unwrap();
+    assert_eq!(tags(&b).await, expected);
+    b.audit(lineage.scope("tags")).await.unwrap();
+    b.inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute("DELETE FROM tags WHERE key='old'", ())
+        .await
+        .unwrap();
+    let diverged = b.audit(lineage.scope("tags")).await;
+    assert!(
+        matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
+        "{diverged:?}"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn no_seal_finalizes_while_rows_wait_to_be_derived_again() {
     let lineage = linked();
     let dir = Scratch::new().await;

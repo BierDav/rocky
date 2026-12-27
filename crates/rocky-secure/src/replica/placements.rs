@@ -239,6 +239,7 @@ impl<A: RowApplication> Inner<A> {
                 .then_with(|| a.1.cmp(&b.1))
         });
         let mut bytes = 0usize;
+        let mut paths = tips::SealPaths::sealed(&seal);
         for (decoded, header, source) in candidates {
             let e = &decoded.extensions;
             if staged.contains(&decoded.hash()) {
@@ -260,7 +261,8 @@ impl<A: RowApplication> Inner<A> {
                 let Some(chain) = self.find_chain(e.chain).await? else {
                     continue;
                 };
-                if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+                if !paths
+                    .path::<A>(self.graph_for(domain)?, e.tip)?
                     .admits(request.author, e.author_sequence)?
                 {
                     continue;
@@ -346,6 +348,7 @@ impl<A: RowApplication> Inner<A> {
         let custody = self.custody_scopes(time)?;
         let mut verified = Vec::new();
         let mut offered = Vec::new();
+        let mut paths = tips::SealPaths::sealed(&seal);
         for Placement(bytes) in placements {
             let header = crate::wire::verified_header(&bytes)?;
             let e = &header.extensions;
@@ -358,7 +361,8 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Err(denied("placement outside its request"));
             }
-            if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+            if !paths
+                .path::<A>(self.graph_for(domain)?, e.tip)?
                 .admits(request.author, e.author_sequence)?
             {
                 return Err(denied("placement not inside the seal's state"));

@@ -625,6 +625,7 @@ impl<A: RowApplication> Inner<A> {
             .into_iter()
             .collect()
     }
+    #[cfg(test)]
     pub(super) fn sealed_frame_path(
         graph: &TipGraph,
         source: TipId,
@@ -2407,6 +2408,7 @@ pub(super) struct SealPaths {
     closed: bool,
     settled: HashMap<TipId, Option<Vec<SealFrontier>>>,
     cursor: TipId,
+    seal: Option<SignedSeal>,
     positions: HashMap<TipId, usize>,
     bounds: Vec<SealFrontier>,
     end: Option<PathEnd>,
@@ -2420,6 +2422,7 @@ impl SealPaths {
             closed: false,
             settled: HashMap::new(),
             cursor: target,
+            seal: None,
             positions: HashMap::new(),
             bounds: Vec::new(),
             end: None,
@@ -2443,15 +2446,12 @@ impl SealPaths {
         Ok(paths)
     }
 
-    pub(super) fn sealed(graph: &TipGraph, seal: &SignedSeal) -> Result<Self, Error> {
-        let mut paths = Self::new(seal.statement.tip);
-        paths
-            .bounds
-            .push(graph.seal_frontier(seal).map_err(credential)?);
-        paths.canonical = true;
-        paths.closed = true;
-        paths.positions.insert(paths.cursor, 1);
-        Ok(paths)
+    pub(super) fn sealed(seal: &SignedSeal) -> Self {
+        Self {
+            seal: Some(seal.clone()),
+            canonical: true,
+            ..Self::new(seal.statement.tip)
+        }
     }
 
     pub(super) fn admits<A: RowApplication>(
@@ -2470,9 +2470,12 @@ impl SealPaths {
         source: TipId,
     ) -> Result<TargetFramePath<'p>, Error> {
         if self.positions.is_empty() {
-            let closing = Inner::<A>::closing_seal(graph, self.cursor)?;
-            self.bounds = Inner::<A>::bound_of(graph, closing)?;
+            let closing = match &self.seal {
+                Some(seal) => Some(seal),
+                None => Inner::<A>::closing_seal(graph, self.cursor)?,
+            };
             self.closed = closing.is_some();
+            self.bounds = Inner::<A>::bound_of(graph, closing)?;
             self.positions.insert(self.cursor, self.bounds.len());
         }
         let anchor = graph.late_anchor(source).map_err(credential)?;
@@ -2590,13 +2593,19 @@ impl FramePath {
             .is_some_and(|reach| sequence <= reach)
     }
     pub(super) fn reaches_source(&self) -> bool {
-        self.walk.end == PathEnd::Visible
+        self.view().reaches_source()
     }
     pub(super) fn passes_its_source(&self) -> bool {
-        self.walk.end != PathEnd::Hidden || self.settled.is_some()
+        self.view().passes_its_source()
     }
 }
 impl TargetFramePath<'_> {
+    pub(super) fn reaches_source(&self) -> bool {
+        self.end == PathEnd::Visible
+    }
+    pub(super) fn passes_its_source(&self) -> bool {
+        self.end != PathEnd::Hidden || self.settled.is_some()
+    }
     pub(super) fn admits(&self, author: WriterId, sequence: u64) -> Result<bool, Error> {
         Ok(self
             .admitted_through(author, (sequence, sequence))?

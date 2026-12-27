@@ -33,7 +33,8 @@ impl<A: RowApplication> Inner<A> {
         if !self.tables.contains(&scope.table) {
             return Ok(ledger);
         }
-        let mut paths = HashMap::new();
+        let mut paths = tips::SealPaths::new(target);
+        let mut workspace = tips::SealPaths::new(self.workspace.tip);
         let mut signers = HashMap::new();
         let records = collect_rows(self.conn.query(
             "SELECT b.author,b.signer,MAX(b.sequence),p.tip,p.author,MAX(p.sequence) FROM secure_birth_positions b JOIN secure_applied a ON a.position=b.position JOIN secure_operations o ON o.hash=a.hash JOIN secure_position_sources p ON p.hash=a.hash AND p.kind=0 WHERE b.scope=? AND b.position>? AND b.position<=? AND o.status='applied' GROUP BY b.author,b.signer,p.tip,p.author,p.sequence",
@@ -53,12 +54,7 @@ impl<A: RowApplication> Inner<A> {
             };
             if let Some(graph) = self.graphs.get(&scope.domain) {
                 let source = TipId(checkpoint::row_of(tip)?);
-                let path = match paths.entry(source) {
-                    std::collections::hash_map::Entry::Occupied(path) => path.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(Self::frame_path(graph, source, target)?)
-                    }
-                };
+                let path = paths.path::<A>(graph, source)?;
                 if !path.admits(
                     stored_writer(frame_author)?,
                     u64::try_from(*frame_sequence)
@@ -90,10 +86,10 @@ impl<A: RowApplication> Inner<A> {
             let operation = frame.operation_ref()?;
             let e = &operation.header.extensions;
             let visible = match self.graphs.get(&scope.domain) {
-                Some(graph) => self.visible_frame(graph, e.tip, e.author(&operation.header.public_key).ok_or_else(|| Error::Corrupt("held frame author".into()))?, e.author_sequence, target)?,
+                Some(graph) => paths.admits::<A>(graph, e.tip, e.author(&operation.header.public_key).ok_or_else(|| Error::Corrupt("held frame author".into()))?, e.author_sequence)?,
                 None => true,
             };
-            if !self.replay_eligible("held", operation, false)? || !visible { continue; }
+            if !self.replay_eligible_on("held", operation, false, (e.scope.domain == scope.domain).then_some(if target == self.workspace.tip { &mut paths } else { &mut workspace }))? || !visible { continue; }
             ledger.merge(checkpoint::IdentityMark {
                 author: stored_writer(author)?,
                 signer: checkpoint::key_of(signer)?,

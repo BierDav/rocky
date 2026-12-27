@@ -137,15 +137,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 impl<A: RowApplication> Inner<A> {
-    pub(super) fn replay_eligible(
-        &self,
-        status: &str,
-        operation: &p2panda_core::Operation<Extensions>,
-        workspace: bool,
-    ) -> Result<bool, Error> {
-        self.replay_eligible_on(status, operation, workspace, None)
-    }
-    fn replay_eligible_on(
+    pub(super) fn replay_eligible_on(
         &self,
         status: &str,
         operation: &p2panda_core::Operation<Extensions>,

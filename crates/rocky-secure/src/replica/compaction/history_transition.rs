@@ -212,8 +212,8 @@ impl<A: RowApplication> Inner<A> {
             },
             records.len() as u64,
         );
-        let mut coverage =
-            left_out::SealCoverage::new(self.graph_for(work.seal.statement.scope)?, &work.seal);
+        let graph = self.graph_for(work.seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(&work.seal);
         for record in &records {
             let [
                 SqlValue::Integer(position),
@@ -254,7 +254,8 @@ impl<A: RowApplication> Inner<A> {
                     work.sole.update(hash);
                 }
             } else if let Some(author) = decoded.extensions.author(&decoded.public_key)
-                && coverage.covers::<A>(
+                && paths.admits::<A>(
+                    graph,
                     decoded.extensions.tip,
                     author,
                     decoded.extensions.author_sequence,

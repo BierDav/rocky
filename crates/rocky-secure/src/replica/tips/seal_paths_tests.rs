@@ -56,22 +56,42 @@ fn shared_seal_paths_match_single_walks_across_openings_closures_and_losing_sour
         graph.push_seal(seal(tip, 10, SealAction::Close));
         tips.push(tip);
     }
-    for &target in &tips {
+    let mut previous = lost;
+    for sequence in 11..=23 {
+        let continued = seal(previous, sequence, SealAction::Continue { schema });
+        previous = continued.successor().unwrap().unwrap();
+        graph.push_seal(continued);
+        tips.push(previous);
+    }
+    for removed in [None, Some(lost), Some(won), Some(tips[4]), None] {
+        graph.revoked_mut().clear();
+        graph.revoked_mut().extend(removed.map(|tip| tip.0));
+        check_walks(&graph, &tips);
+    }
+}
+
+fn check_walks(graph: &TipGraph, tips: &[TipId]) {
+    for &target in tips {
         let mut paths = SealPaths::new(target);
-        for &source in tips.iter().rev().chain(&tips) {
-            let single = Inner::<Employees>::frame_path(&graph, source, target).unwrap();
-            let shared = paths.path::<Employees>(&graph, source).unwrap();
-            assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
-            assert!(single.walk.end == shared.end);
+        let mut indexed = SealPaths::indexed::<Employees>(graph, target).unwrap();
+        for &source in tips.iter().rev().chain(tips) {
+            let single = Inner::<Employees>::frame_path(graph, source, target).unwrap();
+            for resolver in [&mut paths, &mut indexed] {
+                let shared = resolver.path::<Employees>(graph, source).unwrap();
+                assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
+                assert!(single.walk.end == shared.end);
+                assert_eq!(single.settled.as_deref(), shared.settled);
+            }
         }
     }
     for seal in graph.seals() {
-        let mut paths = SealPaths::sealed(&graph, seal).unwrap();
+        let mut paths = SealPaths::sealed(seal);
         for &source in tips.iter().chain(tips.iter().rev()) {
-            let single = Inner::<Employees>::sealed_frame_path(&graph, source, seal).unwrap();
-            let shared = paths.path::<Employees>(&graph, source).unwrap();
+            let single = Inner::<Employees>::sealed_frame_path(graph, source, seal).unwrap();
+            let shared = paths.path::<Employees>(graph, source).unwrap();
             assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
             assert!(single.walk.end == shared.end);
+            assert_eq!(single.settled.as_deref(), shared.settled);
         }
     }
 }

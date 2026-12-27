@@ -1,5 +1,5 @@
 use super::*;
-use crate::replica::tips::FramePath;
+use crate::replica::tips::TargetFramePath;
 use rocky_credentials::AuthorMark;
 
 impl<A: RowApplication> Inner<A> {
@@ -58,6 +58,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<Vec<u8>>, Error> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
         let graph = self.graph_for(seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let mut held = BTreeSet::new();
         let mut moved = self.left_out_by_statement(seal, depth, changes).await?;
         for change in changes.iter().filter(|change| change.replayed) {
@@ -86,9 +87,9 @@ impl<A: RowApplication> Inner<A> {
                         .checked_add(members - 1 - member)
                         .and_then(|last| u64::try_from(last).ok())
                         .ok_or_else(corrupt)?;
-                    let covers_every_member =
-                        Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
-                            .admits(stored_writer(author)?, last_member)?;
+                    let covers_every_member = paths
+                        .path::<A>(graph, TipId(checkpoint::row_of(tip)?))?
+                        .admits(stored_writer(author)?, last_member)?;
                     held.insert(txn.clone());
                     let left_open =
                         skipped && self.left_open_elsewhere(txn, depth, changes).await?;
@@ -176,6 +177,7 @@ impl<A: RowApplication> Inner<A> {
         seal: &SignedSeal,
     ) -> Result<HashMap<Hash, SuffixFrame>, Error> {
         let graph = self.graph_for(seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let scope = self.scope_of_id(id).await?;
         let mut outside = Vec::new();
@@ -190,15 +192,9 @@ impl<A: RowApplication> Inner<A> {
             outside.push(decode(header)?);
         }
         let mut left_out = HashMap::new();
-        let mut paths = BTreeMap::new();
         for header in outside {
             let written = author_mark(&header)?;
-            let path = match paths.entry(header.extensions.tip) {
-                std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
-                std::collections::btree_map::Entry::Vacant(path) => {
-                    path.insert(Self::sealed_frame_path(graph, header.extensions.tip, seal)?)
-                }
-            };
+            let path = paths.path::<A>(graph, header.extensions.tip)?;
             if path.passes_its_source() && !path.admits(written.author, written.sequence)? {
                 let standing = Standing::left_out(written, &abandoned);
                 left_out.insert(header.hash(), SuffixFrame::alone(standing));
@@ -214,6 +210,7 @@ impl<A: RowApplication> Inner<A> {
         heads: HashMap<Hash, SuffixFrame>,
     ) -> Result<Suffix, Error> {
         let graph = self.graph_for(seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let mut suffix = Suffix {
             order: Vec::new(),
@@ -249,7 +246,7 @@ impl<A: RowApplication> Inner<A> {
                             }
                             _ => None,
                         };
-                        let path = Self::sealed_frame_path(graph, header.extensions.tip, seal)?;
+                        let path = paths.path::<A>(graph, header.extensions.tip)?;
                         Standing::moved_on(author_mark(&header)?, place, &path, &abandoned)?
                     }
                 };
@@ -413,7 +410,7 @@ impl Standing {
     fn moved_on(
         written: AuthorMark,
         place: Option<(i64, i64)>,
-        path: &FramePath,
+        path: &TargetFramePath<'_>,
         abandoned: &[AuthorMark],
     ) -> Result<Self, Error> {
         Ok(
@@ -440,7 +437,7 @@ fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
 pub(in crate::replica) fn names_its_transaction(
     written: AuthorMark,
     place: Option<(i64, i64)>,
-    path: &FramePath,
+    path: &TargetFramePath<'_>,
     abandoned: &[AuthorMark],
 ) -> Result<bool, Error> {
     let later_members = place.map_or(0, |(member, members)| members - 1 - member);

@@ -2039,7 +2039,8 @@ impl<A: RowApplication> Inner<A> {
         };
         let mut starts = Vec::with_capacity(intents.len());
         let mut era = decision.as_ref().map(|prior| prior.era);
-        for (frame, ..) in intents {
+        for (frame, intent, ..) in intents {
+            self.note_left_out_heads(frame, &intent.base).await?;
             let header = &frame.operation_ref()?.header;
             let scope = header.extensions.scope;
             let era = match era {

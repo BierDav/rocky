@@ -1,4 +1,5 @@
 use super::abandoned_writes::SeenAuthors;
+use super::tips::SealPaths;
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -134,7 +135,12 @@ impl<A: RowApplication> Inner<A> {
         let headers = self
             .domain_headers_from(scope, self.engine_matches())
             .await?;
-        self.fold_authors(&graph, &mut seen, headers)?;
+        self.fold_authors(
+            &graph,
+            &mut seen,
+            &mut SealPaths::new(self.workspace.tip),
+            headers,
+        )?;
         self.gap_free_cut(&graph, scope, seen, inherited, close)
             .await
     }
@@ -353,13 +359,20 @@ impl<A: RowApplication> Inner<A> {
         &self,
         graph: &TipGraph,
         seen: &mut SeenAuthors,
+        paths: &mut SealPaths,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        let before = HistoryCost::frame_hops();
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.cut_headers += headers.len());
         for header in headers {
             let author = header.author.ok_or_else(|| denied("node author missing"))?;
-            let visible = self.visible_header(graph, &header)?;
+            let visible = paths.admits::<A>(graph, header.tip, author, header.author_sequence)?;
             seen.add(author, &header, visible);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.cut_hops += c.frame_hops - before);
         Ok(())
     }
     fn sealed_baseline(&self, graph: &TipGraph) -> Result<Arc<[AuthorMark]>, Error> {
@@ -505,10 +518,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
             |inner| {
                 let graph = inner.scope_graph(scope)?;
                 let inherited = inner.inherited_marks(&graph)?;
-                Ok((SeenAuthors::after(&inherited), inherited, graph))
+                Ok((
+                    SeenAuthors::after(&inherited),
+                    inherited,
+                    graph,
+                    SealPaths::new(inner.workspace.tip),
+                ))
             },
-            async |inner, (seen, _, graph), headers| inner.fold_authors(graph, seen, headers),
-            async |inner, (seen, inherited, graph)| {
+            async |inner, (seen, _, graph, paths), headers| {
+                inner.fold_authors(graph, seen, paths, headers)
+            },
+            async |inner, (seen, inherited, graph, _)| {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }

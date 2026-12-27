@@ -101,22 +101,45 @@ enum AdminHistory {
     Missing,
 }
 
-async fn bootstrap_after_admin_removal(history: AdminHistory) -> Result<(), Failure> {
+async fn bootstrap_after_admin_removal(
+    history: AdminHistory,
+    continuations: u8,
+) -> Result<(), Failure> {
     let open_write = matches!(history, AdminHistory::Open);
     let missing = matches!(history, AdminHistory::Missing);
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let schema = Schema::parse(SCHEMA)?;
+            let schema = if continuations == 0 {
+                Schema::parse(SCHEMA)?
+            } else {
+                let mut definition: Value = serde_json::from_str(SCHEMA)?;
+                let mut tags = definition["tables"][0].clone();
+                tags["name"] = json!("tags");
+                definition["tables"]
+                    .as_array_mut()
+                    .ok_or("table list")?
+                    .push(tags);
+                Schema::parse(&definition.to_string())?
+            };
             let (owner, key) = owned(&root.path().join("owner"), &hub, &schema).await?;
             owner.follow_main().await?;
             let domain = owner.domain().scope;
-            let scope = owner.app_scopes()[0];
+            let scope = owner
+                .domain()
+                .scopes()
+                .find(|(name, _)| *name == "items")
+                .ok_or("items scope")?
+                .1;
             let full = || Some((&owner, crate::Access::Full));
-            let admin = enrolled(&root.path().join("admin"), &hub, "admin", full()).await?;
-            let peer = enrolled(&root.path().join("peer"), &hub, "peer", full()).await?;
-            let device = enrolled(&root.path().join("device"), &hub, "device", full()).await?;
+            let admin =
+                enrolled_schema(&root.path().join("admin"), &hub, "admin", full(), &schema).await?;
+            let peer =
+                enrolled_schema(&root.path().join("peer"), &hub, "peer", full(), &schema).await?;
+            let device =
+                enrolled_schema(&root.path().join("device"), &hub, "device", full(), &schema)
+                    .await?;
             promote(&owner, &key, &admin).await?;
             joined(&admin, &owner).await?;
             let person = admin.me().await?.person;
@@ -124,6 +147,18 @@ async fn bootstrap_after_admin_removal(history: AdminHistory) -> Result<(), Fail
             add(&admin, 1).await?;
             exchange(&admin, (host, &contact)).await?;
             owner.seal_followed(domain).await?;
+            for n in 0..continuations {
+                let sql = owner.sql_session(SqlOptions::default()).await?;
+                sql.run("BEGIN", Vec::new()).await?;
+                sql.run(
+                    "INSERT INTO tags(key,title) VALUES(?,'other')",
+                    vec![SqlValue::Text(n.to_string())],
+                )
+                .await?;
+                sql.commit(commitment("rocky.sdk.mutation.v1", &[n + 10; 32]))
+                    .await?;
+                owner.seal_followed(domain).await?;
+            }
             let seal = owner
                 .replica
                 .compaction_status(domain)
@@ -239,6 +274,14 @@ async fn bootstrap_after_admin_removal(history: AdminHistory) -> Result<(), Fail
                     count(&device, "items").await?,
                     vec![vec![SqlValue::Integer(1)]]
                 );
+                if continuations > 0 {
+                    exchange(&device, (remote, &route)).await?;
+                    assert!(device.bootstrap_intent.exists().await);
+                    assert_eq!(
+                        count(&device, "items").await?,
+                        vec![vec![SqlValue::Integer(1)]]
+                    );
+                }
                 let vault = device.vault.clone();
                 device.detach().await;
                 device.replica.flush().await?;
@@ -291,18 +334,31 @@ async fn bootstrap_after_admin_removal(history: AdminHistory) -> Result<(), Fail
 #[tokio::test]
 async fn a_missing_finalized_write_keeps_the_removal_marker_until_a_worker_offers_its_base()
 -> Result<(), Failure> {
-    bootstrap_after_admin_removal(AdminHistory::Missing).await
+    bootstrap_after_admin_removal(AdminHistory::Missing, 0).await
 }
 
 #[tokio::test]
 async fn a_removed_admins_finalized_writes_do_not_keep_an_offerless_bootstrap_open()
 -> Result<(), Failure> {
-    bootstrap_after_admin_removal(AdminHistory::Finalized).await
+    bootstrap_after_admin_removal(AdminHistory::Finalized, 0).await
 }
 
 #[tokio::test]
 async fn a_removed_admins_open_write_keeps_an_offerless_bootstrap_waiting() -> Result<(), Failure> {
-    bootstrap_after_admin_removal(AdminHistory::Open).await
+    bootstrap_after_admin_removal(AdminHistory::Open, 0).await
+}
+
+#[tokio::test]
+async fn removal_after_unrelated_continuations_preserves_the_marker_and_rows() -> Result<(), Failure>
+{
+    for history in [
+        AdminHistory::Finalized,
+        AdminHistory::Open,
+        AdminHistory::Missing,
+    ] {
+        bootstrap_after_admin_removal(history, 6).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

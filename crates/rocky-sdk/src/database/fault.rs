@@ -6,6 +6,8 @@ pub(crate) enum Stage {
     Started,
     InstallationReady,
     LinkSaved,
+    #[cfg(test)]
+    MigrationEndorsed,
     RightsChangeRecorded,
     RightsChangeCommitted,
     RevocationBegun,

@@ -697,6 +697,31 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
     } else {
         a_write.clone()
     };
+    HistoryCost::take();
+    let required = a.required_schemas().await.unwrap();
+    let cost = HistoryCost::take();
+    let losing_tip = loser.operation().unwrap().header.extensions.tip;
+    assert!(!required.iter().any(|(tip, _)| *tip == losing_tip));
+    assert!(required.iter().any(|(tip, _)| *tip == expected));
+    println!(
+        "history-r1 losing headers={} probes={} off_path={}",
+        cost.schema_headers, cost.path_probes, cost.off_path
+    );
+    assert_eq!(cost.off_path, 1);
+    assert_eq!(cost.path_probes, cost.schema_headers);
+    HistoryCost::take();
+    let cut = a
+        .seal_contents(f.public.domain, expected, false)
+        .await
+        .unwrap();
+    let cost = HistoryCost::take();
+    println!(
+        "history-r2 losing headers={} hops={}",
+        cost.cut_headers, cost.cut_hops
+    );
+    assert_eq!(cut.advances.len(), 2);
+    assert_eq!(cost.cut_headers, 3);
+    assert_eq!(cost.cut_hops, 1);
     let third = open(&f, &dir.path().join("third.db"), &PrivateKey::new()).await;
     third.receive(common).await.unwrap();
     third
@@ -2040,4 +2065,98 @@ async fn history_cost_publication_matches_rebuilding_after_an_intervening_commit
         copies.iter().all(|(copies, expected)| copies == expected),
         "{copies:?}"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let scope = f.public.domain;
+    for change in ["insert", "remove", "replace"] {
+        let path = dir.path().join(format!("changed-{change}.db"));
+        let replica = open(&f, &path, &key).await;
+        let genesis = replica.followed_tip().await;
+        let mut moves =
+            ["first", "other", "start"].map(|name| (name, bookmark(&f, name, None, Some(genesis))));
+        moves.sort_by_key(|(_, movement)| movement.id().unwrap());
+        let [
+            (main_name, main_move),
+            (first_name, first),
+            (other_name, other),
+        ] = moves;
+        replica
+            .publish_tip_statements(&[main_move, first.clone()])
+            .await
+            .unwrap();
+        replica.follow_bookmark(scope, main_name).await.unwrap();
+        replica.close().await;
+        let file = ReplicaFile::check(&path).await.unwrap();
+        let inspect = async || {
+            file.installed_tip_schema(scope, f.publisher.public_key(), None)
+                .await
+        };
+        inspect().await.unwrap().unwrap();
+        let writer = crate::sqlite::Connection::open(&path).unwrap();
+        let digest = first.id().unwrap().to_vec();
+        writer
+            .execute(
+                "UPDATE secure_tip_statements SET statement=zeroblob(300000) WHERE digest=?",
+                [digest.clone()],
+            )
+            .await
+            .unwrap();
+        HistoryCost::take();
+        assert!(inspect().await.is_err());
+        assert!(HistoryCost::take().peak_raw < 300000);
+        writer
+            .execute(
+                "UPDATE secure_tip_statements SET statement=? WHERE digest=?",
+                [encode(&first).unwrap(), digest.clone()],
+            )
+            .await
+            .unwrap();
+        inspect().await.unwrap().unwrap();
+        match change {
+            "insert" => writer
+                .execute(
+                    "INSERT INTO secure_tip_statements(digest,statement) VALUES(?,?)",
+                    [other.id().unwrap().to_vec(), encode(&other).unwrap()],
+                )
+                .await
+                .unwrap(),
+            "remove" => writer
+                .execute("DELETE FROM secure_tip_statements WHERE digest=?", [digest])
+                .await
+                .unwrap(),
+            _ => writer
+                .execute(
+                    "UPDATE secure_tip_statements SET statement=? WHERE digest=?",
+                    [encode(&other).unwrap(), digest],
+                )
+                .await
+                .unwrap(),
+        };
+        drop(writer);
+        let opened = EncryptedReplica::open_checked(
+            file,
+            f.app(),
+            f.config(&key, f.full(), &[f.public]),
+            None,
+        )
+        .await;
+        if change == "replace" {
+            assert!(matches!(opened, Err(Error::Corrupt(_))));
+        } else {
+            let opened = opened.unwrap();
+            let graph = opened.tip_graph(scope).await.unwrap();
+            for name in [first_name, other_name] {
+                assert_eq!(
+                    graph.bookmark(name).unwrap(),
+                    (change == "insert").then_some(genesis)
+                );
+            }
+            opened.close().await;
+        }
+    }
 }

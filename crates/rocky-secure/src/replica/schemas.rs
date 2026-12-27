@@ -130,7 +130,7 @@ pub(super) async fn installed_tip_schema_of(
         return Err(Error::Corrupt("installed tip root".into()));
     };
     let root = checkpoint::row_of(root)?;
-    opening.read(conn, MAX_SECURE_FRAME).await?;
+    opening.read(conn, MAX_SECURE_FRAME)?;
     let verified = opening.verify(scope, root, publisher)?;
     let manifest = verified.graph.schema_any(tip).map_err(credential)?;
     let record = schema_record(conn, manifest).await?;
@@ -398,9 +398,9 @@ impl<A: RowApplication> Inner<A> {
         };
         let mut path = vec![target];
         let mut cursor = target;
-        let mut visited = BTreeSet::from([target]);
+        let mut members = HashSet::from([target]);
         while let Some((parent, _)) = Self::tip_parent(graph, cursor)? {
-            if !visited.insert(parent) {
+            if !members.insert(parent) {
                 return Err(denied("cyclic tip path"));
             }
             path.push(parent);
@@ -410,6 +410,7 @@ impl<A: RowApplication> Inner<A> {
             domain: *scope,
             graph: Arc::clone(graph),
             path,
+            members,
             retained: BTreeSet::new(),
             required: BTreeSet::new(),
         }))
@@ -442,11 +443,12 @@ impl<A: RowApplication> Inner<A> {
             domain,
             graph,
             path,
+            members,
             mut retained,
             mut required,
         } = requirements;
         let scopes = self.domain_scopes(domain).await?;
-        if !scopes.is_empty() && path.contains(&self.workspace.tip) {
+        if !scopes.is_empty() && members.contains(&self.workspace.tip) {
             retained.insert(self.workspace.tip);
         }
         let mut genesis_base = scopes.is_empty();
@@ -532,6 +534,7 @@ struct Requirements {
     domain: rocky_core::Scope,
     graph: Arc<TipGraph>,
     path: Vec<TipId>,
+    members: HashSet<TipId>,
     retained: BTreeSet<TipId>,
     required: BTreeSet<(TipId, Commitment)>,
 }
@@ -543,10 +546,19 @@ impl Requirements {
     ) -> Result<(), Error> {
         for header in headers {
             match source {
-                HeaderSource::Retained if self.path.contains(&header.tip) => {
-                    self.retained.insert(header.tip);
+                HeaderSource::Retained => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    HistoryCost::count(|c| {
+                        c.schema_headers += 1;
+                        c.path_probes += 1;
+                    });
+                    if self.members.contains(&header.tip) {
+                        self.retained.insert(header.tip);
+                    } else {
+                        #[cfg(any(test, feature = "test-support"))]
+                        HistoryCost::count(|c| c.off_path += 1);
+                    }
                 }
-                HeaderSource::Retained => {}
                 HeaderSource::HeldFrame => {
                     let schema = self.graph.schema_any(header.tip).map_err(credential)?;
                     self.required.insert((header.tip, schema));
@@ -636,6 +648,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.settle().await
     }
     pub async fn tip_schema(&self, manifest: Commitment) -> Result<Option<Vec<u8>>, Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.schema_reads += 1);
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let records = collect_rows(
             inner

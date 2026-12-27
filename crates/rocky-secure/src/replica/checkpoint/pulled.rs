@@ -5,10 +5,10 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_pulled(slot INTEGER PRIMARY KEY AUTOINCREMENT,scope INTEGER NOT NULL,seal BLOB NOT NULL,signed BLOB NOT NULL,sets BLOB NOT NULL,explicit INTEGER NOT NULL CHECK(explicit IN (0,1)),cursor BLOB,patience INTEGER NOT NULL,UNIQUE(scope,seal),UNIQUE(scope,explicit))",
     "CREATE TABLE IF NOT EXISTS secure_pulled_rows(slot INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB NOT NULL,PRIMARY KEY(slot,row))",
     "CREATE TABLE IF NOT EXISTS secure_pulled_stubs(slot INTEGER NOT NULL,hash BLOB NOT NULL,clock INTEGER NOT NULL,PRIMARY KEY(slot,hash)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS secure_pulled_pages(slot INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,PRIMARY KEY(slot,after)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_pulled_pages(slot INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,cut BLOB,origin BLOB NOT NULL,statement BLOB,PRIMARY KEY(slot,after)) WITHOUT ROWID",
     WANTED_SEALS,
 ];
-const WANTED_SEALS: &str = "CREATE TABLE IF NOT EXISTS secure_wanted_seals(domain BLOB NOT NULL,seal BLOB NOT NULL,automatic INTEGER NOT NULL CHECK(automatic IN (0,1)),PRIMARY KEY(domain,seal))";
+const WANTED_SEALS: &str = "CREATE TABLE IF NOT EXISTS secure_wanted_seals(domain BLOB NOT NULL,seal BLOB NOT NULL,automatic INTEGER NOT NULL CHECK(automatic IN (0,1)),active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)),PRIMARY KEY(domain,seal))";
 const KEPT: [(&str, &str, &str); 3] = [
     (
         "secure_rebootstrap_rows",
@@ -23,7 +23,7 @@ const KEPT: [(&str, &str, &str); 3] = [
     (
         "secure_rebootstrap_pages",
         "secure_pulled_pages",
-        "after,next,signature",
+        "after,next,signature,cut,origin,statement",
     ),
 ];
 fn kept(replayed: bool, saving: bool) -> [(&'static str, &'static str, &'static str); 3] {
@@ -40,15 +40,16 @@ fn kept(replayed: bool, saving: bool) -> [(&'static str, &'static str, &'static 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn want_seal(&self, domain: Scope, seal: Commitment) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        inner
-            .graph_for(domain)?
-            .seal_by_id(seal)
-            .map_err(credential)?;
+        let graph = inner.graph_for(domain)?;
+        graph.seal_by_id(seal).map_err(credential)?;
+        if graph.revoked().contains(&seal) {
+            return Err(denied("a requested seal was revoked"));
+        }
         transaction!(inner, |inner| {
             inner
                 .conn
                 .execute(
-                    "INSERT INTO secure_wanted_seals VALUES(?,?,0) ON CONFLICT(domain,seal) DO UPDATE SET automatic=0",
+                    "INSERT INTO secure_wanted_seals(domain,seal,automatic) VALUES(?,?,0) ON CONFLICT(domain,seal) DO UPDATE SET automatic=0",
                     [encode(&domain)?, seal.to_vec()],
                 )
                 .await?;
@@ -66,27 +67,38 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .collect())
     }
     pub async fn wanted_seals_of_every_domain(&self) -> Result<Vec<(Scope, Commitment)>, Error> {
+        Ok(self
+            .scheduled_seals()
+            .await?
+            .into_iter()
+            .map(|(domain, seal, _)| (domain, seal))
+            .collect())
+    }
+    pub(crate) async fn scheduled_seals(&self) -> Result<Vec<(Scope, Commitment, bool)>, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let mut wanted = Vec::new();
         for record in collect_rows(
             inner
                 .conn
                 .query(
-                    "SELECT domain,seal FROM secure_wanted_seals ORDER BY rowid",
+                    "SELECT domain,seal,automatic FROM secure_wanted_seals ORDER BY active DESC,rowid",
                     (),
                 )
                 .await?,
         )
         .await?
         {
-            let [SqlValue::Blob(domain), SqlValue::Blob(seal)] = record.as_slice() else {
+            let [SqlValue::Blob(domain), SqlValue::Blob(seal), SqlValue::Integer(automatic)] = record.as_slice() else {
                 return Err(Error::Corrupt("wanted seal".into()));
             };
-            wanted.push((decode::<Scope>(domain)?, row_of(seal)?));
+            wanted.push((decode::<Scope>(domain)?, row_of(seal)?,*automatic==0));
         }
         let mut held = Vec::new();
-        for (domain, seal) in &wanted {
-            if inner.graph_for(*domain).is_err() || inner.held_seal(*domain, *seal).await?.is_some()
+        for (domain, seal, _) in &wanted {
+            if inner
+                .graph_for(*domain)
+                .map_or(true, |graph| graph.revoked().contains(seal))
+                || inner.held_seal(*domain, *seal).await?.is_some()
             {
                 held.push((*domain, *seal));
             }
@@ -106,7 +118,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             })?;
             drop(flush_guard(inner, &self.inner).await?);
         }
-        wanted.retain(|wanted| !held.contains(wanted));
+        wanted.retain(|(domain, seal, _)| !held.contains(&(*domain, *seal)));
         Ok(wanted)
     }
     pub async fn seal_pull_scopes(
@@ -114,20 +126,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
         domain: Scope,
         seal: Commitment,
     ) -> Result<Vec<ResourceScope>, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut scopes = Vec::new();
+        let inner = self.inner.lock(Class::Background).await;
         if inner.queued_explicit(domain, seal).await? {
-            return Ok(scopes);
+            return Ok(Vec::new());
         }
-        for (scope, id) in inner.domain_scopes(domain).await? {
-            if !inner.waits_for_direct_import(scope)
-                && inner.base_seal(id).await? != Some(seal)
-                && !inner.has_pulled(id, seal).await?
+        Ok(inner
+            .missing_pull_scopes(domain, seal)
+            .await?
+            .into_iter()
+            .map(|(scope, _)| scope)
+            .collect())
+    }
+    pub(crate) async fn scheduled_pull_scopes(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+    ) -> Result<Vec<(ResourceScope, bool)>, Error> {
+        let inner = self.inner.lock(Class::Background).await;
+        let prior = if inner.queued_explicit(domain, seal).await? {
+            inner.active_explicit(domain).await?
+        } else {
+            None
+        };
+        let mut available = Vec::new();
+        let mut occupied = Vec::new();
+        for (scope, id) in inner.missing_pull_scopes(domain, seal).await? {
+            if let Some(prior) = prior
+                && inner.has_pulled(id, prior).await?
             {
-                scopes.push(scope);
+                occupied.push(scope);
+            } else {
+                available.push((scope, false));
             }
         }
-        Ok(scopes)
+        let wait_for_progress = !available.is_empty();
+        available.extend(occupied.into_iter().map(|scope| (scope, wait_for_progress)));
+        Ok(available)
     }
     pub async fn begin_seal_pull(&self, signed: SignedCheckpoint) -> Result<(), Error> {
         self.prepare_seal_pull(signed, DownloadStart::Restart).await
@@ -162,7 +196,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         transaction!(inner, |inner| {
             let id = inner.scope_id(scope).await?;
-            inner.start_download(id, &signed, true, start).await
+            inner.start_download(id, &signed, true, start).await?;
+            if inner.queued_explicit(scope.domain, seal).await? {
+                inner.conn.execute("UPDATE secure_wanted_seals SET active=(seal=?2) WHERE domain=?1 AND automatic=0 AND (active=1 OR seal=?2)",[encode(&scope.domain)?,seal.to_vec()]).await?;
+            }
+            Ok(())
         })?;
         Ok(())
     }
@@ -217,15 +255,31 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn missing_pull_scopes(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+    ) -> Result<Vec<(ResourceScope, i64)>, Error> {
+        let mut scopes = Vec::new();
+        for (scope, id) in self.domain_scopes(domain).await? {
+            if !self.waits_for_direct_import(scope)
+                && self.base_seal(id).await? != Some(seal)
+                && !self.has_pulled(id, seal).await?
+            {
+                scopes.push((scope, id));
+            }
+        }
+        Ok(scopes)
+    }
     pub(super) async fn active_explicit(&self, domain: Scope) -> Result<Option<Commitment>, Error> {
-        let mut rows = self.conn.query("SELECT seal FROM secure_wanted_seals WHERE domain=? AND automatic=0 ORDER BY rowid LIMIT 1",[encode(&domain)?]).await?;
+        let mut rows = self.conn.query("SELECT seal FROM secure_wanted_seals WHERE domain=? AND automatic=0 ORDER BY active DESC,rowid LIMIT 1",[encode(&domain)?]).await?;
         rows.next()
             .await?
             .map(|row| row_of(&row.get::<Vec<u8>>(0)?))
             .transpose()
     }
     async fn queued_explicit(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
-        let mut rows = self.conn.query("SELECT 1 FROM secure_wanted_seals WHERE domain=?1 AND seal=?2 AND automatic=0 AND rowid<>(SELECT MIN(rowid) FROM secure_wanted_seals WHERE domain=?1 AND automatic=0)",[encode(&domain)?,seal.to_vec()]).await?;
+        let mut rows = self.conn.query("SELECT 1 FROM secure_wanted_seals WHERE domain=?1 AND seal=?2 AND automatic=0 AND rowid<>(SELECT rowid FROM secure_wanted_seals WHERE domain=?1 AND automatic=0 ORDER BY active DESC,rowid LIMIT 1)",[encode(&domain)?,seal.to_vec()]).await?;
         Ok(rows.next().await?.is_some())
     }
     pub(super) async fn keep_pull(
@@ -300,13 +354,19 @@ impl<A: RowApplication> Inner<A> {
         current: &CheckpointStatement,
         next: &CheckpointStatement,
     ) -> Result<bool, Error> {
-        if current.seal == next.seal || current.seal.is_none() || next.seal.is_none() {
+        let (Some(first), Some(second)) = (current.seal, next.seal) else {
+            return Ok(false);
+        };
+        if first == second {
             return Ok(false);
         }
-        Ok(self
-            .active_explicit(current.scope.domain)
+        let mut requests = self.conn.query("SELECT COUNT(*) FROM secure_wanted_seals WHERE domain=? AND automatic=0 AND seal IN (?,?)",[encode(&current.scope.domain)?,first.to_vec(),second.to_vec()]).await?;
+        let count = requests
+            .next()
             .await?
-            .is_some_and(|active| Some(active) == current.seal || Some(active) == next.seal))
+            .ok_or_else(|| Error::Corrupt("request count".into()))?
+            .get::<i64>(0)?;
+        Ok(count == 1)
     }
     pub(super) async fn resume_pull(
         &self,
@@ -334,8 +394,7 @@ impl<A: RowApplication> Inner<A> {
         if !signed.statement.same_content(&known.signed.statement) {
             return Ok(false);
         }
-        self.restore_pull(id, slot, signed, known.signed.id()? == signed.id()?)
-            .await?;
+        self.restore_pull(id, slot, signed).await?;
         self.drop_pulled(slot).await?;
         Ok(true)
     }
@@ -344,12 +403,8 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         slot: i64,
         signed: &SignedCheckpoint,
-        keep_signatures: bool,
     ) -> Result<(), Error> {
         for (staged, kept, fields) in kept(self.replayed_scope(signed.statement.scope), false) {
-            if !keep_signatures && kept == "secure_pulled_pages" {
-                continue;
-            }
             self.conn
                 .execute(
                     format!("INSERT INTO {staged} SELECT ?,{fields} FROM {kept} WHERE slot=?"),
@@ -389,7 +444,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?,1)",
+                "INSERT OR IGNORE INTO secure_wanted_seals(domain,seal,automatic) VALUES(?,?,1)",
                 [domain, seal.to_vec()],
             )
             .await?;
@@ -628,7 +683,7 @@ impl<A: RowApplication> Inner<A> {
             self.keep_pull(id, &staging, staging.cursor).await?;
         }
         self.clear_staging(id).await?;
-        self.restore_pull(id, slot, &signed, true).await?;
+        self.restore_pull(id, slot, &signed).await?;
         let installed = self
             .switch_to_staged(scope, id, &signed, &sets, false, time)
             .await?;

@@ -70,6 +70,7 @@ impl<A: RowApplication> Inner<A> {
         let blob = encode(&scope)?;
         let runs = collect_rows(self.conn.query("SELECT tip,domain_author,min(start+delta),max(end+delta) FROM secure_log_ranges WHERE scope=? AND applied=1 GROUP BY tip,domain_author", [blob.clone()]).await?).await?;
         let mut excluded = BTreeMap::new();
+        let mut paths = None;
         for run in runs {
             let [
                 SqlValue::Blob(tip),
@@ -81,7 +82,11 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("seal position run".into()));
             };
             let source = TipId(checkpoint::row_of(tip)?);
-            let path = Self::sealed_frame_path(graph, source, seal)?;
+            let paths = match &mut paths {
+                Some(known) => known,
+                None => paths.insert(tips::SealPaths::sealed(graph, seal)?),
+            };
+            let path = paths.path::<A>(graph, source)?;
             let writer = stored_writer(author)?;
             if *start < 0 || end < start {
                 return Err(Error::Corrupt("seal position run bounds".into()));

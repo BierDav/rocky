@@ -64,7 +64,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let graph = inner.graph_for(scope.domain)?;
         let seal = graph.seal_by_id(seal).map_err(credential)?;
         for (tip, author, sequence) in revoked {
-            if !Inner::<A>::covers_exact(graph, tip, author, sequence, seal)? {
+            if !inner.covers_on_followed_path(tip, author, sequence, seal)? {
                 return Ok(true);
             }
         }

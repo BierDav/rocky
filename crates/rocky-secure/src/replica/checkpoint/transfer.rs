@@ -3,7 +3,7 @@ use crate::replica::identity::receipts::semantic_refusal;
 
 mod exports;
 pub(in crate::replica) use exports::ExportLeases;
-use exports::{ExportRequest, ExportRow, PageCut};
+use exports::{ExportRequest, ExportRow};
 
 const UNJOURNALED_BIRTH: &str = "an applied birth has no admission evidence";
 
@@ -24,6 +24,7 @@ pub struct CheckpointPage {
     pub rows: EncryptedPackage,
     #[serde(with = "rocky_core::byte_arrays::one")]
     pub next: Option<Commitment>,
+    pub(crate) source: Option<Box<SignedCheckpoint>>,
 }
 mod sealed {
     use super::*;
@@ -130,22 +131,47 @@ struct OpenedPage {
     headers: Vec<Arc<crypto::CreationHeader>>,
     authors: stamp_authors::Authors,
     next: Option<Commitment>,
-    signature: Option<Signature>,
+    signature: PageSignature,
 }
 struct ExportSource {
     authority: u64,
     epoch: u64,
     live: Option<(Arc<crate::sqlite::RowWrites>, u64)>,
 }
-fn page_cut(next: &SqlValue, signature: &[u8]) -> Result<PageCut, Error> {
-    let next = match next {
-        SqlValue::Blob(next) => Some(row_of(next)?),
-        SqlValue::Null => None,
-        _ => return Err(Error::Corrupt("checkpoint page record".into())),
-    };
-    let signature = Signature::try_from(signature)
-        .map_err(|_| Error::Corrupt("checkpoint page signature".into()))?;
-    Ok((next, signature))
+#[derive(Clone, Copy)]
+struct PageCut {
+    after: Option<Commitment>,
+    next: Option<Commitment>,
+    origin: Commitment,
+    signature: Signature,
+}
+
+impl PageCut {
+    fn stored(
+        after: &SqlValue,
+        next: &SqlValue,
+        origin: &[u8],
+        signature: &[u8],
+    ) -> Result<Self, Error> {
+        let cursor = |value: &SqlValue| match value {
+            SqlValue::Blob(row) => Ok(Some(row_of(row)?)),
+            SqlValue::Null => Ok(None),
+            _ => Err(Error::Corrupt("checkpoint page cursor".into())),
+        };
+        Ok(Self {
+            after: cursor(after)?,
+            next: cursor(next)?,
+            origin: row_of(origin)?,
+            signature: Signature::try_from(signature)
+                .map_err(|_| Error::Corrupt("checkpoint page signature".into()))?,
+        })
+    }
+}
+#[derive(Clone)]
+struct PageSignature {
+    cut: Option<Commitment>,
+    signature: Signature,
+    source: Option<Box<SignedCheckpoint>>,
 }
 enum PageMetadata<'a> {
     Header(&'a Arc<crypto::CreationHeader>),
@@ -155,25 +181,29 @@ enum PageMetadata<'a> {
 struct PageStep {
     rows: Vec<(Commitment, PageRow, Materialized)>,
     next: Option<Commitment>,
-    signature: Option<Signature>,
+    signature: PageSignature,
     delta: Sets,
 }
 fn resumed_signature(
     cut: Option<Commitment>,
     after: Option<Commitment>,
     signature: Signature,
+    source: Option<Box<SignedCheckpoint>>,
     rows: impl Iterator<Item = Commitment>,
-) -> Result<Option<Signature>, Error> {
-    if cut == after {
-        return Ok(Some(signature));
+) -> Result<PageSignature, Error> {
+    if cut != after {
+        let mut rows = rows.skip_while(|row| Some(*row) < after);
+        if cut > after || rows.next() != after || rows.next().is_none() {
+            return Err(denied(
+                "checkpoint page does not cross the requested cursor",
+            ));
+        }
     }
-    let mut rows = rows.skip_while(|row| Some(*row) < after);
-    if cut > after || rows.next() != after || rows.next().is_none() {
-        return Err(denied(
-            "checkpoint page does not cross the requested cursor",
-        ));
-    }
-    Ok(None)
+    Ok(PageSignature {
+        cut,
+        signature,
+        source,
+    })
 }
 fn open_page(
     page: CheckpointPage,
@@ -184,7 +214,7 @@ fn open_page(
     known_headers: BTreeMap<Commitment, Vec<u8>>,
     crypto: &crypto::Cache,
 ) -> Result<OpenedPage, Error> {
-    if plain.checkpoint != page.checkpoint
+    if plain.checkpoint != signed.id()?
         || plain.next != page.next
         || plain.rows.is_empty() && plain.next.is_some()
         || plain.rows.len() > PAGE_ROWS
@@ -352,6 +382,7 @@ fn open_page(
         plain.after,
         cursor,
         plain.signature,
+        page.source,
         rows.iter().map(|(row, ..)| *row),
     )?;
     rows.retain(|(row, ..)| Some(*row) > cursor);
@@ -405,7 +436,7 @@ fn expect_page(staging: &Staging, page: &CheckpointPage) -> Result<(), Error> {
 struct ReplayedPage {
     after: Option<Commitment>,
     next: Option<Commitment>,
-    signature: Option<Signature>,
+    signature: PageSignature,
     rows: Vec<(Commitment, Vec<u8>)>,
 }
 
@@ -413,6 +444,7 @@ fn open_replayed_page(
     page: &CheckpointPage,
     key: &[u8; 32],
     staging: &Staging,
+    signed: &SignedCheckpoint,
 ) -> Result<ReplayedPage, Error> {
     let plain: PagePlain = decode(&page.rows.open(key)?)?;
     let mut rows = plain
@@ -420,7 +452,7 @@ fn open_replayed_page(
         .iter()
         .map(|row| Ok((row_of(&row.row)?, row.fields.clone())))
         .collect::<Result<Vec<_>, Error>>()?;
-    if plain.checkpoint != page.checkpoint
+    if plain.checkpoint != signed.id()?
         || plain.next != page.next
         || rows.len() > PAGE_ROWS
         || plain.next.is_some() && plain.next != rows.last().map(|(row, _)| *row)
@@ -434,8 +466,7 @@ fn open_replayed_page(
     {
         return Err(denied("checkpoint page binding mismatch"));
     }
-    if !staging
-        .signed
+    if !signed
         .signer()
         .verify(&page_signing_bytes(&plain)?, &plain.signature)
     {
@@ -452,6 +483,7 @@ fn open_replayed_page(
         plain.after,
         staging.cursor,
         plain.signature,
+        page.source.clone(),
         rows.iter().map(|(row, _)| *row),
     )?;
     rows.retain(|(row, _)| Some(*row) > staging.cursor);
@@ -613,6 +645,27 @@ impl<A: RowApplication> Inner<A> {
             return Ok(true);
         }
         Ok(self.bootstrap_intent.contains(&scope) && !self.holds_scope(scope).await?)
+    }
+    fn page_statement<'a>(
+        &self,
+        signed: &'a SignedCheckpoint,
+        page: &'a CheckpointPage,
+    ) -> Result<&'a SignedCheckpoint, Error> {
+        let Some(source) = page.source.as_deref() else {
+            return Ok(signed);
+        };
+        self.check_page_source(signed, source)?;
+        Ok(source)
+    }
+    fn check_page_source(
+        &self,
+        signed: &SignedCheckpoint,
+        source: &SignedCheckpoint,
+    ) -> Result<(), Error> {
+        if !signed.statement.same_content(&source.statement) {
+            return Err(denied("checkpoint page belongs to different content"));
+        }
+        source.verify_authority(self, now()?)
     }
     async fn expected_page(&self, page: &CheckpointPage) -> Result<([u8; 32], Staging), Error> {
         let scope = page.scope;
@@ -825,7 +878,7 @@ impl<A: RowApplication> Inner<A> {
             row.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec()))
         };
         if finished {
-            self.store_page_signature(id, after, page.next, page.signature)
+            self.store_page_signature(id, after, page.next, &page.signature, &staging.signed)
                 .await?;
         }
         self.conn
@@ -975,56 +1028,47 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         after: Option<Commitment>,
         next: Option<Commitment>,
-        signature: Option<Signature>,
+        page: &PageSignature,
+        signed: &SignedCheckpoint,
     ) -> Result<(), Error> {
-        if let Some(signature) = signature {
-            self.conn
-                .execute(
-                    "INSERT INTO secure_rebootstrap_pages VALUES(?,?,?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(after.map(|row| row.to_vec()).unwrap_or_default()),
-                        next.map_or(SqlValue::Null, |row| SqlValue::Blob(row.to_vec())),
-                        SqlValue::Blob(signature.to_bytes().to_vec()),
-                    ]),
-                )
-                .await?;
-        } else {
-            self.conn
-                .execute("DELETE FROM secure_rebootstrap_pages WHERE scope=?", [id])
-                .await?;
-        }
+        let source = page.source.as_deref().unwrap_or(signed);
+        let cursor = |row: Option<Commitment>| {
+            row.map_or(SqlValue::Null, |value| SqlValue::Blob(value.to_vec()))
+        };
+        self.conn.execute(
+            "INSERT INTO secure_rebootstrap_pages VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN NOT EXISTS(SELECT 1 FROM secure_rebootstrap_pages WHERE scope=?1 AND origin=?6 AND statement IS NOT NULL) THEN ?7 END)",
+            bindings(vec![SqlValue::Integer(id),SqlValue::Blob(after.map(|row|row.to_vec()).unwrap_or_default()),cursor(next),SqlValue::Blob(page.signature.to_bytes().to_vec()),cursor(page.cut),SqlValue::Blob(source.id()?.to_vec()),SqlValue::Blob(source.to_bytes()?)])
+        ).await?;
         Ok(())
     }
     async fn page_record(
         &self,
         id: i64,
         after: Option<Commitment>,
-    ) -> Result<Option<(Option<Commitment>, PageCut)>, Error> {
-        let record = collect_rows(
-            self.conn
-                .query(
-                    "SELECT after,next,signature FROM secure_checkpoint_pages WHERE scope=? AND after<=? ORDER BY after DESC LIMIT 1",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(after.map(|row| row.to_vec()).unwrap_or_default()),
-                    ]),
-                )
-                .await?,
-        )
-        .await?;
+    ) -> Result<Option<PageCut>, Error> {
+        let record = collect_rows(self.conn.query(
+            "SELECT cut,next,origin,signature FROM secure_checkpoint_pages WHERE scope=? AND after<=? ORDER BY after DESC LIMIT 1",
+            bindings(vec![SqlValue::Integer(id),SqlValue::Blob(after.map(|row|row.to_vec()).unwrap_or_default())]),
+        ).await?).await?;
         match record.first().map(Vec::as_slice) {
             None => Ok(None),
-            Some([SqlValue::Blob(after), next, SqlValue::Blob(signature)]) => Ok(Some((
-                if after.is_empty() {
-                    None
-                } else {
-                    Some(row_of(after)?)
-                },
-                page_cut(next, signature)?,
-            ))),
+            Some([cut, next, SqlValue::Blob(origin), SqlValue::Blob(signature)]) => {
+                Ok(Some(PageCut::stored(cut, next, origin, signature)?))
+            }
             Some(_) => Err(Error::Corrupt("checkpoint page record".into())),
         }
+    }
+    async fn stored_page_source(
+        &self,
+        id: i64,
+        origin: Commitment,
+    ) -> Result<SignedCheckpoint, Error> {
+        let mut sources=self.conn.query("SELECT statement FROM secure_checkpoint_pages WHERE scope=? AND origin=? AND statement IS NOT NULL",bindings(vec![SqlValue::Integer(id),SqlValue::Blob(origin.to_vec())])).await?;
+        let row = sources
+            .next()
+            .await?
+            .ok_or_else(|| Error::Corrupt("missing checkpoint page source".into()))?;
+        SignedCheckpoint::from_bytes(&row.get::<Vec<u8>>(0)?)
     }
     pub(in crate::replica) async fn passes_on(
         &self,
@@ -1036,9 +1080,24 @@ impl<A: RowApplication> Inner<A> {
             verified => verified?,
         }
         let signs_its_pages = self.checkpoint_key(signed).is_some();
-        Ok(signed.statement.no_frames()
-            || signs_its_pages
-            || self.page_record(id, None).await?.is_some())
+        if signed.statement.no_frames() || signs_its_pages {
+            return Ok(true);
+        }
+        if self.page_record(id, None).await?.is_none() {
+            return Ok(false);
+        }
+        let mut sources=self.conn.query(
+            "SELECT statement FROM secure_checkpoint_pages WHERE scope=? AND statement IS NOT NULL AND origin<>?",
+            bindings(vec![SqlValue::Integer(id),SqlValue::Blob(signed.id()?.to_vec())])
+        ).await?;
+        while let Some(row) = sources.next().await? {
+            let origin = SignedCheckpoint::from_bytes(&row.get::<Vec<u8>>(0)?)?;
+            match self.check_page_source(signed, &origin) {
+                Err(error) if semantic_refusal(&error) => return Ok(false),
+                result => result?,
+            }
+        }
+        Ok(true)
     }
     pub(super) async fn start_download(
         &mut self,
@@ -1058,9 +1117,6 @@ impl<A: RowApplication> Inner<A> {
             {
                 staging.signed.verify_signature()?;
                 if staging.signed.id()? != signed.id()? {
-                    self.conn
-                        .execute("DELETE FROM secure_rebootstrap_pages WHERE scope=?", [id])
-                        .await?;
                     self.conn
                         .execute(
                             "UPDATE secure_rebootstrap SET signed=? WHERE scope=?",
@@ -1479,27 +1535,47 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     }
         };
         let signer = inner.checkpoint_key(&signed);
-        let (cut, stored) = match signer {
-            Some(_) => (after, None),
-            None => {
-                let cut = match id {
-                    Some(id) => inner.page_record(id, after).await?,
-                    None => inner
-                        .checkpoint_exports
-                        .retained(request)
-                        .and_then(|snapshot| snapshot.cuts.range(..=after).next_back())
-                        .map(|(cut, page)| (*cut, *page)),
-                };
-                let (cut, page) = cut.ok_or_else(|| {
-                    Error::Application(Box::new(crate::network::CheckpointPageUnavailable))
-                })?;
-                (cut, Some(page))
-            }
+        let stored = if signer.is_some() {
+            None
+        } else {
+            let proof = match id {
+                Some(id) => inner.page_record(id, after).await?,
+                None => inner
+                    .checkpoint_exports
+                    .retained(request)
+                    .and_then(|snapshot| snapshot.cuts.range(..=after).next_back())
+                    .map(|(_, page)| *page),
+            };
+            Some(proof.ok_or_else(|| {
+                Error::Application(Box::new(crate::network::CheckpointPageUnavailable))
+            })?)
         };
-        let through = stored.as_ref().and_then(|(next, _)| *next);
+        let cut = stored.map_or(after, |page| page.after);
+        let through = stored.and_then(|page| page.next);
+        let origin = stored.map_or(checkpoint, |page| page.origin);
+        let page_source = if origin != checkpoint {
+            let original = match id {
+                Some(id) => inner.stored_page_source(id, origin).await?,
+                None => inner
+                    .checkpoint_exports
+                    .retained(request)
+                    .and_then(|snapshot| snapshot.sources.get(&origin))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::Corrupt("missing retained checkpoint page source".into())
+                    })?,
+            };
+            if original.id()? != origin {
+                return Err(Error::Corrupt("incorrect checkpoint page source".into()));
+            }
+            inner.check_page_source(&signed, &original)?;
+            Some(Box::new(original))
+        } else {
+            None
+        };
         let replayed = inner.replayed_scope(scope);
         let mut plain = PagePlain {
-            checkpoint,
+            checkpoint: origin,
             after: cut,
             next: None,
             rows: vec![],
@@ -1791,7 +1867,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         plain.signature = match (signer, stored) {
             (Some(signer), _) => signer.sign(&page_signing_bytes(&plain)?),
-            (None, Some((next, signature))) => {
+            (
+                None,
+                Some(PageCut {
+                    next, signature, ..
+                }),
+            ) => {
                 let last = plain
                     .rows
                     .last()
@@ -1803,6 +1884,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     ));
                 }
                 plain.next = next;
+                let source = page_source.as_deref().unwrap_or(&signed);
+                if !source
+                    .signer()
+                    .verify(&page_signing_bytes(&plain)?, &signature)
+                {
+                    return Err(Error::Corrupt(
+                        "stored checkpoint page differs from its signature".into(),
+                    ));
+                }
                 signature
             }
             (None, None) => {
@@ -1812,6 +1902,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
         };
         let page = CheckpointPage {
+            source: page_source,
             scope,
             checkpoint,
             after,
@@ -1957,6 +2048,63 @@ impl<A: RowApplication> EncryptedReplica<A> {
             None => Ok(None),
         }
     }
+    pub(crate) async fn displaces_download(
+        &self,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        if signed.statement.no_frames() {
+            return Ok(false);
+        }
+        let inner = self.inner.lock(Class::Background).await;
+        let Some(id) = inner.find_scope_id(signed.statement.scope).await? else {
+            return Ok(false);
+        };
+        let Some(current) = inner.staging(id).await? else {
+            return Ok(false);
+        };
+        if current.signed.statement.same_content(&signed.statement)
+            || (!current.direct
+                && inner
+                    .separate_pulls(&current.signed.statement, &signed.statement)
+                    .await?)
+        {
+            return Ok(false);
+        }
+        inner.verify_import_statement(signed).await?;
+        Ok(true)
+    }
+    pub(crate) async fn verify_replacement_page(
+        &self,
+        signed: &SignedCheckpoint,
+        page: &CheckpointPage,
+    ) -> Result<(), Error> {
+        if page.scope != signed.statement.scope
+            || page.checkpoint != signed.id()?
+            || page.after.is_some()
+            || page.rows.scope != page.scope
+            || page.rows.kind != PackageKind::Checkpoint
+            || Some(page.rows.generation) != signed.statement.key_epoch()
+        {
+            return Err(denied("unexpected replacement page"));
+        }
+        let inner = self.inner.lock(Class::Background).await;
+        let (_, key) = inner.scope_key(page.scope)?;
+        let signed = inner.page_statement(signed, page)?;
+        drop(inner);
+        let plain: PagePlain = decode(&page.rows.open(&key)?)?;
+        if plain.after.is_some()
+            || plain.checkpoint != signed.id()?
+            || plain.next != page.next
+            || plain.rows.len() > PAGE_ROWS
+            || (plain.rows.is_empty() && plain.next.is_some())
+            || !signed
+                .signer()
+                .verify(&page_signing_bytes(&plain)?, &plain.signature)
+        {
+            return Err(denied("invalid replacement page"));
+        }
+        Ok(())
+    }
     pub(crate) async fn defer_competing_checkpoint(
         &self,
         signed: &SignedCheckpoint,
@@ -2082,7 +2230,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let (key, staging) = inner.expected_page(&page).await?;
             (
                 key,
-                staging.signed,
+                inner.page_statement(&staging.signed, &page)?.clone(),
                 staging.cursor,
                 *inner.config.publisher.as_bytes(),
                 inner.crypto.clone(),
@@ -2378,7 +2526,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let chunk = PageStep {
                 rows: fresh,
                 next: opened.next,
-                signature: opened.signature,
+                signature: opened.signature.clone(),
                 delta,
             };
             #[cfg(any(test, feature = "qualification"))]
@@ -2415,7 +2563,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 return Err(denied("unexpected checkpoint page"));
             }
             expect_page(&staging, page)?;
-            let page = open_replayed_page(page, &key, &staging)?;
+            let page = open_replayed_page(
+                page,
+                &key,
+                &staging,
+                inner.page_statement(&staging.signed, page)?,
+            )?;
             let page_images =
                 inner.current_images(scope, staging.signed.statement.tip, &page.rows)?;
             inner.check_image_identities(
@@ -2466,7 +2619,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .await?;
                 }
                 inner
-                    .store_page_signature(id, page.after, page.next, page.signature)
+                    .store_page_signature(
+                        id,
+                        page.after,
+                        page.next,
+                        &page.signature,
+                        &staging.signed,
+                    )
                     .await?;
                 inner.fault(Stage::Import)?;
             }

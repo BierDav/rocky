@@ -785,3 +785,86 @@ async fn a_checkpoint_can_be_relisted_after_its_only_listing_falls_past_a_cut() 
             .contains(&statement)
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn old_revoked_heads_skip_unrelated_continuations_on_warm_removal_checks() {
+    use crate::replica::tips::VISITED_TIPS;
+    let mut visits = Vec::new();
+    for unrelated in [4, 16] {
+        let lineage = Lineage::pinned(203);
+        let dir = Scratch::new().await;
+        let [writer_key, key] = [204, 205].map(|n| PrivateKey::from_bytes(&[n; 32]));
+        let writer = open(&lineage, &dir, "writer", &writer_key).await;
+        let device = open(&lineage, &dir, "device", &key).await;
+        let items = lineage.scope("items");
+        follow_main(&lineage, &device).await;
+        crate::tests::exchange_graphs(&device, &writer, lineage.domain).await;
+        insert(&writer, "first", "sealed").await;
+        sync(&lineage, &writer, &device, &key).await;
+        seal(&lineage, &device).await;
+        device.finalize_path(lineage.domain).await.unwrap();
+        for n in 0..unrelated {
+            identity_insert(
+                &session(&device).await,
+                "INSERT INTO tags(key,label) VALUES(?,'other')",
+                vec![text(&n.to_string())],
+            )
+            .await
+            .unwrap();
+            seal(&lineage, &device).await;
+            device.finalize_path(lineage.domain).await.unwrap();
+        }
+        crate::tests::exchange_graphs(&device, &writer, lineage.domain).await;
+        insert(&writer, "missing", "missing").await;
+        seal(&lineage, &writer).await;
+        crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+        device
+            .learn_revocations(&node_revocation(
+                &lineage,
+                &writer_key,
+                RevocationMode::Lost,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            titles(&device).await,
+            vec![vec![text("first"), text("sealed")]]
+        );
+        assert!(device.holds_revoked_frames(items).await.unwrap());
+        assert!(
+            !device
+                .holds_unfinalized_revoked_frames(items)
+                .await
+                .unwrap()
+        );
+        let counter = async || {
+            device
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await
+                .finalized_expansions
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = counter().await;
+        VISITED_TIPS.with(|tips| tips.set(0));
+        for _ in 0..2 {
+            assert!(
+                !device
+                    .holds_unfinalized_revoked_frames(items)
+                    .await
+                    .unwrap()
+            );
+        }
+        visits.push((
+            counter().await - before,
+            VISITED_TIPS.with(std::cell::Cell::get),
+        ));
+    }
+    assert!(
+        visits
+            .iter()
+            .all(|(stored, tips)| *stored == 2 && *tips <= 2),
+        "{visits:?}"
+    );
+}

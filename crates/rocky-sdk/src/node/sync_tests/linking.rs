@@ -893,11 +893,23 @@ async fn a_link_revoked_while_enrolling_saves_nothing_and_a_retry_links() -> Res
 #[tokio::test]
 async fn a_link_that_crashed_after_saving_opens_installed_and_drops_its_intent()
 -> Result<(), Failure> {
+    saved_link(0).await
+}
+
+#[tokio::test]
+async fn history_cost_reopening_a_saved_link_with_racing_admins() -> Result<(), Failure> {
+    saved_link(32).await
+}
+
+async fn saved_link(rounds: u32) -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
             let owner = Owner::create(root.path(), &hub).await?;
+            if rounds > 0 {
+                race_before_link(&owner, rounds).await?;
+            }
             let directory = root.path().join("linked");
             let keys = Arc::new(MemoryKeys::default());
             let linked = |hub: &Arc<Hub>| -> Result<Configuration, Failure> {
@@ -921,12 +933,39 @@ async fn a_link_that_crashed_after_saving_opens_installed_and_drops_its_intent()
                 intent.exists(),
                 "the crash leaves the link intent beside the saved database"
             );
+            let path = directory.join(crate::enrollment::REPLICA_FILE);
+            let seals = if rounds > 0 {
+                let mut settings = Settings::load(&path)?;
+                let saved = settings.bootstrap.as_mut().ok_or("saved bootstrap")?;
+                saved.graph.seals_mut().sort_by_key(|s| s.id().unwrap());
+                saved.graph.moves_mut().sort_by_key(|m| m.id().unwrap());
+                let count = saved.graph.seals().len();
+                assert!(count >= 2 * rounds as usize);
+                settings.save(&path).await?;
+                count
+            } else {
+                0
+            };
+            rocky_credentials::testing::measure_history();
             let reopened = Database::host(
                 &linked(&hub)?.identity(owner.identity.clone()),
                 Install::Installed,
                 Arc::default(),
             )
             .await?;
+            let work = rocky_credentials::testing::take_history_work();
+            if rounds > 0 {
+                println!(
+                    "history-r5 saved_link seals={seals} checks={} folds={}",
+                    work.seal_checks, work.frontier_folds
+                );
+                assert_eq!(
+                    running(&reopened)?.replica.followed_tip().await,
+                    running(&owner.hosted)?.replica.followed_tip().await
+                );
+                assert!(work.seal_checks >= seals);
+                assert!(work.frontier_folds <= 5 * seals, "{work:?}");
+            }
             assert!(
                 !intent.exists(),
                 "opening the installed database drops the stale intent"
@@ -1147,4 +1186,68 @@ async fn a_link_pages_the_inventory_including_past_cut_checkpoint_listings() -> 
             Ok(())
         })
         .await
+}
+
+async fn race_before_link(owner: &Owner, rounds: u32) -> Result<(), Failure> {
+    use rocky_credentials::{
+        Authority, BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, ChainLink, SEAL_FORMAT, SealAction,
+        SealStatement, SignedBookmarkMove, SignedSeal, Signer,
+    };
+    use rocky_secure::TipStatement;
+    let host = running(&owner.hosted)?;
+    let scope = host.domain().scope;
+    let schema = host.domain().manifest().hash();
+    let mut admins = Vec::new();
+    for seed in [11, 12] {
+        let identity = PrivateKey::from_bytes(&[seed; 32]);
+        let node = PrivateKey::from_bytes(&[seed + 2; 32]);
+        let grant = CredentialChain(vec![Authority::owner(&*owner.root).issue_trusted(
+            identity.public_key(),
+            scope,
+            now()?,
+        )?]);
+        let credentials = grant.clone().certify(&identity, &node)?;
+        let link = ChainLink::first(node.public_key());
+        admins.push((node, grant, credentials, link));
+    }
+    for key in 1..=rounds {
+        write_items(&owner.hosted.database, key..=key).await?;
+        let tip = host.replica.followed_tip().await;
+        let contents = host.replica.seal_contents(scope, tip, false).await?;
+        let mut batch = Vec::new();
+        for (node, grant, chain, link) in &mut admins {
+            let signer = Signer::node(node, chain)?;
+            let seal = SignedSeal::endorse_linked(
+                SealStatement {
+                    format: SEAL_FORMAT,
+                    scope,
+                    tip,
+                    advances: contents.advances.clone(),
+                    abandoned: contents.abandoned.clone(),
+                    action: SealAction::Continue { schema },
+                },
+                signer.clone(),
+                grant,
+                Some(*link),
+            )?;
+            *link = link.next(seal.id()?);
+            let movement = SignedBookmarkMove::endorse_linked(
+                BookmarkMoveStatement {
+                    format: BOOKMARK_MOVE_FORMAT,
+                    scope,
+                    name: "main".into(),
+                    from: Some(tip),
+                    to: seal.successor()?,
+                },
+                signer,
+                grant,
+                Some(*link),
+            )?;
+            *link = link.next(movement.id()?);
+            batch.push(TipStatement::Seal(seal));
+            batch.push(TipStatement::Bookmark(movement));
+        }
+        host.replica.receive_tip_statements(&batch).await?;
+    }
+    Ok(())
 }

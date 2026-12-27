@@ -257,3 +257,220 @@ async fn startup_refuses_a_pulled_checkpoint_behind_the_pruned_prefix_that_a_lin
         vec![vec![text("t")], vec![text("u")], vec![text("v")]]
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_unavailable_exact_seal_cannot_hide_a_later_available_snapshot() {
+    exact_seal_queue(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_partly_held_exact_seal_waits_without_starving_a_later_snapshot() {
+    exact_seal_queue(true).await;
+}
+
+async fn exact_seal_queue(partial: bool) {
+    let lineage = Lineage::pinned(211);
+    let dir = Scratch::new().await;
+    let [key, host_key, archive_key] = [212, 213, 214].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let archive = open(&lineage, &dir, "archive", &archive_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &host).await;
+    insert(&host, "p", "first").await;
+    sync(&lineage, &host, &device, &key).await;
+    passive_tag(&host, "known").await;
+    sync_scope(&lineage, &host, &device, &key, tags).await;
+    passive_tag(&host, "t").await;
+    let first = seal(&lineage, &host).await.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&host, &archive, lineage.domain).await;
+    for table in [items, tags] {
+        import_checkpoint(&lineage, &host, &archive, &archive_key, table).await;
+    }
+    device
+        .receive_tip_statements(&crate::tests::all_tip_statements(&host).await)
+        .await
+        .unwrap();
+    device.want_seal(lineage.domain, first).await.unwrap();
+    if partial {
+        assert_eq!(
+            super::passive::planning_session(
+                &lineage,
+                (&device, &key),
+                (&host, &host_key),
+                items,
+                true
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            device
+                .seal_pull_scopes(lineage.domain, first)
+                .await
+                .unwrap(),
+            vec![tags]
+        );
+    }
+    insert(&host, "q", "second").await;
+    passive_tag(&host, "u").await;
+    let second = seal(&lineage, &host).await.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&host, &archive, lineage.domain).await;
+    device
+        .receive_tip_statements(&crate::tests::all_tip_statements(&host).await)
+        .await
+        .unwrap();
+    device.want_seal(lineage.domain, second).await.unwrap();
+    assert!(device.followed_bookmark().await.is_none());
+    if partial {
+        let single_key = PrivateKey::from_bytes(&[219; 32]);
+        let single = open(&lineage, &dir, "single", &single_key).await;
+        crate::tests::exchange_graphs(&host, &single, lineage.domain).await;
+        import_checkpoint(&lineage, &host, &single, &single_key, items).await;
+        let mut requests = Vec::new();
+        for supplier in [(&single, &single_key), (&archive, &archive_key)]
+            .into_iter()
+            .cycle()
+            .take(4)
+        {
+            requests.push(
+                super::passive::planning_session(&lineage, (&device, &key), supplier, items, true)
+                    .await,
+            );
+        }
+        assert_eq!(&requests[2..], &[0, 0], "{requests:?}");
+    }
+    host.close().await;
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    for _ in 0..3 {
+        assert!(pull_wanted(&lineage, &[key.clone(), host_key.clone()], &device, &host).await);
+    }
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    assert_eq!(
+        device.held_seal(lineage.domain, second).await.unwrap(),
+        Some(crate::HeldSeal::Checkpoint)
+    );
+    assert_eq!(
+        device.wanted_seals(lineage.domain).await.unwrap(),
+        vec![first]
+    );
+    for _ in 0..3 {
+        assert!(
+            pull_wanted(
+                &lineage,
+                &[key.clone(), archive_key.clone()],
+                &device,
+                &archive
+            )
+            .await
+        );
+    }
+    assert_eq!(
+        device.held_seal(lineage.domain, first).await.unwrap(),
+        Some(crate::HeldSeal::Checkpoint)
+    );
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+async fn passive_tag(replica: &Replica, key: &str) {
+    identity_insert(
+        &session(replica).await,
+        "INSERT INTO tags(key,label) VALUES(?,'l')",
+        vec![text(key)],
+    )
+    .await
+    .unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_revoked_exact_request_is_retired_and_cannot_be_queued_again() {
+    use rocky_credentials::testing::UntrustedIssuer as _;
+    use rocky_credentials::{Authority, CredentialChain, DatabaseContext};
+    let lineage = Lineage::pinned(215);
+    let dir = Scratch::new().await;
+    let [key, host_key, issuer] = [216, 217, 218].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let device = open(&lineage, &dir, "device", &key).await;
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    follow_main(&lineage, &host).await;
+    insert(&host, "p", "first").await;
+    sync(&lineage, &host, &device, &key).await;
+    let authority = Authority::owner_in(
+        lineage.publisher(),
+        DatabaseContext {
+            publisher: lineage.publisher().public_key(),
+            scope: lineage.domain,
+        },
+    )
+    .unwrap();
+    let chain = CredentialChain(vec![
+        authority
+            .issue_untrusted_issuer(issuer.public_key(), crate::tests::validity())
+            .unwrap(),
+    ]);
+    let statement = sign_seal(
+        &lineage,
+        host.followed_tip().await,
+        host.seal_frontier(lineage.domain, false).await.unwrap(),
+    )
+    .statement;
+    let rival = SignedSeal::endorse(
+        statement,
+        rocky_credentials::testing::lane_for(&issuer, &chain),
+        &chain,
+    )
+    .unwrap();
+    let first = rival.id().unwrap();
+    for peer in [&device, &host] {
+        peer.receive_tip_statements(&[TipStatement::Seal(rival.clone())])
+            .await
+            .unwrap();
+    }
+    device.want_seal(lineage.domain, first).await.unwrap();
+    let revoked = crate::tests::revoking(
+        lineage.publisher(),
+        lineage.domain.app,
+        &[issuer.public_key()],
+        &[],
+    );
+    device.learn_revocations(&revoked).await.unwrap();
+    host.learn_revocations(&revoked).await.unwrap();
+    assert!(
+        device
+            .tip_graph(lineage.domain)
+            .await
+            .unwrap()
+            .revoked()
+            .contains(&first)
+    );
+    let sealed = seal(&lineage, &host).await;
+    let second = sealed.id().unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    let moved = bookmark(
+        &lineage,
+        Some(sealed.statement.tip),
+        sealed.successor().unwrap().unwrap(),
+    );
+    device
+        .receive_tip_statements(&[TipStatement::Seal(sealed), moved])
+        .await
+        .unwrap();
+    device.want_seal(lineage.domain, second).await.unwrap();
+    assert_eq!(
+        device.wanted_seals(lineage.domain).await.unwrap(),
+        vec![second]
+    );
+    assert!(device.want_seal(lineage.domain, first).await.is_err());
+    assert!(pull_wanted(&lineage, &[key, host_key], &device, &host).await);
+    assert_eq!(
+        device.held_seal(lineage.domain, second).await.unwrap(),
+        Some(crate::HeldSeal::Checkpoint)
+    );
+}

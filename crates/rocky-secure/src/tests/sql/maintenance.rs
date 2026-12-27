@@ -253,7 +253,7 @@ async fn orphaned_pulled_payload_cleanup_is_bounded_and_resumes_after_reopen() {
             for key in 1..=9u8 {
                 inner.conn.execute("INSERT INTO secure_pulled_rows VALUES(999,?,?)", [vec![key; 32], vec![]]).await?;
                 inner.conn.execute("INSERT INTO secure_pulled_stubs VALUES(999,?,0)", [vec![key; 32]]).await?;
-                inner.conn.execute("INSERT INTO secure_pulled_pages VALUES(999,?,NULL,?)", [vec![key; 32], vec![0; 64]]).await?;
+                inner.conn.execute("INSERT INTO secure_pulled_pages VALUES(999,?,NULL,?,NULL,x'00',NULL)", [vec![key; 32], vec![0; 64]]).await?;
             }
             Ok(())
         }).unwrap();

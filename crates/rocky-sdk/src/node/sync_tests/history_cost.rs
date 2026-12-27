@@ -78,13 +78,46 @@ async fn history_cost_one_candidate_and_constant_signed_bytes_per_seal() -> Resu
         .await
 }
 
-async fn idle(device: &Node, owner: &Node) -> Result<HistoryWork, Failure> {
+async fn written_seals(owner: &Node, device: &Node, count: usize) -> Result<(), Failure> {
+    let scope = owner.domain().scope;
+    let mut batch = Vec::new();
+    for _ in 0..count {
+        let sequence = owner.replica.shared_tip_graph(scope).await?.seals().len() + 1;
+        add_numbered(owner, sequence as i64).await?;
+        owner.seal_followed(scope).await?;
+        let graph = owner.replica.shared_tip_graph(scope).await?;
+        batch.push(TipStatement::Seal(
+            graph.seals().last().ok_or("seal")?.clone(),
+        ));
+        batch.push(TipStatement::Bookmark(
+            graph.moves().last().ok_or("move")?.clone(),
+        ));
+    }
+    device.replica.receive_tip_statements(&batch).await?;
+    let transport = change_driven::transport(device).await?;
+    device.sync_pass(&*transport, false, false).await?;
+    Ok(())
+}
+
+async fn idle(
+    device: &Node,
+    owner: &Node,
+) -> Result<(HistoryWork, rocky_secure::HistoryCost), Failure> {
     let transport = change_driven::transport(device).await?;
     let scope = owner.domain().scope;
     let graph = owner.replica.tip_graph(scope).await?;
     assert_eq!(device.replica.tip_graph(scope).await?, graph);
+    let writes = graph.seals().len();
+    for node in [device, owner] {
+        assert_eq!(
+            listing::count(node, "items").await?,
+            vec![vec![SqlValue::Integer(writes as i64)]]
+        );
+    }
     measure_history();
+    rocky_secure::HistoryCost::take();
     let outcome = device.sync_pass(&*transport, false, false).await?;
+    let cost = rocky_secure::HistoryCost::take();
     let work = take_history_work();
     assert_eq!(outcome.status.state, SyncState::Connected);
     assert!(!outcome.retry);
@@ -96,7 +129,12 @@ async fn idle(device: &Node, owner: &Node) -> Result<HistoryWork, Failure> {
         work.moves,
         work.graph_copies
     );
-    Ok(work)
+    println!(
+        "history-r1 writes={writes} headers={} probes={} reads={}",
+        cost.schema_headers, cost.path_probes, cost.schema_reads
+    );
+    assert!(cost.schema_headers >= 2 * writes);
+    Ok((work, cost))
 }
 
 #[tokio::test]
@@ -120,25 +158,47 @@ async fn history_cost_whole_idle_pass_with_equal_peers() -> Result<(), Failure> 
                 settings.bootstrap = None;
                 settings.save(&device.replica).await?;
             }
+            for node in [&owner, &device] {
+                node.replica
+                    .set_retention_policy(
+                        node.app_scopes()[0],
+                        rocky_secure::RetentionPolicy {
+                            window: 128,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                node.replica
+                    .record_current_schema(
+                        crate::tip_schemas::Record::new(
+                            &node.declared,
+                            node.declared.version,
+                            rocky_core::EngineIdentity::current(),
+                        )
+                        .bytes()?,
+                    )
+                    .await?;
+            }
             let mut costs = Vec::new();
             for seals in [16, 32] {
                 let previous = owner
                     .replica
-                    .tip_graph(owner.domain().scope)
+                    .shared_tip_graph(owner.domain().scope)
                     .await?
                     .seals()
                     .len();
-                let history = extend(&owner, seals - previous).await?;
-                device.replica.receive_tip_statements(&history).await?;
-                let transport = change_driven::transport(&device).await?;
-                device.sync_pass(&*transport, false, false).await?;
+                written_seals(&owner, &device, seals - previous).await?;
                 costs.push(idle(&device, &owner).await?);
-                let change = extend(&owner, 1).await?;
-                device.replica.receive_tip_statements(&change).await?;
+                written_seals(&owner, &device, 1).await?;
                 costs.push(idle(&device, &owner).await?);
             }
             owner.detach().await;
             device.detach().await;
+            for (_, cost) in &costs {
+                assert_eq!(cost.path_probes, cost.schema_headers);
+                assert_eq!(cost.schema_reads, 2);
+            }
+            let costs: Vec<_> = costs.into_iter().map(|(work, _)| work).collect();
             for pair in [[costs[0], costs[2]], [costs[1], costs[3]]] {
                 assert!(pair[0].moves > 0);
                 assert!(pair[1].moves <= 2 * pair[0].moves);
@@ -147,4 +207,207 @@ async fn history_cost_whole_idle_pass_with_equal_peers() -> Result<(), Failure> 
             Ok(())
         })
         .await
+}
+
+#[tokio::test]
+async fn history_cost_real_writes_share_one_target_walk_per_seal() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
+            owner.follow_main().await?;
+            let scope = owner.domain().scope;
+            let mut measurements = Vec::new();
+            for writes in 1..=33 {
+                add_numbered(&owner, writes as i64).await?;
+                rocky_secure::HistoryCost::take();
+                assert!(owner.seal_written().await?);
+                let cost = rocky_secure::HistoryCost::take();
+                if matches!(writes, 1 | 2 | 17 | 33) {
+                    println!(
+                        "history-r2 writes={writes} headers={} cut_hops={} all_hops={}",
+                        cost.cut_headers, cost.cut_hops, cost.frame_hops
+                    );
+                }
+                assert_eq!(cost.cut_headers, writes);
+                let graph = owner.replica.shared_tip_graph(scope).await?;
+                let seal = graph.seals().last().ok_or("seal")?;
+                assert_eq!(seal.statement.advances.len(), 1);
+                assert_eq!(seal.statement.advances[0].sequence, writes as u64 - 1);
+                measurements.push((writes, cost));
+            }
+            owner.detach().await;
+            for (writes, cost) in measurements {
+                assert_eq!(cost.cut_hops, writes - 1);
+                assert!(cost.frame_hops <= 16 * writes, "{cost:?}");
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn history_cost_startup_releases_a_committed_migration_without_rechecking_old_rows()
+-> Result<(), Failure> {
+    use crate::{
+        Affinity, Column, Configuration, Database, SyncMode, Table,
+        database::{Install, fault},
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir()?;
+            let keys = Arc::new(MemoryKeys::default());
+            let root = Arc::new(crate::RootKey::generate());
+            let identity: Arc<dyn crate::IdentityProvider> = Arc::new(root.identity());
+            let configuration = |schema: &Schema| -> Result<_, Failure> {
+                Ok(Configuration::new(directory.path(), schema)?
+                    .secrets(keys.clone())
+                    .identity(identity.clone())
+                    .sync(SyncMode::Manual))
+            };
+            let v1 = configuration(&Schema::parse(SCHEMA)?)?;
+            let v2 = configuration(
+                &Schema::builder("sync", 2)
+                    .table(
+                        Table::replayed("items")
+                            .column(Column::new("key", Affinity::Text).required())
+                            .column(Column::new("title", Affinity::Text).required())
+                            .column(Column::new("note", Affinity::Text))
+                            .primary_key(["key"]),
+                    )
+                    .migration(2, ["UPDATE items SET note=title"])
+                    .build()?,
+            )?;
+            let hosted =
+                Database::host(&v1, Install::create(root, identity.clone()), Arc::default())
+                    .await?;
+            let node = hosted.node.upgrade().ok_or("created node")?;
+            let scope = node.domain().scope;
+            for key in 1..=8 {
+                add(&node, key).await?;
+                node.seal_followed(scope).await?;
+            }
+            drop(node);
+            hosted.database.close().await?;
+            fault::STOPS
+                .lock()
+                .map_err(|_| "poisoned fault")?
+                .push((directory.path().to_owned(), fault::Stage::MigrationEndorsed));
+            let stopped = Database::host(&v2, Install::Installed, Arc::default())
+                .await
+                .err()
+                .ok_or("migration failed to stop")?;
+            assert!(
+                stopped.to_string().contains("MigrationEndorsed"),
+                "{stopped}"
+            );
+            rocky_secure::HistoryCost::take();
+            let recovered = Database::host(&v2, Install::Installed, Arc::default()).await?;
+            let work = rocky_secure::HistoryCost::take();
+            let node = recovered.node.upgrade().ok_or("recovered node")?;
+            let graph = node.replica.shared_tip_graph(scope).await?;
+            let rows = graph.seals().len()
+                + graph.moves().len()
+                + graph.openings().len()
+                + graph.checkpoints().len();
+            println!(
+                "history-r3 rows={rows} decodes={} historic={} current={}",
+                work.stored_decodes, work.historic_checks, work.current_checks
+            );
+            assert!(
+                graph
+                    .seals()
+                    .iter()
+                    .any(|seal| seal.statement.action == SealAction::Close)
+            );
+            assert_eq!(graph.openings().len(), 1);
+            assert!(node.replica.staged_schema().await?.is_none());
+            assert_eq!(
+                read_rows(&node, "SELECT count(*) FROM items WHERE note=title").await?,
+                vec![vec![SqlValue::Integer(8)]]
+            );
+            drop(node);
+            recovered.database.close().await?;
+            assert_eq!(work.current_checks, 3);
+            assert_eq!(work.stored_decodes, rows);
+            assert_eq!(work.historic_checks, rows);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn history_cost_startup_keeps_only_one_raw_statement_in_flight() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(measure_raw_history())
+        .await
+}
+
+async fn measure_raw_history() -> Result<(), Failure> {
+    use crate::{Configuration, Database, SyncMode, database::Install};
+    let directory = tempfile::tempdir()?;
+    let root = Arc::new(crate::RootKey::generate());
+    let identity: Arc<dyn crate::IdentityProvider> = Arc::new(root.identity());
+    let configuration = Configuration::new(directory.path(), &Schema::parse(SCHEMA)?)?
+        .secrets(Arc::new(MemoryKeys::default()))
+        .identity(identity.clone())
+        .sync(SyncMode::Manual);
+    let mut hosted = Database::host(
+        &configuration,
+        Install::create(root, identity),
+        Arc::default(),
+    )
+    .await?;
+    let mut measured = Vec::new();
+    let mut previous = 0;
+    for writes in [8, 32] {
+        let node = hosted.node.upgrade().ok_or("created node")?;
+        for key in previous + 1..=writes {
+            add(&node, key).await?;
+            node.seal_followed(node.domain().scope).await?;
+        }
+        previous = writes;
+        let mut after = None;
+        let mut sizes = Vec::new();
+        loop {
+            let page = node.replica.tip_statements(after, 32).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.id()?);
+            for statement in page {
+                sizes.push(rocky_credentials::encode(&statement)?.len() + 32);
+            }
+        }
+        drop(node);
+        hosted.database.close().await?;
+        rocky_secure::HistoryCost::take();
+        hosted = Database::host(&configuration, Install::Installed, Arc::default()).await?;
+        let work = rocky_secure::HistoryCost::take();
+        let largest = sizes.iter().copied().max().ok_or("history")?;
+        let bytes = sizes.iter().sum::<usize>();
+        println!(
+            "history-r4 rows={} raw_bytes={bytes} largest={largest} scans={} read={} peak={} decodes={} historic={}",
+            sizes.len(),
+            work.raw_scans,
+            work.raw_read,
+            work.peak_raw,
+            work.stored_decodes,
+            work.historic_checks
+        );
+        assert_eq!(work.stored_decodes, sizes.len());
+        assert_eq!(work.historic_checks, sizes.len());
+        assert_eq!(work.raw_scans, 3);
+        assert_eq!(work.raw_read, work.raw_scans * bytes);
+        measured.push((work.peak_raw, largest));
+    }
+    hosted.database.close().await?;
+    for (peak, largest) in measured {
+        assert!(
+            peak <= 2 * largest,
+            "{peak} raw bytes with a largest row of {largest}"
+        );
+    }
+    Ok(())
 }

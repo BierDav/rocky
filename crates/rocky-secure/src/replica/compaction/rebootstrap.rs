@@ -184,16 +184,17 @@ impl<A: RowApplication> Inner<A> {
     async fn base_precedes(
         &self,
         id: Option<i64>,
-        path: &[Commitment],
+        domain: Scope,
         seal: usize,
     ) -> Result<bool, Error> {
         let base = match id {
             Some(id) => self.base_seal(id).await?,
             None => None,
         };
-        Ok(base
-            .and_then(|base| path.iter().position(|known| *known == base))
-            .is_none_or(|at| at < seal))
+        Ok(match base {
+            Some(base) => self.path_index(domain, base)?.is_none_or(|at| at < seal),
+            None => true,
+        })
     }
     pub(in crate::replica) fn last_removing_seal(
         &self,
@@ -433,7 +434,7 @@ impl<A: RowApplication> Inner<A> {
         let (domain, path) = (plan.domain, &plan.path);
         let graph = self.graph_for(domain)?;
         if let Some(removing) = plan.removing
-            && self.base_precedes(id, path, removing).await?
+            && self.base_precedes(id, domain, removing).await?
         {
             let listed = self.listed_at(graph, scope, path[removing..].iter().rev())?;
             if !listed.is_empty() {
@@ -446,7 +447,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if let Some(&cut) = plan.alignment.get(&scope)
-            && self.base_precedes(id, path, cut).await?
+            && self.base_precedes(id, domain, cut).await?
         {
             return Ok(Some(SealRebootstrap {
                 scope,
@@ -455,8 +456,8 @@ impl<A: RowApplication> Inner<A> {
                 alignment: Some(path[cut]),
             }));
         }
-        if let Some(cut) = self.linked_cut(scope, path).await?
-            && self.base_precedes(id, path, cut).await?
+        if let Some(cut) = self.linked_cut(scope).await?
+            && self.base_precedes(id, domain, cut).await?
         {
             let listed = self.listed_at(graph, scope, path[cut..].iter().rev())?;
             if !listed.is_empty() {
@@ -502,17 +503,15 @@ impl<A: RowApplication> Inner<A> {
         } else {
             false
         };
-        let needed = unknown
-            || (anchor_is_only_proof && missing)
-            || match base {
-                Some(seal) => !path.contains(&seal),
-                None => pruned,
-            };
+        let base_stands_in_for_pruned = match base {
+            Some(seal) => self.path_index(domain, seal)?.is_some(),
+            None => !pruned,
+        };
+        let needed = unknown || (anchor_is_only_proof && missing) || !base_stands_in_for_pruned;
         if !needed {
             return Ok(None);
         }
         let listed = self.listed_at(graph, scope, path.iter().rev())?;
-        let base_stands_in_for_pruned = base.map_or(!pruned, |seal| path.contains(&seal));
         if unknown && !missing && base_stands_in_for_pruned {
             return Ok(None);
         }
@@ -848,15 +847,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(true)
     }
-    async fn linked_cut(
-        &self,
-        scope: ResourceScope,
-        path: &[Commitment],
-    ) -> Result<Option<usize>, Error> {
+    async fn linked_cut(&self, scope: ResourceScope) -> Result<Option<usize>, Error> {
         let mut cut = None;
         for linked in self.linked_scopes_of(scope).await? {
             if let Some(base) = self.base_seal(linked).await?
-                && let Some(at) = path.iter().position(|known| *known == base)
+                && let Some(at) = self.path_index(scope.domain, base)?
             {
                 cut = cut.max(Some(at));
             }
@@ -1092,9 +1087,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let Some(removing) = inner.last_removing_seal(domain)? else {
             return Ok(false);
         };
-        let path = inner.path_ids(domain)?;
         for (_, id) in inner.domain_scopes(domain).await? {
-            if inner.base_precedes(Some(id), &path, removing).await? {
+            if inner.base_precedes(Some(id), domain, removing).await? {
                 return Ok(true);
             }
         }

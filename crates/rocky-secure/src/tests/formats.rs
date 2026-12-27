@@ -75,7 +75,12 @@ async fn unsupported_checkpoint_formats_refuse_before_writes() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unsupported_replica_formats_refuse_before_writes() {
     let (f, _template, source, node) = format_template().await;
-    for version in (0..84).chain([85]) {
+    let current = crate::replica::generation::FILE_IDENTITY
+        .strip_prefix("rocky.encrypted-replica.v")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    for version in (0..current).chain([current + 1]) {
         let directory = Scratch::new().await;
         let path = directory.path().join("replica.sqlite");
         rocky_platform::fs::copy(&source, &path).unwrap();

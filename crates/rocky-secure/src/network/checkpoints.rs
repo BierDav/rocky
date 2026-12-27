@@ -69,6 +69,11 @@ impl SealImports {
     }
 }
 
+enum Download {
+    Exact,
+    Import { surface: bool },
+}
+
 enum Replacement {
     Installed,
     Skipped,
@@ -90,44 +95,41 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
         seal: Commitment,
-    ) -> Result<bool, Error> {
+    ) -> Result<Replacement, Error> {
         match replica
             .authorize_held_reader(self.peer, &self.credentials, scope)
             .await
         {
             Ok(()) => {}
-            Err(Error::Rejected(_)) => return Ok(true),
+            Err(Error::Rejected(_)) => return Ok(Replacement::Skipped),
             Err(error) => return Err(error),
         }
         if !self.try_scoped_holding(replica, &[scope], true).await? {
-            return Ok(true);
+            return Ok(Replacement::Skipped);
         }
         let Some(signed) = self.offer_at_seal(scope, seal).await? else {
-            return Ok(true);
+            return Ok(Replacement::Skipped);
         };
         if signed.signer() == replica.node_key() {
-            return Ok(true);
+            return Ok(Replacement::Skipped);
         }
         if self.defers_offer(replica, &signed).await? {
-            return Ok(true);
+            return Ok(Replacement::Skipped);
         }
         let checkpoint = signed.id()?;
         let staged = replica.rebootstrap_progress(scope).await?;
         let span = import_span(scope, checkpoint, staged.as_ref());
         let pulled = tracing::Instrument::instrument(
             async {
-                let progress = match staged {
-                    Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-                    _ => {
-                        replica
-                            .prepare_seal_pull(*signed, DownloadStart::Resume)
-                            .await?;
-                        replaced(&span, checkpoint, staged.as_ref());
-                        staged_progress(replica, scope).await?
-                    }
-                };
                 if !self
-                    .fetch_pages(replica, scope, checkpoint, progress, CHECKPOINT_PAGE)
+                    .fetch_pages(
+                        replica,
+                        *signed,
+                        staged,
+                        Download::Exact,
+                        CHECKPOINT_PAGE,
+                        &span,
+                    )
                     .await?
                 {
                     return Ok(false);
@@ -139,7 +141,11 @@ impl NativeSession {
         )
         .await;
         finish_import_span(&span, &pulled, |finished| *finished);
-        pulled
+        Ok(if pulled? {
+            Replacement::Installed
+        } else {
+            Replacement::Exhausted
+        })
     }
     pub async fn pull_wanted_seals<A: RowApplication>(
         &mut self,
@@ -153,15 +159,27 @@ impl NativeSession {
         scopes: &[ResourceScope],
     ) -> Result<SealImports, Error> {
         let mut imports = SealImports::default();
-        let wanted = replica.wanted_seals_of_every_domain().await?;
-        for (domain, seal) in &wanted {
-            for scope in replica.seal_pull_scopes(*domain, *seal).await? {
+        let wanted = replica.scheduled_seals().await?;
+        let mut supplied = std::collections::BTreeSet::new();
+        for (domain, seal, explicit) in &wanted {
+            if *explicit && supplied.contains(domain) {
+                continue;
+            }
+            for (scope, wait_for_progress) in replica.scheduled_pull_scopes(*domain, *seal).await? {
+                if wait_for_progress && !supplied.contains(domain) {
+                    continue;
+                }
                 if !(scopes.is_empty() || scopes.contains(&scope)) || imports.failed_for(scope) {
                     continue;
                 }
                 match self.pull_seal_scope(replica, scope, *seal).await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Replacement::Installed) => {
+                        if *explicit {
+                            supplied.insert(*domain);
+                        }
+                    }
+                    Ok(Replacement::Skipped) => {}
+                    Ok(Replacement::Exhausted) => {
                         imports.exhausted = true;
                         return Ok(imports);
                     }
@@ -174,7 +192,7 @@ impl NativeSession {
         }
         let domains: std::collections::BTreeSet<Scope> = wanted
             .into_iter()
-            .map(|(domain, _)| domain)
+            .map(|(domain, _, _)| domain)
             .chain(replica.followed_bookmark().await.map(|(domain, _)| domain))
             .collect();
         for domain in domains {
@@ -632,18 +650,15 @@ impl NativeSession {
         let span = import_span(scope, checkpoint, staged.as_ref());
         let imported = tracing::Instrument::instrument(
             async {
-                let progress = match staged {
-                    Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-                    _ => {
-                        replica
-                            .begin_import(*signed, surface, DownloadStart::Resume)
-                            .await?;
-                        replaced(&span, checkpoint, staged.as_ref());
-                        staged_progress(replica, scope).await?
-                    }
-                };
                 if !self
-                    .fetch_pages(replica, scope, checkpoint, progress, quota)
+                    .fetch_pages(
+                        replica,
+                        *signed,
+                        staged,
+                        Download::Import { surface },
+                        quota,
+                        &span,
+                    )
                     .await?
                 {
                     return Ok(None);
@@ -659,14 +674,68 @@ impl NativeSession {
     async fn fetch_pages<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        scope: ResourceScope,
-        checkpoint: Commitment,
-        progress: (Option<Commitment>, bool),
+        signed: SignedCheckpoint,
+        staged: Option<(Commitment, Option<Commitment>, bool)>,
+        target: Download,
         quota: usize,
+        span: &tracing::Span,
     ) -> Result<bool, Error> {
         if !(4096..=CHECKPOINT_PAGE).contains(&quota) {
             return Err(denied("native page quota"));
         }
+        let scope = signed.statement.scope;
+        let checkpoint = signed.id()?;
+        let progress = match staged {
+            Some((known, cursor, complete)) if known == checkpoint => (cursor, complete),
+            _ => {
+                let first = if matches!(staged, Some((_, Some(_), _)))
+                    && replica.displaces_download(&signed).await?
+                {
+                    if self.checkpoint_window(quota) == 0 {
+                        return Ok(false);
+                    }
+                    self.send(CheckpointMessage::CheckpointPull {
+                        scope,
+                        checkpoint,
+                        after: None,
+                        quota,
+                        window: 1,
+                    })
+                    .await?;
+                    let mut left = 1;
+                    let page = self.next_checkpoint_page(&mut left).await?;
+                    replica.verify_replacement_page(&signed, &page).await?;
+                    Some(*page)
+                } else {
+                    None
+                };
+                match target {
+                    Download::Exact => {
+                        replica
+                            .prepare_seal_pull(signed, DownloadStart::Resume)
+                            .await?
+                    }
+                    Download::Import { surface } => {
+                        replica
+                            .begin_import(signed, surface, DownloadStart::Resume)
+                            .await?
+                    }
+                }
+                let progress = staged_progress(replica, scope).await?;
+                if progress.0.is_none() {
+                    replaced(span, checkpoint, staged.as_ref());
+                }
+                if let Some(first) = first
+                    && progress == (None, false)
+                {
+                    let next = first.next;
+                    self.stage_received_pages(replica, vec![first]).await?;
+                    (next, next.is_none())
+                } else {
+                    progress
+                }
+            }
+        };
         let mut received = Vec::new();
         let pulled = self
             .pull_pages(replica, (scope, checkpoint), progress, quota, &mut received)

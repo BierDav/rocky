@@ -1310,8 +1310,6 @@ enum ReaderState {
 }
 
 async fn revoked_continuation(state: ReaderState) {
-    use rocky_platform::entropy::simulation;
-    let _seed = simulation::seed(83);
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;
     let [admin, c, d, e] = [83, 84, 85, 86].map(key);
@@ -1355,8 +1353,9 @@ async fn revoked_continuation(state: ReaderState) {
         let conflict = if matches!(state, ReaderState::Conflict) {
             let other = open_at_the_sealed_schema(&lineage, &dir, "other", &key(87)).await;
             other.receive_tip_statements(&statements).await.unwrap();
-            simulation::pass(std::time::Duration::from_secs(1));
+            crate::CLOCK_SKEW.with(|skew| skew.set(1));
             let (token, later) = insert_tag(&other).await;
+            crate::CLOCK_SKEW.with(|skew| skew.set(0));
             assert!(
                 later.operation_ref().unwrap().header.timestamp
                     > frame.operation_ref().unwrap().header.timestamp

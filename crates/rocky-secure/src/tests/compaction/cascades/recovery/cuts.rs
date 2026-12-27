@@ -237,8 +237,6 @@ async fn installing_an_older_base_replays_a_sealed_delete_before_its_replacement
 }
 
 async fn install_ancestor(replacing: bool) {
-    use rocky_platform::entropy::simulation;
-    let _seed = simulation::seed(208);
     let lineage = Lineage::pinned(208);
     let dir = Scratch::new().await;
     let keys = [209, 210].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
@@ -274,7 +272,7 @@ async fn install_ancestor(replacing: bool) {
             .committed
             .unwrap();
         let prior = d.transaction_of(deletion.handle);
-        simulation::pass(std::time::Duration::from_secs(1));
+        crate::CLOCK_SKEW.with(|skew| skew.set(1));
         let insertion = identity_insert(
             &session(&c).await,
             "INSERT INTO items(key,title) VALUES('x','mine')",
@@ -284,6 +282,7 @@ async fn install_ancestor(replacing: bool) {
         .unwrap()
         .committed
         .unwrap();
+        crate::CLOCK_SKEW.with(|skew| skew.set(0));
         let token = c.transaction_of(insertion.handle);
         let retained = insertion.frames[0].id().unwrap();
         let removed = deletion.frames[0].id().unwrap();

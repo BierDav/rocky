@@ -2963,6 +2963,20 @@ async fn recover_linked_parent(restored: bool, archive: bool, prefix: usize) -> 
                 && matches!(&blocker.kind, crate::BlockerKind::Rederiving { reason: Some(reason) } if reason.contains("seal"))
         }), "{blockers:?}");
     }
+    device
+        .know_a_costly_wait_and_write_for_test(lineage.domain)
+        .await
+        .unwrap();
+    let mut passes = 0;
+    while device.clock_wait().await.unwrap().is_some() {
+        device.recover_locally().await.unwrap();
+        passes += 1;
+        assert!(
+            passes <= 4,
+            "a device that needs a checkpoint waits for a peer, not for the clock"
+        );
+    }
+    assert!(passes > 0);
     let work = async || {
         let inner = device.inner.lock(crate::replica::Class::Background).await;
         (

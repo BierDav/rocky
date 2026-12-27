@@ -559,3 +559,27 @@ fn history_cost_checked_advances_never_cover_a_replacement_or_an_unstored_seal()
             .is_err()
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn historical_opening_checks_require_the_verified_publisher_and_graph() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let other = PrivateKey::from_bytes(&[2; 32]);
+    let mut graph = empty();
+    let genesis = graph.genesis();
+    let opened = extend(&mut graph, &owner, genesis, 4, true);
+    let known = graph.opening(opened).unwrap().unwrap().clone();
+    let publisher = owner.public_key();
+    known.verify_historic(publisher, &graph).unwrap();
+    assert!(known.verify_historic(other.public_key(), &graph).is_err());
+    let mut changed = known.clone();
+    changed.statement.schema = [11; 32];
+    assert!(changed.verify_historic(publisher, &graph).is_err());
+    let mut replaced = graph.clone();
+    replaced.openings_mut()[0] = changed.clone();
+    assert!(changed.verify_historic(publisher, &replaced).is_err());
+    let mut other_scope = graph.clone();
+    other_scope.scope.domain = DomainId([9; 16]);
+    assert!(known.verify_historic(publisher, &other_scope).is_err());
+    graph.seals_mut().clear();
+    assert!(known.verify_historic(publisher, &graph).is_err());
+}

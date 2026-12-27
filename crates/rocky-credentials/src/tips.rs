@@ -295,13 +295,6 @@ macro_rules! signed_statement {
                 signed.to_bytes()?;
                 Ok(signed)
             }
-            pub fn verify_historic(
-                &self,
-                publisher: PublicKey,
-                graph: &TipGraph,
-            ) -> Result<(), Error> {
-                self.check(publisher, graph, None)
-            }
             pub fn verify_current(
                 &self,
                 publisher: PublicKey,
@@ -420,6 +413,9 @@ signed_statement!(
 );
 
 impl SignedSeal {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        self.check(publisher, graph, None)
+    }
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
         #[cfg(any(test, feature = "test-support"))]
         crate::testing::count_history(|work| work.seal_checks += 1);
@@ -434,6 +430,41 @@ impl SignedSeal {
     }
 }
 impl SignedTipOpening {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        let version = OpeningVersion::new(publisher, graph);
+        {
+            let places = graph.index.places();
+            if let Some((verified, through)) = places.verified_openings
+                && verified == version
+                && let Some(id) = self.cached_id.get()
+                && let Some(&(position, _)) = places.openings.get(&TipId(*id))
+                && position < through
+                && graph
+                    .openings
+                    .get(position)
+                    .is_some_and(|known| Arc::ptr_eq(&known.0, &self.0))
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.historic_openings += 1);
+        self.check(publisher, graph, None)?;
+        let mut places = graph.index.places();
+        let next = places
+            .verified_openings
+            .filter(|(verified, _)| *verified == version)
+            .map_or(0, |(_, next)| next);
+        if graph
+            .openings
+            .get(next)
+            .is_some_and(|known| Arc::ptr_eq(&known.0, &self.0))
+        {
+            places.verified_openings = Some((version, next + 1));
+        }
+        Ok(())
+    }
+
     fn check_graph(&self, graph: &TipGraph, trusted: bool) -> Result<(), Error> {
         graph.seal_by_id(self.statement.seal)?;
         if !trusted && !graph.migration_opening(self)? {
@@ -446,6 +477,9 @@ impl SignedTipOpening {
     }
 }
 impl SignedBookmarkMove {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        self.check(publisher, graph, None)
+    }
     fn check_graph(&self, graph: &TipGraph, trusted: bool) -> Result<(), Error> {
         if let Some(from) = self.statement.from {
             graph.schema_any(from)?;
@@ -540,7 +574,31 @@ fn beyond(walks: &[Walk], sequence: u64, id: Commitment) -> bool {
 
 #[derive(Default)]
 struct ChainIndex(Mutex<Places>);
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OpeningVersion {
+    publisher: PublicKey,
+    scope: Scope,
+    genesis: Commitment,
+    statements: IndexedPrefix,
+}
+
+impl OpeningVersion {
+    fn new(publisher: PublicKey, graph: &TipGraph) -> Self {
+        Self {
+            publisher,
+            scope: graph.scope,
+            genesis: graph.genesis_schema,
+            statements: IndexedPrefix {
+                seals: graph.seals.len(),
+                openings: graph.openings.len(),
+                moves: graph.moves.len(),
+                checkpoints: graph.checkpoints.len(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct IndexedPrefix {
     seals: usize,
     openings: usize,
@@ -586,6 +644,7 @@ struct Places {
     winning: BTreeMap<TipId, Option<SealRank>>,
     continuations: BTreeMap<TipId, usize>,
     openings: BTreeMap<TipId, (usize, TipAuthority)>,
+    verified_openings: Option<(OpeningVersion, usize)>,
     checkpoints: BTreeMap<Commitment, Vec<(usize, Commitment)>>,
     bookmarks: BookmarkIndex,
     schemas: Schemas,

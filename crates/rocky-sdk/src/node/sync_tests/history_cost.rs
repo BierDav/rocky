@@ -411,3 +411,75 @@ async fn measure_raw_history() -> Result<(), Failure> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn history_cost_each_migration_opening_is_checked_once_on_reopen() -> Result<(), Failure> {
+    use crate::{Affinity, Column, Configuration, Database, SyncMode, Table, database::Install};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir()?;
+            let root = Arc::new(crate::RootKey::generate());
+            let identity: Arc<dyn crate::IdentityProvider> = Arc::new(root.identity());
+            let keys = Arc::new(MemoryKeys::default());
+            let configuration = |schema: &Schema| -> Result<_, Failure> {
+                Ok(Configuration::new(directory.path(), schema)?
+                    .secrets(keys.clone())
+                    .identity(identity.clone())
+                    .sync(SyncMode::Manual))
+            };
+            let v1 = configuration(&Schema::parse(SCHEMA)?)?;
+            let hosted =
+                Database::host(&v1, Install::create(root, identity.clone()), Arc::default())
+                    .await?;
+            let node = hosted.node.upgrade().ok_or("created node")?;
+            let scope = node.domain().scope;
+            add(&node, 1).await?;
+            drop(node);
+            hosted.database.close().await?;
+            let mut measurements = Vec::new();
+            for version in 2..=9 {
+                let mut table = Table::replayed("items")
+                    .column(Column::new("key", Affinity::Text).required())
+                    .column(Column::new("title", Affinity::Text).required())
+                    .primary_key(["key"]);
+                let mut schema = Schema::builder("sync", version);
+                for step in 2..=version {
+                    table = table.column(Column::new(format!("note{step}"), Affinity::Text));
+                    schema = schema.migration(step, [format!("UPDATE items SET note{step}=title")]);
+                }
+                let config = configuration(&schema.table(table).build()?)?;
+                let hosted = Database::host(&config, Install::Installed, Arc::default()).await?;
+                hosted.database.close().await?;
+                if !matches!(version, 5 | 9) {
+                    continue;
+                }
+                measure_history();
+                let hosted = Database::host(&config, Install::Installed, Arc::default()).await?;
+                let work = take_history_work();
+                let node = hosted.node.upgrade().ok_or("reopened node")?;
+                let count = node.replica.shared_tip_graph(scope).await?.openings().len();
+                println!(
+                    "history-r10 openings={count} visits={} historic={}",
+                    work.opening_visits, work.historic_openings
+                );
+                assert_eq!(count, version as usize - 1);
+                assert_eq!(
+                    read_rows(
+                        &node,
+                        &format!("SELECT count(*) FROM items WHERE note{version}=title")
+                    )
+                    .await?,
+                    vec![vec![SqlValue::Integer(1)]]
+                );
+                measurements.push((count, work));
+                drop(node);
+                hosted.database.close().await?;
+            }
+            for (count, work) in measurements {
+                assert_eq!(work.opening_visits, count);
+                assert_eq!(work.historic_openings, count);
+            }
+            Ok(())
+        })
+        .await
+}

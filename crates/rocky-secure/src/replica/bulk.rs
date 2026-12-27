@@ -124,8 +124,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         let graph = self.graph_for(domain)?;
-        let mut openings = graph.openings().iter();
-        let Some(opening) = openings.find(|opening| opening.tip().ok() == Some(tip)) else {
+        let Some(opening) = graph.opening(tip).map_err(credential)? else {
             return Ok(false);
         };
         let parent = graph
@@ -455,7 +454,7 @@ impl<A: RowApplication> Inner<A> {
                 .map(|(scope, _)| *scope)
                 .ok_or_else(|| denied("follow required"))?;
             let graph = inner.graph_for(scope)?;
-            let Some(opening) = graph.openings().iter().find(|o| o.tip().ok() == Some(tip)) else {
+            let Some(opening) = graph.opening(tip).map_err(credential)? else {
                 continue;
             };
             let close = graph

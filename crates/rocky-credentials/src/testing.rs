@@ -231,6 +231,8 @@ pub struct HistoryWork {
     pub seal_checks: usize,
     pub frontier_folds: usize,
     pub source_hops: usize,
+    pub opening_visits: usize,
+    pub historic_openings: usize,
     pub statement_bytes: usize,
     pub moves: usize,
 }

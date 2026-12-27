@@ -348,7 +348,10 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         self.keep_outcomes(id).await?;
         self.conn
-            .execute("DELETE FROM secure_replayed WHERE scope=?", [id])
+            .execute(
+                "DELETE FROM secure_replayed WHERE scope=?1 AND (sealed=0 OR deciding_seal NOT IN(SELECT seal FROM secure_seal_bounds WHERE scope=?1) OR NOT EXISTS(SELECT 1 FROM secure_applied_before a WHERE a.hash=secure_replayed.hash))",
+                [id],
+            )
             .await?;
         let Some((table_name, condition, values)) = self.scope_rows(scope)? else {
             return Ok(());

@@ -701,8 +701,9 @@ impl History {
     async fn answers(&mut self, i: usize) {
         let held = self.held(i).await;
         let replica = &self.replicas[i];
-        let tip = replica.followed_tip().await;
-        let graph = replica.tip_graph(self.lineage.domain).await.unwrap();
+        let (domain, name) = replica.followed_bookmark().await.unwrap();
+        let graph = replica.tip_graph(domain).await.unwrap();
+        let tip = graph.bookmark(&name).unwrap().unwrap();
         let close = graph.seal(tip).unwrap().map(|seal| seal.id().unwrap());
         for (index, commit) in self.commits.iter().enumerate() {
             let place = (i, tip, close, commit.id);
@@ -1111,6 +1112,43 @@ fn mixed_held_history_sweep() {
         parameter("ROCKY_HELD_SEED", 0),
         parameter("ROCKY_HELD_SEEDS", 500),
     );
+}
+
+#[tokio::test]
+async fn a_pending_switch_keeps_shared_decisions_and_restores_main_on_return() {
+    let _entropy = repeatable(133);
+    let mut history = Box::pin(History::new(133)).await;
+    let domain = history.lineage.domain;
+    let shared = history.commits[1].id;
+    history.write(0, true).await;
+    let on_main = history.commits[2].id;
+    history.seal(0, false, false).await;
+    history.replicas[0].finalize_path(domain).await.unwrap();
+    let main = history.replicas[0].followed_tip().await;
+    let applied = |sealed| Some(TransactionOutcome::Applied { sealed });
+    for (name, on_main_stands) in [("main", true), ("without", false), ("main", true)] {
+        let replica = &history.replicas[0];
+        let target = replica.follow_bookmark(domain, name).await.unwrap();
+        assert_eq!(replica.followed_tip().await, main);
+        assert_eq!(target == main, on_main_stands);
+        assert_eq!(
+            replica
+                .pending_schema()
+                .await
+                .unwrap()
+                .map(|pending| pending.tip),
+            (!on_main_stands).then_some(target)
+        );
+        assert_eq!(
+            replica.transaction_outcome(shared).await.unwrap(),
+            applied(true)
+        );
+        assert_eq!(
+            replica.transaction_outcome(on_main).await.unwrap(),
+            applied(on_main_stands)
+        );
+        history.answers(0).await;
+    }
 }
 
 #[tokio::test]

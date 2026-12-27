@@ -1198,8 +1198,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(self
                 .served_checkpoint(scope)
                 .await?
-                .map(|(_, signed)| signed)
-                .filter(|signed| signed.signer() != peer));
+                .map(|(_, signed)| signed));
         }
         if !self.can_read_key(scope, &self.local_grants(time)?) {
             return Ok(None);
@@ -1220,11 +1219,10 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Ok(None);
         };
-        if signed.signer() == peer
-            || self
-                .manifest_of_tip(signed.statement.tip)
-                .and_then(|manifest| self.admits(manifest))
-                .is_err()
+        if self
+            .manifest_of_tip(signed.statement.tip)
+            .and_then(|manifest| self.admits(manifest))
+            .is_err()
             || signed.statement.key_epoch() != Some(key_epoch)
             || signed.verify_authority(self, time).is_err()
         {
@@ -1233,7 +1231,6 @@ impl<A: RowApplication> Inner<A> {
         Ok(self
             .served_checkpoint(scope)
             .await?
-            .filter(|(_, signed)| signed.signer() != peer)
             .map(|(_, signed)| signed))
     }
 
@@ -1386,6 +1383,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Some(installed) => installed.id()? == signed.id()?,
             None => false,
         })
+    }
+    pub(crate) async fn takes_offer(&self, signed: &SignedCheckpoint) -> Result<bool, Error> {
+        if signed.signer() != self.node_key() {
+            return Ok(true);
+        }
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.lost_its_base(signed.statement.scope).await
     }
     pub(crate) async fn owns_checkpoint_signer(&self, signed: &SignedCheckpoint) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;

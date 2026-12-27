@@ -338,16 +338,22 @@ pub(crate) fn revoking_as(
     mode: rocky_credentials::RevocationMode,
     time: u64,
 ) -> RevocationSet {
-    let statement = Revocation {
-        app,
-        issuer: publisher.public_key(),
-        time,
-        nodes: BTreeSet::new(),
-        identities: users.iter().copied().collect(),
-        capabilities: capabilities.iter().copied().collect(),
-        cut: Default::default(),
-        mode,
-    };
+    signed_removal(
+        publisher,
+        Revocation {
+            app,
+            issuer: publisher.public_key(),
+            time,
+            nodes: BTreeSet::new(),
+            identities: users.iter().copied().collect(),
+            capabilities: capabilities.iter().copied().collect(),
+            cut: Default::default(),
+            mode,
+        },
+    )
+}
+pub(crate) fn signed_removal(publisher: &PrivateKey, statement: Revocation) -> RevocationSet {
+    let app = statement.app;
     RevocationSet::try_from(vec![
         SignedRevocation::sign_in(
             statement,

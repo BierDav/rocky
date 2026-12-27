@@ -498,17 +498,7 @@ async fn a_write_that_waits_for_good_holds_up_nothing_else() {
     let rows = titles(&line.devices[WINS]).await;
     assert_eq!(rows.len(), 3);
     assert_eq!(titles(reads).await, rows);
-    let blockers = reads.blockers().await.unwrap();
-    assert!(
-        matches!(
-            blockers.as_slice(),
-            [crate::Blocker {
-                kind: crate::BlockerKind::PendingFrames { count: 1, .. },
-                ..
-            }]
-        ),
-        "{blockers:?}"
-    );
+    assert_eq!(reads.blockers().await.unwrap(), Vec::new());
 }
 
 #[tokio::test]

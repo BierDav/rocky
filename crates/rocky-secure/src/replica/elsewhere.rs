@@ -171,13 +171,11 @@ impl<A: RowApplication> Inner<A> {
             TipId(checkpoint::row_of(tip)?),
             self.workspace.tip,
         )?;
-        let through = match path.admitted_runs(author, (first, end))?.first() {
-            Some((admitted, _)) if *admitted == first => return Ok(None),
-            Some((admitted, _)) => admitted - 1,
-            None => end,
-        };
+        if path.admitted_through(author, (first, end))?.is_some() {
+            return Ok(None);
+        }
         let start = log_position(*log_sequence)?;
-        let through = start + (through - first);
+        let through = start + (end - first);
         self.left_out_writes()
             .left_out
             .entry((scope.clone(), signer.clone()))

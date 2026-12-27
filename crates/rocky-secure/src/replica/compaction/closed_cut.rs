@@ -413,7 +413,7 @@ impl Standing {
     fn moved_on(
         written: AuthorMark,
         place: Option<(i64, i64)>,
-        path: &FramePath<'_>,
+        path: &FramePath,
         abandoned: &[AuthorMark],
     ) -> Result<Self, Error> {
         Ok(
@@ -440,7 +440,7 @@ fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
 pub(in crate::replica) fn names_its_transaction(
     written: AuthorMark,
     place: Option<(i64, i64)>,
-    path: &FramePath<'_>,
+    path: &FramePath,
     abandoned: &[AuthorMark],
 ) -> Result<bool, Error> {
     let later_members = place.map_or(0, |(member, members)| members - 1 - member);

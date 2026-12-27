@@ -684,10 +684,40 @@ impl<A: RowApplication> Inner<A> {
         Ok(deferred)
     }
 
+    #[cfg(test)]
     pub(crate) async fn compute_tip_frontier(
         &self,
         scope: ResourceScope,
     ) -> Result<ScopeFrontier, Error> {
+        Ok(self.compute_log_frontier(scope).await?.reported)
+    }
+
+    async fn retained_between(
+        &self,
+        scope: ResourceScope,
+        author: &[u8; 32],
+        start: u64,
+        end: u64,
+    ) -> Result<bool, Error> {
+        let rows = collect_rows(self.conn.query(
+            "SELECT count(*) FROM secure_operations WHERE author=? AND scope=? AND status='held' AND sequence>=? AND sequence<?",
+            bindings(vec![
+                SqlValue::Blob(author.to_vec()),
+                SqlValue::Blob(encode(&scope)?),
+                SqlValue::Integer(start as i64),
+                SqlValue::Integer(end as i64),
+            ]),
+        ).await?).await?;
+        let Some([SqlValue::Integer(count)]) = rows.first().map(Vec::as_slice) else {
+            return Err(Error::Corrupt("held log count".into()));
+        };
+        Ok(*count == (end - start) as i64)
+    }
+
+    pub(super) async fn compute_log_frontier(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<frontiers::LogFrontier, Error> {
         #[cfg(test)]
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
         let mut positions = BTreeMap::<[u8; 32], (Runs, Runs)>::new();
@@ -716,6 +746,7 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let mut logs = Vec::new();
+        let mut excluded = BTreeMap::new();
         for author in positions
             .keys()
             .chain(starts.keys())
@@ -723,17 +754,31 @@ impl<A: RowApplication> Inner<A> {
             .collect::<BTreeSet<_>>()
         {
             let start = starts.get(&author).copied().unwrap_or(0);
-            let (held, applied) = positions
-                .get(&author)
-                .map_or((start, start), |(held, applied)| {
-                    (held.through(start), applied.through(start))
-                });
+            let mut held = start;
+            let mut applied = start;
+            let mut skipped = Runs::default();
+            if let Some((visible, settled)) = positions.get(&author) {
+                applied = settled.through(start);
+                for (&first, &last) in &visible.0 {
+                    if first > held {
+                        if !self.retained_between(scope, &author, held, first).await? {
+                            break;
+                        }
+                        skipped.insert(held, first - 1);
+                    }
+                    held = held.max(last + 1);
+                }
+            }
             if held > 0 {
                 #[cfg(test)]
                 self.frontier_author_decodes.fetch_add(1, Ordering::Relaxed);
+                let author = PublicKey::from_bytes(&author)
+                    .map_err(|_| Error::Corrupt("log range signer".into()))?;
+                if !skipped.0.is_empty() {
+                    excluded.insert(author, skipped);
+                }
                 logs.push(FrontierLog {
-                    author: PublicKey::from_bytes(&author)
-                        .map_err(|_| Error::Corrupt("log range signer".into()))?,
+                    author,
                     held,
                     applied: applied.min(held),
                 });
@@ -748,7 +793,10 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("frontier index differs from headers".into()));
             }
         }
-        Ok(frontier)
+        Ok(frontiers::LogFrontier {
+            reported: frontier,
+            excluded,
+        })
     }
 }
 

@@ -3,8 +3,12 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Frontiers {
     generation: u64,
-    entries: HashMap<ResourceScope, (u64, TipId, ScopeFrontier)>,
+    entries: HashMap<ResourceScope, (u64, TipId, Arc<LogFrontier>)>,
     pub(super) replay_ledger: Option<ReplayLedger>,
+}
+pub(super) struct LogFrontier {
+    pub(super) reported: ScopeFrontier,
+    pub(super) excluded: BTreeMap<PublicKey, positions::Runs>,
 }
 pub(super) struct ReplayLedger {
     pub(super) id: i64,
@@ -65,7 +69,7 @@ impl<A> Inner<A> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
-    pub(crate) fn cached_frontier(&self, scope: ResourceScope) -> Option<ScopeFrontier> {
+    pub(super) fn cached_frontier(&self, scope: ResourceScope) -> Option<Arc<LogFrontier>> {
         let cache = self
             .tip_frontiers
             .lock()
@@ -78,14 +82,14 @@ impl<A> Inner<A> {
             })
             .map(|(_, _, frontier)| frontier.clone())
     }
-    pub(super) fn cache_frontier(&self, frontier: &ScopeFrontier) {
+    pub(super) fn cache_frontier(&self, frontier: &Arc<LogFrontier>) {
         let mut cache = self
             .tip_frontiers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = cache.generation;
         cache.entries.insert(
-            frontier.scope,
+            frontier.reported.scope,
             (generation, self.workspace.tip, frontier.clone()),
         );
     }

@@ -1404,8 +1404,8 @@ async fn revoked_continuation(state: ReaderState) {
             reader.finalize_path(lineage.domain).await.unwrap();
         }
         let newcomer = open_at_the_sealed_schema(&lineage, &dir, "newcomer", &key(88)).await;
-        newcomer.learn_revocations(&revoked).await.unwrap();
         crate::tests::exchange_graphs(&early, &newcomer, lineage.domain).await;
+        newcomer.learn_revocations(&revoked).await.unwrap();
         newcomer.receive(frame.clone()).await.unwrap();
         if let Some((_, later)) = &conflict {
             newcomer.receive(later.clone()).await.unwrap();

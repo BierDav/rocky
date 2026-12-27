@@ -170,6 +170,27 @@ impl<A: RowApplication> Inner<A> {
         self.reposition_from(scope, id, floor, first).await
     }
 
+    pub(in crate::replica) async fn take_returned_writes_into_their_cuts(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<(), Error> {
+        let first_cut = collect_rows(self.conn.query(
+            "SELECT b.position,r.deciding_seal FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope JOIN secure_seal_bounds b ON b.scope=r.scope AND b.seal=r.deciding_seal WHERE r.scope=? AND r.sealed=1 AND a.position>b.position ORDER BY b.position LIMIT 1",
+            [id],
+        ).await?).await?;
+        match first_cut.first().map(Vec::as_slice) {
+            None => Ok(()),
+            Some([SqlValue::Integer(position), SqlValue::Blob(seal)]) => {
+                if !self.follows_decision(checkpoint::row_of(seal)?)? {
+                    return Ok(());
+                }
+                self.invalidate_cuts_from(scope, id, *position).await
+            }
+            Some(_) => Err(Error::Corrupt("returned write behind its cut".into())),
+        }
+    }
+
     pub(in crate::replica) async fn reposition_cuts(
         &self,
         scope: ResourceScope,

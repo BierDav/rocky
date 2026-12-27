@@ -1474,7 +1474,14 @@ async fn relay_with_pages_of_two_signers(seed: u8) -> MixedRelay {
     for (source, quota) in [(&a, ONE_ROW), (&b, 248 * 1024)] {
         let signed = offered(source, &lineage, relay_key, items).await;
         let id = signed.id().unwrap();
-        relay.begin_rebootstrap(signed).await.unwrap();
+        relay
+            .begin_import(
+                signed,
+                false,
+                crate::replica::checkpoint::DownloadStart::Resume,
+            )
+            .await
+            .unwrap();
         let (_, mut after, _) = relay.rebootstrap_progress(items).await.unwrap().unwrap();
         assert_eq!(after.is_some(), mixed.is_some());
         loop {

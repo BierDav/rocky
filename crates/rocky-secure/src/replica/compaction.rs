@@ -433,21 +433,6 @@ impl<A: RowApplication> Inner<A> {
         .await
         .map(|mut cuts| cuts.pop())
     }
-    pub(super) async fn drop_seal_bounds(&self, id: i64, position: i64) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "DELETE FROM secure_seal_drops WHERE scope=?1 AND depth IN(SELECT depth FROM secure_seal_bounds WHERE scope=?1 AND position<=?2)",
-                [id, position],
-            )
-            .await?;
-        self.conn
-            .execute(
-                "DELETE FROM secure_seal_bounds WHERE scope=? AND position<=?",
-                [id, position],
-            )
-            .await?;
-        Ok(())
-    }
     pub(super) async fn seal_finalized(&self, scope: ResourceScope) -> Result<bool, Error> {
         if !self.graphs.contains_key(&scope.domain) {
             return Ok(false);
@@ -1810,7 +1795,16 @@ impl<A: RowApplication> Inner<A> {
             }
             valid += 1;
         }
-        if valid == finalized.len() {
+        let cuts_stand = if valid < finalized.len() {
+            false
+        } else if let Some((depth, seal)) = self.newest_cut(domain).await?
+            && finalized.last().is_none_or(|last| last.depth < depth)
+        {
+            self.follows_decision(seal)?
+        } else {
+            true
+        };
+        if cuts_stand {
             self.conn
                 .execute(
                     "DELETE FROM secure_compaction_lost WHERE domain=?",
@@ -1877,18 +1871,17 @@ impl<A: RowApplication> Inner<A> {
         restore: bool,
         removed: BTreeSet<i64>,
     ) -> Result<bool, Error> {
-        let Some(first) = finalized.get(valid) else {
-            return Ok(false);
-        };
-        self.conn
-            .execute(
-                "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
-                bindings(vec![
-                    SqlValue::Blob(encode(&domain)?),
-                    SqlValue::Integer(first.depth),
-                ]),
-            )
-            .await?;
+        if let Some(first) = finalized.get(valid) {
+            self.conn
+                .execute(
+                    "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&domain)?),
+                        SqlValue::Integer(first.depth),
+                    ]),
+                )
+                .await?;
+        }
         let mut reopened = false;
         let open = self.open_era(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {

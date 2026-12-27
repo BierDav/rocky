@@ -231,11 +231,13 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 read_rows(&nearby, "SELECT key FROM items ORDER BY key").await?
             );
             let dials = race.hub.dials_to(race.winner_name);
-            pass(device).await?;
+            let waiting = device.replica.blockers().await?;
+            let report = pass(device).await?;
             assert_eq!(
                 race.hub.dials_to(race.winner_name),
                 dials,
-                "a device that waits for nothing asks its nearby peer alone"
+                "a device that waits for nothing asks its nearby peer alone: {waiting:?}, then {:?}: {report}",
+                device.replica.blockers().await?
             );
             for node in [device, source, &nearby] {
                 node.detach().await;

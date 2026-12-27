@@ -233,9 +233,52 @@ impl Runs {
         }
         next
     }
+    pub(super) fn end_of(&self, at: u64) -> Option<u64> {
+        self.0
+            .range(..=at)
+            .next_back()
+            .map(|(_, &end)| end)
+            .filter(|end| *end >= at)
+    }
     #[cfg(test)]
     fn expand(&self) -> BTreeSet<u64> {
         self.0.iter().flat_map(|(a, b)| *a..=*b).collect()
+    }
+}
+
+#[derive(Default)]
+struct LogRuns {
+    on_the_path: Runs,
+    retained: Runs,
+    settled: Runs,
+}
+impl LogRuns {
+    fn insert(&mut self, (start, end): (u64, u64), on_the_path: &[(u64, u64)], applied: bool) {
+        self.retained.insert(start, end);
+        let mut next = start;
+        for &(first, last) in on_the_path {
+            self.on_the_path.insert(first, last);
+            if applied {
+                self.settled.insert(first, last);
+            }
+            if next < first {
+                self.settled.insert(next, first - 1);
+            }
+            next = last + 1;
+        }
+        if next <= end {
+            self.settled.insert(next, end);
+        }
+    }
+    fn reach(&self, start: u64) -> (u64, u64) {
+        let retained = self.retained.through(start);
+        let held = self
+            .on_the_path
+            .0
+            .range(..retained)
+            .next_back()
+            .map_or(start, |(_, last)| start.max(last + 1));
+        (held, self.settled.through(start).min(held))
     }
 }
 
@@ -648,9 +691,10 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn pending_at(
         &self,
         scope: ResourceScope,
+        seal: &SignedSeal,
         frontier: &[rocky_credentials::AuthorMark],
     ) -> Result<bool, Error> {
-        Ok(self
+        let any = self
             .position_ranges(scope.domain)
             .await?
             .iter()
@@ -661,7 +705,31 @@ impl<A: RowApplication> Inner<A> {
                     && frontier
                         .iter()
                         .any(|mark| mark.author == range.author && range.start <= mark.sequence)
-            }))
+            });
+        if !any {
+            return Ok(false);
+        }
+        let corrupt = || Error::Corrupt("pending log range".into());
+        let graph = self.graph_for(scope.domain)?;
+        let blob = encode(&scope)?;
+        for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
+            let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
+            let covered = Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+                .admitted_runs(stored_writer(author)?, interval(*start, *end)?)?;
+            for (first, last) in covered {
+                let pending = collect_rows(self.conn.query("SELECT 1 FROM secure_position_sources WHERE scope=? AND tip=? AND author=? AND sequence BETWEEN ? AND ? AND kind=0 AND pending=1 LIMIT 1", bindings(vec![
+                    SqlValue::Blob(blob.clone()),
+                    SqlValue::Blob(tip.clone()),
+                    SqlValue::Blob(author.clone()),
+                    SqlValue::Integer(i64::try_from(first).map_err(|_| corrupt())?),
+                    SqlValue::Integer(i64::try_from(last).map_err(|_| corrupt())?),
+                ])).await?).await?;
+                if !pending.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     pub(in crate::replica) async fn deferred_at(
         &self,
@@ -684,43 +752,13 @@ impl<A: RowApplication> Inner<A> {
         Ok(deferred)
     }
 
-    #[cfg(test)]
     pub(crate) async fn compute_tip_frontier(
         &self,
         scope: ResourceScope,
     ) -> Result<ScopeFrontier, Error> {
-        Ok(self.compute_log_frontier(scope).await?.reported)
-    }
-
-    async fn retained_between(
-        &self,
-        scope: ResourceScope,
-        author: &[u8; 32],
-        start: u64,
-        end: u64,
-    ) -> Result<bool, Error> {
-        let rows = collect_rows(self.conn.query(
-            "SELECT count(*) FROM secure_operations WHERE author=? AND scope=? AND status='held' AND sequence>=? AND sequence<?",
-            bindings(vec![
-                SqlValue::Blob(author.to_vec()),
-                SqlValue::Blob(encode(&scope)?),
-                SqlValue::Integer(start as i64),
-                SqlValue::Integer(end as i64),
-            ]),
-        ).await?).await?;
-        let Some([SqlValue::Integer(count)]) = rows.first().map(Vec::as_slice) else {
-            return Err(Error::Corrupt("held log count".into()));
-        };
-        Ok(*count == (end - start) as i64)
-    }
-
-    pub(super) async fn compute_log_frontier(
-        &self,
-        scope: ResourceScope,
-    ) -> Result<frontiers::LogFrontier, Error> {
         #[cfg(test)]
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
-        let mut positions = BTreeMap::<[u8; 32], (Runs, Runs)>::new();
+        let mut positions = BTreeMap::<[u8; 32], LogRuns>::new();
         let graph = self.graph_for(scope.domain)?;
         let mut paths = Self::target_frame_paths(graph, self.workspace.tip)?;
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
@@ -731,12 +769,11 @@ impl<A: RowApplication> Inner<A> {
             let (start, end) = interval(*start,*end)?;
             let shifted = |n: u64, delta: i128| -> Result<u64, Error> { u64::try_from(i128::from(n) + delta).map_err(|_| Error::Corrupt("log range coordinates".into())) };
             let delta = i128::from(*delta);
+            let mut on_the_path = Vec::new();
             for (first, last) in paths.path::<A>(tip)?.admitted_runs(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
-                let (first, last) = (shifted(first, -delta)?, shifted(last, -delta)?);
-                let runs = positions.entry(author).or_default();
-                runs.0.insert(first, last);
-                if *applied != 0 { runs.1.insert(first, last); }
+                on_the_path.push((shifted(first, -delta)?, shifted(last, -delta)?));
             }
+            positions.entry(author).or_default().insert((start, end), &on_the_path, *applied != 0);
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {
@@ -745,7 +782,6 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let mut logs = Vec::new();
-        let mut excluded = BTreeMap::new();
         for author in positions
             .keys()
             .chain(starts.keys())
@@ -753,33 +789,18 @@ impl<A: RowApplication> Inner<A> {
             .collect::<BTreeSet<_>>()
         {
             let start = starts.get(&author).copied().unwrap_or(0);
-            let mut held = start;
-            let mut applied = start;
-            let mut skipped = Runs::default();
-            if let Some((visible, settled)) = positions.get(&author) {
-                applied = settled.through(start);
-                for (&first, &last) in &visible.0 {
-                    if first > held {
-                        if !self.retained_between(scope, &author, held, first).await? {
-                            break;
-                        }
-                        skipped.insert(held, first - 1);
-                    }
-                    held = held.max(last + 1);
-                }
-            }
+            let (held, applied) = positions
+                .get(&author)
+                .map_or((start, start), |runs| runs.reach(start));
             if held > 0 {
                 #[cfg(test)]
                 self.frontier_author_decodes.fetch_add(1, Ordering::Relaxed);
                 let author = PublicKey::from_bytes(&author)
                     .map_err(|_| Error::Corrupt("log range signer".into()))?;
-                if !skipped.0.is_empty() {
-                    excluded.insert(author, skipped);
-                }
                 logs.push(FrontierLog {
                     author,
                     held,
-                    applied: applied.min(held),
+                    applied,
                 });
             }
         }
@@ -792,10 +813,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("frontier index differs from headers".into()));
             }
         }
-        Ok(frontiers::LogFrontier {
-            reported: frontier,
-            excluded,
-        })
+        Ok(frontier)
     }
 }
 

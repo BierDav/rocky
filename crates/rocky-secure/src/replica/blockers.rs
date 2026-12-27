@@ -562,7 +562,7 @@ impl<A: RowApplication> Inner<A> {
         let records = collect_rows(
             self.conn
                 .query(
-                    "SELECT h.scope,h.author,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
+                    "SELECT h.scope,h.author,h.sequence,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
                     bindings(vec![
                         SqlValue::Blob(after.0),
                         SqlValue::Blob(after.1),
@@ -578,6 +578,7 @@ impl<A: RowApplication> Inner<A> {
             let [
                 SqlValue::Blob(scope),
                 SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
                 SqlValue::Blob(hash),
                 SqlValue::Integer(count),
                 failure,
@@ -586,6 +587,17 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("pending operation".into()));
             };
             last = Some((scope.clone(), author.clone()));
+            let head = (*sequence, hash.clone(), scope.clone(), author.clone());
+            let Some((first, hash, ..)) = self.first_not_set_apart(head).await? else {
+                continue;
+            };
+            let later;
+            let (count, failure) = if first == *sequence {
+                (count, failure)
+            } else {
+                later = self.pending_from(scope, author, first, &hash).await?;
+                (&later.0, &later.1)
+            };
             let scope: ResourceScope = decode(scope)?;
             if let SqlValue::Text(reason) = failure {
                 *pending
@@ -594,11 +606,7 @@ impl<A: RowApplication> Inner<A> {
                     .or_default() += *count as u64;
                 continue;
             }
-            let hash = Hash::from_bytes(
-                hash.as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("pending operation".into()))?,
-            );
+            let hash = checkpoint::hash_of(&hash)?;
             let reason = self
                 .waits
                 .get(&hash)
@@ -620,6 +628,27 @@ impl<A: RowApplication> Inner<A> {
                 .or_default() += *count as u64;
         }
         Ok(last.filter(|_| full))
+    }
+    async fn pending_from(
+        &self,
+        scope: &[u8],
+        author: &[u8],
+        first: i64,
+        hash: &[u8],
+    ) -> Result<(i64, SqlValue), Error> {
+        let records = collect_rows(self.conn.query(
+            "SELECT count(*),(SELECT reason FROM secure_quarantine WHERE hash=?) FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND scope=? AND author=? AND sequence>=?",
+            bindings(vec![
+                SqlValue::Blob(hash.to_vec()),
+                SqlValue::Blob(scope.to_vec()),
+                SqlValue::Blob(author.to_vec()),
+                SqlValue::Integer(first),
+            ]),
+        ).await?).await?;
+        match records.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(count), failure]) => Ok((*count, failure.clone())),
+            _ => Err(Error::Corrupt("pending operation".into())),
+        }
     }
     async fn scope_state_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let mut blockers = Vec::new();

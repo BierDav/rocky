@@ -217,6 +217,7 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
             after: None,
             quota: 1024,
             window: 4,
+            budget: MAX_SECURE_BYTES,
         }
         .into(),
     ]

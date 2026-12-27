@@ -568,6 +568,7 @@ enum Schedule {
     Alternating,
     Disconnect,
     Grouped,
+    AcrossBatches,
     Control,
 }
 async fn competing_offers(wanted: bool, schedule: Schedule) {
@@ -584,6 +585,7 @@ async fn competing_offers(wanted: bool, schedule: Schedule) {
     follow_main(&lineage, &a).await;
     let (rows, size) = match schedule {
         Schedule::Control | Schedule::Grouped => (6, 28_000),
+        Schedule::AcrossBatches => (20, 70_000),
         _ => (7, 100_000),
     };
     for n in 0..rows {
@@ -653,6 +655,7 @@ async fn competing_offers(wanted: bool, schedule: Schedule) {
             Schedule::Alternating => pass % 2 == 0,
             Schedule::Disconnect => pass == 0,
             Schedule::Grouped => matches!(pass % 4, 0 | 3),
+            Schedule::AcrossBatches => pass < 9,
             Schedule::Control => true,
         };
         let source = if from_a { (&a, &a_key) } else { (&b, &b_key) };
@@ -755,12 +758,17 @@ async fn verify_relay(
         )
         .await
         .unwrap();
-    if first.source.take().is_some() {
+    let foreign = first.source.is_some();
+    if foreign && next.rebootstrap_progress(items).await.unwrap().is_none() {
         next.begin_rebootstrap(ordinary.unwrap()).await.unwrap();
+        let mut wrong = first.clone();
+        wrong.origin = expected;
+        assert!(next.stage_checkpoint_page(wrong).await.is_err());
+        first.source = None;
         assert!(next.stage_checkpoint_page(first).await.is_err());
         assert_eq!(next.imported_rows(items, expected).await.unwrap(), 0);
     }
-    let (mut client, server) = crate::network::link::testing::sessions(
+    let (mut client, mut server) = crate::network::link::testing::sessions(
         (&next, next_key.clone(), credentials),
         (&device, key.clone(), lineage.credentials(3, key)),
     )
@@ -772,10 +780,15 @@ async fn verify_relay(
             assert_eq!(report.checkpoint, expected);
             client.close().await.unwrap();
         },
-        serve(server, &device)
+        server.serve_counting_pages(&device)
     );
+    if foreign {
+        assert_eq!(server.sent_counts.checkpoint_origins, 1);
+    }
     assert_eq!(next.scope_base_seal(items).await, Some(seal));
-    assert_eq!(titles(&next).await, titles(&device).await);
+    let query = "SELECT key,title,note FROM items ORDER BY key";
+    assert_eq!(select(&next, query).await, select(&device, query).await);
+    next.close().await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1175,4 +1188,208 @@ async fn interrupted_replacement(disconnect: bool) {
     planning_session(&lineage, (&device, &key), (&host, &host_key), items, false).await;
     assert_eq!(base(&device, items).await, Some(small));
     assert_eq!(titles(&device).await, titles(&host).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_page_origin_is_sent_once_across_staging_batches() {
+    competing_offers(false, Schedule::AcrossBatches).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relay_pages_fit_with_a_full_list_of_sealed_outcomes() {
+    let mut lineage = Lineage::pinned(221);
+    let dir = Scratch::new().await;
+    let [a_key, b_key, key] = [222, 223, 224].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    lineage.only_reads = Some((key.public_key(), "items"));
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    follow_main(&lineage, &a).await;
+    exchange_graphs(&a, &b, lineage.domain).await;
+    for n in 0..crate::MAX_SEALED_OUTCOMES {
+        let row = n.to_string();
+        insert(&a, &row, "a").await;
+        insert(&b, &row, "b").await;
+        if (n + 1) % 16 == 0 {
+            sync(&lineage, &b, &a, &a_key).await;
+            sync(&lineage, &a, &b, &b_key).await;
+        }
+    }
+    super::super::generations::write(&a, "DELETE FROM items WHERE key NOT IN ('0','1','2','3')")
+        .await;
+    for n in 0..4 {
+        update(&a, &n.to_string(), &"x".repeat(113 * 1024)).await;
+        session(&a)
+            .await
+            .run(
+                "UPDATE items SET note=? WHERE key=?",
+                vec![text(&"y".repeat(112 * 1024)), text(&n.to_string())],
+            )
+            .await
+            .unwrap();
+    }
+    let sealed = seal(&lineage, &a).await.id().unwrap();
+    sync(&lineage, &a, &b, &b_key).await;
+    for source in [&a, &b] {
+        assert_eq!(
+            source.compact(lineage.domain, 0).await.unwrap().compacted,
+            Some(sealed)
+        );
+        list_checkpoints(&lineage, source).await;
+        exchange_graphs(source, &device, lineage.domain).await;
+    }
+    let first = offered(&a, &lineage, &key, items).await;
+    let last = offered(&b, &lineage, &key, items).await;
+    for offer in [&first, &last] {
+        assert_eq!(
+            offer.statement.outcomes.listed.len(),
+            crate::MAX_SEALED_OUTCOMES
+        );
+        assert_eq!(offer.statement.rows.count, 4);
+    }
+    let first_id = first.id().unwrap();
+    let last_id = last.id().unwrap();
+    assert_ne!(first_id, last_id);
+    let statement_size = first.to_bytes().unwrap().len();
+    let quota = 248 * 1024;
+    assert!(statement_size < quota);
+    device.begin_rebootstrap(first).await.unwrap();
+    let credentials = lineage.credentials(3, &key);
+    let mut cursor = None;
+    for _ in 0..2 {
+        let page = a
+            .checkpoint_page(
+                key.public_key(),
+                &credentials,
+                items,
+                first_id,
+                cursor,
+                quota,
+            )
+            .await
+            .unwrap();
+        let size = encode(&page).unwrap().len();
+        assert!(
+            size <= quota && size + statement_size > quota,
+            "{size} + {statement_size}"
+        );
+        cursor = page.next;
+        assert!(cursor.is_some());
+        device.stage_checkpoint_page(page).await.unwrap();
+    }
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), credentials),
+        (&b, b_key.clone(), lineage.credentials(3, &b_key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            let report = client.rebootstrap(&device, items, quota).await.unwrap();
+            assert_eq!(report.checkpoint, last_id);
+            client.close().await.unwrap();
+        },
+        server.serve_counting_pages(&b)
+    );
+    assert_eq!(server.sent_counts.checkpoint_pages, 2);
+    let query = "SELECT key,title,note FROM items ORDER BY key";
+    assert_eq!(select(&device, query).await, select(&b, query).await);
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let next_key = PrivateKey::from_bytes(&[202; 32]);
+    let next = open(&lineage, &dir, "next", &next_key).await;
+    exchange_graphs(&device, &next, lineage.domain).await;
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&next, next_key.clone(), lineage.credentials(3, &next_key)),
+        (&device, key.clone(), lineage.credentials(3, &key)),
+    )
+    .await
+    .unwrap();
+    let (result, ()) = tokio::join!(
+        async {
+            let result = client.rebootstrap(&next, items, quota).await;
+            drop(client);
+            result
+        },
+        server.serve_until_origin(&device)
+    );
+    assert!(
+        matches!(&result, Err(Error::Io(_)) | Err(Error::Closed))
+            || matches!(&result,Err(Error::Application(cause)) if cause.is::<crate::network::link::LinkEnded>()),
+        "{result:?}"
+    );
+    assert_eq!(next.imported_rows(items, last_id).await.unwrap(), 0);
+    assert_eq!(
+        next.rebootstrap_progress(items).await.unwrap(),
+        Some((last_id, None, false))
+    );
+    next.close().await;
+    let next = open(&lineage, &dir, "next", &next_key).await;
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&next, next_key.clone(), lineage.credentials(3, &next_key)),
+        (&device, key.clone(), lineage.credentials(3, &key)),
+    )
+    .await
+    .unwrap();
+    let mut server =
+        server.with_budget(last.to_bytes().unwrap().len() + statement_size + 300 * 1024);
+    tokio::join!(
+        async {
+            let partial = client
+                .bootstrap_scope(&next, items, quota)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(partial.catch_up.exhausted && partial.rebootstrap.is_none());
+            client.close().await.unwrap();
+        },
+        server.serve_counting_pages(&device)
+    );
+    assert_eq!(server.sent_counts.checkpoint_pages, 1);
+    assert_eq!(server.sent_counts.checkpoint_origins, 1);
+    assert_eq!(next.imported_rows(items, last_id).await.unwrap(), 1);
+    next.close().await;
+    let next = open(&lineage, &dir, "next", &next_key).await;
+    assert_eq!(next.imported_rows(items, last_id).await.unwrap(), 1);
+    assert_eq!(
+        next.staged_page_origin(items, first_id)
+            .await
+            .unwrap()
+            .id()
+            .unwrap(),
+        first_id
+    );
+    next.close().await;
+    device.close().await;
+    verify_relay(&lineage, &dir, &key, items, sealed, last_id).await;
+    let next = open(&lineage, &dir, "next", &next_key).await;
+    let final_key = PrivateKey::from_bytes(&[225; 32]);
+    let final_device = open(&lineage, &dir, "final", &final_key).await;
+    exchange_graphs(&next, &final_device, lineage.domain).await;
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (
+            &final_device,
+            final_key.clone(),
+            lineage.credentials(3, &final_key),
+        ),
+        (&next, next_key.clone(), lineage.credentials(3, &next_key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            let report = client
+                .rebootstrap(&final_device, items, quota)
+                .await
+                .unwrap();
+            assert_eq!(report.checkpoint, last_id);
+            client.close().await.unwrap();
+        },
+        server.serve_counting_pages(&next)
+    );
+    assert_eq!(server.sent_counts.checkpoint_origins, 1);
+    assert_eq!(server.sent_counts.checkpoint_pages, 4);
+    assert_eq!(select(&final_device, query).await, select(&b, query).await);
+    assert_eq!(final_device.scope_base_seal(items).await, Some(sealed));
 }

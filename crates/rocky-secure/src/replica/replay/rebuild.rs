@@ -56,6 +56,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
 #[must_use]
 pub(in crate::replica) struct LinkedReplay(Vec<Redo>);
 
+#[derive(Default)]
+pub(in crate::replica) struct WaitingToRederive {
+    pub(in crate::replica) scopes: BTreeSet<i64>,
+    pub(in crate::replica) tables: BTreeSet<String>,
+}
+
 struct Replayed {
     withheld: Vec<i64>,
     unaligned: BTreeSet<i64>,
@@ -706,8 +712,8 @@ impl<A: RowApplication> Inner<A> {
                 if waiting.contains(&scope) {
                     return Ok(Rederived::Waiting("a scope needs a seal rebootstrap"));
                 }
-                if !self.pending_heads_on_the_path(scope).await?.is_empty() {
-                    return Ok(Rederived::Waiting("a scope holds pending frames"));
+                if self.has_unexamined_frames(scope).await? {
+                    return Ok(Rederived::Waiting("a scope holds unexamined frames"));
                 }
             }
             if self
@@ -1129,15 +1135,34 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    pub(in crate::replica) async fn scopes_to_rederive(&self) -> Result<BTreeSet<i64>, Error> {
-        rows(&self.conn, "SELECT r.scope FROM secure_replayed_rederive r JOIN secure_scope_state s ON s.id=r.scope")
-            .await?
-            .iter()
-            .map(|record| match record.as_slice() {
-                [SqlValue::Integer(id)] => Ok(*id),
-                _ => Err(Error::Corrupt("rederived scope".into())),
-            })
-            .collect()
+    pub(in crate::replica) async fn waiting_to_rederive(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<WaitingToRederive, Error> {
+        let mut waiting = WaitingToRederive::default();
+        let mut marked = BTreeSet::new();
+        for record in rows(&self.conn, "SELECT scope FROM secure_replayed_rederive").await? {
+            let [SqlValue::Integer(id)] = record.as_slice() else {
+                return Err(Error::Corrupt("rederived scope".into()));
+            };
+            marked.insert(*id);
+        }
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return Ok(waiting);
+        };
+        let scopes = self.replay_scopes(domain).await?;
+        for component in self.linked_components(&scopes).await? {
+            if !component.iter().any(|(id, _)| marked.contains(id)) {
+                continue;
+            }
+            for (id, scope) in component {
+                waiting.scopes.insert(id);
+                if let Some(projected) = typed.by_scope(scope) {
+                    waiting.tables.insert(projected.table.sql_name.clone());
+                }
+            }
+        }
+        Ok(waiting)
     }
 
     pub(in crate::replica) async fn unaligned_blockers(

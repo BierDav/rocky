@@ -241,6 +241,13 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn pending_now(&self, scope: ResourceScope) -> Result<bool, Error> {
         Ok(!self.due_pending_heads(scope).await?.is_empty())
     }
+    pub(super) async fn has_unexamined_frames(&self, scope: ResourceScope) -> Result<bool, Error> {
+        Ok(self
+            .due_pending_heads(scope)
+            .await?
+            .iter()
+            .any(|(head, quarantined)| !quarantined && !self.waits.contains_key(head)))
+    }
     pub(super) async fn pending_leaves_incomplete(
         &self,
         scope: ResourceScope,

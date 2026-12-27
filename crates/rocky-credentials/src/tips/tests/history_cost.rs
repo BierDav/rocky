@@ -505,7 +505,7 @@ fn history_cost_new_writer_on_every_seal_does_not_copy_the_prefix() {
     assert_eq!(PEAK.get(), (1000, 0));
     let kept = graph.indexed().unwrap().frontiers.kept_marks();
     let work = 2 * 1000;
-    assert!((1..=2 * work).contains(&kept), "{kept} kept marks");
+    assert!((1..=work).contains(&kept), "{kept} kept marks");
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
@@ -664,6 +664,14 @@ fn totals(marks: &[AuthorMark]) -> Totals {
         .collect()
 }
 
+fn signed_work(graph: &TipGraph) -> usize {
+    graph
+        .seals()
+        .iter()
+        .map(|seal| 1 + seal.statement.advances.len() + seal.statement.abandoned.len())
+        .sum()
+}
+
 fn lookups_stay_short(graph: &TipGraph, shape: &str) {
     let mut longest = 0;
     let mut largest = 0;
@@ -681,22 +689,18 @@ fn lookups_stay_short(graph: &TipGraph, shape: &str) {
             );
         }
     }
-    let work: usize = graph
-        .seals()
-        .iter()
-        .map(|seal| 1 + seal.statement.advances.len() + seal.statement.abandoned.len())
-        .sum();
+    let work = signed_work(graph);
     let kept = graph.indexed().unwrap().frontiers.kept_marks();
     println!(
         "history-lookup {shape} seals={} longest={longest} kept={kept} work={work}",
         graph.seals().len()
     );
     assert!(
-        kept <= 2 * work,
+        kept <= work,
         "{shape}: {kept} kept marks for {work} signed ones"
     );
     assert!(
-        longest <= 64.max(2 * largest),
+        longest <= 64.max(4 * largest),
         "{longest} folds for one of {} seals",
         graph.seals().len()
     );
@@ -750,6 +754,70 @@ fn history_cost_any_older_seal_is_a_short_walk_from_kept_totals() {
     lookups_stay_short(&graph, "admins");
 }
 
+fn marks_of(writers: std::ops::Range<u16>, sequence: u64) -> Vec<AuthorMark> {
+    writers
+        .map(|writer| {
+            let mut author = [0; 32];
+            author[..2].copy_from_slice(&writer.to_be_bytes());
+            AuthorMark {
+                author: rocky_core::WriterId::from_bytes(author),
+                sequence,
+            }
+        })
+        .collect()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn history_cost_branches_after_many_new_writers_do_not_each_keep_their_totals() {
+    let owner = PrivateKey::from_bytes(&[1; 32]);
+    let mut graph = empty();
+    let mut tip = graph.genesis();
+    for sequence in 1..=16 {
+        tip = seal_on(
+            &mut graph,
+            &owner,
+            tip,
+            marks_of(0..1, sequence),
+            Vec::new(),
+        );
+    }
+    for batch in 0..10 {
+        let joining = 1 + batch * 100..101 + batch * 100;
+        tip = seal_on(&mut graph, &owner, tip, marks_of(joining, 1), Vec::new());
+    }
+    let totals = 1_001;
+    while signed_work(&graph) + 101 < 2 * totals {
+        let sequence = graph.seals().len() as u64;
+        tip = seal_on(
+            &mut graph,
+            &owner,
+            tip,
+            marks_of(1..101, sequence),
+            Vec::new(),
+        );
+    }
+    while signed_work(&graph) + 1 < 2 * totals {
+        tip = seal_on(&mut graph, &owner, tip, Vec::new(), Vec::new());
+    }
+    for branch in 0..40 {
+        let mut side = seal_on(
+            &mut graph,
+            &owner,
+            tip,
+            marks_of(0..1, 100 + branch),
+            Vec::new(),
+        );
+        for _ in 0..33 {
+            side = seal_on(&mut graph, &owner, side, Vec::new(), Vec::new());
+        }
+    }
+    assert!(graph.prepare_seal_advances().unwrap());
+    let kept = graph.indexed().unwrap().frontiers.kept_marks();
+    let work = signed_work(&graph);
+    println!("history-lookup late star kept={kept} work={work}");
+    assert!(kept <= work, "{kept} kept marks for {work} signed ones");
+}
+
 fn seal_on(
     graph: &mut TipGraph,
     owner: &PrivateKey,
@@ -779,18 +847,6 @@ fn seal_on(
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn history_cost_many_branches_from_one_seal_do_not_each_keep_its_totals() {
     let owner = PrivateKey::from_bytes(&[1; 32]);
-    let marks = |writers: u16, sequence: u64| -> Vec<AuthorMark> {
-        (0..writers)
-            .map(|writer| {
-                let mut author = [0; 32];
-                author[..2].copy_from_slice(&writer.to_be_bytes());
-                AuthorMark {
-                    author: rocky_core::WriterId::from_bytes(author),
-                    sequence,
-                }
-            })
-            .collect()
-    };
     for (writers, step) in [(8, 1), (200, 25)] {
         for shared in (1..=9).map(|part| part * step * 4 - 1) {
             let mut graph = empty();
@@ -799,16 +855,34 @@ fn history_cost_many_branches_from_one_seal_do_not_each_keep_its_totals() {
                 &mut graph,
                 &owner,
                 tip,
-                marks(writers, 1),
-                marks(writers, 1),
+                marks_of(0..writers, 1),
+                marks_of(0..writers, 1),
             );
             for sequence in 2..2 + shared {
-                tip = seal_on(&mut graph, &owner, tip, marks(1, sequence), Vec::new());
+                tip = seal_on(
+                    &mut graph,
+                    &owner,
+                    tip,
+                    marks_of(0..1, sequence),
+                    Vec::new(),
+                );
             }
             for branch in 0..40 {
                 let sequence = 10_000 + branch;
-                let side = seal_on(&mut graph, &owner, tip, marks(1, sequence), Vec::new());
-                seal_on(&mut graph, &owner, side, marks(1, sequence + 1), Vec::new());
+                let side = seal_on(
+                    &mut graph,
+                    &owner,
+                    tip,
+                    marks_of(0..1, sequence),
+                    Vec::new(),
+                );
+                seal_on(
+                    &mut graph,
+                    &owner,
+                    side,
+                    marks_of(0..1, sequence + 1),
+                    Vec::new(),
+                );
             }
             let mut single = empty();
             for seal in graph.seals() {

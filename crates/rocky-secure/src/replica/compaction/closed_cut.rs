@@ -182,33 +182,65 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         seal: &SignedSeal,
     ) -> Result<HashMap<Hash, SuffixFrame>, Error> {
+        let corrupt = || Error::Corrupt("left out position".into());
         let graph = self.graph_for(seal.statement.scope)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let scope = self.scope_of_id(id).await?;
-        let mut outside = Vec::new();
-        for kept in self.kept_revoked_heads_of(scope).await? {
-            outside.push(kept.header);
-        }
-        let excluded = "SELECT header FROM secure_operations WHERE scope=? AND status IN ('rejected','held','pending')";
-        for row in collect_rows(self.conn.query(excluded, [encode(&scope)?]).await?).await? {
-            let [SqlValue::Blob(header)] = row.as_slice() else {
-                return Err(Error::Corrupt("excluded header".into()));
-            };
-            outside.push(decode(header)?);
-        }
         let mut left_out = HashMap::new();
-        let mut paths = BTreeMap::new();
-        for header in outside {
-            let written = author_mark(&header)?;
-            let path = match paths.entry(header.extensions.tip) {
-                std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
-                std::collections::btree_map::Entry::Vacant(path) => {
-                    path.insert(Self::sealed_frame_path(graph, header.extensions.tip, seal)?)
-                }
-            };
-            if path.passes_its_source() && !path.admits(written.author, written.sequence)? {
+        for kept in self.kept_revoked_heads_of(scope).await? {
+            let written = author_mark(&kept.header)?;
+            let path = Self::sealed_frame_path(graph, kept.header.extensions.tip, seal)?;
+            if waits_for_a_later_seal(&path, written)? {
                 let standing = Standing::left_out(written, &abandoned);
-                left_out.insert(header.hash(), SuffixFrame::alone(standing));
+                left_out.insert(kept.header.hash(), SuffixFrame::alone(standing));
+            }
+        }
+        let blob = encode(&scope)?;
+        for run in collect_rows(self.conn.query("SELECT tip,domain_author,min(start+delta),max(end+delta) FROM secure_log_ranges WHERE scope=? GROUP BY tip,domain_author", [blob.clone()]).await?).await? {
+            let [
+                SqlValue::Blob(tip),
+                SqlValue::Blob(author),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] = run.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let path = Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?;
+            if !path.passes_its_source() {
+                continue;
+            }
+            let writer = stored_writer(author)?;
+            let start = u64::try_from(*start).map_err(|_| corrupt())?;
+            let end = u64::try_from(*end).map_err(|_| corrupt())?;
+            let first = path
+                .admitted_through(writer, (start, end))?
+                .map_or(start, |through| through.saturating_add(1));
+            let Some(open) = path.open_to_a_later_seal(writer) else {
+                continue;
+            };
+            let last = end.min(open);
+            if first > last {
+                continue;
+            }
+            let stored = |sequence: u64| i64::try_from(sequence).map_err(|_| corrupt());
+            let params = vec![
+                SqlValue::Blob(blob.clone()),
+                SqlValue::Blob(tip.clone()),
+                SqlValue::Blob(author.clone()),
+                SqlValue::Integer(stored(first)?),
+                SqlValue::Integer(stored(last)?),
+            ];
+            for row in collect_rows(self.conn.query("SELECT p.hash,p.sequence FROM secure_position_sources p JOIN secure_operations o ON o.hash=p.hash WHERE p.scope=? AND p.tip=? AND p.author=? AND p.sequence BETWEEN ? AND ? AND p.kind=0 AND o.status IN ('rejected','held','pending')", bindings(params)).await?).await? {
+                let [SqlValue::Blob(hash), SqlValue::Integer(sequence)] = row.as_slice() else {
+                    return Err(corrupt());
+                };
+                let written = AuthorMark {
+                    author: writer,
+                    sequence: u64::try_from(*sequence).map_err(|_| corrupt())?,
+                };
+                let standing = Standing::left_out(written, &abandoned);
+                left_out.insert(checkpoint::hash_of(hash)?, SuffixFrame::alone(standing));
             }
         }
         Ok(left_out)
@@ -439,7 +471,18 @@ impl Standing {
     }
 }
 
-fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
+pub(in crate::replica) fn waits_for_a_later_seal(
+    path: &FramePath,
+    written: AuthorMark,
+) -> Result<bool, Error> {
+    Ok(path.passes_its_source()
+        && !path.admits(written.author, written.sequence)?
+        && path
+            .open_to_a_later_seal(written.author)
+            .is_some_and(|open| written.sequence <= open))
+}
+
+pub(in crate::replica) fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
     abandoned
         .binary_search_by_key(&written.author, |mark| mark.author)
         .is_ok_and(|at| written.sequence <= abandoned[at].sequence)

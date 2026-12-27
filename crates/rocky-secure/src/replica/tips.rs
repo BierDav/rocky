@@ -2468,6 +2468,14 @@ impl FramePath {
     pub(super) fn passes_its_source(&self) -> bool {
         self.walk.end != PathEnd::Hidden || self.settled.is_some()
     }
+    pub(super) fn open_to_a_later_seal(&self, author: WriterId) -> Option<u64> {
+        let bounds = match self.walk.end {
+            PathEnd::Hidden => self.settled.as_deref()?,
+            PathEnd::Visible | PathEnd::Cyclic => &self.walk.bounds,
+        };
+        let earlier_closes = bounds.get(1..).unwrap_or_default();
+        reach_of(earlier_closes, author)
+    }
 }
 impl TargetFramePaths<'_> {
     pub(super) fn path<A: RowApplication>(

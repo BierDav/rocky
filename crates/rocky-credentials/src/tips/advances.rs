@@ -48,7 +48,7 @@ struct Path {
 struct Fork {
     sibling: usize,
     undo: usize,
-    unkept_work: usize,
+    stretch: frontier::Stretch,
 }
 
 impl Path {
@@ -80,7 +80,7 @@ impl Path {
         }
     }
 
-    fn authors(&self, unkept_work: usize) -> frontier::SealedAuthors {
+    fn totals(&self) -> (Arc<[AuthorMark]>, Arc<[AuthorMark]>) {
         let mut marks = Vec::new();
         let mut abandoned = Vec::new();
         for (key, &Latest { sequence, .. }) in &self.latest {
@@ -89,11 +89,7 @@ impl Path {
                 Mark::Abandoned(author) => abandoned.push(AuthorMark { author, sequence }),
             }
         }
-        frontier::SealedAuthors {
-            marks: marks.into(),
-            abandoned: abandoned.into(),
-            unkept_work,
-        }
+        (marks.into(), abandoned.into())
     }
 
     fn restore(&mut self, checkpoint: usize) {
@@ -111,7 +107,7 @@ impl Path {
 pub(super) struct CheckedPath {
     pub(super) last: usize,
     pub(super) authors: frontier::SealedAuthors,
-    pub(super) kept: Vec<(usize, frontier::SealedAuthors)>,
+    pub(super) kept: Vec<frontier::Kept>,
 }
 
 pub(super) fn check(
@@ -146,7 +142,7 @@ pub(super) fn check(
     let mut current = tree[root].first;
     let mut visited = 0;
     let mut last = None;
-    let mut unkept_work = 0;
+    let mut stretch = frontier::Stretch::default();
     let mut kept = Vec::new();
     while current != root {
         let branch = tree[current];
@@ -154,7 +150,7 @@ pub(super) fn check(
             forks.push(Fork {
                 sibling: branch.sibling,
                 undo: path.undo.len(),
-                unkept_work,
+                stretch: stretch.clone(),
             });
         }
         let base;
@@ -170,7 +166,6 @@ pub(super) fn check(
             if forks.is_empty() {
                 last = Some(current);
             }
-            unkept_work += frontier::work_of(seal);
             (
                 seal.statement.advances.as_slice(),
                 seal.statement.abandoned.as_slice(),
@@ -179,15 +174,14 @@ pub(super) fn check(
             base = inherit(bases[current - root - 1])?;
             #[cfg(test)]
             tests::history_cost::inherited(base.marks.len() + base.abandoned.len());
-            unkept_work = base.unkept_work;
+            stretch = base.stretch.clone();
             (base.marks.as_ref(), base.abandoned.as_ref())
         };
         if !path.advance(sealed, abandoned, forks.len()) {
             return Ok(None);
         }
-        if branch.first != root && frontier::outweighs_keeping(unkept_work, path.latest.len()) {
-            unkept_work = 0;
-            kept.push((current, path.authors(unkept_work)));
+        if let Some(seal) = seals.get(current) {
+            kept.extend(stretch.walk(seal, path.latest.len(), || path.totals())?);
         }
         #[cfg(test)]
         tests::history_cost::depth(forks.len());
@@ -196,7 +190,7 @@ pub(super) fn check(
             && let Some(fork) = forks.pop()
         {
             path.restore(fork.undo);
-            unkept_work = fork.unkept_work;
+            stretch = fork.stretch;
             current = fork.sibling;
         }
     }
@@ -213,9 +207,16 @@ pub(super) fn check(
     if visited != seals.len() {
         return Ok(None);
     }
-    Ok(last.map(|last| CheckedPath {
-        last,
-        authors: path.authors(unkept_work),
-        kept,
+    Ok(last.map(|last| {
+        let (marks, abandoned) = path.totals();
+        CheckedPath {
+            last,
+            authors: frontier::SealedAuthors {
+                marks,
+                abandoned,
+                stretch,
+            },
+            kept,
+        }
     }))
 }

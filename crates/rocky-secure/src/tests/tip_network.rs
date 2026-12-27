@@ -916,3 +916,105 @@ async fn ordering_one_new_checkpoint_listing_visits_only_that_record() {
     }
     assert_eq!(visits, [1, 1]);
 }
+
+fn straight_batch(
+    f: &Fixture,
+    mut tip: rocky_core::TipId,
+    start: u64,
+    count: u64,
+) -> Vec<TipStatement> {
+    let mut statements = Vec::new();
+    for sequence in start..start + count {
+        let mut body = seal(f, sequence).into_statement();
+        body.tip = tip;
+        let signed = SignedSeal::sign(body, &f.publisher).unwrap();
+        tip = signed.successor().unwrap().unwrap();
+        statements.push(TipStatement::Seal(signed));
+    }
+    statements
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_existing_link_checks_both_directions_in_path_order() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let mut measurements = Vec::new();
+    for push in [false, true] {
+        for count in [64, 128] {
+            let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+            let dir = Scratch::new().await;
+            let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+            let a = super::revocations::open(&f, &dir, "refresh-a.db", &alice).await;
+            let b = super::revocations::open(&f, &dir, "refresh-b.db", &bob).await;
+            let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+            let (mut client, mut server) =
+                crate::network::link::testing::requests((right.unwrap(), &b), (left.unwrap(), &a))
+                    .await
+                    .unwrap();
+            let (sender, receiver) = if push { (&b, &a) } else { (&a, &b) };
+            let batch = straight_batch(&f, sender.followed_tip().await, 1, count);
+            let last = rocky_core::TipId(batch.last().unwrap().id().unwrap());
+            sender.receive_tip_statements(&batch).await.unwrap();
+            measure_history();
+            let (synced, served) = tokio::join!(
+                async {
+                    client.sync_tip_graph(&b).await?;
+                    client.close().await
+                },
+                server.serve_to_end(&a),
+            );
+            synced.unwrap();
+            served.unwrap();
+            let work = take_history_work();
+            assert_eq!(ids(&a).await, ids(&b).await);
+            let next = straight_batch(&f, last, count + 1, 1);
+            measure_history();
+            receiver.receive_tip_statements(&next).await.unwrap();
+            let single = take_history_work();
+            println!(
+                "history-r11 push={push} seals={count} checks={} folds={} single={}",
+                work.seal_checks, work.frontier_folds, single.frontier_folds
+            );
+            assert_eq!(work.seal_checks, count as usize * 2);
+            assert_eq!(single.seal_checks, 2);
+            measurements.push((count, work, single));
+        }
+    }
+    for (count, work, single) in measurements {
+        assert!(work.frontier_folds <= count as usize * 2);
+        assert!(single.frontier_folds <= 2);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_racing_batch_filters_duplicates_and_rechecks_invalid_advances() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let replica = super::revocations::open(&f, &dir, "batch.db", &PrivateKey::new()).await;
+    let genesis = replica.followed_tip().await;
+    let mut batch = straight_batch(&f, genesis, 1, 96);
+    let parent = batch[0].clone();
+    let last = rocky_core::TipId(batch[95].id().unwrap());
+    batch.push(batch[63].clone());
+    batch.sort_by_key(|statement| statement.id().unwrap());
+    let preview = replica.preview_tip_statements(&batch).await.unwrap();
+    replica.receive_tip_statements(&[parent]).await.unwrap();
+    measure_history();
+    assert_eq!(replica.publish_tip_candidate(preview).await.unwrap(), 95);
+    let work = take_history_work();
+    println!(
+        "history-r11 refreshed checks={} folds={}",
+        work.seal_checks, work.frontier_folds
+    );
+    assert_eq!(work.seal_checks, 97 + 95);
+    assert!(work.frontier_folds <= 4 * 97);
+    let before = ids(&replica).await;
+    let mut regression = straight_batch(&f, last, 95, 2);
+    regression.reverse();
+    assert!(replica.receive_tip_statements(&regression).await.is_err());
+    assert_eq!(ids(&replica).await, before);
+    let added = straight_batch(&f, last, 97, 1);
+    measure_history();
+    assert_eq!(replica.receive_tip_statements(&added).await.unwrap(), 1);
+    assert_eq!(take_history_work().frontier_folds, 1);
+}

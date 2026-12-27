@@ -90,7 +90,17 @@ impl Path {
     }
 }
 
-pub(super) fn check(seals: &[SignedSeal], order: &[usize], parents: Vec<usize>) -> bool {
+pub(super) struct CheckedPath {
+    pub(super) last: usize,
+    pub(super) marks: Arc<[AuthorMark]>,
+    pub(super) abandoned: BTreeMap<WriterId, u64>,
+}
+
+pub(super) fn check(
+    seals: &[SignedSeal],
+    order: &[usize],
+    parents: Vec<usize>,
+) -> Option<CheckedPath> {
     let root = seals.len();
     let mut tree = vec![
         Branch {
@@ -111,13 +121,22 @@ pub(super) fn check(seals: &[SignedSeal], order: &[usize], parents: Vec<usize>) 
     let mut forks = Vec::new();
     let mut current = tree[root].first;
     let mut visited = 0;
+    let mut last = None;
+    let mut abandoned = BTreeMap::<WriterId, u64>::new();
     while current != root {
         let branch = tree[current];
         if branch.sibling != root {
             forks.push((branch.sibling, path.undo.len()));
         }
         if !path.advance(&seals[current], forks.len()) {
-            return false;
+            return None;
+        }
+        if forks.is_empty() {
+            last = Some(current);
+            for mark in &seals[current].statement.abandoned {
+                let prior = abandoned.entry(mark.author).or_default();
+                *prior = (*prior).max(mark.sequence);
+            }
         }
         #[cfg(test)]
         tests::history_cost::depth(forks.len());
@@ -140,5 +159,19 @@ pub(super) fn check(seals: &[SignedSeal], order: &[usize], parents: Vec<usize>) 
                 + parent_bytes.max(path_bytes),
         );
     }
-    visited == seals.len()
+    if visited != seals.len() {
+        return None;
+    }
+    Some(CheckedPath {
+        last: last?,
+        marks: path
+            .writers
+            .into_iter()
+            .map(|(author, latest)| AuthorMark {
+                author,
+                sequence: latest.sequence,
+            })
+            .collect(),
+        abandoned,
+    })
 }

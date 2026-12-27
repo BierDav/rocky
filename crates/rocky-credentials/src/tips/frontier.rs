@@ -15,6 +15,13 @@ pub(super) struct Frontiers {
 }
 
 impl Frontiers {
+    fn for_genesis(&mut self, genesis: Commitment) {
+        if self.genesis != genesis {
+            self.recent.clear();
+            self.genesis = genesis;
+        }
+    }
+
     fn get(&self, id: Commitment) -> Option<&SealedAuthors> {
         self.recent
             .iter()
@@ -63,9 +70,18 @@ impl TipGraph {
         let version = advances::CheckedAdvances::version(self);
         if complete
             && index.frontiers.checked != Some(version)
-            && advances::check(&self.seals, &order, parents)
+            && let Some(path) = advances::check(&self.seals, &order, parents)
         {
-            index.frontiers.checked = Some(version);
+            let frontier = &mut index.frontiers;
+            frontier.for_genesis(self.genesis_schema);
+            frontier.remember(
+                self.seals[path.last].id()?,
+                SealedAuthors {
+                    marks: path.marks,
+                    abandoned: into_marks(path.abandoned),
+                },
+            );
+            frontier.checked = Some(version);
         }
         Ok(order)
     }
@@ -116,10 +132,7 @@ impl TipGraph {
     fn sealed_authors(&self, seal: &SignedSeal) -> Result<SealedAuthors, Error> {
         self.check_scope(seal.statement.scope)?;
         let mut index = self.indexed()?;
-        if index.frontiers.genesis != self.genesis_schema {
-            index.frontiers.recent.clear();
-            index.frontiers.genesis = self.genesis_schema;
-        }
+        index.frontiers.for_genesis(self.genesis_schema);
         let id = seal.id()?;
         let stored = self
             .indexed_seal(&index, id)

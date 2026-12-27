@@ -185,7 +185,7 @@ impl NativeSession {
     ) -> Result<Option<RebootstrapReport>, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         let signed = self
-            .checkpoint_offer(scope)
+            .checkpoint_offer(replica, scope)
             .await?
             .ok_or_else(|| denied("the peer offers no checkpoint"))?;
         self.import_within(replica, signed, quota, true).await
@@ -283,7 +283,7 @@ impl NativeSession {
 
         if !need.listed.is_empty()
             && shared
-            && let Some(signed) = self.checkpoint_offer(scope).await?
+            && let Some(signed) = self.checkpoint_offer(replica, scope).await?
             && (!empty_only || signed.statement.no_frames())
             && need.listed.contains(&signed.id()?)
             && replica.quarantine_replacement_allowed(&signed).await?
@@ -313,7 +313,7 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
     ) -> Result<bool, Error> {
-        let Some(signed) = self.checkpoint_offer(scope).await? else {
+        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(true);
         };
         let checkpoint = signed.id()?;
@@ -349,7 +349,7 @@ impl NativeSession {
         if listed.is_empty() || !self.try_scoped_holding(replica, &[scope], false).await? {
             return Ok(true);
         }
-        let Some(signed) = self.checkpoint_offer(scope).await? else {
+        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(true);
         };
         if !listed.contains(&signed.id()?)
@@ -411,6 +411,7 @@ impl NativeSession {
             };
             for signed in replies {
                 offered.push(match signed {
+                    Ok(Some(signed)) if !replica.takes_offer(&signed).await? => Ok(None),
                     Ok(Some(signed))
                         if signed.statement.seal.is_some()
                             || !replica.owns_checkpoint_signer(&signed).await =>
@@ -427,14 +428,20 @@ impl NativeSession {
         }
         Ok(offered)
     }
-    async fn checkpoint_offer(
+    async fn checkpoint_offer<A: RowApplication>(
         &mut self,
+        replica: &EncryptedReplica<A>,
         scope: ResourceScope,
     ) -> Result<Option<Box<SignedCheckpoint>>, Error> {
-        self.checkpoint_offers(&[scope])
+        let offered = self
+            .checkpoint_offers(&[scope])
             .await?
             .pop()
-            .ok_or_else(|| denied("unexpected checkpoint offer response"))?
+            .ok_or_else(|| denied("unexpected checkpoint offer response"))??;
+        Ok(match offered {
+            Some(signed) if replica.takes_offer(&signed).await? => Some(signed),
+            _ => None,
+        })
     }
     pub(super) async fn checkpoint_offers(
         &mut self,
@@ -671,7 +678,7 @@ impl NativeSession {
             }));
         }
         self.ensure_holding(replica, &[scope]).await?;
-        let Some(signed) = self.checkpoint_offer(scope).await? else {
+        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(None);
         };
         if let Some(advice) = advice

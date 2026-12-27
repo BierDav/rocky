@@ -71,7 +71,7 @@ async fn distant_peer(count: usize, one_way: u64) -> Result<(), Failure> {
         assert!(expected.revoked().contains(&listings.last().ok_or("listing")?.id()?));
         let (peer, contact) = super::super::listing::contact_of(&b, &giver).await?;
         let before = hub.protocol_dials("away", "owner", Protocol::Link);
-        hub.set_distance("away", "owner", Duration::from_millis(one_way));
+        hub.set_distance("away", "owner", Duration::from_millis(one_way), None);
         let transport = b.current().ok_or("service")?.transport.clone();
         let result = b.reconcile(&*transport, peer, &contact, false).await;
         let flights = hub.flights.lock().unwrap().1;

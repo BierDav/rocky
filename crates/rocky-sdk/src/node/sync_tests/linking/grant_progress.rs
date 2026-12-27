@@ -157,7 +157,7 @@ async fn download(interrupt: bool) -> Result<(), Failure> {
                     .await?;
             } else {
                 giver.listed_statements.lock().unwrap().idle_limit = Some(Duration::from_secs(2));
-                hub.set_distance("linked", "owner", Duration::from_millis(160));
+                hub.set_distance("linked", "owner", Duration::from_millis(160), None);
             }
             let expected =
                 crate::tip_schemas::statement_ids(&giver.replica.tip_graph(scope).await?)?

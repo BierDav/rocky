@@ -86,7 +86,7 @@ pub use signed::{
 
 pub use tips::{
     AuthorMark, BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, ChainLink, Equivocation,
-    MAX_BOOKMARK_NAME, OpensStage, PastCut, SEAL_FORMAT, SealAction, SealDecision, SealStatement,
+    MAX_BOOKMARK_NAME, OpensStage, PastCut, SEAL_FORMAT, SealAction, SealStatement,
     SignedBookmarkMove, SignedSeal, SignedTipOpening, TIP_OPENING_FORMAT, TipAuthority, TipGraph,
     TipOpeningStatement, genesis_tip,
 };

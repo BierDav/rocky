@@ -1497,6 +1497,8 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let mut plans = BTreeMap::new();
         for (id, scope) in component {
+            self.take_returned_writes_into_their_cuts(*scope, *id)
+                .await?;
             let covered = self.seal_bounds(*id).await?;
             let recorded: BTreeSet<Hash> = collect_rows(
                 self.conn

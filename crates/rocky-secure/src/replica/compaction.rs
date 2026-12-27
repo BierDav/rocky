@@ -591,12 +591,23 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("frame header".into()));
             };
             let e = self.oracle_header(bytes)?;
-            if e.scope.domain != domain
-                || (*pending != 0 && ready.contains(&e.scope) && self.has_scope_key(e.scope))
-            {
+            if e.scope.domain != domain {
                 continue;
             }
             let Some(author) = e.author else { continue };
+            if *pending != 0
+                && ready.contains(&e.scope)
+                && self.has_scope_key(e.scope)
+                && self.visible_frame(
+                    self.graph_for(domain)?,
+                    e.tip,
+                    author,
+                    e.author_sequence,
+                    self.workspace.tip,
+                )?
+            {
+                continue;
+            }
             if *placed != 0
                 && held_scopes.contains(&e.scope)
                 && ready.contains(&e.scope)
@@ -761,7 +772,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(id) = id
                 && self.has_scope_key(*scope)
                 && self.has_seal_anchor(*id).await?
-                && self.pending_at(*scope, &frontier).await?
+                && self.pending_at(*scope, seal, &frontier).await?
             {
                 return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                     *scope,

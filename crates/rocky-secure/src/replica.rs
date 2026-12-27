@@ -44,6 +44,7 @@ pub(crate) use replay::KEY_WAITS;
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
 pub use crash::CrashPoint;
+mod elsewhere;
 mod file;
 mod frontiers;
 pub(crate) mod generation;
@@ -525,9 +526,12 @@ pub(super) struct Inner<A> {
     bootstrap_intent: BTreeSet<ResourceScope>,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
+    elsewhere: std::sync::Mutex<elsewhere::Elsewhere>,
     settled: std::sync::Mutex<Option<BTreeSet<Hash>>>,
     #[cfg(test)]
     pending_attempts: u64,
+    #[cfg(test)]
+    pub(crate) pending_headers_read: AtomicU64,
     ahead: BTreeMap<Hash, (PublicKey, u64)>,
     earlier_epoch: AtomicBool,
     owed_outcomes: Arc<replay::owed::OwedOutcomes>,
@@ -1285,9 +1289,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             bootstrap_intent: BTreeSet::new(),
             waits: BTreeMap::new(),
             blocked: Default::default(),
+            elsewhere: Default::default(),
             settled: std::sync::Mutex::new(Some(BTreeSet::new())),
             #[cfg(test)]
             pending_attempts: 0,
+            #[cfg(test)]
+            pending_headers_read: AtomicU64::new(0),
             ahead: BTreeMap::new(),
             earlier_epoch: AtomicBool::new(false),
             owed_outcomes: Arc::new(replay::owed::OwedOutcomes::unknown_since_the_start()),
@@ -2324,7 +2331,11 @@ impl<A: RowApplication> Inner<A> {
     fn needs_schema_to_hold(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
         let header = &frame.operation_ref()?.header;
         let schema = self.manifest_of_tip(header.extensions.tip)?;
-        Ok(self.definition_at(&schema).is_none()
+        let extension = &header.extensions;
+        Ok(self
+            .opening_key(extension.scope, extension.generation)
+            .is_some()
+            && self.definition_at(&schema).is_none()
             && self.frame_reach(frame)? == tips::FrameReach::Held
             && !self.can_hold_without_schema(frame)?)
     }

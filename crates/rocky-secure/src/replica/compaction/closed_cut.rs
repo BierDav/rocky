@@ -182,8 +182,7 @@ impl<A: RowApplication> Inner<A> {
         for kept in self.kept_revoked_heads_of(scope).await? {
             outside.push(kept.header);
         }
-        let excluded =
-            "SELECT header FROM secure_operations WHERE scope=? AND status IN ('rejected','held')";
+        let excluded = "SELECT header FROM secure_operations WHERE scope=? AND status IN ('rejected','held','pending')";
         for row in collect_rows(self.conn.query(excluded, [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(header)] = row.as_slice() else {
                 return Err(Error::Corrupt("excluded header".into()));
@@ -191,11 +190,16 @@ impl<A: RowApplication> Inner<A> {
             outside.push(decode(header)?);
         }
         let mut left_out = HashMap::new();
+        let mut paths = BTreeMap::new();
         for header in outside {
             let written = author_mark(&header)?;
-            if !Self::sealed_frame_path(graph, header.extensions.tip, seal)?
-                .admits(written.author, written.sequence)?
-            {
+            let path = match paths.entry(header.extensions.tip) {
+                std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
+                std::collections::btree_map::Entry::Vacant(path) => {
+                    path.insert(Self::sealed_frame_path(graph, header.extensions.tip, seal)?)
+                }
+            };
+            if path.passes_its_source() && !path.admits(written.author, written.sequence)? {
                 let standing = Standing::left_out(written, &abandoned);
                 left_out.insert(header.hash(), SuffixFrame::alone(standing));
             }
@@ -409,7 +413,7 @@ impl Standing {
     fn moved_on(
         written: AuthorMark,
         place: Option<(i64, i64)>,
-        path: &FramePath<'_>,
+        path: &FramePath,
         abandoned: &[AuthorMark],
     ) -> Result<Self, Error> {
         Ok(
@@ -436,7 +440,7 @@ fn names(abandoned: &[AuthorMark], written: AuthorMark) -> bool {
 pub(in crate::replica) fn names_its_transaction(
     written: AuthorMark,
     place: Option<(i64, i64)>,
-    path: &FramePath<'_>,
+    path: &FramePath,
     abandoned: &[AuthorMark],
 ) -> Result<bool, Error> {
     let later_members = place.map_or(0, |(member, members)| members - 1 - member);

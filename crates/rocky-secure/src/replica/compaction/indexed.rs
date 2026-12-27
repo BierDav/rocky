@@ -91,31 +91,23 @@ impl<A: RowApplication> Inner<A> {
             if *start < 0 || end < start {
                 return Err(Error::Corrupt("seal position run bounds".into()));
             }
-            let mut left_out = Vec::new();
-            let mut next = *start;
-            for (first, last) in path.admitted_runs(writer, (*start as u64, *end as u64))? {
-                if next < first as i64 {
-                    left_out.push((next, first as i64 - 1));
-                }
-                next = last as i64 + 1;
-            }
-            if next <= *end {
-                left_out.push((next, *end));
-            }
-            for (first, last) in left_out {
-                let params = vec![
-                    SqlValue::Blob(blob.clone()),
-                    SqlValue::Blob(tip.clone()),
-                    SqlValue::Blob(author.clone()),
-                    SqlValue::Integer(first),
-                    SqlValue::Integer(id),
-                    SqlValue::Integer(bound),
-                    SqlValue::Integer(last),
-                ];
-                for row in collect_rows(self.conn.query("SELECT a.position,a.hash FROM secure_position_sources p JOIN secure_applied a ON a.hash=p.hash WHERE p.scope=?1 AND p.tip=?2 AND p.author=?3 AND p.sequence BETWEEN ?4 AND ?7 AND p.kind=0 AND a.scope=?5 AND a.position>?6", bindings(params)).await?).await? {
-                    let [SqlValue::Integer(position), SqlValue::Blob(hash)] = row.as_slice() else { return Err(Error::Corrupt("seal excluded position".into())) };
-                    excluded.insert(*position, hash.clone());
-                }
+            let interval = (*start as u64, *end as u64);
+            let first_left_out = match path.admitted_through(writer, interval)? {
+                Some(through) if through >= interval.1 => continue,
+                Some(through) => through as i64 + 1,
+                None => *start,
+            };
+            let params = vec![
+                SqlValue::Blob(blob.clone()),
+                SqlValue::Blob(tip.clone()),
+                SqlValue::Blob(author.clone()),
+                SqlValue::Integer(first_left_out),
+                SqlValue::Integer(id),
+                SqlValue::Integer(bound),
+            ];
+            for row in collect_rows(self.conn.query("SELECT a.position,a.hash FROM secure_position_sources p JOIN secure_applied a ON a.hash=p.hash WHERE p.scope=?1 AND p.tip=?2 AND p.author=?3 AND p.sequence>=?4 AND p.kind=0 AND a.scope=?5 AND a.position>?6", bindings(params)).await?).await? {
+                let [SqlValue::Integer(position), SqlValue::Blob(hash)] = row.as_slice() else { return Err(Error::Corrupt("seal excluded position".into())) };
+                excluded.insert(*position, hash.clone());
             }
         }
         let mut through = self.last_included(id, bound, &excluded).await?;

@@ -13,8 +13,6 @@ use std::{
 };
 
 mod advances;
-mod coverage;
-pub use coverage::SealDecision;
 mod frontier;
 mod schema;
 use schema::Schemas;
@@ -592,7 +590,6 @@ struct Places {
     bookmarks: BookmarkIndex,
     schemas: Schemas,
     frontiers: frontier::Frontiers,
-    coverage: coverage::Coverage,
 }
 impl Places {
     fn reset_active(&mut self) {

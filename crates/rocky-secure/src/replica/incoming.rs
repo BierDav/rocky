@@ -442,7 +442,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(record) = records.into_iter().next() {
             let item = head(record)?;
             pass.cursor = Some((item.2.clone(), item.3.clone()));
-            pass.heads.insert(item);
+            pass.heads.extend(self.first_not_set_apart(item).await?);
         } else {
             pass.phase = PendingPhase::Apply;
         }
@@ -477,13 +477,10 @@ impl<A: RowApplication> Inner<A> {
     async fn pending_head(
         &mut self,
         pass: &mut PendingPass,
-        (sequence, hash, scope, author): Head,
+        item: Head,
         time: u64,
     ) -> Result<(), Error> {
-        let id = Hash::from_bytes(
-            hash.try_into()
-                .map_err(|_| denied("corrupt pending operation"))?,
-        );
+        let id = checkpoint::hash_of(&item.1)?;
         let frame = self
             .frame(id)
             .await?
@@ -503,11 +500,8 @@ impl<A: RowApplication> Inner<A> {
             }
             Err(error) => return Err(error),
         }
-        for record in collect_rows(self.conn.query(
-            "SELECT sequence,hash,scope,author FROM secure_operations WHERE scope=? AND author=? AND sequence>? AND status='pending' ORDER BY sequence LIMIT 1",
-            bindings(vec![SqlValue::Blob(scope), SqlValue::Blob(author), SqlValue::Integer(sequence)]),
-        ).await?).await? {
-            pass.heads.insert(head(record)?);
+        if let Some(next) = self.pending_after(&item, item.0).await? {
+            pass.heads.extend(self.first_not_set_apart(next).await?);
         }
         Ok(())
     }
@@ -572,7 +566,10 @@ impl<A: RowApplication> Inner<A> {
         }
         match outcome {
             Ok(Outcome::Waiting(reason)) => {
-                self.wait(id, reason, None);
+                match self.set_apart(frame, reason)? {
+                    true => self.unwait(id),
+                    false => self.wait(id, reason, None),
+                }
                 return Ok(false);
             }
             Ok(Outcome::Blocked(dependency)) => {
@@ -1260,8 +1257,8 @@ impl CoveredHeads {
     }
 }
 
-type Head = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
-fn head(record: Vec<SqlValue>) -> Result<Head, Error> {
+pub(super) type Head = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+pub(super) fn head(record: Vec<SqlValue>) -> Result<Head, Error> {
     match <[SqlValue; 4]>::try_from(record) {
         Ok(
             [

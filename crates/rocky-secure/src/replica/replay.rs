@@ -2019,6 +2019,13 @@ impl<A: RowApplication> Inner<A> {
         }))
     }
 
+    async fn precedes_a_sealed_write(&self, id: i64, order: &Order) -> Result<bool, Error> {
+        Ok(!collect_rows(self.conn.query(
+            "SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND r.dropped IS NULL AND (r.era,r.clock,r.author,r.sequence)>(?,?,?,?) LIMIT 1",
+            bindings(order_bindings(id, order)?),
+        ).await?).await?.is_empty())
+    }
+
     pub(super) async fn replay_arrival(
         &self,
         transaction: (Commitment, u16),
@@ -2040,6 +2047,15 @@ impl<A: RowApplication> Inner<A> {
                 None => *era.insert(self.open_era(scope.domain).await?),
             };
             starts.push((self.scope_id(scope).await?, (era, stamp(header))));
+        }
+        for (id, order) in &starts {
+            if decision
+                .as_ref()
+                .is_some_and(|prior| prior.dropped.is_none())
+                && self.precedes_a_sealed_write(*id, order).await?
+            {
+                self.mark_rederive(Some(*id)).await?;
+            }
         }
         if transaction.1 > 1 {
             for row in collect_rows(

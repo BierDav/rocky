@@ -1547,15 +1547,6 @@ impl<A: RowApplication> Inner<A> {
             None => Err(denied("domain has no installed tip graph")),
         }
     }
-    pub(super) fn visible_held_in_workspace(
-        &self,
-        operation: &p2panda_core::Operation<Extensions>,
-    ) -> Result<bool, Error> {
-        Ok(self
-            .graphs
-            .contains_key(&operation.header.extensions.scope.domain)
-            && self.visible_in_workspace(operation)?)
-    }
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {

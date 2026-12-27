@@ -694,7 +694,7 @@ impl Node {
             .filter(|scope| !self.domain().partitioned_table(scope))
             .collect()
     }
-    fn app_scopes(&self) -> Vec<ResourceScope> {
+    pub(crate) fn app_scopes(&self) -> Vec<ResourceScope> {
         let registry = self.domain().registry();
         self.scopes()
             .into_iter()

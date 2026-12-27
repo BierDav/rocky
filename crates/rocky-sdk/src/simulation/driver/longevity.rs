@@ -57,14 +57,102 @@ impl Simulation {
         Ok(())
     }
 
+    async fn bases(&self, device: usize) -> Result<String, Failure> {
+        use std::fmt::Write;
+        let short = |bytes: &[u8]| data_encoding::HEXLOWER.encode(&bytes[..4]);
+        let Some(node) = self.members[device]
+            .running
+            .as_ref()
+            .and_then(|r| r.node.upgrade())
+        else {
+            return Ok(format!("DUMP {} closed\n", node_name(device)));
+        };
+        let graph = node.replica.tip_graph(node.domain().scope).await?;
+        let mut path = Vec::new();
+        for (tip, _) in graph.bookmark_path("main")? {
+            if let Some(seal) = graph.seal(tip)? {
+                path.push((
+                    seal.id()?,
+                    format!("{:?}", seal.statement.action)
+                        .chars()
+                        .take(8)
+                        .collect::<String>(),
+                ));
+            }
+        }
+        let mut out = String::new();
+        let from = path.len().saturating_sub(4);
+        writeln!(
+            out,
+            "DUMP {} path {} {:?} key {}",
+            node_name(device),
+            path.len(),
+            path[from..]
+                .iter()
+                .map(|(id, signer)| format!("{}/{signer}", short(id)))
+                .collect::<Vec<_>>(),
+            node.replica.key_epochs(node.app_scopes()[0]).await.len()
+        )?;
+        for scope in node.app_scopes() {
+            let status = node.replica.checkpoint_status(scope).await?;
+            let base = status.checkpoint.as_ref().map(|signed| {
+                (
+                    signed.id().map(|id| short(&id)),
+                    signed
+                        .statement
+                        .seal
+                        .map(|seal| (short(&seal), path.iter().position(|(id, _)| *id == seal))),
+                    short(signed.signer().as_bytes()),
+                )
+            });
+            let mut listed = Vec::new();
+            for (at, (seal, _)) in path.iter().enumerate().skip(path.len().saturating_sub(8)) {
+                for record in graph.checkpoints_at(*seal)? {
+                    if record.statement.table == scope {
+                        listed.push(format!(
+                            "{at}:{}/{}",
+                            short(&record.statement.checkpoint),
+                            short(record.statement.signer.as_bytes())
+                        ));
+                    }
+                }
+            }
+            writeln!(
+                out,
+                "DUMP {} {} base {base:?} covered {} uncovered {} pending {} listed {listed:?}",
+                node_name(device),
+                rocky_core::scope_label(&scope),
+                status.covered,
+                status.uncovered,
+                status.pending
+            )?;
+        }
+        Ok(out)
+    }
+
+    async fn trace_bases(&mut self, when: &str) -> Result<(), Failure> {
+        let state = self.bases(0).await?;
+        if state != self.traced {
+            eprintln!("DUMP owner changed {when}\n{state}");
+            self.traced = state;
+        }
+        Ok(())
+    }
+
     async fn commit(&mut self, device: usize, change: Change) -> Result<(), Failure> {
-        simulation::pass(STEP_TIME);
         let step = self.authored.len();
+        if std::env::var_os("ROCKY_SIM_TRACE").is_some() && step >= 500 {
+            self.trace_bases(&format!("before step {step}")).await?;
+        }
+        simulation::pass(STEP_TIME);
         if std::env::var_os("ROCKY_SIM_TRACE").is_some() {
             eprintln!("{step} {} {change:?}", node_name(device));
         }
         if let Err(error) = self.change(device, step, &change).await {
             if std::env::var_os("ROCKY_SIM_TRACE").is_some() {
+                for node in 0..=LATE {
+                    eprintln!("{}", self.bases(node).await?);
+                }
                 let database = self.database(device)?;
                 for pass in 0..=3 {
                     if pass > 0 {
@@ -455,8 +543,11 @@ impl Simulation {
                     self.members[device].close().await?;
                 }
                 self.mixed_writes(&mut draws, batch).await?;
+                self.trace_bases("batch end").await?;
                 self.exchange_with_owner().await?;
+                self.trace_bases("after exchange").await?;
                 self.sync(0).await?;
+                self.trace_bases("after own sync").await?;
                 if let Some(device) = offline {
                     self.reopen(device).await?;
                 }

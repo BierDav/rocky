@@ -65,6 +65,7 @@ struct Simulation {
     fixture: Fixture,
     members: Vec<Member>,
     synced: Vec<bool>,
+    traced: String,
     scope_local: usize,
     lists: Vec<String>,
     authored: Vec<Authored>,
@@ -208,6 +209,7 @@ impl Simulation {
                 .map(|node| Member::new(root, &node_name(node), fixture.schema()))
                 .collect(),
             synced: vec![false; nodes],
+            traced: String::new(),
             scope_local: 0,
             watches: BTreeMap::new(),
             mesh_watches: BTreeMap::new(),

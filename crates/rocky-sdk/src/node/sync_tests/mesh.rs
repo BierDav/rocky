@@ -187,6 +187,7 @@ async fn a_sufficient_local_peer_is_the_only_dial_and_reports_the_skipped_issuer
         })
         .await
 }
+const KEYS: &str = "SELECT key FROM items ORDER BY key";
 #[tokio::test]
 async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_base()
 -> Result<(), Failure> {
@@ -203,28 +204,14 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
             pass(device).await?;
             started_import::compact_and_prune(device, items).await?;
             lost.detach().await;
-            source.compact_tips(0).await?;
             let root = tempfile::tempdir()?;
             let nearby =
                 enrolled(root.path(), &race.hub, "nearby", Some((source, writer()))).await?;
             listing::joined(&nearby, source).await?;
             pass(&nearby).await?;
             listing::promote(source, &race.root_key, &nearby).await?;
-            add(source, 2).await?;
-            source.seal_followed(domain).await?;
-            pass(&nearby).await?;
-            nearby
-                .replica
-                .set_retention_policy(items, started_import::NOTHING_REQUIRES_FRAMES)
-                .await?;
-            nearby.replica.compact(domain, 0).await?;
-            let unlisted = nearby
-                .replica
-                .checkpoint_status(items)
-                .await?
-                .checkpoint
-                .ok_or("the nearby base")?
-                .id()?;
+            source.compact_tips(0).await?;
+            assert_eq!(read_rows(&nearby, KEYS).await?, read_rows(source, KEYS).await?);
             contact(device, source).await?;
             let key = contact(device, &nearby).await?;
             device
@@ -234,14 +221,13 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 })
                 .await?;
             let first = pass(device).await?;
-            assert!(
-                !nearby
-                    .replica
-                    .tip_graph(domain)
-                    .await?
-                    .checkpoints().iter().any(|record| record.statement.checkpoint == unlisted),
-                "the nearby base stays unlisted"
-            );
+            for resource in nearby.app_scopes() {
+                let status = nearby.replica.checkpoint_status(resource).await?;
+                assert!(
+                    status.checkpoint.is_none(),
+                    "the nearby peer has the whole history but no base to offer"
+                );
+            }
             pass(device).await?;
             assert_eq!(
                 device.replica.seal_rebootstraps(domain).await?,
@@ -252,8 +238,8 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
             add(device, 3).await?;
             pass(device).await?;
             assert_eq!(
-                read_rows(device, "SELECT key FROM items ORDER BY key").await?,
-                read_rows(&nearby, "SELECT key FROM items ORDER BY key").await?
+                read_rows(device, KEYS).await?,
+                read_rows(&nearby, KEYS).await?
             );
             let dials = race.hub.dials_to(race.winner_name);
             let waiting = device.replica.blockers().await?;

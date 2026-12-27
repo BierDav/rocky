@@ -1,8 +1,9 @@
 use super::*;
 
 const ADMISSION_LEVELS: u16 = 6;
-const ADMISSION_RANGES: usize = 64;
-const ADMISSION_IDS: usize = 4 * history::INVENTORY_PAGE;
+const CHILDREN: usize = 16;
+const ADMISSION_RANGES: usize = 64 * CHILDREN;
+const ADMISSION_IDS: usize = 32 * history::INVENTORY_PAGE;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::network) struct Summary {
@@ -26,7 +27,7 @@ impl<'a> Range<'a> {
     }
 
     fn children(&self) -> Result<Vec<Range<'a>>, Error> {
-        let mut children = Vec::with_capacity(16);
+        let mut children = Vec::with_capacity(CHILDREN);
         let depth = self.depth + 4;
         for nibble in 0..16 {
             let mut prefix = self.prefix;
@@ -100,14 +101,16 @@ impl NativeSession {
                 if gap > ADMISSION_IDS.min(budget / 128) {
                     return Ok(None);
                 }
-                if larger <= PAGE || (gap > PAGE && larger <= history::INVENTORY_PAGE) {
+                let splits = next.len() + CHILDREN <= ADMISSION_RANGES;
+                if larger <= PAGE || (larger <= history::INVENTORY_PAGE && (gap > PAGE || !splits))
+                {
                     ids += larger;
                     leaves.push((range, summary));
                     if leaves.len() > ADMISSION_RANGES || ids > ADMISSION_IDS {
                         return Ok(None);
                     }
                 } else {
-                    if next.len() == ADMISSION_RANGES {
+                    if !splits {
                         return Ok(None);
                     }
                     next.extend(range.children()?);

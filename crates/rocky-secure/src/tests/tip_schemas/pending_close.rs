@@ -357,6 +357,67 @@ async fn a_peer_that_applied_the_insert_before_a_close_over_its_edit_keeps_the_e
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_peer_that_finalizes_a_close_before_the_left_out_insert_arrives_keeps_the_edit() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [(a, a_key), (b, b_key), (c, c_key)] = edit_of_a_peer_insert(&lineage, &dir).await;
+    let d_key = PrivateKey::new();
+    let d = open(&lineage, &dir, "d", &d_key).await;
+    receive(&lineage, (&a, &a_key), (&c, &c_key)).await;
+    receive(&lineage, (&a, &a_key), (&d, &d_key)).await;
+    let insert = frames_by(&lineage, (&b, &b_key), (&d, &d_key)).await;
+    let edit = frames_by(&lineage, (&c, &c_key), (&d, &d_key)).await;
+    receive(&lineage, (&c, &c_key), (&a, &a_key)).await;
+
+    let stage = close_covering(&lineage, &a, &[&c_key]).await;
+    let close = &stage.statements[..1];
+    for replica in [&c, &d] {
+        replica.receive_tip_statements(close).await.unwrap();
+    }
+    for status in d.receive_all(edit).await {
+        assert_eq!(
+            status.unwrap(),
+            ReceiveStatus::Applied,
+            "the edit does not wait for the insert its close left out"
+        );
+    }
+    for replica in [&c, &d] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            scalar(
+                replica,
+                "SELECT count(*) FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=1"
+            )
+            .await,
+            1,
+            "only the first row is final while the insert is left out"
+        );
+    }
+
+    for (replica, key) in [(&c, &c_key), (&d, &d_key)] {
+        replica
+            .receive_tip_statements(&stage.statements)
+            .await
+            .unwrap();
+        switch_to(&lineage, replica, key, &stage).await;
+    }
+    for status in d.receive_all(insert).await {
+        status.unwrap();
+    }
+    for replica in [&c, &d] {
+        replica.recover_locally().await.unwrap();
+        finalizes_without_waiting(&lineage, replica).await;
+        holds_shared(
+            &lineage,
+            replica,
+            "edited",
+            "the edit follows its insert wherever the insert arrives last",
+        )
+        .await;
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_peer_that_rebuilds_and_finalizes_a_close_before_switching_keeps_the_edit() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

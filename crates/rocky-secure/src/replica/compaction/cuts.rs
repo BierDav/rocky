@@ -175,20 +175,19 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         id: i64,
     ) -> Result<(), Error> {
-        let first_cut = collect_rows(self.conn.query(
-            "SELECT b.position,r.deciding_seal FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope JOIN secure_seal_bounds b ON b.scope=r.scope AND b.seal=r.deciding_seal WHERE r.scope=? AND r.sealed=1 AND a.position>b.position ORDER BY b.position LIMIT 1",
+        let cuts_with_later_writes = collect_rows(self.conn.query(
+            "SELECT DISTINCT b.position,r.deciding_seal FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope JOIN secure_seal_bounds b ON b.scope=r.scope AND b.seal=r.deciding_seal WHERE r.scope=? AND r.sealed=1 AND a.position>b.position ORDER BY b.position",
             [id],
         ).await?).await?;
-        match first_cut.first().map(Vec::as_slice) {
-            None => Ok(()),
-            Some([SqlValue::Integer(position), SqlValue::Blob(seal)]) => {
-                if !self.follows_decision(checkpoint::row_of(seal)?)? {
-                    return Ok(());
-                }
-                self.invalidate_cuts_from(scope, id, *position).await
+        for cut in cuts_with_later_writes {
+            let [SqlValue::Integer(position), SqlValue::Blob(seal)] = cut.as_slice() else {
+                return Err(Error::Corrupt("returned write behind its cut".into()));
+            };
+            if self.follows_decision(checkpoint::row_of(seal)?)? {
+                return self.invalidate_cuts_from(scope, id, *position).await;
             }
-            Some(_) => Err(Error::Corrupt("returned write behind its cut".into())),
         }
+        Ok(())
     }
 
     pub(in crate::replica) async fn reposition_cuts(

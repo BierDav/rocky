@@ -1,5 +1,9 @@
 use super::*;
-use crate::replica::identity::receipts::semantic_refusal;
+use crate::replica::{
+    compaction::{author_mark, names},
+    identity::receipts::semantic_refusal,
+};
+use rocky_credentials::AuthorMark;
 
 mod exports;
 pub(in crate::replica) use exports::ExportLeases;
@@ -3250,20 +3254,30 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    fn leads_to_the_base(
+    fn paths_to_the_base(
         &self,
-        source: TipId,
         statement: &CheckpointStatement,
-    ) -> Result<bool, Error> {
-        let Some(graph) = self.graphs.get(&statement.scope.domain) else {
-            return Ok(true);
-        };
+    ) -> Option<(&rocky_credentials::TipGraph, tips::SealPaths)> {
+        let graph: &rocky_credentials::TipGraph = self.graphs.get(&statement.scope.domain)?;
         let seal = statement.seal.and_then(|seal| graph.seal_by_id(seal).ok());
-        let mut paths = match seal {
+        let paths = match seal {
             Some(seal) => tips::SealPaths::sealed(seal),
             None => tips::SealPaths::new(statement.tip),
         };
-        Ok(paths.path::<A>(graph, source)?.passes_its_source())
+        Some((graph, paths))
+    }
+    fn abandoned_by_the_base(
+        &self,
+        statement: &CheckpointStatement,
+    ) -> Result<Arc<[AuthorMark]>, Error> {
+        let seal = statement.seal.and_then(|seal| {
+            let graph = self.graphs.get(&statement.scope.domain)?;
+            Some((graph, graph.seal_by_id(seal).ok()?))
+        });
+        match seal {
+            Some((graph, seal)) => graph.abandoned_writes(seal).map_err(credential),
+            None => Ok(Arc::default()),
+        }
     }
     async fn supersede(
         &self,
@@ -3278,7 +3292,8 @@ impl<A: RowApplication> Inner<A> {
         let mut bytes = 0;
         let mut covered = BTreeMap::new();
         let mut named = BTreeSet::new();
-        let mut leads_to_the_base = BTreeMap::new();
+        let mut base = self.paths_to_the_base(statement);
+        let abandoned = self.abandoned_by_the_base(statement)?;
         loop {
             let records = collect_rows(self.conn.query(
                 "SELECT o.hash,o.header,o.status,LENGTH(o.header)+LENGTH(o.body),(SELECT position FROM secure_applied a WHERE a.hash=o.hash),(SELECT era FROM secure_replayed r WHERE r.hash=o.hash) FROM secure_operations o WHERE o.scope=? AND o.hash>? ORDER BY o.hash LIMIT 32",
@@ -3312,13 +3327,16 @@ impl<A: RowApplication> Inner<A> {
                     return Err(denied("checkpoint frontier forks a retained log"));
                 }
                 let source = header.extensions.tip;
-                let leads_to_the_base = match leads_to_the_base.entry(source) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        *entry.insert(self.leads_to_the_base(source, statement)?)
+                let decided_by_the_base = match &mut base {
+                    Some((graph, paths)) => {
+                        let path = paths.path::<A>(graph, source)?;
+                        let written = author_mark(&header)?;
+                        path.admits(written.author, written.sequence)?
+                            || path.passes_its_source() && names(&abandoned, written)
                     }
+                    None => true,
                 };
-                if covering.is_some() && leads_to_the_base {
+                if covering.is_some() && decided_by_the_base {
                     covered.insert(hash_of(hash)?, header.timestamp);
                     self.place_superseded(&header, encoded).await?;
                     self.keep_covered(id, hash, &statement.outcomes, statement.seal)

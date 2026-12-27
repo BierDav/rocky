@@ -1,3 +1,4 @@
+use super::compaction::waits_for_a_later_seal;
 use super::*;
 use rocky_credentials::{AuthorMark, SignedSeal};
 
@@ -48,7 +49,8 @@ impl<A: RowApplication> Inner<A> {
         abandoned: impl Fn(AuthorMark) -> bool,
     ) -> Result<HashSet<Hash>, Error> {
         let corrupt = || Error::Corrupt("left out head".into());
-        let mut paths = BTreeMap::new();
+        let graph = self.graph_for(seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let mut naming = HashSet::new();
         for row in collect_rows(self.conn.query(HEADS_AFTER_A_CUT, [id, bound]).await?).await? {
             let [
@@ -65,17 +67,8 @@ impl<A: RowApplication> Inner<A> {
                 sequence: u64::try_from(*sequence).map_err(|_| corrupt())?,
             };
             let tip = TipId(checkpoint::row_of(tip)?);
-            let path = match paths.entry(tip) {
-                std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
-                std::collections::btree_map::Entry::Vacant(path) => {
-                    let graph = self.graph_for(seal.statement.scope)?;
-                    path.insert(Self::sealed_frame_path(graph, tip, seal)?)
-                }
-            };
-            if path.passes_its_source()
-                && !path.admits(head.author, head.sequence)?
-                && !abandoned(head)
-            {
+            let path = paths.path::<A>(graph, tip)?;
+            if waits_for_a_later_seal(&path, head)? && !abandoned(head) {
                 naming.insert(checkpoint::hash_of(hash)?);
             }
         }

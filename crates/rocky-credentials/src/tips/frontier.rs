@@ -31,7 +31,9 @@ impl Frontiers {
 
     fn remember(&mut self, id: Commitment, authors: SealedAuthors) {
         const RECENT: usize = 8;
-        if self.recent.len() == RECENT {
+        if let Some(position) = self.recent.iter().position(|(key, _)| *key == id) {
+            self.recent.remove(position);
+        } else if self.recent.len() == RECENT {
             self.recent.pop_front();
         }
         self.recent.push_back((id, authors));

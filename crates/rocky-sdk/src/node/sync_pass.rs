@@ -550,7 +550,7 @@ impl Node {
             if batch.is_empty() {
                 break;
             }
-            if progress.covers(&pass.needed) && !self.replica.has_open_import(&pass.needed).await? {
+            if progress.covers(&pass.needed) && !self.waits_for_a_peer(&pass.needed).await? {
                 batch = self
                     .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass.report)
                     .await?;
@@ -573,6 +573,13 @@ impl Node {
             }
         }
         Ok(())
+    }
+    async fn waits_for_a_peer(&self, needed: &[ResourceScope]) -> Result<bool, Failure> {
+        use rocky_core::ClearsBy;
+        Ok(self.replica.has_open_import(needed).await?
+            || self.replica.blockers().await?.iter().any(|blocker| {
+                matches!(blocker.clears_by, ClearsBy::AnyPeer | ClearsBy::Peer { .. })
+            }))
     }
     async fn skip_covered(
         &self,

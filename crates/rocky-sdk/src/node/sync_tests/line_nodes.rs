@@ -619,6 +619,7 @@ pub(super) struct LostSealRace {
     pub(super) hub: Arc<Hub>,
     schema: Schema,
     identity: Arc<dyn rocky_credentials::IdentityProvider>,
+    pub(super) root_key: Arc<crate::RootKey>,
     pub(super) loser: Arc<Node>,
     pub(super) winner: Arc<Node>,
     loser_dir: std::path::PathBuf,
@@ -639,7 +640,7 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
 pub(super) async fn lose_a_seal_race_in(schema: Schema) -> Result<LostSealRace, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
-    let root_key = rocky_credentials::RootKey::generate();
+    let root_key = Arc::new(rocky_credentials::RootKey::generate());
     let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(root_key.identity());
 
     let dir_a = root.path().join("owner-a");
@@ -801,6 +802,7 @@ pub(super) async fn lose_a_seal_race_in(schema: Schema) -> Result<LostSealRace, 
         hub,
         schema,
         identity,
+        root_key,
         loser,
         winner,
         loser_dir,

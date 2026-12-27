@@ -224,3 +224,35 @@ pub fn bookmark_walks_on_this_thread() -> u64 {
 pub fn bookmark_moves_on_this_thread() -> u64 {
     BOOKMARK_MOVES.with(std::cell::Cell::get)
 }
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct HistoryWork {
+    pub graph_copies: usize,
+    pub statement_bytes: usize,
+    pub moves: usize,
+}
+
+thread_local! {
+    static HISTORY: std::cell::Cell<Option<HistoryWork>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn measure_history() {
+    HISTORY.set(Some(HistoryWork::default()));
+}
+
+pub fn take_history_work() -> HistoryWork {
+    HISTORY.take().expect("history measurement started")
+}
+
+pub(crate) fn count_history(work: impl FnOnce(&mut HistoryWork)) {
+    if let Some(mut history) = HISTORY.get() {
+        work(&mut history);
+        HISTORY.set(Some(history));
+    }
+}
+
+pub(crate) fn copied_statement(statement: &impl serde::Serialize) {
+    count_history(|work| {
+        work.statement_bytes += crate::encode(statement).expect("signed statement").len()
+    });
+}

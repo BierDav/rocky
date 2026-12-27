@@ -374,14 +374,21 @@ async fn authority_offline_disable_and_detach_end_owned_links() -> Result<(), Fa
                     .all(|(peer, id)| service.live.id(*peer).is_some_and(|new| Some(new) != *id))
             })
             .await;
+            let pausing = peers.map(|peer| (peer, service.live.id(peer)));
             let before_pause = tokio::time::Instant::now();
             start(&a, false).await?;
             assert!(tokio::time::Instant::now() - before_pause < Duration::from_secs(1));
-            assert_eq!(
-                service.live.len(),
-                0,
-                "pause acknowledges only after every link closes"
-            );
+            for (peer, previous) in pausing {
+                if let Some(current) = service.live.id(peer) {
+                    assert_ne!(
+                        Some(current),
+                        previous,
+                        "pause must close the original link"
+                    );
+                    assert!(service.live.inbound_short(peer));
+                }
+            }
+            until(|| service.live.len() == 0).await;
             assert!(
                 a.observed_peers()
                     .await
@@ -3002,4 +3009,333 @@ async fn a_control_hint_matching_local_state_schedules_no_repair() -> Result<(),
             Ok(())
         }))
         .await
+}
+
+async fn admission_pair(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+) -> Result<(Arc<Node>, Arc<Node>), Failure> {
+    let a = enrolled(&root.join("a"), hub, "a", None).await?;
+    let b = enrolled(&root.join("b"), hub, "b", Some((&a, crate::Access::Read))).await?;
+    targets(&b, std::slice::from_ref(&a)).await?;
+    hub.stall_peer("b", true);
+    a.automatic.store(true, Ordering::SeqCst);
+    Ok((a, b))
+}
+
+async fn switch_after_greeting(
+    mode: crate::SyncMode,
+    reason: link::CloseReason,
+) -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let gate = crate::node::live_links::ScopeReadGate::arm(
+                &service.live,
+                crate::node::live_links::ScopeReadSite::LinkOpen,
+                a.app_scopes()[0],
+            );
+            let completing = completing_link(&b, &a).await?;
+            let greeting = link::Greeting {
+                persistent: true,
+                ..Default::default()
+            };
+            let (opened, theirs) = completing.ready(&b.replica, &greeting).await?;
+            assert!(theirs.persistent);
+            gate.entered.acquire().await?.forget();
+            a.set_sync(mode).await?;
+            gate.resume.add_permits(1);
+            until(|| !service.live.accepts(peer)).await;
+            assert_eq!(
+                service.live.len(),
+                0,
+                "registered a persistent link in {mode:?}"
+            );
+            assert_eq!(
+                crate::node::live_links::close_by_the_peer(opened).await?,
+                reason
+            );
+            assert!(!a.activity.after(0).events.iter().any(|event| matches!(
+                event.detail,
+                crate::activity::ActivityKind::LinkOpened { .. }
+                    | crate::activity::ActivityKind::LinkAdmissionFailed { .. }
+            )));
+            if mode == crate::SyncMode::Manual {
+                add(&a, 1).await?;
+                let dials = hub.protocol_dials("b", "a", Protocol::Link);
+                let report = snap::value(b.sync_once()).await?;
+                assert_eq!(completed_peers(&report), 1);
+                assert_eq!(rows(&b).await?, ["1"]);
+                assert_eq!(hub.protocol_dials("b", "a", Protocol::Link), dials + 1);
+            }
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn switching_after_a_live_greeting_refuses_the_link_in_manual_mode() -> Result<(), Failure> {
+    switch_after_greeting(crate::SyncMode::Manual, link::CloseReason::WorkerDisabled).await
+}
+
+#[tokio::test]
+async fn switching_after_a_live_greeting_refuses_the_link_when_offline() -> Result<(), Failure> {
+    switch_after_greeting(crate::SyncMode::Off, link::CloseReason::NetworkingDisabled).await
+}
+
+#[tokio::test]
+async fn switching_to_manual_does_not_wait_for_a_later_short_request() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            a.worker_running.send_replace(true);
+            let pause = a.set_automatic_sync(false);
+            tokio::pin!(pause);
+            assert!(futures_util::poll!(&mut pause).is_pending());
+            let completing = completing_link(&b, &a).await?;
+            let (request, theirs) = completing
+                .ready(&b.replica, &link::Greeting::default())
+                .await?;
+            assert!(!theirs.persistent);
+            until(|| !service.live.accepts(peer)).await;
+            assert!(service.live.inbound_short(peer));
+            a.worker_running.send_replace(false);
+            assert!(
+                matches!(
+                    futures_util::poll!(&mut pause),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "a later short request holds the switch to Manual"
+            );
+            assert!(service.live.contains(peer));
+            drop(request);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn live_requested_while_off_drains_the_registry_takes_effect_last() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            a.worker_running.send_replace(true);
+            let off = a.set_sync(crate::SyncMode::Off);
+            tokio::pin!(off);
+            assert!(futures_util::poll!(&mut off).is_pending());
+            let completing = completing_link(&b, &a).await?;
+            let (request, _) = completing
+                .ready(&b.replica, &link::Greeting::default())
+                .await?;
+            until(|| !service.live.accepts(peer)).await;
+            assert!(service.live.inbound_short(peer));
+            a.worker_running.send_replace(false);
+            assert!(futures_util::poll!(&mut off).is_pending());
+            assert_eq!(a.sync_mode(), crate::SyncMode::Off);
+            let live = a.set_sync(crate::SyncMode::Live);
+            tokio::pin!(live);
+            assert!(
+                futures_util::poll!(&mut live).is_pending(),
+                "Live overtook Off while it was draining"
+            );
+            assert_eq!(a.sync_mode(), crate::SyncMode::Off);
+            drop(request);
+            off.await?;
+            live.await?;
+            assert_eq!(a.sync_mode(), crate::SyncMode::Live);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_link_forwards_a_received_bookmark_without_a_write() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let scope = a.domain().scope;
+            let tip = a.replica.followed_tip().await;
+            let signer = a.hold_chain(a.tip_signer(scope).await?, scope).await?;
+            let item = Node::bookmark_move(&signer, scope, "forwarded", None, Some(tip))?;
+            drop(signer);
+            let dials = [hub.dials_to("a"), hub.dials_to("b")];
+            let local = a.replica.observe_public_tip_inserts().await;
+            let mut remote = b.replica.observe_public_tip_inserts().await;
+            assert_eq!(a.replica.receive_tip_statements(&[item]).await?, 1);
+            assert!(local.has_changed()?);
+            while b.replica.tip_graph(scope).await?.bookmark("forwarded")? != Some(tip) {
+                remote.changed().await?;
+            }
+            assert_eq!(dials, [hub.dials_to("a"), hub.dials_to("b")]);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+#[derive(Clone, Copy)]
+enum Forward {
+    Seal,
+    ListingWithLocalRow,
+    ListingWithIncomingRow,
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_seal_prefix_reaches_a_quiet_third_device() -> Result<(), Failure> {
+    forward_after_intake(Forward::Seal).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_push_cannot_acknowledge_a_new_checkpoint_listing() -> Result<(), Failure> {
+    forward_after_intake(Forward::ListingWithLocalRow).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_receipt_cannot_acknowledge_a_new_checkpoint_listing() -> Result<(), Failure> {
+    forward_after_intake(Forward::ListingWithIncomingRow).await
+}
+
+async fn forward_after_intake(case: Forward) -> Result<(), Failure> {
+    use super::super::{listing, missed_seals, started_import::NOTHING_REQUIRES_FRAMES};
+    tokio::task::LocalSet::new().run_until(frozen(async {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+        a.follow_main().await?;
+        let domain = a.domain().scope;
+        let scope = a.app_scopes()[0];
+        let full = || Some((&a, crate::Access::Full));
+        let b = enrolled(&root.path().join("b"), &hub, "b", full()).await?;
+        let c = enrolled(&root.path().join("c"), &hub, "c", full()).await?;
+        for resource in a.scopes() {
+            a.replica.set_retention_policy(resource, NOTHING_REQUIRES_FRAMES).await?;
+        }
+        add(&a, 1).await?;
+        if !matches!(case, Forward::Seal) {
+            a.seal_followed(domain).await?;
+        }
+        let source = Settings::node_key(&a.vault)?.public_key();
+        for node in [&b, &c] {
+            listing::joined(node, &a).await?;
+            let (peer, contact) = listing::contact_of(node, &a).await?;
+            listing::exchange(node, (peer, &contact)).await?;
+            node.remove_peer(source).await?;
+        }
+        a.detach().await;
+        targets(&b, std::slice::from_ref(&c)).await?;
+        targets(&c, std::slice::from_ref(&b)).await?;
+        let sb = b.current().ok_or("relay")?;
+        let sc = c.current().ok_or("recipient")?;
+        let recipient = Settings::node_key(&c.vault)?.public_key();
+        let relay = Settings::node_key(&b.vault)?.public_key();
+        start(&b, true).await?;
+        start(&c, true).await?;
+        until(|| sb.live.contains(recipient) && sc.live.contains(relay)).await;
+        b.sync(&*sb.transport).await?;
+        c.sync(&*sc.transport).await?;
+        let idle = || [(&b, &sb, recipient), (&c, &sc, relay)].iter().all(|(node, service, peer)| {
+            !*node.worker_running.borrow() && service.live.is_idle()
+                && !service.live.publishing_or_receiving()
+                && node.retries.lock().unwrap().get(peer).is_none_or(|state| !state.pending.pending())
+        });
+        until(idle).await;
+        assert_eq!(b.replica.frontier(scope).await?, c.replica.frontier(scope).await?);
+        assert_eq!(rows(&c).await?, ["1"]);
+        let link = sb.live.handle(recipient).ok_or("open link")?;
+        let before = sb.live.control_hints.load(Ordering::SeqCst);
+        let mut inserted = c.replica.observe_public_tip_inserts().await;
+        let publishing = sb.live.publishing.lock().await;
+        let gate = Arc::new(Semaphore::new(0));
+        if matches!(case, Forward::ListingWithIncomingRow) {
+            *sb.live.push_gate.lock().unwrap() = Some(gate.clone());
+            add(&c, 2).await?;
+            until(|| sb.live.receiving_push()).await;
+        }
+        let original = c.replica.followed_tip().await;
+        let mut listed = None;
+        match case {
+            Forward::Seal => {
+                a.seal_followed(domain).await?;
+                missed_seals::publish_bookmarks(&a).await?;
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let credentials = a.settings.lock().await.credentials.clone();
+                let receiving = b.settings.lock().await.credentials.clone();
+                let (left, right) = tokio::join!(
+                    link::Link::open_with_budget(near, &a.replica, Settings::node_key(&a.vault)?, credentials, Some(rocky_secure::PeerId::of(relay)), 24*1024),
+                    link::Link::open_with_budget(far, &b.replica, Settings::node_key(&b.vault)?, receiving, None, 24*1024),
+                );
+                for result in [left, right] {
+                    let error = result.err().ok_or("history fit one admission")?;
+                    assert!(matches!(&error, rocky_secure::Error::Application(cause) if cause.is::<link::HistoryAdvanced>()), "{error}");
+                }
+                assert_ne!(b.replica.followed_tip().await, original);
+                assert_eq!(b.replica.followed_tip().await, a.replica.followed_tip().await);
+            }
+            _ => {
+                a.replica.compact(domain, 0).await?;
+                let record = a.replica.unlisted_checkpoints(domain).await?.into_iter()
+                    .find(|record| record.table == scope).ok_or("missing listing")?;
+                a.list_checkpoints(domain).await?;
+                let graph = a.replica.tip_graph(domain).await?;
+                let item = graph.checkpoints_at(record.seal)?.into_iter().find(|signed| signed.statement == record).ok_or("unsigned listing")?;
+                let statement = rocky_secure::TipStatement::Checkpoint(Box::new(item.clone()));
+                let history = a.replica.tip_statements(None, 32).await?;
+                b.replica.receive_tip_statements(&history).await?;
+                listed = Some(statement.id()?);
+                if matches!(case, Forward::ListingWithLocalRow) {
+                    add(&b, 2).await?;
+                } else {
+                    *sb.live.push_gate.lock().unwrap() = None;
+                    gate.add_permits(1);
+                    until(|| !sb.live.receiving_push()).await;
+                    assert_eq!(rows(&b).await?, ["1", "2"]);
+                }
+            }
+        }
+        assert_eq!(original, c.replica.followed_tip().await);
+        let generation = sb.live.linked_scope(recipient, scope).ok_or("cursor")?.0;
+        drop(publishing);
+        until(|| sb.live.linked_scope(recipient, scope).is_some_and(|(next, ..)| next != generation)).await;
+        assert!(sb.live.control_hints.load(Ordering::SeqCst) > before, "the relay never advertised its new statements");
+        loop {
+            let received = match listed {
+                None => c.replica.followed_tip().await == a.replica.followed_tip().await,
+                Some(id) => !c.replica.tip_statements_by_id(&[id]).await?.is_empty(),
+            };
+            if received {
+                break;
+            }
+            inserted.changed().await?;
+        }
+        until(idle).await;
+        if listed.is_some() {
+            assert_eq!(rows(&c).await?, ["1", "2"]);
+        }
+        assert!(!link.is_closed());
+        for node in [&b, &c] {
+            node.detach().await;
+        }
+        Ok(())
+    })).await
 }

@@ -84,6 +84,7 @@ pub(crate) use records::INTERNED;
 mod stamp_authors;
 pub(crate) use partition::PartitionOffer;
 pub use partition::created_name;
+pub(crate) use placements::PlacementAnswer;
 pub use placements::{MAX_PLACEMENTS, Placement, PlacementPage, PlacementRequest};
 pub(crate) mod publication;
 mod quarantine;
@@ -111,7 +112,7 @@ pub use tip_observation::{
     TipObservation,
 };
 pub(crate) mod tips;
-pub use tips::{LineNode, MigrationPending, TipStatement};
+pub use tips::{LineNode, MigrationPending, TipCandidate, TipStatement};
 mod typed;
 mod unreadable;
 mod workspace;
@@ -431,6 +432,11 @@ mod byte_fields {
 type AppliedHead = (Hash, p2panda_core::Header<Extensions>);
 type AppliedHeads = HashMap<ResourceScope, (TipId, Vec<AppliedHead>)>;
 
+struct ImportSource {
+    checkpoint: Commitment,
+    peer: PublicKey,
+}
+
 pub(super) struct Inner<A> {
     pub(super) conn: Arc<ScopedConnection>,
     pub(super) app: Arc<A>,
@@ -453,6 +459,10 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     frontier_headers: std::sync::Mutex<tips::StoredHeaders>,
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
+    #[cfg(test)]
+    pub(crate) span_rows: AtomicU64,
+    #[cfg(test)]
+    pub(crate) finalized_expansions: AtomicU64,
     #[cfg(test)]
     frontier_queries: AtomicU64,
     #[cfg(test)]
@@ -494,6 +504,8 @@ pub(super) struct Inner<A> {
     pub(super) authority: u64,
     authority_moves_on_commit: bool,
     membership_events: watch::Sender<()>,
+    tip_inserts: watch::Sender<()>,
+    public_tips_on_commit: bool,
     pub(super) authority_events: watch::Sender<u64>,
     recovery_events: watch::Sender<i64>,
     membership_revision: MembershipRevision,
@@ -506,7 +518,7 @@ pub(super) struct Inner<A> {
     local: std::sync::Mutex<Option<LocalGrants>>,
     deferred_maintenance: BTreeSet<ResourceScope>,
     statistics_due: u64,
-    importing: BTreeSet<ResourceScope>,
+    bootstrap_intent: BTreeSet<ResourceScope>,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
     settled: std::sync::Mutex<Option<BTreeSet<Hash>>>,
@@ -523,6 +535,9 @@ pub(super) struct Inner<A> {
     follow_pass: moves::FollowPass,
     context_epoch: AtomicU64,
     direct: BTreeSet<ResourceScope>,
+    direct_on_commit: BTreeMap<ResourceScope, bool>,
+    released_direct: bool,
+    import_sources: BTreeMap<ResourceScope, ImportSource>,
     rederive_marked: std::sync::atomic::AtomicBool,
     rebuilds_waiting_at: Option<(u64, u64)>,
     pragma_free_deferral: replay::PragmaFreeDeferral,
@@ -1139,7 +1154,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         config.keys = current;
         let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
         let opened = DatabaseOwner::open_read_through(path.as_path(), file.connection()?).await;
-        file.hand_over();
+        let mut opening = file.hand_over();
         let (owner, raw) = opened?;
         let conn = Arc::new(ScopedConnection::new(raw, None, SCHEMA));
         if rocky_platform::fs::len(path.as_path()).is_ok_and(|len| len > 0) {
@@ -1199,6 +1214,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             frontier_headers: Default::default(),
             migration_syntax: Default::default(),
             #[cfg(test)]
+            span_rows: AtomicU64::new(0),
+            #[cfg(test)]
+            finalized_expansions: AtomicU64::new(0),
+            #[cfg(test)]
             frontier_queries: AtomicU64::new(0),
             #[cfg(test)]
             frontier_decodes: AtomicU64::new(0),
@@ -1239,6 +1258,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             authority: 1,
             authority_moves_on_commit: false,
             membership_events: watch::channel(()).0,
+            tip_inserts: watch::channel(()).0,
+            public_tips_on_commit: false,
             authority_events: watch::channel(1).0,
             recovery_events: watch::channel(0).0,
             membership_revision: MembershipRevision::default(),
@@ -1253,7 +1274,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             local_selectors: Default::default(),
             deferred_maintenance: BTreeSet::new(),
             statistics_due: 0,
-            importing: BTreeSet::new(),
+            bootstrap_intent: BTreeSet::new(),
             waits: BTreeMap::new(),
             blocked: Default::default(),
             settled: std::sync::Mutex::new(Some(BTreeSet::new())),
@@ -1270,6 +1291,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
             follow_pass: Default::default(),
             context_epoch: AtomicU64::new(0),
             direct: BTreeSet::new(),
+            direct_on_commit: BTreeMap::new(),
+            released_direct: false,
+            import_sources: BTreeMap::new(),
             rederive_marked: std::sync::atomic::AtomicBool::new(true),
             rebuilds_waiting_at: None,
             pragma_free_deferral: Default::default(),
@@ -1490,7 +1514,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             } else {
                 inner.load_schemas().await?;
-                inner.load_tip_graphs().await?;
+                inner.load_opening_tips(&mut opening).await?;
                 if inner.workspace.followed.is_some() {
                     identity =
                         generation::identity(inner.workspace.tip, inner.config.node.public_key())?;
@@ -1513,7 +1537,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Ok(())
         })?;
         inner.load_schemas().await?;
-        inner.load_tip_graphs().await?;
+        inner.load_opening_tips(&mut opening).await?;
+        drop(opening);
         if !inner.schema_switching().await?
             && let Err(replay::BrokenReference(violation)) = inner.finish_or_discard_plan().await?
         {
@@ -1601,6 +1626,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock(crate::replica::Class::Background)
             .await
             .frames
+            .subscribe()
+    }
+    pub async fn observe_public_tip_inserts(&self) -> watch::Receiver<()> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .tip_inserts
             .subscribe()
     }
     pub async fn observe_membership(&self) -> watch::Receiver<()> {
@@ -1878,7 +1910,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.inner
             .lock(crate::replica::Class::Background)
             .await
-            .importing = scopes;
+            .bootstrap_intent = scopes;
     }
     pub async fn durable_commit(&self) -> u64 {
         self.inner
@@ -2323,21 +2355,7 @@ impl<A: RowApplication> Inner<A> {
         self.header_authority(header, credentials, &self.config.revocations, time)
     }
     pub(super) fn standing(&self, credentials: &CredentialChain) -> Result<Standing, Error> {
-        let ending = self
-            .config
-            .revocations
-            .ending(credentials)
-            .map_err(credential)?;
-        if ending.iter().any(|revocation| {
-            revocation.statement.mode == rocky_credentials::RevocationMode::Compromised
-        }) {
-            return Ok(Standing::Distrusted);
-        }
-        Ok(ending
-            .iter()
-            .map(|revocation| revocation.statement.time)
-            .min()
-            .map_or(Standing::Unrevoked, |at| Standing::Departed { at }))
+        Standing::of(credentials, &self.config.revocations)
     }
     pub(super) fn written_before_departure(
         &self,
@@ -2646,6 +2664,21 @@ pub(super) enum Standing {
     Departed { at: u64 },
     Distrusted,
 }
+impl Standing {
+    fn of(credentials: &CredentialChain, revocations: &RevocationSet) -> Result<Self, Error> {
+        let ending = revocations.ending(credentials).map_err(credential)?;
+        if ending.iter().any(|revocation| {
+            revocation.statement.mode == rocky_credentials::RevocationMode::Compromised
+        }) {
+            return Ok(Self::Distrusted);
+        }
+        Ok(ending
+            .iter()
+            .map(|revocation| revocation.statement.time)
+            .min()
+            .map_or(Self::Unrevoked, |at| Self::Departed { at }))
+    }
+}
 
 enum PragmaValue {
     Text(&'static str),
@@ -2782,15 +2815,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(added);
         }
         self.revise_membership();
-        let authority_changed = !added.is_empty()
-            || self.config.revocations.certificates().any(|certificate| {
-                let node = certificate.capability.subject;
-                merged.ends_node_of(certificate.issuer, node, false)
-                    != self
-                        .config
-                        .revocations
-                        .ends_node_of(certificate.issuer, node, false)
-            });
+        let authority_changed = !self.config.revocations.same_authority(&merged);
         let membership_changed = merged
             .certificates()
             .ne(self.config.revocations.certificates());

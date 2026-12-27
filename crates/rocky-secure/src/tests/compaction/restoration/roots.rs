@@ -145,3 +145,76 @@ async fn an_exact_verified_installed_endpoint_covers_its_dropped_frames() {
     f.replica.audit(scope).await.unwrap();
     assert_eq!(titles(&f.replica).await.len(), 4);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_held_suffix_cannot_stand_in_for_an_absent_sealed_insert() {
+    let f = HeldPrefix::with_anchor(1, 1).await;
+    let (keeper_key, keeper) = f.keeper.as_ref().unwrap();
+    let lineage = &f.lineage;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let [peer_key, key] = [186, 187].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let peer = open(lineage, &f.directory, "peer", &peer_key).await;
+    let device = open(lineage, &f.directory, "device", &key).await;
+    for target in [&peer, &device] {
+        crate::tests::exchange_graphs(keeper, target, lineage.domain).await;
+    }
+    import_checkpoint(lineage, keeper, &device, &key, tags).await;
+    let needs_insert = async || {
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .iter()
+            .any(|need| need.scope == items && need.replay == crate::FrameReplay::Peers)
+    };
+    assert!(needs_insert().await);
+    for (target, target_key, source, source_key) in [
+        (&peer, &peer_key, keeper, keeper_key),
+        (&device, &key, &peer, &peer_key),
+    ] {
+        let (mut client, server) = crate::network::link::testing::sessions(
+            (
+                target,
+                target_key.clone(),
+                lineage.credentials(3, target_key),
+            ),
+            (
+                source,
+                source_key.clone(),
+                lineage.credentials(3, source_key),
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::join!(
+            async {
+                client
+                    .sync_held_changes(target, &[items], MAX_SECURE_FRAME / 2)
+                    .await
+                    .unwrap();
+                client.close().await.unwrap();
+            },
+            super::super::pruned_peers::serve(server, source)
+        );
+        assert_eq!(target.held_changes().await.unwrap().len(), 1);
+        assert!(target.frontier(items).await.unwrap().logs.is_empty());
+    }
+    let probe = peer
+        .pruned_page(key.public_key(), &lineage.credentials(3, &key), items, None)
+        .await;
+    assert!(
+        matches!(probe, Err(Error::Application(ref cause)) if cause.downcast_ref::<crate::network::RequestRefusal>() == Some(&crate::network::RequestRefusal::Unavailable)),
+        "{probe:?}"
+    );
+    assert!(needs_insert().await);
+    device.receive(f.frames[0].clone()).await.unwrap();
+    device
+        .finish_seal_rebootstrap(lineage.domain)
+        .await
+        .unwrap();
+    assert!(!needs_insert().await);
+    assert_eq!(
+        titles(&device).await,
+        vec![vec![text("base0"), text("installed prefix")]]
+    );
+}

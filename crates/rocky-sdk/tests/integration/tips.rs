@@ -540,7 +540,7 @@ mod races {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_statement_the_revoked_creator_signed_past_the_cut_is_deleted_and_surfaced()
+    async fn a_statement_the_revoked_creator_signed_past_the_cut_counts_for_nothing_and_is_surfaced()
     -> Result<(), Failure> {
         let house = household().await?;
         let (owner, member) = (&house.owner, &house.member);
@@ -558,20 +558,25 @@ mod races {
         .await;
         isolate_t0(&house.hub, false);
         settle(&[t0, t1]).await;
-        let past = alerts(t1, "tip_statements_past_cut").await;
-        assert_eq!(
-            past.len(),
-            1,
-            "the device that held the statement past the cut deletes it and says so: {past:?}"
-        );
-        assert_eq!(
-            past[0]["kind"]["statements"], 2,
-            "the late seal and its move of main: {past:?}"
-        );
-        assert_eq!(past[0]["kind"]["signer"], creator, "{past:?}");
         for device in [t0, t1] {
+            let past = alerts(device, "tip_statements_past_cut").await;
+            assert_eq!(
+                past.len(),
+                1,
+                "every device that holds it says so: {past:?}"
+            );
+            assert_eq!(
+                past[0]["kind"]["statements"], 2,
+                "the late seal and its move of main: {past:?}"
+            );
+            assert_eq!(past[0]["kind"]["signer"], creator, "{past:?}");
             let inspection = snap::ok(device.database.inspect_tips()).await;
-            assert!(seal_by_id(&inspection, &late).is_null(), "{inspection}");
+            let kept = seal_by_id(&inspection, &late);
+            assert_eq!(
+                (kept["revoked"].clone(), kept["canonical"].clone()),
+                (json!(true), json!(false)),
+                "{inspection}"
+            );
         }
         for device in house.all() {
             device.close().await;

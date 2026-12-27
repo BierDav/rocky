@@ -1,10 +1,14 @@
 use rocky_credentials::testing::MemoryKeys;
 mod bootstrap_intent;
+mod history_cost;
 mod line_nodes;
 mod linking;
 mod listing;
+mod missed_seals;
 mod registry_heads;
+mod replaced_line_keys;
 mod retention;
+mod started_import;
 mod state_advice;
 mod status;
 mod unknown_versions;
@@ -28,8 +32,23 @@ async fn link_sessions(
     ),
     Failure,
 > {
+    link_sessions_with_limit(dialer, acceptor, None).await
+}
+
+async fn link_sessions_with_limit(
+    dialer: &Node,
+    acceptor: &Node,
+    limit: Option<usize>,
+) -> Result<
+    (
+        rocky_secure::network::NativeSession,
+        rocky_secure::network::NativeSession,
+    ),
+    Failure,
+> {
     let (dialed, accepted) = opened_links(dialer, acceptor).await?;
     let handle = dialed.channels.handle.clone();
+    handle.limit_session_bytes(limit);
     let (served, mut incoming) = tokio::sync::mpsc::channel(1);
     tokio::task::spawn_local(dialed.drive(tokio::sync::mpsc::channel(1).0));
     tokio::task::spawn_local(accepted.drive(served));

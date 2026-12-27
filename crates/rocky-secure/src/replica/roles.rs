@@ -625,6 +625,79 @@ impl<A: RowApplication> Inner<A> {
         Ok(records)
     }
 
+    pub(super) fn can_send_chain(&self, chain: &crate::wire::Chain) -> Result<bool, Error> {
+        Ok(self
+            .config
+            .revocations
+            .revoking(chain.credentials())
+            .map_err(credential)?
+            .is_none())
+    }
+    pub(super) async fn can_send_prefixes(
+        &self,
+        scope: ResourceScope,
+        marks: &[rocky_credentials::AuthorMark],
+    ) -> Result<bool, Error> {
+        if !self.holds(scope).await? || self.private_schema().await? {
+            return Ok(false);
+        }
+        let marks: BTreeMap<_, _> = marks
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect();
+        let mut required = BTreeMap::<PublicKey, u64>::new();
+        for span in self.log_spans(scope).await? {
+            let Some(through) = marks
+                .get(&span.author)
+                .and_then(|end| end.checked_sub(span.position))
+            else {
+                continue;
+            };
+            let last = span.last.min(span.first.saturating_add(through));
+            required
+                .entry(span.signer)
+                .and_modify(|end| *end = (*end).max(last))
+                .or_insert(last);
+        }
+        let frontier = self.frontier(scope).await?;
+        let staged = !self.unsent().await?.is_empty();
+        for (author, through) in required {
+            if frontier.held(author) <= through {
+                return Ok(false);
+            }
+            let prefix = || -> Result<_, Error> {
+                Ok(bindings(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Blob(author.as_bytes().to_vec()),
+                    SqlValue::Integer(
+                        i64::try_from(through)
+                            .map_err(|_| Error::Corrupt("range prefix".into()))?,
+                    ),
+                ]))
+            };
+            if staged && !collect_rows(self.conn.query(
+                "SELECT 1 FROM secure_publication_unsent u JOIN secure_operations o ON o.hash=u.hash WHERE o.scope=? AND o.author=? AND o.sequence<=? LIMIT 1",
+                prefix()?,
+            ).await?).await?.is_empty() {
+                return Ok(false);
+            }
+            if self.config.revocations.has_revocations() {
+                for row in collect_rows(self.conn.query(
+                    "SELECT DISTINCT chain FROM secure_operations WHERE scope=? AND author=? AND sequence<=?",
+                    prefix()?,
+                ).await?).await? {
+                    let [SqlValue::Blob(chain)] = row.as_slice() else {
+                        return Err(Error::Corrupt("retained chain".into()));
+                    };
+                    let chain = self.stored_chain(checkpoint::row_of(chain)?).await?;
+                    if !self.can_send_chain(&chain)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
     pub(super) async fn range_frames(
         &mut self,
         peer: PublicKey,
@@ -756,12 +829,7 @@ impl<A: RowApplication> Inner<A> {
                 let operation = frame.operation_ref()?;
                 if !self.visible_in_workspace(operation)?
                     || !self.offered(&operation.header).await?
-                    || self
-                        .config
-                        .revocations
-                        .revoking(frame.chain()?.credentials())
-                        .map_err(credential)?
-                        .is_some()
+                    || !self.can_send_chain(frame.chain()?)?
                 {
                     break;
                 }
@@ -939,6 +1007,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     (),
                 )
                 .await?;
+            inner.direct_on_commit.insert(scope, false);
             Ok(operations.len() as u64)
         })
         .unwrap();
@@ -946,7 +1015,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.verified_at.remove(&id);
         }
         inner.publish_revision().await.unwrap();
-        inner.load_direct().await.unwrap();
         inner.retry_rederive(scope.domain).await.unwrap();
         dropped
     }
@@ -969,7 +1037,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let Some(guard) = inner.restoration_guard(scope).await? else {
                 return Ok(false);
             };
-            if !inner.restoration_complete(scope, guard).await? {
+            if !inner.restoration_complete(scope, guard).await?
+                || (inner.compaction_lost(scope.domain).await?.is_some()
+                    && inner.seal_need(scope).await?.is_some())
+            {
                 return Ok(false);
             }
             inner
@@ -1160,7 +1231,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             replies.push(FrontierReply::Held(FrontierState {
                 frontier: inner.frontier(frontier.scope).await?,
-                importing: inner.importing(frontier.scope).await?,
+                importing: inner.import_incomplete(frontier.scope).await?,
             }));
         }
         Ok(replies)

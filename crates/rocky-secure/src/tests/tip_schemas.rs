@@ -35,7 +35,7 @@ async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers(
         source,
         replica.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(3).hash(),
     };
@@ -45,6 +45,12 @@ async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers(
         TipStatement::Seal(seal),
         bookmark(&lineage, Some(source), target),
     ];
+    let peer = PrivateKey::new();
+    let credentials = lineage.credentials(3, &peer);
+    replica
+        .admit_peer(peer.public_key(), &credentials, target)
+        .await
+        .unwrap();
     let publication = rocky_core::commitment("cache.stage", &target.0);
     replica
         .stage_schema(crate::SchemaStage {
@@ -88,12 +94,12 @@ async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers(
         replica.tip_statements(None, 32).await.is_err(),
         "the schema stays private after its local switch"
     );
-    let peer = PrivateKey::new();
-    let credentials = lineage.credentials(3, &peer);
-    replica
-        .admit_peer(peer.public_key(), &credentials, target)
-        .await
-        .unwrap();
+    assert!(
+        replica
+            .admit_peer(peer.public_key(), &credentials, target)
+            .await
+            .is_err()
+    );
     let request = ScopeFrontier {
         scope,
         logs: vec![],
@@ -167,7 +173,7 @@ async fn a_followed_unknown_schema_is_pending_read_only_and_survives_reopen() {
         original,
         replica.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(4).hash(),
     };
@@ -267,7 +273,7 @@ async fn an_additive_switch_preserves_rows_observers_cursors_and_existing_sessio
         original,
         replica.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(3).hash(),
     };
@@ -363,7 +369,7 @@ async fn additive_switch_changes(rows: usize) -> (i64, usize) {
         original,
         replica.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(3).hash(),
     };
@@ -469,7 +475,7 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
     let node_chain = chain.clone().certify(&trusted, &trusted).unwrap();
     let signer = || rocky_credentials::Signer::node(&trusted, &node_chain).unwrap();
     let lane = trusted.public_key();
-    let create = |name: &str, link| {
+    let create = |name: &str, link, tip| {
         TipStatement::Bookmark(
             SignedBookmarkMove::endorse_linked(
                 BookmarkMoveStatement {
@@ -477,7 +483,7 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
                     scope: lineage.domain,
                     name: name.into(),
                     from: None,
-                    to: Some(source),
+                    to: Some(tip),
                 },
                 signer(),
                 &chain,
@@ -487,7 +493,7 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
         )
     };
     let (link, _) = a.own_chain(lineage.domain, lane, lane).await.unwrap();
-    a.publish_tip_statements(&[create("before", link)])
+    a.publish_tip_statements(&[create("before", link, source)])
         .await
         .unwrap();
 
@@ -497,7 +503,7 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
         source,
         a.seal_frontier(lineage.domain, false).await.unwrap(),
     )
-    .statement;
+    .into_statement();
     statement.action = SealAction::Continue {
         schema: lineage.definition(3).hash(),
     };
@@ -538,7 +544,9 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
         (1, None),
         "while the stage waits, the live chain signs on after its own head"
     );
-    a.publish_tip_statements(&[create("meanwhile", meanwhile)])
+    let invalid = create("private-target", meanwhile, target);
+    assert!(a.publish_tip_statements(&[invalid]).await.is_err());
+    a.publish_tip_statements(&[create("meanwhile", meanwhile, source)])
         .await
         .unwrap();
     a.install_tip_schema(target, lineage.definition(3), b"verified".to_vec())
@@ -567,7 +575,7 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
     .await
     .unwrap();
     let (after, _) = a.own_chain(lineage.domain, lane, lane).await.unwrap();
-    a.publish_tip_statements(&[create("after", after)])
+    a.publish_tip_statements(&[create("after", after, source)])
         .await
         .unwrap();
     b.receive_tip_statements(&a.tip_statements(None, 32).await.unwrap())
@@ -578,4 +586,194 @@ async fn a_withdrawn_stage_leaves_the_live_chain_signed_meanwhile_accepted_elsew
         assert_eq!(graph.bookmark(name).unwrap(), Some(source), "{name}");
     }
     assert!(graph.equivocations.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn file_continuity_uses_the_same_surviving_seal_as_the_running_replica() {
+    use rocky_credentials::{ChainLink, RevocationMode, Signer};
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("surviving.db");
+    let key = PrivateKey::new();
+    let replica = lineage.open(&path, &key, 3, None).await.unwrap();
+    follow_main(&lineage, &replica).await;
+    let source = replica.followed_tip().await;
+    let statement = sign_seal(&lineage, source, Vec::new()).into_statement();
+    let mut candidates = [PrivateKey::new(), PrivateKey::new()].map(|key| {
+        let chain = lineage.admin_credentials(&key, None);
+        let seal = SignedSeal::endorse_linked(
+            statement.clone(),
+            Signer::node(&key, &chain).unwrap(),
+            &chain.capabilities(),
+            Some(ChainLink::first(key.public_key())),
+        )
+        .unwrap();
+        (key, seal)
+    });
+    candidates.sort_by_key(|(_, seal)| seal.id().unwrap());
+    let [(removed, preferred), (_, survivor)] = candidates;
+    let target = survivor.successor().unwrap().unwrap();
+    replica
+        .receive_tip_statements(&[TipStatement::Seal(preferred), TipStatement::Seal(survivor)])
+        .await
+        .unwrap();
+    replica
+        .learn_revocations(&super::compaction::revoked_signers::node_revocation(
+            &lineage,
+            &removed,
+            RevocationMode::Lost,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    replica
+        .publish_tip_statements(&[bookmark(&lineage, Some(source), target)])
+        .await
+        .unwrap();
+    assert_eq!(replica.followed_tip().await, target);
+    let graph = replica.tip_graph(lineage.domain).await.unwrap();
+    assert!(graph.continues(source, target).unwrap());
+    let rows = replica.tip_statements(None, 32).await.unwrap().len();
+    lineage.publish(&replica, 4).await.unwrap();
+    let pending = replica.pending_schema().await.unwrap().unwrap();
+    let expected = replica.tip_statements(None, 32).await.unwrap().len();
+    assert!(expected > rows);
+    replica.close().await;
+    use crate::replica::tips::{STORED_DECODES, VERIFICATIONS};
+    STORED_DECODES.set(0);
+    VERIFICATIONS.set(0);
+    let file = ReplicaFile::check(&path).await.unwrap();
+    for from in [None, Some(source)] {
+        let installed = file
+            .installed_tip_schema(lineage.domain, lineage.publisher().public_key(), from)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.tip, target);
+        assert_eq!(installed.continues, from.is_some());
+    }
+    let opened =
+        EncryptedReplica::open_checked(file, lineage.app(3), lineage.config(3, &key), None)
+            .await
+            .unwrap();
+    let counts = (STORED_DECODES.get(), VERIFICATIONS.get());
+    println!(
+        "history-cost open rows={expected} decodes={} verify={}",
+        counts.0, counts.1
+    );
+    assert_eq!(opened.followed_tip().await, target);
+    assert_eq!(opened.pending_schema().await.unwrap(), Some(pending));
+    assert_eq!(
+        opened.tip_graph(lineage.domain).await.unwrap().revoked(),
+        graph.revoked()
+    );
+    assert_eq!(counts, (expected, expected));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn deleting_the_followed_bookmark_clears_an_unstarted_schema_switch_in_either_order() {
+    use rocky_credentials::{BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, SignedBookmarkMove};
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let source = lineage
+        .open(&dir.path().join("source.db"), &PrivateKey::new(), 3, None)
+        .await
+        .unwrap();
+    let mut records = lineage.publish(&source, 4).await.unwrap();
+    let target = source.pending_schema().await.unwrap().unwrap().tip;
+    let deletion = TipStatement::Bookmark(
+        SignedBookmarkMove::sign(
+            BookmarkMoveStatement {
+                format: BOOKMARK_MOVE_FORMAT,
+                scope: lineage.domain,
+                name: "main".into(),
+                from: Some(target),
+                to: None,
+            },
+            lineage.publisher(),
+        )
+        .unwrap(),
+    );
+    source
+        .publish_tip_statements(std::slice::from_ref(&deletion))
+        .await
+        .unwrap();
+    records.push(deletion);
+    for split in [false, true] {
+        let path = dir.path().join(format!("split-{split}.db"));
+        let key = PrivateKey::new();
+        let receiver = lineage.open(&path, &key, 3, None).await.unwrap();
+        follow_main(&lineage, &receiver).await;
+        let before = receiver.followed_tip().await;
+        let last = records.len() - 1;
+        if split {
+            receiver
+                .receive_tip_statements(&records[..last])
+                .await
+                .unwrap();
+            assert_eq!(
+                receiver.pending_schema().await.unwrap().unwrap().tip,
+                target
+            );
+            receiver
+                .receive_tip_statements(&records[last..])
+                .await
+                .unwrap();
+        } else {
+            receiver.receive_tip_statements(&records).await.unwrap();
+        }
+        assert_eq!(
+            receiver
+                .tip_graph(lineage.domain)
+                .await
+                .unwrap()
+                .bookmark("main")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            receiver.pending_schema().await.unwrap(),
+            None,
+            "split={split}"
+        );
+        receiver.close().await;
+        let reopened = lineage.open(&path, &key, 3, None).await.unwrap();
+        assert_eq!(reopened.pending_schema().await.unwrap(), None);
+        assert_eq!(reopened.followed_tip().await, before);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_schema_switch_keeps_removals_learned_after_preparing_the_config() {
+    use super::compaction::revoked_signers::node_revocation;
+    use rocky_credentials::RevocationMode;
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("authority.db");
+    let key = PrivateKey::new();
+    let replica = lineage.open(&path, &key, 2, None).await.unwrap();
+    let statements = lineage.publish(&replica, 3).await.unwrap();
+    let mut prepared = lineage.config(3, &key);
+    let already_removed = PrivateKey::new();
+    let newly_removed = PrivateKey::new();
+    prepared.revocations = node_revocation(&lineage, &newly_removed, RevocationMode::Lost, vec![]);
+    let learned = node_revocation(&lineage, &already_removed, RevocationMode::Lost, vec![]);
+    replica.learn_revocations(&learned).await.unwrap();
+    assert!(
+        lineage
+            .follow(&replica, prepared, 3, &statements)
+            .await
+            .unwrap()
+    );
+    let current = replica.revocations().await;
+    for removed in [&already_removed, &newly_removed] {
+        assert!(current.revokes(&removed.public_key()));
+    }
+    replica.close().await;
+    let mut config = lineage.config(3, &key);
+    config.manifest = lineage.config(2, &key).manifest;
+    let reopened = EncryptedReplica::open(&path, lineage.app(3), config)
+        .await
+        .unwrap();
+    assert_eq!(reopened.revocations().await, current);
 }

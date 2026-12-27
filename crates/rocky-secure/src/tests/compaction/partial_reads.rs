@@ -242,3 +242,145 @@ async fn an_unauthenticated_staged_statement_proves_nothing_for_its_scope() {
         );
     }
 }
+
+async fn remaining_table_from_frames(reopen: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [a_key, b_key, device_key] = [PrivateKey::new(), PrivateKey::new(), PrivateKey::new()];
+    let a = source(&lineage, &dir, &a_key).await;
+    let tags = lineage.scope("tags");
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    for scope in [lineage.scope("items"), tags] {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
+    let status = b.checkpoint_status(tags).await.unwrap();
+    assert!(status.pruned_prefix.is_empty() && status.checkpoint.is_none());
+    let device = items_only(&lineage, &dir, &a, &device_key).await;
+    let offer = super::pruned_peers::offered(&a, &lineage, &device_key, tags).await;
+    let id = offer.id().unwrap();
+    device.begin_rebootstrap(offer).await.unwrap();
+    let page = a
+        .checkpoint_page(
+            device_key.public_key(),
+            &lineage.credentials(3, &device_key),
+            tags,
+            id,
+            None,
+            64 * 1024,
+        )
+        .await
+        .unwrap();
+    assert!(page.next.is_some());
+    device.stage_checkpoint_page(page).await.unwrap();
+    let device = if reopen {
+        device.close().await;
+        open(&lineage, &dir, "j", &device_key).await
+    } else {
+        device
+    };
+    assert!(device.imports_directly(tags).await);
+    sync_scope(&lineage, &b, &device, &device_key, tags).await;
+    assert_eq!(
+        device
+            .frontier(tags)
+            .await
+            .unwrap()
+            .logs
+            .iter()
+            .map(|log| log.held)
+            .sum::<u64>(),
+        b.frontier(tags)
+            .await
+            .unwrap()
+            .logs
+            .iter()
+            .map(|log| log.held)
+            .sum::<u64>()
+    );
+    device.drop_unneeded_import(tags).await.unwrap();
+    assert_eq!(device.rebootstrap_progress(tags).await.unwrap(), None);
+    assert_eq!(
+        read(&device, "SELECT key FROM tags").await.unwrap().len(),
+        MORE_TAGS_THAN_ONE_PAGE
+    );
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        a.compaction_status(lineage.domain).await.unwrap().finalized
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unpruned_writes_finish_the_other_table_of_a_partly_installed_seal() {
+    remaining_table_from_frames(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unpruned_writes_finish_the_other_table_after_reopening() {
+    remaining_table_from_frames(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn preparing_for_peer_replay_preserves_the_visible_pages_of_a_direct_import() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [a_key, b_key, device_key] = std::array::from_fn(|_| PrivateKey::new());
+    let a = source(&lineage, &dir, &a_key).await;
+    let tags = lineage.scope("tags");
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    b.follow_bookmark(lineage.domain, "main").await.unwrap();
+    for scope in [lineage.scope("items"), tags] {
+        sync_scope(&lineage, &a, &b, &b_key, scope).await;
+    }
+    let device = items_only(&lineage, &dir, &a, &device_key).await;
+    let offer = super::pruned_peers::offered(&a, &lineage, &device_key, tags).await;
+    let id = offer.id().unwrap();
+    device.begin_rebootstrap(offer).await.unwrap();
+    let page = a
+        .checkpoint_page(
+            device_key.public_key(),
+            &lineage.credentials(3, &device_key),
+            tags,
+            id,
+            None,
+            64 * 1024,
+        )
+        .await
+        .unwrap();
+    assert!(page.next.is_some());
+    device.stage_checkpoint_page(page).await.unwrap();
+    let visible = read(&device, "SELECT key FROM tags ORDER BY key")
+        .await
+        .unwrap();
+    assert!(!visible.is_empty());
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .iter()
+            .any(|need| need.scope == tags && need.replay == crate::FrameReplay::Peers)
+    );
+    super::pruned_peers::rebootstrap(&lineage, (&device, &device_key), (&b, &b_key))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&device, "SELECT key FROM tags ORDER BY key")
+            .await
+            .unwrap(),
+        visible
+    );
+    sync_scope(&lineage, &b, &device, &device_key, tags).await;
+    device.drop_unneeded_import(tags).await.unwrap();
+    assert_eq!(
+        read(&device, "SELECT key FROM tags").await.unwrap().len(),
+        MORE_TAGS_THAN_ONE_PAGE
+    );
+}

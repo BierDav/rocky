@@ -215,7 +215,7 @@ async fn a_valid_device_replaces_its_line_signer_once_that_signer_is_unlinked()
         .run_until(unlinked_line_signer_is_replaced())
         .await
 }
-async fn unlink_line_signer(
+pub(super) async fn unlink_line_signer(
     node: &Node,
     identity: &Arc<dyn rocky_credentials::IdentityProvider>,
 ) -> Result<(), Failure> {
@@ -614,28 +614,31 @@ async fn sync_with(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failu
     Ok(())
 }
 
-struct LostSealRace {
+pub(super) struct LostSealRace {
     _root: tempfile::TempDir,
-    hub: Arc<Hub>,
+    pub(super) hub: Arc<Hub>,
     schema: Schema,
     identity: Arc<dyn rocky_credentials::IdentityProvider>,
-    loser: Arc<Node>,
-    winner: Arc<Node>,
+    pub(super) loser: Arc<Node>,
+    pub(super) winner: Arc<Node>,
     loser_dir: std::path::PathBuf,
     loser_secrets: Arc<dyn crate::SecretStore>,
     loser_name: &'static str,
     winner_dir: std::path::PathBuf,
     winner_secrets: Arc<dyn crate::SecretStore>,
     winner_name: &'static str,
-    winner_peer: PublicKey,
-    winner_target: Contact,
+    pub(super) winner_peer: PublicKey,
+    pub(super) winner_target: Contact,
     line_root: String,
 }
 
 async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
+    lose_a_seal_race_in(Schema::parse(SCHEMA)?).await
+}
+
+pub(super) async fn lose_a_seal_race_in(schema: Schema) -> Result<LostSealRace, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
-    let schema = Schema::parse(SCHEMA)?;
     let root_key = rocky_credentials::RootKey::generate();
     let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(root_key.identity());
 
@@ -1624,7 +1627,7 @@ async fn park_a_switch_on_a_losing_seal() -> Result<ParkedSwitch, Failure> {
     );
     Ok(ParkedSwitch { race, manifest })
 }
-const SCHEMA_V2: &str = r#"{"application":"sync","version":2,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true},{"name":"title","type":"text","not_null":true},{"name":"note","type":"text"}],"primary_key":["key"]}]}"#;
+pub(super) const SCHEMA_V2: &str = r#"{"application":"sync","version":2,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true},{"name":"title","type":"text","not_null":true},{"name":"note","type":"text"}],"primary_key":["key"]}]}"#;
 
 struct PublishedSwitch {
     race: LostSealRace,

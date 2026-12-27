@@ -115,14 +115,10 @@ async fn all_rows(f: &Fixture, replica: &Replica) -> BTreeMap<Commitment, RowFie
             .snapshot_page(f.public, cursor, MAX_SNAPSHOT_ROWS)
             .await
             .unwrap();
-        let importing = replica
-            .rebootstrap_progress(f.public)
-            .await
-            .unwrap()
-            .is_some();
         assert_eq!(
-            page.complete, !importing,
-            "an unfinished import never reads as complete"
+            page.complete,
+            !replica.imports_directly(f.public).await,
+            "only a direct import exposes a partial table"
         );
         rows.extend(page.rows);
         cursor = page.next;
@@ -1712,7 +1708,7 @@ async fn maintenance_waits_for_a_scope_being_imported() {
         c.inner
             .lock(crate::replica::Class::Background)
             .await
-            .importing(f.public)
+            .import_incomplete(f.public)
             .await
             .unwrap(),
         "the owner's intent holds back a scope that holds no rows yet"
@@ -1724,7 +1720,7 @@ async fn maintenance_waits_for_a_scope_being_imported() {
         !c.inner
             .lock(crate::replica::Class::Background)
             .await
-            .importing(f.public)
+            .import_incomplete(f.public)
             .await
             .unwrap()
     );
@@ -2029,6 +2025,43 @@ async fn an_import_asks_for_the_next_page_while_it_stores_the_current_one() {
         cursor, None,
         "the failed page was not stored, so the import resumes from it"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_import_that_cannot_store_its_pages_leaves_its_session_usable() {
+    const ROWS: u16 = 320;
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let (a, a_credentials) = open(&f, &dir.path().join("a.db"), &a_key).await;
+    for index in 0..ROWS {
+        a.author_buffered(handle(index), insert(&f, index, "base"), vec![])
+            .await
+            .unwrap();
+    }
+    compacted(&f, &a).await;
+    let (b, b_credentials) = open(&f, &dir.path().join("b.db"), &b_key).await;
+    share_graph(&f, &a, (&b, &b_key, &b_credentials)).await;
+    let (mut session, mut serving) = network::link::testing::sessions(
+        (&b, b_key.clone(), b_credentials),
+        (&a, a_key.clone(), a_credentials),
+    )
+    .await
+    .unwrap();
+    b.inject_stage_fault(Stage::Import, 0).await;
+    let (pulls, imported) = tokio::join!(serving.serve_counting_pages(&a), async {
+        let failed = session.bootstrap_scope(&b, f.public, 4096).await;
+        assert!(matches!(failed, Err(Error::InjectedFailure)));
+        let imported = session.bootstrap_scope(&b, f.public, 4096).await;
+        drop_like_a_failed_sync(session);
+        imported
+    });
+    imported.unwrap();
+    assert!(
+        pulls > 5,
+        "the first import must fail with a request open: {pulls}"
+    );
+    assert_eq!(all_rows(&f, &b).await.len(), usize::from(ROWS));
 }
 
 struct OneAnsweredPull {

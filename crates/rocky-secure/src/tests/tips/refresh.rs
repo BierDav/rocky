@@ -130,7 +130,7 @@ async fn fixture() -> (
             ReceiveStatus::Applied
         );
     }
-    let mut statement = seal(&f, &a).await.statement;
+    let mut statement = seal(&f, &a).await.into_statement();
     statement.action = SealAction::Close;
     statement.advances = [&a0, &b0]
         .into_iter()

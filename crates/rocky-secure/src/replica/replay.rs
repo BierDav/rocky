@@ -13,6 +13,7 @@ pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
 pub(super) mod owed;
 mod rebuild;
+pub(super) use rebuild::NO_COMMON_SEAL;
 mod references;
 mod restrictions;
 mod sealed;

@@ -170,6 +170,32 @@ impl NativeSession {
         Ok(())
     }
 
+    pub(super) async fn proven_scopes<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        allowed: Vec<ResourceScope>,
+        held: bool,
+    ) -> Result<Vec<ResourceScope>, Error> {
+        if self.try_scoped_holding(replica, &allowed, held).await? {
+            return Ok(allowed);
+        }
+        let mut proven = Vec::new();
+        for scope in allowed {
+            if !self.lacks_holding(replica, scope).await {
+                proven.push(scope);
+            }
+        }
+        Ok(proven)
+    }
+
+    async fn lacks_holding<A: RowApplication>(
+        &self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+    ) -> bool {
+        !self.offered.contains(&scope) && replica.holding_required(scope).await
+    }
+
     pub(super) async fn try_scoped_holding<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -178,7 +204,7 @@ impl NativeSession {
     ) -> Result<bool, Error> {
         let mut missing = Vec::new();
         for scope in scopes {
-            if !self.offered.contains(scope) && replica.holding_required(*scope).await {
+            if self.lacks_holding(replica, *scope).await {
                 missing.push(*scope);
             }
         }

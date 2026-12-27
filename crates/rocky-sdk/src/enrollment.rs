@@ -445,7 +445,7 @@ pub(crate) struct Enrollment {
     record: crate::tip_schemas::Record,
     genesis: String,
     bootstrap: crate::tip_schemas::Bootstrap,
-    listed_statements: crate::tip_schemas::ListedStatements,
+    listed_statements: Option<crate::tip_schemas::Inventory>,
     revocations: RevocationSet,
     capability: SignedCapability,
     access: Access,
@@ -2153,12 +2153,15 @@ impl Settings {
             .collect();
         sources.sort_by_key(|issuer| deferred.contains(issuer));
         for issuer in &sources {
-            let addresses = self
-                .peers
-                .get(issuer)
-                .map(|contact| contact.addresses(transport))
-                .unwrap_or_default();
-            if addresses.is_empty() {
+            let Some(contact) = self.peers.get(issuer) else {
+                continue;
+            };
+            let addresses = contact.addresses(transport);
+            if addresses.is_empty()
+                || crate::node::check_sync_issuer(*issuer, contact)
+                    .await
+                    .is_err()
+            {
                 continue;
             }
             let (request, secret) =
@@ -2303,12 +2306,15 @@ impl Settings {
         }
         issuers.sort_by_key(|issuer| (Some(*issuer) != first, deferred.contains(issuer)));
         for issuer in &issuers {
-            let addresses = self
-                .peers
-                .get(issuer)
-                .map(|contact| contact.addresses(transport))
-                .unwrap_or_default();
-            if addresses.is_empty() {
+            let Some(contact) = self.peers.get(issuer) else {
+                continue;
+            };
+            let addresses = contact.addresses(transport);
+            if addresses.is_empty()
+                || crate::node::check_sync_issuer(*issuer, contact)
+                    .await
+                    .is_err()
+            {
                 continue;
             }
             match self.renew_with(vault, transport, *issuer, &addresses).await {
@@ -2340,6 +2346,8 @@ impl Settings {
             Ok(PeerReply::Renew(reply)) => reply,
             Ok(_) => return Err("renew reply kind".into()),
             Err(error) => {
+                let contact = self.peers.get(&issuer).ok_or("missing issuer")?;
+                crate::node::check_sync_issuer(issuer, contact).await?;
                 if let Ok(PeerReply::Policy(set)) = exchange(
                     transport,
                     addresses,

@@ -149,28 +149,28 @@ async fn three_failed_advised_imports_fall_back_only_for_that_scope_and_checkpoi
                     .await?;
                 assert_eq!(rows.rows, vec![vec![SqlValue::Integer(64)]]);
                 if !imported {
-                    b.replica.compact(a.domain().scope, 0).await?;
-                    let key = PrivateKey::from_bytes(&c.vault.get("node")?).public_key();
-                    let credentials = c.settings.lock().await.credentials.clone();
-                    drop(link_sessions(&c, &b).await?);
-                    let staged = b
-                        .replica
-                        .checkpoint_offer(key, &credentials, scope)
-                        .await?
-                        .ok_or("second signer's base")?;
-                    let staged_id = staged.id()?;
-                    c.replica.begin_rebootstrap(staged).await?;
-                    let page = b
-                        .replica
-                        .checkpoint_page(key, &credentials, scope, staged_id, None, 16 * 1024)
-                        .await?;
-                    c.replica.stage_checkpoint_page(page).await?;
-                    let before = c.replica.rebootstrap_progress(scope).await?;
+                    assert!(!b.replica.imports_directly(scope).await);
                     assert!(
-                        before
-                            .as_ref()
-                            .is_some_and(|(_, cursor, _)| cursor.is_some())
+                        b.replica
+                            .checkpoint_status(scope)
+                            .await?
+                            .checkpoint
+                            .is_none(),
+                        "failed advice must fall back to writes"
                     );
+                    b.replica.compact(a.domain().scope, 0).await?;
+                    let (mut client, mut serving) =
+                        link_sessions_with_limit(&c, &b, Some(88 * 1024)).await?;
+                    let source = b.clone();
+                    tokio::task::spawn_local(async move {
+                        while serving.serve_once(&source.replica).await.is_ok() {}
+                    });
+                    let partial = client.rebootstrap(&c.replica, scope, 4096).await;
+                    let before = c.replica.rebootstrap_progress(scope).await?;
+                    let Some((staged_id, Some(_), false)) = before else {
+                        return Err(format!("expected a partial import: {partial:?}").into());
+                    };
+                    client.close().await?;
                     let service = c.current().ok_or("service")?;
                     let owner = PrivateKey::from_bytes(&a.vault.get("node")?).public_key();
                     let contact = c
@@ -196,7 +196,10 @@ async fn three_failed_advised_imports_fall_back_only_for_that_scope_and_checkpoi
                         renew_from: None,
                         keep: Some(&keep),
                     };
-                    sync::reconcile(&c.replica, &upstream, &[scope], |_| {}, None).await?;
+                    assert!(c.replica.imports_directly(scope).await);
+                    let (_, transfer) =
+                        sync::reconcile(&c.replica, &upstream, &[scope], |_| {}, None).await?;
+                    assert!(transfer.unfinished.contains(&scope));
                     assert_eq!(c.replica.rebootstrap_progress(scope).await?, before);
                     c.replica.cancel_rebootstrap(scope, staged_id).await?;
                 }

@@ -165,6 +165,7 @@ pub struct Handle {
     state: Arc<Mutex<State>>,
     send: mpsc::Sender<Frame>,
     events: tokio::sync::watch::Sender<()>,
+    readmit: Arc<tokio::sync::Notify>,
 }
 pub struct Channels {
     pub handle: Handle,
@@ -200,6 +201,7 @@ impl Channels {
                 state: Default::default(),
                 send,
                 events: tokio::sync::watch::channel(()).0,
+                readmit: Default::default(),
             },
             outgoing,
         }
@@ -662,6 +664,9 @@ impl Handle {
             .unwrap_or_else(PoisonError::into_inner)
             .retired_frames
     }
+    pub async fn readmission_requested(&self) {
+        self.readmit.notified().await;
+    }
     pub fn is_closed(&self) -> bool {
         self.send.is_closed()
             || self
@@ -883,6 +888,8 @@ impl Handle {
             tip_incoming: Vec::new(),
             tip_graph: None,
             #[cfg(test)]
+            disconnect_before_pull: false,
+            #[cfg(test)]
             sent_counts: SentCounts::default(),
             #[cfg(test)]
             settled_bytes: 0,
@@ -943,6 +950,10 @@ impl Progress {
     }
 }
 impl Io {
+    pub(crate) fn require_readmission(&self) {
+        self.handle.close();
+        self.handle.readmit.notify_one();
+    }
     #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn record_sent(
         &self,
@@ -1019,6 +1030,10 @@ impl Io {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn disconnect(&self) {
+        self.handle.close();
+    }
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
@@ -1667,6 +1682,7 @@ pub(crate) mod tests {
                 state: Default::default(),
                 send,
                 events: tokio::sync::watch::channel(()).0,
+                readmit: Default::default(),
             },
             outgoing,
         }

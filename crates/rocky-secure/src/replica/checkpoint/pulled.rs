@@ -8,7 +8,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_pulled_pages(scope INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,PRIMARY KEY(scope,after)) WITHOUT ROWID",
     WANTED_SEALS,
 ];
-const WANTED_SEALS: &str = "CREATE TABLE IF NOT EXISTS secure_wanted_seals(domain BLOB NOT NULL,seal BLOB NOT NULL,PRIMARY KEY(domain,seal))";
+const WANTED_SEALS: &str = "CREATE TABLE IF NOT EXISTS secure_wanted_seals(domain BLOB NOT NULL,seal BLOB NOT NULL,automatic INTEGER NOT NULL CHECK(automatic IN (0,1)),PRIMARY KEY(domain,seal))";
 const KEPT: [(&str, &str); 3] = [
     ("secure_rebootstrap_rows", "secure_pulled_rows"),
     ("secure_rebootstrap_stubs", "secure_pulled_stubs"),
@@ -33,7 +33,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner
                 .conn
                 .execute(
-                    "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?)",
+                    "INSERT INTO secure_wanted_seals VALUES(?,?,0) ON CONFLICT(domain,seal) DO UPDATE SET automatic=0",
                     [encode(&domain)?, seal.to_vec()],
                 )
                 .await?;
@@ -102,7 +102,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let mut scopes = Vec::new();
         for (scope, id) in inner.domain_scopes(domain).await? {
-            if inner.base_seal(id).await? != Some(seal)
+            if !inner.waits_for_direct_import(scope)
+                && inner.base_seal(id).await? != Some(seal)
                 && inner.available_pulled_seal(id).await? != Some(seal)
             {
                 scopes.push(scope);
@@ -134,33 +135,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if statement.no_frames() {
             inner.check_no_frames(&signed).await?;
         }
-        let complete = i64::from(statement.no_frames());
-        let bytes = signed.to_bytes()?;
         transaction!(inner, |inner| {
             let id = inner.scope_id(scope).await?;
-            if inner
-                .staging(id)
-                .await?
-                .is_some_and(|staging| staging.direct)
-            {
-                inner.abort_direct(scope, id).await?;
-            }
-            inner.clear_staging(id).await?;
-            inner
-                .conn
-                .execute(
-                    "INSERT INTO secure_rebootstrap VALUES(?,?,NULL,?,?,0)",
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(bytes.clone()),
-                        SqlValue::Integer(complete),
-                        SqlValue::Blob(Sets::new().to_bytes()),
-                    ]),
-                )
-                .await?;
-            Ok(())
+            inner.start_download(id, &signed, true).await
         })?;
-        inner.load_direct().await
+        Ok(())
     }
     pub async fn finish_seal_pull(&self, scope: ResourceScope) -> Result<Commitment, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
@@ -254,12 +233,31 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("pulled seal".into())),
         }
     }
+    pub(in crate::replica) async fn want_bookmark_seal(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+    ) -> Result<(), Error> {
+        let domain = encode(&domain)?;
+        self.conn
+            .execute(
+                "DELETE FROM secure_wanted_seals WHERE domain=? AND automatic=1 AND seal<>?",
+                [domain.clone(), seal.to_vec()],
+            )
+            .await?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?,1)",
+                [domain, seal.to_vec()],
+            )
+            .await?;
+        Ok(())
+    }
     async fn retire_wanted_seal(&self, domain: Scope, behind: Commitment) -> Result<(), Error> {
-        let domain_blob = encode(&domain)?;
         self.conn
             .execute(
                 "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=?",
-                [domain_blob.clone(), behind.to_vec()],
+                [encode(&domain)?, behind.to_vec()],
             )
             .await?;
         let followed = self
@@ -274,12 +272,7 @@ impl<A: RowApplication> Inner<A> {
             )?
             && current != behind
         {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO secure_wanted_seals VALUES(?,?)",
-                    [domain_blob, current.to_vec()],
-                )
-                .await?;
+            self.want_bookmark_seal(domain, current).await?;
         }
         Ok(())
     }
@@ -340,7 +333,10 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(PulledRecord { signed, sets }))
     }
-    async fn verify_pulled_statement(&self, signed: &SignedCheckpoint) -> Result<(), Error> {
+    pub(super) async fn verify_pulled_statement(
+        &self,
+        signed: &SignedCheckpoint,
+    ) -> Result<(), Error> {
         self.verify_pulled_statement_at(signed, now()?).await
     }
     async fn verify_pulled_statement_at(
@@ -438,7 +434,7 @@ impl<A: RowApplication> Inner<A> {
             }
             Err(error) => return Err(error),
         }
-        if self.staging(id).await?.is_some() {
+        if self.waits_for_direct_import(scope) {
             return Ok(PulledInstall::Deferred);
         }
         let holds = self.holds_anything(scope, id).await?;
@@ -452,6 +448,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(PulledInstall::Refused);
             }
         }
+        self.clear_staging(id).await?;
         for (staged, kept) in kept(self.replayed_scope(scope)) {
             self.conn
                 .execute(
@@ -462,7 +459,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                "INSERT INTO secure_rebootstrap VALUES(?,?,NULL,1,?,0)",
+                "INSERT INTO secure_rebootstrap(scope,signed,complete,sets,direct) VALUES(?,?,1,?,0)",
                 bindings(vec![
                     SqlValue::Integer(id),
                     SqlValue::Blob(signed.to_bytes()?),

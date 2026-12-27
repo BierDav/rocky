@@ -166,8 +166,10 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         snapshot: &Snapshot,
     ) -> Result<bool, Error> {
+        let signs_its_pages = self.checkpoint_key(&snapshot.signed).is_some();
         Ok(self.scope_key(scope)? == snapshot.key
             && self.replayed_scope(scope) == snapshot.replayed
+            && (signs_its_pages || snapshot.cuts.contains_key(&None))
             && snapshot.signed.verify_authority(self, now()?).is_ok())
     }
 

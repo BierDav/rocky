@@ -103,28 +103,28 @@ async fn an_open_revocation_loader_retry_keeps_supplied_statements_past_expired_
         .unwrap(),
     ]);
     let sealed = SignedSeal::endorse(
-        sign_seal(&lineage, tip, vec![]).statement,
+        sign_seal(&lineage, tip, vec![]).into_statement(),
         rocky_credentials::testing::lane_for(&issuer, &chain),
         &chain,
     )
     .unwrap();
+    let id = sealed.id().unwrap();
+    let statements = [TipStatement::Seal(sealed)];
     let error = replica
-        .receive_tip_statements(&[TipStatement::Seal(sealed.clone())])
+        .publish_tip_statements(&statements)
         .await
         .unwrap_err();
     assert!(
         error.to_string().contains("invalid or revoked credential"),
         "{error}"
     );
-    assert!(
-        replica
-            .tip_graph(lineage.domain)
-            .await
-            .unwrap()
-            .seal(tip)
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        replica.receive_tip_statements(&statements).await.unwrap(),
+        1
     );
+    let graph = replica.tip_graph(lineage.domain).await.unwrap();
+    assert!(graph.revoked().contains(&id));
+    assert!(graph.seal(tip).unwrap().is_none());
     assert_eq!(replica.followed_tip().await, tip);
     replica.audit(lineage.scope("items")).await.unwrap();
 }

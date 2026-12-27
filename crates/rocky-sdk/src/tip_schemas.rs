@@ -115,21 +115,103 @@ pub(crate) struct Bootstrap {
 }
 const ENROLLMENT_ENVELOPE_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
+pub(crate) static ENROLLMENT_LIMITS: std::sync::Mutex<
+    std::collections::BTreeMap<rocky_core::Scope, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn enrollment_limit(scope: rocky_core::Scope) -> usize {
+    ENROLLMENT_LIMITS
+        .lock()
+        .unwrap()
+        .get(&scope)
+        .copied()
+        .unwrap_or(rocky_credentials::MAX_PEER_RPC_MESSAGE)
+}
+
 pub(crate) type ListedStatements = Option<Vec<Commitment>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Inventory {
+    count: u64,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    digest: Commitment,
+}
+
+impl Inventory {
+    pub(crate) fn digest(ids: &[Commitment]) -> Commitment {
+        rocky_core::commitment("rocky.enrollment-tip-ids.v1", ids.as_flattened())
+    }
+
+    async fn fetch(self, source: &PageSource<'_>) -> Result<Vec<Commitment>, Failure> {
+        let mut ids = Vec::new();
+        let count = usize::try_from(self.count)?;
+        while ids.len() < count {
+            let request = rocky_credentials::TipInventoryRequest::sign(
+                source.database,
+                self.digest,
+                ids.len() as u64,
+                source.node,
+            )?;
+            let reply = crate::enrollment::exchange(
+                source.transport,
+                source.addresses,
+                source.database,
+                &crate::peer::PeerRequest::TipInventory(Box::new(request)),
+            )
+            .await?;
+            let crate::peer::PeerReply::TipInventory(page) = reply else {
+                return Err("tip inventory reply kind".into());
+            };
+            let expected = (count - ids.len()).min(rocky_credentials::TIP_INVENTORY_PAGE);
+            if page.items().len() != expected {
+                return Err("incomplete tip inventory page".into());
+            }
+            for item in page.items() {
+                let id = item.into_array();
+                if ids.last().is_some_and(|last| *last >= id) {
+                    return Err("unordered tip inventory".into());
+                }
+                ids.push(id);
+            }
+        }
+        if Self::digest(&ids) != self.digest {
+            return Err("tip inventory differs from the enrollment".into());
+        }
+        Ok(ids)
+    }
+}
 
 pub(crate) fn enrollment_bytes<T: Serialize>(
     enrollment: &mut T,
-    carried: impl FnOnce(&mut T) -> (&mut Bootstrap, &mut ListedStatements),
+    carried: impl Fn(&mut T) -> (&mut Bootstrap, &mut Option<Inventory>),
 ) -> Result<(Vec<u8>, ListedStatements), Failure> {
-    let bytes = serde_json::to_vec(enrollment)?;
-    if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= rocky_credentials::MAX_PEER_RPC_MESSAGE {
-        return Ok((bytes, None));
+    let graph = &carried(enrollment).0.graph;
+    let count = graph.seals().len()
+        + graph.openings().len()
+        + graph.moves().len()
+        + graph.checkpoints().len();
+    #[cfg(test)]
+    let limit = enrollment_limit(graph.scope);
+    #[cfg(not(test))]
+    let limit = rocky_credentials::MAX_PEER_RPC_MESSAGE;
+    if count <= rocky_credentials::TIP_STATEMENT_PAGE {
+        let bytes = serde_json::to_vec(enrollment)?;
+        if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= limit {
+            return Ok((bytes, None));
+        }
     }
     let (bootstrap, listed) = carried(enrollment);
-    let ids = statement_ids(&bootstrap.graph)?;
+    let mut ids = statement_ids(&bootstrap.graph)?;
+    ids.sort_unstable();
     bootstrap.graph =
         rocky_credentials::TipGraph::new(bootstrap.graph.scope, bootstrap.graph.genesis_schema);
-    *listed = Some(ids.clone());
+    *listed = Some(Inventory {
+        count: ids.len() as u64,
+        digest: Inventory::digest(&ids),
+    });
     Ok((serde_json::to_vec(enrollment)?, Some(ids)))
 }
 
@@ -169,7 +251,7 @@ pub(crate) struct PageSource<'a> {
 impl Bootstrap {
     pub(crate) async fn fetched(
         mut self,
-        listed: ListedStatements,
+        listed: Option<Inventory>,
         source: &PageSource<'_>,
     ) -> Result<Self, Failure> {
         let Some(listed) = listed else {
@@ -178,14 +260,7 @@ impl Bootstrap {
         if !statement_free(&self.graph) {
             return Err("a bootstrap that lists its tip statements carries none inline".into());
         }
-        if listed
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != listed.len()
-        {
-            return Err("a bootstrap lists a tip statement twice".into());
-        }
+        let listed = listed.fetch(source).await?;
         for ids in listed.chunks(rocky_credentials::TIP_STATEMENT_PAGE) {
             let request =
                 rocky_credentials::TipStatementsRequest::sign(source.database, ids, source.node)?;

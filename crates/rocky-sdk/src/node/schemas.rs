@@ -30,6 +30,7 @@ impl Node {
         let Ok(_active) = self.schema_fetch.try_lock() else {
             return Ok(false);
         };
+        let mut guard = self.sync_guard().await;
         let required = self.replica.required_schemas().await?;
         let mut missing = BTreeMap::new();
         for (tip, manifest) in required {
@@ -64,7 +65,6 @@ impl Node {
             })
             .collect();
         let deadline = rocky_platform::time::Instant::now() + Duration::from_secs(30);
-        let mut authority = self.replica.observe_authority().await;
         let mut attempted = BTreeSet::new();
         let mut learned = false;
         let start = self
@@ -103,13 +103,10 @@ impl Node {
             if !attempted.insert(pair) {
                 continue;
             }
-            if !self
-                .settings
-                .lock()
-                .await
-                .targets()
-                .iter()
-                .any(|(node, _)| node == peer)
+            let provider = live_links::DialTarget::Known(*peer, contact);
+            if guard
+                .check(self, provider, &*self.settings.lock().await)
+                .is_err()
             {
                 continue;
             }
@@ -119,16 +116,15 @@ impl Node {
             let addresses = contact.addresses(transport);
             let response = tokio::select! {
                 biased;
-                _ = authority.changed() => None,
+                _ = guard.authority.changed() => {
+                    guard.stop(provider.id());
+                    break;
+                }
                 response = rocky_platform::time::timeout_at(deadline, exchange(transport, &addresses, self.domain().scope, &request)) => response.ok().and_then(Result::ok),
             };
-            if !self
-                .settings
-                .lock()
-                .await
-                .targets()
-                .iter()
-                .any(|(node, _)| node == peer)
+            if guard
+                .check(self, provider, &*self.settings.lock().await)
+                .is_err()
             {
                 continue;
             }
@@ -302,6 +298,8 @@ impl Node {
         settings
             .commit(Shared::new(intent.clone()), &self.replica)
             .await?;
+        #[cfg(test)]
+        self.check_fault(crate::database::fault::Stage::SchemaPrepared)?;
         let mut draft = intent;
         draft.schema = record.schema;
         draft.generation = record.generation;
@@ -317,6 +315,8 @@ impl Node {
                 },
             )
             .await?;
+        #[cfg(test)]
+        self.check_fault(crate::database::fault::Stage::SchemaInstalled)?;
         crate::database::attach(&self.replica, &mut draft, &self.vault, &domain).await?;
         crate::database::retain(&self.replica, &draft, &domain).await?;
         draft.pending = None;

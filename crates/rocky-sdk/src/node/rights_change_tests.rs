@@ -170,6 +170,58 @@ async fn narrow_through_a_crash_at(stage: fault::Stage) -> Result<(), Failure> {
 }
 
 #[tokio::test]
+async fn a_schema_too_large_to_stage_narrows_nothing_and_keeps_the_database_usable()
+-> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let (admin_dir, scanner_dir) = (root.path().join("admin"), root.path().join("scanner"));
+    let admin = configuration(&admin_dir, &wide()?, &hub)?
+        .create()
+        .await?
+        .database;
+    let invitation = admin.invite(Invite::new(Access::Role(SCANNER))).await?;
+    let scanner = configuration(&scanner_dir, &wide()?, &hub)?
+        .fixture_person()
+        .join(&invitation.code)
+        .await?;
+    scanner.sync_now().await?;
+    scanner.close().await?;
+    admin.close().await?;
+    let too_large = Schema::builder("venue", 2)
+        .table(
+            Table::replayed("tickets")
+                .column(Column::new("code", Affinity::Text).required())
+                .column(Column::new("holder", Affinity::Text).required()),
+        )
+        .table(
+            Table::replayed("check_ins")
+                .column(Column::new("code", Affinity::Text).required())
+                .column(Column::new("gate", Affinity::Text).required()),
+        )
+        .table(Table::replayed("notices").column(
+            Column::new("body", Affinity::Text).default("x".repeat(rocky_secure::MAX_SECURE_FRAME)),
+        ))
+        .role(Role::new(SCANNER).read("tickets"))
+        .build()?;
+
+    let refused = open_rolled_out(&admin_dir, &too_large, &hub)
+        .await
+        .err()
+        .ok_or("the oversized schema was staged")?;
+    assert_eq!(refused.kind(), &ErrorKind::Quota, "{refused:?}");
+    assert!(!pending_narrowing(&admin_dir)?);
+
+    let admin = open_rolled_out(&admin_dir, &wide()?, &hub).await?;
+    check_in(&admin, "T1").await?;
+    admin.close().await?;
+    let admin = open_rolled_out(&admin_dir, &narrowed()?, &hub).await?;
+    check_in(&admin, "T2").await?;
+    admin.close().await?;
+    assert!(!pending_narrowing(&admin_dir)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_crash_after_recording_the_narrowing_still_narrows_once() -> Result<(), Failure> {
     narrow_through_a_crash_at(fault::Stage::RightsChangeRecorded).await
 }

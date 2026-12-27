@@ -788,6 +788,11 @@ impl RevocationSet {
     pub fn is_empty(&self) -> bool {
         self.statements.is_empty() && self.certificates.is_empty()
     }
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.statements == other.statements
+            && self.membership_ended().links == other.membership_ended().links
+            && (self.cut_lanes().next().is_none() || self.certificates == other.certificates)
+    }
     pub fn has_revocations(&self) -> bool {
         if !self.statements.is_empty() {
             return true;

@@ -123,7 +123,7 @@ async fn lose_a_plain_continue_race() -> LostRace {
     b.follow_bookmark(f.public.domain, "main").await.unwrap();
     let common = insert(&f, &a, 1, "Common").await;
     b.receive(common.clone()).await.unwrap();
-    let statement = seal(&f, &a).await.statement;
+    let statement = seal(&f, &a).await.into_statement();
     let seals = [
         issuer_endorsed(&f, statement.clone()),
         issuer_endorsed(&f, statement),
@@ -323,7 +323,7 @@ async fn a_node_whose_losing_tip_was_sealed_again_needs_a_new_line_node() {
         .unwrap();
     let common = insert(&f, &winner, 1, "Common").await;
     loser.receive(common).await.unwrap();
-    let statement = seal(&f, &winner).await.statement;
+    let statement = seal(&f, &winner).await.into_statement();
     let mut seals = [
         issuer_endorsed(&f, statement.clone()),
         issuer_endorsed(&f, statement),
@@ -340,7 +340,7 @@ async fn a_node_whose_losing_tip_was_sealed_again_needs_a_new_line_node() {
         .unwrap();
     let lost_write = insert(&f, &loser, 2, "On the losing tip").await;
     let lost = loser.followed_tip().await;
-    let nested = issuer_endorsed(&f, seal(&f, &loser).await.statement);
+    let nested = issuer_endorsed(&f, seal(&f, &loser).await.into_statement());
     loser
         .receive_tip_statements(&moved_to(&f, &nested))
         .await
@@ -382,7 +382,7 @@ async fn a_close_racing_a_continue_does_not_let_either_line_rejoin() {
     main(&f, &replica).await;
     insert(&f, &replica, 1, "Common").await;
     let tip = replica.followed_tip().await;
-    let continuing = seal(&f, &replica).await.statement;
+    let continuing = seal(&f, &replica).await.into_statement();
     let closing = SealStatement {
         action: SealAction::Close,
         ..continuing.clone()

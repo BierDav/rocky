@@ -1,14 +1,15 @@
 use rocky_core::Commitment;
 use rocky_credentials::PublicKey;
 use rocky_platform::time::{Duration, Instant};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const LISTED_FOR: Duration = Duration::from_secs(600);
 const LISTED_GRANTS: usize = 32;
 
 struct Grant {
     identity: PublicKey,
-    listed: BTreeSet<Commitment>,
+    listed: Vec<Commitment>,
+    digest: Commitment,
     granted: Instant,
 }
 
@@ -51,10 +52,33 @@ impl ListedGrants {
             node,
             Grant {
                 identity,
-                listed: listed.into_iter().collect(),
+                digest: crate::tip_schemas::Inventory::digest(&listed),
+                listed,
                 granted: now,
             },
         );
+    }
+    pub(super) fn inventory_page(
+        &mut self,
+        request: &rocky_credentials::TipInventoryRequest,
+        now: Instant,
+    ) -> Result<(PublicKey, Vec<serde_bytes::ByteArray<32>>), Ungranted> {
+        self.expire(now);
+        let grant = self
+            .0
+            .get(&request.node)
+            .ok_or(Ungranted::NoPendingEnrollment)?;
+        let offset = usize::try_from(request.offset).map_err(|_| Ungranted::Unlisted)?;
+        if grant.digest != request.digest || offset >= grant.listed.len() {
+            return Err(Ungranted::Unlisted);
+        }
+        let ids = grant.listed[offset..]
+            .iter()
+            .take(rocky_credentials::TIP_INVENTORY_PAGE)
+            .copied()
+            .map(serde_bytes::ByteArray::new)
+            .collect();
+        Ok((grant.identity, ids))
     }
     pub(super) fn identity_listing(
         &mut self,
@@ -64,7 +88,7 @@ impl ListedGrants {
     ) -> Result<PublicKey, Ungranted> {
         self.expire(now);
         let grant = self.0.get(node).ok_or(Ungranted::NoPendingEnrollment)?;
-        if !ids.iter().all(|id| grant.listed.contains(id)) {
+        if ids.iter().any(|id| grant.listed.binary_search(id).is_err()) {
             return Err(Ungranted::Unlisted);
         }
         Ok(grant.identity)
@@ -106,6 +130,39 @@ mod tests {
         );
         assert_eq!(
             grants.identity_listing(&key(1), &[[1; 32]], start + LISTED_FOR),
+            Err(Ungranted::NoPendingEnrollment)
+        );
+    }
+
+    #[test]
+    fn a_replaced_grant_cannot_mix_pages_from_two_snapshots() {
+        let start = Instant::now();
+        let mut grants = ListedGrants::default();
+        let issued = vec![[1; 32], [2; 32]];
+        let database = rocky_core::Scope {
+            mesh: rocky_core::MeshId([1; 16]),
+            app: rocky_core::AppId([2; 16]),
+            domain: rocky_core::DomainId([3; 16]),
+        };
+        let request = rocky_credentials::TipInventoryRequest::sign(
+            database,
+            crate::tip_schemas::Inventory::digest(&issued),
+            1,
+            &rocky_credentials::PrivateKey::from_bytes(&[1; 32]),
+        )
+        .unwrap();
+        grants.grant((key(1), key(2)), issued, start);
+        assert_eq!(
+            grants.inventory_page(&request, start).unwrap().1[0].into_array(),
+            [2; 32]
+        );
+        grants.grant((key(1), key(2)), vec![[1; 32], [3; 32]], start);
+        assert_eq!(
+            grants.inventory_page(&request, start),
+            Err(Ungranted::Unlisted)
+        );
+        assert_eq!(
+            grants.inventory_page(&request, start + LISTED_FOR),
             Err(Ungranted::NoPendingEnrollment)
         );
     }

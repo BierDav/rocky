@@ -8,6 +8,11 @@ use rocky_secure::TipStatement;
 
 pub(crate) const BOOKMARK: &str = "main";
 
+pub(super) enum SealMode {
+    RequireProgress,
+    AllowEmpty,
+}
+
 pub(super) struct Signer {
     pub(super) node: PrivateKey,
     pub(super) identity: PublicKey,
@@ -141,7 +146,7 @@ impl Node {
         let scope = self.domain().scope;
         if self
             .replica
-            .tip_graph(scope)
+            .shared_tip_graph(scope)
             .await?
             .bookmark(BOOKMARK)?
             .is_none()
@@ -295,13 +300,10 @@ impl Node {
         statements: Vec<TipStatement>,
         expected: impl FnOnce(&TipGraph) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let mut graph = self.replica.tip_graph(scope).await?;
-        for statement in &statements {
-            statement.append(&mut graph);
-        }
-        expected(&graph)?;
+        let candidate = self.replica.preview_tip_statements(&statements).await?;
+        expected(candidate.graph(scope)?)?;
         let before = self.replica.followed_tip().await;
-        let published = self.replica.publish_tip_statements(&statements).await;
+        let published = self.replica.publish_tip_candidate(candidate).await;
         drop(signer);
         self.wake_sync();
         if let Err(error) = published {
@@ -332,13 +334,8 @@ impl Node {
         ))
     }
 
-    async fn seal_statement(
-        &self,
-        signer: &HeldSigner,
-        scope: Scope,
-        tip: TipId,
-    ) -> Result<SignedSeal, Failure> {
-        let graph = self.replica.tip_graph(scope).await?;
+    async fn seal_statement(&self, scope: Scope, tip: TipId) -> Result<SealStatement, Failure> {
+        let graph = self.replica.shared_tip_graph(scope).await?;
         if self.replica.followed_tip().await != tip {
             return Err(refused("only a device following a tip seals it"));
         }
@@ -356,7 +353,7 @@ impl Node {
             .seal_contents(scope, tip, false)
             .await
             .map_err(refused)?;
-        signer.endorse(SealStatement {
+        Ok(SealStatement {
             format: SEAL_FORMAT,
             scope,
             tip,
@@ -368,7 +365,7 @@ impl Node {
 
     pub(super) async fn seal_followed(&self, scope: Scope) -> Result<(), Failure> {
         let tip = self.replica.followed_tip().await;
-        self.seal_observed(scope, tip).await
+        self.seal_observed(scope, tip, SealMode::AllowEmpty).await
     }
 
     pub(super) async fn seal_written(&self) -> Result<bool, Failure> {
@@ -377,11 +374,17 @@ impl Node {
         if observed.operations_since_seal == 0 {
             return Ok(false);
         }
-        self.seal_observed(scope, observed.tip).await?;
+        self.seal_observed(scope, observed.tip, SealMode::AllowEmpty)
+            .await?;
         Ok(true)
     }
 
-    pub(super) async fn seal_observed(&self, scope: Scope, tip: TipId) -> Result<(), Failure> {
+    pub(super) async fn seal_observed(
+        &self,
+        scope: Scope,
+        tip: TipId,
+        mode: SealMode,
+    ) -> Result<(), Failure> {
         let (followed, name) = self
             .replica
             .followed_bookmark()
@@ -391,7 +394,7 @@ impl Node {
         let signer = self
             .hold_chain(self.tip_signer(scope).await?, scope)
             .await?;
-        let graph = self.replica.tip_graph(followed).await?;
+        let graph = self.replica.shared_tip_graph(followed).await?;
         if graph.seal(tip)?.is_some() {
             return Ok(());
         }
@@ -400,7 +403,14 @@ impl Node {
                 "the followed bookmark no longer points to the observed tip",
             ));
         }
-        let seal = self.seal_statement(&signer, scope, tip).await?;
+        let statement = self.seal_statement(scope, tip).await?;
+        if matches!(mode, SealMode::RequireProgress)
+            && statement.advances.is_empty()
+            && statement.abandoned.is_empty()
+        {
+            return Ok(());
+        }
+        let seal = signer.endorse::<SignedSeal>(statement)?;
         let mut statements = vec![TipStatement::Seal(seal.clone())];
         let successor = seal.successor()?;
         if let Some(next) = successor {
@@ -421,13 +431,14 @@ impl Node {
         .await
     }
 
-    pub(super) async fn seal_for_members(&self) -> Result<(), Failure> {
+    pub(super) async fn seal_for_members(&self, mode: SealMode) -> Result<(), Failure> {
         let scope = self.domain().scope;
         if self.replica.followed_bookmark().await.is_none() || self.tip_signer(scope).await.is_err()
         {
             return Ok(());
         }
-        self.seal_followed(scope).await?;
+        let tip = self.replica.followed_tip().await;
+        self.seal_observed(scope, tip, mode).await?;
         self.compact_for_members(scope).await?;
         self.list_checkpoints(scope).await
     }

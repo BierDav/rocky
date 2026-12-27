@@ -1,52 +1,123 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::mpsc,
+    time::{Instant, sleep_until},
 };
 
 const CHUNK: usize = 64 * 1024;
 
-pub(super) fn across(near: DuplexStream, one_way: Duration) -> DuplexStream {
-    let (carried, far) = tokio::io::duplex(CHUNK);
-    rocky_platform::task::spawn(async move {
-        let (from_near, to_near) = tokio::io::split(near);
-        let (from_far, to_far) = tokio::io::split(carried);
-        tokio::join!(
-            travel(from_near, to_far, one_way),
-            travel(from_far, to_near, one_way)
-        );
-    });
-    far
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Traffic {
+    pub(crate) bytes: [usize; 2],
+    delivered: [usize; 2],
+    pub(crate) last_arrival: Option<Instant>,
 }
 
-async fn travel(
-    mut from: impl AsyncRead + Unpin,
-    mut to: impl AsyncWrite + Unpin,
+impl Traffic {
+    pub(crate) fn round_trips(&self) -> usize {
+        self.delivered[0].max(self.delivered[1]).div_ceil(2)
+    }
+}
+
+struct Queue {
+    free: [Instant; 2],
+    traffic: Traffic,
+}
+
+#[derive(Clone)]
+pub(crate) struct Path {
+    origin: String,
     one_way: Duration,
-) {
-    let (depart, mut under_way) = mpsc::unbounded_channel();
-    let departures = async move {
-        let mut chunk = vec![0; CHUNK];
-        loop {
-            let read = from.read(&mut chunk).await.unwrap_or(0);
-            let bytes: Vec<u8> = chunk.iter().take(read).copied().collect();
-            let arrives = rocky_platform::time::Instant::now() + one_way;
-            if depart.send((arrives, bytes)).is_err() || read == 0 {
-                return;
-            }
+    bits_per_second: Option<u64>,
+    queue: Arc<Mutex<Queue>>,
+}
+
+impl Path {
+    pub(super) fn new(origin: &str, one_way: Duration, bits_per_second: Option<u64>) -> Self {
+        Self {
+            origin: origin.into(),
+            one_way,
+            bits_per_second,
+            queue: Arc::new(Mutex::new(Queue {
+                free: [Instant::now(); 2],
+                traffic: Traffic::default(),
+            })),
         }
-    };
-    let arrivals = async move {
-        while let Some((arrives, bytes)) = under_way.recv().await {
-            rocky_platform::time::sleep_until(arrives).await;
-            let delivered = match bytes.is_empty() {
-                true => to.shutdown().await,
-                false => to.write_all(&bytes).await,
-            };
-            if delivered.is_err() {
-                return;
+    }
+
+    pub(crate) fn take(&self) -> Traffic {
+        std::mem::take(&mut self.queue.lock().unwrap().traffic)
+    }
+
+    fn depart(&self, from: usize, bytes: usize) -> (Instant, usize) {
+        let mut queue = self.queue.lock().unwrap();
+        let serialization = self.bits_per_second.map_or(Duration::ZERO, |rate| {
+            Duration::from_nanos((bytes as u64 * 8_000_000_000).div_ceil(rate))
+        });
+        queue.free[from] = queue.free[from].max(Instant::now()) + serialization;
+        queue.traffic.bytes[from] += bytes;
+        (
+            queue.free[from] + self.one_way,
+            queue.traffic.delivered[from] + 1,
+        )
+    }
+
+    fn arrive(&self, at: usize, hops: usize) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.traffic.delivered[at] = queue.traffic.delivered[at].max(hops);
+        queue.traffic.last_arrival = Some(Instant::now());
+    }
+
+    pub(super) fn across(&self, near: DuplexStream, dialer: &str) -> DuplexStream {
+        let (carried, far) = tokio::io::duplex(CHUNK);
+        let direction = usize::from(dialer != self.origin);
+        let path = self.clone();
+        rocky_platform::task::spawn(async move {
+            let (from_near, to_near) = tokio::io::split(near);
+            let (from_far, to_far) = tokio::io::split(carried);
+            tokio::join!(
+                path.travel(from_near, to_far, direction),
+                path.travel(from_far, to_near, 1 - direction)
+            );
+        });
+        far
+    }
+
+    async fn travel(
+        &self,
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        direction: usize,
+    ) {
+        let (depart, mut under_way) = mpsc::unbounded_channel();
+        let departures = async move {
+            let mut chunk = vec![0; CHUNK];
+            loop {
+                let read = from.read(&mut chunk).await.unwrap_or(0);
+                let bytes = chunk[..read].to_vec();
+                let (arrives, hops) = self.depart(direction, read);
+                if depart.send((arrives, hops, bytes)).is_err() || read == 0 {
+                    return;
+                }
             }
-        }
-    };
-    tokio::join!(departures, arrivals);
+        };
+        let arrivals = async move {
+            while let Some((arrives, hops, bytes)) = under_way.recv().await {
+                sleep_until(arrives).await;
+                if bytes.is_empty() {
+                    let _ = to.shutdown().await;
+                    return;
+                }
+                self.arrive(1 - direction, hops);
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::join!(departures, arrivals);
+    }
 }

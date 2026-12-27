@@ -423,3 +423,496 @@ async fn graph_reconciliation_sends_only_missing_statements_and_none_when_unchan
         (0, 0)
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn tip_history_larger_than_one_handshake_survives_reconnects_and_restarts() {
+    use super::revocations::{insert, open};
+    use crate::network::link::testing::{links_with_budget, requests};
+
+    const BUDGET: usize = 24 * 1024;
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&f, &dir, "source.db", &alice).await;
+    let mut b = open(&f, &dir, "behind.db", &bob).await;
+    insert(&a, &f, 1, "shared after catch-up").await;
+    let mut tip = a.followed_tip().await;
+    let mut history = Vec::new();
+    let mut statement = seal(&f, 1).into_statement();
+    statement.advances.clear();
+    for _ in 0..256 {
+        statement.tip = tip;
+        let signed = SignedSeal::sign(statement.clone(), &f.publisher).unwrap();
+        tip = signed.successor().unwrap().unwrap();
+        history.push(TipStatement::Seal(signed));
+    }
+    assert!(
+        history
+            .iter()
+            .map(|s| encode(s).unwrap().len())
+            .sum::<usize>()
+            > 3 * BUDGET
+    );
+    a.receive_tip_statements(&history).await.unwrap();
+    let expected = ids(&a).await;
+    let mut progress = vec![0];
+    for _ in 0..32 {
+        let (dialed, accepted) = links_with_budget(
+            (&b, bob.clone(), f.credentials(&bob, f.full())),
+            (&a, alice.clone(), f.credentials(&alice, f.full())),
+            BUDGET,
+        )
+        .await;
+        for error in [dialed.as_ref().err(), accepted.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                matches!(error, Error::Application(cause) if cause.is::<network::link::HistoryAdvanced>()),
+                "{error:?}"
+            );
+        }
+        if let (Ok(dialed), Ok(accepted)) = (dialed, accepted) {
+            assert!(progress.len() >= 4, "{progress:?}");
+            assert_eq!(ids(&b).await, expected);
+            let (mut client, mut server) = requests((dialed, &b), (accepted, &a)).await.unwrap();
+            let ((), served) = tokio::join!(
+                async {
+                    client
+                        .catch_up(&b, f.public, MAX_SECURE_FRAME / 2)
+                        .await
+                        .unwrap();
+                    client.close().await.unwrap();
+                },
+                server.serve_to_end(&a),
+            );
+            served.unwrap();
+            assert_eq!(
+                b.snapshot(f.public).await.unwrap().rows,
+                a.snapshot(f.public).await.unwrap().rows
+            );
+            return;
+        }
+        let learned = ids(&b).await;
+        progress.push(learned.len());
+        b.close().await;
+        b = open(&f, &dir, "behind.db", &bob).await;
+        assert_eq!(ids(&b).await, learned);
+        if progress.len() >= 4 {
+            assert!(
+                progress.windows(2).all(|pair| pair[0] < pair[1]),
+                "a full session must leave verified history for the next one: {progress:?}"
+            );
+        }
+    }
+    panic!("did not finish receiving the history: {progress:?}");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn both_peers_can_lack_more_than_one_session_of_tip_history() {
+    let f = Fixture::with_publisher(PrivateKey::from_bytes(&[72; 32]));
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "left.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "right.db", &bob).await;
+    let genesis = a.followed_tip().await;
+    let mut expected = Vec::new();
+    for (node, name) in [(&a, "left"), (&b, "right")] {
+        let local: Vec<_> = (0..160)
+            .map(|number| movement(&f, &format!("{name}-{number}"), None, genesis))
+            .collect();
+        node.receive_tip_statements(&local).await.unwrap();
+        expected.extend(ids(node).await);
+    }
+    expected.sort_unstable();
+    for attempt in 0..64 {
+        let before = ids(&a).await.len() + ids(&b).await.len();
+        let (dialed, accepted) = network::link::testing::links_with_budget(
+            (&b, bob.clone(), f.credentials(&bob, f.full())),
+            (&a, alice.clone(), f.credentials(&alice, f.full())),
+            24 * 1024,
+        )
+        .await;
+        let (left, right) = (ids(&a).await, ids(&b).await);
+        assert!(left.len() + right.len() > before);
+        if dialed.is_ok() && accepted.is_ok() {
+            assert!(attempt > 1);
+            assert_eq!(left, expected);
+            assert_eq!(right, expected);
+            return;
+        }
+        for result in [dialed, accepted] {
+            let error = result.err().unwrap();
+            assert!(
+                matches!(&error, Error::Application(cause) if cause.is::<network::link::HistoryAdvanced>()),
+                "{error:?}"
+            );
+        }
+    }
+    panic!("the two histories did not converge");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_full_sized_statement_fits_a_history_page() {
+    use crate::replica::tips::MAX_TIP_STATEMENT_BYTES;
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "wide.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "empty.db", &bob).await;
+    let mut statement = seal(&f, 1).into_statement();
+    statement.advances = (0..8192_u64)
+        .map(|i| {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            AuthorMark {
+                author: rocky_core::WriterId::from_bytes(bytes),
+                sequence: 1,
+            }
+        })
+        .collect();
+    let mut lower = 0;
+    let mut upper = statement.advances.len();
+    while lower < upper {
+        let mid = lower + (upper - lower).div_ceil(2);
+        let mut candidate = statement.clone();
+        candidate.advances.truncate(mid);
+        if SignedSeal::sign(candidate, &f.publisher)
+            .is_ok_and(|s| TipStatement::Seal(s).id().is_ok())
+        {
+            lower = mid;
+        } else {
+            upper = mid - 1;
+        }
+    }
+    statement.advances.truncate(lower);
+    let largest = TipStatement::Seal(SignedSeal::sign(statement, &f.publisher).unwrap());
+    assert!(encode(&largest).unwrap().len() > MAX_TIP_STATEMENT_BYTES - 128);
+    a.receive_tip_statements(&[largest]).await.unwrap();
+    let (dialed, accepted) = network::link::testing::links_with_budget(
+        (&b, bob.clone(), f.credentials(&bob, f.full())),
+        (&a, alice.clone(), f.credentials(&alice, f.full())),
+        MAX_TIP_STATEMENT_BYTES / 2,
+    )
+    .await;
+    for result in [dialed, accepted] {
+        let error = result.err().unwrap();
+        assert!(
+            matches!(&error, Error::Rejected(reason) if reason == "no tip history progress"),
+            "{error:?}"
+        );
+    }
+    assert!(ids(&b).await.is_empty());
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    drop((left.unwrap(), right.unwrap()));
+    assert_eq!(ids(&a).await, ids(&b).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn missing_tip_ancestry_refuses_the_handshake_instead_of_silently_truncating_history() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let genesis = a.followed_tip().await;
+    let kept = movement(&f, "kept", None, genesis);
+    let parent = seal(&f, 1);
+    let child = opening(&f, &parent, 3);
+    let branch = movement(&f, "branch", None, child.tip().unwrap());
+    a.receive_tip_statements(&[
+        kept,
+        TipStatement::Seal(parent.clone()),
+        TipStatement::Opening(child),
+        branch,
+    ])
+    .await
+    .unwrap();
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "DELETE FROM secure_tip_statements WHERE digest=?",
+                [parent.id().unwrap().to_vec()],
+            )
+            .await
+            .unwrap();
+    }
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert!(
+        matches!(left, Err(Error::Corrupt(reason)) if reason.contains("missing or cyclic dependencies"))
+    );
+    assert!(right.is_err());
+    assert!(ids(&b).await.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_handshake_reads_only_the_statements_the_peer_lacks() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let genesis = a.followed_tip().await;
+    let shared: Vec<_> = (0..80)
+        .map(|i| movement(&f, &format!("shared-{i}"), None, genesis))
+        .collect();
+    for replica in [&a, &b] {
+        replica.receive_tip_statements(&shared).await.unwrap();
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("UPDATE secure_tip_statements SET statement=x'00'", ())
+            .await
+            .unwrap();
+    }
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    drop((left.unwrap(), right.unwrap()));
+    a.receive_tip_statements(&[movement(&f, "new", None, genesis)])
+        .await
+        .unwrap();
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert_eq!(left.unwrap().statements_sent, 1);
+    assert_eq!(right.unwrap().statements_sent, 0);
+    let graph = b.tip_graph(f.public.domain).await.unwrap();
+    assert_eq!(graph.bookmark("new").unwrap(), Some(genesis));
+    assert_eq!(graph.moves().len(), shared.len() + 1);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_interrupted_history_commit_keeps_the_previous_step_across_reopen() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let tip = a.followed_tip().await;
+    let records: Vec<_> = (0..2001)
+        .map(|i| movement(&f, &format!("step-{i}"), None, tip))
+        .collect();
+    a.receive_tip_statements(&records).await.unwrap();
+    b.inner.lock(crate::replica::Class::Background).await.conn.execute(
+        "CREATE TEMP TRIGGER stop_between_steps BEFORE INSERT ON secure_tip_statements WHEN (SELECT count(*) FROM secure_tip_statements) >= 2000 BEGIN SELECT RAISE(ABORT,'cut after a committed step'); END",()
+    ).await.unwrap();
+    let (_, failed) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert!(failed.is_err());
+    b.close().await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let saved = ids(&b).await.len();
+    assert!((1..=2000).contains(&saved));
+    let (sent, received) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert_eq!(sent.unwrap().statements_sent, records.len() - saved);
+    received.unwrap();
+    assert_eq!(ids(&b).await, ids(&a).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_bookmark_only_prefix_signals_publication_once_after_commit() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let a = super::revocations::open(&f, &dir, "prefix.db", &PrivateKey::new()).await;
+    let mut changes = a.observe_public_tip_inserts().await;
+    let membership = a.observe_membership().await;
+    let tip = a.followed_tip().await;
+    let records = [movement(&f, "prefix", None, tip)];
+    assert_eq!(a.receive_tip_statements(&records).await.unwrap(), 1);
+    assert!(changes.has_changed().unwrap());
+    assert!(!membership.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(ids(&a).await, [records[0].id().unwrap()]);
+    assert_eq!(a.receive_tip_statements(&records).await.unwrap(), 0);
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn ordered_fallback_decodes_only_the_outgoing_prefix() {
+    use crate::replica::tips::LISTED_BYTES;
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let tip = a.followed_tip().await;
+    let history: Vec<_> = (0..4097)
+        .map(|i| movement(&f, &format!("entry-{i}"), None, tip))
+        .collect();
+    a.receive_tip_statements(&history).await.unwrap();
+    LISTED_BYTES.set(0);
+    let (dialed, accepted) = network::link::testing::links_with_budget(
+        (&b, bob.clone(), f.credentials(&bob, f.full())),
+        (&a, alice.clone(), f.credentials(&alice, f.full())),
+        24 * 1024,
+    )
+    .await;
+    for result in [dialed, accepted] {
+        assert!(
+            matches!(result, Err(Error::Application(cause)) if cause.is::<network::link::HistoryAdvanced>())
+        );
+    }
+    let decoded = LISTED_BYTES.get();
+    let mut sent = 0;
+    let mut after = None;
+    loop {
+        let page = b.tip_statements(after, 32).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for item in page {
+            after = Some(item.id().unwrap());
+            sent += encode(&item).unwrap().len();
+        }
+    }
+    assert!(sent > 0);
+    assert!(decoded <= sent, "decoded {decoded} bytes to send {sent}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn slow_admission_keeps_history_across_consecutive_deadlines() {
+    use crate::network::link::Link;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let mut statement = seal(&f, 1).into_statement();
+    statement.advances = (1..=48)
+        .map(|writer| AuthorMark {
+            author: rocky_core::WriterId::from_bytes([writer; 32]),
+            sequence: 1,
+        })
+        .collect();
+    let history: Vec<_> = (1..=4097)
+        .map(|sequence| {
+            statement.advances[0].sequence = sequence;
+            TipStatement::Seal(SignedSeal::sign(statement.clone(), &f.publisher).unwrap())
+        })
+        .collect();
+    let bytes = history[..4096]
+        .iter()
+        .map(|record| encode(record).unwrap().len())
+        .sum::<usize>();
+    assert!((6 * 1024 * 1024..MAX_SECURE_BYTES / 2).contains(&bytes));
+    a.receive_tip_statements(&history).await.unwrap();
+    let mut held = 0;
+    for _ in 0..2 {
+        let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+        let (near, source) = tokio::io::duplex(8192);
+        let (far, target) = tokio::io::duplex(8192);
+        let (mut from_a, mut to_a) = tokio::io::split(source);
+        let (mut from_b, mut to_b) = tokio::io::split(target);
+        let transfer = async {
+            let mut chunk = [0; 8192];
+            while let Ok(n) = from_a.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                tokio::time::advance(std::time::Duration::from_secs_f64(
+                    n as f64 / (24.0 * 1024.0),
+                ))
+                .await;
+                if to_b.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        let reverse = async {
+            let _ = tokio::io::copy(&mut from_b, &mut to_a).await;
+            std::future::pending::<()>().await
+        };
+        let attempts = async {
+            tokio::join!(
+                Link::open(
+                    near,
+                    &a,
+                    alice.clone(),
+                    f.credentials(&alice, f.full()),
+                    None
+                ),
+                Link::open(
+                    far,
+                    &b,
+                    bob.clone(),
+                    f.credentials(&bob, f.full()),
+                    Some(PeerId::of(alice.public_key()))
+                ),
+            )
+        };
+        tokio::select! {
+            (_, received) = attempts => {
+                let error = received.err().expect("the history exceeds the deadline");
+                assert!(error.to_string().contains("link admission timeout"), "{error}");
+            }
+            () = transfer => unreachable!(),
+            () = reverse => unreachable!(),
+        }
+        b.close().await;
+        let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+        let current = ids(&b).await.len();
+        assert!(
+            current > held,
+            "a deadline left the same {held} statements on disk"
+        );
+        assert!(current < history.len());
+        held = current;
+        b.close().await;
+    }
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let (sent, received) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert_eq!(sent.unwrap().statements_sent, history.len() - held);
+    received.unwrap();
+    assert_eq!(ids(&a).await, ids(&b).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn ordering_one_new_checkpoint_listing_visits_only_that_record() {
+    use crate::replica::tips::ORDER_VISITS;
+    use rocky_credentials::{
+        CHECKPOINT_RECORD_FORMAT, CheckpointRecordStatement, SignedCheckpointRecord,
+    };
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let tip = a.followed_tip().await;
+    let parent = seal(&f, 1);
+    let sealed = parent.id().unwrap();
+    let mut shared = vec![TipStatement::Seal(parent)];
+    let mut previous = 1;
+    let mut visits = Vec::new();
+    for count in [100, 10_000] {
+        shared.extend((previous..count).map(|i| movement(&f, &format!("entry-{i}"), None, tip)));
+        for replica in [&a, &b] {
+            replica.receive_tip_statements(&shared).await.unwrap();
+        }
+        let listing = SignedCheckpointRecord::sign(
+            CheckpointRecordStatement {
+                format: CHECKPOINT_RECORD_FORMAT,
+                scope: f.public.domain,
+                seal: sealed,
+                table: f.public,
+                checkpoint: [visits.len() as u8; 32],
+                signer: alice.public_key(),
+                rows: 1,
+            },
+            &f.publisher,
+        )
+        .unwrap();
+        let id = listing.id().unwrap();
+        a.receive_tip_statements(&[TipStatement::Checkpoint(Box::new(listing))])
+            .await
+            .unwrap();
+        ORDER_VISITS.set(0);
+        let (sent, received) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+        assert_eq!(sent.unwrap().statements_sent, 1);
+        assert_eq!(received.unwrap().statements_sent, 0);
+        visits.push(ORDER_VISITS.get());
+        assert_eq!(b.tip_statements_by_id(&[id]).await.unwrap().len(), 1);
+        shared.clear();
+        previous = count + 1;
+    }
+    assert_eq!(visits, [1, 1]);
+}

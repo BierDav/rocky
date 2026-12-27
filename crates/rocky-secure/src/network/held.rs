@@ -46,13 +46,7 @@ impl NativeSession {
                 allowed.push(*scope);
             }
         }
-        self.try_scoped_holding(replica, &allowed, true).await?;
-        let mut proven = Vec::new();
-        for scope in allowed {
-            if self.offered.contains(&scope) || !replica.holding_required(scope).await {
-                proven.push(scope);
-            }
-        }
+        let proven = self.proven_scopes(replica, allowed, true).await?;
         let differing = self.differing_held_scopes(replica, &proven).await?;
         for (scope, tokens) in &differing {
             if self

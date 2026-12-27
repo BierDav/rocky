@@ -710,7 +710,8 @@ async fn offered_payload(count: usize, split: bool) {
         stored += reader
             .receive_placements_from(writer.public_key(), request, page)
             .await
-            .unwrap();
+            .unwrap()
+            .stored;
     }
     assert_eq!(stored, count);
     reader.finalize_path(lineage.domain).await.unwrap();
@@ -1060,7 +1061,7 @@ async fn trusted_seal(
     let tip = replica.followed_tip().await;
     let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
     rocky_credentials::SignedSeal::endorse_linked(
-        sign_seal(lineage, tip, frontier).statement,
+        sign_seal(lineage, tip, frontier).into_statement(),
         rocky_credentials::Signer::node(sealer, &node_chain).unwrap(),
         &chain,
         Some(rocky_credentials::ChainLink::first(sealer.public_key())),

@@ -138,7 +138,7 @@ fn seal_at_two(
     advances: Vec<AuthorMark>,
     action: SealAction,
 ) -> SignedSeal {
-    let mut statement = sign_seal(lineage, tip, advances).statement;
+    let mut statement = sign_seal(lineage, tip, advances).into_statement();
     statement.action = action;
     SignedSeal::sign(statement, lineage.publisher()).unwrap()
 }

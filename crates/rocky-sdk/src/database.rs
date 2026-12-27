@@ -1175,27 +1175,14 @@ async fn adopt_committed_pending_schema(
     let Some(pending) = settings.pending.clone() else {
         return Ok(());
     };
-    let Some(installed) = file
-        .installed_tip_schema(
-            settings.domain()?.scope,
-            settings.publisher,
-            Some(pending.tip),
-        )
+    let Some(bytes) = file
+        .committed_schema_record(settings.domain()?.scope, pending.manifest)
         .await?
     else {
         return Ok(());
     };
-    let committed = installed.tip == pending.tip
-        || (installed.continues && installed.manifest == pending.manifest);
-    if !committed {
-        return Ok(());
-    }
-    let manifest = installed.manifest;
-    if manifest != pending.manifest {
-        return Err("pending schema differs from committed workspace".into());
-    }
-    let record = crate::tip_schemas::Record::parse(&installed.record)?;
-    let domain = record.domain(settings, manifest)?;
+    let record = crate::tip_schemas::Record::parse(&bytes)?;
+    let domain = record.domain(settings, pending.manifest)?;
     settings.schema = record.schema;
     settings.generation = record.generation;
     settings.engine = record.engine;

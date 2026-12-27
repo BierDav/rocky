@@ -135,6 +135,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
                     inner.retry_rederive(domain).await?;
                 }
+                if !incremental {
+                    inner.released_direct = false;
+                }
                 return Ok(());
             }
         }
@@ -596,6 +599,9 @@ impl<A: RowApplication> Inner<A> {
         pass.advanced = true;
         Ok(true)
     }
+    pub(super) fn waits_for_direct_import(&self, scope: ResourceScope) -> bool {
+        self.direct.contains(&scope) && self.direct_on_commit.get(&scope) != Some(&false)
+    }
     pub(super) fn apply_frame<'a>(
         &'a self,
         frame: &'a EncryptedFrame,
@@ -629,7 +635,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Outcome::Waiting(WaitReason::Schema));
             }
             let extension = &operation.header.extensions;
-            if self.direct.contains(&extension.scope) {
+            if self.waits_for_direct_import(extension.scope) {
                 return Ok(Outcome::Waiting(WaitReason::DirectImport));
             }
             if !self.can_read_key(

@@ -2621,3 +2621,322 @@ async fn a_repaired_link_to_a_table_without_a_grant_holds_no_seal_up() {
     let told = reads_only_tags.transaction_outcome(link).await.unwrap();
     assert_eq!(told, judged);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_recover_the_older_table_when_its_intervening_writes_cannot_replay() {
+    recover_linked_parent(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_can_recover_the_exact_checkpoint_a_peer_saved_from_this_device() {
+    recover_linked_parent(true).await;
+}
+
+async fn recover_linked_parent(restored: bool) {
+    let mut lineage = Lineage::pinned(172);
+    lineage.linked = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [173, 174].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, children) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &writer).await;
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    let first = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    insert(&writer, "q", "between").await;
+    sync_scope(&lineage, &writer, &device, &key, items).await;
+    assert_eq!(titles(&device).await.len(), 2);
+    insert(&writer, "r", "last").await;
+    tag(&writer, "u", "r").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    let (device, source, source_key) = if restored {
+        device.close().await;
+        for suffix in ["", "-wal"] {
+            let path = |name| dir.path().join(format!("{name}.db{suffix}"));
+            if rocky_platform::fs::exists(path("device")) {
+                rocky_platform::fs::copy(path("device"), path("backup")).unwrap();
+            }
+        }
+        let device = open(&lineage, &dir, "device", &key).await;
+        for table in [items, children] {
+            sync_scope(&lineage, &writer, &device, &key, table).await;
+        }
+        assert_eq!(
+            device.compact(lineage.domain, 0).await.unwrap().compacted,
+            Some(newer)
+        );
+        let relay_key = PrivateKey::from_bytes(&[181; 32]);
+        let relay = open(&lineage, &dir, "relay", &relay_key).await;
+        crate::tests::exchange_graphs(&device, &relay, lineage.domain).await;
+        import_checkpoint(&lineage, &device, &relay, &relay_key, items).await;
+        let saved = relay
+            .checkpoint_status(items)
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        assert_eq!(saved.signer(), key.public_key());
+        device.close().await;
+        let backup = open(&lineage, &dir, "backup", &key).await;
+        assert!(backup.begin_rebootstrap(saved).await.is_err());
+        (backup, relay, relay_key)
+    } else {
+        (device, writer.clone(), writer_key.clone())
+    };
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    device.set_lists_checkpoints(restored).await;
+    device.recover_locally().await.unwrap();
+    assert_eq!(device.scope_base_seal(items).await, Some(first));
+    assert_eq!(device.scope_base_seal(children).await, Some(newer));
+    assert!(marked_for_rederive(&device).await);
+    let needs = device.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert_eq!(
+        needs.iter().map(|need| need.scope).collect::<Vec<_>>(),
+        vec![items],
+        "{needs:?}"
+    );
+    assert_eq!(needs[0].alignment, Some(newer));
+    assert!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .waiting
+            .is_some_and(|why| why.contains("peer checkpoint"))
+    );
+    let blockers = device.blockers().await.unwrap();
+    for scope in [items, children] {
+        assert!(blockers.iter().any(|blocker| {
+            blocker.scope == crate::scope_label(&scope) && blocker.clears_by == crate::ClearsBy::AnyPeer
+                && matches!(&blocker.kind, crate::BlockerKind::Rederiving { reason: Some(reason) } if reason.contains("seal"))
+        }), "{blockers:?}");
+    }
+    for pass in 0..2 {
+        let (mut client, mut server) = crate::network::link::testing::sessions(
+            (&device, key.clone(), lineage.credentials(3, &key)),
+            (
+                &source,
+                source_key.clone(),
+                lineage.credentials(3, &source_key),
+            ),
+        )
+        .await
+        .unwrap();
+        let ((), pages) = tokio::join!(
+            async {
+                assert!(client.rebootstrap_at_seals(&device).await.unwrap());
+                client.close().await.unwrap();
+            },
+            server.serve_counting_pages(&source)
+        );
+        assert_eq!(pages, usize::from(pass == 0));
+        assert_eq!(device.scope_base_seal(items).await, Some(newer));
+        assert!(!marked_for_rederive(&device).await);
+        assert!(
+            device
+                .seal_rebootstraps(lineage.domain)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(newer)
+    );
+    assert_eq!(titles(&device).await, titles(&writer).await);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_fetch_a_child_checkpoint_after_a_parent_key_is_reused() {
+    let mut lineage = Lineage::pinned(175);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [176, 177].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (parent, child) = (lineage.scope("boards"), lineage.scope("cards"));
+    follow_main(&lineage, &writer).await;
+    board(&writer, "b", "first").await;
+    card(&writer, "c", "b").await;
+    seal(&lineage, &writer).await;
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [parent, child] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    card(&writer, "d", "b").await;
+    sync_scope(&lineage, &writer, &device, &key, child).await;
+    assert_eq!(cards(&device).await.len(), 2);
+    session(&writer)
+        .await
+        .run("DELETE FROM boards WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    board(&writer, "b", "second").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, parent).await;
+    device.recover_locally().await.unwrap();
+    assert!(marked_for_rederive(&device).await);
+    let needs = device.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert!(needs.iter().any(|need| need.scope == child), "{needs:?}");
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), lineage.credentials(3, &key)),
+        (
+            &writer,
+            writer_key.clone(),
+            lineage.credentials(3, &writer_key),
+        ),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            assert!(client.rebootstrap_at_seals(&device).await.unwrap());
+            client.close().await.unwrap();
+        },
+        super::pruned_peers::serve(server, &writer)
+    );
+    assert_eq!(device.scope_base_seal(child).await, Some(newer));
+    assert!(!marked_for_rederive(&device).await);
+    assert!(cards(&device).await.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_with_a_common_replay_start_keep_the_older_table() {
+    let mut lineage = Lineage::pinned(178);
+    lineage.linked = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [179, 180].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, children) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &writer).await;
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    let first = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    insert(&device, "local", "open").await;
+    tag(&writer, "u", "p").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    device.recover_locally().await.unwrap();
+    assert_eq!(device.scope_base_seal(items).await, Some(first));
+    assert_eq!(device.scope_base_seal(children).await, Some(newer));
+    assert!(!marked_for_rederive(&device).await);
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(titles(&device).await.len(), 2);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+}
+
+async fn insert_between(writer: &Replica) -> Commitment {
+    let rows = identity_insert(
+        &session(writer).await,
+        "INSERT INTO items(key,title) VALUES('q','between')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    transaction(writer, rows).await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn replay_aligns_the_second_pair_even_if_only_the_first_pair_was_marked() {
+    let mut lineage = Lineage::pinned(183);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [184, 185].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let [items, children, boards, linked_cards] =
+        ["items", "tags", "boards", "cards"].map(|name| lineage.scope(name));
+    follow_main(&lineage, &writer).await;
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    board(&writer, "b", "first").await;
+    card(&writer, "c", "b").await;
+    seal(&lineage, &writer).await;
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children, boards, linked_cards] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    let q = insert_between(&writer).await;
+    sync_scope(&lineage, &writer, &device, &key, items).await;
+    tag(&writer, "u", "p").await;
+    session(&writer)
+        .await
+        .run("DELETE FROM boards WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    board(&writer, "b", "second").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    assert!(!marked_for_rederive(&device).await);
+    for table in [boards, linked_cards] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    device.recover_locally().await.unwrap();
+    assert!(marked_for_rederive(&device).await);
+    let pages = super::passive::planning_session(
+        &lineage,
+        (&device, &key),
+        (&writer, &writer_key),
+        items,
+        false,
+    )
+    .await;
+    assert_eq!(pages, 1);
+    device.finalize_path(lineage.domain).await.unwrap();
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    assert!(!marked_for_rederive(&device).await);
+    assert_eq!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(newer)
+    );
+    assert_eq!(titles(&device).await, titles(&writer).await);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+    assert_eq!(cards(&device).await, cards(&writer).await);
+    let query = "SELECT key,title FROM boards ORDER BY key";
+    assert_eq!(select(&device, query).await, select(&writer, query).await);
+    if let Some(answer) = device.transaction_outcome(q).await.unwrap() {
+        assert_eq!(Some(answer), writer.transaction_outcome(q).await.unwrap());
+    }
+}

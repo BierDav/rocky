@@ -145,15 +145,17 @@ impl<A: RowApplication> Inner<A> {
                 &self.custody_scopes(credential_time)?,
             )
             .await?;
-        Ok(!blocking_gaps(
-            self.resolved_frontier(seal)?.as_ref(),
-            &starts,
-            &[(scope, Some(id))],
-            &held,
-            &last,
-            1,
-        )
-        .is_empty())
+        Ok(!self
+            .blocking_gaps(
+                self.resolved_frontier(seal)?.as_ref(),
+                &starts,
+                scope,
+                &held,
+                &last,
+                1,
+            )
+            .await?
+            .is_empty())
     }
     pub(in crate::replica) async fn base_frontiers(
         &self,

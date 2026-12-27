@@ -55,6 +55,11 @@ pub struct CatchUp {
     pub peer: Option<ScopeFrontier>,
     pub pushed: Pushed,
 }
+impl CatchUp {
+    pub fn stalled(&self) -> bool {
+        !self.exhausted && self.lag > 0 && self.frames == 0
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pushed {
     pub frames: usize,
@@ -287,9 +292,11 @@ impl NativeSession {
             applied = Some(frontier);
             after = page.next;
             if after.is_none() {
-                replica.restored(scope).await?;
-                replica.release_unlisted(scope).await?;
                 self.resolve_revoked_heads(replica, scope).await?;
+                if !report.stalled() {
+                    replica.restored(scope).await?;
+                    replica.release_unlisted(scope).await?;
+                }
                 return Ok(report);
             }
         }

@@ -91,7 +91,7 @@ async fn equal_size_revocation_replacements_and_graph_reload_invalidate_without_
     let replica = open(&f, &dir.path().join("graphs.db"), &PrivateKey::new()).await;
     insert(&f, &replica, 1, "source").await;
     let source = replica.followed_tip().await;
-    let statement = seal(&f, &replica).await.statement;
+    let statement = seal(&f, &replica).await.into_statement();
     let mut seals = Vec::new();
     let mut policies = Vec::new();
     for _ in 0..2 {
@@ -534,7 +534,7 @@ async fn interleaved_scope_coordinates_clip_inside_an_ancestor_log_run() {
         .author_sequence;
     insert(&f, &replica, 3, "excluded").await;
     assert_eq!(replica.frontier(f.public).await.unwrap().logs[0].held, 3);
-    let mut statement = seal(&f, &replica).await.statement;
+    let mut statement = seal(&f, &replica).await.into_statement();
     statement.advances[0].sequence = cut;
     let signed = SignedSeal::sign(statement, &f.publisher).unwrap();
     let (_, mut records) = branch(&f, &signed);

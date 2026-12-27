@@ -767,17 +767,17 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn needs_line_node(&self, time: u64) -> bool {
         self.workspace.followed.is_some()
             && self.device_credential_valid(time)
-            && match &self.node_author {
-                None => true,
-                Some(author) => {
-                    author.key.public_key() != self.config.node.public_key()
-                        && !self.valid_node_credential(
-                            &author.credentials,
-                            author.key.public_key(),
-                            time,
-                        )
-                }
-            }
+            && !self.node_author_valid(time)
+    }
+    pub(super) fn signs_with_a_retired_key(&self, time: u64) -> bool {
+        self.node_author.is_some() && !self.node_author_valid(time)
+    }
+    fn node_author_valid(&self, time: u64) -> bool {
+        self.node_author.as_ref().is_some_and(|author| {
+            let key = author.key.public_key();
+            key == self.config.node.public_key()
+                || self.valid_node_credential(&author.credentials, key, time)
+        })
     }
     async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
         let author = node.as_bytes().to_vec();

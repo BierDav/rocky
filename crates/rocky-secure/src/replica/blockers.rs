@@ -278,7 +278,8 @@ impl<A: RowApplication> Inner<A> {
         }
         if self.graphs.contains_key(&domain) {
             for (scope, id) in self.domain_scopes(domain).await? {
-                if let Some(staging) = self.staging(id).await?
+                if self.waits_for_direct_import(scope)
+                    && let Some(staging) = self.staging(id).await?
                     && staging.signed.statement.seal.is_none()
                 {
                     readiness.add(
@@ -307,7 +308,12 @@ impl<A: RowApplication> Inner<A> {
                 },
             ));
         }
+        let mut unaligned = BTreeSet::new();
         for need in needs {
+            if need.alignment.is_some() {
+                unaligned.insert(need.scope);
+                unaligned.extend(self.linked_resource_scopes(need.scope)?);
+            }
             readiness.add(
                 need.scope,
                 blocker(
@@ -319,6 +325,7 @@ impl<A: RowApplication> Inner<A> {
                     match need.replay {
                         FrameReplay::Local => ClearsBy::LocalWork,
                         FrameReplay::Peers => ClearsBy::AnyPeer,
+                        FrameReplay::Never if need.alignment.is_some() => ClearsBy::AnyPeer,
                         FrameReplay::Never => ClearsBy::Admin,
                     },
                 ),
@@ -387,20 +394,23 @@ impl<A: RowApplication> Inner<A> {
                 Some([SqlValue::Text(violation)]) => Some(violation.clone()),
                 _ => None,
             };
-            let clears_by = if reason.is_some() {
-                ClearsBy::AnyPeer
-            } else {
-                ClearsBy::LocalWork
-            };
             for scope in rederiving {
+                let reason = if unaligned.contains(&scope) {
+                    Some(replay::NO_COMMON_SEAL.to_owned())
+                } else {
+                    reason.clone()
+                };
+                let clears_by = if reason.is_some() {
+                    ClearsBy::AnyPeer
+                } else {
+                    ClearsBy::LocalWork
+                };
                 readiness.add(
                     scope,
                     blocker(
                         scope_label(&scope),
-                        BlockerKind::Rederiving {
-                            reason: reason.clone(),
-                        },
-                        clears_by.clone(),
+                        BlockerKind::Rederiving { reason },
+                        clears_by,
                     ),
                 );
             }
@@ -626,7 +636,7 @@ impl<A: RowApplication> Inner<A> {
         let mut staged = BTreeSet::new();
         for record in rows(
             &self.conn,
-            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r CROSS JOIN secure_scope_state s ON s.id=r.scope",
+            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r CROSS JOIN secure_scope_state s ON s.id=r.scope WHERE r.direct=1",
         )
         .await?
         {
@@ -652,8 +662,8 @@ impl<A: RowApplication> Inner<A> {
                 ClearsBy::AnyPeer,
             ));
         }
-        for scope in &self.importing {
-            if !staged.contains(scope) && self.importing(*scope).await? {
+        for scope in &self.bootstrap_intent {
+            if !staged.contains(scope) && self.import_incomplete(*scope).await? {
                 blockers.push(blocker(
                     scope_label(scope),
                     BlockerKind::Importing,

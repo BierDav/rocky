@@ -71,6 +71,73 @@ const MET: usize = 64;
 const DRAIN: Duration = Duration::from_secs(5);
 const IMPORT_SOURCE: Duration = Duration::from_secs(180);
 
+tokio::task_local! {
+    static SYNC_PASS: SyncGuard;
+}
+
+type PassRoutes = BTreeMap<rocky_secure::PeerId, Option<Contact>>;
+
+#[derive(Clone)]
+struct SyncGuard {
+    node: std::sync::Weak<Node>,
+    mode: crate::SyncMode,
+    authority: watch::Receiver<u64>,
+    targets: Arc<std::sync::Mutex<PassRoutes>>,
+}
+
+impl SyncGuard {
+    fn current(&self, node: &Node) -> bool {
+        self.mode != crate::SyncMode::Off
+            && node.sync_mode() == self.mode
+            && !self.authority.has_changed().unwrap_or(true)
+    }
+    fn stop(&self, id: rocky_secure::PeerId) -> SyncTargetChanged {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, None);
+        SyncTargetChanged
+    }
+    fn check<'a>(
+        &self,
+        node: &Node,
+        target: live_links::DialTarget<'_>,
+        settings: &'a Settings,
+    ) -> Result<(rocky_secure::PeerId, &'a Contact), SyncTargetChanged> {
+        let id = target.id();
+        if !self.current(node) {
+            return Err(self.stop(id));
+        }
+        let contact = target.checked(settings).ok_or_else(|| self.stop(id))?;
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = targets.entry(id).or_insert_with(|| Some(contact.clone()));
+        if route.as_ref() != Some(contact) {
+            *route = None;
+            return Err(SyncTargetChanged);
+        }
+        Ok((id, contact))
+    }
+}
+
+pub(crate) async fn check_sync_issuer(peer: PublicKey, contact: &Contact) -> Result<(), Failure> {
+    let Ok(mut guard) = SYNC_PASS.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    let node = guard.node.upgrade().ok_or(SyncTargetChanged)?;
+    node.revalidate_retry(&mut guard, live_links::DialTarget::Known(peer, contact))
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SyncTargetChanged;
+impl std::fmt::Display for SyncTargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sync target, service, mode or authority changed")
+    }
+}
+impl std::error::Error for SyncTargetChanged {}
+
 #[derive(Debug)]
 pub struct Refused(pub String);
 impl std::fmt::Display for Refused {
@@ -324,6 +391,7 @@ pub(crate) struct Node {
     pub(crate) first_pull: watch::Sender<Option<Result<(), crate::Error>>>,
     worker_running: watch::Sender<bool>,
     sync_state: watch::Sender<SyncActivityState>,
+    sync_transition: Mutex<()>,
     automatic: AtomicBool,
     sync_events: watch::Sender<u64>,
     link_events: watch::Sender<()>,
@@ -468,6 +536,7 @@ impl Node {
             first_pull: watch::channel(None).0,
             worker_running: watch::channel(false).0,
             sync_state: watch::channel(SyncActivityState::Idle).0,
+            sync_transition: Mutex::new(()),
             automatic: AtomicBool::new(false),
             sync_events: watch::channel(0).0,
             link_events: watch::channel(()).0,
@@ -1249,7 +1318,7 @@ impl Node {
         }
         drop(settings);
         Box::pin(self.complete_revocation()).await?;
-        if let Err(error) = self.seal_for_members().await {
+        if let Err(error) = self.seal_for_members(tips::SealMode::AllowEmpty).await {
             self.activity
                 .record(crate::activity::ActivityKind::RevocationSealFailed {
                     error: (error.to_string()).to_owned(),
@@ -2022,12 +2091,12 @@ impl Node {
     fn keeps_import_source(
         &self,
         scope: ResourceScope,
-        signer: PublicKey,
+        peer: PublicKey,
         cursor: Option<rocky_core::Commitment>,
     ) -> bool {
         let linked = self
             .current()
-            .is_some_and(|service| service.live.contains(signer));
+            .is_some_and(|service| service.live.contains(peer));
         let mut sources = self
             .import_sources
             .lock()
@@ -2126,6 +2195,41 @@ impl Node {
                     || (blocker.scope == domain && !served.is_empty()))
         })
     }
+    async fn sync_guard(&self) -> SyncGuard {
+        if let Ok(mut guard) = SYNC_PASS.try_with(Clone::clone) {
+            guard.authority.borrow_and_update();
+            return guard;
+        }
+        SyncGuard {
+            node: self.owner.get().cloned().unwrap_or_default(),
+            mode: self.sync_mode(),
+            authority: self.replica.observe_authority().await,
+            targets: Default::default(),
+        }
+    }
+    async fn revalidate_retry(
+        &self,
+        guard: &mut SyncGuard,
+        target: live_links::DialTarget<'_>,
+    ) -> Result<Shared<Settings>, Failure> {
+        let changed = if guard.authority.has_changed()? {
+            guard.authority.borrow_and_update();
+            self.ensure_not_revoked().await?;
+            Some(self.replica.revocations().await)
+        } else {
+            None
+        };
+        let settings = self.settings.lock().await.clone();
+        let (id, _) = guard.check(self, target, &settings)?;
+        if let Some(held) = changed
+            && (held.revokes_reference(&id)
+                || held.revoking_holder(&settings.credentials)?.is_some()
+                || held.ends_chain(&settings.credentials)?)
+        {
+            return Err(Box::new(guard.stop(id)));
+        }
+        Ok(settings)
+    }
     async fn reconcile_observed(
         &self,
         transport: &dyn Transport,
@@ -2134,7 +2238,12 @@ impl Node {
         automatic: bool,
     ) -> Result<Exchanged, Failure> {
         let mut result = Err("link authority kept changing during reconciliation".into());
-        for _ in 0..4 {
+        let mut guard = self.sync_guard().await;
+        for index in 0..4 {
+            if index != 0 {
+                self.revalidate_retry(&mut guard, live_links::DialTarget::Known(peer, contact))
+                    .await?;
+            }
             let revocations = self.replica.revocation_digest().await?;
             let first_attempt_id = self.observations.next_id();
             let mut attempt = self.observations.begin(
@@ -2165,6 +2274,12 @@ impl Node {
                 .err()
                 .map(|error| crate::status::failure(error, &attempt.current_stage()));
             attempt.finish(failure);
+            if result
+                .as_ref()
+                .is_err_and(|error| error.is::<SyncTargetChanged>())
+            {
+                break;
+            }
             self.absorb_revocations(result.as_ref().err()).await?;
             if result.is_err() && self.replica.revocation_digest().await? != revocations {
                 result = Err(Box::new(sync::Learned));
@@ -2235,6 +2350,7 @@ impl Node {
         attempt: &mut Option<crate::status::Attempt>,
     ) -> Result<rocky_secure::network::link::channels::Handle, Failure> {
         let addresses = contact.addresses(transport);
+        let mut guard = self.sync_guard().await;
         let service = self
             .current()
             .ok_or(ServiceError::NetworkRequired("sync"))?;
@@ -2242,6 +2358,8 @@ impl Node {
             return Err(ServiceError::no_route("the peer", transport).into());
         }
         for _ in 0..4 {
+            self.revalidate_retry(&mut guard, live_links::DialTarget::Known(peer, contact))
+                .await?;
             if let Some(open) = service
                 .live
                 .usable_link_or_dial_slot(peer, automatic)
@@ -2270,23 +2388,17 @@ impl Node {
                 crate::AttemptOperation::OpenLink,
                 crate::AttemptStage::Dial,
             ));
-            let stream = transport
-                .session(&addresses, self.domain().scope)
-                .await
-                .map_err(ServiceError::dial_failed)?;
             let owner = self
                 .owner
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or("network owner ended")?;
-            let link_settings = self.settings.lock().await.clone();
-            current_attempt.stage(crate::AttemptStage::Admission);
-            let admitted = Box::pin(owner.admit_link(
-                service.clone(),
-                stream,
-                Some(rocky_secure::PeerId::of(peer)),
-                link_settings,
-                None,
+            let admitted = Box::pin(owner.dial_link(
+                &service,
+                transport,
+                live_links::DialTarget::Known(peer, contact),
+                &guard,
+                current_attempt,
             ))
             .await;
             if let Err(error) = admitted {
@@ -2432,6 +2544,9 @@ impl Node {
             }
             PeerRequest::Resolve(request) => Ok(PeerReply::Resolve(
                 request.answer(&Settings::node_key(&self.vault)?)?,
+            )),
+            PeerRequest::TipInventory(request) => Ok(PeerReply::TipInventory(
+                self.listed_inventory_page(&request).await?,
             )),
             PeerRequest::TipStatements(request) => Ok(PeerReply::TipStatements(
                 self.listed_statement_page(&request).await?,

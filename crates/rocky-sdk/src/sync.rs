@@ -5,7 +5,7 @@ use crate::{
 use rocky_core::{ResourceScope, TypedRows};
 use rocky_secure::{
     EncryptedReplica, MAX_SECURE_FRAME, PublicKey,
-    network::{NativeSession, link::channels::Handle},
+    network::{CatchUp, NativeSession, Pushed, ScopeSync, SealImports, link::channels::Handle},
 };
 
 const QUOTA: usize = MAX_SECURE_FRAME / 2;
@@ -64,22 +64,8 @@ fn counts_against_import(error: &Failure) -> bool {
     }
     error
         .downcast_ref::<rocky_secure::Error>()
-        .is_none_or(counts_against_checkpoint)
+        .is_none_or(rocky_secure::network::counts_against_checkpoint)
 }
-fn counts_against_checkpoint(error: &rocky_secure::Error) -> bool {
-    if rocky_secure::network::refuses_candidate(error) {
-        return false;
-    }
-    match error {
-        rocky_secure::Error::Io(_) | rocky_secure::Error::Closed => false,
-        rocky_secure::Error::Rejected(reason) => !reason.starts_with("link "),
-        rocky_secure::Error::Application(cause) => {
-            !cause.is::<rocky_secure::network::link::LinkEnded>()
-        }
-        _ => true,
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Moved {
     pub pulled: usize,
@@ -91,6 +77,14 @@ pub(crate) struct Moved {
 impl Moved {
     pub fn is_empty(&self) -> bool {
         self.pulled == 0 && self.pushed == 0 && self.checkpoint.is_none()
+    }
+    fn import(&mut self, report: ScopeSync) -> CatchUp {
+        self.pulled += report.catch_up.frames;
+        self.bytes += report.catch_up.bytes;
+        self.checkpoint = report
+            .rebootstrap
+            .map(|imported| (imported.checkpoint, imported.superseded));
+        report.catch_up
     }
     fn merge(&mut self, other: Self) {
         self.pulled += other.pulled;
@@ -106,6 +100,7 @@ pub(crate) struct Transfer {
     pub scopes: Vec<(ResourceScope, Moved)>,
     pub refused: Vec<ResourceScope>,
     pub held: Vec<ResourceScope>,
+    pub open_imports: std::collections::BTreeSet<ResourceScope>,
     pub waiting: Vec<ResourceScope>,
     pub unfinished: Vec<ResourceScope>,
     pub failed: Vec<ResourceScope>,
@@ -127,6 +122,7 @@ impl Transfer {
             self.deny(scope);
         }
         self.wait(&other.waiting);
+        self.open_imports.extend(other.open_imports);
         for scope in other.held {
             if !self.held.contains(&scope) {
                 self.held.push(scope);
@@ -198,6 +194,7 @@ pub(crate) async fn reconcile(
     first: Option<NativeSession>,
 ) -> Result<(Remaining, Transfer), Failure> {
     let mut transfer = Transfer::default();
+    replica.drop_abandoned_imports().await?;
     let rows_result = Box::pin(rows(
         replica,
         upstream,
@@ -207,6 +204,7 @@ pub(crate) async fn reconcile(
         first,
     ))
     .await;
+    let cleaned = replica.drop_abandoned_imports().await;
     let remaining = match rows_result {
         Err(error) => {
             upstream
@@ -217,6 +215,8 @@ pub(crate) async fn reconcile(
         Ok(_) if !transfer.failed.is_empty() => Remaining::FailedScopes,
         Ok(remaining) => remaining,
     };
+    cleaned?;
+    transfer.open_imports = replica.incomplete_imports().await?;
     Ok((remaining, transfer))
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -275,13 +275,8 @@ pub(crate) async fn bootstrap(
             }
             Ok(offer) => offer,
         };
-        if deferred(
-            replica,
-            upstream,
-            *scope,
-            offer.map(|(checkpoint, _)| checkpoint),
-        )
-        .await?
+        if let Some((checkpoint, _)) = offer
+            && deferred(replica, upstream, *scope, Some(checkpoint)).await?
         {
             continue;
         }
@@ -303,9 +298,22 @@ pub(crate) async fn bootstrap(
                 planned.push(plan);
             }
             None => {
-                if replica.rebootstrap_progress(*scope).await?.is_none()
-                    && !replica.holds_revoked_frames(*scope).await?
-                {
+                if replica.imports_directly(*scope).await {
+                    let traded =
+                        trade_direct_import(replica, upstream, &mut first, *scope, transfer).await;
+                    if let Err(error) = traded {
+                        if error.is::<Unfinished>() {
+                            transfer.unfinished(*scope);
+                        } else {
+                            transfer.request_failed(*scope, &error);
+                        }
+                        continue;
+                    }
+                    if replica.imports_directly(*scope).await {
+                        continue;
+                    }
+                }
+                if !replica.holds_unfinalized_revoked_frames(*scope).await? {
                     offerless.push(*scope);
                 }
             }
@@ -458,6 +466,44 @@ pub(crate) async fn bootstrap(
     let (pending, expected) = settling.into_inner();
     Ok(pending.is_empty().then_some(expected))
 }
+async fn trade_direct_import(
+    replica: &EncryptedReplica<TypedRows>,
+    upstream: &Upstream<'_>,
+    first: &mut Option<NativeSession>,
+    scope: ResourceScope,
+    transfer: &mut Transfer,
+) -> Result<(), Failure> {
+    for _ in 0..SESSIONS {
+        let mut link = match first.take() {
+            Some(link) => link,
+            None => session(replica, upstream).await?,
+        };
+        if !link.follows_same_tip(replica).await {
+            return Ok(());
+        }
+        let pulled = link.trade(replica, scope, QUOTA).await?;
+        transfer.add(
+            scope,
+            Moved {
+                pulled: pulled.frames,
+                bytes: pulled.bytes,
+                pushed: pulled.pushed.frames,
+                sent: pulled.pushed.bytes,
+                ..Moved::default()
+            },
+        );
+        if pulled.exhausted {
+            link.close().await?;
+            continue;
+        }
+        *first = Some(link);
+        if !pulled.behind && !pulled.stalled() {
+            replica.drop_unneeded_import(scope).await?;
+        }
+        return Ok(());
+    }
+    Err(Box::new(Unfinished))
+}
 async fn held_without_import(
     replica: &EncryptedReplica<TypedRows>,
     upstream: &Upstream<'_>,
@@ -473,11 +519,17 @@ async fn held_without_import(
     }
     let exchange = planning.changed_scopes(replica, scopes).await?;
     *first = Some(planning);
-    Ok(scopes
-        .iter()
-        .copied()
-        .filter(|scope| !exchange.refused.contains(scope) && !exchange.importing.contains(scope))
-        .collect())
+    let mut held = Vec::new();
+    for &scope in scopes {
+        if exchange.refused.contains(&scope)
+            || exchange.importing.contains(&scope)
+            || (exchange.changed.contains(&scope) && replica.holds_revoked_frames(scope).await?)
+        {
+            continue;
+        }
+        held.push(scope);
+    }
+    Ok(held)
 }
 async fn deferred(
     replica: &EncryptedReplica<TypedRows>,
@@ -494,10 +546,10 @@ async fn deferred(
     if offered == Some(staged) || cursor.is_none() {
         return Ok(false);
     }
-    Ok(match replica.rebootstrap_signer(scope).await? {
-        Some(signer) => signer != upstream.peer && keep(scope, signer, cursor),
-        None => false,
-    })
+    Ok(replica
+        .rebootstrap_source(scope, staged)
+        .await
+        .is_some_and(|peer| peer != upstream.peer && keep(scope, peer, cursor)))
 }
 pub(crate) async fn session(
     replica: &EncryptedReplica<TypedRows>,
@@ -560,16 +612,18 @@ async fn rows(
         None => session(replica, upstream).await?,
     };
     refresh_tip_graph(replica, upstream, &mut planning).await?;
-    if !planning
+    let imports = planning
         .rebootstrap_scopes_at_seals(replica, scopes)
-        .await?
-        || !planning
-            .pull_wanted_seals_for_scopes(replica, scopes)
-            .await?
-    {
-        planning.close().await?;
+        .await?;
+    let Some(mut planning) = after_imports(upstream, transfer, planning, imports).await? else {
         return Ok(Remaining::SessionBudget);
-    }
+    };
+    let imports = planning
+        .pull_wanted_seals_for_scopes(replica, scopes)
+        .await?;
+    let Some(mut planning) = after_imports(upstream, transfer, planning, imports).await? else {
+        return Ok(Remaining::SessionBudget);
+    };
     let awaiting = awaiting_listed_checkpoint(replica, scopes).await?;
     let admission = upstream.just_admitted.as_ref();
     if admission.is_none_or(|admission| admission.held_changes)
@@ -598,7 +652,7 @@ async fn rows(
         if !exchange.refused.contains(scope)
             && !exchange.importing.contains(scope)
             && !exchange.changed.contains(scope)
-            && replica.rebootstrap_progress(*scope).await?.is_some()
+            && replica.imports_directly(*scope).await
         {
             exchange.changed.push(*scope);
         }
@@ -641,7 +695,7 @@ async fn rows(
                 .await
                 {
                     Ok(session) => {
-                        kept = Some(session);
+                        kept = session;
                         done.push((scope, moved, Ok(())));
                     }
                     Err(error) => {
@@ -714,23 +768,46 @@ async fn rows(
             Some(session) => session,
             None => session(replica, upstream).await?,
         };
-        if !linked.rebootstrap_scopes_at_seals(replica, scopes).await? {
-            linked.close().await?;
+        let imports = linked.rebootstrap_scopes_at_seals(replica, scopes).await?;
+        planning = after_imports(upstream, transfer, linked, imports).await?;
+        if planning.is_none() {
             return Ok(Remaining::SessionBudget);
         }
-        planning = Some(linked);
     }
     if upstream.refresh_control {
-        let mut placements = match planning.take() {
+        let mut control = match planning.take() {
             Some(session) => session,
             None => session(replica, upstream).await?,
         };
-        placements.pull_placements(replica).await?;
-        placements.close().await?;
+        let imports = control.replace_outdated_bases(replica).await?;
+        let Some(control) = after_imports(upstream, transfer, control, imports).await? else {
+            return Ok(Remaining::SessionBudget);
+        };
+        control.close().await?;
     } else if let Some(planning) = planning {
         planning.close().await?;
     }
     Ok(remaining)
+}
+async fn after_imports(
+    upstream: &Upstream<'_>,
+    transfer: &mut Transfer,
+    session: NativeSession,
+    imports: SealImports,
+) -> Result<Option<NativeSession>, Failure> {
+    let a_failed_import_may_have_ended_the_session = !imports.failed.is_empty();
+    for (scope, error) in imports.failed {
+        transfer.request_failed(scope, &error.into());
+    }
+    if imports.exhausted {
+        session.close().await?;
+        return Ok(None);
+    }
+    if a_failed_import_may_have_ended_the_session {
+        drop(session);
+        return Ok(Some(upstream.link.open().await?));
+    }
+    Ok(Some(session))
 }
 async fn awaiting_listed_checkpoint(
     replica: &EncryptedReplica<TypedRows>,
@@ -752,7 +829,7 @@ async fn rows_scope(
     progress: impl Fn(bool),
     transfer: &mut Transfer,
     mut first: Option<NativeSession>,
-) -> Result<NativeSession, Failure> {
+) -> Result<Option<NativeSession>, Failure> {
     for _ in 0..SESSIONS {
         let mut session = match first.take() {
             Some(session) => session,
@@ -773,16 +850,14 @@ async fn rows_scope(
             ..Default::default()
         };
         for scope in &exchange.changed {
-            let staging_left_by_crash_at_switch =
-                replica.rebootstrap_progress(*scope).await?.is_some();
-            let mut pulled = if staging_left_by_crash_at_switch {
-                session
-                    .catch_up_with_state(replica, *scope, QUOTA, true)
-                    .await?
-            } else {
-                session.trade(replica, *scope, QUOTA).await?
-            };
-            pulled.behind |= staging_left_by_crash_at_switch;
+            let mut pulled = session.trade(replica, *scope, QUOTA).await?;
+            if !pulled.behind
+                && !pulled.exhausted
+                && !pulled.stalled()
+                && replica.imports_directly(*scope).await
+            {
+                replica.drop_unneeded_import(*scope).await?;
+            }
             let mut moved = Moved {
                 pulled: pulled.frames,
                 bytes: pulled.bytes,
@@ -790,79 +865,42 @@ async fn rows_scope(
                 sent: pulled.pushed.bytes,
                 ..Moved::default()
             };
-            if let Some(advice) = pulled.state.take() {
-                let failures = replica.import_failures(*scope, advice.checkpoint).await?;
-                if deferred(replica, upstream, *scope, Some(advice.checkpoint)).await? {
-                    transfer.add(*scope, moved);
-                    continue;
-                }
-                if failures < rocky_secure::IMPORT_ATTEMPTS {
-                    progress(true);
-                    match session
-                        .bootstrap_advised_scope(replica, *scope, QUOTA, Some(&advice))
-                        .await
-                    {
-                        Ok(Some(report)) => {
-                            pulled = report.catch_up;
-                            moved.pulled += pulled.frames;
-                            moved.bytes += pulled.bytes;
-                            moved.checkpoint = report
-                                .rebootstrap
-                                .map(|imported| (imported.checkpoint, imported.superseded));
-                        }
-                        Err(error) if rocky_secure::network::refuses_candidate(&error) => {
-                            progress(false);
-                            pulled = session.catch_up(replica, *scope, QUOTA).await?;
-                            moved.pulled += pulled.frames;
-                            moved.bytes += pulled.bytes;
-                        }
-                        result => {
-                            if result.as_ref().err().is_none_or(counts_against_checkpoint) {
-                                replica.import_failed(*scope, advice.checkpoint).await?;
-                            }
-                            return Err(match result {
-                                Err(error) => error.into(),
-                                _ => "the peer withdrew the advised checkpoint".into(),
-                            });
-                        }
-                    }
-                    if !pulled.exhausted {
-                        progress(false);
-                    }
-                } else {
-                    replica
-                        .cancel_rebootstrap(*scope, advice.checkpoint)
-                        .await?;
-                    pulled = session.catch_up(replica, *scope, QUOTA).await?;
-                    moved.pulled += pulled.frames;
-                    moved.bytes += pulled.bytes;
-                }
-            }
-            if pulled.behind
-                && !pulled.exhausted
-                && deferred(replica, upstream, *scope, None).await?
+            if !pulled.exhausted
+                && (pulled.state.is_some()
+                    || pulled.behind
+                    || pulled.stalled()
+                    || replica.imports_directly(*scope).await)
             {
-                transfer.add(*scope, moved);
-                continue;
-            }
-            if pulled.behind && !pulled.exhausted {
-                progress(true);
-                match session.bootstrap_scope(replica, *scope, QUOTA).await {
-                    Err(error) if rocky_secure::network::refuses_candidate(&error) => {}
-                    report => {
-                        let report = report?
-                            .ok_or("the peer offers no checkpoint to restore its retained base")?;
-                        pulled = report.catch_up;
-                        moved.pulled += pulled.frames;
-                        moved.bytes += pulled.bytes;
-                        moved.checkpoint = report
-                            .rebootstrap
-                            .as_ref()
-                            .map(|imported| (imported.checkpoint, imported.superseded));
-                    }
+                let own = push_own(replica, &mut session, *scope, &mut pulled, &mut moved).await?;
+                if own.exhausted {
+                    transfer.add(*scope, moved);
+                    exhausted = true;
+                    break;
                 }
-                if !pulled.exhausted {
-                    progress(false);
+                match restore_base(
+                    replica,
+                    upstream,
+                    &mut session,
+                    *scope,
+                    &mut pulled,
+                    &mut moved,
+                    &progress,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        transfer.unfinished(*scope);
+                        transfer.add(*scope, moved);
+                        continue;
+                    }
+                    Err(error) if counts_against_import(&error) => {
+                        progress(false);
+                        transfer.add(*scope, moved);
+                        transfer.request_failed(*scope, &error);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             if pulled.exhausted {
@@ -870,38 +908,150 @@ async fn rows_scope(
                 exhausted = true;
                 break;
             }
-            let pushed = session
-                .push_beyond(replica, *scope, pulled.peer.take(), QUOTA)
-                .await?;
-            let peer_restores_from_checkpoint = pushed.behind;
+            let own = push_own(replica, &mut session, *scope, &mut pulled, &mut moved).await?;
+            if pulled.stalled() {
+                transfer.unfinished(*scope);
+            }
+            let peer_restores_from_checkpoint = own.behind;
             if peer_restores_from_checkpoint {
                 transfer.wait(&[*scope]);
             }
-            moved.pushed += pushed.frames;
-            moved.sent += pushed.bytes;
             transfer.add(*scope, moved);
-            if pushed.exhausted {
+            if own.exhausted {
                 exhausted = true;
                 break;
             }
         }
         if !exhausted {
             for scope in scopes {
-                if !exchange.refused.contains(scope)
-                    && !deferred(replica, upstream, *scope, None).await?
-                    && !session.replace_with_listed(replica, *scope).await?
+                if exchange.refused.contains(scope)
+                    || deferred(replica, upstream, *scope, None).await?
                 {
-                    exhausted = true;
-                    break;
+                    continue;
+                }
+                match session.replace_with_listed(replica, *scope).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        exhausted = true;
+                        break;
+                    }
+                    Err(error) => {
+                        let error = Failure::from(error);
+                        if !counts_against_import(&error) {
+                            return Err(error);
+                        }
+                        transfer.request_failed(*scope, &error);
+                        return Ok(None);
+                    }
                 }
             }
         }
         if !exhausted {
-            return Ok(session);
+            return Ok(Some(session));
         }
         session.close().await?;
     }
     Err(Box::new(Unfinished))
+}
+async fn push_own(
+    replica: &EncryptedReplica<TypedRows>,
+    session: &mut NativeSession,
+    scope: ResourceScope,
+    pulled: &mut CatchUp,
+    moved: &mut Moved,
+) -> Result<Pushed, Failure> {
+    let pushed = session
+        .push_beyond(replica, scope, pulled.peer.take(), QUOTA)
+        .await?;
+    moved.pushed += pushed.frames;
+    moved.sent += pushed.bytes;
+    Ok(pushed)
+}
+async fn restore_base(
+    replica: &EncryptedReplica<TypedRows>,
+    upstream: &Upstream<'_>,
+    session: &mut NativeSession,
+    scope: ResourceScope,
+    pulled: &mut CatchUp,
+    moved: &mut Moved,
+    progress: &impl Fn(bool),
+) -> Result<bool, Failure> {
+    if let Some(advice) = pulled.state.take() {
+        let failures = replica.import_failures(scope, advice.checkpoint).await?;
+        let defer = deferred(replica, upstream, scope, Some(advice.checkpoint)).await?;
+        if defer && replica.imports_directly(scope).await {
+            return Ok(false);
+        }
+        if failures < rocky_secure::IMPORT_ATTEMPTS && !defer {
+            progress(true);
+            match session
+                .bootstrap_advised_scope(replica, scope, QUOTA, Some(&advice))
+                .await
+            {
+                Ok(Some(report)) => *pulled = moved.import(report),
+                Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+                    progress(false);
+                    *pulled = session.catch_up(replica, scope, QUOTA).await?;
+                    moved.pulled += pulled.frames;
+                    moved.bytes += pulled.bytes;
+                }
+                result => {
+                    if result
+                        .as_ref()
+                        .err()
+                        .is_none_or(rocky_secure::network::counts_against_checkpoint)
+                    {
+                        replica.import_failed(scope, advice.checkpoint).await?;
+                    }
+                    return Err(match result {
+                        Err(error) => error.into(),
+                        _ => "the peer withdrew the advised checkpoint".into(),
+                    });
+                }
+            }
+            if !pulled.exhausted {
+                progress(false);
+            }
+        } else {
+            *pulled = session.catch_up(replica, scope, QUOTA).await?;
+            moved.pulled += pulled.frames;
+            moved.bytes += pulled.bytes;
+            if !pulled.behind {
+                if !pulled.exhausted && replica.imports_directly(scope).await {
+                    replica.drop_unneeded_import(scope).await?;
+                }
+                return Ok(true);
+            }
+        }
+    }
+    if pulled.exhausted
+        || (!pulled.behind && !pulled.stalled() && !replica.imports_directly(scope).await)
+    {
+        return Ok(true);
+    }
+    if deferred(replica, upstream, scope, None).await? {
+        return Ok(false);
+    }
+    progress(true);
+    match session.bootstrap_scope(replica, scope, QUOTA).await {
+        Ok(None) if !pulled.behind => {
+            progress(false);
+            return Ok(false);
+        }
+        Err(error) if rocky_secure::network::refuses_candidate(&error) => {
+            progress(false);
+            return Ok(false);
+        }
+        report => {
+            *pulled = moved.import(
+                report?.ok_or("the peer offers no checkpoint to restore its retained base")?,
+            );
+        }
+    }
+    if !pulled.exhausted {
+        progress(false);
+    }
+    Ok(true)
 }
 
 struct DependencySchedule<T> {

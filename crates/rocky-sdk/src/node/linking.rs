@@ -19,6 +19,35 @@ impl Node {
                 );
         }
     }
+    pub(super) async fn listed_inventory_page(
+        &self,
+        request: &rocky_credentials::TipInventoryRequest,
+    ) -> Result<rocky_credentials::TipInventoryPage, Failure> {
+        let mut settings = self.settings.lock().await.clone();
+        settings.learn_revocations(&self.replica.revocations().await)?;
+        request.verify(settings.database_context()?.scope)?;
+        let (identity, page) = self
+            .listed_statements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inventory_page(request, rocky_platform::time::Instant::now())
+            .map_err(|ungranted| refused(ungranted.reason()))?;
+        Self::authorize_listing(&settings, identity, request.node)?;
+        Ok(rocky_credentials::TipInventoryPage::new(page)?)
+    }
+    fn authorize_listing(
+        settings: &Settings,
+        identity: PublicKey,
+        node: PublicKey,
+    ) -> Result<(), Failure> {
+        if settings.revocations.ends_node_of(identity, node, false)
+            || settings.tombstoned(&identity)
+            || settings.tombstoned(&node)
+        {
+            return Err(refused("the enrolling node or its identity was revoked"));
+        }
+        Ok(())
+    }
     pub(super) async fn listed_statement_page(
         &self,
         request: &rocky_credentials::TipStatementsRequest,
@@ -32,14 +61,7 @@ impl Node {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .identity_listing(&request.node, &ids, rocky_platform::time::Instant::now())
             .map_err(|ungranted| refused(ungranted.reason()))?;
-        if settings
-            .revocations
-            .ends_node_of(identity, request.node, false)
-            || settings.tombstoned(&identity)
-            || settings.tombstoned(&request.node)
-        {
-            return Err(refused("the enrolling node or its identity was revoked"));
-        }
+        Self::authorize_listing(&settings, identity, request.node)?;
         let mut page = Vec::new();
         for statement in self.replica.tip_statements_by_id(&ids).await? {
             page.push(serde_bytes::ByteBuf::from(rocky_credentials::encode(

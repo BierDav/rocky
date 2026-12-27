@@ -1,3 +1,5 @@
+mod slow_link;
+
 use super::cluster::{Member, SCHEMA};
 use crate::{
     Failure,
@@ -52,8 +54,6 @@ impl Pair {
             written: 0,
         };
         pair.open_sync_and_close(&[PHONE]).await?;
-        pair.hub
-            .set_distance(WATCH, PHONE, ONE_WAY_FAR_ABOVE_ANY_LOCAL_WAIT);
         Ok(pair)
     }
     async fn open_sync_and_close(&mut self, writers: &[&str]) -> Result<Spent, Failure> {
@@ -94,6 +94,8 @@ async fn a_reopened_device_syncs_over_one_link_and_asks_only_for_what_differs()
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut pair = Pair::paired(root.path()).await?;
+            pair.hub
+                .set_distance(WATCH, PHONE, ONE_WAY_FAR_ABOVE_ANY_LOCAL_WAIT, None);
             let mut spent = Vec::new();
             for writers in [&[][..], &[PHONE], &[WATCH], &[WATCH, PHONE]] {
                 spent.push(pair.open_sync_and_close(writers).await?);

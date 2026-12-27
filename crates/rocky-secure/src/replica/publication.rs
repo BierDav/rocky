@@ -102,7 +102,7 @@ impl<A: RowApplication> Inner<A> {
         Ok((Vec::new(), false))
     }
     async fn record_publication(
-        &self,
+        &mut self,
         publication: Commitment,
         bundles: u64,
         frames: &[EncryptedFrame],

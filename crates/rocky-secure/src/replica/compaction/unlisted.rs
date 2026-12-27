@@ -168,13 +168,23 @@ impl<A: RowApplication> Inner<A> {
         if !self.quarantine_replacement_allowed(signed, time).await? {
             return Ok(InstallGate::NoLongerRepairs);
         }
+        let need = self.seal_need_at(signed.statement.scope, time).await?;
+        let alignment = need.as_ref().and_then(|need| need.alignment);
+        if signed.signer() == self.config.node.public_key()
+            && (alignment.is_none() || alignment != signed.statement.seal)
+        {
+            return Ok(InstallGate::NoLongerRepairs);
+        }
+        if let Some(minimum) = alignment
+            && !self.reaches_alignment(signed, minimum)?
+        {
+            return Ok(InstallGate::NoLongerRepairs);
+        }
         if self.owns_key(signed.signer()) {
             return Ok(InstallGate::Allowed);
         }
-        let need = self
-            .seal_need_at(signed.statement.scope, time)
-            .await?
-            .filter(|need| need.replay == FrameReplay::Peers);
+        let need =
+            need.filter(|need| need.replay == FrameReplay::Peers || need.alignment.is_some());
         if need.is_some()
             && !self.listed_checkpoint(signed)?
             && !self.repair_clears(signed, false, time).await?
@@ -218,11 +228,33 @@ impl<A: RowApplication> Inner<A> {
         signed: &SignedCheckpoint,
         time: u64,
     ) -> Result<bool, Error> {
-        Ok(self
-            .seal_need_at(signed.statement.scope, time)
-            .await?
-            .is_some_and(|need| need.replay == FrameReplay::Peers)
-            && self.repair_clears(signed, true, time).await?)
+        let Some(need) = self.seal_need_at(signed.statement.scope, time).await? else {
+            return Ok(false);
+        };
+        let eligible = match need.alignment {
+            Some(minimum) if self.owns_key(signed.signer()) => {
+                return Ok(signed.statement.seal == Some(minimum)
+                    && self.sealed_on_path(&signed.statement)?
+                    && self.usable(signed, true, time).await?);
+            }
+            Some(minimum) => self.reaches_alignment(signed, minimum)?,
+            None => need.replay == FrameReplay::Peers,
+        };
+        Ok(eligible && self.repair_clears(signed, true, time).await?)
+    }
+    fn reaches_alignment(
+        &self,
+        signed: &SignedCheckpoint,
+        minimum: Commitment,
+    ) -> Result<bool, Error> {
+        let domain = signed.statement.scope.domain;
+        let Some(seal) = signed.statement.seal else {
+            return Ok(false);
+        };
+        Ok(
+            matches!((self.path_index(domain, seal)?, self.path_index(domain, minimum)?),
+            (Some(at), Some(cut)) if at >= cut),
+        )
     }
     async fn repair_clears(
         &self,
@@ -315,18 +347,13 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<UnlistedRepair, Error> {
         let scope = signed.statement.scope;
         let time = now()?;
-        let peers = self
-            .seal_need_at(scope, time)
-            .await?
-            .is_some_and(|need| need.replay == FrameReplay::Peers);
-        if !peers
+        if !self.repairs_seal_need_at(signed, time).await?
             || !self.quarantine_replacement_allowed(signed, time).await?
-            || !self.repair_clears(signed, true, time).await?
         {
             return Ok(UnlistedRepair::Refused);
         }
         let holds = self.holds_scope(scope).await?;
-        if self.waits_for_approval(signed, holds, time).await? {
+        if !self.owns_key(signed.signer()) && self.waits_for_approval(signed, holds, time).await? {
             self.hold_unlisted(signed, true)?;
             return Ok(UnlistedRepair::AwaitsApproval);
         }

@@ -26,6 +26,7 @@ pub(super) mod rebootstrap;
 mod relief;
 mod unlisted;
 mod verdicts;
+pub(crate) use rebootstrap::TableShortOfASeal;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
 pub use unlisted::UnlistedCandidate;
 pub(crate) use unlisted::UnlistedRepair;
@@ -80,6 +81,9 @@ struct Finalized {
 
 pub(crate) const DEVICE_CREDENTIAL_EXPIRED: &str =
     "the device credential expired; renew it to continue compaction";
+
+pub(super) const LINE_KEY_RETIRED: &str =
+    "the line key is no longer valid, replace it to continue compaction";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactReport {
@@ -253,6 +257,7 @@ impl<A: RowApplication> Inner<A> {
             .collect::<Result<Vec<_>, _>>()?;
         let path = super::tips::FollowedPath {
             seals: seals.into(),
+            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
             ids: ids.into(),
         };
         cache.paths.insert(key, path.clone());
@@ -263,7 +268,29 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: Commitment,
     ) -> Result<Option<usize>, Error> {
-        Ok(self.path_ids(domain)?.iter().position(|id| *id == seal))
+        Ok(self.followed_path(domain)?.indices.get(&seal).copied())
+    }
+    pub(super) async fn latest_finalized_on_path(
+        &self,
+        domain: Scope,
+    ) -> Result<Option<Commitment>, Error> {
+        let path = self.followed_path(domain)?;
+        let mut stored = self
+            .conn
+            .query(
+                "SELECT seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC",
+                [encode(&domain)?],
+            )
+            .await?;
+        while let Some(row) = stored.next().await? {
+            #[cfg(test)]
+            self.finalized_expansions.fetch_add(1, Ordering::Relaxed);
+            let id = checkpoint::row_of(&row.get::<Vec<u8>>(0)?)?;
+            if path.indices.contains_key(&id) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
     async fn finalized(&self, domain: Scope) -> Result<Vec<Finalized>, Error> {
         let records = collect_rows(
@@ -291,6 +318,21 @@ impl<A: RowApplication> Inner<A> {
             })
             .collect()
     }
+    pub(in crate::replica) async fn finalized_through(
+        &self,
+        domain: Scope,
+        required: Commitment,
+    ) -> Result<bool, Error> {
+        let path = self.path_ids(domain)?;
+        let Some(last) = self.finalized(domain).await?.last().map(|row| row.seal) else {
+            return Ok(false);
+        };
+        let Some(at) = path.iter().position(|seal| *seal == last) else {
+            return Ok(false);
+        };
+        Ok(path[..=at].contains(&required) && self.compaction_lost(domain).await?.is_none())
+    }
+
     pub(super) async fn finalized_depth(
         &self,
         domain: Scope,
@@ -376,6 +418,9 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
+        #[cfg(test)]
+        self.finalized_expansions
+            .fetch_add(seals.len() as u64, Ordering::Relaxed);
         Ok(seals)
     }
     pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
@@ -623,7 +668,7 @@ impl<A: RowApplication> Inner<A> {
         credential_time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
         for (scope, _) in scopes {
-            if self.direct.contains(scope) || self.importing(*scope).await? {
+            if self.import_incomplete(*scope).await? {
                 return Ok(Some(FinalizationWait::peer(
                     "a scope is being imported".into(),
                 )));
@@ -754,18 +799,20 @@ impl<A: RowApplication> Inner<A> {
             } else {
                 previous
             };
-            if let Some((author, first_missing)) = blocking_gaps(
-                &frontier,
-                &self
-                    .seal_starts(*id, previous, introductions.frontier(scope.table, at))
-                    .await?,
-                &[(*scope, *id)],
-                &held,
-                &last,
-                1,
-            )
-            .into_iter()
-            .next()
+            if let Some((author, first_missing)) = self
+                .blocking_gaps(
+                    &frontier,
+                    &self
+                        .seal_starts(*id, previous, introductions.frontier(scope.table, at))
+                        .await?,
+                    *scope,
+                    &held,
+                    &last,
+                    1,
+                )
+                .await?
+                .into_iter()
+                .next()
             {
                 let unverified = unverified.contains(scope)
                     || match id {
@@ -948,65 +995,74 @@ type Positions = (
     BTreeMap<WriterId, BTreeSet<u64>>,
     BTreeMap<(ResourceScope, WriterId), u64>,
 );
-pub(super) fn blocking_gaps(
-    frontier: &[rocky_credentials::AuthorMark],
-    starts: &BTreeMap<WriterId, u64>,
-    scopes: &[(ResourceScope, Option<i64>)],
-    held: &BTreeMap<WriterId, positions::Runs>,
-    last: &BTreeMap<(ResourceScope, WriterId), u64>,
-    limit: usize,
-) -> Vec<(WriterId, u64)> {
-    let mut gaps = Vec::new();
-    if scopes.is_empty() {
-        return gaps;
-    }
-    for mark in frontier {
-        let from = starts.get(&mark.author).copied().unwrap_or(0);
-        if from > mark.sequence
-            || highest_missing(held.get(&mark.author), from, mark.sequence).is_none()
-        {
-            continue;
-        }
-        let threshold = scopes
-            .iter()
-            .map(|(scope, _)| last.get(&(*scope, mark.author)).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0)
-            .max(from);
-        if threshold > mark.sequence {
-            continue;
-        }
-        let positions = held.get(&mark.author);
-        let mut expected = threshold;
-        for (start, end) in positions.into_iter().flat_map(|p| p.0.iter()) {
-            if *end < expected {
+impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) async fn blocking_gaps(
+        &self,
+        frontier: &[rocky_credentials::AuthorMark],
+        starts: &BTreeMap<WriterId, u64>,
+        scope: ResourceScope,
+        held: &BTreeMap<WriterId, positions::Runs>,
+        last: &BTreeMap<(ResourceScope, WriterId), u64>,
+        limit: usize,
+    ) -> Result<Vec<(WriterId, u64)>, Error> {
+        let mut gaps = Vec::new();
+        for mark in frontier {
+            let from = starts.get(&mark.author).copied().unwrap_or(0);
+            let positions = held.get(&mark.author);
+            if from > mark.sequence || highest_missing(positions, from, mark.sequence).is_none() {
                 continue;
             }
-            if *start > mark.sequence {
+            let mut threshold = from;
+            if last
+                .get(&(scope, mark.author))
+                .is_some_and(|end| *end > from)
+            {
+                threshold = threshold.max(self.contiguous_position(scope, mark.author).await?);
+            }
+            append_gaps(&mut gaps, mark, positions, threshold, limit);
+            if gaps.len() >= limit {
                 break;
             }
-            while expected < *start && expected <= mark.sequence {
-                gaps.push((mark.author, expected));
-                if gaps.len() >= limit {
-                    return gaps;
-                }
-                expected += 1;
-            }
-            expected = expected.max(end.saturating_add(1));
         }
-        while expected <= mark.sequence {
+        Ok(gaps)
+    }
+}
+fn append_gaps(
+    gaps: &mut Vec<(WriterId, u64)>,
+    mark: &rocky_credentials::AuthorMark,
+    positions: Option<&positions::Runs>,
+    threshold: u64,
+    limit: usize,
+) {
+    let mut expected = threshold;
+    for (start, end) in positions.into_iter().flat_map(|p| p.0.iter()) {
+        if *end < expected {
+            continue;
+        }
+        if *start > mark.sequence {
+            break;
+        }
+        while expected < *start && expected <= mark.sequence {
             gaps.push((mark.author, expected));
             if gaps.len() >= limit {
-                return gaps;
+                return;
             }
-            let Some(next) = expected.checked_add(1) else {
-                break;
-            };
-            expected = next;
+            expected += 1;
         }
+        expected = expected.max(end.saturating_add(1));
     }
-    gaps
+    while expected <= mark.sequence {
+        gaps.push((mark.author, expected));
+        if gaps.len() >= limit {
+            return;
+        }
+        let Some(next) = expected.checked_add(1) else {
+            break;
+        };
+        expected = next;
+    }
 }
+
 fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> Option<u64> {
     let mut expected = to;
     if let Some(positions) = positions {
@@ -2002,9 +2058,15 @@ impl<A: RowApplication> Inner<A> {
                     .map(|rows| replay::base_sets(rows).rows_summary())
             })
         };
+        let passes_on = match base {
+            Some((_, signed)) => self.passes_on(id, signed).await?,
+            None => false,
+        };
+        let covers_nothing_new = base.is_some_and(|(position, _)| *position == through);
         let unchanged = match base {
-            Some((position, signed)) => {
-                *position == through
+            Some((_, signed)) => {
+                covers_nothing_new
+                    && passes_on
                     && seal_rows().is_none_or(|summary| summary == signed.statement.rows)
                     && signed.statement.key_epoch() == Some(key_epoch)
                     && signed.statement.revocations == self.revocation_digest()?
@@ -2038,6 +2100,7 @@ impl<A: RowApplication> Inner<A> {
             Some(rows) => rows,
             None if prepared.is_some() => Vec::new(),
             None if realigned
+                || (covers_nothing_new && !passes_on)
                 || base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) =>
             {
                 self.stored_images("secure_replayed_base", id, None).await?
@@ -2322,7 +2385,8 @@ impl<A: RowApplication> Inner<A> {
         }
         let reusable = match base {
             Some((_, signed)) => {
-                signed.statement.key_epoch() == Some(key_epoch)
+                self.passes_on(id, signed).await?
+                    && signed.statement.key_epoch() == Some(key_epoch)
                     && signed.statement.revocations == self.revocation_digest()?
                     && !self.idle_base_due(scope.domain, signed, target)?
             }
@@ -2577,10 +2641,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<Vec<Commitment>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.listed_replacements(scope).await
+    }
+    pub(crate) async fn tables_short_of_the_next_seal(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<TableShortOfASeal>, Error> {
         self.inner
             .lock(crate::replica::Class::Background)
             .await
-            .listed_replacements(scope)
+            .tables_short_of_the_next_seal(domain, now()?)
             .await
     }
     pub(crate) async fn quarantine_replacement_allowed(
@@ -2635,6 +2706,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         (target, seal): &(Finalized, SignedSeal),
         credential_time: u64,
     ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, bool), Error> {
+        if inner.signs_with_a_retired_key(credential_time) {
+            return Err(denied(LINE_KEY_RETIRED));
+        }
         let authority = inner.authority;
         let at = inner.path_index(domain, target.seal)?;
         let mut undisturbed = true;
@@ -2841,7 +2915,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             {
                 Ok(compacted) => compacted,
                 Err(Error::Rejected(reason))
-                    if matches!(reason.as_str(), DEVICE_CREDENTIAL_EXPIRED | SNAPSHOT_WAIT) =>
+                    if matches!(
+                        reason.as_str(),
+                        DEVICE_CREDENTIAL_EXPIRED | LINE_KEY_RETIRED | SNAPSHOT_WAIT
+                    ) =>
                 {
                     let inner = self.inner.lock(crate::replica::Class::Background).await;
                     return self.deferred_compaction(inner, domain, reason).await;
@@ -2952,14 +3029,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         required: Commitment,
     ) -> Result<bool, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let path = inner.path_ids(domain)?;
-        let Some(last) = inner.finalized(domain).await?.last().map(|row| row.seal) else {
-            return Ok(false);
-        };
-        let Some(at) = path.iter().position(|seal| *seal == last) else {
-            return Ok(false);
-        };
-        Ok(path[..=at].contains(&required) && inner.compaction_lost(domain).await?.is_none())
+        inner.finalized_through(domain, required).await
     }
 
     pub async fn compaction_status(&self, domain: Scope) -> Result<CompactionStatus, Error> {
@@ -3038,7 +3108,7 @@ impl<A: RowApplication> Inner<A> {
             self.cut_wal().await;
             transaction!(self, |inner| {
                 for &(scope, id) in &ordered {
-                    if inner.importing(scope).await? {
+                    if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
                     inner
@@ -3056,7 +3126,7 @@ impl<A: RowApplication> Inner<A> {
             for (index, &(scope, id)) in scopes.iter().enumerate() {
                 self.cut_wal().await;
                 transaction!(self, |inner| {
-                    if inner.importing(scope).await? {
+                    if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
                     inner
@@ -3155,44 +3225,13 @@ mod tests {
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_gap_at_the_maximum_sequence_terminates() {
-        use rocky_core::{AppId, DomainId, MeshId};
-        use rocky_credentials::{AuthorMark, SEAL_FORMAT, SealAction, SealStatement};
-        let domain = Scope {
-            mesh: MeshId([1; 16]),
-            app: AppId([2; 16]),
-            domain: DomainId([3; 16]),
+        let author = WriterId::from_bytes([1; 32]);
+        let mark = rocky_credentials::AuthorMark {
+            author,
+            sequence: u64::MAX,
         };
-        let scope = ResourceScope {
-            domain,
-            encryption: [4; 32],
-            table: [5; 32],
-        };
-        let mut seal = SignedSeal::sign(
-            SealStatement {
-                format: SEAL_FORMAT,
-                scope: domain,
-                tip: TipId([6; 32]),
-                advances: vec![AuthorMark {
-                    author: WriterId::from_bytes([1; 32]),
-                    sequence: 1,
-                }],
-                abandoned: Vec::new(),
-                action: SealAction::Continue { schema: [7; 32] },
-            },
-            &PrivateKey::new(),
-        )
-        .unwrap();
-        seal.statement.advances[0].sequence = u64::MAX;
-        assert_eq!(
-            blocking_gaps(
-                &seal.statement.advances,
-                &BTreeMap::from([(WriterId::from_bytes([1; 32]), u64::MAX)]),
-                &[(scope, None)],
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                32
-            ),
-            vec![(WriterId::from_bytes([1; 32]), u64::MAX)]
-        );
+        let mut gaps = Vec::new();
+        append_gaps(&mut gaps, &mark, None, u64::MAX, 32);
+        assert_eq!(gaps, vec![(author, u64::MAX)]);
     }
 }

@@ -224,6 +224,7 @@ impl Node {
         }
     }
     pub(super) async fn set_sync(&self, mode: crate::SyncMode) -> Result<(), Failure> {
+        let _transition = self.sync_transition.lock().await;
         match mode {
             crate::SyncMode::Off => {
                 self.set_automatic_sync(false).await?;
@@ -261,15 +262,16 @@ impl Node {
         }
         self.control_sync();
         if !enabled {
-            if let Some(service) = self.current() {
-                service
+            let closing = self.current().map(|service| {
+                let links = service
                     .live
                     .close(rocky_secure::network::link::CloseReason::WorkerDisabled);
-            }
+                (service, links)
+            });
             let mut running = self.worker_running.subscribe();
             running.wait_for(|running| !running).await?;
-            if let Some(service) = self.current() {
-                service.live.wait_empty().await;
+            if let Some((service, links)) = closing {
+                service.live.wait_closed(&links).await;
             }
             self.synced(SyncStatus::new(SyncState::Idle));
         }

@@ -883,6 +883,9 @@ impl<A: RowApplication> Inner<A> {
         expected: &Membership,
         bundle: &BTreeSet<Hash>,
     ) -> Result<Result<BundleMember, WaitReason>, Error> {
+        if self.waits_for_direct_import(frame.operation_ref()?.header.extensions.scope) {
+            return Ok(Err(WaitReason::DirectImport));
+        }
         if !self.frame_schema_ready(frame)? {
             return Ok(Err(WaitReason::Schema));
         }

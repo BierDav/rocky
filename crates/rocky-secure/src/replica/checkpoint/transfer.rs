@@ -24,7 +24,10 @@ pub struct CheckpointPage {
     pub rows: EncryptedPackage,
     #[serde(with = "rocky_core::byte_arrays::one")]
     pub next: Option<Commitment>,
-    pub(crate) source: Option<Box<SignedCheckpoint>>,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    pub(crate) origin: Commitment,
+    #[serde(skip)]
+    pub(crate) source: Option<Arc<SignedCheckpoint>>,
 }
 mod sealed {
     use super::*;
@@ -171,7 +174,7 @@ impl PageCut {
 struct PageSignature {
     cut: Option<Commitment>,
     signature: Signature,
-    source: Option<Box<SignedCheckpoint>>,
+    source: Option<Arc<SignedCheckpoint>>,
 }
 enum PageMetadata<'a> {
     Header(&'a Arc<crypto::CreationHeader>),
@@ -188,7 +191,7 @@ fn resumed_signature(
     cut: Option<Commitment>,
     after: Option<Commitment>,
     signature: Signature,
-    source: Option<Box<SignedCheckpoint>>,
+    source: Option<Arc<SignedCheckpoint>>,
     rows: impl Iterator<Item = Commitment>,
 ) -> Result<PageSignature, Error> {
     if cut != after {
@@ -652,8 +655,14 @@ impl<A: RowApplication> Inner<A> {
         page: &'a CheckpointPage,
     ) -> Result<&'a SignedCheckpoint, Error> {
         let Some(source) = page.source.as_deref() else {
+            if page.origin != page.checkpoint {
+                return Err(denied("checkpoint page is missing its origin"));
+            }
             return Ok(signed);
         };
+        if page.origin == page.checkpoint || source.id()? != page.origin {
+            return Err(denied("incorrect checkpoint page origin"));
+        }
         self.check_page_source(signed, source)?;
         Ok(source)
     }
@@ -1573,7 +1582,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 return Err(Error::Corrupt("incorrect checkpoint page source".into()));
             }
             inner.check_page_source(&signed, &original)?;
-            Some(Box::new(original))
+            Some(Arc::new(original))
         } else {
             None
         };
@@ -1906,6 +1915,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
         };
         let page = CheckpointPage {
+            origin,
             source: page_source,
             scope,
             checkpoint,
@@ -2076,6 +2086,28 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         inner.verify_import_statement(signed).await?;
         Ok(true)
+    }
+    pub(crate) async fn staged_page_origin(
+        &self,
+        scope: ResourceScope,
+        origin: Commitment,
+    ) -> Result<Arc<SignedCheckpoint>, Error> {
+        let inner = self.inner.lock(Class::Background).await;
+        let id = inner
+            .find_scope_id(scope)
+            .await?
+            .ok_or_else(|| denied("missing checkpoint staging"))?;
+        let mut sources=inner.conn.query(
+            "SELECT statement FROM secure_rebootstrap_pages WHERE scope=? AND origin=? AND statement IS NOT NULL",
+            bindings(vec![SqlValue::Integer(id),SqlValue::Blob(origin.to_vec())])
+        ).await?;
+        let row = sources
+            .next()
+            .await?
+            .ok_or_else(|| denied("checkpoint origin not staged"))?;
+        Ok(Arc::new(SignedCheckpoint::from_bytes(
+            &row.get::<Vec<u8>>(0)?,
+        )?))
     }
     pub(crate) async fn verify_replacement_page(
         &self,

@@ -4,8 +4,18 @@ use crate::replica::roles::MAX_FRONTIER_SCOPES;
 use rocky_core::Scope;
 use rows::{CatchUp, ScopeSync};
 
+#[derive(Default)]
+pub(super) struct PageOrigins {
+    sent: std::collections::BTreeSet<Commitment>,
+    received: std::collections::BTreeSet<Commitment>,
+    #[cfg(test)]
+    stop_after_origin: bool,
+}
+
 const PAGES_PER_STAGING_TRANSACTION: usize = 16;
-pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - 8192;
+const FRAME_OVERHEAD: usize = MAX_SECURE_FRAME - SECURE_MESSAGE_BYTES;
+const WINDOW_OVERHEAD: usize = 2 * FRAME_OVERHEAD;
+pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - WINDOW_OVERHEAD;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum CheckpointOfferReply {
@@ -45,7 +55,12 @@ pub(super) enum CheckpointMessage {
         after: Option<Commitment>,
         quota: usize,
         window: u8,
+        budget: usize,
     },
+    CheckpointOrigin {
+        signed: Box<SignedCheckpoint>,
+    },
+    CheckpointPaused,
     CheckpointRows {
         page: Box<CheckpointPage>,
         last: bool,
@@ -706,16 +721,12 @@ impl NativeSession {
                     if self.checkpoint_window(quota) == 0 {
                         return Ok(false);
                     }
-                    self.send(CheckpointMessage::CheckpointPull {
-                        scope,
-                        checkpoint,
-                        after: None,
-                        quota,
-                        window: 1,
-                    })
-                    .await?;
+                    self.request_checkpoint_pages(scope, checkpoint, None, quota, 1)
+                        .await?;
                     let mut left = 1;
-                    let page = self.next_checkpoint_page(&mut left).await?;
+                    let Some(page) = self.next_checkpoint_page(&mut left).await? else {
+                        return Ok(false);
+                    };
                     replica.verify_replacement_page(&signed, &page).await?;
                     Some(*page)
                 } else {
@@ -757,6 +768,24 @@ impl NativeSession {
         staged?;
         Ok(pulled)
     }
+    async fn request_checkpoint_pages(
+        &mut self,
+        scope: ResourceScope,
+        checkpoint: Commitment,
+        after: Option<Commitment>,
+        quota: usize,
+        window: u8,
+    ) -> Result<(), Error> {
+        self.send(CheckpointMessage::CheckpointPull {
+            scope,
+            checkpoint,
+            after,
+            quota,
+            window,
+            budget: self.remaining.saturating_sub(WINDOW_OVERHEAD),
+        })
+        .await
+    }
     async fn pull_pages<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -772,17 +801,13 @@ impl NativeSession {
                 if window == 0 {
                     return Ok(false);
                 }
-                self.send(CheckpointMessage::CheckpointPull {
-                    scope,
-                    checkpoint,
-                    after,
-                    quota,
-                    window,
-                })
-                .await?;
+                self.request_checkpoint_pages(scope, checkpoint, after, quota, window)
+                    .await?;
                 left = window;
             }
-            let page = self.next_checkpoint_page(&mut left).await?;
+            let Some(page) = self.next_checkpoint_page(&mut left).await? else {
+                return Ok(false);
+            };
             if page.scope != scope || page.checkpoint != checkpoint || page.after != after {
                 self.skip_requested_pages(left).await?;
                 return Err(denied("checkpoint page outside request"));
@@ -795,14 +820,8 @@ impl NativeSession {
             received.push(*page);
             let next_window = self.checkpoint_window(quota);
             if left == 0 && !complete && next_window > 0 {
-                self.send(CheckpointMessage::CheckpointPull {
-                    scope,
-                    checkpoint,
-                    after,
-                    quota,
-                    window: next_window,
-                })
-                .await?;
+                self.request_checkpoint_pages(scope, checkpoint, after, quota, next_window)
+                    .await?;
                 left = next_window;
             }
             if (complete || received.len() >= PAGES_PER_STAGING_TRANSACTION)
@@ -821,30 +840,73 @@ impl NativeSession {
     async fn stage_received_pages<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        pages: Vec<CheckpointPage>,
+        mut pages: Vec<CheckpointPage>,
     ) -> Result<(), Error> {
         let Some(first) = pages.first() else {
             return Ok(());
         };
         let (scope, checkpoint) = (first.scope, first.checkpoint);
+        let mut sources = std::collections::BTreeMap::new();
+        for page in &mut pages {
+            if page.origin == page.checkpoint {
+                continue;
+            }
+            let source = match sources.entry(page.origin) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(match page.source.take() {
+                        Some(source) => source,
+                        None => replica.staged_page_origin(scope, page.origin).await?,
+                    })
+                }
+            };
+            page.source = Some(source.clone());
+        }
         replica.stage_checkpoint_pages(pages).await?;
         replica
             .remember_import_source(scope, checkpoint, self.peer)
             .await;
         Ok(())
     }
-    async fn next_checkpoint_page(&mut self, left: &mut u8) -> Result<Box<CheckpointPage>, Error> {
-        let Message::Checkpoints(CheckpointMessage::CheckpointRows { page, last }) =
-            self.answered().await?
+    async fn next_checkpoint_page(
+        &mut self,
+        left: &mut u8,
+    ) -> Result<Option<Box<CheckpointPage>>, Error> {
+        let mut message = self.answered().await?;
+        let source = match message {
+            Message::Checkpoints(CheckpointMessage::CheckpointPaused) => {
+                *left = 0;
+                return Ok(None);
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOrigin { signed }) => {
+                message = self.answered().await?;
+                Some(signed)
+            }
+            _ => None,
+        };
+        let Message::Checkpoints(CheckpointMessage::CheckpointRows { mut page, last }) = message
         else {
             return Err(denied("link interrupted the checkpoint window"));
         };
+        if let Some(source) = source {
+            if page.origin == page.checkpoint
+                || source.id()? != page.origin
+                || !self.page_origins.received.insert(page.origin)
+            {
+                return Err(denied("unexpected checkpoint origin"));
+            }
+            page.source = Some(source.into());
+        } else if page.origin != page.checkpoint
+            && !self.page_origins.received.contains(&page.origin)
+        {
+            return Err(denied("checkpoint origin missing before page"));
+        }
         *left = match (last, *left) {
             (true, _) => 0,
             (false, remaining) if remaining > 1 => remaining - 1,
             _ => return Err(denied("link exceeded the checkpoint window")),
         };
-        Ok(page)
+        Ok(Some(page))
     }
     async fn skip_requested_pages(&mut self, mut left: u8) -> Result<(), Error> {
         while left > 0 {
@@ -860,7 +922,7 @@ impl NativeSession {
         if self.budget_low(quota) {
             return 0;
         }
-        ((self.remaining.saturating_sub(64 * 1024) / (quota + 8192)).min(4)) as u8
+        ((self.remaining.saturating_sub(64 * 1024) / (quota + WINDOW_OVERHEAD)).min(4)) as u8
     }
     #[cfg(test)]
     pub(crate) async fn serve_counting_pages<A: RowApplication>(
@@ -878,6 +940,18 @@ impl NativeSession {
             }
         }
         pages
+    }
+    #[cfg(test)]
+    pub(crate) async fn serve_until_origin<A: RowApplication>(
+        mut self,
+        replica: &EncryptedReplica<A>,
+    ) {
+        self.page_origins.stop_after_origin = true;
+        while self.sent_counts.checkpoint_origins == 0 {
+            self.serve_once(replica).await.unwrap();
+        }
+        assert_eq!(self.sent_counts.checkpoint_pages, 0);
+        self.close().await.unwrap();
     }
     #[cfg(test)]
     pub(crate) async fn serve_pulls<A: RowApplication>(
@@ -1065,12 +1139,15 @@ impl NativeSession {
                 mut after,
                 quota,
                 window,
+                budget,
             } => {
                 if quota > CHECKPOINT_PAGE || !(1..=4).contains(&window) {
                     return Err(denied("native page quota"));
                 }
+                let start = self.remaining;
+                let credit = budget.min(start);
                 for index in 0..window {
-                    let page = replica
+                    let mut page = replica
                         .checkpoint_page(
                             self.peer,
                             &self.credentials,
@@ -1088,6 +1165,31 @@ impl NativeSession {
                                 "checkpoint page refused"
                             );
                         })?;
+                    let source = page
+                        .source
+                        .take()
+                        .filter(|_| !self.page_origins.sent.contains(&page.origin));
+                    let proof_bytes = match source.as_deref() {
+                        Some(source) => source.to_bytes()?.len() + FRAME_OVERHEAD,
+                        None => 0,
+                    };
+                    let left = credit.saturating_sub(start - self.remaining);
+                    if left < quota + proof_bytes + FRAME_OVERHEAD {
+                        self.send(CheckpointMessage::CheckpointPaused).await?;
+                        break;
+                    }
+                    if let Some(source) = source {
+                        self.send(CheckpointMessage::CheckpointOrigin {
+                            signed: Box::new(std::sync::Arc::unwrap_or_clone(source)),
+                        })
+                        .await?;
+                        self.page_origins.sent.insert(page.origin);
+                        #[cfg(test)]
+                        if self.page_origins.stop_after_origin {
+                            self.flush().await?;
+                            break;
+                        }
+                    }
                     after = page.next;
                     let last = after.is_none() || index + 1 == window || self.budget_low(quota);
                     self.send(CheckpointMessage::CheckpointRows {

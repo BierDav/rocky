@@ -881,6 +881,7 @@ impl Handle {
             presented: admission.presented.clone(),
             peer_chain: admission.peer_chain.clone(),
             chains: Default::default(),
+            page_origins: Default::default(),
             signing: frame_binding(&binding),
             binding: admission.binding,
             proved: admission.proved.clone(),

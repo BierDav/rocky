@@ -316,6 +316,7 @@ pub(crate) struct SentCounts {
     pub ranges: usize,
     pub acknowledgments: usize,
     pub checkpoint_requests: usize,
+    pub checkpoint_origins: usize,
     pub checkpoint_pages: usize,
     pub held_frames: usize,
     pub held_token_requests: usize,
@@ -335,6 +336,7 @@ pub struct NativeSession {
     presented: CredentialChain,
     peer_chain: crate::wire::Chain,
     chains: ChainTable,
+    page_origins: checkpoints::PageOrigins,
     signing: Commitment,
     binding: Commitment,
     proved: std::collections::BTreeSet<ResourceScope>,
@@ -452,6 +454,7 @@ impl NativeSession {
             peer: peer.node,
             peer_chain: crate::wire::Chain::new(peer.credentials.clone())?,
             chains: Default::default(),
+            page_origins: Default::default(),
             credentials: peer.credentials,
             presented: hello.credentials.clone(),
             signing: frame_binding(&binding),
@@ -529,6 +532,9 @@ impl NativeSession {
                     channel.disconnect();
                 }
                 self.sent_counts.checkpoint_requests += 1
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOrigin { .. }) => {
+                self.sent_counts.checkpoint_origins += 1
             }
             Message::Checkpoints(CheckpointMessage::CheckpointRows { .. }) => {
                 self.sent_counts.checkpoint_pages += 1

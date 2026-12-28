@@ -459,17 +459,52 @@ impl Node {
     }
 
     pub(super) async fn finalize_seals(&self) {
-        if self.replica.followed_bookmark().await.is_none() {
+        if self.finalize_next_seals().await {
+            self.finalize_later_seals_in_background();
+        }
+    }
+
+    fn finalize_later_seals_in_background(&self) {
+        let Some(node) = self.owner.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let a_task_has_yet_to_start = self.seals_left.swap(true, Ordering::SeqCst);
+        if a_task_has_yet_to_start {
             return;
         }
+        let closing = self.closing.subscribe();
+        self.background.spawn(
+            "finalize_seals",
+            self.signed(async move {
+                let _one_task_at_a_time = node.finalizing.lock().await;
+                node.seals_left.store(false, Ordering::SeqCst);
+                loop {
+                    let closed = *closing.borrow();
+                    if closed || !node.finalize_next_seals().await {
+                        break;
+                    }
+                    rocky_platform::task::yield_now().await;
+                }
+            }),
+        );
+    }
+
+    async fn finalize_next_seals(&self) -> bool {
+        if self.replica.followed_bookmark().await.is_none() {
+            return false;
+        }
         match self.replica.finalize_arrived(self.domain().scope).await {
-            Ok(0) => {}
-            Ok(_) => self.observations.touch(),
+            Ok(0) => false,
+            Ok(_) => {
+                self.observations.touch();
+                true
+            }
             Err(error) => {
                 self.activity
                     .record(crate::activity::ActivityKind::FinalizationFailed {
                         error: (error.to_string()).to_owned(),
                     });
+                false
             }
         }
     }

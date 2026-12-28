@@ -3382,3 +3382,65 @@ async fn forward_after_intake(case: Forward) -> Result<(), Failure> {
         Ok(())
     })).await
 }
+
+#[tokio::test(start_paused = true)]
+async fn stopping_a_row_stream_discards_queued_pages_until_the_peer_is_enabled_again()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for remove in [false, true] {
+                let root = tempfile::tempdir()?;
+                let hub = Arc::new(Hub::default());
+                let source = enrolled(&root.path().join("source"), &hub, "source", None).await?;
+                let reader = enrolled(
+                    &root.path().join("reader"),
+                    &hub,
+                    "reader",
+                    Some((&source, crate::Access::Full)),
+                )
+                .await?;
+                let peer = Settings::node_key(&source.vault)?.public_key();
+                let service = reader.current().ok_or("receiver")?;
+                reader.sync(&*service.transport).await?;
+                for index in 1..=99 {
+                    add(&source, index).await?;
+                }
+                let (first, resume_first) = reader.replica.gate_next_receive().await;
+                let stop = async {
+                    first.await?;
+                    let (second, resume_second) = reader.replica.gate_next_receive().await;
+                    resume_first.send(()).map_err(|_| "first page abandoned")?;
+                    second.await?;
+                    assert_eq!(rows(&reader).await?.len(), 32);
+                    let dials = hub.dials_to("source");
+                    if remove {
+                        reader.remove_peer(peer).await?;
+                        service.live.wait_empty().await;
+                    } else {
+                        reader.set_sync(crate::SyncMode::Off).await?;
+                    }
+                    assert!(!service.live.registered(peer));
+                    let _ = resume_second.send(());
+                    Ok::<_, Failure>(dials)
+                };
+                let (interrupted, stopped) = tokio::join!(reader.sync(&*service.transport), stop);
+                assert_eq!(hub.dials_to("source"), stopped?, "{interrupted:?}");
+                assert!(
+                    (32..=64).contains(&rows(&reader).await?.len()),
+                    "queued pages applied after cancellation"
+                );
+                if remove {
+                    targets(&reader, std::slice::from_ref(&source)).await?;
+                } else {
+                    reader.set_sync(crate::SyncMode::Manual).await?;
+                }
+                reader.sync(&*service.transport).await?;
+                assert_eq!(rows(&reader).await?, rows(&source).await?);
+                assert!(reader.replica.blockers().await?.is_empty());
+                reader.detach().await;
+                source.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

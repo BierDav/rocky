@@ -59,7 +59,7 @@ impl ScopeFrontier {
     pub fn log(&self, author: PublicKey) -> Option<&FrontierLog> {
         self.logs.iter().find(|log| log.author == author)
     }
-    fn held(&self, author: PublicKey) -> u64 {
+    pub(crate) fn held(&self, author: PublicKey) -> u64 {
         self.logs
             .binary_search_by_key(&author, |log| log.author)
             .map_or(0, |at| self.logs[at].held)

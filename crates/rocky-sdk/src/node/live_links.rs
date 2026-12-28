@@ -921,7 +921,7 @@ impl Node {
         let admitted = match opened {
             Err(rocky_secure::Error::Application(cause)) if cause.is::<link::HistoryAdvanced>() => {
                 self.absorb_revocations(None).await?;
-                drop(active);
+                drop((active, undecided));
                 if authority.has_changed()? {
                     return Err(Box::new(sync::Learned));
                 }

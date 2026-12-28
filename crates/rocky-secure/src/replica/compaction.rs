@@ -347,14 +347,20 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         required: Commitment,
     ) -> Result<bool, Error> {
-        let path = self.path_ids(domain)?;
-        let Some(last) = self.finalized(domain).await?.last().map(|row| row.seal) else {
+        let Some(required) = self.path_index(domain, required)? else {
             return Ok(false);
         };
-        let Some(at) = path.iter().position(|seal| *seal == last) else {
+        let latest = self.finalized_row(
+            "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+            vec![SqlValue::Blob(encode(&domain)?)],
+        ).await?;
+        let Some((_, last)) = latest else {
             return Ok(false);
         };
-        Ok(path[..=at].contains(&required) && self.compaction_lost(domain).await?.is_none())
+        Ok(self
+            .path_index(domain, last)?
+            .is_some_and(|at| required <= at)
+            && self.compaction_lost(domain).await?.is_none())
     }
 
     pub(super) async fn finalized_depth(

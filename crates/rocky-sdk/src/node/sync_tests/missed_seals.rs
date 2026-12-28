@@ -727,6 +727,7 @@ async fn an_open_link_reenters_admission_to_finish_a_long_tip_history() -> Resul
             let device = &away.device;
             let host = &away.host;
             let (peer, contact) = contact_of(device, host).await?;
+            let automatic_passes = (device.syncing.lock().await, host.syncing.lock().await);
             for node in [device, host] {
                 node.automatic.store(true, Ordering::SeqCst);
                 let service = node.current().ok_or("service")?;
@@ -759,6 +760,7 @@ async fn an_open_link_reenters_admission_to_finish_a_long_tip_history() -> Resul
                     Some(host.replica.followed_tip().await)
                 );
             }
+            drop(automatic_passes);
             away.detach().await;
             Ok(())
         })

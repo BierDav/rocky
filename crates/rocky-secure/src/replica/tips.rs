@@ -333,6 +333,34 @@ struct WritableContext {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn keep_listed_tips(
+        &mut self,
+        ids: Vec<Commitment>,
+    ) -> Result<GraphSnapshot, Error> {
+        let table = "secure_tip_statements";
+        let table = self
+            .conn
+            .names()
+            .physical(table)
+            .unwrap_or(table)
+            .to_owned();
+        let writes = self
+            .conn
+            .connection()
+            .watch_writes([(table.clone(), true)])?;
+        let version = writes.table_count(&table);
+        let snapshot = GraphSnapshot {
+            digest: ids_digest(&ids)?,
+            ids: ids.into(),
+        };
+        self.listed_tips = Some(ListedTips {
+            snapshot: snapshot.clone(),
+            writes,
+            table,
+            version,
+        });
+        Ok(snapshot)
+    }
     pub(crate) fn graph_token(&self, domain: Scope) -> Result<Commitment, Error> {
         let mut cache = self
             .graph_cache
@@ -1880,6 +1908,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.settle().await?;
         Ok(new.len())
     }
+    pub async fn has_listed_statements(&self) -> Result<bool, Error> {
+        let inner = self.inner.lock(Class::Background).await;
+        let inner = flush_guard(inner, &self.inner).await?;
+        if inner.private_schema().await? {
+            return Err(denied("schema publication is private"));
+        }
+        let mut current = inner.conn.query("SELECT 1 FROM secure_tip_statements INDEXED BY secure_listed_tips WHERE staged=0 LIMIT 1",()).await?;
+        Ok(current.next().await?.is_some())
+    }
     pub async fn tip_statements(
         &self,
         after: Option<Commitment>,
@@ -1914,18 +1951,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             return Ok(cached.snapshot.clone());
         }
-        let table = "secure_tip_statements";
-        let table = inner
-            .conn
-            .names()
-            .physical(table)
-            .unwrap_or(table)
-            .to_owned();
-        let writes = inner
-            .conn
-            .connection()
-            .watch_writes([(table.clone(), true)])?;
-        let version = writes.table_count(&table);
         let records = collect_rows(
             inner
                 .conn
@@ -1945,17 +1970,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 _ => Err(Error::Corrupt("tip statement id".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let snapshot = GraphSnapshot {
-            digest: ids_digest(&ids)?,
-            ids: ids.into(),
-        };
-        inner.listed_tips = Some(ListedTips {
-            snapshot: snapshot.clone(),
-            writes,
-            table,
-            version,
-        });
-        Ok(snapshot)
+        inner.keep_listed_tips(ids)
     }
     pub(crate) async fn listed_tip_statements(
         &self,

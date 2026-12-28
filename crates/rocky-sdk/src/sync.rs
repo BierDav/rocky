@@ -627,7 +627,7 @@ async fn rows(
     let awaiting = awaiting_listed_checkpoint(replica, scopes).await?;
     let admission = upstream.just_admitted.as_ref();
     if admission.is_none_or(|admission| admission.held_changes)
-        && !replica.tip_statements(None, 1).await?.is_empty()
+        && replica.has_listed_statements().await?
     {
         let ordered: Vec<_> = replica
             .dependency_graph(scopes.to_vec(), |scope| *scope)

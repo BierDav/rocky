@@ -1226,6 +1226,16 @@ async fn unchanged_comparisons_do_not_visit_old_statement_ids() {
         previous = count;
     }
     assert_eq!(visits, [(0, 0); 3]);
+    a.close().await;
+    b.close().await;
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    LISTED_IDS.set(0);
+    TOKEN_IDS.set(0);
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert_eq!(left.unwrap().statements_sent, 0);
+    assert_eq!(right.unwrap().statements_sent, 0);
+    assert_eq!((LISTED_IDS.get(), TOKEN_IDS.get()), (0, 0));
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

@@ -122,7 +122,7 @@ impl Admitted {
         &self,
         replica: &EncryptedReplica<A>,
     ) -> Result<bool, Error> {
-        if replica.tip_statements(None, 1).await?.is_empty() {
+        if !replica.has_listed_statements().await? {
             return Ok(false);
         }
         if self.held.len() > SIGNAL_SCOPES || !self.session.follows_same_tip(replica).await {

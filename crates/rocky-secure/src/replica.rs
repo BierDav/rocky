@@ -1558,6 +1558,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         })?;
         inner.load_schemas().await?;
         inner.load_opening_tips(&mut opening).await?;
+        opening.seed_comparison(&mut inner).await?;
         drop(opening);
         if !inner.schema_switching().await?
             && let Err(replay::BrokenReference(violation)) = inner.finish_or_discard_plan().await?

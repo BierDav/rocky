@@ -190,9 +190,122 @@ async fn sync_roots_recount_after_a_user_savepoint_and_a_failed_bundle_commit() 
     assert_ne!(checked_root(&replica, scope).await, empty);
 }
 
+async fn limit_root_queue(replica: &Replica, limit: usize) {
+    use crate::replica::sync_roots::recount_instead_of_queueing;
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    inner
+        .conn
+        .execute("DROP TRIGGER temp.secure_sync_overflow", ())
+        .await
+        .unwrap();
+    inner
+        .conn
+        .execute(recount_instead_of_queueing(limit), ())
+        .await
+        .unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn root_queue_overflow_rolls_back_to_the_exact_savepoint_prefix() {
+    use crate::replica::sync_roots::{CHANGES, RECOUNTED};
+    use crate::storage::rows;
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "savepoint", &PrivateKey::new()).await;
+    let scope = lineage.scope("items");
+    super::compaction::insert(&replica, "kept", "row").await;
+    let original = checked_root(&replica, scope).await;
+    limit_root_queue(&replica, 3).await;
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let conn = &inner.conn;
+    let queued = "SELECT rowid,* FROM secure_sync_changes ORDER BY rowid";
+    let markers = "SELECT scope FROM secure_sync_recounts";
+    conn.execute("SAVEPOINT outer_write", ()).await.unwrap();
+    conn.execute("UPDATE secure_operations SET status='pending'", ())
+        .await
+        .unwrap();
+    let prefix = rows(conn, queued).await.unwrap();
+    assert_eq!(prefix.len(), 2);
+    assert!(rows(conn, markers).await.unwrap().is_empty());
+    conn.execute("SAVEPOINT overflow", ()).await.unwrap();
+    conn.execute("UPDATE secure_operations SET status='applied'", ())
+        .await
+        .unwrap();
+    assert!(rows(conn, queued).await.unwrap().is_empty());
+    assert_eq!(
+        rows(conn, markers).await.unwrap(),
+        vec![vec![SqlValue::Blob(crate::encode(&scope).unwrap())]]
+    );
+    conn.execute("ROLLBACK TO overflow", ()).await.unwrap();
+    conn.execute("RELEASE overflow", ()).await.unwrap();
+    assert_eq!(
+        rows(conn, queued).await.unwrap(),
+        prefix,
+        "rollback must restore the deleted queue prefix"
+    );
+    assert!(
+        rows(conn, markers).await.unwrap().is_empty(),
+        "rollback must remove the recount marker"
+    );
+    CHANGES.set(0);
+    RECOUNTED.set(0);
+    inner.finish_sync_roots().await.unwrap();
+    assert_eq!((CHANGES.get(), RECOUNTED.get()), (2, 0));
+    assert_ne!(inner.checked_sync_root(Some(scope)).await, original);
+    conn.execute("ROLLBACK TO outer_write", ()).await.unwrap();
+    conn.execute("RELEASE outer_write", ()).await.unwrap();
+    assert!(rows(conn, queued).await.unwrap().is_empty());
+    assert!(rows(conn, markers).await.unwrap().is_empty());
+    assert_eq!(inner.checked_sync_root(Some(scope)).await, original);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn root_queue_overflow_rolls_back_with_a_failed_sql_commit() {
+    use super::compaction::scalar;
+    use crate::replica::sync_roots::{CHANGES, RECOUNTED};
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "failed-overflow", &PrivateKey::new()).await;
+    let scope = lineage.scope("items");
+    super::compaction::insert(&replica, "kept", "row").await;
+    let original = checked_root(&replica, scope).await;
+    limit_root_queue(&replica, 1).await;
+    let sql = session(&replica).await;
+    replica.fail_next_sql_commit().await;
+    let ids = begin_two(&sql).await;
+    CHANGES.set(0);
+    RECOUNTED.set(0);
+    assert!(matches!(
+        sql.commit([35; 32]).await,
+        Err(Error::InjectedFailure)
+    ));
+    assert!(
+        RECOUNTED.get() >= 2,
+        "the failed commit must have recounted both frames"
+    );
+    assert_eq!(CHANGES.get(), 0);
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_sync_recounts").await,
+        0,
+        "failed commit left a recount marker"
+    );
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_sync_changes").await,
+        0
+    );
+    assert_eq!(
+        checked_root(&replica, scope).await,
+        original,
+        "failed commit kept the recounted root"
+    );
+    assert_eq!(begin_two(&sql).await, ids);
+    sql.commit([35; 32]).await.unwrap();
+    assert_ne!(checked_root(&replica, scope).await, original);
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_reset_replay_recounts_a_scope_instead_of_queueing_every_change() {
-    use crate::replica::sync_roots::{RECOUNTED, recount_instead_of_queueing};
+    use crate::replica::sync_roots::RECOUNTED;
     const LIMIT: usize = 64;
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
@@ -203,14 +316,13 @@ async fn a_reset_replay_recounts_a_scope_instead_of_queueing_every_change() {
         super::compaction::insert(&replica, &format!("key{index}"), "row").await;
     }
     let before = checked_root(&replica, scope).await;
+    limit_root_queue(&replica, LIMIT).await;
     {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         for sql in [
-            "DROP TRIGGER temp.secure_sync_overflow".to_owned(),
-            recount_instead_of_queueing(LIMIT),
-            "CREATE TEMP TABLE root_peak(rows INTEGER)".to_owned(),
-            "INSERT INTO root_peak VALUES(0)".to_owned(),
-            "CREATE TEMP TRIGGER observe_root_queue BEFORE INSERT ON secure_sync_changes BEGIN UPDATE root_peak SET rows=max(rows,1+(SELECT count(*) FROM secure_sync_changes)); END".to_owned(),
+            "CREATE TEMP TABLE root_peak(rows INTEGER)",
+            "INSERT INTO root_peak VALUES(0)",
+            "CREATE TEMP TRIGGER observe_root_queue BEFORE INSERT ON secure_sync_changes BEGIN UPDATE root_peak SET rows=max(rows,1+(SELECT count(*) FROM secure_sync_changes)); END",
         ] {
             inner.conn.execute(sql, ()).await.unwrap();
         }

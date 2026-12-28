@@ -108,8 +108,16 @@ impl PublicationTraffic {
 }
 
 async fn pair(root: &std::path::Path, hub: &Arc<Hub>) -> Result<(Arc<Node>, Arc<Node>), Failure> {
+    pair_with_access(root, hub, crate::Access::Read).await
+}
+
+async fn pair_with_access(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    access: crate::Access,
+) -> Result<(Arc<Node>, Arc<Node>), Failure> {
     let a = enrolled(&root.join("a"), hub, "a", None).await?;
-    let b = enrolled(&root.join("b"), hub, "b", Some((&a, crate::Access::Read))).await?;
+    let b = enrolled(&root.join("b"), hub, "b", Some((&a, access))).await?;
     targets(&a, std::slice::from_ref(&b)).await?;
     targets(&b, std::slice::from_ref(&a)).await?;
     start(&a, true).await?;
@@ -3475,24 +3483,55 @@ async fn unchanged_publication_signal_visits_no_linked_scopes() -> Result<(), Fa
         .await
 }
 
-async fn until_a_repeated_signal_reads_nothing(
-    node: &Node,
-    peer: PublicKey,
-) -> Result<(), Failure> {
+async fn prime_publication(node: &Node, peer: PublicKey) -> Result<u64, Failure> {
     use crate::node::live_links::SIGNAL_READS;
     let service = node.current().ok_or("service")?;
-    loop {
+    for _ in 0..32 {
         settled(node).await;
-        until(|| service.live.id(peer).is_some() && !service.live.publishing_or_receiving()).await;
+        until(|| service.live.contains(peer) && !service.live.publishing_or_receiving()).await;
         let id = service.live.id(peer).ok_or("link")?;
         node.signal_link(&service, peer, id).await?;
         SIGNAL_READS.set(0);
         node.signal_link(&service, peer, id).await?;
-        if SIGNAL_READS.get() == 0 && service.live.id(peer) == Some(id) {
-            return Ok(());
+        if SIGNAL_READS.get() == 0 && service.live.examined_publication(peer, id).is_some() {
+            return Ok(id);
         }
         tokio::task::yield_now().await;
     }
+    Err("repeated signals never reused the examined publication".into())
+}
+
+async fn check_receipt_invalidation(
+    a: &Node,
+    b: &Node,
+    peer: PublicKey,
+    id: u64,
+    handle: u8,
+) -> Result<(), Failure> {
+    use crate::node::live_links::{ScopeReadGate, ScopeReadSite};
+    let service = a.current().ok_or("service")?;
+    let live = &service.live;
+    let scope = b.app_scopes()[0];
+    let publish = live.publishing.lock().await;
+    let gate = ScopeReadGate::arm(live, ScopeReadSite::Receipt, scope);
+    add(b, handle).await?;
+    gate.entered.acquire().await?.forget();
+    let (generation, _, before) = live.linked_scope(peer, scope).ok_or("link")?;
+    assert!(live.examined_publication(peer, id).is_some());
+    let received = a.replica.frontier(scope).await?;
+    assert_ne!(before, received);
+    gate.resume.add_permits(1);
+    until(|| !live.receiving_push()).await;
+    assert_eq!(live.id(peer), Some(id));
+    let (after, _, cursor) = live.linked_scope(peer, scope).ok_or("link")?;
+    assert_ne!(after, generation);
+    assert_eq!(cursor, received);
+    assert!(
+        live.examined_publication(peer, id).is_none(),
+        "the receipt must invalidate the examined publication before another write"
+    );
+    drop(publish);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3509,7 +3548,8 @@ async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(),
         .run_until(frozen(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let (a, b) = pair(root.path(), &hub).await?;
+            let (a, b) = pair_with_access(root.path(), &hub, crate::Access::Full).await?;
+            let service = a.current().ok_or("service")?;
             let removed = enrolled(
                 &root.path().join("c"),
                 &hub,
@@ -3528,12 +3568,15 @@ async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(),
                 BetweenSignals::Seal,
                 BetweenSignals::RemovalWithNewKeys,
             ] {
-                until_a_repeated_signal_reads_nothing(&a, peer).await?;
+                let id = prime_publication(&a, peer).await?;
+                let (view, examined) = service
+                    .live
+                    .examined_publication(peer, id)
+                    .ok_or("unprimed link")?;
                 match event {
                     BetweenSignals::Receipt => {
                         handle += 1;
-                        add(&a, handle).await?;
-                        until_rows(&b, handle).await?;
+                        check_receipt_invalidation(&a, &b, peer, id, handle).await?;
                     }
                     BetweenSignals::Seal => a.seal_followed(a.domain().scope).await?,
                     BetweenSignals::RemovalWithNewKeys => {
@@ -3541,13 +3584,21 @@ async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(),
                             .await?;
                     }
                 }
+                if !matches!(event, BetweenSignals::Receipt) && service.live.id(peer) == Some(id) {
+                    assert!(
+                        view.read(&a.replica)
+                            .await
+                            .is_none_or(|now| !examined.same_inputs(now)),
+                        "{event:?} must change the publication inputs or replace the link"
+                    );
+                }
                 SIGNAL_READS.set(0);
                 handle += 1;
                 add(&a, handle).await?;
                 until_rows(&b, handle).await?;
                 assert!(SIGNAL_READS.get() > 0, "{event:?}");
             }
-            until_a_repeated_signal_reads_nothing(&a, peer).await?;
+            prime_publication(&a, peer).await?;
             a.detach().await;
             b.detach().await;
             Ok(())

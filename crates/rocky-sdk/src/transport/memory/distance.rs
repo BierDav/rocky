@@ -56,17 +56,18 @@ impl Path {
         std::mem::take(&mut self.queue.lock().unwrap().traffic)
     }
 
-    fn depart(&self, from: usize, bytes: usize) -> (Instant, usize) {
+    fn next_hop(&self, from: usize) -> usize {
+        self.queue.lock().unwrap().traffic.delivered[from] + 1
+    }
+
+    fn depart(&self, from: usize, bytes: usize) -> Instant {
         let mut queue = self.queue.lock().unwrap();
         let serialization = self.bits_per_second.map_or(Duration::ZERO, |rate| {
             Duration::from_nanos((bytes as u64 * 8_000_000_000).div_ceil(rate))
         });
         queue.free[from] = queue.free[from].max(Instant::now()) + serialization;
         queue.traffic.bytes[from] += bytes;
-        (
-            queue.free[from] + self.one_way,
-            queue.traffic.delivered[from] + 1,
-        )
+        queue.free[from] + self.one_way
     }
 
     fn arrive(&self, at: usize, hops: usize) {
@@ -108,6 +109,7 @@ impl Path {
             let mut chunk = vec![0; CHUNK];
             loop {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
+                let hops = self.next_hop(direction);
                 let Ok(carried) = room.clone().acquire_many_owned(read as u32).await else {
                     return;
                 };
@@ -119,7 +121,7 @@ impl Path {
                     }
                 }
                 let bytes = chunk[..read].to_vec();
-                let (arrives, hops) = self.depart(direction, read);
+                let arrives = self.depart(direction, read);
                 if depart.send((arrives, hops, bytes, carried)).is_err() || read == 0 {
                     return;
                 }

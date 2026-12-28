@@ -24,7 +24,11 @@ async fn owned(
     Ok((node(root, settings, vault, transport).await?, key))
 }
 
-async fn promote(owner: &Node, key: &Arc<crate::RootKey>, member: &Node) -> Result<(), Failure> {
+pub(super) async fn promote(
+    owner: &Node,
+    key: &Arc<crate::RootKey>,
+    member: &Node,
+) -> Result<(), Failure> {
     let person = member.me().await?.person;
     let signer: Arc<dyn crate::IdentityProvider> = key.clone();
     owner
@@ -39,7 +43,7 @@ async fn promote(owner: &Node, key: &Arc<crate::RootKey>, member: &Node) -> Resu
     Ok(())
 }
 
-async fn contact_of(node: &Node, peer: &Node) -> Result<(PublicKey, Contact), Failure> {
+pub(super) async fn contact_of(node: &Node, peer: &Node) -> Result<(PublicKey, Contact), Failure> {
     let key = PrivateKey::from_bytes(&peer.vault.get("node")?).public_key();
     let contact = node
         .settings
@@ -53,13 +57,13 @@ async fn contact_of(node: &Node, peer: &Node) -> Result<(PublicKey, Contact), Fa
     Ok((key, contact))
 }
 
-async fn exchange(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
+pub(super) async fn exchange(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
     let transport = node.current().ok_or("service")?.transport.clone();
     node.reconcile(&*transport, peer.0, peer.1, false).await?;
     Ok(())
 }
 
-async fn joined(node: &Node, owner: &Node) -> Result<(), Failure> {
+pub(super) async fn joined(node: &Node, owner: &Node) -> Result<(), Failure> {
     node.replica
         .receive_tip_statements(&owner.replica.tip_statements(None, 32).await?)
         .await?;
@@ -69,7 +73,7 @@ async fn joined(node: &Node, owner: &Node) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn count(node: &Node, table: &str) -> Result<Vec<Vec<SqlValue>>, Failure> {
+pub(super) async fn count(node: &Node, table: &str) -> Result<Vec<Vec<SqlValue>>, Failure> {
     read_rows(node, &format!("SELECT count(*) FROM {table}")).await
 }
 

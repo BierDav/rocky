@@ -184,7 +184,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(None);
         };
         let signed = &snapshot.signed;
-        if !lease.paging || lease.last_request.elapsed() >= EXPORT_IDLE || signed.signer() == peer {
+        if !lease.paging || lease.last_request.elapsed() >= EXPORT_IDLE {
             return Ok(None);
         }
         let at = signed.statement.seal;

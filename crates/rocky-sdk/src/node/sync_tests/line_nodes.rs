@@ -614,29 +614,30 @@ async fn sync_with(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failu
     Ok(())
 }
 
-struct LostSealRace {
+pub(super) struct LostSealRace {
     _root: tempfile::TempDir,
-    hub: Arc<Hub>,
+    pub(super) hub: Arc<Hub>,
+    pub(super) root_key: Arc<crate::RootKey>,
     schema: Schema,
     identity: Arc<dyn rocky_credentials::IdentityProvider>,
-    loser: Arc<Node>,
-    winner: Arc<Node>,
+    pub(super) loser: Arc<Node>,
+    pub(super) winner: Arc<Node>,
     loser_dir: std::path::PathBuf,
     loser_secrets: Arc<dyn crate::SecretStore>,
     loser_name: &'static str,
     winner_dir: std::path::PathBuf,
     winner_secrets: Arc<dyn crate::SecretStore>,
-    winner_name: &'static str,
+    pub(super) winner_name: &'static str,
     winner_peer: PublicKey,
     winner_target: Contact,
     line_root: String,
 }
 
-async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
+pub(super) async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
     let root = tempfile::tempdir()?;
     let hub = Arc::new(Hub::default());
     let schema = Schema::parse(SCHEMA)?;
-    let root_key = rocky_credentials::RootKey::generate();
+    let root_key = Arc::new(crate::RootKey::generate());
     let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(root_key.identity());
 
     let dir_a = root.path().join("owner-a");
@@ -648,7 +649,7 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
         &secrets_a,
         crate::enrollment::DEFAULT_TTL,
         identity.clone(),
-        &root_key,
+        &*root_key,
     )?;
     settings_a.save(&dir_a.join("rocky.sqlite")).await?;
     let vault_a = settings_a.vault(&secrets_a);
@@ -796,6 +797,7 @@ async fn lose_a_seal_race() -> Result<LostSealRace, Failure> {
     Ok(LostSealRace {
         _root: root,
         hub,
+        root_key,
         schema,
         identity,
         loser,

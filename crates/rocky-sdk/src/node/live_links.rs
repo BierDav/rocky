@@ -58,6 +58,11 @@ impl DialTarget<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SIGNAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Entry {
     opened_at: u64,
     id: u64,
@@ -1307,7 +1312,12 @@ impl Node {
         #[cfg(test)]
         service.live.control_hints.fetch_add(1, Ordering::SeqCst);
     }
-    async fn signal_link(&self, service: &Link, peer: PublicKey, id: u64) -> Result<(), Failure> {
+    pub(super) async fn signal_link(
+        &self,
+        service: &Link,
+        peer: PublicKey,
+        id: u64,
+    ) -> Result<(), Failure> {
         #[cfg(test)]
         drop(service.live.publishing.lock().await);
         let Some((cursor_generation, handle, old, cursors)) = service
@@ -1334,6 +1344,8 @@ impl Node {
         let mut control = false;
         let mut changed = Vec::new();
         for scope in cursors.keys() {
+            #[cfg(test)]
+            SIGNAL_READS.update(|count| count + 1);
             let token = ScopeToken::read(self, *scope).await?;
             if old.get(scope) != Some(&token) {
                 changed.push(*scope);

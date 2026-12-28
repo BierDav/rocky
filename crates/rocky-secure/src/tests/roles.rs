@@ -1138,3 +1138,82 @@ async fn paced_stream(upload: bool) {
         all_rows(&source.replica, scope).await
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn row_stream_compaction_between_windows_keeps_the_session() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    for index in 0..16 {
+        insert(&f, &source, scope, index..index + 1, 1).await;
+        seal_main(&source.replica, &f.publisher, scope.domain).await;
+    }
+    insert(&f, &source, scope, 16..400, 1).await;
+    let frames = crate::tests::stored_frames(
+        &source.replica,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    assert!(frames.iter().all(|frame| frame.weight() * 2 > quota));
+    let mut gate = reader.replica.gate_next_receive().await;
+    let compact = async {
+        let mut earlier = None;
+        for keep in (0..16).rev() {
+            for index in 1..=24 {
+                let (arrived, release) = gate;
+                arrived.await.unwrap();
+                gate = reader.replica.gate_next_receive().await;
+                if index == 24 {
+                    let report = source.replica.compact(scope.domain, keep).await.unwrap();
+                    assert_ne!(report.compacted, earlier, "keep={keep} {report:?}");
+                    earlier = report.compacted;
+                }
+                release.send(()).unwrap();
+            }
+        }
+        drop(gate.1);
+    };
+    let transfer = async {
+        let mut frames = 0;
+        for attempts in 1..=16 {
+            let (mut client, server) = connect(&reader, &source).await;
+            let report = client.trade(&reader.replica, scope, quota).await.unwrap();
+            drop(client);
+            server.await.unwrap();
+            frames += report.frames;
+            if !report.exhausted {
+                return (attempts, frames);
+            }
+        }
+        (16, frames)
+    };
+    let mut compact = Box::pin(compact);
+    let mut transfer = Box::pin(transfer);
+    let result = tokio::select! {
+        () = &mut compact => transfer.await,
+        result = &mut transfer => result,
+    };
+    assert_eq!(result, (1, 400));
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+}

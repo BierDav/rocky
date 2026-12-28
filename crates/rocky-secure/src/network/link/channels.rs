@@ -1843,6 +1843,38 @@ pub(crate) mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn cancelling_a_blocked_reconcile_start_sends_no_finish() {
+        let mut channels = channels();
+        fill(&channels);
+        let mut starting = Box::pin(channels.handle.begin_reconcile());
+        assert!(futures_now(&mut starting).is_none());
+        drop(starting);
+        assert_eq!(drain(&mut channels).len(), QUEUE);
+        assert!(channels.handle.state.lock().unwrap().reconciling.is_empty());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn cancelling_a_reconcile_during_flush_sends_only_one_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let mut closing = Box::pin(reconcile.close());
+        assert!(futures_now(&mut closing).is_none());
+        assert_eq!(channels.outgoing.len(), 1);
+        drop(closing);
+        let written = drain(&mut channels);
+        assert_eq!(written.len(), 1);
+        assert!(matches!(
+            written[0].message,
+            Message::Reconcile {
+                generation: 0,
+                started: false
+            }
+        ));
+        assert!(channels.handle.state.lock().unwrap().reconciling.is_empty());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn a_dropped_reconcile_finish_waits_for_the_queue_instead_of_vanishing() {
         let mut channels = channels();
         let reconcile = channels.handle.begin_reconcile().await.unwrap();

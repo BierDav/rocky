@@ -70,8 +70,10 @@ impl Pair {
         assert_eq!(after - before, seals);
         drop(owner);
         self.watch.open(&self.hub).await?;
-        for _ in 0..32 {
+        let mut passes = 0;
+        for _ in 0..seals.max(32) {
             self.watch.sync().await?;
+            passes += 1;
             if self.watch.database()?.status().await?.blockers().is_empty()
                 && self.watch.database()?.compaction().await?.finalized
                     == phone.compaction().await?.finalized
@@ -87,7 +89,7 @@ impl Pair {
             phone.compaction().await?.finalized
         );
         println!(
-            "history seals={after} rows={} statement_bytes={}",
+            "history seals={after} passes={passes} rows={} statement_bytes={}",
             rows(&self.phone).await?.len(),
             phone.history_usage().await?.tip_statements
         );

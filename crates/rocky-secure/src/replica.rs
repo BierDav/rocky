@@ -901,7 +901,6 @@ fn protocol_schema() -> impl Iterator<Item = String> {
     .into_iter()
     .flat_map(|schema| schema.iter().map(|sql| (*sql).to_owned()))
     .chain(positions::triggers())
-    .chain(sync_roots::triggers())
 }
 
 pub async fn check_replica_format(path: &Path) -> Result<(), Error> {
@@ -1445,6 +1444,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     )
                     .await?;
                 inner.create_admission_context().await?;
+            }
+            for statement in sync_roots::capture_schema() {
+                inner.conn.execute(statement, ()).await?;
             }
             if fresh {
                 if inner.manifest != genesis.hash() && bootstrap.is_none() {

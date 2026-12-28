@@ -948,7 +948,7 @@ async fn a_missing_key_epoch_skips_a_held_write_before_and_after_installing_its_
 #[cfg(not(target_family = "wasm"))]
 mod slow_pages {
     use super::*;
-    use crate::network::link::channels::tests::pace_fragments;
+    use crate::network::{NativeSession, link::channels::tests::pace_fragments};
     use std::time::Duration;
 
     const PER_FRAGMENT: Duration = Duration::from_secs(9);
@@ -961,6 +961,84 @@ mod slow_pages {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_upload_outlives_slow_fragments_in_both_receive_windows() {
+        use crate::network::link::testing;
+
+        let apart = UnknownVersion::opened(0).await;
+        let (source, target) = (
+            &apart.devices[LOST_A_VERSION],
+            &apart.devices[NEVER_KNEW_IT],
+        );
+        let sql = session(source).await;
+        for key in ["a", "b"] {
+            for statement in [
+                "INSERT INTO items(key,title) VALUES(?,?)",
+                "INSERT INTO tags(key,label) VALUES(?,?)",
+            ] {
+                identity_insert(
+                    &sql,
+                    statement,
+                    vec![text(key), text(&"x".repeat(113 * 1024))],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let [caller, peer] = BOTH.map(|device| {
+            let key = &apart.keys[device];
+            (
+                &apart.devices[device],
+                key.clone(),
+                apart.lineage.credentials(SHARED, key),
+            )
+        });
+        let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME);
+        let (dialed, accepted) = testing::links(near, far, caller, peer).await;
+        let (near, far) = testing::greeted((dialed.unwrap(), source), (accepted.unwrap(), target))
+            .await
+            .unwrap();
+        let handle = near.channels.handle.clone();
+        let (served, mut incoming) = tokio::sync::mpsc::channel(4);
+        let outbound = rocky_platform::task::spawn(near.drive(tokio::sync::mpsc::channel(1).0));
+        let inbound = rocky_platform::task::spawn(far.drive(served));
+        let mut open = async || {
+            let client = handle.open().await.unwrap();
+            let server = incoming.recv().await.unwrap();
+            (client, server)
+        };
+        let (first, second, third) = (open().await, open().await, open().await);
+        let push = async |(mut client, mut server): (NativeSession, NativeSession), table, slow| {
+            let scope = apart.lineage.scope(table);
+            let lower = target.frontier(scope).await.unwrap();
+            if slow {
+                pace_fragments(&mut client, PER_FRAGMENT);
+            } else {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            tokio::select! {
+                result = client.push_beyond(source, scope, Some(lower), MAX_SECURE_FRAME / 2) => result.unwrap(),
+                result = server.serve(target) => panic!("serving ended: {result:?}"),
+            }
+        };
+        let (items, tags, queued) = tokio::join!(
+            push(first, "items", true),
+            push(second, "tags", true),
+            push(third, "items", false)
+        );
+        assert_eq!((items.frames, tags.frames), (2, 2));
+        assert!(!queued.exhausted && !queued.behind);
+        for table in TABLES {
+            let scope = apart.lineage.scope(table);
+            assert_eq!(
+                source.frontier(scope).await.unwrap(),
+                target.frontier(scope).await.unwrap()
+            );
+        }
+        outbound.abort();
+        inbound.abort();
     }
 
     #[tokio::test(start_paused = true)]

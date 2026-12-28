@@ -1125,7 +1125,7 @@ async fn paced_stream(upload: bool, compact: bool) {
                 assert_ne!(report.compacted, earlier, "keep={keep} {report:?}");
                 earlier = report.compacted;
             }
-            tokio::time::advance(std::time::Duration::from_millis(350)).await;
+            tokio::time::advance(std::time::Duration::from_millis(600)).await;
             release.send(()).unwrap();
         }
     };
@@ -1152,7 +1152,7 @@ async fn paced_stream(upload: bool, compact: bool) {
     if upload {
         assert_eq!(server.sent_counts.ranges, 1 + seals as usize);
     }
-    assert!(started.elapsed() >= std::time::Duration::from_secs(140));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(240));
     assert_eq!(
         all_rows(&reader.replica, scope).await,
         all_rows(&source.replica, scope).await

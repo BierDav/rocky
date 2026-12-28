@@ -129,6 +129,7 @@ impl<A: RowApplication> Inner<A> {
                 .tail = tail;
         }
         transaction!(@without_wal_checkpoint self, |inner| {
+            inner.repair_sync_roots().await?;
             for (id, (scope, audited)) in std::mem::take(&mut audited) {
                 inner.store_audit_mark(scope, id, audited).await?;
             }

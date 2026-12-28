@@ -7,6 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const FRAGMENT: usize = IO_CHUNK;
 const QUEUE: usize = 64;
+const ROW_BACKLOG: usize = 16;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
 pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
 pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
@@ -855,7 +856,7 @@ impl Handle {
             Some(bytes) => Packet::Publication { generation, bytes },
             None => Packet::Open { generation },
         };
-        self.send_frame(key, packet).await?;
+        self.send_frame(key, packet, false).await?;
         Ok(session)
     }
     fn session(
@@ -919,22 +920,25 @@ impl Handle {
         &self,
         (direction, channel): (bool, u16),
         packet: Packet,
+        row_data: bool,
     ) -> Result<(), Error> {
         if self.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
-        timeout(
-            TIMEOUT,
-            self.send.send(Frame {
+        let spare = if row_data { QUEUE - ROW_BACKLOG } else { 0 };
+        let mut room = timeout(TIMEOUT, self.send.reserve_many(spare + 1))
+            .await
+            .map_err(|_| timed_out("link channel write timeout"))?
+            .map_err(|_| ended(LinkEnded::Link))?;
+        room.next()
+            .ok_or_else(|| ended(LinkEnded::Link))?
+            .send(Frame {
                 channel,
                 through: Vec::new(),
                 direction,
                 message: Message::Channel(packet),
-            }),
-        )
-        .await
-        .map_err(|_| timed_out("link channel write timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))
+            });
+        Ok(())
     }
 }
 #[derive(Clone)]
@@ -953,6 +957,7 @@ impl Progress {
                     Packet::Working {
                         generation: self.generation,
                     },
+                    false,
                 )
                 .await?;
         }
@@ -1060,7 +1065,7 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
-    pub async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+    pub async fn send(&mut self, bytes: Vec<u8>, row_data: bool) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Io(super::closed_by_peer()));
         }
@@ -1077,6 +1082,7 @@ impl Io {
                         bytes: bytes.to_vec(),
                         last: index + 1 == count,
                     },
+                    row_data,
                 )
                 .await?;
         }

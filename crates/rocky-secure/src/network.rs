@@ -604,7 +604,14 @@ impl NativeSession {
         let deadline = self.request_deadline(self.request.as_ref());
         let written = rocky_platform::time::timeout_at(deadline, async {
             match &mut self.stream {
-                SessionIo::Channel(channel) => channel.send(frame).await,
+                SessionIo::Channel(channel) => {
+                    let row_data = matches!(
+                        &message,
+                        Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
+                            | Message::Chains(_)
+                    );
+                    channel.send(frame, row_data).await
+                }
                 SessionIo::Native(stream) => write_frame(stream, &frame).await,
             }
         })

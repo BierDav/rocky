@@ -620,3 +620,71 @@ async fn reopening_forgets_rows_a_revoked_node_left_behind() {
     let p = peer.open(&fixture).await;
     assert_eq!(p.lane_alerts().await.unwrap().regressions, []);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_pull_receipt_keeps_an_own_write_learned_by_the_reverse_pull() {
+    write_beside_row_transfer(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_upload_receipt_keeps_an_own_write_learned_by_the_reverse_pull() {
+    write_beside_row_transfer(true).await;
+}
+
+async fn write_beside_row_transfer(upload: bool) {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = f.public;
+    let source = Device::new(&f, PrivateKey::new(), dir.path().join("source.db"));
+    let reader = Device::new(&f, PrivateKey::new(), dir.path().join("reader.db"));
+    let a = source.open(&f).await;
+    let b = reader.open(&f).await;
+    for key in 1..=34 {
+        write(&a, &f, key, "from source").await.unwrap();
+    }
+    if upload {
+        write(&b, &f, 90, "before range").await.unwrap();
+    }
+    let (arrived, resume) = b.gate_next_receive().await;
+    let forward = async {
+        if upload {
+            let (mut client, mut server) =
+                network::link::testing::sessions(source.end(&a), reader.end(&b))
+                    .await
+                    .unwrap();
+            let (served, ()) = tokio::join!(server.serve_to_end(&b), async {
+                let sent = client.push(&a, scope, MAX_SECURE_FRAME / 2).await.unwrap();
+                assert_eq!(sent.frames, 34);
+                client.close().await.unwrap();
+            });
+            served.unwrap();
+        } else {
+            pull((&a, &source), (&b, &reader), scope).await.unwrap();
+        }
+    };
+    let reverse = async {
+        arrived.await.unwrap();
+        let own = write(&b, &f, 91, "during range").await.unwrap();
+        pull((&b, &reader), (&a, &source), scope).await.unwrap();
+        a.acknowledge(
+            reader.key.public_key(),
+            &reader.credentials,
+            own.id().unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acknowledgments(&a, &reader.key).await, 1);
+        assert!(a.lane_alerts().await.unwrap().regressions.is_empty());
+        resume.send(()).unwrap();
+    };
+    tokio::join!(forward, reverse);
+    assert_eq!(a.lane_alerts().await.unwrap(), LaneAlerts::default());
+    assert_eq!(acknowledgments(&a, &reader.key).await, 1);
+    assert_eq!(
+        a.recorded_frontier(reader.key.public_key(), scope)
+            .await
+            .unwrap(),
+        Some(b.frontier(scope).await.unwrap())
+    );
+}

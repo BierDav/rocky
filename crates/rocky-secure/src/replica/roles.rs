@@ -1190,6 +1190,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .frontier(scope)
             .await
     }
+    pub(crate) async fn durable_frontier(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<ScopeFrontier, Error> {
+        let (frontier, commit, flusher) = {
+            let inner = self.inner.lock(Class::Background).await;
+            (
+                inner.frontier(scope).await?,
+                inner.locked_commit(),
+                inner.flusher.clone(),
+            )
+        };
+        flusher.run(commit).await?;
+        Ok(frontier)
+    }
     pub async fn range_page(
         &self,
         peer: PublicKey,

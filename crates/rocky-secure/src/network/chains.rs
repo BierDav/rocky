@@ -22,6 +22,15 @@ impl NativeSession {
         &mut self,
         frames: &mut [EncryptedFrame],
     ) -> Result<(), Error> {
+        for message in self.frame_chains(frames)? {
+            self.send(message).await?;
+        }
+        Ok(())
+    }
+    pub(super) fn frame_chains(
+        &mut self,
+        frames: &mut [EncryptedFrame],
+    ) -> Result<Vec<ChainMessage>, Error> {
         let mut chains = Vec::new();
         for frame in frames {
             frame.chain()?;
@@ -29,9 +38,16 @@ impl NativeSession {
                 chains.push(chain);
             }
         }
-        self.carry_credentials(chains).await
+        self.chain_batches(chains)
     }
     pub(super) async fn carry_credentials(&mut self, chains: Vec<Chain>) -> Result<(), Error> {
+        for message in self.chain_batches(chains)? {
+            self.send(message).await?;
+        }
+        Ok(())
+    }
+    fn chain_batches(&mut self, chains: Vec<Chain>) -> Result<Vec<ChainMessage>, Error> {
+        let mut messages = Vec::new();
         let mut batch = Vec::new();
         let mut bytes = 0;
         for chain in chains {
@@ -44,19 +60,18 @@ impl NativeSession {
             }
             let size = encode(&chain)?.len();
             if !batch.is_empty() && bytes + size > CARRIED_BYTES {
-                self.send(ChainMessage::Carry {
+                messages.push(ChainMessage::Carry {
                     chains: std::mem::take(&mut batch),
-                })
-                .await?;
+                });
                 bytes = 0;
             }
             bytes += size;
             batch.push(chain);
         }
         if !batch.is_empty() {
-            self.send(ChainMessage::Carry { chains: batch }).await?;
+            messages.push(ChainMessage::Carry { chains: batch });
         }
-        Ok(())
+        Ok(messages)
     }
     pub(super) fn learn_chains(&mut self, message: ChainMessage) {
         let ChainMessage::Carry { chains } = message;

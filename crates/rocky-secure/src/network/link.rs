@@ -2,7 +2,7 @@ use super::*;
 use rocky_credentials::PeerId;
 use tokio::io::{ReadHalf, WriteHalf};
 
-pub(crate) const HANDSHAKE_VERSION: u32 = 48;
+pub(crate) const HANDSHAKE_VERSION: u32 = 49;
 pub const CHANNELS: u16 = 6;
 pub(super) mod admission;
 pub use admission::{Admitted, Comparison, Greeting};

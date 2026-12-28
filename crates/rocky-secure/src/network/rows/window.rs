@@ -516,6 +516,39 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn a_granted_upload_still_needs_a_range_within_one_request_lifetime() {
+        let mut pair = transfer(true).await;
+        let parked = async {
+            assert!(matches!(
+                pair.server.reply::<RowMessage>().await.unwrap(),
+                RowMessage::Upload { .. }
+            ));
+            pair.server.send(RowMessage::Queued).await.unwrap();
+            let working = pair.server.working();
+            let grant = async {
+                tokio::time::sleep(REQUEST_LIMIT / 2).await;
+                pair.server.send(RowMessage::Granted).await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = grant => unreachable!(),
+                result = working => panic!("worker ended: {result:?}"),
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let result = tokio::select! {
+            result = pair.client.upload(&pair.source, pair.scope, pair.quota) => result,
+            () = parked => unreachable!(),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("missing range never expired"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn row_upload_reports_work_while_the_first_page_waits_for_storage() {
         let mut pair = transfer(true).await;
         let receive = async {

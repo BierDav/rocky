@@ -221,6 +221,10 @@ fn record(case: &str, rtt: u64, mbps: u64, traffic: Traffic, elapsed: Duration, 
         "open" => (2, 10 * 1024),
         _ => ((6 + gap.div_ceil(16)).min(20), 24 * 1024 + gap * 2048),
     };
+    if (rtt, mbps, gap) == (100, 10, 1_000) {
+        assert!(trips <= 5, "{case} {traffic:?}");
+        assert!(elapsed <= Duration::from_millis(1500), "{case} {elapsed:?}");
+    }
     if (rtt, mbps, gap) == (100, 10, 10_000) {
         assert!(elapsed <= Duration::from_secs(12), "{case} {elapsed:?}");
     }
@@ -272,6 +276,13 @@ async fn measure(
 async fn small_sync_costs_stay_within_trip_and_byte_budgets() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(measure(3, 32, &[0, 10], &[(100, 1)]))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_writes_stay_within_trip_and_link_time_budgets() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(measure(3, 32, &[1_000], &[(100, 10)]))
         .await
 }
 

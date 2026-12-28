@@ -136,3 +136,21 @@ impl Path {
         tokio::join!(departures, arrivals);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn paced_departures_stop_while_the_first_chunk_is_in_flight() {
+    let path = Path::new("source", Duration::from_millis(50), Some(1_000_000));
+    let bytes = vec![1; 16 * CHUNK];
+    let flights = Flights::default();
+    let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true));
+    tokio::pin!(transfer);
+    tokio::select! {
+        biased;
+        () = &mut transfer => panic!("delivered before the first arrival"),
+        () = std::future::ready(()) => {}
+    }
+    let started = path.take().bytes[0];
+    assert!(started > 0 && started <= 5 * CHUNK, "{started}");
+    transfer.await;
+    assert_eq!(started + path.take().bytes[0], bytes.len());
+}

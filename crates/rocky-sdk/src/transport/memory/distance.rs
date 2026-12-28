@@ -5,11 +5,11 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
 };
 
 const CHUNK: usize = 64 * 1024;
-const WAITING_CHUNKS: usize = 4;
+const BYTES_IN_FLIGHT: usize = 4 * CHUNK;
 
 pub(super) type Flights = Arc<Mutex<(bool, usize)>>;
 
@@ -102,11 +102,15 @@ impl Path {
         direction: usize,
         (flights, forward): (&Flights, bool),
     ) {
-        let (depart, mut under_way) = mpsc::channel(WAITING_CHUNKS);
+        let (depart, mut under_way) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(BYTES_IN_FLIGHT));
         let departures = async move {
             let mut chunk = vec![0; CHUNK];
-            while let Ok(place) = depart.reserve().await {
+            loop {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
+                let Ok(carried) = room.clone().acquire_many_owned(read as u32).await else {
+                    return;
+                };
                 if read != 0 {
                     let mut last = flights.lock().unwrap();
                     if last.1 == 0 || last.0 != forward {
@@ -116,14 +120,13 @@ impl Path {
                 }
                 let bytes = chunk[..read].to_vec();
                 let (arrives, hops) = self.depart(direction, read);
-                place.send((arrives, hops, bytes));
-                if read == 0 {
+                if depart.send((arrives, hops, bytes, carried)).is_err() || read == 0 {
                     return;
                 }
             }
         };
         let arrivals = async move {
-            while let Some((arrives, hops, bytes)) = under_way.recv().await {
+            while let Some((arrives, hops, bytes, carried)) = under_way.recv().await {
                 sleep_until(arrives).await;
                 if bytes.is_empty() {
                     let _ = to.shutdown().await;
@@ -133,6 +136,7 @@ impl Path {
                 if to.write_all(&bytes).await.is_err() {
                     return;
                 }
+                drop(carried);
             }
         };
         tokio::join!(departures, arrivals);
@@ -152,7 +156,28 @@ async fn paced_departures_stop_while_the_first_chunk_is_in_flight() {
         () = std::future::ready(()) => {}
     }
     let started = path.take().bytes[0];
-    assert!(started > 0 && started <= 5 * CHUNK, "{started}");
+    assert_eq!(started, BYTES_IN_FLIGHT);
     transfer.await;
     assert_eq!(started + path.take().bytes[0], bytes.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_small_departures_share_one_flight() {
+    const ONE_WAY: Duration = Duration::from_secs(1);
+    let path = Path::new("source", ONE_WAY, None);
+    let (mut near, from) = tokio::io::duplex(CHUNK);
+    let flights = Flights::default();
+    let started = Instant::now();
+    let writes = async {
+        for _ in 0..32 {
+            near.write_all(&[1; 64]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(near);
+    };
+    tokio::join!(
+        writes,
+        path.travel(from, tokio::io::sink(), 0, (&flights, true))
+    );
+    assert_eq!(started.elapsed(), ONE_WAY);
 }

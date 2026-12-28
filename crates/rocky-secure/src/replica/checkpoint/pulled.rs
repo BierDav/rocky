@@ -76,51 +76,34 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub(crate) async fn scheduled_seals(&self) -> Result<Vec<(Scope, Commitment, bool)>, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        let mut wanted = Vec::new();
-        for record in collect_rows(
-            inner
-                .conn
-                .query(
-                    "SELECT domain,seal,automatic FROM secure_wanted_seals ORDER BY active DESC,rowid",
-                    (),
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Blob(domain), SqlValue::Blob(seal), SqlValue::Integer(automatic)] = record.as_slice() else {
-                return Err(Error::Corrupt("wanted seal".into()));
-            };
-            wanted.push((decode::<Scope>(domain)?, row_of(seal)?,*automatic==0));
-        }
-        let mut retired = Vec::new();
-        for (domain, seal, explicit) in &wanted {
-            if inner
-                .graph_for(*domain)
-                .map_or(true, |graph| graph.revoked().contains(seal))
-                || (!*explicit && inner.bookmark_pull_obsolete(*domain, *seal).await?)
-                || inner.held_seal(*domain, *seal).await?.is_some()
-            {
-                retired.push((*domain, *seal));
+        loop {
+            let wanted = inner.wanted_seals().await?;
+            let mut retired = Vec::new();
+            for wish in &wanted {
+                let (domain, seal, explicit) = wish;
+                if inner
+                    .graph_for(*domain)
+                    .map_or(true, |graph| graph.revoked().contains(seal))
+                    || (!*explicit && inner.bookmark_pull_obsolete(*domain, *seal).await?)
+                    || inner.held_seal(*domain, *seal).await?.is_some()
+                {
+                    retired.push(*wish);
+                }
             }
-        }
-        if !retired.is_empty() {
+            if retired.is_empty() {
+                return Ok(wanted);
+            }
             transaction!(inner, |inner| {
-                for (domain, seal) in &retired {
-                    inner
-                        .conn
-                        .execute(
-                            "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=?",
-                            [encode(domain)?, seal.to_vec()],
-                        )
-                        .await?;
+                for (domain, seal, explicit) in &retired {
+                    inner.forget_wanted_seal(*domain, *seal).await?;
+                    if !explicit && !inner.seal_rebootstraps(*domain).await?.is_empty() {
+                        inner.want_followed_seal(*domain, *seal).await?;
+                    }
                 }
                 Ok(())
             })?;
-            drop(flush_guard(inner, &self.inner).await?);
+            inner = flush_guard(inner, &self.inner).await?;
         }
-        wanted.retain(|(domain, seal, _)| !retired.contains(&(*domain, *seal)));
-        Ok(wanted)
     }
     pub async fn seal_pull_scopes(
         &self,
@@ -256,6 +239,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn wanted_seals(&self) -> Result<Vec<(Scope, Commitment, bool)>, Error> {
+        let mut wanted = Vec::new();
+        for record in rows(
+            &self.conn,
+            "SELECT domain,seal,automatic FROM secure_wanted_seals ORDER BY active DESC,rowid",
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(domain),
+                SqlValue::Blob(seal),
+                SqlValue::Integer(automatic),
+            ] = record.as_slice()
+            else {
+                return Err(Error::Corrupt("wanted seal".into()));
+            };
+            wanted.push((decode::<Scope>(domain)?, row_of(seal)?, *automatic == 0));
+        }
+        Ok(wanted)
+    }
     async fn bookmark_pull_obsolete(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
         let withdrawn = !self
             .graph_for(domain)?
@@ -462,26 +465,16 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    pub(in crate::replica) async fn forget_bookmark_seal(
-        &self,
-        domain: Scope,
-        seal: Commitment,
-    ) -> Result<(), Error> {
+    async fn forget_wanted_seal(&self, domain: Scope, seal: Commitment) -> Result<(), Error> {
         self.conn
             .execute(
-                "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=? AND automatic=1",
+                "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=?",
                 [encode(&domain)?, seal.to_vec()],
             )
             .await?;
         Ok(())
     }
-    async fn retire_wanted_seal(&self, domain: Scope, behind: Commitment) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=?",
-                [encode(&domain)?, behind.to_vec()],
-            )
-            .await?;
+    async fn want_followed_seal(&self, domain: Scope, behind: Commitment) -> Result<(), Error> {
         let followed = self
             .workspace
             .followed
@@ -666,7 +659,8 @@ impl<A: RowApplication> Inner<A> {
             Err(error) if refusal(&error) => {
                 self.drop_pulled(slot).await?;
                 if let Some(seal) = signed.statement.seal {
-                    self.retire_wanted_seal(scope.domain, seal).await?;
+                    self.forget_wanted_seal(scope.domain, seal).await?;
+                    self.want_followed_seal(scope.domain, seal).await?;
                 }
                 return Ok(PulledInstall::Refused);
             }

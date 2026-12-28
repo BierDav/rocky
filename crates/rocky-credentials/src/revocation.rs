@@ -5,7 +5,7 @@ use crate::{
 use rocky_core::{AppId, Commitment};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(test)]
 thread_local! {
@@ -335,6 +335,14 @@ pub struct RevocationSet {
 struct Derived {
     membership_ended: OnceLock<MembershipEnded>,
     fingerprint: OnceLock<Commitment>,
+    digests: Arc<Mutex<Option<Digests>>>,
+}
+#[derive(Clone, Copy)]
+struct Digests {
+    first_day: u64,
+    until_day: u64,
+    revocations: Commitment,
+    exchange: Commitment,
 }
 #[derive(Clone, Default)]
 struct MembershipEnded {
@@ -817,14 +825,39 @@ impl RevocationSet {
             .count()
     }
     pub fn digest(&self, time: u64) -> Result<Commitment, Error> {
-        let live: Vec<&Commitment> = self
-            .statements
-            .iter()
-            .filter(|(_, signed)| signed.live(time))
-            .map(|(id, _)| id)
-            .collect();
+        Ok(self.digests(time)?.revocations)
+    }
+    pub fn exchange_digest(&self, time: u64) -> Result<Commitment, Error> {
+        Ok(self.digests(time)?.exchange)
+    }
+    fn digests(&self, time: u64) -> Result<Digests, Error> {
+        let day = time / DAY;
+        let mut cached = self
+            .derived
+            .digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(window) = *cached
+            && (window.first_day..window.until_day).contains(&day)
+        {
+            return Ok(window);
+        }
+        #[cfg(test)]
+        EXCHANGE_IDS.update(|count| count + self.statements.len() + self.certificates.len());
+        let mut first_day = 0;
+        let mut until_day = u64::MAX;
+        let mut live = Vec::new();
+        for (id, signed) in &self.statements {
+            let expiry = signed.expiry_day();
+            if day < expiry {
+                until_day = until_day.min(expiry);
+                live.push(id);
+            } else {
+                first_day = first_day.max(expiry);
+            }
+        }
         let ended = &self.membership_ended().links;
-        Ok(rocky_core::commitment(
+        let revocations = rocky_core::commitment(
             "rocky.revocation-set.v1",
             &encode(&(
                 live,
@@ -839,18 +872,19 @@ impl RevocationSet {
                     .map(SignedCapability::id)
                     .collect::<Result<Vec<_>, _>>()?,
             ))?,
-        ))
-    }
-    pub fn exchange_digest(&self, time: u64) -> Result<Commitment, Error> {
-        #[cfg(test)]
-        EXCHANGE_IDS.update(|count| count + self.statements.len() + self.certificates.len());
-        Ok(rocky_core::commitment(
+        );
+        let exchange = rocky_core::commitment(
             "rocky.authority-exchange.v4",
-            &encode(&(
-                self.digest(time)?,
-                self.certificates.keys().collect::<Vec<_>>(),
-            ))?,
-        ))
+            &encode(&(revocations, self.certificates.keys().collect::<Vec<_>>()))?,
+        );
+        let window = Digests {
+            first_day,
+            until_day,
+            revocations,
+            exchange,
+        };
+        *cached = Some(window);
+        Ok(window)
     }
     pub fn fingerprint(&self) -> Result<Commitment, Error> {
         if let Some(fingerprint) = self.derived.fingerprint.get() {

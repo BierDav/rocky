@@ -1116,11 +1116,14 @@ impl Node {
         };
         drop((accepting, active));
         if let Some(reason) = refused {
-            let _ = opened
-                .writer
-                .send(Frame::new(opened.direction, Message::Close { reason }))
-                .await;
-            let _ = opened.writer.finish().await;
+            let _ = rocky_platform::time::timeout(liveness::CLOSE, async {
+                let _ = opened
+                    .writer
+                    .send(Frame::new(opened.direction, Message::Close { reason }))
+                    .await;
+                opened.writer.finish().await
+            })
+            .await;
             return match reason {
                 CloseReason::Authority => Err(authority_changed()),
                 _ => Ok(()),

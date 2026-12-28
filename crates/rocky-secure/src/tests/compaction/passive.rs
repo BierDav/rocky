@@ -1795,19 +1795,11 @@ async fn missing_tag_at_bookmark(
     wanted
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
-    let lineage = Lineage::new();
-    let dir = Scratch::new().await;
-    let [host_key, key] = [PrivateKey::new(), PrivateKey::new()];
-    let host = open(&lineage, &dir, "host", &host_key).await;
-    let device = open(&lineage, &dir, "device", &key).await;
-    missing_tag_at_bookmark(&lineage, &host, &device, &key).await;
+async fn stage_and_withdraw_a_schema(lineage: &Lineage, device: &Replica, key: &PrivateKey) {
     let domain = lineage.domain;
-    assert!(!device.seal_rebootstraps(domain).await.unwrap().is_empty());
     let source = device.followed_tip().await;
     let mut statement = sign_seal(
-        &lineage,
+        lineage,
         source,
         device.seal_frontier(domain, false).await.unwrap(),
     )
@@ -1829,7 +1821,7 @@ async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
             from_version: 3,
             statements: vec![
                 TipStatement::Seal(staged),
-                bookmark(&lineage, Some(source), target),
+                bookmark(lineage, Some(source), target),
             ],
             program: vec![],
             parents: vec![],
@@ -1846,20 +1838,36 @@ async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
             publication,
             lineage.app(3),
             crate::SchemaConfig {
-                security: lineage.config(3, &key),
+                security: lineage.config(3, key),
                 tables: Some(lineage.projection(3)),
             },
         )
         .await
         .unwrap();
-    let leftovers = scalar(
-        &device,
-        "SELECT count(*) FROM secure_wanted_seals WHERE automatic=1",
-    )
-    .await;
-    assert!(device.scheduled_seals().await.unwrap().is_empty());
-    assert_eq!(leftovers, 0);
+}
+
+async fn pass_after_a_withdrawn_stage(
+    compacted: bool,
+    catch_up: bool,
+) -> (Vec<(rocky_core::Scope, Commitment, bool)>, i64) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, key] = [PrivateKey::new(), PrivateKey::new()];
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let wanted = missing_tag_at_bookmark(&lineage, &host, &device, &key).await;
+    let domain = lineage.domain;
     let tags = lineage.scope("tags");
+    assert!(!device.seal_rebootstraps(domain).await.unwrap().is_empty());
+    stage_and_withdraw_a_schema(&lineage, &device, &key).await;
+    assert_eq!(
+        device.scheduled_seals().await.unwrap(),
+        [(domain, wanted, false)],
+        "the device asks for the base it lacks, not for the withdrawn one"
+    );
+    if compacted {
+        host.compact(domain, 0).await.unwrap();
+    }
     let (mut client, mut server) = crate::network::link::testing::sessions(
         (&device, key.clone(), lineage.credentials(3, &key)),
         (&host, host_key.clone(), lineage.credentials(3, &host_key)),
@@ -1869,10 +1877,12 @@ async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
     tokio::join!(
         async {
             assert!(client.pull_wanted_seals(&device).await.unwrap());
-            client
-                .catch_up(&device, tags, MAX_SECURE_FRAME / 2)
-                .await
-                .unwrap();
+            if catch_up {
+                client
+                    .catch_up(&device, tags, MAX_SECURE_FRAME / 2)
+                    .await
+                    .unwrap();
+            }
             client.close().await.unwrap();
         },
         async { while server.serve_once(&host).await.is_ok() {} }
@@ -1882,10 +1892,20 @@ async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
         device.frontier(tags).await.unwrap(),
         host.frontier(tags).await.unwrap()
     );
-    assert_eq!(
+    (
+        device.scheduled_seals().await.unwrap(),
         scalar(&device, "SELECT count(*) FROM tags WHERE key='missing'").await,
-        1
-    );
+    )
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
+    assert_eq!(pass_after_a_withdrawn_stage(false, true).await, (vec![], 1));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn withdrawing_a_staged_seal_asks_again_for_the_base_the_device_lacks() {
+    assert_eq!(pass_after_a_withdrawn_stage(true, false).await, (vec![], 1));
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

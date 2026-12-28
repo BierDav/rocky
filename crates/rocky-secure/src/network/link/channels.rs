@@ -7,7 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const FRAGMENT: usize = IO_CHUNK;
 const QUEUE: usize = 64;
-const ROW_BACKLOG: usize = 16;
+const BULK_BACKLOG: usize = 16;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
 pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
 pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
@@ -167,15 +167,29 @@ pub struct Handle {
     admission: Admission,
     direction: bool,
     state: Arc<Mutex<State>>,
-    send: mpsc::Sender<Frame>,
+    send: mpsc::Sender<Outbound>,
+    bulk: Arc<Semaphore>,
     events: tokio::sync::watch::Sender<()>,
     readmit: Arc<tokio::sync::Notify>,
     row_windows: Arc<Semaphore>,
     row_credits: tokio::sync::watch::Sender<rocky_platform::time::Instant>,
 }
+pub struct Outbound {
+    frame: Frame,
+    _bulk: Option<OwnedSemaphorePermit>,
+}
+impl Outbound {
+    fn control(frame: Frame) -> Self {
+        Self { frame, _bulk: None }
+    }
+
+    fn into_frame(self) -> Frame {
+        self.frame
+    }
+}
 pub struct Channels {
     pub handle: Handle,
-    pub outgoing: mpsc::Receiver<Frame>,
+    pub outgoing: mpsc::Receiver<Outbound>,
 }
 pub(crate) struct Io {
     handle: Handle,
@@ -207,6 +221,7 @@ impl Channels {
                 direction,
                 state: Default::default(),
                 send,
+                bulk: Arc::new(Semaphore::new(BULK_BACKLOG)),
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
                 row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
@@ -524,7 +539,7 @@ impl Handle {
         if state.deferred.is_empty() {
             match self.send.try_reserve() {
                 Ok(room) => {
-                    room.send(frame);
+                    room.send(Outbound::control(frame));
                     return true;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return true,
@@ -547,20 +562,32 @@ impl Handle {
         }
         Some(frame)
     }
-    async fn enqueue(&self, frame: Frame, row_data: bool) -> Result<(), Error> {
-        let spare = if row_data { QUEUE - ROW_BACKLOG } else { 0 };
+    async fn enqueue(&self, frame: Frame, bulk: bool) -> Result<(), Error> {
+        let permit = if bulk {
+            Some(
+                self.bulk
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ended(LinkEnded::Link))?,
+            )
+        } else {
+            None
+        };
         loop {
-            let mut room = self
+            let place = self
                 .send
-                .reserve_many(spare + 1)
+                .reserve()
                 .await
                 .map_err(|_| ended(LinkEnded::Link))?;
-            let place = room.next().ok_or_else(|| ended(LinkEnded::Link))?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(earlier) = self.next_deferred(&mut state) {
-                place.send(earlier);
+                place.send(Outbound::control(earlier));
             } else {
-                place.send(frame);
+                place.send(Outbound {
+                    frame,
+                    _bulk: permit,
+                });
                 return Ok(());
             }
         }
@@ -619,12 +646,12 @@ impl Handle {
     pub async fn write(
         &self,
         writer: &mut Writer,
-        frame: Frame,
-        outgoing: &mut mpsc::Receiver<Frame>,
+        frame: Outbound,
+        outgoing: &mut mpsc::Receiver<Outbound>,
     ) -> Result<(), Error> {
         let mut finished = None;
         let mut ends = Vec::new();
-        let mut batch = VecDeque::from([frame]);
+        let mut batch = VecDeque::from([frame.into_frame()]);
         let mut written = 0;
         while let Some(frame) = batch.pop_front() {
             if let Message::Reconcile {
@@ -641,7 +668,7 @@ impl Handle {
             }
             batch.extend(self.take_deferred(outgoing));
             if batch.is_empty() && written < FRAGMENT {
-                batch.extend(outgoing.try_recv());
+                batch.extend(outgoing.try_recv().map(Outbound::into_frame));
             }
         }
         writer.flush().await?;
@@ -651,7 +678,7 @@ impl Handle {
         }
         Ok(())
     }
-    fn take_deferred(&self, outgoing: &mpsc::Receiver<Frame>) -> Vec<Frame> {
+    fn take_deferred(&self, outgoing: &mpsc::Receiver<Outbound>) -> Vec<Frame> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !outgoing.is_empty() {
             return Vec::new();
@@ -712,6 +739,7 @@ impl Handle {
     }
     pub fn close(&self) {
         self.row_windows.close();
+        self.bulk.close();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.unsent_ends.clear();
@@ -952,7 +980,7 @@ impl Handle {
         &self,
         (direction, channel): (bool, u16),
         packet: Packet,
-        row_data: bool,
+        bulk: bool,
     ) -> Result<(), Error> {
         if self.is_closed() {
             return Err(ended(LinkEnded::Link));
@@ -963,7 +991,7 @@ impl Handle {
             direction,
             message: Message::Channel(packet),
         };
-        timeout(TIMEOUT, self.enqueue(frame, row_data))
+        timeout(TIMEOUT, self.enqueue(frame, bulk))
             .await
             .map_err(|_| timed_out("link channel write timeout"))?
     }
@@ -1113,7 +1141,7 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
-    pub async fn send(&mut self, bytes: Vec<u8>, row_data: bool) -> Result<(), Error> {
+    pub async fn send(&mut self, bytes: Vec<u8>, bulk: bool) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Io(super::closed_by_peer()));
         }
@@ -1130,7 +1158,7 @@ impl Io {
                         bytes: bytes.to_vec(),
                         last: index + 1 == count,
                     },
-                    row_data,
+                    bulk,
                 )
                 .await?;
         }
@@ -1499,7 +1527,7 @@ pub(crate) mod tests {
     fn drain(channels: &mut Channels) -> Vec<Frame> {
         let mut written = Vec::new();
         while let Ok(frame) = channels.outgoing.try_recv() {
-            written.push(frame);
+            written.push(frame.into_frame());
         }
         written.extend(channels.handle.take_deferred(&channels.outgoing));
         let ends: Vec<_> = written
@@ -1570,7 +1598,7 @@ pub(crate) mod tests {
         drop(reconcile);
         let mut written = Vec::new();
         while written.len() < QUEUE {
-            written.push(channels.outgoing.try_recv().unwrap());
+            written.push(channels.outgoing.try_recv().unwrap().into_frame());
             written.extend(channels.handle.take_deferred(&channels.outgoing));
             rocky_platform::task::yield_now().await;
             assert!(futures_now(&mut a).is_none());
@@ -1604,7 +1632,7 @@ pub(crate) mod tests {
         drop(reconcile);
         let mut written = Vec::new();
         while written.len() < QUEUE + 2 {
-            written.push(channels.outgoing.try_recv().unwrap());
+            written.push(channels.outgoing.try_recv().unwrap().into_frame());
             written.extend(channels.handle.take_deferred(&channels.outgoing));
             rocky_platform::task::yield_now().await;
             fill(&channels);
@@ -1892,6 +1920,7 @@ pub(crate) mod tests {
                 direction: false,
                 state: Default::default(),
                 send,
+                bulk: Arc::new(Semaphore::new(BULK_BACKLOG)),
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
                 row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
@@ -1931,6 +1960,7 @@ pub(crate) mod tests {
         let drain = async {
             let mut rows = 0;
             while let Some(frame) = channels.outgoing.recv().await {
+                let frame = frame.into_frame();
                 if frame.channel == 3 {
                     return rows;
                 }
@@ -2186,13 +2216,13 @@ pub(crate) mod tests {
                 rocky_platform::time::sleep(Duration::from_secs(3)).await;
                 session.send(RowMessage::Credit { through }).await.unwrap();
                 assert!(matches!(
-                    channels.outgoing.recv().await.unwrap().message,
+                    channels.outgoing.recv().await.unwrap().into_frame().message,
                     Message::Channel(Packet::Data { .. })
                 ));
             }
             let quiet = rocky_platform::time::Instant::now();
             assert!(matches!(
-                channels.outgoing.recv().await.unwrap().message,
+                channels.outgoing.recv().await.unwrap().into_frame().message,
                 Message::Channel(Packet::Working { .. })
             ));
             assert_eq!(quiet.elapsed(), WORKING_INTERVAL);
@@ -2218,7 +2248,7 @@ pub(crate) mod tests {
         let start = rocky_platform::time::Instant::now();
         let observed = async {
             for index in 1..=4 {
-                let frame = channels.outgoing.recv().await.unwrap();
+                let frame = channels.outgoing.recv().await.unwrap().into_frame();
                 assert!(matches!(
                     frame.message,
                     Message::Channel(Packet::Working { generation: 0 })
@@ -2276,7 +2306,7 @@ pub(crate) mod tests {
             .unwrap();
         let (outgoing, handle) = (&mut channels.outgoing, &channels.handle);
         let (closed, written) = tokio::join!(session.close(), async {
-            let frame = outgoing.recv().await.unwrap();
+            let frame = outgoing.recv().await.unwrap().into_frame();
             let end = handle.writing(&frame).unwrap();
             handle.sent(&[end]);
             frame
@@ -2690,7 +2720,7 @@ mod reconcile_tests {
         let close = second.close();
         let write = async {
             loop {
-                let frame = channels.outgoing.recv().await.unwrap();
+                let frame = channels.outgoing.recv().await.unwrap().into_frame();
                 if let Message::Reconcile {
                     generation,
                     started: false,

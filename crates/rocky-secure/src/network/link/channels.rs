@@ -1970,6 +1970,37 @@ pub(crate) mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn flowing_row_credits_postpone_working_until_the_channel_is_quiet() {
+        let mut channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let work = session.working();
+        let observe = async {
+            for through in 1..=4 {
+                rocky_platform::time::sleep(Duration::from_secs(3)).await;
+                session.send(RowMessage::Credit { through }).await.unwrap();
+                assert!(matches!(
+                    channels.outgoing.recv().await.unwrap().message,
+                    Message::Channel(Packet::Data { .. })
+                ));
+            }
+            let quiet = rocky_platform::time::Instant::now();
+            assert!(matches!(
+                channels.outgoing.recv().await.unwrap().message,
+                Message::Channel(Packet::Working { .. })
+            ));
+            assert_eq!(quiet.elapsed(), WORKING_INTERVAL);
+        };
+        tokio::select! {
+            () = observe => {}
+            result = work => panic!("worker ended: {result:?}"),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_response_sends_working_every_four_seconds() {
         let mut channels = channels();
         let session = channels

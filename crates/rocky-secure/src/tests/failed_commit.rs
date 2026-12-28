@@ -226,3 +226,36 @@ async fn a_reset_replay_recounts_a_scope_instead_of_queueing_every_change() {
     }
     assert_eq!(checked_root(&replica, scope).await, before);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_late_row_that_rewinds_many_later_rows_queues_only_its_own_root_changes() {
+    use super::compaction::{insert, scalar, sync};
+    use crate::replica::sync_roots::{CHANGES, RECOUNTED};
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let host = open(&lineage, &dir, "host", &PrivateKey::new()).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    follow_main(&lineage, &host).await;
+    sync(&lineage, &host, &device, &key).await;
+    insert(&host, "late", "row").await;
+    for index in 0..40 {
+        insert(&device, &format!("key{index}"), "row").await;
+    }
+    {
+        let inner = device.inner.lock(crate::replica::Class::Background).await;
+        for sql in [
+            "CREATE TEMP TABLE rewound(hash BLOB)",
+            "CREATE TEMP TRIGGER observe_rewind AFTER DELETE ON main.secure_replayed BEGIN INSERT INTO rewound VALUES(OLD.hash); END",
+        ] {
+            inner.conn.execute(sql, ()).await.unwrap();
+        }
+    }
+    CHANGES.set(0);
+    RECOUNTED.set(0);
+    sync(&lineage, &host, &device, &key).await;
+    assert!(scalar(&device, "SELECT count(*) FROM rewound").await >= 40);
+    assert!((1..=4).contains(&CHANGES.get()), "{}", CHANGES.get());
+    assert_eq!(RECOUNTED.get(), 0);
+    checked_root(&device, lineage.scope("items")).await;
+}

@@ -181,3 +181,22 @@ async fn many_small_departures_share_one_flight() {
     );
     assert_eq!(started.elapsed(), ONE_WAY);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_arrival_can_only_influence_bytes_read_after_it() {
+    for (extra, trips) in [(1, 1), (2, 2)] {
+        let path = Path::new("source", Duration::from_millis(50), Some(1_000_000));
+        let bytes = vec![1; BYTES_IN_FLIGHT + extra * CHUNK];
+        let flights = Flights::default();
+        let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true));
+        tokio::pin!(transfer);
+        tokio::select! {
+            biased;
+            () = &mut transfer => panic!("delivered before the first arrival"),
+            () = std::future::ready(()) => {}
+        }
+        path.arrive(0, 2);
+        transfer.await;
+        assert_eq!(path.take().round_trips(), trips);
+    }
+}

@@ -320,15 +320,9 @@ impl Node {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(HEXLOWER.encode(&settings.domain()?.manifest().hash()));
-        let issuer_left = member
-            && self
-                .replica
-                .revocations()
-                .await
-                .ends_chain(&settings.credentials)?;
         let due = renew_to_widen_grants
-            || issuer_left
-            || settings.expires() < now()?.saturating_add(settings.ttl / 2);
+            || settings.expires() < now()?.saturating_add(settings.ttl / 2)
+            || (member && self.replica.removals_end(&settings.credentials).await?);
         if !due {
             return Ok(());
         }

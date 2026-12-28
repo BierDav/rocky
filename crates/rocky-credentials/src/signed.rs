@@ -160,14 +160,6 @@ impl Attestation {
                 || revocations.ends_node_of(identity, certificate.claimed_node(), protected)
         })
     }
-    pub(crate) fn link_signer_ended(
-        &self,
-        (revocations, time): (&RevocationSet, u64),
-        protected: bool,
-        identity: PublicKey,
-    ) -> bool {
-        self.node_ended((revocations, time), protected, identity)
-    }
     pub fn certificate(&self) -> Option<&Certificate> {
         self.certificate.as_ref()
     }
@@ -902,12 +894,7 @@ impl CredentialChain {
                 Some((revocations, time)) => {
                     capability.not_before > time
                         || capability.expires <= time
-                        || revocations.ends_at(signed, self.protected(index)?)?
-                        || signed.attestation.link_signer_ended(
-                            (revocations, time),
-                            self.protected_signer(index)?,
-                            signed.issuer,
-                        )
+                        || self.link_ended((revocations, time), index)?
                 }
                 None => false,
             };
@@ -1002,6 +989,22 @@ impl CredentialChain {
                 && (link.capability.subject == trusted
                     || link.capability.kind == PrincipalKind::Node)
         }))
+    }
+    fn link_ended(&self, current: (&RevocationSet, u64), index: usize) -> Result<bool, Error> {
+        let link = &self.0[index];
+        Ok(current.0.ends_at(link, self.protected(index)?)?
+            || link
+                .attestation
+                .node_ended(current, self.protected_signer(index)?, link.issuer))
+    }
+    pub fn ended_by_removals(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let whenever_signed = u64::MAX;
+        for index in 0..self.0.len() {
+            if self.link_ended((revocations, whenever_signed), index)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     fn protected_signer(&self, index: usize) -> Result<bool, Error> {
         Ok(self

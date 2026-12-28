@@ -297,6 +297,88 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn row_window_wait_before_pull_does_not_consume_the_transfer_deadline() {
+        wait_for_window(false).await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn row_window_wait_before_upload_does_not_consume_either_transfer_deadline() {
+        wait_for_window(true).await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn wait_for_window(upload: bool) {
+        use crate::tests::{Fixture, change};
+
+        let f = Fixture::new();
+        let root = rocky_platform::fs::Scratch::new().await;
+        let scope = f.public;
+        let (writer, reader) = (PrivateKey::new(), PrivateKey::new());
+        let source = EncryptedReplica::open(
+            &root.path().join("source.db"),
+            f.app(),
+            f.config(&writer, f.full(), &[scope]),
+        )
+        .await
+        .unwrap();
+        let target = EncryptedReplica::open(
+            &root.path().join("target.db"),
+            f.app(),
+            f.config(&reader, f.full(), &[scope]),
+        )
+        .await
+        .unwrap();
+        let mut quota = 0;
+        for key in 1..=2 {
+            let frame = source
+                .author(
+                    [key; 32],
+                    vec![change(scope, key, None, Some(f.app().name("one")))],
+                    vec![],
+                )
+                .await
+                .unwrap();
+            quota = quota.max(frame.weight());
+        }
+        let from = (&source, writer.clone(), f.credentials(&writer, f.full()));
+        let to = (&target, reader.clone(), f.credentials(&reader, f.full()));
+        let (caller, responder) = if upload { (from, to) } else { (to, from) };
+        let (mut client, mut server) = link::testing::sessions(caller, responder).await.unwrap();
+        let receiver = if upload { &server } else { &client };
+        let SessionIo::Channel(io) = &receiver.stream else {
+            panic!("channel")
+        };
+        let held = [
+            io.row_window().await.unwrap(),
+            io.row_window().await.unwrap(),
+        ];
+        let wait = async {
+            tokio::time::sleep(REQUEST_LIMIT + TIMEOUT).await;
+            drop(held);
+        };
+        let request = async {
+            if upload {
+                assert_eq!(client.push(&source, scope, quota).await.unwrap().frames, 2);
+            } else {
+                assert_eq!(
+                    client.catch_up(&target, scope, quota).await.unwrap().frames,
+                    2
+                );
+            }
+            client.close().await.unwrap();
+        };
+        let serving = server.serve_to_end(if upload { &target } else { &source });
+        let ((), served, ()) = tokio::join!(request, serving, wait);
+        served.unwrap();
+        assert_eq!(
+            target.frontier(scope).await.unwrap(),
+            source.frontier(scope).await.unwrap()
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn row_stream_working_after_a_committed_page_cannot_extend_the_next_page_deadline() {
         use crate::tests::{Fixture, change};
 

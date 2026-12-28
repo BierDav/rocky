@@ -1214,7 +1214,7 @@ impl Io {
                 changed = events.changed() => {
                     changed.map_err(|_| Error::Io(super::closed_by_peer()))?;
                     let (total, working, _) = received();
-                    let earns_another_deadline = working > progress
+                    let earns_another_deadline = (deadline.is_some() && working > progress)
                         || (total > covered
                             && (deadline.is_none() || total.saturating_sub(covered) >= FRAGMENT));
                     if earns_another_deadline {

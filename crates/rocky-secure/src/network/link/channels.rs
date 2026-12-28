@@ -182,6 +182,7 @@ pub(crate) struct Io {
     key: (bool, u16),
     generation: u64,
     receive: mpsc::Receiver<Queued>,
+    sent: Arc<tokio::sync::Notify>,
     closed: bool,
     pub(crate) publication: Option<(usize, rocky_platform::time::Instant)>,
     pub(crate) decoded: usize,
@@ -879,6 +880,7 @@ impl Handle {
                 key,
                 generation,
                 receive,
+                sent: Default::default(),
                 closed: false,
                 publication,
                 decoded: 0,
@@ -946,13 +948,18 @@ impl Handle {
 #[derive(Clone)]
 pub(crate) struct Progress {
     handle: Handle,
+    sent: Arc<tokio::sync::Notify>,
     key: (bool, u16),
     generation: u64,
 }
 impl Progress {
     pub(crate) async fn run(&self) -> Result<(), Error> {
         loop {
-            rocky_platform::time::sleep(WORKING_INTERVAL).await;
+            tokio::select! {
+                biased;
+                () = self.sent.notified() => continue,
+                () = rocky_platform::time::sleep(WORKING_INTERVAL) => {}
+            }
             self.handle
                 .send_frame(
                     self.key,
@@ -1064,6 +1071,7 @@ impl Io {
     pub(crate) fn progress(&self) -> Progress {
         Progress {
             handle: self.handle.clone(),
+            sent: self.sent.clone(),
             key: self.key,
             generation: self.generation,
         }
@@ -1103,6 +1111,7 @@ impl Io {
                 )
                 .await?;
         }
+        self.sent.notify_one();
         #[cfg(any(test, feature = "qualification"))]
         {
             let mut state = self

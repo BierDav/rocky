@@ -7,7 +7,7 @@ pub(super) enum Limit {
     Rows(watch::Receiver<Instant>),
     Queued {
         since: Instant,
-        credits: watch::Receiver<Instant>,
+        progress: watch::Receiver<Instant>,
     },
 }
 
@@ -20,7 +20,7 @@ impl Limit {
         match self {
             Self::Request(deadline) => *deadline,
             Self::Rows(progress) => *progress.borrow(),
-            Self::Queued { since, credits } => (*credits.borrow()).max(*since) + REQUEST_LIMIT,
+            Self::Queued { since, progress } => (*progress.borrow()).max(*since) + REQUEST_LIMIT,
         }
     }
 

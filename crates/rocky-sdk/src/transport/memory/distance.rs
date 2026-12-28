@@ -202,3 +202,38 @@ async fn an_arrival_can_only_influence_bytes_read_after_it() {
         assert_eq!(path.take().round_trips(), trips);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn bytes_already_written_to_the_socket_cannot_reply_to_a_later_arrival()
+-> Result<(), super::Failure> {
+    use super::{Hub, Incoming, Protocol};
+
+    for (after, trips) in [(0, 1), (1, 2)] {
+        let hub = Arc::new(Hub::default());
+        let path = hub.set_distance(
+            "caller",
+            "server",
+            Duration::from_millis(150),
+            Some(1_000_000),
+        );
+        let server = hub.connector("server").start(true, [1; 32]).await?;
+        let caller = hub.connector("caller").start(false, [2; 32]).await?;
+        server.listen(None, true)?;
+        let mut writer = caller
+            .connect("memory:server", Protocol::Link, None)
+            .await?;
+        let Some(Incoming::Stream(_, mut reader)) = server.accept().await else {
+            panic!("expected a link");
+        };
+        writer.write_all(&[1]).await?;
+        path.arrive(0, 2);
+        if after != 0 {
+            writer.write_all(&[2]).await?;
+        }
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes[..1 + after]).await?;
+        assert_eq!(path.take().round_trips(), trips);
+        tokio::join!(caller.close(), server.close());
+    }
+    Ok(())
+}

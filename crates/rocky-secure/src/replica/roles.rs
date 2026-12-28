@@ -172,9 +172,11 @@ pub(crate) struct RangeExport {
     authority: u64,
     tip: TipId,
     manifest: Commitment,
-    writes: Arc<crate::sqlite::Writes>,
-    tables: [String; 4],
-    versions: [u64; 4],
+    scope_id: Option<i64>,
+    scope_bytes: Vec<u8>,
+    voids: Arc<crate::sqlite::ChangedKeys>,
+    bases: Arc<crate::sqlite::RowWrites>,
+    base_version: u64,
 }
 
 impl RangeExport {
@@ -183,34 +185,26 @@ impl RangeExport {
         lower: ScopeFrontier,
     ) -> Result<Self, Error> {
         let inner = replica.inner.lock(Class::Background).await;
-        let tables = [
-            "secure_voids",
-            "secure_checkpoints",
-            "secure_replayed_base_source",
-            "secure_replayed_base_rows",
-        ]
-        .map(|table| {
-            inner
-                .conn
-                .names()
-                .physical(table)
-                .unwrap_or(table)
-                .to_owned()
-        });
-        let writes = inner
-            .conn
-            .connection()
-            .watch_writes(tables.iter().map(|name| (name.clone(), true)))?;
+        let scope_id = inner.find_scope_id(lower.scope).await?;
+        let physical = |name: &str| inner.conn.names().physical(name).unwrap_or(name).to_owned();
+        let connection = inner.conn.connection();
+        let bases = connection.watch_integer_rows(scope_id.into_iter().flat_map(|id| {
+            ["secure_checkpoints", "secure_replayed_base_source"]
+                .map(|table| (physical(table), 0, id))
+        }))?;
+        let voids = connection.watch_changed_keys(physical("secure_voids"), [0, 1], 256)?;
         Ok(Self {
             upper: inner.tip_frontier(lower.scope).await?,
+            scope_bytes: encode(&lower.scope)?,
             lower,
             after: None,
             authority: inner.authority,
             tip: inner.workspace.tip,
             manifest: inner.manifest,
-            versions: tables.each_ref().map(|name| writes.table_count(name)),
-            tables,
-            writes,
+            scope_id,
+            voids,
+            base_version: bases.count(),
+            bases,
         })
     }
 
@@ -226,11 +220,12 @@ impl RangeExport {
             if self.authority != inner.authority
                 || self.tip != inner.workspace.tip
                 || self.manifest != inner.manifest
+                || self.bases.count() != self.base_version
+                || self.scope_id != inner.find_scope_id(self.lower.scope).await?
                 || self
-                    .tables
-                    .iter()
-                    .zip(self.versions)
-                    .any(|(table, version)| self.writes.table_count(table) != version)
+                    .voids
+                    .take()
+                    .is_none_or(|keys| keys.iter().any(|(scope, _)| scope == &self.scope_bytes))
             {
                 return Err(Error::Conflict);
             }

@@ -96,6 +96,64 @@ async fn a_compromised_creator_ends_its_early_enrollee_by_cascade() -> Result<()
     creator_revocation(RevocationMode::Compromised).await
 }
 
+#[tokio::test]
+async fn a_member_reopened_after_its_inviter_left_renews_by_syncing_alone() -> Result<(), Failure> {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let hub = Arc::new(Hub::default());
+    let a = create(root, &hub, "a").await?;
+    a.add(1, "Milk").await;
+    let invitation = a
+        .database
+        .invite(rocky_sdk::Invite::new(rocky_sdk::Access::Full))
+        .await?;
+    let b = join(root, &hub, "b", &invitation.code).await?;
+    a.database
+        .make_admin(device_info(&b).await.principal, a.root_signer()?)
+        .await?;
+    b.database.renew().await?;
+    a.database.add_peer(&b.contact().await).await?;
+    synced(&b).await?;
+    let member = join(root, &hub, "member", &a.invite().await).await?;
+    let (a_node, b_node) = (a.node().await, b.node().await);
+    assert_issuers(root, "member", &[&a_node, &b_node])?;
+    synced(&member).await?;
+    member.close().await;
+    drop(member);
+
+    let (a_identity, root_key) = (a.identity().await, a.root_signer()?);
+    destroy(root, "a", a).await?;
+    b.database
+        .revoke_admin(
+            rocky_sdk::PersonId::new(a_identity.parse()?),
+            rocky_sdk::Removal::Departed,
+            root_key,
+        )
+        .await?;
+
+    let member = Device::new(open(&root.join("member"), &hub, "member").open().await?)?;
+    let mut outcomes = Vec::new();
+    for _ in 0..4 {
+        let outcome = synced(&member).await;
+        if outcome
+            .as_ref()
+            .is_ok_and(|report| reconciled_with(report, &b_node))
+        {
+            break;
+        }
+        outcomes.push(outcome.map(|report| format!("{report:?}")));
+    }
+    assert!(outcomes.len() < 4, "never renewed: {outcomes:?}");
+    assert_issuers(root, "member", &[&b_node])?;
+    member.add(2, "Eggs").await;
+    synced(&member).await?;
+    assert_eq!(b.titles().await, ["Eggs", "Milk"]);
+    for device in [&b, &member] {
+        device.close().await;
+    }
+    Ok(())
+}
+
 async fn creator_revocation(mode: RevocationMode) -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let root = root.path();

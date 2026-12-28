@@ -1661,3 +1661,104 @@ async fn a_kept_export_is_offered_no_longer_once_a_signer_of_its_pages_is_remove
     );
     assert_eq!(titles(next).await, titles(relay).await);
 }
+
+async fn idle_checkpoint_requests(
+    lineage: &Lineage,
+    (device, key): (&Replica, &PrivateKey),
+    (source, source_key): (&Replica, &PrivateKey),
+) -> (usize, Vec<(ResourceScope, Commitment)>) {
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (device, key.clone(), lineage.credentials(3, key)),
+        (
+            source,
+            source_key.clone(),
+            lineage.credentials(3, source_key),
+        ),
+    )
+    .await
+    .unwrap();
+    let (requests, ()) = tokio::join!(
+        async {
+            assert!(client.rebootstrap_at_seals(device).await.unwrap());
+            let alignment = client.sent_counts.seal_offers.len();
+            assert!(client.pull_wanted_seals(device).await.unwrap());
+            let requests = (
+                alignment
+                    + client.sent_counts.checkpoint_offers
+                    + client.sent_counts.checkpoint_requests,
+                client.sent_counts.seal_offers.split_off(alignment),
+            );
+            client.close().await.unwrap();
+            requests
+        },
+        async { while server.serve_once(source).await.is_ok() {} }
+    );
+    requests
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_idle_peer_past_an_automatic_bookmark_wish_stops_requesting_exact_bases() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, key] = [PrivateKey::new(), PrivateKey::new()];
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let items = lineage.scope("items");
+    let tags = lineage.scope("tags");
+    follow_main(&lineage, &host).await;
+    tag(&host, "known").await;
+    sync_scope(&lineage, &host, &device, &key, tags).await;
+    insert(&host, "initial", "row").await;
+    seal(&lineage, &host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(&host, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &host, &device, &key, items).await;
+    tag(&host, "missing").await;
+    insert(&host, "second", "row").await;
+    let wanted = seal(&lineage, &host).await.id().unwrap();
+    sync(&lineage, &host, &device, &key).await;
+    assert_eq!(
+        device.scheduled_seals().await.unwrap(),
+        [(lineage.domain, wanted, false)]
+    );
+    sync_scope(&lineage, &host, &device, &key, tags).await;
+    device.finalize_path(lineage.domain).await.unwrap();
+    insert(&host, "tail", "after the seal").await;
+    sync(&lineage, &host, &device, &key).await;
+    assert!(
+        device
+            .finalized_through(lineage.domain, wanted)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        device.held_seal(lineage.domain, wanted).await.unwrap(),
+        None
+    );
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(titles(&host).await, titles(&device).await);
+    let pass = || idle_checkpoint_requests(&lineage, (&device, &key), (&host, &host_key));
+    let first = pass().await;
+    let second = pass().await;
+    assert_eq!(
+        second,
+        (0, Vec::new()),
+        "first {first:?}, requested seal {wanted:?}"
+    );
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    device.want_seal(lineage.domain, wanted).await.unwrap();
+    assert!(!pass().await.1.is_empty());
+    assert_eq!(device.wanted_seals(lineage.domain).await.unwrap(), [wanted]);
+}

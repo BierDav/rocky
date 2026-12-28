@@ -439,28 +439,27 @@ impl Channels {
 pub struct Reconcile {
     handle: Handle,
     generation: u64,
-    closed: bool,
+    needs_finish: bool,
 }
 impl Reconcile {
+    fn finish(&self) -> Frame {
+        Frame::new(
+            self.handle.direction,
+            Message::Reconcile {
+                generation: self.generation,
+                started: false,
+            },
+        )
+    }
+
     pub async fn close(mut self) -> Result<(), Error> {
         if self.handle.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
-        timeout(
-            TIMEOUT,
-            self.handle.enqueue(
-                Frame::new(
-                    self.handle.direction,
-                    Message::Reconcile {
-                        generation: self.generation,
-                        started: false,
-                    },
-                ),
-                false,
-            ),
-        )
-        .await
-        .map_err(|_| timed_out("link reconcile close timeout"))??;
+        timeout(TIMEOUT, self.handle.enqueue(self.finish(), false))
+            .await
+            .map_err(|_| timed_out("link reconcile close timeout"))??;
+        self.needs_finish = false;
         let mut events = self.handle.events.subscribe();
         timeout(TIMEOUT, async {
             loop {
@@ -483,37 +482,18 @@ impl Reconcile {
         })
         .await
         .map_err(|_| timed_out("link reconcile finish timeout"))??;
-        self.mark_closed();
         Ok(())
     }
-    fn mark_closed(&mut self) {
-        self.closed = true;
+}
+impl Drop for Reconcile {
+    fn drop(&mut self) {
         let mut state = self
             .handle
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.reconciling.get(&self.handle.direction) == Some(&self.generation) {
-            state.reconciling.remove(&self.handle.direction);
-        }
-        self.handle.events.send_replace(());
-    }
-}
-impl Drop for Reconcile {
-    fn drop(&mut self) {
-        if !self.closed {
-            let finish = Frame::new(
-                self.handle.direction,
-                Message::Reconcile {
-                    generation: self.generation,
-                    started: false,
-                },
-            );
-            if self.handle.queue(finish) {
-                self.mark_closed();
-            } else {
-                self.closed = true;
-            }
+        if !self.needs_finish || self.handle.queue_locked(&mut state, self.finish()) {
+            self.handle.release_reconcile(&mut state, self.generation);
         }
     }
 }
@@ -534,9 +514,11 @@ impl Handle {
             .traffic
             .clone()
     }
-    fn queue(&self, frame: Frame) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.queue_locked(&mut state, frame)
+    fn release_reconcile(&self, state: &mut State, generation: u64) {
+        if state.reconciling.get(&self.direction) == Some(&generation) {
+            state.reconciling.remove(&self.direction);
+            self.events.send_replace(());
+        }
     }
     fn queue_locked(&self, state: &mut State, frame: Frame) -> bool {
         if state.deferred.is_empty() {
@@ -558,10 +540,8 @@ impl Handle {
             generation,
             started: false,
         } = frame.message
-            && state.reconciling.get(&frame.direction) == Some(&generation)
         {
-            state.reconciling.remove(&frame.direction);
-            self.events.send_replace(());
+            self.release_reconcile(state, generation);
         }
         Some(frame)
     }
@@ -777,10 +757,10 @@ impl Handle {
             state.reconciling.insert(self.direction, generation);
             generation
         };
-        let lease = Reconcile {
+        let mut lease = Reconcile {
             handle: self.clone(),
             generation,
-            closed: false,
+            needs_finish: false,
         };
         timeout(
             TIMEOUT,
@@ -797,6 +777,7 @@ impl Handle {
         )
         .await
         .map_err(|_| timed_out("link reconcile start timeout"))??;
+        lease.needs_finish = true;
         Ok(lease)
     }
 

@@ -79,6 +79,12 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .unwrap();
     source.follow_bookmark(lineage.domain, "dev").await.unwrap();
     let publication = rocky_core::commitment("rocky.sdk.migration.v3", &source_tip.0);
+    let public = source
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(None)
+        .await;
     source
         .stage_schema(crate::SchemaStage {
             publication,
@@ -175,6 +181,15 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         Err(Error::Rejected(_) | Error::Corrupt(_))
     ));
     assert!(source.staged_schema().await.unwrap().unwrap().1);
+    assert_eq!(
+        source
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(None)
+            .await,
+        public
+    );
     source
         .inner
         .lock(crate::replica::Class::Background)
@@ -184,6 +199,15 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .await
         .unwrap();
     source.release_committed_schema(publication).await.unwrap();
+    assert_ne!(
+        source
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(None)
+            .await,
+        public
+    );
     assert!(source.staged_schema().await.unwrap().is_none());
     let frames = identity_insert(
         &session(&source).await,

@@ -524,7 +524,20 @@ async fn a_solo_replica_prunes_when_its_policy_asks_for_no_other_copy() {
             .await
             .unwrap();
     }
+    let before = solo
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(Some(f.public))
+        .await;
     compacted(&f, &solo).await;
+    let based = solo
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(Some(f.public))
+        .await;
+    assert_ne!(before, based);
     assert_eq!(RetentionPolicy::default().copies, 1);
     solo.set_retention_policy(f.public, RetentionPolicy::default())
         .await
@@ -559,8 +572,23 @@ async fn a_solo_replica_prunes_when_its_policy_asks_for_no_other_copy() {
         0
     );
     solo.audit(f.public).await.unwrap();
+    let pruned = solo
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(Some(f.public))
+        .await;
+    assert_ne!(based, pruned);
     drop(solo);
     let solo = open(&f, &path, &key).await.0;
+    assert_eq!(
+        solo.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(Some(f.public))
+            .await,
+        pruned
+    );
     solo.audit(f.public).await.unwrap();
     assert_eq!(all_rows(&f, &solo).await.len(), 20);
 }

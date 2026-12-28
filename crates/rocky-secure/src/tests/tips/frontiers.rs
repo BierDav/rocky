@@ -265,12 +265,27 @@ async fn a_signed_void_fills_a_cached_gap_without_applying_its_payload() {
     let kept = insert(&f, &source, 2, "kept").await;
     target.receive(kept).await.unwrap();
     assert!(target.frontier(f.public).await.unwrap().logs.is_empty());
+    let gap = target
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(Some(f.public))
+        .await;
     let void = crate::SignedVoid::sign(&key, vec![cancelled.header_bytes().to_vec()]).unwrap();
     let results = target.receive_voids(&[void]).await;
     for result in results {
         result.unwrap();
     }
     checked(&target, f.public, 2).await;
+    assert_ne!(
+        target
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(Some(f.public))
+            .await,
+        gap
+    );
     let rows = target.snapshot(f.public).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows.values().next().unwrap(), &f.app().name("kept"));

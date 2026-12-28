@@ -27,6 +27,7 @@ macro_rules! transaction {
                         let $name = &mut *owner;
                         let body_result: ::core::result::Result<_, $crate::Error> = async { $body }.await;
                         let value = body_result?;
+                        $name.finish_sync_roots().await?;
                         $name.finish_admission_revision().await?;
                         Ok(value)
                     }

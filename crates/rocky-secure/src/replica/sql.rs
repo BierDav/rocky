@@ -1139,6 +1139,7 @@ impl<A: RowApplication> SecureSql<A> {
             }
             Sealed::Commit(committed) => committed,
         };
+        inner.finish_sync_roots().await?;
         inner.finish_admission_revision().await?;
         let conn = inner.conn.connection();
         #[cfg(feature = "qualification")]

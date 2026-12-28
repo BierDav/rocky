@@ -1253,7 +1253,14 @@ async fn comparison_roots_follow_only_committed_public_records_and_writes() {
     assert_ne!(listed, empty);
     assert_eq!(a.receive_tip_statements(&addition).await.unwrap(), 0);
     assert_eq!(stored(&a).await, listed);
+    use crate::replica::sync_roots::{CHANGES, RECOUNTED, ROOT_ROWS};
+    CHANGES.set(0);
+    RECOUNTED.set(0);
+    ROOT_ROWS.set(0);
     let frame = super::revocations::insert(&a, &f, 1, "one").await;
+    assert_eq!(RECOUNTED.get(), 0);
+    assert!((1..=3).contains(&CHANGES.get()));
+    assert_eq!(ROOT_ROWS.get(), 1);
     let written = stored(&a).await;
     assert_ne!(written, listed);
     assert_eq!(a.receive(frame).await.unwrap(), ReceiveStatus::Duplicate);

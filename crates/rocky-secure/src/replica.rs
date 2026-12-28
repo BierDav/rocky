@@ -53,6 +53,7 @@ pub use file::ReplicaFile;
 mod schemas;
 mod staging;
 mod statistics;
+pub(crate) mod sync_roots;
 pub use staging::SchemaStage;
 mod inplace;
 pub use schemas::{
@@ -891,6 +892,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         publication::INTENT_SCHEMA,
         bulk::SCHEMA,
         positions::SCHEMA,
+        sync_roots::SCHEMA,
         quarantine::SCHEMA,
         authority::SCHEMA,
         lanes::SCHEMA,
@@ -898,6 +900,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
     .into_iter()
     .flat_map(|schema| schema.iter().map(|sql| (*sql).to_owned()))
     .chain(positions::triggers())
+    .chain(sync_roots::triggers())
 }
 
 pub async fn check_replica_format(path: &Path) -> Result<(), Error> {

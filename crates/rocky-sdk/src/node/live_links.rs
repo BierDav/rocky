@@ -73,6 +73,8 @@ struct Entry {
     publishing: bool,
     republish: bool,
     cursor_generation: u64,
+    publication_view: Arc<link::PublicationView>,
+    examined: Option<link::PublicationStamp>,
     control_generation: Option<u64>,
     admission: Option<sync::Admission>,
     handle: link::channels::Handle,
@@ -1096,6 +1098,8 @@ impl Node {
                         publishing: false,
                         republish: false,
                         cursor_generation: 0,
+                        publication_view: opened.publication_view.clone(),
+                        examined: None,
                         control_generation: None,
                         admission: Some(admission),
                         handle: opened.channels.handle.clone(),
@@ -1320,6 +1324,44 @@ impl Node {
     ) -> Result<(), Failure> {
         #[cfg(test)]
         drop(service.live.publishing.lock().await);
+        let Some((generation, view, examined)) = service
+            .live
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .filter(|entry| entry.id == id && entry.receiving == 0)
+            .map(|entry| {
+                (
+                    entry.cursor_generation,
+                    entry.publication_view.clone(),
+                    entry.examined,
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let before = view.read(&self.replica).await;
+        if let Some((last, current)) = examined.zip(before)
+            && last.same_inputs(current)
+        {
+            self.replica.flush().await?;
+            if view.read(&self.replica).await == before
+                && service
+                    .live
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&peer)
+                    .is_some_and(|entry| {
+                        entry.id == id
+                            && entry.receiving == 0
+                            && entry.cursor_generation == generation
+                    })
+            {
+                return Ok(());
+            }
+        }
         let Some((cursor_generation, handle, old, cursors)) = service
             .live
             .entries
@@ -1418,6 +1460,15 @@ impl Node {
             }
         }
         self.replica.flush().await?;
+        let examined = if generation == cursor_generation
+            && scopes.is_empty()
+            && before.is_some()
+            && view.read(&self.replica).await == before
+        {
+            before
+        } else {
+            None
+        };
         let mut entries = service
             .live
             .entries
@@ -1428,6 +1479,7 @@ impl Node {
         }) else {
             return Ok::<_, Failure>(());
         };
+        entry.examined = examined;
         entry.tokens = tokens;
         entry.cursors = next;
         entry.cursor_generation = entry.cursor_generation.wrapping_add(1);
@@ -1484,6 +1536,7 @@ impl Node {
                 continue;
             };
             acknowledge(cursor, shared);
+            entry.examined = None;
             entry.cursor_generation = entry.cursor_generation.wrapping_add(1);
             if cursor == reading.frontier() {
                 entry.tokens.insert(scope, reading.token());

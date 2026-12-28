@@ -242,6 +242,9 @@ impl RangeExport {
             (page, inner.locked_commit(), inner.flusher.clone())
         };
         flusher.run(commit).await?;
+        if self.after.is_some() && page.behind {
+            return Err(Error::Conflict);
+        }
         self.after = page.next;
         Ok(page)
     }

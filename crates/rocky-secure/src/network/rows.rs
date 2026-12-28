@@ -100,6 +100,17 @@ pub struct ScopeSync {
 }
 
 impl NativeSession {
+    #[cfg(test)]
+    fn cut_at(&mut self, boundary: RowCut) -> Result<(), Error> {
+        if self.sent_counts.row_cut == Some(boundary) {
+            if let SessionIo::Channel(io) = &mut self.stream {
+                io.retire();
+            }
+            return Err(Error::InjectedFailure);
+        }
+        Ok(())
+    }
+
     pub async fn acquire_migration_publication<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -270,6 +281,8 @@ impl NativeSession {
                 }
             }
             report.pages += 1;
+            #[cfg(test)]
+            self.cut_at(RowCut::Page(report.pages))?;
             if page.behind {
                 report.behind = true;
                 break;
@@ -314,6 +327,8 @@ impl NativeSession {
             }
             span.record("applied", received);
             span.record("outcome", "ok");
+            #[cfg(test)]
+            self.cut_at(RowCut::Commit(report.pages))?;
             after = page.next;
             if after.is_none() {
                 break;
@@ -326,6 +341,8 @@ impl NativeSession {
         if self.serving {
             self.send(RowMessage::Frontier { frontier }).await?;
         } else if lower != frontier {
+            #[cfg(test)]
+            self.cut_at(RowCut::BeforeHeld)?;
             self.tell(RowMessage::Held { frontier }).await?;
         }
         Ok(report)

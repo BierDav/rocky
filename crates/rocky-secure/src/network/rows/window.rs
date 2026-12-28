@@ -98,10 +98,14 @@ impl NativeSession {
                 }
                 Message::Rows(RowMessage::Flush) if window.full() => {
                     replica.flush().await?;
+                    #[cfg(test)]
+                    self.cut_at(RowCut::BeforeCredit)?;
                     self.send(RowMessage::Credit {
                         through: self.received,
                     })
                     .await?;
+                    #[cfg(test)]
+                    self.cut_at(RowCut::AfterCredit)?;
                     *window = Window::default();
                 }
                 Message::Rows(RowMessage::Stop) => {

@@ -403,6 +403,8 @@ async fn scope_states<A: RowApplication>(
                             metadata.push(record.id()?);
                         }
                     }
+                    #[cfg(test)]
+                    crate::replica::tips::TOKEN_IDS.update(|count| count + metadata.len());
                     metadata.sort_unstable();
                     metadata.dedup();
                     entry.insert(tips::graph_digest(&metadata)?)

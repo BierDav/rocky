@@ -613,12 +613,13 @@ impl NativeSession {
         let written = rocky_platform::time::timeout_at(deadline, async {
             match &mut self.stream {
                 SessionIo::Channel(channel) => {
-                    let row_data = matches!(
+                    let bulk = matches!(
                         &message,
                         Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
                             | Message::Chains(_)
+                            | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. })
                     );
-                    channel.send(frame, row_data).await
+                    channel.send(frame, bulk).await
                 }
                 SessionIo::Native(stream) => write_frame(stream, &frame).await,
             }

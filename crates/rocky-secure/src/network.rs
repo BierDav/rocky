@@ -14,6 +14,7 @@ pub use checkpoints::{SealImports, counts_against_checkpoint};
 mod contacts;
 pub mod link;
 pub use contacts::{ContactFuture, ContactHandler, ContactHint, ContactRequest, ContactResponse};
+mod deadline;
 mod delivery;
 mod frontiers;
 mod held;
@@ -351,6 +352,7 @@ pub struct NativeSession {
     peer_chain: crate::wire::Chain,
     chains: ChainTable,
     row_receipt: Option<(u64, rows::Offered)>,
+    row_progress: Option<tokio::sync::watch::Sender<rocky_platform::time::Instant>>,
     page_origins: checkpoints::PageOrigins,
     signing: Commitment,
     binding: Commitment,
@@ -470,6 +472,7 @@ impl NativeSession {
             peer_chain: crate::wire::Chain::new(peer.credentials.clone())?,
             chains: Default::default(),
             row_receipt: None,
+            row_progress: None,
             page_origins: Default::default(),
             credentials: peer.credentials,
             presented: hello.credentials.clone(),
@@ -598,10 +601,7 @@ impl NativeSession {
                 .get_or_insert_with(|| trace::Request::start(&self.span, channel, family))
                 .sent(length);
         }
-        let deadline = self.request.as_ref().map_or_else(
-            || rocky_platform::time::Instant::now() + REQUEST_LIMIT,
-            trace::Request::deadline,
-        );
+        let deadline = self.request_deadline(self.request.as_ref());
         let written = rocky_platform::time::timeout_at(deadline, async {
             match &mut self.stream {
                 SessionIo::Channel(channel) => channel.send(frame).await,
@@ -726,10 +726,7 @@ impl NativeSession {
         Ok(message)
     }
     async fn answered(&mut self) -> Result<Message, Error> {
-        let deadline = self.oldest_request().map_or_else(
-            || rocky_platform::time::Instant::now() + REQUEST_LIMIT,
-            |request| request.deadline(),
-        );
+        let deadline = self.request_deadline(self.pipelined.front().or(self.request.as_ref()));
         match rocky_platform::time::timeout_at(deadline, self.answered_with_idle(false)).await {
             Ok(result) => result,
             Err(_) => {
@@ -811,6 +808,10 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let span = trace::serve(&self.span, self.channel(), message.family());
         let awaits_answer = message.awaits_answer();
+        let limit = match &message {
+            Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. }) => self.row_limit(),
+            _ => deadline::Limit::request(),
+        };
         let progress = match &self.stream {
             SessionIo::Channel(channel) => Some(channel.progress()),
             SessionIo::Native(_) => None,
@@ -834,17 +835,17 @@ impl NativeSession {
                     None => std::future::pending().await,
                 }
             };
-            let result = rocky_platform::time::timeout(REQUEST_LIMIT, async {
-                let answer = tracing::Instrument::instrument(answer, span.clone());
-                tokio::pin!(answer, work);
-                tokio::select! {
-                    biased;
-                    result = &mut answer => result,
-                    result = &mut work => result,
-                }
-            })
-            .await
-            .unwrap_or_else(|_| Err(link::timed_out("request lifetime timeout")));
+            let result = limit
+                .run(async {
+                    let answer = tracing::Instrument::instrument(answer, span.clone());
+                    tokio::pin!(answer, work);
+                    tokio::select! {
+                        biased;
+                        result = &mut answer => result,
+                        result = &mut work => result,
+                    }
+                })
+                .await;
             trace::outcome(&span, &result);
             result
         };

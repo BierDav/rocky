@@ -888,6 +888,7 @@ impl Handle {
             peer_chain: admission.peer_chain.clone(),
             chains: Default::default(),
             row_receipt: None,
+            row_progress: None,
             page_origins: Default::default(),
             signing: frame_binding(&binding),
             binding: admission.binding,

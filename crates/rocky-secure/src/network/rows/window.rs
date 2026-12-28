@@ -102,8 +102,11 @@ impl Grant {
         });
         if !last && self.window.full() {
             session.send(RowMessage::Flush).await?;
-            match session.receive().await? {
+            match session.row_message().await? {
                 Message::Rows(RowMessage::Credit { through }) if through == session.sent => {
+                    if self.window.pages > 0 {
+                        session.advance_rows();
+                    }
                     self.window = Window::default();
                 }
                 _ => return Err(denied("invalid row credit")),
@@ -122,7 +125,7 @@ impl NativeSession {
     ) -> Result<Option<RangePage>, Error> {
         loop {
             let before = self.remaining;
-            let message = self.receive().await?;
+            let message = self.row_message().await?;
             if let SessionIo::Channel(io) = &self.stream {
                 io.require_open()?;
             }

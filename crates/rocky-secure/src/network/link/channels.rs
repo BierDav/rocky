@@ -1712,6 +1712,58 @@ pub(crate) mod tests {
         }
     }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn row_data_leaves_room_for_a_short_answer_on_another_channel() {
+        let mut channels = channels();
+        let mut sender = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let mut other = channels
+            .accept(frame(3, Packet::Open { generation: 1 }))
+            .unwrap()
+            .unwrap();
+        let push = sender.send(RowMessage::Push {
+            scope: crate::tests::Fixture::new().public,
+            frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 25])],
+            voids: Vec::new(),
+        });
+        tokio::pin!(push);
+        tokio::select! {
+            biased;
+            result = &mut push => panic!("a row burst filled the shared queue: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(channels.outgoing.len(), 16);
+        let short = other.send(RowMessage::Stop);
+        tokio::pin!(short);
+        let drain = async {
+            let mut rows = 0;
+            while let Some(frame) = channels.outgoing.recv().await {
+                if frame.channel == 3 {
+                    return rows;
+                }
+                rows += 1;
+                channels.handle.writing(&frame);
+                rocky_platform::task::yield_now().await;
+            }
+            panic!("lost the short answer")
+        };
+        let delivery = async {
+            tokio::pin!(drain);
+            tokio::select! {
+                result = &mut push => { result.unwrap(); drain.await }
+                count = &mut drain => count,
+            }
+        };
+        let (sent, ahead) = tokio::join!(short, delivery);
+        sent.unwrap();
+        assert!(
+            ahead <= 17,
+            "{ahead} row fragments delayed the short answer"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn row_windows_share_a_link_and_release_on_cancel_or_close() {
         let channels = channels();
         let mut sessions = Vec::new();

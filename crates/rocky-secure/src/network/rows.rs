@@ -319,6 +319,7 @@ impl NativeSession {
         let mut window = Window::default();
         let mut after = None;
         loop {
+            self.chains.start_row_receive();
             let Some(page) = self.range_reply(replica, &mut window, quota).await? else {
                 report.exhausted = true;
                 break;
@@ -449,7 +450,6 @@ impl NativeSession {
         let mut pushed = Pushed::default();
         loop {
             if grant.remaining(self) < quota * 2 + 64 * 1024 {
-                self.send(RowMessage::Stop).await?;
                 pushed.exhausted = true;
                 break;
             }
@@ -461,7 +461,6 @@ impl NativeSession {
                 .await
             {
                 Err(Error::Conflict) => {
-                    self.send(RowMessage::Stop).await?;
                     pushed.exhausted = true;
                     break;
                 }
@@ -471,11 +470,17 @@ impl NativeSession {
                 page.next = None;
             }
             let last = page.next.is_none();
+            self.chains.start_row_send();
+            let chains = self.frame_chains(&mut page.frames)?;
+            if !grant.fits(self, &chains, &page)? {
+                pushed.exhausted = true;
+                break;
+            }
             offered.include(&page)?;
             pushed.count(&page);
             pushed.behind = page.behind;
             let weight = page.weight();
-            for message in self.frame_chains(&mut page.frames)? {
+            for message in chains {
                 grant.send(self, message, None, false).await?;
             }
             grant
@@ -496,6 +501,10 @@ impl NativeSession {
             if last {
                 break;
             }
+        }
+        if pushed.exhausted {
+            self.chains.forget_sent();
+            self.send(RowMessage::Stop).await?;
         }
         self.row_receipt = Some((self.received, offered));
         Ok(pushed)

@@ -67,6 +67,24 @@ impl Grant {
         self.budget.saturating_sub(self.start - session.remaining)
     }
 
+    pub(super) fn fits(
+        &self,
+        session: &NativeSession,
+        chains: &[ChainMessage],
+        page: &RangePage,
+    ) -> Result<bool, Error> {
+        let reserve = crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES + 4096;
+        let available = self.remaining(session).saturating_sub(reserve);
+        if available >= (chains.len() + 1) * (MAX_SECURE_FRAME + 4096) {
+            return Ok(true);
+        }
+        let mut required = encode(page)?.len() + 4096;
+        for chain in chains {
+            required += encode(chain)?.len() + 4096;
+        }
+        Ok(required <= available)
+    }
+
     pub(super) async fn send(
         &mut self,
         session: &mut NativeSession,
@@ -113,6 +131,9 @@ impl NativeSession {
                 Message::Chains(chains) => {
                     window.charge(bytes, None)?;
                     self.learn_chains(chains);
+                    if self.carried_chain_bytes() > 2 * MAX_SECURE_FRAME {
+                        return Err(denied("row chain quota"));
+                    }
                 }
                 Message::Rows(RowMessage::Flush) if window.full() => {
                     replica.flush().await?;
@@ -127,6 +148,7 @@ impl NativeSession {
                     *window = Window::default();
                 }
                 Message::Rows(RowMessage::Stop) => {
+                    self.chains.forget_received();
                     self.finish_oldest_request("exhausted");
                     return Ok(None);
                 }

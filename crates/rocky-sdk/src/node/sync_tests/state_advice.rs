@@ -481,45 +481,55 @@ async fn approving_a_checkpoint_that_no_blocker_names_is_refused() -> Result<(),
         .await
 }
 
+async fn slow_tables(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    count: usize,
+    gaps: usize,
+) -> Result<(Arc<Node>, Arc<Node>, Vec<String>), Failure> {
+    let (names, schema) = tables(count)?;
+    let source = enrolled_schema(&root.join("source"), hub, "source", None, &schema).await?;
+    let reader = enrolled_schema(
+        &root.join("reader"),
+        hub,
+        "reader",
+        Some((&source, crate::Access::Read)),
+        &schema,
+    )
+    .await?;
+    let sql = source.sql_session(SqlOptions::default()).await?;
+    for (table, name) in names.iter().take(gaps).enumerate() {
+        for key in 0..12u8 {
+            sql.run("BEGIN", vec![]).await?;
+            sql.run(
+                &format!("INSERT INTO {name}(key,title) VALUES(?,?)"),
+                vec![
+                    SqlValue::Text(key.to_string()),
+                    SqlValue::Text("x".repeat(96 * 1024)),
+                ],
+            )
+            .await?;
+            sql.commit(commitment("rocky.sdk.mutation.v1", &[table as u8, key]))
+                .await?;
+        }
+    }
+    hub.set_distance(
+        "reader",
+        "source",
+        Duration::from_millis(50),
+        Some(1_000_000),
+    );
+
+    Ok((source, reader, names))
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_row_streams_share_one_megabit_without_losing_the_link() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let (names, schema) = tables(2)?;
-            let source =
-                enrolled_schema(&root.path().join("source"), &hub, "source", None, &schema).await?;
-            let reader = enrolled_schema(
-                &root.path().join("reader"),
-                &hub,
-                "reader",
-                Some((&source, crate::Access::Read)),
-                &schema,
-            )
-            .await?;
-            let sql = source.sql_session(SqlOptions::default()).await?;
-            for (table, name) in names.iter().enumerate() {
-                for key in 0..12u8 {
-                    sql.run("BEGIN", vec![]).await?;
-                    sql.run(
-                        &format!("INSERT INTO {name}(key,title) VALUES(?,?)"),
-                        vec![
-                            SqlValue::Text(key.to_string()),
-                            SqlValue::Text("x".repeat(96 * 1024)),
-                        ],
-                    )
-                    .await?;
-                    sql.commit(commitment("rocky.sdk.mutation.v1", &[table as u8, key]))
-                        .await?;
-                }
-            }
-            hub.set_distance(
-                "reader",
-                "source",
-                Duration::from_millis(50),
-                Some(1_000_000),
-            );
+            let (source, reader, names) = slow_tables(root.path(), &hub, 2, 2).await?;
             let (peer, contact) = listing::contact_of(&reader, &source).await?;
             let service = reader.current().ok_or("receiver")?;
             let link = reader
@@ -550,6 +560,87 @@ async fn two_row_streams_share_one_megabit_without_losing_the_link() -> Result<(
                     vec![vec![SqlValue::Integer(12)]]
                 );
             }
+            reader.detach().await;
+            source.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn six_tables_and_a_live_write_share_one_megabit_in_one_pass() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (source, reader, names) = slow_tables(root.path(), &hub, 7, 6).await?;
+            let (peer, contact) = listing::contact_of(&reader, &source).await?;
+            let service = reader.current().ok_or("receiver")?;
+            let upstream = Upstream {
+                link: reader
+                    .request_link(&*service.transport, peer, &contact, false)
+                    .await?,
+                observations: &reader.observations,
+                peer,
+                contacts: None,
+                refresh_control: true,
+                just_admitted: None,
+                control_started: Default::default(),
+                renew_from: None,
+                keep: None,
+            };
+            let live = &names[6];
+            let mut received = reader.replica.observe_tables(Some(&[live]))?;
+            let scopes = reader.app_scopes();
+            let mut written = hub.written();
+            let during = *written.borrow() + 512 * 1024;
+            let publish = async {
+                written.wait_for(|bytes| *bytes >= during).await?;
+                source.automatic.store(true, Ordering::SeqCst);
+                let sql = source.sql_session(SqlOptions::default()).await?;
+                sql.run("BEGIN", vec![]).await?;
+                sql.run(
+                    &format!("INSERT INTO {live}(key,title) VALUES('live','arrived')"),
+                    vec![],
+                )
+                .await?;
+                sql.commit(commitment("rocky.sdk.mutation.v1", b"live"))
+                    .await?;
+                received.next().await?;
+                Ok::<_, Failure>(())
+            };
+            let pass = sync::reconcile(&reader.replica, &upstream, &scopes, |_| {}, None);
+            tokio::pin!(pass);
+            tokio::select! {
+                result = publish => result?,
+                result = &mut pass => panic!("pass ended before live delivery: {result:?}"),
+            }
+            let (remaining, transfer) = pass.await?;
+            let events = source.activity.after(0).events;
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event.detail,
+                    crate::activity::ActivityKind::LinkSignalFailed { .. }
+                )),
+                "{events:?}"
+            );
+            assert!(transfer.failed.is_empty(), "{transfer:?}");
+            assert!(transfer.unfinished.is_empty(), "{transfer:?}");
+            assert_eq!(remaining, sync::Remaining::Nothing);
+            assert_eq!(transfer.scopes.len(), 6);
+            assert!(transfer.scopes.iter().all(|(_, moved)| moved.pulled == 12));
+            assert_eq!(upstream.link.traffic().receipts, 1);
+            assert!(!upstream.link.is_closed());
+            for name in &names[..6] {
+                assert_eq!(
+                    read_rows(&reader, &format!("SELECT count(*) FROM {name}")).await?,
+                    vec![vec![SqlValue::Integer(12)]]
+                );
+            }
+            assert_eq!(
+                read_rows(&reader, &format!("SELECT title FROM {live}")).await?,
+                vec![vec![SqlValue::Text("arrived".into())]]
+            );
             reader.detach().await;
             source.detach().await;
             Ok(())

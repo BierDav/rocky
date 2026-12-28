@@ -237,6 +237,136 @@ mod tests {
         assert!(io.require_open().is_err());
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn row_window_working_alone_cannot_replace_credit() {
+        let channels = link::channels::tests::channels();
+        let packet = |packet| link::Frame {
+            channel: 2,
+            through: Vec::new(),
+            direction: true,
+            message: link::Message::Channel(packet),
+        };
+        let mut session = channels
+            .accept(packet(link::channels::Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let mut grant = Grant::new(&session, MAX_SECURE_BYTES);
+        for _ in 1..PAGES {
+            grant.window.charge(1024, Some(1)).unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let _deadline = session.row_limit();
+        let working = async {
+            loop {
+                tokio::time::sleep(WORKING_INTERVAL).await;
+                channels
+                    .accept(packet(link::channels::Packet::Working { generation: 0 }))
+                    .unwrap();
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            result = grant.send(&mut session, RowMessage::Stop, Some(1), false) => result,
+            () = working => unreachable!(),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("credit wait never ended"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn row_stream_working_after_a_committed_page_cannot_extend_the_next_page_deadline() {
+        use crate::tests::{Fixture, change};
+
+        let f = Fixture::new();
+        let root = rocky_platform::fs::Scratch::new().await;
+        let scope = f.public;
+        let (writer, reader) = (PrivateKey::new(), PrivateKey::new());
+        let source = EncryptedReplica::open(
+            &root.path().join("source.db"),
+            f.app(),
+            f.config(&writer, f.full(), &[scope]),
+        )
+        .await
+        .unwrap();
+        let target = EncryptedReplica::open(
+            &root.path().join("target.db"),
+            f.app(),
+            f.config(&reader, f.full(), &[scope]),
+        )
+        .await
+        .unwrap();
+        let mut quota = 0;
+        for key in 1..=2 {
+            let frame = source
+                .author(
+                    [key; 32],
+                    vec![change(scope, key, None, Some(f.app().name("one")))],
+                    vec![],
+                )
+                .await
+                .unwrap();
+            quota = quota.max(frame.weight());
+        }
+        let (mut client, mut server) = link::testing::sessions(
+            (&target, reader.clone(), f.credentials(&reader, f.full())),
+            (&source, writer.clone(), f.credentials(&writer, f.full())),
+        )
+        .await
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        let incomplete = async {
+            let RowMessage::Range { frontier, .. } = server.reply::<RowMessage>().await.unwrap()
+            else {
+                panic!("range")
+            };
+            let mut page = source
+                .range_page(server.peer, &server.credentials, &frontier, None, quota)
+                .await
+                .unwrap();
+            assert!(page.next.is_some());
+            let SessionIo::Channel(io) = &server.stream else {
+                panic!("channel")
+            };
+            let working = io.progress();
+            let first = async {
+                tokio::time::sleep(REQUEST_LIMIT / 2).await;
+                server.carry_chains(&mut page.frames).await.unwrap();
+                server
+                    .send(RowMessage::RangeFrames {
+                        frontier: page.frontier,
+                        frames: page.frames,
+                        voids: page.voids,
+                        next: page.next.map(Box::new),
+                        behind: false,
+                        state: None,
+                    })
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = first => unreachable!(),
+                result = working.run() => panic!("working ended: {result:?}"),
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            result = client.catch_up(&target, scope, quota) => result,
+            () = incomplete => unreachable!(),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("page wait never ended"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+        assert_eq!(target.frontier(scope).await.unwrap().logs[0].held, 1);
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn row_window_peak_is_independent_of_the_gap() {
         let transfer = |gap: usize| {

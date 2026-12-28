@@ -204,6 +204,8 @@ pub(crate) struct Io {
     receive: mpsc::Receiver<Queued>,
     sent: Arc<tokio::sync::Notify>,
     lifecycle: Lifecycle,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fragment_delay: Duration,
     pub(crate) publication: Option<(usize, rocky_platform::time::Instant)>,
     pub(crate) decoded: usize,
     pub(crate) opened: web_time::Instant,
@@ -925,6 +927,8 @@ impl Handle {
                 generation,
                 receive,
                 sent: Default::default(),
+                #[cfg(all(test, not(target_family = "wasm")))]
+                fragment_delay: Duration::ZERO,
                 lifecycle: if key.0 == self.direction {
                     Lifecycle::Opening
                 } else {
@@ -1156,6 +1160,10 @@ impl Io {
         }
         let count = bytes.len().div_ceil(FRAGMENT);
         for (index, bytes) in bytes.chunks(FRAGMENT).enumerate() {
+            #[cfg(all(test, not(target_family = "wasm")))]
+            if !self.fragment_delay.is_zero() {
+                tokio::time::sleep(self.fragment_delay).await;
+            }
             self.handle
                 .send_frame(
                     self.key,
@@ -2071,6 +2079,14 @@ pub(crate) mod tests {
         };
         assert!(aborted.receive().await.is_err());
         assert_eq!(open.receive().await.unwrap(), [2]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pace_fragments(session: &mut NativeSession, delay: Duration) {
+        let SessionIo::Channel(io) = &mut session.stream else {
+            panic!("channel")
+        };
+        io.fragment_delay = delay;
     }
 
     pub(crate) fn channels() -> Channels {

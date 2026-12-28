@@ -944,3 +944,85 @@ async fn a_missing_key_epoch_skips_a_held_write_before_and_after_installing_its_
         assert_eq!(apart.held(NEVER_KNEW_IT).await, 0);
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+mod slow_pages {
+    use super::*;
+    use crate::network::link::channels::tests::pace_fragments;
+    use std::time::Duration;
+
+    const PER_FRAGMENT: Duration = Duration::from_secs(9);
+
+    async fn large_write(apart: &UnknownVersion) {
+        identity_insert(
+            &session(&apart.devices[LOST_A_VERSION]).await,
+            "INSERT INTO items(key,title) VALUES('large',?)",
+            vec![text(&"x".repeat(113 * 1024))],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_page_push_outlives_one_request_with_fragment_progress() {
+        let apart = UnknownVersion::opened(0).await;
+        large_write(&apart).await;
+        let (source, target) = (
+            &apart.devices[LOST_A_VERSION],
+            &apart.devices[NEVER_KNEW_IT],
+        );
+        let scope = apart.lineage.scope("items");
+        let (mut client, mut server) = apart.sessions(LOST_A_VERSION, NEVER_KNEW_IT).await;
+        let lower = target.frontier(scope).await.unwrap();
+        pace_fragments(&mut client, PER_FRAGMENT);
+        let start = tokio::time::Instant::now();
+        let pushed = tokio::select! {
+            result = client.push_beyond(source, scope, Some(lower), MAX_SECURE_FRAME / 2) => result.unwrap(),
+            result = server.serve(target) => panic!("serving ended: {result:?}"),
+        };
+        assert_eq!(pushed.frames, 1);
+        assert_eq!(server.sent_counts.ranges, 0);
+        assert!(start.elapsed() > Duration::from_secs(120));
+        assert_eq!(titles(source).await, titles(target).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_push_outlives_one_request_with_fragment_progress() {
+        held_page(LOST_A_VERSION).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_pull_outlives_one_request_with_fragment_progress() {
+        held_page(NEVER_KNEW_IT).await;
+    }
+
+    async fn held_page(caller: usize) {
+        let apart = UnknownVersion::set_aside(1, async |apart, _| large_write(apart).await).await;
+        let scope = apart.lineage.scope("items");
+        let peer = the_other(caller);
+        let (mut client, mut server) = apart.sessions(caller, peer).await;
+        let push = caller == LOST_A_VERSION;
+        pace_fragments(if push { &mut client } else { &mut server }, PER_FRAGMENT);
+        let start = tokio::time::Instant::now();
+        let page = async {
+            let replica = &apart.devices[caller];
+            if push {
+                client
+                    .push_held_page(replica, scope, None, MAX_SECURE_FRAME)
+                    .await
+            } else {
+                client
+                    .pull_held_page(replica, scope, None, MAX_SECURE_FRAME)
+                    .await
+            }
+        };
+        let moved = tokio::select! {
+            result = page => result.unwrap(),
+            result = server.serve(&apart.devices[peer]) => panic!("serving ended: {result:?}"),
+        };
+        assert_eq!(moved, (1, None));
+        assert!(start.elapsed() > Duration::from_secs(120));
+        assert_eq!(apart.held(NEVER_KNEW_IT).await, 1);
+        assert_eq!(apart.held(LOST_A_VERSION).await, 1);
+    }
+}

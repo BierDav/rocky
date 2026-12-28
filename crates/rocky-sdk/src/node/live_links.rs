@@ -650,6 +650,16 @@ impl Registry {
             .map(|entry| entry.id)
     }
     #[cfg(test)]
+    pub(super) fn examined_publication(
+        &self,
+        peer: PublicKey,
+        id: u64,
+    ) -> Option<(Arc<link::PublicationView>, link::PublicationStamp)> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(&peer).filter(|entry| entry.id == id)?;
+        Some((entry.publication_view.clone(), entry.examined?))
+    }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries
             .lock()

@@ -814,6 +814,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let blob = encode(&scope)?;
+        let mut chains = BTreeSet::new();
+        let mut chain_bytes = 0;
         let mut used = 0;
         let staged = self.unsent().await?;
         for log in &own.logs {
@@ -901,7 +903,11 @@ impl<A: RowApplication> Inner<A> {
                     break;
                 }
                 let weight = frame.weight();
+                if upper.is_some() && chains.insert(frame.chain_digest()?) {
+                    chain_bytes += frame.chain()?.encoded_bytes;
+                }
                 if page.frames.len() + page.voids.len() == RANGE_FRAMES
+                    || chain_bytes > MAX_SECURE_FRAME
                     || used + weight > byte_quota
                 {
                     if page.frames.is_empty() && page.voids.is_empty() {

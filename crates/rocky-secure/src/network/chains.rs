@@ -12,9 +12,35 @@ pub(super) enum ChainMessage {
 #[derive(Default)]
 pub(super) struct ChainTable {
     sent: BTreeSet<Commitment>,
+    sent_bytes: usize,
+    received_bytes: usize,
     pub(super) received: BTreeMap<Commitment, Chain>,
     #[cfg(test)]
     pub(super) withhold: bool,
+}
+
+impl ChainTable {
+    pub(super) fn start_row_send(&mut self) {
+        if self.sent_bytes > MAX_SECURE_FRAME {
+            self.forget_sent();
+        }
+    }
+
+    pub(super) fn forget_sent(&mut self) {
+        self.sent.clear();
+        self.sent_bytes = 0;
+    }
+
+    pub(super) fn start_row_receive(&mut self) {
+        if self.received_bytes > MAX_SECURE_FRAME {
+            self.forget_received();
+        }
+    }
+
+    pub(super) fn forget_received(&mut self) {
+        self.received.clear();
+        self.received_bytes = 0;
+    }
 }
 
 impl NativeSession {
@@ -38,15 +64,15 @@ impl NativeSession {
                 chains.push(chain);
             }
         }
-        self.chain_batches(chains)
+        Ok(self.chain_batches(chains))
     }
     pub(super) async fn carry_credentials(&mut self, chains: Vec<Chain>) -> Result<(), Error> {
-        for message in self.chain_batches(chains)? {
+        for message in self.chain_batches(chains) {
             self.send(message).await?;
         }
         Ok(())
     }
-    fn chain_batches(&mut self, chains: Vec<Chain>) -> Result<Vec<ChainMessage>, Error> {
+    fn chain_batches(&mut self, chains: Vec<Chain>) -> Vec<ChainMessage> {
         let mut messages = Vec::new();
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -58,7 +84,8 @@ impl NativeSession {
             if self.chains.withhold {
                 continue;
             }
-            let size = encode(&chain)?.len();
+            let size = chain.encoded_bytes;
+            self.chains.sent_bytes += size;
             if !batch.is_empty() && bytes + size > CARRIED_BYTES {
                 messages.push(ChainMessage::Carry {
                     chains: std::mem::take(&mut batch),
@@ -71,12 +98,15 @@ impl NativeSession {
         if !batch.is_empty() {
             messages.push(ChainMessage::Carry { chains: batch });
         }
-        Ok(messages)
+        messages
     }
     pub(super) fn learn_chains(&mut self, message: ChainMessage) {
         let ChainMessage::Carry { chains } = message;
         for chain in chains {
-            self.chains.received.insert(chain.digest(), chain);
+            let bytes = chain.encoded_bytes;
+            if self.chains.received.insert(chain.digest(), chain).is_none() {
+                self.chains.received_bytes += bytes;
+            }
         }
     }
     pub(super) fn complete_frames(
@@ -95,11 +125,7 @@ impl NativeSession {
         Ok((complete, incomplete))
     }
     pub fn carried_chain_bytes(&self) -> usize {
-        self.chains
-            .received
-            .values()
-            .map(|chain| encode(chain).map_or(0, |bytes| bytes.len()))
-            .sum()
+        self.chains.received_bytes
     }
     #[cfg(test)]
     pub(crate) fn withhold_chains(&mut self) {

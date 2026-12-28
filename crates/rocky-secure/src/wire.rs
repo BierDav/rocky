@@ -53,6 +53,7 @@ pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chai
 #[derive(Clone, Debug)]
 pub(crate) struct Chain {
     digest: Commitment,
+    pub(crate) encoded_bytes: usize,
     credentials: Arc<CredentialChain>,
 }
 impl Chain {
@@ -65,6 +66,7 @@ impl Chain {
     fn of_bytes(bytes: &[u8], credentials: CredentialChain) -> Self {
         Self {
             digest: rocky_core::commitment("rocky.credential-chain.v1", bytes),
+            encoded_bytes: bytes.len(),
             credentials: Arc::new(credentials),
         }
     }

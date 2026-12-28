@@ -126,6 +126,15 @@ impl HeldSigner {
     }
 }
 
+const FINALIZING_CONFLICTS: usize = 8;
+
+#[derive(PartialEq, Eq)]
+enum SealStep {
+    Finished,
+    MoreMayFollow,
+    Conflicted,
+}
+
 impl Node {
     pub(crate) async fn follow_main(&self) -> Result<(), Failure> {
         let scope = self.domain().scope;
@@ -459,7 +468,7 @@ impl Node {
     }
 
     pub(super) async fn finalize_seals(&self) {
-        if self.finalize_next_seals().await {
+        if self.finalize_next_seals().await != SealStep::Finished {
             self.finalize_later_seals_in_background();
         }
     }
@@ -478,10 +487,16 @@ impl Node {
             self.signed(async move {
                 let _one_task_at_a_time = node.finalizing.lock().await;
                 node.seals_left.store(false, Ordering::SeqCst);
-                loop {
+                let mut conflicts_in_a_row = 0;
+                while conflicts_in_a_row < FINALIZING_CONFLICTS {
                     let closed = *closing.borrow();
-                    if closed || !node.finalize_next_seals().await {
+                    if closed {
                         break;
+                    }
+                    match node.finalize_next_seals().await {
+                        SealStep::Finished => break,
+                        SealStep::MoreMayFollow => conflicts_in_a_row = 0,
+                        SealStep::Conflicted => conflicts_in_a_row += 1,
                     }
                     rocky_platform::task::yield_now().await;
                 }
@@ -489,22 +504,26 @@ impl Node {
         );
     }
 
-    async fn finalize_next_seals(&self) -> bool {
+    async fn finalize_next_seals(&self) -> SealStep {
         if self.replica.followed_bookmark().await.is_none() {
-            return false;
+            return SealStep::Finished;
         }
         match self.replica.finalize_arrived(self.domain().scope).await {
-            Ok(0) => false,
+            Ok(0) => SealStep::Finished,
             Ok(_) => {
                 self.observations.touch();
-                true
+                SealStep::MoreMayFollow
+            }
+            Err(rocky_secure::Error::Conflict) => {
+                self.observations.touch();
+                SealStep::Conflicted
             }
             Err(error) => {
                 self.activity
                     .record(crate::activity::ActivityKind::FinalizationFailed {
                         error: (error.to_string()).to_owned(),
                     });
-                false
+                SealStep::Finished
             }
         }
     }

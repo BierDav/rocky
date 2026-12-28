@@ -504,7 +504,7 @@ fn pinned_persisted_and_wire_formats() {
     );
     assert_eq!(crate::wire::ROW_FORMAT, 23);
     assert_eq!(crate::replica::checkpoint::CHECKPOINT_FORMAT, 24);
-    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 48);
+    assert_eq!(crate::network::link::HANDSHAKE_VERSION, 49);
     assert_eq!(rocky_credentials::CHECKPOINT_RECORD_FORMAT, 4);
     assert_eq!(rocky_credentials::PEER_RPC_VERSION, 16);
 }

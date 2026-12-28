@@ -284,6 +284,7 @@ impl NativeSession {
                     vec![frontier.scope]
                 }
                 RowMessage::FrontierQuery { scope }
+                | RowMessage::Upload { scope, .. }
                 | RowMessage::Push { scope, .. }
                 | RowMessage::RevokedHeadsQuery { scope, .. } => vec![*scope],
                 _ => Vec::new(),

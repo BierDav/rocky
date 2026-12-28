@@ -189,7 +189,8 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
     vec![
         RowMessage::Range {
             frontier,
-            after: None,
+            state: false,
+            budget: MAX_SECURE_BYTES,
             quota: 1024,
         }
         .into(),
@@ -904,7 +905,8 @@ async fn a_refused_scope_does_not_end_the_request_channel() {
                 scope: refused,
                 logs: vec![],
             },
-            after: None,
+            state: false,
+            budget: MAX_SECURE_BYTES,
             quota: 8192,
         })
         .await

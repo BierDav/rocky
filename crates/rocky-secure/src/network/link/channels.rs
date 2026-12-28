@@ -1027,9 +1027,11 @@ impl Io {
         Ok(())
     }
     pub(crate) fn record_peer_window_progress(&self) {
-        self.handle
-            .peer_window_progress
-            .send_replace(rocky_platform::time::Instant::now());
+        if self.handle.peer_window_progress.receiver_count() > 0 {
+            self.handle
+                .peer_window_progress
+                .send_replace(rocky_platform::time::Instant::now());
+        }
     }
 
     pub(crate) fn peer_window_progress(
@@ -1049,6 +1051,23 @@ impl Io {
                 .map_err(|_| ended(LinkEnded::Link))
         }
     }
+    pub(in crate::network) async fn await_upload_window(
+        &mut self,
+        available: impl Future<Output = Result<OwnedSemaphorePermit, Error>>,
+    ) -> Result<OwnedSemaphorePermit, Error> {
+        tokio::select! {
+            biased;
+            message = self.receive.recv() => {
+                self.retire();
+                match message {
+                    Some(_) => Err(denied("upload data before window grant")),
+                    None => Err(Error::Io(super::closed_by_peer())),
+                }
+            }
+            permit = available => permit,
+        }
+    }
+
     pub(crate) fn require_readmission(&self) {
         self.handle.close();
         self.handle.readmit.notify_one();
@@ -1149,7 +1168,7 @@ impl Io {
     pub(in crate::network) async fn send(
         &mut self,
         bytes: Vec<u8>,
-        bulk: bool,
+        class: QueueClass,
         transfer: &deadline::Transfer,
     ) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
@@ -1172,9 +1191,12 @@ impl Io {
                         bytes: bytes.to_vec(),
                         last: index + 1 == count,
                     },
-                    bulk,
+                    class != QueueClass::Control,
                 )
                 .await?;
+            if class == QueueClass::RowWindow {
+                self.record_peer_window_progress();
+            }
             if bytes.len() == FRAGMENT {
                 transfer.advance();
             }

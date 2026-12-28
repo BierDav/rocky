@@ -307,6 +307,13 @@ enum Side {
     Acceptor,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueClass {
+    Control,
+    Bulk,
+    RowWindow,
+}
+
 enum SessionIo {
     Native(tokio::io::BufWriter<Box<dyn SessionStream>>),
     Channel(Box<link::channels::Io>),
@@ -534,6 +541,15 @@ impl NativeSession {
     }
     async fn send(&mut self, message: impl Into<Message>) -> Result<(), Error> {
         let message = message.into();
+        let class = match &message {
+            Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
+            | Message::Chains(_)
+            | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. }) => QueueClass::Bulk,
+            _ => QueueClass::Control,
+        };
+        self.dispatch(message, class).await
+    }
+    async fn dispatch(&mut self, message: Message, class: QueueClass) -> Result<(), Error> {
         #[cfg(test)]
         match &message {
             Message::Tips(
@@ -613,15 +629,7 @@ impl NativeSession {
         let written = limit
             .within(async {
                 match &mut self.stream {
-                    SessionIo::Channel(channel) => {
-                        let bulk = matches!(
-                            &message,
-                            Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
-                                | Message::Chains(_)
-                                | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. })
-                        );
-                        channel.send(frame, bulk, &self.transfer).await
-                    }
+                    SessionIo::Channel(channel) => channel.send(frame, class, &self.transfer).await,
                     SessionIo::Native(stream) => write_frame(stream, &frame).await,
                 }
             })
@@ -756,6 +764,9 @@ impl NativeSession {
         let limit = self
             .transfer
             .limit(self.pipelined.front().or(self.request.as_ref()));
+        self.answered_with_limit(limit).await
+    }
+    async fn answered_with_limit(&mut self, limit: deadline::Limit) -> Result<Message, Error> {
         match limit.within(self.answered_with_idle(false)).await {
             Some(result) => result,
             None => {
@@ -862,7 +873,9 @@ impl NativeSession {
                                 .await
                         })
                         .await?;
-                    self.receive_window().await?
+                    let window = self.receive_window().await?;
+                    self.send(RowMessage::Granted).await?;
+                    window
                 } else {
                     None
                 };

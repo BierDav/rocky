@@ -161,6 +161,7 @@ impl NativeSession {
         quota: usize,
     ) -> Result<(usize, Option<Hash>), Error> {
         self.ensure_held_holding(replica, scope).await?;
+        let _page = self.transfer.start();
         self.send(HeldMessage::Pull {
             scope,
             after,
@@ -202,6 +203,7 @@ impl NativeSession {
             .held_frame_page(self.peer, &self.credentials, scope, after, quota)
             .await?;
         let count = frames.len();
+        let _page = self.transfer.start();
         self.carry_chains(&mut frames).await?;
         self.send(HeldMessage::Push { scope, frames }).await?;
         if !matches!(self.reply::<HeldMessage>().await?, HeldMessage::Stored) {

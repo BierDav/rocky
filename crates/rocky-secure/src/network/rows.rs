@@ -270,7 +270,7 @@ impl NativeSession {
         self.acquire_required_migrations(replica).await?;
         let window = self.receive_window().await?;
         let work = self.working();
-        let report = self.row_limit().run(async {
+        let report = self.transfer.start().run(async {
             tokio::select! {
                 biased;
                 result = self.receive_range(replica, scope, quota, take_state, lacked) => result,
@@ -457,7 +457,7 @@ impl NativeSession {
                 break;
             }
             if incomplete == 0 {
-                self.advance_rows();
+                self.transfer.advance();
             }
         }
         let mut frontier = replica.durable_frontier(scope).await?;
@@ -652,6 +652,7 @@ impl NativeSession {
                 return self.upload(replica, scope, quota).await;
             }
             pushed.count(&page);
+            let _page = self.transfer.start();
             self.send_push(page).await?;
             self.receive_pushed(replica, scope).await?;
             return Ok(pushed);
@@ -722,7 +723,7 @@ impl NativeSession {
         };
         let (frontier, budget) = Self::requested_range(response, scope, quota, false)?;
         let work = self.working();
-        let limit = self.row_limit();
+        let limit = self.transfer.start();
         let transfer = async {
             let pushed = self
                 .export_range(replica, frontier, quota, false, budget)

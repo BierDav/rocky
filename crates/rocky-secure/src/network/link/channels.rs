@@ -941,7 +941,7 @@ impl Handle {
             peer_chain: admission.peer_chain.clone(),
             chains: Default::default(),
             row_receipt: None,
-            row_progress: None,
+            transfer: Default::default(),
             page_origins: Default::default(),
             signing: frame_binding(&binding),
             binding: admission.binding,
@@ -1142,7 +1142,12 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
-    pub async fn send(&mut self, bytes: Vec<u8>, bulk: bool) -> Result<(), Error> {
+    pub(in crate::network) async fn send(
+        &mut self,
+        bytes: Vec<u8>,
+        bulk: bool,
+        transfer: &deadline::Transfer,
+    ) -> Result<(), Error> {
         if self.lifecycle != Lifecycle::Open {
             return Err(Error::Io(super::closed_by_peer()));
         }
@@ -1162,6 +1167,9 @@ impl Io {
                     bulk,
                 )
                 .await?;
+            if bytes.len() == FRAGMENT {
+                transfer.advance();
+            }
         }
         self.sent.notify_one();
         #[cfg(any(test, feature = "qualification"))]
@@ -1175,10 +1183,20 @@ impl Io {
         }
         Ok(())
     }
-    pub async fn receive(&mut self) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    async fn receive(&mut self) -> Result<Vec<u8>, Error> {
         self.receive_with_idle(false).await
     }
-    pub(crate) async fn receive_with_idle(&mut self, idle: bool) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    async fn receive_with_idle(&mut self, idle: bool) -> Result<Vec<u8>, Error> {
+        self.receive_with_progress(idle, &deadline::Transfer::default())
+            .await
+    }
+    pub(in crate::network) async fn receive_with_progress(
+        &mut self,
+        idle: bool,
+        transfer: &deadline::Transfer,
+    ) -> Result<Vec<u8>, Error> {
         let mut events = self.handle.events.subscribe();
         let received = || {
             self.handle
@@ -1215,10 +1233,12 @@ impl Io {
                 changed = events.changed() => {
                     changed.map_err(|_| Error::Io(super::closed_by_peer()))?;
                     let (total, working, _) = received();
-                    let earns_another_deadline = (deadline.is_some() && working > progress)
-                        || (total > covered
-                            && (deadline.is_none() || total.saturating_sub(covered) >= FRAGMENT));
-                    if earns_another_deadline {
+                    let fragment = total.saturating_sub(covered) >= FRAGMENT;
+                    if fragment {
+                        transfer.advance();
+                    }
+                    if fragment || (deadline.is_some() && working > progress)
+                        || (deadline.is_none() && total > covered) {
                         progress = working;
                         covered = total;
                         deadline = Some(rocky_platform::time::Instant::now() + TIMEOUT);
@@ -1658,7 +1678,7 @@ pub(crate) mod tests {
             crate::wire::Chain::new(fixture.credentials(&PrivateKey::new(), fixture.full()))
                 .unwrap();
         let count = (126 * 1024) / chain.encoded_bytes;
-        let limit = session.row_limit();
+        let limit = session.transfer.start();
         let stream = async {
             for _ in 0..4 {
                 session

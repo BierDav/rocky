@@ -3474,3 +3474,81 @@ async fn unchanged_publication_signal_visits_no_linked_scopes() -> Result<(), Fa
         }))
         .await
 }
+
+async fn reads_of_a_repeated_signal(node: &Node, peer: PublicKey) -> Result<usize, Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    settled(node).await;
+    let service = node.current().ok_or("service")?;
+    until(|| service.live.id(peer).is_some() && !service.live.publishing_or_receiving()).await;
+    let id = service.live.id(peer).ok_or("link")?;
+    node.signal_link(&service, peer, id).await?;
+    SIGNAL_READS.set(0);
+    node.signal_link(&service, peer, id).await?;
+    Ok(SIGNAL_READS.get())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BetweenSignals {
+    Receipt,
+    Seal,
+    RemovalWithNewKeys,
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(), Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let removed = enrolled(
+                &root.path().join("c"),
+                &hub,
+                "c",
+                Some((&a, crate::Access::Read)),
+            )
+            .await?;
+            let person = removed.settings.lock().await.identity;
+            removed.detach().await;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let mut handle = 0;
+            for event in [
+                BetweenSignals::Receipt,
+                BetweenSignals::Seal,
+                BetweenSignals::RemovalWithNewKeys,
+            ] {
+                assert_eq!(reads_of_a_repeated_signal(&a, peer).await?, 0, "{event:?}");
+                match event {
+                    BetweenSignals::Receipt => {
+                        handle += 1;
+                        add(&a, handle).await?;
+                        until_rows(&b, handle).await?;
+                    }
+                    BetweenSignals::Seal => a.seal_followed(a.domain().scope).await?,
+                    BetweenSignals::RemovalWithNewKeys => {
+                        a.revoke(crate::enrollment::Revoke::Identity(person))
+                            .await?;
+                    }
+                }
+                SIGNAL_READS.set(0);
+                handle += 1;
+                add(&a, handle).await?;
+                until_rows(&b, handle).await?;
+                assert!(SIGNAL_READS.get() > 0, "{event:?}");
+            }
+            assert_eq!(reads_of_a_repeated_signal(&a, peer).await?, 0);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+async fn until_rows(node: &Node, count: u8) -> Result<(), Failure> {
+    let mut changes = node.replica.observe_tables(Some(&["items"]))?;
+    while rows(node).await?.len() < usize::from(count) {
+        changes.next().await?;
+    }
+    Ok(())
+}

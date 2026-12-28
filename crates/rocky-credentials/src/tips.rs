@@ -1359,6 +1359,10 @@ impl TipGraph {
         self.indexed_seal(&index, id)
             .ok_or_else(|| denied("unknown seal"))
     }
+    pub fn holds_seal(&self, id: Commitment) -> Result<bool, Error> {
+        let index = self.indexed()?;
+        Ok(self.indexed_seal(&index, id).is_some())
+    }
     fn indexed_seal(&self, index: &Places, id: Commitment) -> Option<&SignedSeal> {
         index
             .seals

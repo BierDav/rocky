@@ -147,6 +147,10 @@ impl<A: RowApplication> Inner<A> {
                     [statement.id()?.to_vec()],
                 )
                 .await?;
+            if let TipStatement::Seal(seal) = statement {
+                self.forget_bookmark_seal(stage.scope, seal.id().map_err(credential)?)
+                    .await?;
+            }
         }
         self.conn
             .execute(

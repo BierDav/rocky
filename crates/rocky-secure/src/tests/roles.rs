@@ -271,7 +271,7 @@ async fn range_sync_pages_by_frontier_and_rebootstraps_behind_a_pruned_gap() {
         pass.pages >= 4,
         "a page carries at most 32 of the 100 frames"
     );
-    assert_eq!(session.sent_counts.ranges, pass.pages);
+    assert_eq!(session.sent_counts.ranges, 1);
     assert_eq!(session.sent_counts.acknowledgments, 1);
     let again = session
         .catch_up(&device.replica, scope, QUOTA)

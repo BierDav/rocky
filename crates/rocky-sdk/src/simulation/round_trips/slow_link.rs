@@ -219,8 +219,11 @@ fn record(case: &str, rtt: u64, mbps: u64, traffic: Traffic, elapsed: Duration, 
         "one" => (3, 28 * 1024),
         "both" => (3, 36 * 1024),
         "open" => (2, 10 * 1024),
-        _ => (6 + gap.div_ceil(16), 24 * 1024 + gap * 2048),
+        _ => ((6 + gap.div_ceil(16)).min(20), 24 * 1024 + gap * 2048),
     };
+    if (rtt, mbps, gap) == (100, 10, 10_000) {
+        assert!(elapsed <= Duration::from_secs(12), "{case} {elapsed:?}");
+    }
     assert!((1..=max_trips).contains(&trips), "{case} {traffic:?}");
     assert!(
         up > 0 && down > 0 && up + down <= max_bytes,

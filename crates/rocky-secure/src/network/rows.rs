@@ -262,10 +262,14 @@ impl NativeSession {
     ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
-        let report = self
-            .row_limit()
-            .run(self.receive_range(replica, scope, quota, take_state, lacked))
-            .await?;
+        let work = self.working();
+        let report = self.row_limit().run(async {
+            tokio::select! {
+                biased;
+                result = self.receive_range(replica, scope, quota, take_state, lacked) => result,
+                Err(error) = work => Err(error),
+            }
+        }).await?;
         if !report.exhausted && !report.behind && report.state.is_none() {
             self.resolve_revoked_heads(replica, scope).await?;
             if !report.stalled() {

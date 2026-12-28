@@ -799,6 +799,18 @@ impl NativeSession {
         let message = self.answered_request().await?;
         self.respond(replica, message, None, None).await
     }
+    fn working(&self) -> impl Future<Output = Result<(), Error>> + use<> {
+        let progress = match &self.stream {
+            SessionIo::Channel(channel) => Some(channel.progress()),
+            SessionIo::Native(_) => None,
+        };
+        async move {
+            match progress {
+                Some(progress) => progress.run().await,
+                None => std::future::pending().await,
+            }
+        }
+    }
     async fn respond<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -812,10 +824,7 @@ impl NativeSession {
             Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. }) => self.row_limit(),
             _ => deadline::Limit::request(),
         };
-        let progress = match &self.stream {
-            SessionIo::Channel(channel) => Some(channel.progress()),
-            SessionIo::Native(_) => None,
-        };
+        let work = self.working();
         self.serving = true;
         let result = {
             let answer = async {
@@ -827,12 +836,6 @@ impl NativeSession {
                         self.answer_delivery(deliveries, message).await
                     }
                     (message, _, _) => self.answer(replica, message).await,
-                }
-            };
-            let work = async {
-                match progress {
-                    Some(progress) => progress.run().await,
-                    None => std::future::pending().await,
                 }
             };
             let result = limit

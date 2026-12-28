@@ -1507,6 +1507,131 @@ pub(crate) mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn refilling_row_streams_cannot_starve_an_end_or_reconcile_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let open = |channel| {
+            channels
+                .accept(frame(channel, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap()
+        };
+        let (first, second, third) = (open(2), open(3), open(4));
+        let stream = |mut session: NativeSession| async move {
+            let scope = crate::tests::Fixture::new().public;
+            loop {
+                session
+                    .send(RowMessage::Push {
+                        scope,
+                        frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 25])],
+                        voids: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let (a, b) = (stream(first), stream(second));
+        tokio::pin!(a, b);
+        assert!(futures_now(&mut a).is_none());
+        assert!(futures_now(&mut b).is_none());
+        assert_eq!(channels.outgoing.len(), 16);
+        drop(third);
+        drop(reconcile);
+        let mut written = Vec::new();
+        while written.len() < QUEUE {
+            written.push(channels.outgoing.try_recv().unwrap());
+            written.extend(channels.handle.take_deferred(&channels.outgoing));
+            rocky_platform::task::yield_now().await;
+            assert!(futures_now(&mut a).is_none());
+            assert!(futures_now(&mut b).is_none());
+        }
+        assert_eq!(ends(&written), [(true, 4, 0)]);
+        assert!(matches!(
+            written[16].message,
+            Message::Channel(Packet::End { .. })
+        ));
+        assert!(matches!(
+            written[17].message,
+            Message::Reconcile { started: false, .. }
+        ));
+        for channel in [2, 3] {
+            assert!(written[18..].iter().any(|frame| frame.channel == channel));
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn refilling_a_full_queue_cannot_overtake_a_deferred_end_or_reconcile_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        fill(&channels);
+        drop(session);
+        drop(reconcile);
+        let mut written = Vec::new();
+        while written.len() < QUEUE + 2 {
+            written.push(channels.outgoing.try_recv().unwrap());
+            written.extend(channels.handle.take_deferred(&channels.outgoing));
+            fill(&channels);
+        }
+        assert_eq!(ends(&written[QUEUE..]), [(true, 2, 0)]);
+        assert!(matches!(
+            written[QUEUE + 1].message,
+            Message::Reconcile { started: false, .. }
+        ));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn checkpoint_pages_share_the_row_backlog_and_leave_short_messages_room() {
+        let channels = channels();
+        let open = |channel| {
+            channels
+                .accept(frame(channel, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap()
+        };
+        let (mut rows, mut pages, mut other) = (open(2), open(3), open(4));
+        let scope = crate::tests::Fixture::new().public;
+        rows.send(RowMessage::Push {
+            scope,
+            frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 7])],
+            voids: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let page = pages.send(CheckpointMessage::CheckpointRows {
+            page: Box::new(CheckpointPage {
+                scope,
+                checkpoint: [0; 32],
+                after: None,
+                rows: EncryptedPackage {
+                    scope,
+                    generation: rocky_core::KeyEpoch::new(1, &[1; 32]),
+                    kind: PackageKind::Checkpoint,
+                    bytes: vec![1; FRAGMENT * 12],
+                },
+                next: None,
+                origin: [0; 32],
+                source: None,
+            }),
+            last: true,
+        });
+        tokio::pin!(page);
+        assert!(futures_now(&mut page).is_none());
+        assert_eq!(channels.outgoing.len(), 16);
+        let short = other.send(RowMessage::Stop);
+        tokio::pin!(short);
+        futures_now(&mut short)
+            .expect("a short message has room")
+            .unwrap();
+        assert_eq!(channels.outgoing.len(), 17);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn an_end_a_full_queue_refused_follows_the_queued_frames_and_frees_the_slot() {
         let mut channels = channels();
         let session = channels
@@ -1769,6 +1894,9 @@ pub(crate) mod tests {
         assert_eq!(channels.outgoing.len(), 16);
         let short = other.send(RowMessage::Stop);
         tokio::pin!(short);
+        futures_now(&mut short)
+            .expect("a waiting row cannot reserve short message capacity")
+            .unwrap();
         let drain = async {
             let mut rows = 0;
             while let Some(frame) = channels.outgoing.recv().await {
@@ -1788,8 +1916,7 @@ pub(crate) mod tests {
                 count = &mut drain => count,
             }
         };
-        let (sent, ahead) = tokio::join!(short, delivery);
-        sent.unwrap();
+        let ahead = delivery.await;
         assert!(
             ahead <= 17,
             "{ahead} row fragments delayed the short answer"

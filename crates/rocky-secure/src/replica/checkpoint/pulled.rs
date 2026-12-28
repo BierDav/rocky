@@ -93,19 +93,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
             };
             wanted.push((decode::<Scope>(domain)?, row_of(seal)?,*automatic==0));
         }
-        let mut held = Vec::new();
-        for (domain, seal, _) in &wanted {
+        let mut retired = Vec::new();
+        for (domain, seal, explicit) in &wanted {
             if inner
                 .graph_for(*domain)
                 .map_or(true, |graph| graph.revoked().contains(seal))
+                || (!*explicit && inner.bookmark_pull_obsolete(*domain, *seal).await?)
                 || inner.held_seal(*domain, *seal).await?.is_some()
             {
-                held.push((*domain, *seal));
+                retired.push((*domain, *seal));
             }
         }
-        if !held.is_empty() {
+        if !retired.is_empty() {
             transaction!(inner, |inner| {
-                for (domain, seal) in &held {
+                for (domain, seal) in &retired {
                     inner
                         .conn
                         .execute(
@@ -118,7 +119,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             })?;
             drop(flush_guard(inner, &self.inner).await?);
         }
-        wanted.retain(|(domain, seal, _)| !held.contains(&(*domain, *seal)));
+        wanted.retain(|(domain, seal, _)| !retired.contains(&(*domain, *seal)));
         Ok(wanted)
     }
     pub async fn seal_pull_scopes(
@@ -255,6 +256,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn bookmark_pull_obsolete(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
+        if !self.on_followed_line(domain, seal)? {
+            return Ok(true);
+        }
+        Ok(self.finalized_through(domain, seal).await?
+            && self.seal_rebootstraps(domain).await?.is_empty())
+    }
     async fn missing_pull_scopes(
         &self,
         domain: Scope,

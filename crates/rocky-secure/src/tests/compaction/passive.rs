@@ -1746,11 +1746,8 @@ async fn an_idle_peer_past_an_automatic_bookmark_wish_stops_requesting_exact_bas
     let pass = || idle_checkpoint_requests(&lineage, (&device, &key), (&host, &host_key));
     let first = pass().await;
     let second = pass().await;
-    assert_eq!(
-        second,
-        (0, Vec::new()),
-        "first {first:?}, requested seal {wanted:?}"
-    );
+    assert_eq!(first, (0, Vec::new()));
+    assert_eq!(second, (0, Vec::new()));
     assert!(
         device
             .wanted_seals(lineage.domain)
@@ -1759,6 +1756,29 @@ async fn an_idle_peer_past_an_automatic_bookmark_wish_stops_requesting_exact_bas
             .is_empty()
     );
     device.want_seal(lineage.domain, wanted).await.unwrap();
-    assert!(!pass().await.1.is_empty());
+    let (other, requests) = pass().await;
+    assert_eq!(other, 0);
+    assert_eq!(
+        requests.into_iter().collect::<BTreeSet<_>>(),
+        [(items, wanted), (tags, wanted)].into()
+    );
     assert_eq!(device.wanted_seals(lineage.domain).await.unwrap(), [wanted]);
+    let before = crate::network::link::scope_token(&host, items)
+        .await
+        .unwrap();
+    host.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        before,
+        crate::network::link::scope_token(&host, items)
+            .await
+            .unwrap()
+    );
+    assert!(pass().await.0 > 0);
+    assert!(
+        device
+            .wanted_seals(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -152,7 +152,7 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .is_empty())
     }
-    fn on_followed_line(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
+    pub(super) fn on_followed_line(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
         let follows = self
             .workspace
             .followed

@@ -4,6 +4,16 @@ use crate::network::link::channels::{ROW_WINDOW_BYTES, ROW_WINDOW_MESSAGES};
 const PAGES: usize = 24;
 const WEIGHT: usize = 2 * 1024 * 1024;
 
+#[cfg(feature = "qualification")]
+thread_local! {
+    static PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(feature = "qualification")]
+pub fn take_row_window_peak() -> (usize, usize) {
+    PEAK.with(|peak| peak.replace((0, 0)))
+}
+
 #[derive(Default)]
 pub(super) struct Window {
     messages: usize,
@@ -67,6 +77,11 @@ impl Grant {
         let before = session.remaining;
         session.send(message).await?;
         self.window.charge(before - session.remaining, page)?;
+        #[cfg(feature = "qualification")]
+        PEAK.with(|peak| {
+            let (pages, bytes) = peak.get();
+            peak.set((pages.max(self.window.pages), bytes.max(self.window.bytes)));
+        });
         if !last && self.window.full() {
             session.send(RowMessage::Flush).await?;
             match session.receive().await? {
@@ -160,5 +175,61 @@ impl RangePage {
             .map(EncryptedFrame::weight)
             .chain(self.voids.iter().map(SignedVoid::weight))
             .fold(0, usize::saturating_add)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn row_window_peak_is_independent_of_the_gap() {
+        let transfer = |gap: usize| {
+            let mut window = Window::default();
+            let mut peak = (0, 0);
+            let mut refills = 0;
+            window.charge(2500, None).unwrap();
+            for start in (0..gap).step_by(MAX_SECURE_PAGE) {
+                if window.full() {
+                    window = Window::default();
+                    refills += 1;
+                }
+                let frames = MAX_SECURE_PAGE.min(gap - start);
+                window
+                    .charge(400 + frames * 1080, Some(frames * 1100))
+                    .unwrap();
+                peak.0 = peak.0.max(window.pages);
+                peak.1 = peak.1.max(window.bytes);
+            }
+            (peak, refills)
+        };
+        let (short, first) = transfer(1000);
+        let (long, second) = transfer(10_000);
+        assert_eq!(short, long);
+        assert!(short.0 > 1 && short.0 <= PAGES);
+        assert!(short.1 > MAX_SECURE_FRAME && short.1 <= ROW_WINDOW_BYTES);
+        assert!(first > 0 && second > first && second + 3 <= 20);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn row_windows_charge_chain_messages_and_decoded_page_weight() {
+        let mut chains = Window::default();
+        for _ in 0..3 {
+            chains.charge(MAX_SECURE_FRAME, None).unwrap();
+        }
+        assert!(chains.full());
+        assert!(chains.charge(MAX_SECURE_FRAME, None).is_err());
+        let mut expanded = Window::default();
+        for _ in 0..WEIGHT / MAX_PAGE_BYTES {
+            expanded.charge(1024, Some(MAX_PAGE_BYTES)).unwrap();
+        }
+        assert!(expanded.full());
+        assert!(expanded.charge(1024, Some(1)).is_err());
+        let mut pages = Window::default();
+        for _ in 0..PAGES {
+            pages.charge(1024, Some(1)).unwrap();
+        }
+        assert!(pages.full());
+        assert!(pages.charge(1024, Some(1)).is_err());
     }
 }

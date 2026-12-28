@@ -34,6 +34,7 @@ impl Started {
         follow_main(&lineage, &source).await;
         insert(&source, "x", "kept").await;
         churn(&source, RIVAL_CHURN, "c").await;
+        let rivalled = churn_until_a_seal_has_a_rival(&lineage, &source).await;
         if holds_rows {
             sync(&lineage, &source, &device, &keys[1]).await;
             device
@@ -41,7 +42,7 @@ impl Started {
                 .await
                 .unwrap();
         }
-        let sealed = rivalled_seal(&lineage, &source).await;
+        let sealed = publish_seal(&lineage, &source, rivalled).await;
         source.compact(lineage.domain, 0).await.unwrap();
         let known: Vec<_> = source
             .tip_statements(None, 32)

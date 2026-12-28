@@ -90,6 +90,9 @@ impl NativeSession {
         loop {
             let before = self.remaining;
             let message = self.receive().await?;
+            if let SessionIo::Channel(io) = &self.stream {
+                io.require_open()?;
+            }
             let bytes = before - self.remaining;
             match message {
                 Message::Chains(chains) => {

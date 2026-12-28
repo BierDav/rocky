@@ -957,6 +957,12 @@ impl Progress {
     }
 }
 impl Io {
+    pub(crate) fn require_open(&self) -> Result<(), Error> {
+        if self.closed || self.handle.is_closed() {
+            return Err(ended(LinkEnded::Link));
+        }
+        Ok(())
+    }
     pub(crate) async fn row_window(&self) -> Result<OwnedSemaphorePermit, Error> {
         self.handle
             .row_windows

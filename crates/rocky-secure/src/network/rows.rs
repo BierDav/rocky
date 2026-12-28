@@ -18,9 +18,8 @@ pub(super) enum RowMessage {
     },
     Range {
         frontier: ScopeFrontier,
-        quota: usize,
+        limits: (usize, usize),
         state: bool,
-        budget: usize,
     },
     RangeFrames {
         frontier: ScopeFrontier,
@@ -39,9 +38,7 @@ pub(super) enum RowMessage {
         scope: ResourceScope,
         quota: usize,
     },
-    Held {
-        frontier: ScopeFrontier,
-    },
+    Held(ScopeFrontier),
     FrontierQuery {
         scope: ResourceScope,
     },
@@ -308,9 +305,8 @@ impl NativeSession {
             };
         self.send(RowMessage::Range {
             frontier: lower.clone(),
-            quota,
+            limits: (quota, self.remaining.saturating_sub(reserve)),
             state: take_state,
-            budget: self.remaining.saturating_sub(reserve),
         })
         .await?;
         if early {
@@ -424,7 +420,7 @@ impl NativeSession {
         } else if lower != frontier {
             #[cfg(test)]
             self.cut_at(RowCut::BeforeHeld)?;
-            self.tell(RowMessage::Held { frontier }).await?;
+            self.tell(RowMessage::Held(frontier)).await?;
         }
         Ok(report)
     }
@@ -602,9 +598,8 @@ impl NativeSession {
         self.send(RowMessage::Upload { scope, quota }).await?;
         let RowMessage::Range {
             frontier,
-            quota: requested,
+            limits: (requested, budget),
             state: false,
-            budget,
         } = self.reply::<RowMessage>().await?
         else {
             return Err(denied("unexpected upload response"));
@@ -699,9 +694,8 @@ impl NativeSession {
             }
             RowMessage::Range {
                 frontier,
-                quota,
+                limits: (quota, budget),
                 state,
-                budget,
             } => self
                 .export_range(replica, frontier, quota, state, budget)
                 .await
@@ -717,7 +711,7 @@ impl NativeSession {
                     .await
                     .map(drop)
             }
-            RowMessage::Held { frontier } => self.record_receipt(replica, frontier).await,
+            RowMessage::Held(frontier) => self.record_receipt(replica, frontier).await,
             RowMessage::FrontierQuery { scope } => {
                 replica
                     .authorize_scope_peer(self.peer, &self.credentials, scope)

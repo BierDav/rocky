@@ -243,7 +243,7 @@ enum Message {
 }
 impl Message {
     fn awaits_answer(&self) -> bool {
-        !matches!(self, Self::Rows(RowMessage::Held { .. }))
+        !matches!(self, Self::Rows(RowMessage::Held(_)))
     }
     fn family(&self) -> &'static str {
         match self {
@@ -540,7 +540,7 @@ impl NativeSession {
                 self.sent_counts.placement_requests += 1
             }
             Message::Rows(RowMessage::Range { .. }) => self.sent_counts.ranges += 1,
-            Message::Rows(RowMessage::Held { .. }) => self.sent_counts.acknowledgments += 1,
+            Message::Rows(RowMessage::Held(_)) => self.sent_counts.acknowledgments += 1,
             Message::Rows(RowMessage::Credit { .. }) => self.sent_counts.credits += 1,
             Message::Checkpoints(CheckpointMessage::CheckpointPull { .. }) => {
                 if self.disconnect_before_pull

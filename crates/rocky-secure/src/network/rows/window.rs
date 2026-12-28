@@ -308,7 +308,18 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    async fn wait_for_window(upload: bool) {
+    struct Transfer {
+        _root: rocky_platform::fs::Scratch,
+        source: EncryptedReplica<crate::tests::employees_app::Employees>,
+        target: EncryptedReplica<crate::tests::employees_app::Employees>,
+        client: NativeSession,
+        server: NativeSession,
+        scope: ResourceScope,
+        quota: usize,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn transfer(upload: bool) -> Transfer {
         use crate::tests::{Fixture, change};
 
         let f = Fixture::new();
@@ -344,7 +355,55 @@ mod tests {
         let from = (&source, writer.clone(), f.credentials(&writer, f.full()));
         let to = (&target, reader.clone(), f.credentials(&reader, f.full()));
         let (caller, responder) = if upload { (from, to) } else { (to, from) };
-        let (mut client, mut server) = link::testing::sessions(caller, responder).await.unwrap();
+        let (client, server) = link::testing::sessions(caller, responder).await.unwrap();
+        Transfer {
+            _root: root,
+            source,
+            target,
+            client,
+            server,
+            scope,
+            quota,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn repeated_queue_notices_cannot_postpone_an_upload_indefinitely() {
+        let Transfer {
+            mut client,
+            mut server,
+            scope,
+            quota,
+            source,
+            _root,
+            ..
+        } = transfer(true).await;
+        let parked = async {
+            assert!(matches!(
+                server.reply::<RowMessage>().await.unwrap(),
+                RowMessage::Upload { .. }
+            ));
+            server.send(RowMessage::Queued).await.unwrap();
+            server.send(RowMessage::Queued).await.unwrap();
+        };
+        let ((), result) = tokio::join!(parked, client.upload(&source, scope, quota));
+        assert!(
+            matches!(result, Err(Error::Rejected(reason)) if reason == "unexpected range request")
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn wait_for_window(upload: bool) {
+        let Transfer {
+            mut client,
+            mut server,
+            source,
+            target,
+            scope,
+            quota,
+            _root,
+        } = transfer(upload).await;
         let receiver = if upload { &server } else { &client };
         let SessionIo::Channel(io) = &receiver.stream else {
             panic!("channel")
@@ -380,44 +439,15 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
     async fn row_stream_working_after_a_committed_page_cannot_extend_the_next_page_deadline() {
-        use crate::tests::{Fixture, change};
-
-        let f = Fixture::new();
-        let root = rocky_platform::fs::Scratch::new().await;
-        let scope = f.public;
-        let (writer, reader) = (PrivateKey::new(), PrivateKey::new());
-        let source = EncryptedReplica::open(
-            &root.path().join("source.db"),
-            f.app(),
-            f.config(&writer, f.full(), &[scope]),
-        )
-        .await
-        .unwrap();
-        let target = EncryptedReplica::open(
-            &root.path().join("target.db"),
-            f.app(),
-            f.config(&reader, f.full(), &[scope]),
-        )
-        .await
-        .unwrap();
-        let mut quota = 0;
-        for key in 1..=2 {
-            let frame = source
-                .author(
-                    [key; 32],
-                    vec![change(scope, key, None, Some(f.app().name("one")))],
-                    vec![],
-                )
-                .await
-                .unwrap();
-            quota = quota.max(frame.weight());
-        }
-        let (mut client, mut server) = link::testing::sessions(
-            (&target, reader.clone(), f.credentials(&reader, f.full())),
-            (&source, writer.clone(), f.credentials(&writer, f.full())),
-        )
-        .await
-        .unwrap();
+        let Transfer {
+            mut client,
+            mut server,
+            source,
+            target,
+            scope,
+            quota,
+            _root,
+        } = transfer(false).await;
         let start = tokio::time::Instant::now();
         let incomplete = async {
             let RowMessage::Range { frontier, .. } = server.reply::<RowMessage>().await.unwrap()

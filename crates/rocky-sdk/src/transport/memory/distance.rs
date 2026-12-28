@@ -9,6 +9,7 @@ use tokio::{
 };
 
 const CHUNK: usize = 64 * 1024;
+const WAITING_CHUNKS: usize = 4;
 
 pub(super) type Flights = Arc<Mutex<(bool, usize)>>;
 
@@ -101,10 +102,10 @@ impl Path {
         direction: usize,
         (flights, forward): (&Flights, bool),
     ) {
-        let (depart, mut under_way) = mpsc::unbounded_channel();
+        let (depart, mut under_way) = mpsc::channel(WAITING_CHUNKS);
         let departures = async move {
             let mut chunk = vec![0; CHUNK];
-            loop {
+            while let Ok(place) = depart.reserve().await {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
                 if read != 0 {
                     let mut last = flights.lock().unwrap();
@@ -115,7 +116,8 @@ impl Path {
                 }
                 let bytes = chunk[..read].to_vec();
                 let (arrives, hops) = self.depart(direction, read);
-                if depart.send((arrives, hops, bytes)).is_err() || read == 0 {
+                place.send((arrives, hops, bytes));
+                if read == 0 {
                     return;
                 }
             }

@@ -716,6 +716,57 @@ async fn a_third_device_receives_the_live_write_after_the_held_one_by_sync() {
 }
 
 #[tokio::test]
+async fn one_pull_from_a_relay_includes_the_visible_suffix_of_a_held_log() {
+    for visible in [1, 70] {
+        let apart = same_signer_after_held_writes(false, 1).await;
+        let (source, target) = (Skipped::READER, Skipped::WINNER);
+        let (relay, reader) = (&apart.devices[source], &apart.devices[target]);
+        let writer = session(&apart.devices[Skipped::WRITER]).await;
+        let items = apart.lineage.scope("items");
+        let author = relay.frontier(items).await.unwrap().logs[0].author;
+        for n in 1..visible {
+            let inserted = identity_insert(
+                &writer,
+                "INSERT INTO items(key,title) VALUES(?,'visible')",
+                vec![text(&format!("suffix-{n}"))],
+            )
+            .await
+            .unwrap();
+            for frame in inserted.committed.unwrap().frames {
+                assert_eq!(frame.operation_ref().unwrap().header.public_key, author);
+                assert_eq!(
+                    relay.receive(frame).await.unwrap(),
+                    crate::ReceiveStatus::Applied
+                );
+            }
+        }
+        assert_eq!(apart.held(source).await, 1);
+        assert_eq!(titles(relay).await.len(), visible);
+        crate::tests::exchange_graphs(relay, reader, apart.lineage.domain).await;
+        apart.follow(target, SHARED).await;
+        let (mut client, mut server) = apart.sessions(target, source).await;
+        let (served, ()) = tokio::join!(server.serve_to_end(relay), async {
+            let report = client
+                .sync_scope(reader, items, crate::MAX_SECURE_FRAME / 2)
+                .await
+                .unwrap();
+            assert!(report.rebootstrap.is_none());
+            assert!(!report.catch_up.exhausted);
+            assert_eq!(report.catch_up.pages, (visible + 1).div_ceil(32));
+            assert_eq!(client.sent_counts.ranges, 1);
+            client.close().await.unwrap();
+        });
+        served.unwrap();
+        assert_eq!(titles(reader).await, titles(relay).await);
+        assert_eq!(apart.held(target).await, 1);
+        assert_eq!(
+            reader.frontier(items).await.unwrap(),
+            relay.frontier(items).await.unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_visible_suffix_cannot_acknowledge_an_absent_or_partly_held_prefix() {
     let apart = same_signer_after_held_writes(false, 2).await;
     let (source, target) = (Skipped::READER, Skipped::WINNER);

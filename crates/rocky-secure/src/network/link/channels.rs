@@ -8,6 +8,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 const FRAGMENT: usize = IO_CHUNK;
 const QUEUE: usize = 64;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
+pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
+pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
+const ROW_WINDOWS: usize = 2;
 type Queued = (Vec<u8>, OwnedSemaphorePermit);
 
 #[cfg(any(test, feature = "qualification"))]
@@ -166,6 +169,7 @@ pub struct Handle {
     send: mpsc::Sender<Frame>,
     events: tokio::sync::watch::Sender<()>,
     readmit: Arc<tokio::sync::Notify>,
+    row_windows: Arc<Semaphore>,
 }
 pub struct Channels {
     pub handle: Handle,
@@ -202,6 +206,7 @@ impl Channels {
                 send,
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
+                row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
             },
             outgoing,
         }
@@ -676,6 +681,7 @@ impl Handle {
                 .closed
     }
     pub fn close(&self) {
+        self.row_windows.close();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.unsent_ends.clear();
@@ -951,6 +957,14 @@ impl Progress {
     }
 }
 impl Io {
+    pub(crate) async fn row_window(&self) -> Result<OwnedSemaphorePermit, Error> {
+        self.handle
+            .row_windows
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ended(LinkEnded::Link))
+    }
     pub(crate) fn require_readmission(&self) {
         self.handle.close();
         self.handle.readmit.notify_one();
@@ -1684,9 +1698,40 @@ pub(crate) mod tests {
                 send,
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
+                row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
             },
             outgoing,
         }
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn row_windows_share_a_link_and_release_on_cancel_or_close() {
+        let channels = channels();
+        let mut sessions = Vec::new();
+        for channel in 2..5 {
+            sessions.push(
+                channels
+                    .accept(frame(channel, Packet::Open { generation: 0 }))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let io = |index: usize| match &sessions[index].stream {
+            SessionIo::Channel(io) => io,
+            _ => panic!("request channel"),
+        };
+        let first = io(0).row_window().await.unwrap();
+        let _second = io(1).row_window().await.unwrap();
+        let third = io(2).row_window();
+        tokio::pin!(third);
+        tokio::select! {
+            biased;
+            _ = &mut third => panic!("third full window"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        let _third = third.await.unwrap();
+        channels.handle.close();
+        assert!(io(0).row_window().await.is_err());
     }
     fn frame(channel: u16, packet: Packet) -> Frame {
         Frame {

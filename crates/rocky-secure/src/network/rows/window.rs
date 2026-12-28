@@ -121,6 +121,9 @@ impl Grant {
             Message::Rows(RowMessage::Credit { through }) if through == session.sent => {
                 if self.window.pages > 0 {
                     session.advance_rows();
+                    if let SessionIo::Channel(io) = &session.stream {
+                        io.returned_row_credit();
+                    }
                 }
                 self.window = Window::default();
                 Ok(())
@@ -391,6 +394,69 @@ mod tests {
         assert!(
             matches!(result, Err(Error::Rejected(reason)) if reason == "unexpected range request")
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn queued_upload_working_signals_do_not_replace_the_first_range() {
+        let mut pair = transfer(true).await;
+        let parked = async {
+            assert!(matches!(
+                pair.server.reply::<RowMessage>().await.unwrap(),
+                RowMessage::Upload { .. }
+            ));
+            pair.server.send(RowMessage::Queued).await.unwrap();
+            pair.server.working().await
+        };
+        let start = tokio::time::Instant::now();
+        let result = tokio::select! {
+            result = pair.client.upload(&pair.source, pair.scope, pair.quota) => result,
+            result = parked => panic!("worker ended: {result:?}"),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("queue notice never expired"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn queued_upload_observes_credit_on_the_same_links_receive_windows() {
+        let mut pair = transfer(true).await;
+        let SessionIo::Channel(io) = &pair.client.stream else {
+            panic!("channel")
+        };
+        let start = tokio::time::Instant::now();
+        let limit = deadline::Limit::Queued {
+            since: start,
+            credits: io.row_credits(),
+        };
+        let credit = async {
+            tokio::time::sleep(REQUEST_LIMIT / 2).await;
+            let mut grant = Grant::new(&pair.client, MAX_SECURE_BYTES);
+            grant.window.charge(1024, Some(1)).unwrap();
+            let reply = async {
+                assert!(matches!(
+                    pair.server.reply::<RowMessage>().await.unwrap(),
+                    RowMessage::Flush
+                ));
+                pair.server
+                    .send(RowMessage::Credit {
+                        through: pair.server.received,
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (credited, ()) = tokio::join!(grant.flush(&mut pair.client), reply);
+            credited.unwrap();
+        };
+        let (expired, ()) = tokio::join!(
+            limit.run(std::future::pending::<Result<(), Error>>()),
+            credit
+        );
+        assert!(expired.is_err());
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
     }
 
     #[cfg(not(target_family = "wasm"))]

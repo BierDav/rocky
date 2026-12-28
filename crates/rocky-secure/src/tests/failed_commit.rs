@@ -147,3 +147,77 @@ async fn a_waiting_bundle_rolls_back_its_drop_and_preserves_earlier_changes() {
     assert!(change.tables.contains("items"));
     assert!(change.dropped.is_empty(), "{change:?}");
 }
+
+async fn checked_root(replica: &Replica, scope: ResourceScope) -> Commitment {
+    replica
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(Some(scope))
+        .await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn sync_roots_recount_after_a_user_savepoint_and_a_failed_bundle_commit() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "bundles", &PrivateKey::new()).await;
+    let scope = lineage.scope("items");
+    let sql = session(&replica).await;
+    let empty = checked_root(&replica, scope).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run("SAVEPOINT tentative", vec![]).await.unwrap();
+    let id = sql.next_id("items").await.unwrap();
+    sql.run(
+        "INSERT INTO items(key,title,id) VALUES('gone','gone',?)",
+        vec![id.sql()],
+    )
+    .await
+    .unwrap();
+    sql.run("ROLLBACK TO tentative", vec![]).await.unwrap();
+    sql.run("RELEASE tentative", vec![]).await.unwrap();
+    sql.commit([33; 32]).await.unwrap();
+    assert_eq!(checked_root(&replica, scope).await, empty);
+    replica.fail_next_sql_commit().await;
+    begin_two(&sql).await;
+    assert!(matches!(
+        sql.commit([34; 32]).await,
+        Err(Error::InjectedFailure)
+    ));
+    assert_eq!(checked_root(&replica, scope).await, empty);
+    begin_two(&sql).await;
+    sql.commit([34; 32]).await.unwrap();
+    assert_ne!(checked_root(&replica, scope).await, empty);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reset_replay_bounds_pending_root_changes_inside_the_bulk_update() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "replay", &PrivateKey::new()).await;
+    let scope = lineage.scope("items");
+    follow_main(&lineage, &replica).await;
+    for index in 0..160 {
+        super::compaction::insert(&replica, &format!("key{index}"), "row").await;
+    }
+    let before = checked_root(&replica, scope).await;
+    {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        for sql in [
+            "CREATE TEMP TABLE root_peak(rows INTEGER,events INTEGER)",
+            "INSERT INTO root_peak VALUES(0,0)",
+            "CREATE TEMP TRIGGER observe_root_queue BEFORE INSERT ON secure_sync_changes BEGIN UPDATE root_peak SET rows=max(rows,1+(SELECT count(*) FROM secure_sync_changes)),events=events+1; END",
+        ] {
+            inner.conn.execute(sql, ()).await.unwrap();
+        }
+    }
+    replica.replay_from_peers_for_test(scope).await;
+    let peak = super::compaction::scalar(&replica, "SELECT rows FROM root_peak").await;
+    let events = super::compaction::scalar(&replica, "SELECT events FROM root_peak").await;
+    assert!(events >= 320, "reset captured {events} deltas");
+    assert!(
+        peak <= 256,
+        "peak {peak} queued changes during {events} deltas"
+    );
+    assert_eq!(checked_root(&replica, scope).await, before);
+}

@@ -1705,22 +1705,7 @@ async fn an_idle_peer_past_an_automatic_bookmark_wish_stops_requesting_exact_bas
     let device = open(&lineage, &dir, "device", &key).await;
     let items = lineage.scope("items");
     let tags = lineage.scope("tags");
-    follow_main(&lineage, &host).await;
-    tag(&host, "known").await;
-    sync_scope(&lineage, &host, &device, &key, tags).await;
-    insert(&host, "initial", "row").await;
-    seal(&lineage, &host).await;
-    host.compact(lineage.domain, 0).await.unwrap();
-    exchange_graphs(&host, &device, lineage.domain).await;
-    import_checkpoint(&lineage, &host, &device, &key, items).await;
-    tag(&host, "missing").await;
-    insert(&host, "second", "row").await;
-    let wanted = seal(&lineage, &host).await.id().unwrap();
-    sync(&lineage, &host, &device, &key).await;
-    assert_eq!(
-        device.scheduled_seals().await.unwrap(),
-        [(lineage.domain, wanted, false)]
-    );
+    let wanted = missing_tag_at_bookmark(&lineage, &host, &device, &key).await;
     sync_scope(&lineage, &host, &device, &key, tags).await;
     device.finalize_path(lineage.domain).await.unwrap();
     insert(&host, "tail", "after the seal").await;
@@ -1780,5 +1765,152 @@ async fn an_idle_peer_past_an_automatic_bookmark_wish_stops_requesting_exact_bas
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+async fn missing_tag_at_bookmark(
+    lineage: &Lineage,
+    host: &Replica,
+    device: &Replica,
+    key: &PrivateKey,
+) -> Commitment {
+    let items = lineage.scope("items");
+    let tags = lineage.scope("tags");
+    follow_main(lineage, host).await;
+    tag(host, "known").await;
+    sync_scope(lineage, host, device, key, tags).await;
+    insert(host, "initial", "row").await;
+    seal(lineage, host).await;
+    host.compact(lineage.domain, 0).await.unwrap();
+    exchange_graphs(host, device, lineage.domain).await;
+    import_checkpoint(lineage, host, device, key, items).await;
+    tag(host, "missing").await;
+    insert(host, "second", "row").await;
+    let wanted = seal(lineage, host).await.id().unwrap();
+    sync(lineage, host, device, key).await;
+    assert_eq!(
+        device.scheduled_seals().await.unwrap(),
+        [(lineage.domain, wanted, false)]
+    );
+    wanted
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn withdrawing_a_staged_seal_does_not_block_the_missing_tag_pass() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [host_key, key] = [PrivateKey::new(), PrivateKey::new()];
+    let host = open(&lineage, &dir, "host", &host_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    missing_tag_at_bookmark(&lineage, &host, &device, &key).await;
+    let domain = lineage.domain;
+    assert!(!device.seal_rebootstraps(domain).await.unwrap().is_empty());
+    let source = device.followed_tip().await;
+    let mut statement = sign_seal(
+        &lineage,
+        source,
+        device.seal_frontier(domain, false).await.unwrap(),
+    )
+    .into_statement();
+    statement.action = SealAction::Continue {
+        schema: lineage.definition(2).hash(),
+    };
+    let staged = SignedSeal::sign(statement, lineage.publisher()).unwrap();
+    let target = staged.successor().unwrap().unwrap();
+    let id = staged.id().unwrap();
+    let publication = rocky_core::commitment("test.withdraw.bookmark", &target.0);
+    device
+        .stage_schema(crate::SchemaStage {
+            publication,
+            scope: domain,
+            bookmark: "main".into(),
+            source,
+            target,
+            from_version: 3,
+            statements: vec![
+                TipStatement::Seal(staged),
+                bookmark(&lineage, Some(source), target),
+            ],
+            program: vec![],
+            parents: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(device.followed_tip().await, source);
+    assert_eq!(
+        device.scheduled_seals().await.unwrap(),
+        [(domain, id, false)]
+    );
+    device
+        .withdraw_staged_schema(
+            publication,
+            lineage.app(3),
+            crate::SchemaConfig {
+                security: lineage.config(3, &key),
+                tables: Some(lineage.projection(3)),
+            },
+        )
+        .await
+        .unwrap();
+    let leftovers = scalar(
+        &device,
+        "SELECT count(*) FROM secure_wanted_seals WHERE automatic=1",
+    )
+    .await;
+    assert!(device.scheduled_seals().await.unwrap().is_empty());
+    assert_eq!(leftovers, 0);
+    let tags = lineage.scope("tags");
+    let (mut client, mut server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), lineage.credentials(3, &key)),
+        (&host, host_key.clone(), lineage.credentials(3, &host_key)),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            assert!(client.pull_wanted_seals(&device).await.unwrap());
+            client
+                .catch_up(&device, tags, MAX_SECURE_FRAME / 2)
+                .await
+                .unwrap();
+            client.close().await.unwrap();
+        },
+        async { while server.serve_once(&host).await.is_ok() {} }
+    );
+    device.finalize_path(domain).await.unwrap();
+    assert_eq!(
+        device.frontier(tags).await.unwrap(),
+        host.frontier(tags).await.unwrap()
+    );
+    assert_eq!(
+        scalar(&device, "SELECT count(*) FROM tags WHERE key='missing'").await,
+        1
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_leftover_automatic_wish_for_an_absent_seal_is_retired_on_opened_store() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let device = open(&lineage, &dir, "device", &key).await;
+    follow_main(&lineage, &device).await;
+    device
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute(
+            "INSERT INTO secure_wanted_seals(domain,seal,automatic) VALUES(?,?,1)",
+            [encode(&lineage.domain).unwrap(), vec![42u8; 32]],
+        )
+        .await
+        .unwrap();
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    assert!(device.scheduled_seals().await.unwrap().is_empty());
+    assert_eq!(
+        scalar(&device, "SELECT count(*) FROM secure_wanted_seals").await,
+        0
     );
 }

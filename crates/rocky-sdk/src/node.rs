@@ -356,6 +356,8 @@ impl Pause {
 pub(crate) struct Node {
     owner: std::sync::OnceLock<std::sync::Weak<Node>>,
     pub(crate) background: crate::reactor::Background,
+    seals_left: AtomicBool,
+    finalizing: Mutex<()>,
     pub replica: EncryptedReplica<TypedRows>,
     domain: std::sync::RwLock<Arc<Domain>>,
     granted: std::sync::Mutex<Vec<ResourceScope>>,
@@ -505,6 +507,8 @@ impl Node {
             observations,
             owner: Default::default(),
             background: Default::default(),
+            seals_left: AtomicBool::new(false),
+            finalizing: Mutex::new(()),
             replica,
             granted: std::sync::Mutex::new(settings.granted(&domain)),
             domain: std::sync::RwLock::new(domain),

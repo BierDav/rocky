@@ -309,8 +309,20 @@ enum SessionIo {
     Channel(Box<link::channels::Io>),
 }
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowCut {
+    Page(usize),
+    Commit(usize),
+    BeforeCredit,
+    AfterCredit,
+    BeforeHeld,
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SentCounts {
+    pub row_cut: Option<RowCut>,
+    pub credits: usize,
     pub placement_requests: usize,
     pub statements: usize,
     pub ranges: usize,
@@ -525,6 +537,7 @@ impl NativeSession {
             }
             Message::Rows(RowMessage::Range { .. }) => self.sent_counts.ranges += 1,
             Message::Rows(RowMessage::Held { .. }) => self.sent_counts.acknowledgments += 1,
+            Message::Rows(RowMessage::Credit { .. }) => self.sent_counts.credits += 1,
             Message::Checkpoints(CheckpointMessage::CheckpointPull { .. }) => {
                 if self.disconnect_before_pull
                     && let SessionIo::Channel(channel) = &self.stream

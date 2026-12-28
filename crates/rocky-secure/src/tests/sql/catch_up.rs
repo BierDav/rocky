@@ -411,3 +411,199 @@ async fn rows_of(replica: &EncryptedReplica<TypedRows>, sql: &str) -> Vec<Vec<Sq
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn row_stream_cuts_reopen_at_the_durable_prefix() {
+    use crate::network::RowCut;
+
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let writer = PrivateKey::new();
+    let source = t
+        .open(&dir.path().join("source.db"), &writer, t.full(), &both)
+        .await;
+    create(&source, &both, 26).await;
+    let frames = crate::tests::stored_frames(
+        &source,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    assert!(frames.iter().all(|frame| frame.weight() * 2 > quota));
+    let reference = t
+        .open(
+            &dir.path().join("reference.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &both,
+        )
+        .await;
+    assert_eq!(
+        pull(&source, &reference, t.items).await.frames,
+        frames.len()
+    );
+    let outcomes =
+        "SELECT hash,txn,dropped,sealed,violated,deciding_seal FROM secure_replayed ORDER BY hash";
+    let rows = "SELECT key,title,done FROM items ORDER BY key";
+    let expected_rows = rows_of(&reference, rows).await;
+    let expected_outcomes = rows_of(&reference, outcomes).await;
+    assert_eq!(expected_outcomes.len(), frames.len());
+    let expected_blockers = reference.blockers().await.unwrap();
+    for (cut, prefix) in [
+        (RowCut::Page(1), 0),
+        (RowCut::Page(3), 2),
+        (RowCut::Commit(3), 3),
+        (RowCut::BeforeCredit, 24),
+        (RowCut::AfterCredit, 24),
+        (RowCut::Page(26), 25),
+        (RowCut::BeforeHeld, 26),
+    ] {
+        let path = dir.path().join(format!("cut-{cut:?}.db"));
+        let key = PrivateKey::new();
+        let receiver = t.open(&path, &key, t.full(), &both).await;
+        let (mut client, mut server) = crate::network::link::testing::sessions(
+            (&receiver, key.clone(), t.credentials(&key, t.full())),
+            (&source, writer.clone(), t.credentials(&writer, t.full())),
+        )
+        .await
+        .unwrap();
+        client.sent_counts.row_cut = Some(cut);
+        let (caught, _) = tokio::join!(
+            client.catch_up(&receiver, t.items, quota),
+            server.serve_to_end(&source)
+        );
+        assert!(
+            matches!(caught, Err(Error::InjectedFailure)),
+            "{cut:?} {caught:?}"
+        );
+        assert_eq!(client.sent_counts.acknowledgments, 0);
+        assert!(
+            source
+                .recorded_frontier(key.public_key(), t.items)
+                .await
+                .unwrap()
+                .is_none_or(|held| held.logs.is_empty()),
+            "credit acknowledged a prefix"
+        );
+        drop(client);
+        drop(server);
+        receiver.close().await;
+        let resumed = t.open(&path, &key, t.full(), &both).await;
+        assert_eq!(rows_of(&resumed, rows).await.len(), prefix, "{cut:?}");
+        assert_eq!(
+            pull(&source, &resumed, t.items).await.frames,
+            frames.len() - prefix,
+            "{cut:?}"
+        );
+        assert_eq!(rows_of(&resumed, rows).await, expected_rows);
+        assert_eq!(rows_of(&resumed, outcomes).await, expected_outcomes);
+        assert_eq!(resumed.blockers().await.unwrap(), expected_blockers);
+        assert_eq!(
+            rows_of(&resumed, "SELECT sum(applied) FROM secure_scope_state").await,
+            vec![vec![SqlValue::Integer(frames.len() as i64)]]
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_streams_fill_both_directions_on_one_stream_and_on_lanes() {
+    use crate::network::{SessionStream, link::testing};
+
+    for split in [false, true] {
+        let t = Typed::new();
+        let dir = Scratch::new().await;
+        let scopes = [t.items, t.salaries];
+        let (a, b) = (PrivateKey::new(), PrivateKey::new());
+        let left = t
+            .open(&dir.path().join("left.db"), &a, t.full(), &scopes)
+            .await;
+        let right = t
+            .open(&dir.path().join("right.db"), &b, t.full(), &scopes)
+            .await;
+        create(&left, &scopes, 30).await;
+        let editor = sql(&right, &scopes).await;
+        for key in 1..=30 {
+            insert(
+                &editor,
+                "INSERT INTO items VALUES(?,'other',0)",
+                vec![text(&format!("r{key}"))],
+            )
+            .await
+            .unwrap();
+        }
+        let mut quota = 0;
+        for replica in [&left, &right] {
+            for frame in
+                crate::tests::stored_frames(replica, "SELECT header,body FROM secure_operations")
+                    .await
+            {
+                quota = quota.max(frame.weight());
+            }
+        }
+        let (near, far) = tokio::io::duplex(8192);
+        let (dialed, accepted) = testing::links(
+            near,
+            far,
+            (&left, a.clone(), t.credentials(&a, t.full())),
+            (&right, b.clone(), t.credentials(&b, t.full())),
+        )
+        .await;
+        let (mut ab, mut ba) =
+            testing::greeted((dialed.unwrap(), &left), (accepted.unwrap(), &right))
+                .await
+                .unwrap();
+        if split {
+            let lanes = || -> (Box<dyn SessionStream>, Box<dyn SessionStream>) {
+                let (near, far) = tokio::io::duplex(8192);
+                (Box::new(near), Box::new(far))
+            };
+            let (near, far) = (0..4).map(|_| lanes()).unzip();
+            ab.attach_lanes(near).unwrap();
+            ba.attach_lanes(far).unwrap();
+        }
+        let (tx_left, mut on_left) = tokio::sync::mpsc::channel(1);
+        let (tx_right, mut on_right) = tokio::sync::mpsc::channel(1);
+        let from_left = ab.channels.handle.clone();
+        let from_right = ba.channels.handle.clone();
+        let driving_left = rocky_platform::task::spawn(ab.drive(tx_left));
+        let driving_right = rocky_platform::task::spawn(ba.drive(tx_right));
+        let take_left = from_left.open().await.unwrap();
+        let take_right = from_right.open().await.unwrap();
+        let mut give_left = on_left.recv().await.unwrap();
+        let mut give_right = on_right.recv().await.unwrap();
+        let (left_page, release_left) = left.gate_next_receive().await;
+        let (right_page, release_right) = right.gate_next_receive().await;
+        let exchange = async |mut session: crate::network::NativeSession,
+                              replica: &EncryptedReplica<TypedRows>| {
+            let report = session.catch_up(replica, t.items, quota).await.unwrap();
+            assert_eq!(report.frames, 30);
+            assert_eq!(session.sent_counts.credits, 1);
+            session.close().await.unwrap();
+        };
+        let (served_left, served_right, (), (), ()) = tokio::join!(
+            give_left.serve_to_end(&left),
+            give_right.serve_to_end(&right),
+            exchange(take_left, &left),
+            exchange(take_right, &right),
+            async {
+                left_page.await.unwrap();
+                right_page.await.unwrap();
+                release_left.send(()).unwrap();
+                release_right.send(()).unwrap();
+            }
+        );
+        served_left.unwrap();
+        served_right.unwrap();
+        driving_left.abort();
+        driving_right.abort();
+        let rows = "SELECT key,title,done FROM items ORDER BY key";
+        let merged = rows_of(&left, rows).await;
+        assert_eq!(merged.len(), 60);
+        assert_eq!(merged, rows_of(&right, rows).await);
+        assert_eq!(
+            left.blockers().await.unwrap(),
+            right.blockers().await.unwrap()
+        );
+    }
+}

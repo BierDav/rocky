@@ -386,7 +386,7 @@ impl NativeSession {
     ) -> Result<(GraphState, GraphSnapshot), Error> {
         let graph = self.graph_snapshot(replica).await?;
         let state = GraphState {
-            statements: crate::network::tips::graph_digest(&graph)?,
+            statements: graph.digest,
             followed: replica
                 .allowed_followed_tip(&self.presented, &self.credentials)
                 .await?,

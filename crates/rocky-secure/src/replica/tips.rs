@@ -32,6 +32,23 @@ thread_local! {
     pub(crate) static LISTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone)]
+pub(crate) struct GraphSnapshot {
+    pub(crate) ids: Arc<[Commitment]>,
+    pub(crate) digest: Commitment,
+}
+
+pub(super) struct ListedTips {
+    snapshot: GraphSnapshot,
+    writes: Arc<sqlite::Writes>,
+    table: String,
+    version: u64,
+}
+
+pub(crate) fn ids_digest(ids: &[Commitment]) -> Result<Commitment, Error> {
+    Ok(rocky_core::commitment("rocky.tip-graph.v1", &encode(&ids)?))
+}
+
 pub(crate) struct StatementPage(Vec<Vec<SqlValue>>);
 
 impl StatementPage {
@@ -282,6 +299,7 @@ pub struct LineNode {
 
 #[derive(Default)]
 pub(super) struct GraphCache {
+    tokens: HashMap<Scope, Commitment>,
     writable: Option<WritableContext>,
     manifests: HashMap<TipId, Commitment>,
     pub(super) paths: HashMap<(Scope, TipId), FollowedPath>,
@@ -315,6 +333,28 @@ struct WritableContext {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(crate) fn graph_token(&self, domain: Scope) -> Result<Commitment, Error> {
+        let mut cache = self
+            .graph_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(token) = cache.tokens.get(&domain) {
+            return Ok(*token);
+        }
+        let mut metadata = Vec::new();
+        if let Some(graph) = self.graphs.get(&domain) {
+            for record in TipRecord::all(graph) {
+                metadata.push(record.id()?);
+            }
+        }
+        #[cfg(test)]
+        TOKEN_IDS.update(|count| count + metadata.len());
+        metadata.sort_unstable();
+        metadata.dedup();
+        let token = ids_digest(&metadata)?;
+        cache.tokens.insert(domain, token);
+        Ok(token)
+    }
     pub(crate) async fn listed_tip_page(&self, ids: &[Commitment]) -> Result<StatementPage, Error> {
         if ids.is_empty() {
             return Ok(StatementPage(Vec::new()));
@@ -1865,10 +1905,27 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         presented: &CredentialChain,
         peer: &CredentialChain,
-    ) -> Result<Vec<Commitment>, Error> {
+    ) -> Result<GraphSnapshot, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let inner = flushed(inner, &self.inner).await?;
+        let mut inner = flushed(inner, &self.inner).await?;
         inner.allow_tip_graph(presented, peer).await?;
+        if let Some(cached) = &inner.listed_tips
+            && cached.writes.table_count(&cached.table) == cached.version
+        {
+            return Ok(cached.snapshot.clone());
+        }
+        let table = "secure_tip_statements";
+        let table = inner
+            .conn
+            .names()
+            .physical(table)
+            .unwrap_or(table)
+            .to_owned();
+        let writes = inner
+            .conn
+            .connection()
+            .watch_writes([(table.clone(), true)])?;
+        let version = writes.table_count(&table);
         let records = collect_rows(
             inner
                 .conn
@@ -1879,16 +1936,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .await?,
         )
         .await?;
-        drop(inner);
         #[cfg(test)]
         LISTED_IDS.update(|count| count + records.len());
-        records
+        let ids = records
             .iter()
             .map(|record| match record.as_slice() {
                 [SqlValue::Blob(id)] => super::checkpoint::row_of(id),
                 _ => Err(Error::Corrupt("tip statement id".into())),
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot = GraphSnapshot {
+            digest: ids_digest(&ids)?,
+            ids: ids.into(),
+        };
+        inner.listed_tips = Some(ListedTips {
+            snapshot: snapshot.clone(),
+            writes,
+            table,
+            version,
+        });
+        Ok(snapshot)
     }
     pub(crate) async fn listed_tip_statements(
         &self,

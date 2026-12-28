@@ -93,6 +93,12 @@ impl Offered {
             }
         }
         positions.sort_unstable();
+        if page
+            .next
+            .is_some_and(|cursor| positions.binary_search(&cursor).is_err())
+        {
+            return Err(denied("row cursor outside page"));
+        }
         for (author, sequence) in positions {
             let end = self.ends.entry(author).or_default();
             if sequence == *end {
@@ -255,12 +261,10 @@ impl NativeSession {
     ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
-        let report = timeout(
-            REQUEST_LIMIT,
-            self.receive_range(replica, scope, quota, take_state, lacked),
-        )
-        .await
-        .map_err(|_| link::timed_out("row transfer lifetime timeout"))??;
+        let report = self
+            .row_limit()
+            .run(self.receive_range(replica, scope, quota, take_state, lacked))
+            .await?;
         if !report.exhausted && !report.behind && report.state.is_none() {
             self.resolve_revoked_heads(replica, scope).await?;
             if !report.stalled() {
@@ -408,6 +412,9 @@ impl NativeSession {
             after = page.next;
             if after.is_none() {
                 break;
+            }
+            if incomplete == 0 {
+                self.advance_rows();
             }
         }
         let mut frontier = replica.durable_frontier(scope).await?;
@@ -577,9 +584,10 @@ impl NativeSession {
                 return Ok(pushed);
             }
             if page.next.is_some() {
-                return timeout(REQUEST_LIMIT, self.upload(replica, scope, quota))
-                    .await
-                    .map_err(|_| link::timed_out("row transfer lifetime timeout"))?;
+                return self
+                    .row_limit()
+                    .run(self.upload(replica, scope, quota))
+                    .await;
             }
             pushed.count(&page);
             self.send_push(page).await?;

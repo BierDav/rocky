@@ -218,8 +218,8 @@ impl PublicationView {
             let access = snapshot.access.scopes.get(&scope).ok_or(Error::Conflict)?;
             let writes = inner.sync_digest(&key).await?;
             let local = inner.frontier(scope).await?;
-            let remote = self.confirmed(inner, &key).await?;
-            let leaf = leaf(scope, *access, writes, &local, &remote)?;
+            let remote = inner.recorded_frontier(self.peer, scope).await?;
+            let leaf = leaf(scope, *access, writes, &local, remote.as_ref())?;
             if let Some(old) = snapshot.leaves.insert(scope, leaf) {
                 snapshot.set.remove(SCOPE_LEAF, &old);
             }
@@ -328,23 +328,6 @@ impl PublicationView {
             scopes: access,
         })
     }
-
-    async fn confirmed<A: RowApplication>(
-        &self,
-        inner: &Inner<A>,
-        key: &[u8],
-    ) -> Result<Vec<(Commitment, i64, i64)>, Error> {
-        let mut rows = inner.conn.query("SELECT author,held,applied FROM secure_peer_frontiers WHERE peer=? AND scope=? ORDER BY author", [PeerId::of(self.peer).as_bytes().to_vec(),key.to_vec()]).await?;
-        let mut reports = Vec::new();
-        while let Some(row) = rows.next().await? {
-            reports.push((
-                checkpoint::row_of(&row.get::<Vec<u8>>(0)?)?,
-                row.get(1)?,
-                row.get(2)?,
-            ));
-        }
-        Ok(reports)
-    }
 }
 
 fn leaf(
@@ -352,10 +335,51 @@ fn leaf(
     access: Commitment,
     writes: Commitment,
     local: &ScopeFrontier,
-    remote: &[(Commitment, i64, i64)],
+    remote: Option<&ScopeFrontier>,
 ) -> Result<Commitment, Error> {
     Ok(rocky_core::commitment(
         "rocky.link-reports.v1",
         &encode(&(scope, access, writes, local, remote))?,
     ))
+}
+
+#[cfg(test)]
+impl PublicationView {
+    pub(crate) async fn check_full<A: RowApplication>(
+        &self,
+        replica: &EncryptedReplica<A>,
+    ) -> Option<Commitment> {
+        let actual = self.read(replica).await.map(|stamp| stamp.root);
+        let inner = replica.inner.lock(Class::Background).await;
+        let time = now().unwrap();
+        let full = async {
+            if time >= self.expires
+                || inner.peer_tip(self.peer) != Some(inner.workspace.tip)
+                || inner.private_schema().await?
+            {
+                return Err(Error::Conflict);
+            }
+            let access = self.access(&inner, time).await?;
+            let graph = Root::recount(&inner.conn, &[])?.digest(&[])?;
+            let mut set = LtHash16::new();
+            for (key, scope) in &self.scopes {
+                let writes = Root::recount(&inner.conn, key)?.digest(key)?;
+                let local = inner.scan_tip_frontier(*scope).await?;
+                let remote = inner.recorded_frontier(self.peer, *scope).await?;
+                let entry = leaf(
+                    *scope,
+                    access.scopes[scope],
+                    writes,
+                    &local,
+                    remote.as_ref(),
+                )?;
+                set.add(SCOPE_LEAF, &entry);
+            }
+            self.digest(&access, graph, &set)
+        }
+        .await
+        .ok();
+        assert_eq!(actual, full);
+        actual
+    }
 }

@@ -1257,10 +1257,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
         peer: PublicKey,
         scope: ResourceScope,
     ) -> Result<Option<ScopeFrontier>, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        self.inner
+            .lock(Class::Background)
+            .await
+            .recorded_frontier(peer, scope)
+            .await
+    }
+}
+impl<A: RowApplication> Inner<A> {
+    pub(crate) async fn recorded_frontier(
+        &self,
+        peer: PublicKey,
+        scope: ResourceScope,
+    ) -> Result<Option<ScopeFrontier>, Error> {
         let mut logs = Vec::new();
         for record in collect_rows(
-            inner
+            self
                 .conn
                 .query(
                     "SELECT author,held,applied FROM secure_peer_frontiers WHERE peer=? AND scope=? ORDER BY author",
@@ -1287,6 +1299,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((!logs.is_empty()).then_some(ScopeFrontier { scope, logs }))
     }
+}
+impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn exchange_frontiers(
         &self,
         peer: PublicKey,

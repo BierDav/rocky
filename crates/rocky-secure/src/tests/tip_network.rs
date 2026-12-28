@@ -1227,3 +1227,50 @@ async fn unchanged_comparisons_do_not_visit_old_statement_ids() {
     }
     assert_eq!(visits, [(0, 0); 3]);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn comparison_roots_follow_only_committed_public_records_and_writes() {
+    async fn stored(replica: &EncryptedReplica<Employees>) -> Vec<Vec<rocky_core::SqlValue>> {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        crate::storage::rows(
+            &inner.conn,
+            "SELECT scope,entries,digest FROM secure_sync_roots ORDER BY scope",
+        )
+        .await
+        .unwrap()
+    }
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let mut a = super::revocations::open(&f, &dir, "roots.db", &key).await;
+    let addition = [movement(&f, "first", None, a.followed_tip().await)];
+    let empty = stored(&a).await;
+    a.fail_publication_after(3).await;
+    assert!(a.receive_tip_statements(&addition).await.is_err());
+    assert_eq!(stored(&a).await, empty);
+    assert_eq!(a.receive_tip_statements(&addition).await.unwrap(), 1);
+    let listed = stored(&a).await;
+    assert_ne!(listed, empty);
+    assert_eq!(a.receive_tip_statements(&addition).await.unwrap(), 0);
+    assert_eq!(stored(&a).await, listed);
+    let frame = super::revocations::insert(&a, &f, 1, "one").await;
+    let written = stored(&a).await;
+    assert_ne!(written, listed);
+    assert_eq!(a.receive(frame).await.unwrap(), ReceiveStatus::Duplicate);
+    assert_eq!(stored(&a).await, written);
+    for damage in [
+        "UPDATE secure_sync_roots SET digest=zeroblob(32)",
+        "DELETE FROM secure_sync_roots",
+    ] {
+        a.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .conn
+            .execute(damage, ())
+            .await
+            .unwrap();
+        a.close().await;
+        a = super::revocations::open(&f, &dir, "roots.db", &key).await;
+        assert_eq!(stored(&a).await, written);
+    }
+}

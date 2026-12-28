@@ -155,7 +155,7 @@ async fn one_sync_is_enough_to_finalize_every_missed_seal() -> Result<(), Failur
 }
 
 #[tokio::test]
-async fn a_device_closed_while_finalizing_missed_seals_continues_after_reopening()
+async fn a_device_closes_cleanly_while_missed_seals_are_finalized_and_has_them_after_reopening()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {

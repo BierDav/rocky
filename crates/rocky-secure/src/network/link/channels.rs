@@ -1856,14 +1856,45 @@ pub(crate) mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn the_next_reconcile_starts_behind_a_cancelled_pass_on_a_full_link() {
+        let mut channels = channels();
+        let first = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        fill(&channels);
+        drop(first);
+
+        let handle = channels.handle.clone();
+        let mut next = Box::pin(handle.begin_reconcile());
+        assert!(futures_now(&mut next).is_none());
+        channels.outgoing.try_recv().unwrap();
+        assert!(futures_now(&mut next).is_none());
+        channels.outgoing.try_recv().unwrap();
+        drop(next.await.unwrap());
+        let markers = drain(&mut channels)
+            .into_iter()
+            .filter_map(|frame| match frame.message {
+                Message::Reconcile {
+                    generation,
+                    started,
+                } => Some((generation, started)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(markers, [(0, false), (1, true), (1, false)]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn a_dropped_reconcile_finish_waits_for_the_queue_instead_of_vanishing() {
         let mut channels = channels();
         let reconcile = channels.handle.begin_reconcile().await.unwrap();
         drain(&mut channels);
         fill(&channels);
         drop(reconcile);
-        assert!(channels.handle.begin_reconcile().await.is_err());
+        let handle = channels.handle.clone();
+        let mut draining = Box::pin(handle.drain());
+        assert!(futures_now(&mut draining).is_none());
         let written = drain(&mut channels);
+        draining.await.unwrap();
         assert!(matches!(
             written.last().unwrap().message,
             Message::Reconcile {

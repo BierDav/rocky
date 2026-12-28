@@ -896,6 +896,7 @@ impl NativeSession {
         &mut self,
         left: &mut u8,
     ) -> Result<Option<Box<CheckpointPage>>, Error> {
+        let _page = self.transfer.start();
         let mut message = self.answered().await?;
         let source = match message {
             Message::Checkpoints(CheckpointMessage::CheckpointPaused) => {
@@ -903,6 +904,7 @@ impl NativeSession {
                 return Ok(None);
             }
             Message::Checkpoints(CheckpointMessage::CheckpointOrigin { signed }) => {
+                self.transfer.advance();
                 message = self.answered().await?;
                 Some(signed)
             }

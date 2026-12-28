@@ -120,7 +120,7 @@ impl Grant {
         match session.row_message().await? {
             Message::Rows(RowMessage::Credit { through }) if through == session.sent => {
                 if self.window.pages > 0 {
-                    session.advance_rows();
+                    session.transfer.advance();
                     if let SessionIo::Channel(io) = &session.stream {
                         io.record_peer_window_progress();
                     }
@@ -277,7 +277,7 @@ mod tests {
             grant.window.charge(1024, Some(1)).unwrap();
         }
         let start = tokio::time::Instant::now();
-        let _deadline = session.row_limit();
+        let _deadline = session.transfer.start();
         let working = async {
             loop {
                 tokio::time::sleep(WORKING_INTERVAL).await;

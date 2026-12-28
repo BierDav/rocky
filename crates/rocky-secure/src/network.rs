@@ -354,7 +354,7 @@ pub struct NativeSession {
     peer_chain: crate::wire::Chain,
     chains: ChainTable,
     row_receipt: Option<(u64, rows::Offered)>,
-    row_progress: Option<tokio::sync::watch::Sender<rocky_platform::time::Instant>>,
+    transfer: deadline::Transfer,
     page_origins: checkpoints::PageOrigins,
     signing: Commitment,
     binding: Commitment,
@@ -474,7 +474,7 @@ impl NativeSession {
             peer_chain: crate::wire::Chain::new(peer.credentials.clone())?,
             chains: Default::default(),
             row_receipt: None,
-            row_progress: None,
+            transfer: Default::default(),
             page_origins: Default::default(),
             credentials: peer.credentials,
             presented: hello.credentials.clone(),
@@ -609,30 +609,40 @@ impl NativeSession {
                 .get_or_insert_with(|| trace::Request::start(&self.span, channel, family))
                 .sent(length);
         }
-        let deadline = self.request_deadline(self.request.as_ref());
-        let written = rocky_platform::time::timeout_at(deadline, async {
-            match &mut self.stream {
-                SessionIo::Channel(channel) => {
-                    let bulk = matches!(
-                        &message,
-                        Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
-                            | Message::Chains(_)
-                            | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. })
-                    );
-                    channel.send(frame, bulk).await
+        let limit = self.transfer.limit(self.request.as_ref());
+        let written = limit
+            .within(async {
+                match &mut self.stream {
+                    SessionIo::Channel(channel) => {
+                        let bulk = matches!(
+                            &message,
+                            Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
+                                | Message::Chains(_)
+                                | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. })
+                        );
+                        channel.send(frame, bulk, &self.transfer).await
+                    }
+                    SessionIo::Native(stream) => write_frame(stream, &frame).await,
                 }
-                SessionIo::Native(stream) => write_frame(stream, &frame).await,
-            }
-        })
-        .await;
+            })
+            .await;
         match written {
-            Ok(result) => result?,
-            Err(_) => {
+            Some(result) => result?,
+            None => {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }
                 return Err(link::timed_out("request lifetime timeout"));
             }
+        }
+        if matches!(
+            message,
+            Message::Checkpoints(
+                CheckpointMessage::CheckpointRows { .. }
+                    | CheckpointMessage::CheckpointOrigin { .. }
+            ) | Message::Chains(_)
+        ) {
+            self.transfer.advance();
         }
         tracing::trace!(name: "dispatched", family, bytes = length, serving = self.serving);
         #[cfg(any(test, feature = "qualification"))]
@@ -694,8 +704,9 @@ impl NativeSession {
     }
     async fn receive_with_idle(&mut self, idle: bool) -> Result<Message, Error> {
         let bytes = match &mut self.stream {
-            SessionIo::Channel(channel) if idle => channel.receive_with_idle(true).await,
-            SessionIo::Channel(channel) => channel.receive().await,
+            SessionIo::Channel(channel) => {
+                channel.receive_with_progress(idle, &self.transfer).await
+            }
             SessionIo::Native(stream) => read_frame(stream).await,
         };
         let bytes = match bytes {
@@ -742,10 +753,12 @@ impl NativeSession {
         Ok(message)
     }
     async fn answered(&mut self) -> Result<Message, Error> {
-        let deadline = self.request_deadline(self.pipelined.front().or(self.request.as_ref()));
-        match rocky_platform::time::timeout_at(deadline, self.answered_with_idle(false)).await {
-            Ok(result) => result,
-            Err(_) => {
+        let limit = self
+            .transfer
+            .limit(self.pipelined.front().or(self.request.as_ref()));
+        match limit.within(self.answered_with_idle(false)).await {
+            Some(result) => result,
+            None => {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }
@@ -854,9 +867,9 @@ impl NativeSession {
                     None
                 };
                 let limit = match &message {
-                    Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. }) => {
-                        self.row_limit()
-                    }
+                    Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. })
+                    | Message::Checkpoints(CheckpointMessage::CheckpointPull { .. })
+                    | Message::HeldChanges(HeldMessage::Pull { .. }) => self.transfer.start(),
                     _ => deadline::Limit::request(),
                 };
                 limit

@@ -4,7 +4,7 @@ use tokio::sync::watch;
 
 pub(super) enum Limit {
     Request(Instant),
-    Rows(watch::Receiver<Instant>),
+    Transfer(watch::Receiver<Instant>),
     Queued {
         since: Instant,
         progress: watch::Receiver<Instant>,
@@ -19,7 +19,7 @@ impl Limit {
     fn deadline(&self) -> Instant {
         match self {
             Self::Request(deadline) => *deadline,
-            Self::Rows(progress) => *progress.borrow(),
+            Self::Transfer(progress) => *progress.borrow(),
             Self::Queued { since, progress } => (*progress.borrow()).max(*since) + REQUEST_LIMIT,
         }
     }
@@ -28,27 +28,40 @@ impl Limit {
         self,
         work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
+        self.within(work)
+            .await
+            .ok_or_else(|| link::timed_out("request lifetime timeout"))?
+    }
+
+    pub(super) async fn within<T>(self, work: impl Future<Output = T>) -> Option<T> {
         tokio::pin!(work);
         loop {
             let until = self.deadline();
             match timeout_at(until, &mut work).await {
-                Ok(result) => return result,
+                Ok(result) => return Some(result),
                 Err(_) if self.deadline() > until => {}
-                Err(_) => return Err(link::timed_out("request lifetime timeout")),
+                Err(_) => return None,
             }
         }
     }
 }
 
-impl NativeSession {
-    pub(super) fn row_limit(&mut self) -> Limit {
+#[derive(Default)]
+pub(super) struct Transfer {
+    progress: Option<watch::Sender<Instant>>,
+}
+
+impl Transfer {
+    pub(super) fn start(&mut self) -> Limit {
         let (progress, deadline) = watch::channel(Instant::now() + REQUEST_LIMIT);
-        self.row_progress = Some(progress);
-        Limit::Rows(deadline)
+        self.progress = Some(progress);
+        Limit::Transfer(deadline)
     }
 
-    pub(super) fn advance_rows(&self) {
-        if let Some(progress) = &self.row_progress {
+    pub(super) fn advance(&self) {
+        if let Some(progress) = &self.progress
+            && !progress.is_closed()
+        {
             let now = Instant::now();
             progress.send_if_modified(|until| {
                 if now >= *until {
@@ -60,20 +73,21 @@ impl NativeSession {
         }
     }
 
-    pub(super) fn request_deadline(&self, request: Option<&trace::Request>) -> Instant {
-        if let Some(progress) = &self.row_progress
+    pub(super) fn limit(&self, request: Option<&trace::Request>) -> Limit {
+        if let Some(progress) = &self.progress
             && !progress.is_closed()
         {
-            return *progress.borrow();
+            return Limit::Transfer(progress.subscribe());
         }
-        request.map_or_else(|| Instant::now() + REQUEST_LIMIT, trace::Request::deadline)
+        request.map_or_else(Limit::request, |request| Limit::Request(request.deadline()))
     }
+}
 
+impl NativeSession {
     pub(super) async fn row_message(&mut self) -> Result<Message, Error> {
-        let until = self.request_deadline(None);
-        match timeout_at(until, self.receive()).await {
-            Ok(result) => result,
-            Err(_) => {
+        match self.transfer.limit(None).within(self.receive()).await {
+            Some(result) => result,
+            None => {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }

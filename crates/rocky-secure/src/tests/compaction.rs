@@ -450,7 +450,7 @@ fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
         })
         .find(|rival| rival.id().unwrap() < seal.id().unwrap())
 }
-async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
+async fn unpublished_seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
     let tip = replica.followed_tip().await;
     let advances = replica
         .seal_contents(lineage.domain, tip, false)
@@ -470,11 +470,19 @@ async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedS
     {
         return None;
     }
+    Some(seal)
+}
+async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
+    let seal = unpublished_seal_with_rival(lineage, replica).await?;
     Some(publish_seal(lineage, replica, seal).await)
 }
 async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
+    let seal = churn_until_a_seal_has_a_rival(lineage, replica).await;
+    publish_seal(lineage, replica, seal).await
+}
+async fn churn_until_a_seal_has_a_rival(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     for attempt in 0.. {
-        if let Some(seal) = seal_with_rival(lineage, replica).await {
+        if let Some(seal) = unpublished_seal_with_rival(lineage, replica).await {
             return seal;
         }
         churn(replica, 1, &format!("rival{attempt}-")).await;

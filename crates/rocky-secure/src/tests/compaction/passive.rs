@@ -1934,3 +1934,84 @@ async fn a_leftover_automatic_wish_for_an_absent_seal_is_retired_on_opened_store
         0
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_window_outlives_one_request_while_pages_advance() {
+    paced_checkpoint(2).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn a_single_checkpoint_page_outlives_one_request_while_fragments_advance() {
+    paced_checkpoint(5).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn paced_checkpoint(seconds_per_fragment: u64) {
+    use crate::network::link::{Message, channels::Packet, testing};
+
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let [writer, reader] = std::array::from_fn(|_| PrivateKey::new());
+    let source = open(&lineage, &dir, "source", &writer).await;
+    let target = open(&lineage, &dir, "target", &reader).await;
+    let scope = lineage.scope("items");
+    follow_main(&lineage, &source).await;
+    for key in ["a", "b", "c", "d"] {
+        insert(&source, key, &"x".repeat(112 * 1024)).await;
+        session(&source)
+            .await
+            .run(
+                "UPDATE items SET note=? WHERE key=?",
+                vec![text(&"y".repeat(112 * 1024)), text(key)],
+            )
+            .await
+            .unwrap();
+    }
+    seal(&lineage, &source).await;
+    source.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &source).await;
+    exchange_graphs(&source, &target, lineage.domain).await;
+
+    let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+    let (dialed, accepted) = testing::links(
+        near,
+        far,
+        (&target, reader.clone(), lineage.credentials(3, &reader)),
+        (&source, writer.clone(), lineage.credentials(3, &writer)),
+    )
+    .await;
+    let (near, far) = testing::greeted((dialed.unwrap(), &target), (accepted.unwrap(), &source))
+        .await
+        .unwrap();
+    let (mut near, mut far) = (near.channels, far.channels);
+    let mut client = near.handle.open().await.unwrap();
+    let opening = near.outgoing.recv().await.unwrap().into_frame();
+    let mut server = far.accept(opening).unwrap().unwrap();
+    let forward = async {
+        loop {
+            tokio::select! {
+                packet = near.outgoing.recv() => {
+                    far.accept(packet.unwrap().into_frame()).unwrap();
+                }
+                packet = far.outgoing.recv() => {
+                    let frame = packet.unwrap().into_frame();
+                    if matches!(frame.message, Message::Channel(Packet::Data { .. })) {
+                        tokio::time::sleep(std::time::Duration::from_secs(seconds_per_fragment)).await;
+                    }
+                    near.accept(frame).unwrap();
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = client.rebootstrap(&target, scope, 248 * 1024) => { result.unwrap(); }
+        result = server.serve(&source) => panic!("serving ended during the pull: {result:?}"),
+        () = forward => unreachable!(),
+    }
+    assert_eq!(client.sent_counts.checkpoint_requests, 1);
+    assert_eq!(server.sent_counts.checkpoint_pages, 4);
+    let query = "SELECT key,title,note FROM items ORDER BY key";
+    assert_eq!(select(&target, query).await, select(&source, query).await);
+}

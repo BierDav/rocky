@@ -138,6 +138,7 @@ async fn pair_view_distinguishes_signed_heads_at_equal_positions_and_restored_ba
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn pair_view_counts_only_changed_leaves_and_preserves_a_relisted_base() {
+    const STATEMENTS_IN_ONE_HISTORY_COMMIT: usize = 2_000;
     use rocky_credentials::{
         CHECKPOINT_RECORD_FORMAT, CheckpointRecordStatement, SignedCheckpointRecord,
     };
@@ -155,7 +156,9 @@ async fn pair_view_counts_only_changed_leaves_and_preserves_a_relisted_base() {
         let before = pair.check_full(&a).await.unwrap();
         CHANGES.set(0);
         RECOUNTED.set(0);
-        a.receive_tip_statements(&added).await.unwrap();
+        for commit in added.chunks(STATEMENTS_IN_ONE_HISTORY_COMMIT) {
+            a.receive_tip_statements(commit).await.unwrap();
+        }
         assert_eq!(CHANGES.get(), count - previous);
         assert_eq!(RECOUNTED.get(), 0);
         assert_ne!(pair.check_full(&a).await.unwrap(), before);

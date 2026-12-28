@@ -2042,6 +2042,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .revocations
             .clone()
     }
+    pub async fn removals_end(&self, credentials: &CredentialChain) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        credentials
+            .ended_by_removals(&inner.config.revocations)
+            .map_err(credential)
+    }
     pub async fn revocation_digest(&self) -> Result<Commitment, Error> {
         self.inner
             .lock(crate::replica::Class::Background)

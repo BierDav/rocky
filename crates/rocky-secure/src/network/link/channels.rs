@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -136,7 +136,7 @@ struct State {
     slots: BTreeMap<(bool, u16), Slot>,
     ended_before_the_link: BTreeMap<(bool, u16), u64>,
     unsent_ends: BTreeSet<((bool, u16), u64)>,
-    deferred: Vec<Frame>,
+    deferred: VecDeque<Frame>,
     #[cfg(any(test, feature = "qualification"))]
     session_bytes: Option<usize>,
     #[cfg(test)]
@@ -430,17 +430,19 @@ impl Reconcile {
         }
         timeout(
             TIMEOUT,
-            self.handle.send.send(Frame::new(
-                self.handle.direction,
-                Message::Reconcile {
-                    generation: self.generation,
-                    started: false,
-                },
-            )),
+            self.handle.enqueue(
+                Frame::new(
+                    self.handle.direction,
+                    Message::Reconcile {
+                        generation: self.generation,
+                        started: false,
+                    },
+                ),
+                false,
+            ),
         )
         .await
-        .map_err(|_| timed_out("link reconcile close timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))?;
+        .map_err(|_| timed_out("link reconcile close timeout"))??;
         let mut events = self.handle.events.subscribe();
         timeout(TIMEOUT, async {
             loop {
@@ -519,11 +521,49 @@ impl Handle {
         self.queue_locked(&mut state, frame)
     }
     fn queue_locked(&self, state: &mut State, frame: Frame) -> bool {
-        let Err(mpsc::error::TrySendError::Full(frame)) = self.send.try_send(frame) else {
-            return true;
-        };
-        state.deferred.push(frame);
+        if state.deferred.is_empty() {
+            match self.send.try_reserve() {
+                Ok(room) => {
+                    room.send(frame);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return true,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+        }
+        state.deferred.push_back(frame);
         false
+    }
+    fn next_deferred(&self, state: &mut State) -> Option<Frame> {
+        let frame = state.deferred.pop_front()?;
+        if let Message::Reconcile {
+            generation,
+            started: false,
+        } = frame.message
+            && state.reconciling.get(&frame.direction) == Some(&generation)
+        {
+            state.reconciling.remove(&frame.direction);
+            self.events.send_replace(());
+        }
+        Some(frame)
+    }
+    async fn enqueue(&self, frame: Frame, row_data: bool) -> Result<(), Error> {
+        let spare = if row_data { QUEUE - ROW_BACKLOG } else { 0 };
+        loop {
+            let mut room = self
+                .send
+                .reserve_many(spare + 1)
+                .await
+                .map_err(|_| ended(LinkEnded::Link))?;
+            let place = room.next().ok_or_else(|| ended(LinkEnded::Link))?;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(earlier) = self.next_deferred(&mut state) {
+                place.send(earlier);
+            } else {
+                place.send(frame);
+                return Ok(());
+            }
+        }
     }
     fn end(&self, key: (bool, u16), generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -584,7 +624,7 @@ impl Handle {
     ) -> Result<(), Error> {
         let mut finished = None;
         let mut ends = Vec::new();
-        let mut batch = std::collections::VecDeque::from([frame]);
+        let mut batch = VecDeque::from([frame]);
         let mut written = 0;
         while let Some(frame) = batch.pop_front() {
             if let Message::Reconcile {
@@ -616,21 +656,7 @@ impl Handle {
         if !outgoing.is_empty() {
             return Vec::new();
         }
-        let frames = std::mem::take(&mut state.deferred);
-        for frame in &frames {
-            if let Message::Reconcile {
-                generation,
-                started: false,
-            } = frame.message
-                && state.reconciling.get(&frame.direction) == Some(&generation)
-            {
-                state.reconciling.remove(&frame.direction);
-            }
-        }
-        if !frames.is_empty() {
-            self.events.send_replace(());
-        }
-        frames
+        std::iter::from_fn(|| self.next_deferred(&mut state)).collect()
     }
     #[cfg(test)]
     fn pause_after_end_queued(
@@ -727,17 +753,19 @@ impl Handle {
         };
         timeout(
             TIMEOUT,
-            self.send.send(Frame::new(
-                self.direction,
-                Message::Reconcile {
-                    generation,
-                    started: true,
-                },
-            )),
+            self.enqueue(
+                Frame::new(
+                    self.direction,
+                    Message::Reconcile {
+                        generation,
+                        started: true,
+                    },
+                ),
+                false,
+            ),
         )
         .await
-        .map_err(|_| timed_out("link reconcile start timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))?;
+        .map_err(|_| timed_out("link reconcile start timeout"))??;
         Ok(lease)
     }
 
@@ -929,20 +957,15 @@ impl Handle {
         if self.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
-        let spare = if row_data { QUEUE - ROW_BACKLOG } else { 0 };
-        let mut room = timeout(TIMEOUT, self.send.reserve_many(spare + 1))
+        let frame = Frame {
+            channel,
+            through: Vec::new(),
+            direction,
+            message: Message::Channel(packet),
+        };
+        timeout(TIMEOUT, self.enqueue(frame, row_data))
             .await
             .map_err(|_| timed_out("link channel write timeout"))?
-            .map_err(|_| ended(LinkEnded::Link))?;
-        room.next()
-            .ok_or_else(|| ended(LinkEnded::Link))?
-            .send(Frame {
-                channel,
-                through: Vec::new(),
-                direction,
-                message: Message::Channel(packet),
-            });
-        Ok(())
     }
 }
 #[derive(Clone)]
@@ -1498,12 +1521,19 @@ pub(crate) mod tests {
             .collect()
     }
     fn fill(channels: &Channels) {
-        while channels
-            .handle
-            .send
-            .try_send(frame(5, Packet::Working { generation: 9 }))
-            .is_ok()
-        {}
+        let refill = async {
+            loop {
+                channels
+                    .handle
+                    .send_frame((true, 5), Packet::Working { generation: 9 }, false)
+                    .await
+                    .unwrap();
+            }
+        };
+        let refill = tokio::task::unconstrained(refill);
+        tokio::pin!(refill);
+        assert!(futures_now(&mut refill).is_none());
+        assert_eq!(channels.outgoing.len(), QUEUE);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1576,6 +1606,7 @@ pub(crate) mod tests {
         while written.len() < QUEUE + 2 {
             written.push(channels.outgoing.try_recv().unwrap());
             written.extend(channels.handle.take_deferred(&channels.outgoing));
+            rocky_platform::task::yield_now().await;
             fill(&channels);
         }
         assert_eq!(ends(&written[QUEUE..]), [(true, 2, 0)]);

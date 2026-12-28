@@ -260,8 +260,7 @@ async fn a_revoked_peer_learns_its_statement_and_both_sides_end_the_session() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn another_session_version_is_refused_with_the_authentication_error() {
-    let first_parent_format_and_tip_carrying_hello = [1, 10, 30];
-    for version in first_parent_format_and_tip_carrying_hello {
+    for version in [1, 10, 30, crate::network::link::HANDSHAKE_VERSION - 1] {
         refused_session_version(version).await;
     }
 }

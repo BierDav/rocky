@@ -204,6 +204,35 @@ impl RangePage {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn row_window_waiting_for_credit_times_out_on_a_silent_channel() {
+        let channels = link::channels::tests::channels();
+        let mut session = channels
+            .accept(link::Frame {
+                channel: 2,
+                through: Vec::new(),
+                direction: true,
+                message: link::Message::Channel(link::channels::Packet::Open { generation: 0 }),
+            })
+            .unwrap()
+            .unwrap();
+        let mut grant = Grant::new(&session, MAX_SECURE_BYTES);
+        for _ in 1..PAGES {
+            grant.window.charge(1024, Some(1)).unwrap();
+        }
+        let result = grant
+            .send(&mut session, RowMessage::Stop, Some(1), false)
+            .await;
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        let SessionIo::Channel(io) = &session.stream else {
+            panic!("channel")
+        };
+        assert!(io.require_open().is_err());
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn row_window_peak_is_independent_of_the_gap() {
         let transfer = |gap: usize| {

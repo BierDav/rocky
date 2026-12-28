@@ -827,35 +827,48 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let span = trace::serve(&self.span, self.channel(), message.family());
         let awaits_answer = message.awaits_answer();
-        let limit = match &message {
-            Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. }) => self.row_limit(),
-            _ => deadline::Limit::request(),
-        };
         let work = self.working();
         self.serving = true;
         let result = {
             let answer = async {
-                match (message, deliveries, handler) {
-                    (Message::Contacts(message), _, Some(handler)) => {
-                        self.answer_contact(replica, handler, message).await
+                let _window = if let Message::Rows(RowMessage::Upload { scope, .. }) = &message {
+                    deadline::Limit::request()
+                        .run(async {
+                            self.require_holding(replica, *scope).await?;
+                            replica
+                                .authorize_scope_peer(self.peer, &self.credentials, *scope)
+                                .await
+                        })
+                        .await?;
+                    self.receive_window().await?
+                } else {
+                    None
+                };
+                let limit = match &message {
+                    Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. }) => {
+                        self.row_limit()
                     }
-                    (Message::Delivery(message), Some(deliveries), _) => {
-                        self.answer_delivery(deliveries, message).await
-                    }
-                    (message, _, _) => self.answer(replica, message).await,
-                }
+                    _ => deadline::Limit::request(),
+                };
+                limit
+                    .run(async {
+                        match (message, deliveries, handler) {
+                            (Message::Contacts(message), _, Some(handler)) => {
+                                self.answer_contact(replica, handler, message).await
+                            }
+                            (Message::Delivery(message), Some(deliveries), _) => {
+                                self.answer_delivery(deliveries, message).await
+                            }
+                            (message, _, _) => self.answer(replica, message).await,
+                        }
+                    })
+                    .await
             };
-            let result = limit
-                .run(async {
-                    let answer = tracing::Instrument::instrument(answer, span.clone());
-                    tokio::pin!(answer, work);
-                    tokio::select! {
-                        biased;
-                        result = &mut answer => result,
-                        result = &mut work => result,
-                    }
-                })
-                .await;
+            let result = tokio::select! {
+                biased;
+                result = tracing::Instrument::instrument(answer, span.clone()) => result,
+                result = work => result,
+            };
             trace::outcome(&span, &result);
             result
         };

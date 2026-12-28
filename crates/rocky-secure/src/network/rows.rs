@@ -39,6 +39,7 @@ pub(super) enum RowMessage {
         scope: ResourceScope,
         quota: usize,
     },
+    Queued,
     Held(ScopeFrontier),
     FrontierQuery {
         scope: ResourceScope,
@@ -267,6 +268,7 @@ impl NativeSession {
     ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
+        let window = self.receive_window().await?;
         let work = self.working();
         let report = self.row_limit().run(async {
             tokio::select! {
@@ -275,6 +277,7 @@ impl NativeSession {
                 Err(error) = work => Err(error),
             }
         }).await?;
+        drop(window);
         if !report.exhausted && !report.behind && report.state.is_none() {
             self.resolve_revoked_heads(replica, scope).await?;
             if !report.stalled() {
@@ -320,10 +323,6 @@ impl NativeSession {
             report.exhausted = true;
             return Ok(report);
         }
-        let _window = match &self.stream {
-            SessionIo::Channel(io) => Some(io.row_window().await?),
-            SessionIo::Native(_) => None,
-        };
         let mut lower = replica.durable_frontier(scope).await?;
         let mut retried_without_progress = false;
         let mut offered = Offered::new(&lower);
@@ -516,7 +515,8 @@ impl NativeSession {
                     }
                     grant.flush(self).await?;
                     self.send(RowMessage::Replan).await?;
-                    let (current, budget) = self.requested_range(scope, quota, take_state).await?;
+                    let (current, budget) =
+                        Self::requested_range(self.reply().await?, scope, quota, take_state)?;
                     replica
                         .authorize_scope_peer(self.peer, &self.credentials, scope)
                         .await?;
@@ -645,10 +645,7 @@ impl NativeSession {
                 return Ok(pushed);
             }
             if page.next.is_some() {
-                return self
-                    .row_limit()
-                    .run(self.upload(replica, scope, quota))
-                    .await;
+                return self.upload(replica, scope, quota).await;
             }
             pushed.count(&page);
             self.send_push(page).await?;
@@ -657,8 +654,27 @@ impl NativeSession {
         }
     }
 
-    async fn requested_range(
+    pub(super) async fn receive_window(
         &mut self,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Error> {
+        let SessionIo::Channel(io) = &self.stream else {
+            return Ok(None);
+        };
+        let available = io.row_window();
+        tokio::pin!(available);
+        loop {
+            tokio::select! {
+                biased;
+                permit = &mut available => return permit.map(Some),
+                () = rocky_platform::time::sleep(REQUEST_LIMIT / 2), if self.serving => {
+                    self.send(RowMessage::Queued).await?;
+                }
+            }
+        }
+    }
+
+    fn requested_range(
+        response: RowMessage,
         scope: ResourceScope,
         quota: usize,
         take_state: bool,
@@ -667,7 +683,7 @@ impl NativeSession {
             frontier,
             limits: (requested, budget),
             state,
-        } = self.reply::<RowMessage>().await?
+        } = response
         else {
             return Err(denied("unexpected range request"));
         };
@@ -685,15 +701,23 @@ impl NativeSession {
     ) -> Result<Pushed, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.send(RowMessage::Upload { scope, quota }).await?;
-        let (frontier, budget) = self.requested_range(scope, quota, false).await?;
-        let pushed = self
-            .export_range(replica, frontier, quota, false, budget)
-            .await?;
-        let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
-            return Err(denied("unexpected upload receipt"));
-        };
-        self.record_receipt(replica, frontier).await?;
-        Ok(pushed)
+        let mut response = self.reply::<RowMessage>().await?;
+        while matches!(response, RowMessage::Queued) {
+            response = self.reply::<RowMessage>().await?;
+        }
+        let (frontier, budget) = Self::requested_range(response, scope, quota, false)?;
+        self.row_limit()
+            .run(async {
+                let pushed = self
+                    .export_range(replica, frontier, quota, false, budget)
+                    .await?;
+                let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
+                    return Err(denied("unexpected upload receipt"));
+                };
+                self.record_receipt(replica, frontier).await?;
+                Ok(pushed)
+            })
+            .await
     }
 
     async fn send_push(&mut self, mut page: RangePage) -> Result<(), Error> {

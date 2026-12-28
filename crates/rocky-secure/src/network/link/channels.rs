@@ -970,13 +970,16 @@ impl Io {
         }
         Ok(())
     }
-    pub(crate) async fn row_window(&self) -> Result<OwnedSemaphorePermit, Error> {
-        self.handle
-            .row_windows
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ended(LinkEnded::Link))
+    pub(crate) fn row_window(
+        &self,
+    ) -> impl Future<Output = Result<OwnedSemaphorePermit, Error>> + use<> {
+        let windows = self.handle.row_windows.clone();
+        async move {
+            windows
+                .acquire_owned()
+                .await
+                .map_err(|_| ended(LinkEnded::Link))
+        }
     }
     pub(crate) fn require_readmission(&self) {
         self.handle.close();

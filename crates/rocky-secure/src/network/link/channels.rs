@@ -1702,6 +1702,44 @@ pub(crate) mod tests {
         assert_eq!(session.sent, 4);
     }
 
+    fn checkpoint_rows(scope: ResourceScope, fragments: usize) -> CheckpointMessage {
+        CheckpointMessage::CheckpointRows {
+            page: Box::new(CheckpointPage {
+                scope,
+                checkpoint: [0; 32],
+                after: None,
+                rows: EncryptedPackage {
+                    scope,
+                    generation: rocky_core::KeyEpoch::new(1, &[1; 32]),
+                    kind: PackageKind::Checkpoint,
+                    bytes: vec![1; FRAGMENT * fragments],
+                },
+                next: None,
+                origin: [0; 32],
+                source: None,
+            }),
+            last: true,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_checkpoint_writer_still_times_out_at_the_bulk_limit() {
+        let channels = channels();
+        let mut server = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let page = checkpoint_rows(crate::tests::Fixture::new().public, BULK_BACKLOG + 1);
+        let start = tokio::time::Instant::now();
+        let limit = server.transfer.start();
+        let error = limit.run(server.send(page)).await.unwrap_err();
+        assert!(error.to_string().contains("link channel write timeout"));
+        assert_eq!(start.elapsed(), TIMEOUT);
+        assert_eq!(channels.outgoing.len(), BULK_BACKLOG);
+        assert_eq!(server.sent, 0);
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn checkpoint_pages_share_the_row_backlog_and_leave_short_messages_room() {
         let channels = channels();
@@ -1720,23 +1758,7 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        let page = pages.send(CheckpointMessage::CheckpointRows {
-            page: Box::new(CheckpointPage {
-                scope,
-                checkpoint: [0; 32],
-                after: None,
-                rows: EncryptedPackage {
-                    scope,
-                    generation: rocky_core::KeyEpoch::new(1, &[1; 32]),
-                    kind: PackageKind::Checkpoint,
-                    bytes: vec![1; FRAGMENT * 12],
-                },
-                next: None,
-                origin: [0; 32],
-                source: None,
-            }),
-            last: true,
-        });
+        let page = pages.send(checkpoint_rows(scope, 12));
         tokio::pin!(page);
         assert!(futures_now(&mut page).is_none());
         assert_eq!(channels.outgoing.len(), 16);

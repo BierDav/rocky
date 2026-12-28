@@ -4,12 +4,9 @@ use crate::TipStatement;
 const PAGE: usize = 32;
 mod diff;
 mod history;
-pub(super) use diff::GraphSnapshot;
-use diff::{ids_digest, range_ids};
-
-pub(super) fn graph_digest(graph: &[Commitment]) -> Result<Commitment, Error> {
-    ids_digest(graph)
-}
+pub(super) use crate::replica::tips::GraphSnapshot;
+use crate::replica::tips::ids_digest;
+use diff::range_ids;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum TipMessage {
@@ -108,16 +105,20 @@ impl NativeSession {
                     self.tip_graph = None;
                 }
                 let graph = self.served_graph(replica).await?;
-                let ids = range_ids(&graph, prefix, depth)?;
+                let ids = range_ids(&graph.ids, prefix, depth)?;
                 self.send(TipMessage::Summary {
-                    digest: ids_digest(ids)?,
+                    digest: if depth == 0 {
+                        graph.digest
+                    } else {
+                        ids_digest(ids)?
+                    },
                     count: ids.len(),
                 })
                 .await
             }
             TipMessage::Ids { prefix, depth } => {
                 let graph = self.served_graph(replica).await?;
-                let ids = range_ids(&graph, prefix, depth)?;
+                let ids = range_ids(&graph.ids, prefix, depth)?;
                 if ids.len() > PAGE {
                     return Err(denied("tip identifiers quota"));
                 }
@@ -130,7 +131,7 @@ impl NativeSession {
                 let graph = self.served_graph(replica).await?;
                 let held: Vec<_> = ids
                     .into_iter()
-                    .filter(|id| graph.binary_search(id).is_ok())
+                    .filter(|id| graph.ids.binary_search(id).is_ok())
                     .collect();
                 let statements = replica.listed_tip_statements(&held).await?;
                 let mut pages = statement_pages(statements)?;
@@ -183,7 +184,7 @@ impl NativeSession {
         initiator: bool,
     ) -> Result<(), Error> {
         let graph = diff::snapshot(replica, &self.presented, &self.credentials).await?;
-        let digest = graph_digest(&graph)?;
+        let digest = graph.digest;
         let TipMessage::Digest(theirs) = self
             .swap_tips(initiator, TipMessage::Digest(digest))
             .await?

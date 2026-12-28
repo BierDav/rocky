@@ -65,7 +65,7 @@ impl NativeSession {
         let mut ranges = vec![Range {
             prefix: [0; 32],
             depth: 0,
-            ids: snapshot,
+            ids: &snapshot.ids,
         }];
         let mut leaves = Vec::new();
         let mut ids = 0;
@@ -172,14 +172,18 @@ impl NativeSession {
         if let Some(initiator) = handshake {
             let difference = self.admission_difference(initiator, snapshot).await?;
             return self
-                .exchange_history(replica, initiator, snapshot, difference)
+                .exchange_history(replica, initiator, &snapshot.ids, difference)
                 .await;
         }
         let mut learned = Vec::new();
         let mut pushed = false;
-        let mut ranges = vec![([0; 32], 0u16, snapshot.as_ref())];
+        let mut ranges = vec![([0; 32], 0u16, snapshot.ids.as_ref())];
         while let Some((prefix, depth, ids)) = ranges.pop() {
-            let digest = ids_digest(ids)?;
+            let digest = if depth == 0 {
+                snapshot.digest
+            } else {
+                ids_digest(ids)?
+            };
             self.send(TipMessage::Range { prefix, depth }).await?;
             let TipMessage::Summary {
                 digest: theirs,
@@ -284,14 +288,12 @@ impl NativeSession {
     }
 }
 
-pub(in crate::network) type GraphSnapshot = std::sync::Arc<[Commitment]>;
-
 pub(super) async fn snapshot<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     presented: &CredentialChain,
     peer: &CredentialChain,
 ) -> Result<GraphSnapshot, Error> {
-    Ok(replica.listed_tip_ids(presented, peer).await?.into())
+    replica.listed_tip_ids(presented, peer).await
 }
 
 fn in_range(id: &Commitment, prefix: &Commitment, depth: u16) -> bool {
@@ -304,6 +306,9 @@ pub(super) fn range_ids(
     prefix: Commitment,
     depth: u16,
 ) -> Result<&[Commitment], Error> {
+    if depth == 0 {
+        return Ok(graph);
+    }
     if depth > 256 {
         return Err(denied("tip range depth"));
     }
@@ -311,9 +316,6 @@ pub(super) fn range_ids(
     let suffix = &graph[start..];
     let count = suffix.partition_point(|id| in_range(id, &prefix, depth));
     Ok(&suffix[..count])
-}
-pub(super) fn ids_digest(ids: &[Commitment]) -> Result<Commitment, Error> {
-    Ok(rocky_core::commitment("rocky.tip-graph.v1", &encode(&ids)?))
 }
 fn verify_missing(statements: &[TipStatement], wanted: &[Commitment]) -> Result<(), Error> {
     let received = statements

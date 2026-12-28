@@ -384,8 +384,6 @@ async fn scope_states<A: RowApplication>(
             .revocations
             .exchange_digest(now()?)
             .map_err(credential)?;
-        let mut metadata_by_domain =
-            std::collections::HashMap::<rocky_core::Scope, Commitment>::new();
         let mut read = Vec::with_capacity(scopes.len());
         for &scope in scopes {
             let frontier = inner.frontier(scope).await?;
@@ -394,23 +392,8 @@ async fn scope_states<A: RowApplication>(
                 .iter()
                 .map(|log| (log.author, log.held))
                 .collect();
-            let metadata = match metadata_by_domain.entry(scope.domain) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut metadata = Vec::new();
-                    if let Some(graph) = inner.graphs.get(&scope.domain) {
-                        for record in crate::replica::tips::TipRecord::all(graph) {
-                            metadata.push(record.id()?);
-                        }
-                    }
-                    #[cfg(test)]
-                    crate::replica::tips::TOKEN_IDS.update(|count| count + metadata.len());
-                    metadata.sort_unstable();
-                    metadata.dedup();
-                    entry.insert(tips::graph_digest(&metadata)?)
-                }
-            };
-            let bytes = encode(&(logs, *metadata, revocations))?;
+            let metadata = inner.graph_token(scope.domain)?;
+            let bytes = encode(&(logs, metadata, revocations))?;
             #[cfg(test)]
             SCOPE_TOKEN_BYTES.update(|total| total + bytes.len());
             read.push((

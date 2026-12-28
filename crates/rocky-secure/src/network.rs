@@ -331,6 +331,8 @@ pub(crate) struct SentCounts {
     pub ranges: usize,
     pub acknowledgments: usize,
     pub checkpoint_requests: usize,
+    pub seal_offers: Vec<(ResourceScope, Commitment)>,
+    pub checkpoint_offers: usize,
     pub checkpoint_origins: usize,
     pub checkpoint_pages: usize,
     pub held_frames: usize,
@@ -545,6 +547,12 @@ impl NativeSession {
             Message::Rows(RowMessage::Range { .. }) => self.sent_counts.ranges += 1,
             Message::Rows(RowMessage::Held(_)) => self.sent_counts.acknowledgments += 1,
             Message::Rows(RowMessage::Credit { .. }) => self.sent_counts.credits += 1,
+            Message::Checkpoints(CheckpointMessage::SealOffer { scope, seal }) => {
+                self.sent_counts.seal_offers.push((*scope, *seal))
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOffers { .. }) => {
+                self.sent_counts.checkpoint_offers += 1
+            }
             Message::Checkpoints(CheckpointMessage::CheckpointPull { .. }) => {
                 if self.disconnect_before_pull
                     && let SessionIo::Channel(channel) = &self.stream

@@ -625,7 +625,7 @@ mod tests {
     fn only_current_link_name_and_handshake_label() {
         assert_eq!(
             session_label(HANDSHAKE_VERSION),
-            "rocky.link.v48",
+            "rocky.link.v49",
             "the cryptographic handshake accepts one current version"
         );
     }

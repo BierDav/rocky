@@ -62,6 +62,70 @@ pub(super) enum RowMessage {
     },
 }
 
+pub(super) struct Offered {
+    scope: ResourceScope,
+    ends: std::collections::BTreeMap<PublicKey, u64>,
+}
+
+impl Offered {
+    fn new(lower: &ScopeFrontier) -> Self {
+        Self {
+            scope: lower.scope,
+            ends: lower
+                .logs
+                .iter()
+                .map(|log| (log.author, log.held))
+                .collect(),
+        }
+    }
+
+    fn include(&mut self, page: &RangePage) -> Result<(), Error> {
+        let mut positions = Vec::new();
+        for frame in &page.frames {
+            let header = &frame.operation_ref()?.header;
+            if header.seq_num >= page.frontier.held(header.public_key) {
+                return Err(denied("row outside export frontier"));
+            }
+            positions.push((header.public_key, header.seq_num));
+        }
+        for record in &page.voids {
+            for (_, header, _) in record.verify()? {
+                if header.seq_num < page.frontier.held(header.public_key) {
+                    positions.push((header.public_key, header.seq_num));
+                }
+            }
+        }
+        positions.sort_unstable();
+        for (author, sequence) in positions {
+            let end = self.ends.entry(author).or_default();
+            if sequence == *end {
+                *end += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn restrict(&self, frontier: &mut ScopeFrontier) {
+        frontier.logs.retain_mut(|log| {
+            let Some(end) = self.ends.get(&log.author) else {
+                return false;
+            };
+            log.held = log.held.min(*end);
+            log.applied = log.applied.min(log.held);
+            true
+        });
+    }
+
+    fn covers(&self, frontier: &ScopeFrontier) -> bool {
+        frontier.scope == self.scope
+            && frontier.logs.iter().all(|log| {
+                self.ends
+                    .get(&log.author)
+                    .is_some_and(|end| log.held <= *end)
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CatchUp {
     pub state: Option<crate::StateAdvice>,
@@ -228,6 +292,7 @@ impl NativeSession {
             SessionIo::Native(_) => None,
         };
         let lower = replica.durable_frontier(scope).await?;
+        let mut offered = Offered::new(&lower);
         let early = lacked.is_some();
         if let Some(lacked) = lacked {
             report.pushed.count(&lacked);
@@ -260,6 +325,7 @@ impl NativeSession {
             };
             if page.scope != scope
                 || (page.behind && !page.is_empty())
+                || (take_state && page.state.is_some() && page.next.is_some())
                 || page
                     .next
                     .is_some_and(|next| page.is_empty() || Some(next) <= after)
@@ -276,7 +342,17 @@ impl NativeSession {
             replica
                 .authorize_scope_peer(self.peer, &self.credentials, scope)
                 .await?;
+            let mut previous = after;
             for frame in &page.frames {
+                let header = &frame.operation_ref()?.header;
+                let position = (header.public_key, header.seq_num);
+                if header.seq_num < lower.held(header.public_key)
+                    || Some(position) <= previous
+                    || page.next.is_some_and(|end| position > end)
+                {
+                    return Err(denied("row outside range cursor"));
+                }
+                previous = Some(position);
                 report.bytes = report.bytes.saturating_add(frame.weight());
                 if frame.scope()? != scope {
                     return Err(denied("native response outside subscription"));
@@ -289,6 +365,7 @@ impl NativeSession {
                 report.behind = true;
                 break;
             }
+            offered.include(&page)?;
             if report.peer.is_none() {
                 replica
                     .acknowledge_frontier(self.peer, &self.credentials, &page.frontier)
@@ -336,10 +413,11 @@ impl NativeSession {
                 break;
             }
         }
-        let frontier = replica.durable_frontier(scope).await?;
+        let mut frontier = replica.durable_frontier(scope).await?;
         if let Some(upper) = &report.peer {
             report.lag = frontier.lag_behind(upper);
         }
+        offered.restrict(&mut frontier);
         if self.serving {
             self.send(RowMessage::Frontier { frontier }).await?;
         } else if lower != frontier {
@@ -365,6 +443,7 @@ impl NativeSession {
         replica
             .acknowledge_frontier(self.peer, &self.credentials, &lower)
             .await?;
+        let mut offered = Offered::new(&lower);
         let mut export = RangeExport::start(replica, lower).await?;
         let mut grant = Grant::new(self, budget);
         let mut pushed = Pushed::default();
@@ -372,7 +451,7 @@ impl NativeSession {
             if grant.remaining(self) < quota * 2 + 64 * 1024 {
                 self.send(RowMessage::Stop).await?;
                 pushed.exhausted = true;
-                return Ok(pushed);
+                break;
             }
             if self.serving {
                 self.require_holding(replica, scope).await?;
@@ -384,7 +463,7 @@ impl NativeSession {
                 Err(Error::Conflict) => {
                     self.send(RowMessage::Stop).await?;
                     pushed.exhausted = true;
-                    return Ok(pushed);
+                    break;
                 }
                 page => page?,
             };
@@ -392,6 +471,7 @@ impl NativeSession {
                 page.next = None;
             }
             let last = page.next.is_none();
+            offered.include(&page)?;
             pushed.count(&page);
             pushed.behind = page.behind;
             let weight = page.weight();
@@ -414,9 +494,27 @@ impl NativeSession {
                 )
                 .await?;
             if last {
-                return Ok(pushed);
+                break;
             }
         }
+        self.row_receipt = Some((self.received, offered));
+        Ok(pushed)
+    }
+
+    async fn record_receipt<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        frontier: ScopeFrontier,
+    ) -> Result<(), Error> {
+        let Some((before, offered)) = self.row_receipt.take() else {
+            return Err(denied("unexpected row receipt"));
+        };
+        if before.checked_add(1) != Some(self.received) || !offered.covers(&frontier) {
+            return Err(denied("row receipt outside export"));
+        }
+        replica
+            .acknowledge_frontier(self.peer, &self.credentials, &frontier)
+            .await
     }
 
     async fn resolve_revoked_heads<A: RowApplication>(
@@ -508,7 +606,10 @@ impl NativeSession {
         let pushed = self
             .export_range(replica, frontier, quota, false, budget)
             .await?;
-        self.receive_pushed(replica, scope).await?;
+        let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
+            return Err(denied("unexpected upload receipt"));
+        };
+        self.record_receipt(replica, frontier).await?;
         Ok(pushed)
     }
 
@@ -607,11 +708,7 @@ impl NativeSession {
                     .await
                     .map(drop)
             }
-            RowMessage::Held { frontier } => {
-                replica
-                    .acknowledge_frontier(self.peer, &self.credentials, &frontier)
-                    .await
-            }
+            RowMessage::Held { frontier } => self.record_receipt(replica, frontier).await,
             RowMessage::FrontierQuery { scope } => {
                 replica
                     .authorize_scope_peer(self.peer, &self.credentials, scope)

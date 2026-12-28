@@ -982,3 +982,58 @@ async fn range_export_fences_appends_and_stops_when_the_base_changes() {
     drop(session);
     server.await.unwrap();
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_upload_uses_the_receivers_current_frontier_across_credit_refills() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..30, 1).await;
+    let frames = crate::tests::stored_frames(
+        &source.replica,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    let stale = reader.replica.frontier(scope).await.unwrap();
+    for frame in &frames[..3] {
+        reader.replica.receive(frame.clone()).await.unwrap();
+    }
+    let (mut client, server) = connect(&source, &reader).await;
+    let pushed = client
+        .push_beyond(&source.replica, scope, Some(stale), quota)
+        .await
+        .unwrap();
+    assert_eq!(pushed.frames, 27);
+    assert!(!pushed.behind && !pushed.exhausted);
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+    assert_eq!(
+        source
+            .replica
+            .recorded_frontier(reader.key.public_key(), scope)
+            .await
+            .unwrap(),
+        Some(reader.replica.frontier(scope).await.unwrap())
+    );
+    drop(client);
+    server.await.unwrap();
+}

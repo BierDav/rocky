@@ -5,6 +5,10 @@ use tokio::sync::watch;
 pub(super) enum Limit {
     Request(Instant),
     Rows(watch::Receiver<Instant>),
+    Queued {
+        since: Instant,
+        credits: watch::Receiver<Instant>,
+    },
 }
 
 impl Limit {
@@ -16,6 +20,7 @@ impl Limit {
         match self {
             Self::Request(deadline) => *deadline,
             Self::Rows(progress) => *progress.borrow(),
+            Self::Queued { since, credits } => (*credits.borrow()).max(*since) + REQUEST_LIMIT,
         }
     }
 

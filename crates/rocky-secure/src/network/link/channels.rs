@@ -171,6 +171,7 @@ pub struct Handle {
     events: tokio::sync::watch::Sender<()>,
     readmit: Arc<tokio::sync::Notify>,
     row_windows: Arc<Semaphore>,
+    row_credits: tokio::sync::watch::Sender<rocky_platform::time::Instant>,
 }
 pub struct Channels {
     pub handle: Handle,
@@ -208,6 +209,7 @@ impl Channels {
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
                 row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
+                row_credits: tokio::sync::watch::channel(rocky_platform::time::Instant::now()).0,
             },
             outgoing,
         }
@@ -970,6 +972,18 @@ impl Io {
         }
         Ok(())
     }
+    pub(crate) fn returned_row_credit(&self) {
+        self.handle
+            .row_credits
+            .send_replace(rocky_platform::time::Instant::now());
+    }
+
+    pub(crate) fn row_credits(
+        &self,
+    ) -> tokio::sync::watch::Receiver<rocky_platform::time::Instant> {
+        self.handle.row_credits.subscribe()
+    }
+
     pub(crate) fn row_window(
         &self,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, Error>> + use<> {
@@ -1716,6 +1730,7 @@ pub(crate) mod tests {
                 events: tokio::sync::watch::channel(()).0,
                 readmit: Default::default(),
                 row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
+                row_credits: tokio::sync::watch::channel(rocky_platform::time::Instant::now()).0,
             },
             outgoing,
         }

@@ -662,15 +662,14 @@ impl NativeSession {
         };
         let available = io.row_window();
         tokio::pin!(available);
-        loop {
+        if self.serving {
             tokio::select! {
                 biased;
                 permit = &mut available => return permit.map(Some),
-                () = rocky_platform::time::sleep(REQUEST_LIMIT / 2), if self.serving => {
-                    self.send(RowMessage::Queued).await?;
-                }
+                () = rocky_platform::time::sleep(REQUEST_LIMIT / 2) => self.send(RowMessage::Queued).await?,
             }
         }
+        available.await.map(Some)
     }
 
     fn requested_range(
@@ -701,10 +700,22 @@ impl NativeSession {
     ) -> Result<Pushed, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.send(RowMessage::Upload { scope, quota }).await?;
-        let mut response = self.reply::<RowMessage>().await?;
-        while matches!(response, RowMessage::Queued) {
-            response = self.reply::<RowMessage>().await?;
-        }
+        let response = match self.reply::<RowMessage>().await? {
+            RowMessage::Queued => {
+                let SessionIo::Channel(io) = &self.stream else {
+                    return Err(denied("queued upload outside link"));
+                };
+                let limit = deadline::Limit::Queued {
+                    since: rocky_platform::time::Instant::now(),
+                    credits: io.row_credits(),
+                };
+                limit
+                    .run(self.answered_with_idle(false))
+                    .await?
+                    .try_into()?
+            }
+            other => other,
+        };
         let (frontier, budget) = Self::requested_range(response, scope, quota, false)?;
         self.row_limit()
             .run(async {

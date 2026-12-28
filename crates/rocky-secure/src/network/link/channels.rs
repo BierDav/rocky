@@ -1818,6 +1818,35 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn an_unqueued_open_releases_its_slot_without_sending_an_end() {
+        for publication in [None, Some(1)] {
+            for cancel in [true, false] {
+                let mut channels = channels();
+                let handle = channels.handle.clone();
+                fill(&channels);
+                let mut opening = Box::pin(handle.open_mode(publication));
+                assert!(futures_now(&mut opening).is_none());
+                assert!(!handle.is_idle());
+                if cancel {
+                    drop(opening);
+                } else {
+                    assert!(
+                        matches!(opening.await, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+                    );
+                }
+                let written = drain(&mut channels);
+                assert!(ends(&written).is_empty());
+                assert!(handle.is_idle());
+                let session = handle.open_mode(publication).await.unwrap();
+                assert_eq!(session.channel(), 2);
+                drop(session);
+                assert_eq!(ends(&drain(&mut channels)), [(false, 2, 1)]);
+            }
+        }
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn cancelling_a_blocked_reconcile_start_sends_no_finish() {
         let mut channels = channels();

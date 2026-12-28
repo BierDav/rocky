@@ -255,7 +255,8 @@ impl Root {
     }
 
     async fn stored(conn: &ScopedConnection, scope: &[u8]) -> Result<Option<Self>, Error> {
-        let records = collect_rows(conn.query("SELECT r.entries,r.lanes,r.digest,s.digest FROM (SELECT ? AS scope) k LEFT JOIN secure_sync_stamps s USING(scope) LEFT JOIN secure_sync_roots r USING(scope)", [scope.to_vec()]).await?).await?;
+        let sql = "SELECT r.entries,r.lanes,r.digest,s.digest FROM (SELECT ? AS scope) k LEFT JOIN secure_sync_stamps s USING(scope) LEFT JOIN secure_sync_roots r USING(scope)";
+        let records = collect_rows(conn.query(sql, [scope.to_vec()]).await?).await?;
         #[cfg(test)]
         ROOT_ROWS.update(|n| n + records.len());
         let Some(record) = records.first() else {
@@ -286,10 +287,27 @@ impl Root {
     }
 
     async fn store(&self, conn: &ScopedConnection, scope: &[u8]) -> Result<(), Error> {
+        if self.entries == 0 {
+            for table in ["secure_sync_roots", "secure_sync_stamps"] {
+                conn.execute(
+                    format!("DELETE FROM {table} WHERE scope=?"),
+                    [scope.to_vec()],
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         let digest = self.digest(scope)?.to_vec();
-        conn.execute("INSERT INTO secure_sync_roots VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET entries=excluded.entries,lanes=excluded.lanes,digest=excluded.digest",
-            bindings(vec![SqlValue::Blob(scope.to_vec()),SqlValue::Integer(self.entries),SqlValue::Blob(self.lanes.to_bytes()),SqlValue::Blob(digest.clone())])).await?;
-        conn.execute("INSERT INTO secure_sync_stamps VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET digest=excluded.digest", [scope.to_vec(),digest]).await?;
+        let values = bindings(vec![
+            SqlValue::Blob(scope.to_vec()),
+            SqlValue::Integer(self.entries),
+            SqlValue::Blob(self.lanes.to_bytes()),
+            SqlValue::Blob(digest.clone()),
+        ]);
+        let root = "INSERT INTO secure_sync_roots VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET entries=excluded.entries,lanes=excluded.lanes,digest=excluded.digest";
+        let stamp = "INSERT INTO secure_sync_stamps VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET digest=excluded.digest";
+        conn.execute(root, values).await?;
+        conn.execute(stamp, [scope.to_vec(), digest]).await?;
         Ok(())
     }
 }
@@ -300,8 +318,8 @@ impl<A: RowApplication> Inner<A> {
             return root.digest(key);
         }
         transaction!(@keeping_frontier_cache self, |inner| {
-            let root = Root::recount(&inner.conn,key)?;
-            root.store(&inner.conn,key).await?;
+            let root = Root::recount(&inner.conn, key)?;
+            root.store(&inner.conn, key).await?;
             root.digest(key)
         })
     }
@@ -313,7 +331,8 @@ impl<A: RowApplication> Inner<A> {
             };
             let root = match Root::stored(&self.conn, scope).await? {
                 Some(mut root) => {
-                    root.scan(&self.conn, scope, "SELECT adding,kind,item,proof,position,flags FROM secure_sync_changes WHERE scope=? ORDER BY rowid", false)?;
+                    let changes = "SELECT adding,kind,item,proof,position,flags FROM secure_sync_changes WHERE scope=? ORDER BY rowid";
+                    root.scan(&self.conn, scope, changes, false)?;
                     root
                 }
                 None => Root::recount(&self.conn, scope)?,
@@ -349,16 +368,22 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(super) async fn repair_sync_roots(&self) -> Result<(), Error> {
-        for row in rows(
-            &self.conn,
-            "SELECT scope FROM secure_sync_stamps UNION SELECT scope FROM secure_sync_roots",
-        )
-        .await?
-        {
+        let keys = concat!(
+            "SELECT scope FROM secure_sync_stamps UNION SELECT scope FROM secure_sync_roots ",
+            "UNION SELECT X'' WHERE EXISTS(SELECT 1 FROM secure_tip_statements WHERE staged=0) ",
+            "UNION SELECT scope FROM secure_scope_state WHERE id IN (SELECT scope FROM secure_checkpoints UNION SELECT scope FROM secure_replayed_base_source) ",
+            "UNION SELECT value FROM (",
+            statistics::each_distinct!("scope", "secure_position_sources WHERE TRUE"),
+            ")"
+        );
+        for row in rows(&self.conn, keys).await? {
             let [SqlValue::Blob(scope)] = row.as_slice() else {
                 return Err(Error::Corrupt("comparison key".into()));
             };
-            if Root::stored(&self.conn, scope).await?.is_none() {
+            if Root::stored(&self.conn, scope)
+                .await?
+                .is_none_or(|root| root.entries == 0)
+            {
                 Root::recount(&self.conn, scope)?
                     .store(&self.conn, scope)
                     .await?;

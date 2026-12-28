@@ -1276,16 +1276,22 @@ async fn comparison_roots_follow_only_committed_public_records_and_writes() {
     assert_eq!(a.receive(frame).await.unwrap(), ReceiveStatus::Duplicate);
     assert_eq!(stored(&a).await, written);
     for damage in [
-        "UPDATE secure_sync_roots SET digest=zeroblob(32)",
-        "DELETE FROM secure_sync_roots",
+        &["UPDATE secure_sync_roots SET digest=zeroblob(32)"][..],
+        &["DELETE FROM secure_sync_roots"],
+        &[
+            "DELETE FROM secure_sync_stamps",
+            "DELETE FROM secure_sync_roots",
+        ],
     ] {
-        a.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .conn
-            .execute(damage, ())
-            .await
-            .unwrap();
+        for statement in damage {
+            a.inner
+                .lock(crate::replica::Class::Background)
+                .await
+                .conn
+                .execute(*statement, ())
+                .await
+                .unwrap();
+        }
         a.close().await;
         a = super::revocations::open(&f, &dir, "roots.db", &key).await;
         assert_eq!(stored(&a).await, written);

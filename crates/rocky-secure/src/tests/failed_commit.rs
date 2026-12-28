@@ -221,8 +221,8 @@ async fn a_reset_replay_recounts_a_scope_instead_of_queueing_every_change() {
     assert_eq!(peak, LIMIT as i64, "the queue stops growing at its limit");
     assert!(RECOUNTED.get() >= 160, "the reset scope was recounted");
     for table in ["secure_sync_changes", "secure_sync_recounts"] {
-        let left = super::compaction::scalar(&replica, &format!("SELECT count(*) FROM {table}"));
-        assert_eq!(left.await, 0, "{table}");
+        let count = format!("SELECT count(*) FROM {table}");
+        assert_eq!(super::compaction::scalar(&replica, &count).await, 0);
     }
     assert_eq!(checked_root(&replica, scope).await, before);
 }

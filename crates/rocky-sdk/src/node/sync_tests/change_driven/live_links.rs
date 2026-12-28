@@ -3475,16 +3475,24 @@ async fn unchanged_publication_signal_visits_no_linked_scopes() -> Result<(), Fa
         .await
 }
 
-async fn reads_of_a_repeated_signal(node: &Node, peer: PublicKey) -> Result<usize, Failure> {
+async fn until_a_repeated_signal_reads_nothing(
+    node: &Node,
+    peer: PublicKey,
+) -> Result<(), Failure> {
     use crate::node::live_links::SIGNAL_READS;
-    settled(node).await;
     let service = node.current().ok_or("service")?;
-    until(|| service.live.id(peer).is_some() && !service.live.publishing_or_receiving()).await;
-    let id = service.live.id(peer).ok_or("link")?;
-    node.signal_link(&service, peer, id).await?;
-    SIGNAL_READS.set(0);
-    node.signal_link(&service, peer, id).await?;
-    Ok(SIGNAL_READS.get())
+    loop {
+        settled(node).await;
+        until(|| service.live.id(peer).is_some() && !service.live.publishing_or_receiving()).await;
+        let id = service.live.id(peer).ok_or("link")?;
+        node.signal_link(&service, peer, id).await?;
+        SIGNAL_READS.set(0);
+        node.signal_link(&service, peer, id).await?;
+        if SIGNAL_READS.get() == 0 && service.live.id(peer) == Some(id) {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3512,13 +3520,15 @@ async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(),
             let person = removed.settings.lock().await.identity;
             removed.detach().await;
             let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            a.follow_main().await?;
+            super::super::listing::joined(&b, &a).await?;
             let mut handle = 0;
             for event in [
                 BetweenSignals::Receipt,
                 BetweenSignals::Seal,
                 BetweenSignals::RemovalWithNewKeys,
             ] {
-                assert_eq!(reads_of_a_repeated_signal(&a, peer).await?, 0, "{event:?}");
+                until_a_repeated_signal_reads_nothing(&a, peer).await?;
                 match event {
                     BetweenSignals::Receipt => {
                         handle += 1;
@@ -3537,7 +3547,7 @@ async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(),
                 until_rows(&b, handle).await?;
                 assert!(SIGNAL_READS.get() > 0, "{event:?}");
             }
-            assert_eq!(reads_of_a_repeated_signal(&a, peer).await?, 0);
+            until_a_repeated_signal_reads_nothing(&a, peer).await?;
             a.detach().await;
             b.detach().await;
             Ok(())

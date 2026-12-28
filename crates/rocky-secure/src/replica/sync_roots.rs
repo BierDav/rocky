@@ -336,39 +336,29 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(crate) async fn finish_sync_roots(&self) -> Result<(), Error> {
-        for row in rows(&self.conn, "SELECT scope FROM secure_sync_recounts").await? {
-            let [SqlValue::Blob(scope)] = row.as_slice() else {
-                return Err(Error::Corrupt("comparison recount".into()));
-            };
-            Root::recount(&self.conn, scope)?
-                .store(&self.conn, scope)
-                .await?;
-            self.conn
-                .execute(
-                    "DELETE FROM secure_sync_recounts WHERE scope=?",
-                    [scope.clone()],
-                )
-                .await?;
-        }
-        for row in rows(&self.conn, "SELECT DISTINCT scope FROM secure_sync_changes").await? {
-            let [SqlValue::Blob(scope)] = row.as_slice() else {
+        let pending = "SELECT scope,1 FROM secure_sync_recounts UNION ALL SELECT DISTINCT scope,0 FROM secure_sync_changes";
+        for row in rows(&self.conn, pending).await? {
+            let [SqlValue::Blob(scope), SqlValue::Integer(recount)] = row.as_slice() else {
                 return Err(Error::Corrupt("comparison scope".into()));
             };
-            let root = match Root::stored(&self.conn, scope).await? {
-                Some(mut root) => {
-                    let changes = "SELECT adding,kind,item,proof,position,flags FROM secure_sync_changes WHERE scope=? ORDER BY rowid";
-                    root.scan(&self.conn, scope, changes, false)?;
-                    root
-                }
-                None => Root::recount(&self.conn, scope)?,
+            let (root, clear) = if *recount == 1 {
+                (
+                    Root::recount(&self.conn, scope)?,
+                    "DELETE FROM secure_sync_recounts WHERE scope=?",
+                )
+            } else {
+                let root = match Root::stored(&self.conn, scope).await? {
+                    Some(mut root) => {
+                        let changes = "SELECT adding,kind,item,proof,position,flags FROM secure_sync_changes WHERE scope=? ORDER BY rowid";
+                        root.scan(&self.conn, scope, changes, false)?;
+                        root
+                    }
+                    None => Root::recount(&self.conn, scope)?,
+                };
+                (root, "DELETE FROM secure_sync_changes WHERE scope=?")
             };
             root.store(&self.conn, scope).await?;
-            self.conn
-                .execute(
-                    "DELETE FROM secure_sync_changes WHERE scope=?",
-                    [scope.clone()],
-                )
-                .await?;
+            self.conn.execute(clear, [scope.clone()]).await?;
         }
         Ok(())
     }

@@ -201,7 +201,23 @@ impl Admitted {
             return Err(denied("link handshake requires a transport"));
         };
         let (read, write) = tokio::io::split(stream);
+        let sent: BTreeMap<_, _> = local_states
+            .iter()
+            .map(|(scope, state)| (*scope, StateSummary::from(state)))
+            .collect();
+        let reports = rocky_core::commitment(
+            "rocky.link-admission-reports.v1",
+            &encode(&(&sent, &states))?,
+        );
+        let publication_view = PublicationView::new(
+            session.peer,
+            session.credentials.clone(),
+            expires,
+            local_states.keys().copied(),
+            reports,
+        )?;
         let link = Link {
+            publication_view: std::sync::Arc::new(publication_view),
             peer: session.peer,
             channels,
             comparison,

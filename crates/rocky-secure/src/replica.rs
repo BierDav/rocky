@@ -526,6 +526,7 @@ pub(super) struct Inner<A> {
     deferred_maintenance: BTreeSet<ResourceScope>,
     statistics_due: u64,
     bootstrap_intent: BTreeSet<ResourceScope>,
+    bootstrap_generation: u64,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
     elsewhere: std::sync::Mutex<elsewhere::Elsewhere>,
@@ -1292,6 +1293,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             deferred_maintenance: BTreeSet::new(),
             statistics_due: 0,
             bootstrap_intent: BTreeSet::new(),
+            bootstrap_generation: 0,
             waits: BTreeMap::new(),
             blocked: Default::default(),
             elsewhere: Default::default(),
@@ -1927,10 +1929,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
     }
     pub async fn set_importing(&self, scopes: BTreeSet<ResourceScope>) {
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .bootstrap_intent = scopes;
+        let mut inner = self.inner.lock(Class::Background).await;
+        if inner.bootstrap_intent != scopes {
+            inner.bootstrap_intent = scopes;
+            inner.bootstrap_generation = inner.bootstrap_generation.wrapping_add(1);
+        }
     }
     pub async fn durable_commit(&self) -> u64 {
         self.inner

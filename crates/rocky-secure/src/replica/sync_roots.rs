@@ -1,5 +1,7 @@
 use super::*;
 use checkpoint::LtHash16;
+mod view;
+pub use view::{PublicationStamp, PublicationView};
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_sync_roots(scope BLOB PRIMARY KEY,entries INTEGER NOT NULL,lanes BLOB NOT NULL,digest BLOB NOT NULL) WITHOUT ROWID",
@@ -293,6 +295,17 @@ impl Root {
 }
 
 impl<A: RowApplication> Inner<A> {
+    async fn sync_digest(&mut self, key: &[u8]) -> Result<Commitment, Error> {
+        if let Some(root) = Root::stored(&self.conn, key).await? {
+            return root.digest(key);
+        }
+        transaction!(@keeping_frontier_cache self, |inner| {
+            let root = Root::recount(&inner.conn,key)?;
+            root.store(&inner.conn,key).await?;
+            root.digest(key)
+        })
+    }
+
     pub(crate) async fn finish_sync_roots(&self) -> Result<(), Error> {
         for row in rows(&self.conn, "SELECT DISTINCT scope FROM secure_sync_changes").await? {
             let [SqlValue::Blob(scope)] = row.as_slice() else {

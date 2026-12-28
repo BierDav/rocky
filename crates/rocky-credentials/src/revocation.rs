@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+#[cfg(test)]
+thread_local! {
+    static EXCHANGE_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub const DAY: u64 = 24 * 60 * 60;
 pub const MAX_CHAIN_LIFETIME: u64 = 366 * DAY;
 pub const LIFETIME_SKEW: u64 = DAY;
@@ -837,6 +842,8 @@ impl RevocationSet {
         ))
     }
     pub fn exchange_digest(&self, time: u64) -> Result<Commitment, Error> {
+        #[cfg(test)]
+        EXCHANGE_IDS.update(|count| count + self.statements.len() + self.certificates.len());
         Ok(rocky_core::commitment(
             "rocky.authority-exchange.v4",
             &encode(&(

@@ -160,6 +160,7 @@ impl NativeSession {
                     behind,
                     state,
                 }) => {
+                    let next = next.map(|cursor| *cursor);
                     let page = RangePage {
                         scope: frontier.scope,
                         frontier,

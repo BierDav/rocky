@@ -492,8 +492,12 @@ impl Drop for Reconcile {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self.needs_finish || self.handle.queue_locked(&mut state, self.finish()) {
-            self.handle.release_reconcile(&mut state, self.generation);
+        if self.needs_finish {
+            self.handle.queue_locked(&mut state, self.finish());
+        }
+        if state.reconciling.get(&self.handle.direction) == Some(&self.generation) {
+            state.reconciling.remove(&self.handle.direction);
+            self.handle.events.send_replace(());
         }
     }
 }
@@ -514,34 +518,22 @@ impl Handle {
             .traffic
             .clone()
     }
-    fn release_reconcile(&self, state: &mut State, generation: u64) {
-        if state.reconciling.get(&self.direction) == Some(&generation) {
-            state.reconciling.remove(&self.direction);
-            self.events.send_replace(());
+    fn queue_locked(&self, state: &mut State, frame: Frame) {
+        if state.closed || self.send.is_closed() {
+            return;
         }
-    }
-    fn queue_locked(&self, state: &mut State, frame: Frame) -> bool {
-        if state.deferred.is_empty() {
-            match self.send.try_reserve() {
-                Ok(room) => {
-                    room.send(Outbound::control(frame));
-                    return true;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => return true,
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-            }
+        if state.deferred.is_empty()
+            && let Ok(room) = self.send.try_reserve()
+        {
+            room.send(Outbound::control(frame));
+        } else {
+            state.deferred.push_back(frame);
         }
-        state.deferred.push_back(frame);
-        false
     }
     fn next_deferred(&self, state: &mut State) -> Option<Frame> {
         let frame = state.deferred.pop_front()?;
-        if let Message::Reconcile {
-            generation,
-            started: false,
-        } = frame.message
-        {
-            self.release_reconcile(state, generation);
+        if state.deferred.is_empty() {
+            self.events.send_replace(());
         }
         Some(frame)
     }
@@ -800,7 +792,10 @@ impl Handle {
                 events.borrow_and_update();
                 let drained = {
                     let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.slots.values().all(|slot| slot.closed) && state.reconciling.is_empty()
+                    state.closed
+                        || (state.slots.values().all(|slot| slot.closed)
+                            && state.reconciling.is_empty()
+                            && state.deferred.is_empty())
                 };
                 if drained {
                     return Ok(());

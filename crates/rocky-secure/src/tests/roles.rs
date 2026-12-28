@@ -891,3 +891,94 @@ async fn a_sync_larger_than_a_session_continues_on_the_next() {
         all_rows(&full.replica, scope).await
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn range_export_fences_appends_and_stops_when_the_base_changes() {
+    use crate::replica::roles::RangeExport;
+
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..65, 1).await;
+    let (mut session, server) = connect(&reader, &source).await;
+    let lower = reader.replica.frontier(scope).await.unwrap();
+    let upper = source.replica.frontier(scope).await.unwrap();
+    let mut export = RangeExport::start(&source.replica, lower.clone())
+        .await
+        .unwrap();
+    let peer = reader.key.public_key();
+    let mut positions = Vec::new();
+    loop {
+        let page = export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await
+            .unwrap();
+        assert_eq!(page.frontier, upper);
+        positions.extend(
+            page.frames
+                .iter()
+                .map(|frame| frame.operation_ref().unwrap().header.seq_num),
+        );
+        if page.next.is_none() {
+            break;
+        }
+        if positions.len() == 32 {
+            insert(&f, &source, scope, 65..66, 1).await;
+        }
+    }
+    assert_eq!(positions, (0..65).collect::<Vec<_>>());
+    assert_eq!(
+        source.replica.frontier(scope).await.unwrap().logs[0].held,
+        66
+    );
+    let mut export = RangeExport::start(&source.replica, lower).await.unwrap();
+    assert!(
+        export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await
+            .unwrap()
+            .next
+            .is_some()
+    );
+    session
+        .catch_up(&reader.replica, scope, QUOTA)
+        .await
+        .unwrap();
+    compacted_base(&source.replica, &f.publisher, scope).await;
+    source
+        .replica
+        .set_retention_policy(scope, keep_one_copy())
+        .await
+        .unwrap();
+    let held = reader.replica.frontier(scope).await.unwrap();
+    source
+        .replica
+        .acknowledge_frontier(peer, &reader.credentials, &held)
+        .await
+        .unwrap();
+    assert_eq!(source.replica.prune(scope).await.unwrap().pruned, 66);
+    assert!(matches!(
+        export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await,
+        Err(Error::Conflict) | Ok(RangePage { behind: true, .. })
+    ));
+    drop(session);
+    server.await.unwrap();
+}

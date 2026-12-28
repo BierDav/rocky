@@ -165,6 +165,93 @@ impl RangePage {
     }
 }
 
+pub(crate) struct RangeExport {
+    lower: ScopeFrontier,
+    upper: Arc<ScopeFrontier>,
+    after: Option<(PublicKey, u64)>,
+    authority: u64,
+    tip: TipId,
+    manifest: Commitment,
+    writes: Arc<crate::sqlite::Writes>,
+    tables: [String; 4],
+    versions: [u64; 4],
+}
+
+impl RangeExport {
+    pub(crate) async fn start<A: RowApplication>(
+        replica: &EncryptedReplica<A>,
+        lower: ScopeFrontier,
+    ) -> Result<Self, Error> {
+        let inner = replica.inner.lock(Class::Background).await;
+        let tables = [
+            "secure_voids",
+            "secure_checkpoints",
+            "secure_replayed_base_source",
+            "secure_replayed_base_rows",
+        ]
+        .map(|table| {
+            inner
+                .conn
+                .names()
+                .physical(table)
+                .unwrap_or(table)
+                .to_owned()
+        });
+        let writes = inner
+            .conn
+            .connection()
+            .watch_writes(tables.iter().map(|name| (name.clone(), true)))?;
+        Ok(Self {
+            upper: inner.tip_frontier(lower.scope).await?,
+            lower,
+            after: None,
+            authority: inner.authority,
+            tip: inner.workspace.tip,
+            manifest: inner.manifest,
+            versions: tables.each_ref().map(|name| writes.table_count(name)),
+            tables,
+            writes,
+        })
+    }
+
+    pub(crate) async fn page<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        quota: usize,
+    ) -> Result<RangePage, Error> {
+        let (page, commit, flusher) = {
+            let mut inner = replica.inner.lock(Class::Background).await;
+            if self.authority != inner.authority
+                || self.tip != inner.workspace.tip
+                || self.manifest != inner.manifest
+                || self
+                    .tables
+                    .iter()
+                    .zip(self.versions)
+                    .any(|(table, version)| self.writes.table_count(table) != version)
+            {
+                return Err(Error::Conflict);
+            }
+            let page = inner
+                .range(
+                    peer,
+                    credentials,
+                    &self.lower,
+                    self.after,
+                    quota,
+                    Some(&self.upper),
+                )
+                .await?;
+            (page, inner.locked_commit(), inner.flusher.clone())
+        };
+        flusher.run(commit).await?;
+        self.after = page.next;
+        Ok(page)
+    }
+}
+
 impl<A: RowApplication> Inner<A> {
     pub(crate) async fn role(&self) -> Result<RoleConfig, Error> {
         if let Some(role) = self.metadata.with(|cache| cache.role.clone()) {
@@ -531,9 +618,10 @@ impl<A: RowApplication> Inner<A> {
         request: &ScopeFrontier,
         after: Option<(PublicKey, u64)>,
         byte_quota: usize,
+        upper: Option<&ScopeFrontier>,
     ) -> Result<RangePage, Error> {
         let mut page = self
-            .range_frames(peer, credentials, request, after, byte_quota, None)
+            .range_frames(peer, credentials, request, after, byte_quota, upper)
             .await?;
         if !page.behind
             && let Some(signed) = self
@@ -1113,7 +1201,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let (page, commit, flusher) = {
             let mut inner = self.inner.lock(crate::replica::Class::Background).await;
             let page = inner
-                .range(peer, credentials, request, after, byte_quota)
+                .range(peer, credentials, request, after, byte_quota, None)
                 .await?;
             (page, inner.locked_commit(), inner.flusher.clone())
         };

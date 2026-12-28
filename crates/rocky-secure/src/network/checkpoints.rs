@@ -1336,6 +1336,57 @@ pub fn counts_against_checkpoint(error: &Error) -> bool {
 #[cfg(test)]
 mod format_tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_checkpoint_fragment_expires_even_with_working_signals() {
+        use link::channels::Packet;
+
+        let channels = link::channels::tests::channels();
+        let mut client = channels.handle.open().await.unwrap();
+        let scope = crate::tests::Fixture::new().public;
+        client
+            .request_checkpoint_pages(scope, [1; 32], None, CHECKPOINT_PAGE, 4)
+            .await
+            .unwrap();
+        let packet = |packet| link::Frame {
+            channel: 2,
+            through: Vec::new(),
+            direction: false,
+            message: link::Message::Channel(packet),
+        };
+        let start = tokio::time::Instant::now();
+        let never_finish = async {
+            loop {
+                tokio::time::sleep(WORKING_INTERVAL).await;
+                let next = if start.elapsed() == REQUEST_LIMIT / 2 {
+                    Packet::Data {
+                        generation: 0,
+                        bytes: vec![1; IO_CHUNK],
+                        last: false,
+                    }
+                } else {
+                    Packet::Working { generation: 0 }
+                };
+                channels.accept(packet(next)).unwrap();
+            }
+        };
+        let mut left = 4;
+        let result = tokio::select! {
+            biased;
+            result = client.next_checkpoint_page(&mut left) => result,
+            () = never_finish => unreachable!(),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("a partial page never expired"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+        let SessionIo::Channel(io) = &client.stream else {
+            panic!("channel")
+        };
+        assert!(io.require_open().is_err());
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn both_sides_forget_the_same_origins_and_keep_the_newest_oversized_one() {
         let (mut sent, mut received) = (KnownOrigins::default(), KnownOrigins::default());

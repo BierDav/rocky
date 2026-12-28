@@ -183,7 +183,7 @@ impl Outbound {
         Self { frame, _bulk: None }
     }
 
-    fn into_frame(self) -> Frame {
+    pub(crate) fn into_frame(self) -> Frame {
         self.frame
     }
 }
@@ -1643,6 +1643,43 @@ pub(crate) mod tests {
             written[QUEUE + 1].message,
             Message::Reconcile { started: false, .. }
         ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn chain_batches_make_progress_through_a_slow_bulk_queue() {
+        let mut channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let fixture = crate::tests::Fixture::new();
+        let chain =
+            crate::wire::Chain::new(fixture.credentials(&PrivateKey::new(), fixture.full()))
+                .unwrap();
+        let count = (126 * 1024) / chain.encoded_bytes;
+        let limit = session.row_limit();
+        let stream = async {
+            for _ in 0..4 {
+                session
+                    .send(ChainMessage::Carry {
+                        chains: vec![chain.clone(); count],
+                    })
+                    .await?;
+            }
+            Ok(())
+        };
+        let slow_reader = async {
+            loop {
+                tokio::time::sleep(TIMEOUT / 2).await;
+                drop(channels.outgoing.recv().await.unwrap());
+            }
+        };
+        tokio::select! {
+            result = limit.run(stream) => result.unwrap(),
+            () = slow_reader => unreachable!(),
+        }
+        assert_eq!(session.sent, 4);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

@@ -129,9 +129,16 @@ pub(crate) async fn check_sync_issuer(peer: PublicKey, contact: &Contact) -> Res
         return Ok(());
     };
     let node = guard.node.upgrade().ok_or(SyncTargetChanged)?;
-    node.revalidate_issuer(&mut guard, live_links::DialTarget::Known(peer, contact))
+    let issuer = live_links::DialTarget::Known(peer, contact);
+    node.revalidate(&mut guard, issuer, EndedChain::MayRenew)
         .await?;
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndedChain {
+    Stops,
+    MayRenew,
 }
 
 #[derive(Debug)]
@@ -2221,23 +2228,13 @@ impl Node {
         guard: &mut SyncGuard,
         target: live_links::DialTarget<'_>,
     ) -> Result<Shared<Settings>, Failure> {
-        let authority_changed = guard.authority.has_changed()?;
-        let settings = self.revalidate_issuer(guard, target).await?;
-        let needs_renewal_first = authority_changed
-            && self
-                .replica
-                .revocations()
-                .await
-                .ends_chain(&settings.credentials)?;
-        if needs_renewal_first {
-            return Err(Box::new(guard.stop(target.id())));
-        }
-        Ok(settings)
+        self.revalidate(guard, target, EndedChain::Stops).await
     }
-    async fn revalidate_issuer(
+    async fn revalidate(
         &self,
         guard: &mut SyncGuard,
         target: live_links::DialTarget<'_>,
+        ended_chain: EndedChain,
     ) -> Result<Shared<Settings>, Failure> {
         let changed = if guard.authority.has_changed()? {
             guard.authority.borrow_and_update();
@@ -2250,7 +2247,8 @@ impl Node {
         let (id, _) = guard.check(self, target, &settings)?;
         if let Some(held) = changed
             && (held.revokes_reference(&id)
-                || held.revoking_holder(&settings.credentials)?.is_some())
+                || held.revoking_holder(&settings.credentials)?.is_some()
+                || (ended_chain == EndedChain::Stops && held.ends_chain(&settings.credentials)?))
         {
             return Err(Box::new(guard.stop(id)));
         }

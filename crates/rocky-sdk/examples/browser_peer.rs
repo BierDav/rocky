@@ -17,7 +17,12 @@ mod native {
 
     type Failure = Box<dyn std::error::Error + Send + Sync>;
     use serde_json::json;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+
+    const LONGER_THAN_ANY_BROWSER_RUN: Duration = Duration::from_secs(24 * 60 * 60);
 
     pub async fn main() -> Result<(), Failure> {
         let mut config = ServerConfig::default();
@@ -87,7 +92,9 @@ mod native {
                 .await
         })
         .await?;
-        let invitation = db.invite(rocky_sdk::Invite::new(Access::Full)).await?;
+        let invitation = db
+            .invite(rocky_sdk::Invite::new(Access::Full).valid_for(LONGER_THAN_ANY_BROWSER_RUN))
+            .await?;
         Ok((db, invitation))
     }
 

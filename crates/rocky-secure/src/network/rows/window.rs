@@ -48,6 +48,12 @@ impl Window {
     }
 }
 
+pub(super) enum Reply {
+    Page(Box<RangePage>),
+    Replan,
+    Exhausted,
+}
+
 pub(super) struct Grant {
     start: usize,
     budget: usize,
@@ -101,18 +107,26 @@ impl Grant {
             peak.set((pages.max(self.window.pages), bytes.max(self.window.bytes)));
         });
         if !last && self.window.full() {
-            session.send(RowMessage::Flush).await?;
-            match session.row_message().await? {
-                Message::Rows(RowMessage::Credit { through }) if through == session.sent => {
-                    if self.window.pages > 0 {
-                        session.advance_rows();
-                    }
-                    self.window = Window::default();
-                }
-                _ => return Err(denied("invalid row credit")),
-            }
+            self.flush(session).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn flush(&mut self, session: &mut NativeSession) -> Result<(), Error> {
+        if self.window.messages == 0 {
+            return Ok(());
+        }
+        session.send(RowMessage::Flush).await?;
+        match session.row_message().await? {
+            Message::Rows(RowMessage::Credit { through }) if through == session.sent => {
+                if self.window.pages > 0 {
+                    session.advance_rows();
+                }
+                self.window = Window::default();
+                Ok(())
+            }
+            _ => Err(denied("invalid row credit")),
+        }
     }
 }
 
@@ -122,7 +136,7 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         window: &mut Window,
         quota: usize,
-    ) -> Result<Option<RangePage>, Error> {
+    ) -> Result<Reply, Error> {
         loop {
             let before = self.remaining;
             let message = self.row_message().await?;
@@ -138,7 +152,7 @@ impl NativeSession {
                         return Err(denied("row chain quota"));
                     }
                 }
-                Message::Rows(RowMessage::Flush) if window.full() => {
+                Message::Rows(RowMessage::Flush) if window.full() || window.pages > 0 => {
                     replica.flush().await?;
                     #[cfg(test)]
                     self.cut_at(RowCut::BeforeCredit)?;
@@ -150,10 +164,14 @@ impl NativeSession {
                     self.cut_at(RowCut::AfterCredit)?;
                     *window = Window::default();
                 }
+                Message::Rows(RowMessage::Replan) if window.messages == 0 => {
+                    self.finish_oldest_request("changed");
+                    return Ok(Reply::Replan);
+                }
                 Message::Rows(RowMessage::Stop) => {
                     self.chains.forget_received();
                     self.finish_oldest_request("exhausted");
-                    return Ok(None);
+                    return Ok(Reply::Exhausted);
                 }
                 Message::Rows(RowMessage::RangeFrames {
                     frontier,
@@ -181,7 +199,7 @@ impl NativeSession {
                     if next.is_none() {
                         self.finish_oldest_request("ok");
                     }
-                    return Ok(Some(page));
+                    return Ok(Reply::Page(Box::new(page)));
                 }
                 Message::Refused { reason } => {
                     self.finish_oldest_request("refused");

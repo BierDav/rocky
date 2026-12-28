@@ -34,6 +34,7 @@ pub(super) enum RowMessage {
         through: u64,
     },
     Stop,
+    Replan,
     Upload {
         scope: ResourceScope,
         quota: usize,
@@ -275,6 +276,28 @@ impl NativeSession {
         Ok(report)
     }
 
+    async fn request_range(
+        &mut self,
+        lower: &ScopeFrontier,
+        quota: usize,
+        take_state: bool,
+        early: bool,
+    ) -> Result<(), Error> {
+        let reserve = encode(lower)?.len()
+            + 1024
+            + if early {
+                crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES + 1024
+            } else {
+                0
+            };
+        self.send(RowMessage::Range {
+            frontier: lower.clone(),
+            limits: (quota, self.remaining.saturating_sub(reserve)),
+            state: take_state,
+        })
+        .await
+    }
+
     async fn receive_range<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -292,7 +315,8 @@ impl NativeSession {
             SessionIo::Channel(io) => Some(io.row_window().await?),
             SessionIo::Native(_) => None,
         };
-        let lower = replica.durable_frontier(scope).await?;
+        let mut lower = replica.durable_frontier(scope).await?;
+        let mut retried_without_progress = false;
         let mut offered = Offered::new(&lower);
         let early = lacked.is_some();
         if let Some(lacked) = lacked {
@@ -300,19 +324,7 @@ impl NativeSession {
             self.send_push(lacked).await?;
             self.pipeline();
         }
-        let reserve = encode(&lower)?.len()
-            + 1024
-            + if early {
-                crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES + 1024
-            } else {
-                0
-            };
-        self.send(RowMessage::Range {
-            frontier: lower.clone(),
-            limits: (quota, self.remaining.saturating_sub(reserve)),
-            state: take_state,
-        })
-        .await?;
+        self.request_range(&lower, quota, take_state, early).await?;
         if early {
             self.receive_pushed(replica, scope).await?;
         }
@@ -320,9 +332,32 @@ impl NativeSession {
         let mut after = None;
         loop {
             self.chains.start_row_receive();
-            let Some(page) = self.range_reply(replica, &mut window, quota).await? else {
-                report.exhausted = true;
-                break;
+            let page = match self.range_reply(replica, &mut window, quota).await? {
+                window::Reply::Page(page) => *page,
+                window::Reply::Exhausted => {
+                    report.exhausted = true;
+                    break;
+                }
+                window::Reply::Replan => {
+                    replica
+                        .authorize_scope_peer(self.peer, &self.credentials, scope)
+                        .await?;
+                    let current = replica.durable_frontier(scope).await?;
+                    let advanced = current
+                        .logs
+                        .iter()
+                        .any(|log| log.held > lower.held(log.author));
+                    if !advanced && retried_without_progress {
+                        return Err(Error::Conflict);
+                    }
+                    retried_without_progress = !advanced;
+                    lower = current;
+                    offered = Offered::new(&lower);
+                    report.peer = None;
+                    after = None;
+                    self.request_range(&lower, quota, take_state, false).await?;
+                    continue;
+                }
             };
             if page.scope != scope
                 || (page.behind && !page.is_empty())
@@ -464,8 +499,25 @@ impl NativeSession {
                 .await
             {
                 Err(Error::Conflict) => {
-                    pushed.exhausted = true;
-                    break;
+                    if grant.remaining(self)
+                        < 2 * crate::replica::roles::MAX_SCOPE_FRONTIER_BYTES + 4096
+                    {
+                        pushed.exhausted = true;
+                        break;
+                    }
+                    grant.flush(self).await?;
+                    self.send(RowMessage::Replan).await?;
+                    let (current, budget) = self.requested_range(scope, quota, take_state).await?;
+                    replica
+                        .authorize_scope_peer(self.peer, &self.credentials, scope)
+                        .await?;
+                    replica
+                        .acknowledge_frontier(self.peer, &self.credentials, &current)
+                        .await?;
+                    offered = Offered::new(&current);
+                    export = RangeExport::start(replica, current).await?;
+                    grant = Grant::new(self, budget);
+                    continue;
                 }
                 page => page?,
             };
@@ -596,6 +648,26 @@ impl NativeSession {
         }
     }
 
+    async fn requested_range(
+        &mut self,
+        scope: ResourceScope,
+        quota: usize,
+        take_state: bool,
+    ) -> Result<(ScopeFrontier, usize), Error> {
+        let RowMessage::Range {
+            frontier,
+            limits: (requested, budget),
+            state,
+        } = self.reply::<RowMessage>().await?
+        else {
+            return Err(denied("unexpected range request"));
+        };
+        if frontier.scope != scope || requested != quota || state != take_state {
+            return Err(denied("range outside request"));
+        }
+        Ok((frontier, budget))
+    }
+
     async fn upload<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -604,17 +676,7 @@ impl NativeSession {
     ) -> Result<Pushed, Error> {
         self.ensure_holding(replica, &[scope]).await?;
         self.send(RowMessage::Upload { scope, quota }).await?;
-        let RowMessage::Range {
-            frontier,
-            limits: (requested, budget),
-            state: false,
-        } = self.reply::<RowMessage>().await?
-        else {
-            return Err(denied("unexpected upload response"));
-        };
-        if frontier.scope != scope || requested != quota {
-            return Err(denied("upload outside request"));
-        }
+        let (frontier, budget) = self.requested_range(scope, quota, false).await?;
         let pushed = self
             .export_range(replica, frontier, quota, false, budget)
             .await?;

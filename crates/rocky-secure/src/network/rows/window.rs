@@ -371,6 +371,98 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    async fn occupy_windows(receiver: &NativeSession) -> [tokio::sync::OwnedSemaphorePermit; 2] {
+        let SessionIo::Channel(io) = &receiver.stream else {
+            panic!("channel")
+        };
+        [
+            io.row_window().await.unwrap(),
+            io.row_window().await.unwrap(),
+        ]
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_upload_has_time_to_prepare_its_range_after_the_window_is_free() {
+        let mut pair = transfer(true).await;
+        let held = occupy_windows(&pair.server).await;
+        let delay = async {
+            tokio::time::sleep(REQUEST_LIMIT + REQUEST_LIMIT / 2 - TIMEOUT).await;
+            let storage = pair
+                .target
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await;
+            drop(held);
+            tokio::time::sleep(TIMEOUT * 2).await;
+            drop(storage);
+        };
+        let (pushed, served, ()) = tokio::join!(
+            pair.client.upload(&pair.source, pair.scope, pair.quota),
+            pair.server.serve_once(&pair.target),
+            delay
+        );
+        assert_eq!(pushed.unwrap().frames, 2);
+        served.unwrap();
+        assert_eq!(
+            pair.source.frontier(pair.scope).await.unwrap(),
+            pair.target.frontier(pair.scope).await.unwrap()
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_upload_releases_its_channel_before_a_window_is_free() {
+        let mut pair = transfer(true).await;
+        let held = occupy_windows(&pair.server).await;
+        let cancel = async {
+            pair.client
+                .send(RowMessage::Upload {
+                    scope: pair.scope,
+                    quota: pair.quota,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                pair.client.reply::<RowMessage>().await.unwrap(),
+                RowMessage::Queued
+            ));
+            pair.client.close().await.unwrap();
+        };
+        let served = tokio::time::timeout(REQUEST_LIMIT, async {
+            let ((), served) = tokio::join!(cancel, pair.server.serve_to_end(&pair.target));
+            served.unwrap();
+        })
+        .await;
+        assert!(served.is_ok(), "an ended upload kept waiting for a window");
+        drop(held);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn other_transfers_cannot_keep_a_never_granted_upload_queued_forever() {
+        let start = rocky_platform::time::Instant::now();
+        let (advancing, progress) = tokio::sync::watch::channel(start);
+        let queued = deadline::Limit::Queued {
+            since: start,
+            progress,
+        };
+        let maximum = TIMEOUT * (MAX_SECURE_BYTES / IO_CHUNK) as u32;
+        let competing = async {
+            loop {
+                tokio::time::sleep(REQUEST_LIMIT / 2).await;
+                advancing.send_replace(rocky_platform::time::Instant::now());
+            }
+        };
+        tokio::select! {
+            result = queued.run(std::future::pending::<Result<(), Error>>()) => assert!(result.is_err()),
+            () = competing => unreachable!(),
+            () = tokio::time::sleep(maximum + REQUEST_LIMIT) => panic!("a new transfer revived the queue"),
+        }
+        assert_eq!(start.elapsed(), maximum);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
     async fn repeated_queue_notices_cannot_postpone_an_upload_indefinitely() {
         let Transfer {
@@ -534,13 +626,7 @@ mod tests {
             _root,
         } = transfer(upload).await;
         let receiver = if upload { &server } else { &client };
-        let SessionIo::Channel(io) = &receiver.stream else {
-            panic!("channel")
-        };
-        let held = [
-            io.row_window().await.unwrap(),
-            io.row_window().await.unwrap(),
-        ];
+        let held = occupy_windows(receiver).await;
         let wait = async {
             tokio::time::sleep(REQUEST_LIMIT + TIMEOUT).await;
             drop(held);

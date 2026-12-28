@@ -280,7 +280,7 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let scopes = match message {
             Message::Rows(message) => match message {
-                RowMessage::Range { frontier, .. } | RowMessage::Held { frontier } => {
+                RowMessage::Range { frontier, .. } | RowMessage::Held(frontier) => {
                     vec![frontier.scope]
                 }
                 RowMessage::FrontierQuery { scope }

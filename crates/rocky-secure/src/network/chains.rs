@@ -66,12 +66,6 @@ impl NativeSession {
         }
         Ok(self.chain_batches(chains))
     }
-    pub(super) async fn carry_credentials(&mut self, chains: Vec<Chain>) -> Result<(), Error> {
-        for message in self.chain_batches(chains) {
-            self.send(message).await?;
-        }
-        Ok(())
-    }
     fn chain_batches(&mut self, chains: Vec<Chain>) -> Vec<ChainMessage> {
         let mut messages = Vec::new();
         let mut batch = Vec::new();

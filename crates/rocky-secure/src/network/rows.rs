@@ -587,7 +587,11 @@ impl NativeSession {
         }
         replica
             .acknowledge_frontier(self.peer, &self.credentials, &frontier)
-            .await
+            .await?;
+        if let SessionIo::Channel(io) = &self.stream {
+            io.record_peer_window_progress();
+        }
+        Ok(())
     }
 
     async fn resolve_revoked_heads<A: RowApplication>(
@@ -707,7 +711,7 @@ impl NativeSession {
                 };
                 let limit = deadline::Limit::Queued {
                     since: rocky_platform::time::Instant::now(),
-                    credits: io.row_credits(),
+                    progress: io.peer_window_progress(),
                 };
                 limit
                     .run(self.answered_with_idle(false))

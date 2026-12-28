@@ -122,7 +122,7 @@ impl Grant {
                 if self.window.pages > 0 {
                     session.advance_rows();
                     if let SessionIo::Channel(io) = &session.stream {
-                        io.returned_row_credit();
+                        io.record_peer_window_progress();
                     }
                 }
                 self.window = Window::default();
@@ -463,7 +463,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let limit = deadline::Limit::Queued {
             since: start,
-            credits: io.row_credits(),
+            progress: io.peer_window_progress(),
         };
         let transfer = async {
             tokio::time::sleep(REQUEST_LIMIT / 2).await;
@@ -493,7 +493,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let limit = deadline::Limit::Queued {
             since: start,
-            credits: io.row_credits(),
+            progress: io.peer_window_progress(),
         };
         let credit = async {
             tokio::time::sleep(REQUEST_LIMIT / 2).await;

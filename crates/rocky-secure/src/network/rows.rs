@@ -1,6 +1,8 @@
 use super::*;
 use crate::replica::roles::RangeExport;
 mod window;
+#[cfg(feature = "qualification")]
+pub use window::take_row_window_peak;
 use window::{Grant, Window};
 
 pub(super) const MAX_SECURE_PAGE: usize = 32;

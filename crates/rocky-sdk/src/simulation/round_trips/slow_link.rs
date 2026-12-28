@@ -243,6 +243,7 @@ async fn measure(
     let mut pair = Pair::paired(root.path()).await?;
     pair.history(seals, size).await?;
     let mut previous = 0;
+    let mut peak = None;
     for &gap in gaps {
         if gap > previous {
             pair.phone.open(&pair.hub).await?;
@@ -254,7 +255,14 @@ async fn measure(
         }
         for &(rtt, mbps) in profiles {
             let sample = tempfile::tempdir()?;
+            rocky_secure::network::take_row_window_peak();
             pair.sample(sample.path(), rtt, mbps, gap).await?;
+            let (pages, bytes) = rocky_secure::network::take_row_window_peak();
+            if gap >= 1000 {
+                println!("row window gap={gap} pages={pages} reserved_bytes={bytes}");
+                assert!((1..=24).contains(&pages) && (1..=1024 * 1024).contains(&bytes));
+                assert_eq!(*peak.get_or_insert((pages, bytes)), (pages, bytes));
+            }
         }
     }
     Ok(())

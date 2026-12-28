@@ -38,6 +38,8 @@ use holdings::HoldingMessage;
 use placements::PlacementMessage;
 use revocations::RevocationMessage;
 use rows::RowMessage;
+#[cfg(feature = "qualification")]
+pub use rows::take_row_window_peak;
 pub use rows::{CatchUp, Pushed, ScopeSync};
 use tips::TipMessage;
 

@@ -40,6 +40,7 @@ pub(super) enum RowMessage {
         quota: usize,
     },
     Queued,
+    Granted,
     Held(ScopeFrontier),
     FrontierQuery {
         scope: ResourceScope,
@@ -662,19 +663,23 @@ impl NativeSession {
     pub(super) async fn receive_window(
         &mut self,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Error> {
-        let SessionIo::Channel(io) = &self.stream else {
+        let SessionIo::Channel(io) = &mut self.stream else {
             return Ok(None);
         };
         let available = io.row_window();
-        tokio::pin!(available);
-        if self.serving {
-            tokio::select! {
-                biased;
-                permit = &mut available => return permit.map(Some),
-                () = rocky_platform::time::sleep(REQUEST_LIMIT / 2) => self.send(RowMessage::Queued).await?,
-            }
+        if !self.serving {
+            return available.await.map(Some);
         }
-        available.await.map(Some)
+        tokio::pin!(available);
+        if let Ok(permit) = timeout(REQUEST_LIMIT / 2, io.await_upload_window(&mut available)).await
+        {
+            return permit.map(Some);
+        }
+        self.send(RowMessage::Queued).await?;
+        let SessionIo::Channel(io) = &mut self.stream else {
+            return Err(denied("queued upload outside link"));
+        };
+        io.await_upload_window(available).await.map(Some)
     }
 
     fn requested_range(
@@ -714,14 +719,14 @@ impl NativeSession {
                     since: rocky_platform::time::Instant::now(),
                     progress: io.peer_window_progress(),
                 };
-                limit
-                    .run(self.answered_with_idle(false))
-                    .await?
-                    .try_into()?
+                self.answered_with_limit(limit).await?.try_into()?
             }
             other => other,
         };
-        let (frontier, budget) = Self::requested_range(response, scope, quota, false)?;
+        if !matches!(response, RowMessage::Granted) {
+            return Err(denied("unexpected range request"));
+        }
+        let (frontier, budget) = Self::requested_range(self.reply().await?, scope, quota, false)?;
         let work = self.working();
         let limit = self.transfer.start();
         let transfer = async {

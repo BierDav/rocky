@@ -2,6 +2,9 @@ use super::*;
 use rocky_platform::time::{Instant, timeout_at};
 use tokio::sync::watch;
 
+const SESSION_AT_FRAGMENT_TIMEOUT: Duration =
+    TIMEOUT.saturating_mul((MAX_SECURE_BYTES / IO_CHUNK) as u32);
+
 pub(super) enum Limit {
     Request(Instant),
     Transfer(watch::Receiver<Instant>),
@@ -20,7 +23,8 @@ impl Limit {
         match self {
             Self::Request(deadline) => *deadline,
             Self::Transfer(progress) => *progress.borrow(),
-            Self::Queued { since, progress } => (*progress.borrow()).max(*since) + REQUEST_LIMIT,
+            Self::Queued { since, progress } => ((*progress.borrow()).max(*since) + REQUEST_LIMIT)
+                .min(*since + SESSION_AT_FRAGMENT_TIMEOUT),
         }
     }
 

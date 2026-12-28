@@ -99,7 +99,9 @@ impl Grant {
         last: bool,
     ) -> Result<(), Error> {
         let before = session.remaining;
-        session.send(message).await?;
+        session
+            .dispatch(message.into(), QueueClass::RowWindow)
+            .await?;
         self.window.charge(before - session.remaining, page)?;
         #[cfg(feature = "qualification")]
         PEAK.with(|peak| {

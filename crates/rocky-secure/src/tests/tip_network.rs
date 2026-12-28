@@ -1281,3 +1281,5 @@ async fn comparison_roots_follow_only_committed_public_records_and_writes() {
         assert_eq!(stored(&a).await, written);
     }
 }
+
+mod comparison;

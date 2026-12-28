@@ -717,16 +717,25 @@ impl NativeSession {
             other => other,
         };
         let (frontier, budget) = Self::requested_range(response, scope, quota, false)?;
-        self.row_limit()
+        let work = self.working();
+        let limit = self.row_limit();
+        let transfer = async {
+            let pushed = self
+                .export_range(replica, frontier, quota, false, budget)
+                .await?;
+            let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
+                return Err(denied("unexpected upload receipt"));
+            };
+            self.record_receipt(replica, frontier).await?;
+            Ok(pushed)
+        };
+        limit
             .run(async {
-                let pushed = self
-                    .export_range(replica, frontier, quota, false, budget)
-                    .await?;
-                let RowMessage::Frontier { frontier } = self.reply::<RowMessage>().await? else {
-                    return Err(denied("unexpected upload receipt"));
-                };
-                self.record_receipt(replica, frontier).await?;
-                Ok(pushed)
+                tokio::select! {
+                    biased;
+                    result = transfer => result,
+                    Err(error) = work => Err(error),
+                }
             })
             .await
     }

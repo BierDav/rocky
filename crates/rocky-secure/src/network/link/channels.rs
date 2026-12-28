@@ -191,13 +191,19 @@ pub struct Channels {
     pub handle: Handle,
     pub outgoing: mpsc::Receiver<Outbound>,
 }
+#[derive(PartialEq, Eq)]
+enum Lifecycle {
+    Opening,
+    Open,
+    Retired,
+}
 pub(crate) struct Io {
     handle: Handle,
     key: (bool, u16),
     generation: u64,
     receive: mpsc::Receiver<Queued>,
     sent: Arc<tokio::sync::Notify>,
-    closed: bool,
+    lifecycle: Lifecycle,
     pub(crate) publication: Option<(usize, rocky_platform::time::Instant)>,
     pub(crate) decoded: usize,
     pub(crate) opened: web_time::Instant,
@@ -879,7 +885,15 @@ impl Handle {
         })
         .await
         .map_err(|_| timed_out("link channel quota timeout"))??;
-        let session = self.session(key, generation, receive, incoming)?;
+        let mut session = self.session(key, generation, receive, incoming)?;
+        let packet = match publication {
+            Some(bytes) => Packet::Publication { generation, bytes },
+            None => Packet::Open { generation },
+        };
+        self.send_frame(key, packet, false).await?;
+        if let SessionIo::Channel(io) = &mut session.stream {
+            io.lifecycle = Lifecycle::Open;
+        }
         #[cfg(any(test, feature = "qualification"))]
         let session = match self
             .state
@@ -890,11 +904,6 @@ impl Handle {
             Some(bytes) => session.with_budget(bytes),
             None => session,
         };
-        let packet = match publication {
-            Some(bytes) => Packet::Publication { generation, bytes },
-            None => Packet::Open { generation },
-        };
-        self.send_frame(key, packet, false).await?;
         Ok(session)
     }
     fn session(
@@ -916,7 +925,11 @@ impl Handle {
                 generation,
                 receive,
                 sent: Default::default(),
-                closed: false,
+                lifecycle: if key.0 == self.direction {
+                    Lifecycle::Opening
+                } else {
+                    Lifecycle::Open
+                },
                 publication,
                 decoded: 0,
                 opened: web_time::Instant::now(),
@@ -1004,7 +1017,7 @@ impl Progress {
 }
 impl Io {
     pub(crate) fn require_open(&self) -> Result<(), Error> {
-        if self.closed || self.handle.is_closed() {
+        if self.lifecycle != Lifecycle::Open || self.handle.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
         Ok(())
@@ -1107,9 +1120,18 @@ impl Io {
         }
     }
     pub(crate) fn retire(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            self.handle.end(self.key, self.generation);
+        match std::mem::replace(&mut self.lifecycle, Lifecycle::Retired) {
+            Lifecycle::Opening => {
+                let mut state = self
+                    .handle
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.slots.remove(&self.key);
+                self.handle.events.send_replace(());
+            }
+            Lifecycle::Open => self.handle.end(self.key, self.generation),
+            Lifecycle::Retired => {}
         }
     }
 
@@ -1121,7 +1143,7 @@ impl Io {
         self.key.1
     }
     pub async fn send(&mut self, bytes: Vec<u8>, bulk: bool) -> Result<(), Error> {
-        if self.closed {
+        if self.lifecycle != Lifecycle::Open {
             return Err(Error::Io(super::closed_by_peer()));
         }
         if bytes.is_empty() || bytes.len() > MAX_SECURE_FRAME {
@@ -1206,7 +1228,7 @@ impl Io {
         }
     }
     pub async fn close(&mut self) -> Result<(), Error> {
-        if !self.closed {
+        if self.lifecycle == Lifecycle::Open {
             if self.handle.is_closed() {
                 let ended_by_peer = self
                     .handle

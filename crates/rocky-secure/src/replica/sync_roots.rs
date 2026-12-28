@@ -18,6 +18,8 @@ struct Source {
     included: &'static str,
 }
 
+const QUEUED_CHANGES: usize = 4096;
+
 const DIRECT: &str = "@.scope";
 const INDIRECT: &str = "(SELECT scope FROM secure_scope_state WHERE id=@.scope)";
 
@@ -91,7 +93,7 @@ impl Source {
         let columns = self.columns(alias);
         let included = self.included.replace('@', alias);
         format!(
-            "INSERT INTO secure_sync_changes SELECT {scope},{adding},{kind},{columns} WHERE {included};"
+            "INSERT INTO secure_sync_changes SELECT {scope},{adding},{kind},{columns} WHERE {included} AND NOT EXISTS(SELECT 1 FROM secure_sync_recounts r WHERE r.scope={scope});"
         )
     }
 
@@ -132,10 +134,18 @@ impl Source {
     }
 }
 
+pub(crate) fn recount_instead_of_queueing(limit: usize) -> String {
+    format!(
+        "CREATE TEMP TRIGGER secure_sync_overflow AFTER INSERT ON secure_sync_changes WHEN NEW.rowid>={limit} BEGIN INSERT INTO secure_sync_recounts VALUES(NEW.scope); DELETE FROM secure_sync_changes WHERE scope=NEW.scope; END"
+    )
+}
+
 pub(super) fn capture_schema() -> Vec<String> {
     let mut triggers = vec![
     "CREATE TEMP TABLE secure_sync_changes(scope BLOB NOT NULL,adding INTEGER NOT NULL,kind INTEGER NOT NULL,item BLOB NOT NULL,proof BLOB NOT NULL,position INTEGER NOT NULL,flags INTEGER NOT NULL)".to_owned(),
     "CREATE INDEX temp.secure_sync_changed_scopes ON secure_sync_changes(scope)".to_owned(),
+    "CREATE TEMP TABLE secure_sync_recounts(scope BLOB PRIMARY KEY) WITHOUT ROWID".to_owned(),
+    recount_instead_of_queueing(QUEUED_CHANGES),
     ];
     for (kind, source) in SOURCES.iter().enumerate() {
         let table = source.table;
@@ -326,6 +336,20 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(crate) async fn finish_sync_roots(&self) -> Result<(), Error> {
+        for row in rows(&self.conn, "SELECT scope FROM secure_sync_recounts").await? {
+            let [SqlValue::Blob(scope)] = row.as_slice() else {
+                return Err(Error::Corrupt("comparison recount".into()));
+            };
+            Root::recount(&self.conn, scope)?
+                .store(&self.conn, scope)
+                .await?;
+            self.conn
+                .execute(
+                    "DELETE FROM secure_sync_recounts WHERE scope=?",
+                    [scope.clone()],
+                )
+                .await?;
+        }
         for row in rows(&self.conn, "SELECT DISTINCT scope FROM secure_sync_changes").await? {
             let [SqlValue::Blob(scope)] = row.as_slice() else {
                 return Err(Error::Corrupt("comparison scope".into()));

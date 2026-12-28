@@ -191,7 +191,9 @@ async fn sync_roots_recount_after_a_user_savepoint_and_a_failed_bundle_commit() 
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn reset_replay_bounds_pending_root_changes_inside_the_bulk_update() {
+async fn a_reset_replay_recounts_a_scope_instead_of_queueing_every_change() {
+    use crate::replica::sync_roots::{RECOUNTED, recount_instead_of_queueing};
+    const LIMIT: usize = 64;
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let replica = open(&lineage, &dir, "replay", &PrivateKey::new()).await;
@@ -204,20 +206,23 @@ async fn reset_replay_bounds_pending_root_changes_inside_the_bulk_update() {
     {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         for sql in [
-            "CREATE TEMP TABLE root_peak(rows INTEGER,events INTEGER)",
-            "INSERT INTO root_peak VALUES(0,0)",
-            "CREATE TEMP TRIGGER observe_root_queue BEFORE INSERT ON secure_sync_changes BEGIN UPDATE root_peak SET rows=max(rows,1+(SELECT count(*) FROM secure_sync_changes)),events=events+1; END",
+            "DROP TRIGGER temp.secure_sync_overflow".to_owned(),
+            recount_instead_of_queueing(LIMIT),
+            "CREATE TEMP TABLE root_peak(rows INTEGER)".to_owned(),
+            "INSERT INTO root_peak VALUES(0)".to_owned(),
+            "CREATE TEMP TRIGGER observe_root_queue BEFORE INSERT ON secure_sync_changes BEGIN UPDATE root_peak SET rows=max(rows,1+(SELECT count(*) FROM secure_sync_changes)); END".to_owned(),
         ] {
             inner.conn.execute(sql, ()).await.unwrap();
         }
+        RECOUNTED.set(0);
     }
     replica.replay_from_peers_for_test(scope).await;
     let peak = super::compaction::scalar(&replica, "SELECT rows FROM root_peak").await;
-    let events = super::compaction::scalar(&replica, "SELECT events FROM root_peak").await;
-    assert!(events >= 320, "reset captured {events} deltas");
-    assert!(
-        peak <= 256,
-        "peak {peak} queued changes during {events} deltas"
-    );
+    assert_eq!(peak, LIMIT as i64, "the queue stops growing at its limit");
+    assert!(RECOUNTED.get() >= 160, "the reset scope was recounted");
+    for table in ["secure_sync_changes", "secure_sync_recounts"] {
+        let left = super::compaction::scalar(&replica, &format!("SELECT count(*) FROM {table}"));
+        assert_eq!(left.await, 0, "{table}");
+    }
     assert_eq!(checked_root(&replica, scope).await, before);
 }

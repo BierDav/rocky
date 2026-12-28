@@ -257,7 +257,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 impl<A: RowApplication> Inner<A> {
     async fn bookmark_pull_obsolete(&self, domain: Scope, seal: Commitment) -> Result<bool, Error> {
-        if !self.on_followed_line(domain, seal)? {
+        let withdrawn = !self
+            .graph_for(domain)?
+            .holds_seal(seal)
+            .map_err(credential)?;
+        if withdrawn || !self.on_followed_line(domain, seal)? {
             return Ok(true);
         }
         Ok(self.finalized_through(domain, seal).await?
@@ -454,6 +458,19 @@ impl<A: RowApplication> Inner<A> {
             .execute(
                 "INSERT OR IGNORE INTO secure_wanted_seals(domain,seal,automatic) VALUES(?,?,1)",
                 [domain, seal.to_vec()],
+            )
+            .await?;
+        Ok(())
+    }
+    pub(in crate::replica) async fn forget_bookmark_seal(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM secure_wanted_seals WHERE domain=? AND seal=? AND automatic=1",
+                [encode(&domain)?, seal.to_vec()],
             )
             .await?;
         Ok(())

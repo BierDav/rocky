@@ -109,8 +109,11 @@ impl Offered {
         Ok(())
     }
 
-    fn restrict(&self, frontier: &mut ScopeFrontier) {
+    fn restrict(&self, frontier: &mut ScopeFrontier, receiver: PublicKey) {
         frontier.logs.retain_mut(|log| {
+            if log.author == receiver {
+                return true;
+            }
             let Some(end) = self.ends.get(&log.author) else {
                 return false;
             };
@@ -120,12 +123,14 @@ impl Offered {
         });
     }
 
-    fn covers(&self, frontier: &ScopeFrontier) -> bool {
+    fn covers(&self, frontier: &ScopeFrontier, receiver: PublicKey) -> bool {
         frontier.scope == self.scope
             && frontier.logs.iter().all(|log| {
-                self.ends
-                    .get(&log.author)
-                    .is_some_and(|end| log.held <= *end)
+                log.author == receiver
+                    || self
+                        .ends
+                        .get(&log.author)
+                        .is_some_and(|end| log.held <= *end)
             })
     }
 }
@@ -460,7 +465,7 @@ impl NativeSession {
         if let Some(upper) = &report.peer {
             report.lag = frontier.lag_behind(upper);
         }
-        offered.restrict(&mut frontier);
+        offered.restrict(&mut frontier, self.local.public_key());
         if self.serving {
             self.send(RowMessage::Frontier { frontier }).await?;
         } else if lower != frontier {
@@ -577,7 +582,7 @@ impl NativeSession {
         let Some((before, offered)) = self.row_receipt.take() else {
             return Err(denied("unexpected row receipt"));
         };
-        if before.checked_add(1) != Some(self.received) || !offered.covers(&frontier) {
+        if before.checked_add(1) != Some(self.received) || !offered.covers(&frontier, self.peer) {
             return Err(denied("row receipt outside export"));
         }
         replica
@@ -851,6 +856,35 @@ pub(super) async fn receive_voids<A: RowApplication>(
 #[cfg(test)]
 mod format_tests {
     use super::*;
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn only_the_receivers_own_log_can_exceed_the_offer() {
+        let own = PrivateKey::new().public_key();
+        let other = PrivateKey::new().public_key();
+        let scope = crate::tests::Fixture::new().public;
+        let mut frontier = ScopeFrontier {
+            scope,
+            logs: vec![FrontierLog {
+                author: other,
+                held: 2,
+                applied: 2,
+            }],
+        };
+        let offered = Offered::new(&frontier);
+        frontier.logs[0].held = 3;
+        frontier.logs.push(FrontierLog {
+            author: own,
+            held: 5,
+            applied: 4,
+        });
+        frontier.logs.sort_by_key(|log| log.author);
+        assert!(!offered.covers(&frontier, own));
+        offered.restrict(&mut frontier, own);
+        assert!(offered.covers(&frontier, own));
+        assert!(!offered.covers(&frontier, other));
+        assert_eq!(frontier.held(own), 5);
+        assert_eq!(frontier.held(other), 2);
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn parent_transfer_pages_with_removed_metadata_are_refused() {
         #[derive(Serialize)]

@@ -6,8 +6,6 @@ pub use view::{PublicationStamp, PublicationView};
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_sync_roots(scope BLOB PRIMARY KEY,entries INTEGER NOT NULL,lanes BLOB NOT NULL,digest BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE secure_sync_stamps(scope BLOB PRIMARY KEY,digest BLOB NOT NULL) WITHOUT ROWID",
-    "CREATE TABLE secure_sync_changes(scope BLOB NOT NULL,adding INTEGER NOT NULL,kind INTEGER NOT NULL,item BLOB NOT NULL,proof BLOB NOT NULL,position INTEGER NOT NULL,flags INTEGER NOT NULL)",
-    "CREATE INDEX secure_sync_changed_scopes ON secure_sync_changes(scope)",
 ];
 
 struct Source {
@@ -134,19 +132,22 @@ impl Source {
     }
 }
 
-pub(super) fn triggers() -> Vec<String> {
-    let mut triggers = Vec::new();
+pub(super) fn capture_schema() -> Vec<String> {
+    let mut triggers = vec![
+    "CREATE TEMP TABLE secure_sync_changes(scope BLOB NOT NULL,adding INTEGER NOT NULL,kind INTEGER NOT NULL,item BLOB NOT NULL,proof BLOB NOT NULL,position INTEGER NOT NULL,flags INTEGER NOT NULL)".to_owned(),
+    "CREATE INDEX temp.secure_sync_changed_scopes ON secure_sync_changes(scope)".to_owned(),
+    ];
     for (kind, source) in SOURCES.iter().enumerate() {
         let table = source.table;
         let add = source.delta(kind, "NEW");
         let remove = source.delta(kind, "OLD");
         triggers.push(format!(
-            "CREATE TRIGGER secure_sync_add_{kind} AFTER INSERT ON {table} BEGIN {add} END"
+            "CREATE TEMP TRIGGER secure_sync_add_{kind} AFTER INSERT ON main.{table} BEGIN {add} END"
         ));
         triggers.push(format!(
-            "CREATE TRIGGER secure_sync_remove_{kind} AFTER DELETE ON {table} BEGIN {remove} END"
+            "CREATE TEMP TRIGGER secure_sync_remove_{kind} AFTER DELETE ON main.{table} BEGIN {remove} END"
         ));
-        triggers.push(format!("CREATE TRIGGER secure_sync_replace_{kind} AFTER UPDATE ON {table} WHEN {} BEGIN {remove} {add} END", source.changed()));
+        triggers.push(format!("CREATE TEMP TRIGGER secure_sync_replace_{kind} AFTER UPDATE ON main.{table} WHEN {} BEGIN {remove} {add} END", source.changed()));
     }
     triggers
 }

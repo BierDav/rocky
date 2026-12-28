@@ -25,9 +25,12 @@ macro_rules! transaction {
                     owner.untouch();
                     let result: ::core::result::Result<_, $crate::Error> = async {
                         let $name = &mut *owner;
+                        let before = $name.conn.connection().total_changes()?;
                         let body_result: ::core::result::Result<_, $crate::Error> = async { $body }.await;
                         let value = body_result?;
-                        $name.finish_sync_roots().await?;
+                        if $name.conn.connection().total_changes()? != before {
+                            $name.finish_sync_roots().await?;
+                        }
                         $name.finish_admission_revision().await?;
                         Ok(value)
                     }

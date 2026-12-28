@@ -485,7 +485,7 @@ async fn slow_tables(
     root: &std::path::Path,
     hub: &Arc<Hub>,
     count: usize,
-    gaps: usize,
+    gaps: &[u8],
 ) -> Result<(Arc<Node>, Arc<Node>, Vec<String>), Failure> {
     let (names, schema) = tables(count)?;
     let source = enrolled_schema(&root.join("source"), hub, "source", None, &schema).await?;
@@ -498,8 +498,8 @@ async fn slow_tables(
     )
     .await?;
     let sql = source.sql_session(SqlOptions::default()).await?;
-    for (table, name) in names.iter().take(gaps).enumerate() {
-        for key in 0..12u8 {
+    for (table, (name, rows)) in names.iter().zip(gaps).enumerate() {
+        for key in 0..*rows {
             sql.run("BEGIN", vec![]).await?;
             sql.run(
                 &format!("INSERT INTO {name}(key,title) VALUES(?,?)"),
@@ -529,7 +529,7 @@ async fn two_row_streams_share_one_megabit_without_losing_the_link() -> Result<(
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let (source, reader, names) = slow_tables(root.path(), &hub, 2, 2).await?;
+            let (source, reader, names) = slow_tables(root.path(), &hub, 2, &[12, 12]).await?;
             let (peer, contact) = listing::contact_of(&reader, &source).await?;
             let service = reader.current().ok_or("receiver")?;
             let link = reader
@@ -569,11 +569,13 @@ async fn two_row_streams_share_one_megabit_without_losing_the_link() -> Result<(
 
 #[tokio::test(start_paused = true)]
 async fn six_tables_and_a_live_write_share_one_megabit_in_one_pass() -> Result<(), Failure> {
+    const GAPS_WHOSE_WINDOWS_END_APART: [u8; 6] = [12, 45, 45, 30, 30, 30];
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
-            let (source, reader, names) = slow_tables(root.path(), &hub, 7, 6).await?;
+            let (source, reader, names) =
+                slow_tables(root.path(), &hub, 7, &GAPS_WHOSE_WINDOWS_END_APART).await?;
             let (peer, contact) = listing::contact_of(&reader, &source).await?;
             let service = reader.current().ok_or("receiver")?;
             let upstream = Upstream {
@@ -593,7 +595,7 @@ async fn six_tables_and_a_live_write_share_one_megabit_in_one_pass() -> Result<(
             let mut received = reader.replica.observe_tables(Some(&[live]))?;
             let scopes = reader.app_scopes();
             let mut written = hub.written();
-            let during = *written.borrow() + 512 * 1024;
+            let during = *written.borrow() + 2 * 1024 * 1024;
             let publish = async {
                 written.wait_for(|bytes| *bytes >= during).await?;
                 source.automatic.store(true, Ordering::SeqCst);
@@ -628,13 +630,12 @@ async fn six_tables_and_a_live_write_share_one_megabit_in_one_pass() -> Result<(
             assert!(transfer.unfinished.is_empty(), "{transfer:?}");
             assert_eq!(remaining, sync::Remaining::Nothing);
             assert_eq!(transfer.scopes.len(), 6);
-            assert!(transfer.scopes.iter().all(|(_, moved)| moved.pulled == 12));
             assert_eq!(upstream.link.traffic().receipts, 1);
             assert!(!upstream.link.is_closed());
-            for name in &names[..6] {
+            for (name, rows) in names.iter().zip(GAPS_WHOSE_WINDOWS_END_APART) {
                 assert_eq!(
                     read_rows(&reader, &format!("SELECT count(*) FROM {name}")).await?,
-                    vec![vec![SqlValue::Integer(12)]]
+                    vec![vec![SqlValue::Integer(rows.into())]]
                 );
             }
             assert_eq!(

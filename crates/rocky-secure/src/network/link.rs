@@ -5,6 +5,7 @@ use tokio::io::{ReadHalf, WriteHalf};
 pub(crate) const HANDSHAKE_VERSION: u32 = 49;
 pub const CHANNELS: u16 = 6;
 pub(super) mod admission;
+pub use crate::replica::sync_roots::{PublicationStamp, PublicationView};
 pub use admission::{Admitted, Comparison, Greeting};
 pub mod channels;
 mod lanes;
@@ -115,6 +116,7 @@ impl ScopeState {
 }
 
 pub struct Link {
+    pub publication_view: std::sync::Arc<PublicationView>,
     pub peer: PublicKey,
     pub comparison: Comparison,
     pub held: Vec<ResourceScope>,

@@ -422,6 +422,69 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn row_upload_reports_work_while_the_first_page_waits_for_storage() {
+        let mut pair = transfer(true).await;
+        let receive = async {
+            let message = pair.server.answered_request().await.unwrap();
+            assert!(matches!(&message, Message::Rows(RowMessage::Upload { .. })));
+            let held = pair
+                .source
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await;
+            let release = async move {
+                tokio::time::sleep(TIMEOUT + WORKING_INTERVAL).await;
+                drop(held);
+            };
+            let (served, ()) = tokio::join!(
+                pair.server.respond(&pair.target, message, None, None),
+                release
+            );
+            served.unwrap();
+        };
+        let (pushed, ()) = tokio::join!(
+            pair.client.upload(&pair.source, pair.scope, pair.quota),
+            receive
+        );
+        assert_eq!(pushed.unwrap().frames, 2);
+        assert_eq!(
+            pair.source.frontier(pair.scope).await.unwrap(),
+            pair.target.frontier(pair.scope).await.unwrap()
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn queued_upload_observes_a_completed_receipt_without_window_credit() {
+        let mut pair = transfer(true).await;
+        let SessionIo::Channel(io) = &pair.client.stream else {
+            panic!("channel")
+        };
+        let start = tokio::time::Instant::now();
+        let limit = deadline::Limit::Queued {
+            since: start,
+            credits: io.row_credits(),
+        };
+        let transfer = async {
+            tokio::time::sleep(REQUEST_LIMIT / 2).await;
+            let (pushed, served) = tokio::join!(
+                pair.client.upload(&pair.source, pair.scope, pair.quota),
+                pair.server.serve_once(&pair.target)
+            );
+            assert_eq!(pushed.unwrap().frames, 2);
+            served.unwrap();
+            assert_eq!(pair.server.sent_counts.credits, 0);
+        };
+        let (expired, ()) = tokio::join!(
+            limit.run(std::future::pending::<Result<(), Error>>()),
+            transfer
+        );
+        assert!(expired.is_err());
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn queued_upload_observes_credit_on_the_same_links_receive_windows() {
         let mut pair = transfer(true).await;
         let SessionIo::Channel(io) = &pair.client.stream else {

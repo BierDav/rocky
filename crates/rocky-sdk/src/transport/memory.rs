@@ -581,6 +581,8 @@ impl MessageCounter {
     }
 }
 struct Pipe {
+    #[cfg(test)]
+    writes: Option<distance::Writes>,
     messages: MessageCounter,
     severed: Arc<Severed>,
     io: Stream,
@@ -650,7 +652,15 @@ impl AsyncWrite for Pipe {
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let allowed = buf.len();
-        let written = Pin::new(&mut self.io).poll_write(cx, &buf[..allowed]);
+        let pipe = &mut *self;
+        let mut write = || Pin::new(&mut pipe.io).poll_write(cx, &buf[..allowed]);
+        #[cfg(test)]
+        let written = match &pipe.writes {
+            Some(writes) => writes.record(write),
+            None => write(),
+        };
+        #[cfg(not(test))]
+        let written = write();
         if let Poll::Ready(Ok(written)) = &written {
             #[cfg(any(test, feature = "test-support"))]
             {
@@ -937,16 +947,21 @@ impl Transport for Node {
             };
             let (near, far) = tokio::io::duplex(self.hub.capacity.load(Ordering::SeqCst).max(1));
             #[cfg(test)]
-            let far = match self
+            let (far, writes) = match self
                 .hub
                 .distances
                 .lock()
                 .map_err(|_| "hub poisoned")?
                 .get(&pair(&self.name, address))
             {
-                Some(path) => path.across(far, &self.name, self.hub.flights.clone()),
-                None => far,
+                Some(path) => {
+                    let (far, writes) = path.across(far, &self.name, self.hub.flights.clone());
+                    (far, Some(writes))
+                }
+                None => (far, None),
             };
+            #[cfg(test)]
+            let mut writes = writes.into_iter().flatten();
             let taps = self.hub.taps([&self.name, address]);
             *self
                 .hub
@@ -969,6 +984,8 @@ impl Transport for Node {
                 expect(unused_mut, reason = "only mutates draws when test-support is enabled")
             )]
             let mut pipe = |io, from: &str| Pipe {
+                #[cfg(test)]
+                writes: writes.next(),
                 messages: Default::default(),
                 severed: severed.clone(),
                 io: Stream::new(io),
@@ -1067,6 +1084,8 @@ impl Wrapped {
     fn pipe(&self, mut stream: Stream, protocol: Protocol) -> Stream {
         let lanes = stream.take_lanes();
         let pipe = Pipe {
+            #[cfg(test)]
+            writes: None,
             messages: Default::default(),
             severed: Default::default(),
             io: stream,

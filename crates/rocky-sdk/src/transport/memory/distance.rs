@@ -1,6 +1,8 @@
 use rocky_platform::time::{Instant, sleep_until};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -29,6 +31,57 @@ impl Traffic {
 struct Queue {
     free: [Instant; 2],
     traffic: Traffic,
+}
+
+struct Stamp {
+    hop: usize,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Writes {
+    path: Path,
+    direction: usize,
+    buffered: Arc<Mutex<VecDeque<Stamp>>>,
+}
+
+impl Writes {
+    pub(super) fn record(
+        &self,
+        write: impl FnOnce() -> Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        let mut buffered = self.buffered.lock().unwrap();
+        let hop = self.path.next_hop(self.direction);
+        let result = write();
+        if let Poll::Ready(Ok(bytes)) = result
+            && bytes != 0
+        {
+            if let Some(previous) = buffered.back_mut()
+                && previous.hop == hop
+            {
+                previous.bytes += bytes;
+            } else {
+                buffered.push_back(Stamp { hop, bytes });
+            }
+        }
+        result
+    }
+
+    fn consume(&self, mut read: usize) -> usize {
+        let mut buffered = self.buffered.lock().unwrap();
+        let mut hop = 0;
+        while read > 0 {
+            let stamp = buffered.front_mut().expect("socket bytes were written");
+            let consumed = read.min(stamp.bytes);
+            hop = hop.max(stamp.hop);
+            read -= consumed;
+            stamp.bytes -= consumed;
+            if stamp.bytes == 0 {
+                buffered.pop_front();
+            }
+        }
+        hop
+    }
 }
 
 #[derive(Clone)]
@@ -81,19 +134,37 @@ impl Path {
         near: DuplexStream,
         dialer: &str,
         flights: Flights,
-    ) -> DuplexStream {
+    ) -> (DuplexStream, [Writes; 2]) {
         let (carried, far) = tokio::io::duplex(CHUNK);
         let direction = usize::from(dialer != self.origin);
+        let writes = [direction, 1 - direction].map(|direction| Writes {
+            path: self.clone(),
+            direction,
+            buffered: Default::default(),
+        });
+        let [near_writes, far_writes] = writes.clone();
         let path = self.clone();
         rocky_platform::task::spawn(async move {
             let (from_near, to_near) = tokio::io::split(near);
             let (from_far, to_far) = tokio::io::split(carried);
             tokio::join!(
-                path.travel(from_near, to_far, direction, (&flights, true)),
-                path.travel(from_far, to_near, 1 - direction, (&flights, false))
+                path.travel(
+                    from_near,
+                    to_far,
+                    direction,
+                    (&flights, true),
+                    Some(&near_writes)
+                ),
+                path.travel(
+                    from_far,
+                    to_near,
+                    1 - direction,
+                    (&flights, false),
+                    Some(&far_writes)
+                )
             );
         });
-        far
+        (far, writes)
     }
 
     async fn travel(
@@ -102,6 +173,7 @@ impl Path {
         mut to: impl AsyncWrite + Unpin,
         direction: usize,
         (flights, forward): (&Flights, bool),
+        writes: Option<&Writes>,
     ) {
         let (depart, mut under_way) = mpsc::unbounded_channel();
         let room = Arc::new(Semaphore::new(BYTES_IN_FLIGHT));
@@ -109,7 +181,8 @@ impl Path {
             let mut chunk = vec![0; CHUNK];
             loop {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
-                let hops = self.next_hop(direction);
+                let hops =
+                    writes.map_or_else(|| self.next_hop(direction), |writes| writes.consume(read));
                 let Ok(carried) = room.clone().acquire_many_owned(read as u32).await else {
                     return;
                 };
@@ -150,7 +223,7 @@ async fn paced_departures_stop_while_the_first_chunk_is_in_flight() {
     let path = Path::new("source", Duration::from_millis(50), Some(1_000_000));
     let bytes = vec![1; 16 * CHUNK];
     let flights = Flights::default();
-    let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true));
+    let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true), None);
     tokio::pin!(transfer);
     tokio::select! {
         biased;
@@ -179,7 +252,7 @@ async fn many_small_departures_share_one_flight() {
     };
     tokio::join!(
         writes,
-        path.travel(from, tokio::io::sink(), 0, (&flights, true))
+        path.travel(from, tokio::io::sink(), 0, (&flights, true), None)
     );
     assert_eq!(started.elapsed(), ONE_WAY);
 }
@@ -190,7 +263,7 @@ async fn an_arrival_can_only_influence_bytes_read_after_it() {
         let path = Path::new("source", Duration::from_millis(50), Some(1_000_000));
         let bytes = vec![1; BYTES_IN_FLIGHT + extra * CHUNK];
         let flights = Flights::default();
-        let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true));
+        let transfer = path.travel(&bytes[..], tokio::io::sink(), 0, (&flights, true), None);
         tokio::pin!(transfer);
         tokio::select! {
             biased;

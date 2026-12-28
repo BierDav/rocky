@@ -27,6 +27,8 @@ thread_local! {
     pub(crate) static ORDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STORED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LISTED_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TOKEN_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static LISTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1878,6 +1880,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         )
         .await?;
         drop(inner);
+        #[cfg(test)]
+        LISTED_IDS.update(|count| count + records.len());
         records
             .iter()
             .map(|record| match record.as_slice() {

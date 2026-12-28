@@ -1188,3 +1188,42 @@ async fn history_cost_an_inspected_preview_with_duplicates_keeps_the_base_index(
     assert_eq!(work.seal_checks, 5);
     assert_eq!(ids(&replica).await.len(), batch.len());
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unchanged_comparisons_do_not_visit_old_statement_ids() {
+    use crate::replica::tips::{LISTED_IDS, TOKEN_IDS};
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let tip = a.followed_tip().await;
+    let mut previous = 0;
+    let mut visits = Vec::new();
+    for count in [10, 1_000, 10_000] {
+        let added: Vec<_> = (previous..count)
+            .map(|index| movement(&f, &format!("entry-{index}"), None, tip))
+            .collect();
+        for replica in [&a, &b] {
+            assert_eq!(
+                replica.receive_tip_statements(&added).await.unwrap(),
+                count - previous
+            );
+        }
+        for pass in 0..2 {
+            LISTED_IDS.set(0);
+            TOKEN_IDS.set(0);
+            let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+            assert_eq!(left.unwrap().statements_sent, 0);
+            assert_eq!(right.unwrap().statements_sent, 0);
+            crate::network::link::scope_token(&a, f.public)
+                .await
+                .unwrap();
+            if pass == 1 {
+                visits.push((LISTED_IDS.get(), TOKEN_IDS.get()));
+            }
+        }
+        previous = count;
+    }
+    assert_eq!(visits, [(0, 0); 3]);
+}

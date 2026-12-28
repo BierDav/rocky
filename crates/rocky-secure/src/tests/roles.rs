@@ -1037,3 +1037,104 @@ async fn row_upload_uses_the_receivers_current_frontier_across_credit_refills() 
     drop(client);
     server.await.unwrap();
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn row_stream_pull_outlives_one_request_with_verified_progress() {
+    paced_stream(false).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn row_stream_upload_outlives_one_request_with_verified_progress() {
+    paced_stream(true).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn paced_stream(upload: bool) {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..400, 1).await;
+    let frames = crate::tests::stored_frames(
+        &source.replica,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    assert!(frames.iter().all(|frame| frame.weight() * 2 > quota));
+    let (caller, responder) = if upload {
+        (&source, &reader)
+    } else {
+        (&reader, &source)
+    };
+    let (mut client, mut server) = network::link::testing::sessions(
+        (
+            &caller.replica,
+            caller.key.clone(),
+            caller.credentials.clone(),
+        ),
+        (
+            &responder.replica,
+            responder.key.clone(),
+            responder.credentials.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut gate = reader.replica.gate_next_receive().await;
+    let paced = async {
+        for _ in 0..frames.len() {
+            let (arrived, release) = gate;
+            arrived.await.unwrap();
+            gate = reader.replica.gate_next_receive().await;
+            tokio::time::advance(std::time::Duration::from_millis(350)).await;
+            release.send(()).unwrap();
+        }
+    };
+    let exchange = async {
+        let count = if upload {
+            client
+                .push(&source.replica, scope, quota)
+                .await
+                .unwrap()
+                .frames
+        } else {
+            client
+                .catch_up(&reader.replica, scope, quota)
+                .await
+                .unwrap()
+                .frames
+        };
+        assert_eq!(count, frames.len());
+        assert_eq!(
+            client.peer_frontier(&caller.replica, scope).await.unwrap(),
+            source.replica.frontier(scope).await.unwrap()
+        );
+        client.close().await.unwrap();
+    };
+    let ((), served, ()) = tokio::join!(exchange, server.serve_to_end(&responder.replica), paced);
+    served.unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_secs(140));
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+}

@@ -218,6 +218,7 @@ impl Path {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test(start_paused = true)]
 async fn paced_departures_stop_while_the_first_chunk_is_in_flight() {
     let path = Path::new("source", Duration::from_millis(50), Some(1_000_000));
@@ -236,6 +237,7 @@ async fn paced_departures_stop_while_the_first_chunk_is_in_flight() {
     assert_eq!(started + path.take().bytes[0], bytes.len());
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test(start_paused = true)]
 async fn many_small_departures_share_one_flight() {
     const ONE_WAY: Duration = Duration::from_secs(1);
@@ -257,6 +259,7 @@ async fn many_small_departures_share_one_flight() {
     assert_eq!(started.elapsed(), ONE_WAY);
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test(start_paused = true)]
 async fn an_arrival_can_only_influence_bytes_read_after_it() {
     for (extra, trips) in [(1, 1), (2, 2)] {
@@ -276,6 +279,7 @@ async fn an_arrival_can_only_influence_bytes_read_after_it() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test(start_paused = true)]
 async fn bytes_already_written_to_the_socket_cannot_reply_to_a_later_arrival()
 -> Result<(), super::Failure> {

@@ -279,7 +279,7 @@ async fn an_arrival_can_only_influence_bytes_read_after_it() {
 #[tokio::test(start_paused = true)]
 async fn bytes_already_written_to_the_socket_cannot_reply_to_a_later_arrival()
 -> Result<(), super::Failure> {
-    use super::{Hub, Incoming, Protocol};
+    use super::{Connector, Hub, Incoming, Protocol};
 
     for (after, trips) in [(0, 1), (1, 2)] {
         let hub = Arc::new(Hub::default());

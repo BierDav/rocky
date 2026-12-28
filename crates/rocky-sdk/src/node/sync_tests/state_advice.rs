@@ -480,3 +480,79 @@ async fn approving_a_checkpoint_that_no_blocker_names_is_refused() -> Result<(),
         })
         .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_row_streams_share_one_megabit_without_losing_the_link() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (names, schema) = tables(2)?;
+            let source =
+                enrolled_schema(&root.path().join("source"), &hub, "source", None, &schema).await?;
+            let reader = enrolled_schema(
+                &root.path().join("reader"),
+                &hub,
+                "reader",
+                Some((&source, crate::Access::Read)),
+                &schema,
+            )
+            .await?;
+            let sql = source.sql_session(SqlOptions::default()).await?;
+            for (table, name) in names.iter().enumerate() {
+                for key in 0..12u8 {
+                    sql.run("BEGIN", vec![]).await?;
+                    sql.run(
+                        &format!("INSERT INTO {name}(key,title) VALUES(?,?)"),
+                        vec![
+                            SqlValue::Text(key.to_string()),
+                            SqlValue::Text("x".repeat(96 * 1024)),
+                        ],
+                    )
+                    .await?;
+                    sql.commit(commitment("rocky.sdk.mutation.v1", &[table as u8, key]))
+                        .await?;
+                }
+            }
+            hub.set_distance(
+                "reader",
+                "source",
+                Duration::from_millis(50),
+                Some(1_000_000),
+            );
+            let (peer, contact) = listing::contact_of(&reader, &source).await?;
+            let service = reader.current().ok_or("receiver")?;
+            let link = reader
+                .request_link(&*service.transport, peer, &contact, false)
+                .await?;
+            let scopes = reader.app_scopes();
+            assert_eq!(scopes.len(), 2);
+            let mut first = link.open().await?;
+            let mut second = link.open().await?;
+            let quota = rocky_secure::MAX_SECURE_FRAME / 2;
+            let (a, b) = tokio::join!(
+                first.catch_up(&reader.replica, scopes[0], quota),
+                second.catch_up(&reader.replica, scopes[1], quota),
+            );
+            for report in [a?, b?] {
+                assert_eq!(
+                    (report.frames, report.lag, report.exhausted),
+                    (12, 0, false)
+                );
+            }
+            assert!(!link.is_closed());
+            first.close().await?;
+            second.close().await?;
+            for name in names {
+                let query = format!("SELECT count(*) FROM {name}");
+                assert_eq!(
+                    read_rows(&reader, &query).await?,
+                    vec![vec![SqlValue::Integer(12)]]
+                );
+            }
+            reader.detach().await;
+            source.detach().await;
+            Ok(())
+        })
+        .await
+}

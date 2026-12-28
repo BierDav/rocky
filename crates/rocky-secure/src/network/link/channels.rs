@@ -2073,6 +2073,43 @@ pub(crate) mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn late_working_cannot_start_an_idle_channels_read_timeout() {
+        let channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let SessionIo::Channel(io) = &mut session.stream else {
+            panic!("channel")
+        };
+        let request = io.receive_with_idle(true);
+        tokio::pin!(request);
+        assert!(futures_now(&mut request).is_none());
+        channels
+            .accept(frame(2, Packet::Working { generation: 0 }))
+            .unwrap();
+        assert!(futures_now(&mut request).is_none());
+        tokio::time::advance(TIMEOUT * 2).await;
+        assert!(futures_now(&mut request).is_none());
+        channels
+            .accept(frame(
+                2,
+                Packet::Data {
+                    generation: 0,
+                    bytes: vec![1],
+                    last: false,
+                },
+            ))
+            .unwrap();
+        assert!(futures_now(&mut request).is_none());
+        tokio::time::advance(TIMEOUT).await;
+        assert!(
+            matches!(request.await, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn working_renews_only_its_channel_and_the_request_still_has_a_lifetime_limit() {
         let channels = channels();
         let mut session = channels

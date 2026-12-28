@@ -34,6 +34,52 @@ impl VerifiedGraph {
 }
 
 impl OpeningTips {
+    pub(in crate::replica) async fn seed_comparison<A: RowApplication>(
+        &self,
+        inner: &mut Inner<A>,
+    ) -> Result<(), Error> {
+        if !self.checked_ids
+            || inner
+                .conn
+                .query(
+                    "SELECT 1 FROM secure_tip_statements WHERE staged=1 LIMIT 1",
+                    (),
+                )
+                .await?
+                .next()
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let mut ids = Vec::with_capacity(self.statements.len());
+        let mut domains = BTreeMap::<Scope, Vec<Commitment>>::new();
+        for record in &self.statements {
+            let id = record
+                .digest
+                .ok_or_else(|| Error::Corrupt("missing verified statement id".into()))?;
+            ids.push(id);
+            domains
+                .entry(record.statement.scope())
+                .or_default()
+                .push(id);
+        }
+        let snapshot = inner.keep_listed_tips(ids)?;
+        let mut cache = inner
+            .graph_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (domain, ids) in domains {
+            let token = if ids.len() == snapshot.ids.len() {
+                snapshot.digest
+            } else {
+                ids_digest(&ids)?
+            };
+            cache.tokens.insert(domain, token);
+        }
+        Ok(())
+    }
+
     pub(in crate::replica) fn after_release(
         graphs: &BTreeMap<Scope, Arc<TipGraph>>,
         released: TipGraph,

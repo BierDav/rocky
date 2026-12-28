@@ -1094,7 +1094,7 @@ impl NativeSession {
         scope: ResourceScope,
         quota: usize,
     ) -> Result<ScopeSync, Error> {
-        let held_exhausted = if replica.tip_statements(None, 1).await?.is_empty() {
+        let held_exhausted = if !replica.has_listed_statements().await? {
             false
         } else {
             self.sync_held_changes(replica, &[scope], quota).await?

@@ -3444,3 +3444,33 @@ async fn stopping_a_row_stream_discards_queued_pages_until_the_peer_is_enabled_a
         })
         .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_publication_signal_visits_no_linked_scopes() -> Result<(), Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let id = service.live.id(peer).ok_or("link")?;
+            until(|| !service.live.publishing_or_receiving()).await;
+            a.signal_link(&service, peer, id).await?;
+            let before = *hub.written().borrow();
+            SIGNAL_READS.set(0);
+            a.signal_link(&service, peer, id).await?;
+            assert_eq!(SIGNAL_READS.get(), 0);
+            assert_eq!(*hub.written().borrow(), before);
+            let mut changes = b.replica.observe_tables(Some(&["items"]))?;
+            add(&a, 1).await?;
+            changes.next().await?;
+            assert_eq!(rows(&b).await?, ["1"]);
+            assert!(SIGNAL_READS.get() > 0);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}

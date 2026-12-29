@@ -74,10 +74,10 @@ impl ReplicaFile {
         mut self,
         owner: &ScopedConnection,
     ) -> Result<tips::OpeningTips, Error> {
-        let Some(reader) = self.reader.get_mut() else {
+        let Some(reader) = self.reader.take() else {
             return Ok(tips::OpeningTips::default());
         };
-        let mut opening = std::mem::take(reader.opening.get_mut());
+        let mut opening = reader.opening.into_inner();
         opening.hand_over(&reader.conn, owner)?;
         Ok(opening)
     }

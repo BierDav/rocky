@@ -14,7 +14,10 @@ const SOURCES: [&str; 10] = [
     include_str!("../../lib.rs"),
 ];
 const ENTRY_POINTS: [&str; 3] = ["verify_historic", "check", "check_graph"];
-const RECORDED: [(u32, &str); 1] = [(1, "unrecorded")];
+const RECORDED: [(u32, &str); 1] = [(
+    1,
+    "e1c5d3c220a721efa151094807dab41d32cb24f43943612d63c278433c0df741",
+)];
 
 fn is_name(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'

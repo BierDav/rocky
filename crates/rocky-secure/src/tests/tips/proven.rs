@@ -156,6 +156,38 @@ async fn a_verified_history_is_read_once_and_partly_checked_at_each_opening() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn another_connection_sees_writes_made_after_a_checked_opening() {
+    let device = Device::new(10).await;
+    let file = ReplicaFile::check(&device.path).await.unwrap();
+    file.installed_tip_schema(
+        device.f.public.domain,
+        device.f.publisher.public_key(),
+        device.key.public_key(),
+        None,
+    )
+    .await
+    .unwrap();
+    let config = device
+        .f
+        .config(&device.key, device.f.full(), &[device.f.public]);
+    let replica = EncryptedReplica::open_checked(file, device.f.app(), config, None)
+        .await
+        .unwrap();
+    replica
+        .receive_tip_statements(&device.moves("second", 5))
+        .await
+        .unwrap();
+    replica.flush().await.unwrap();
+    assert_eq!(
+        statement_count(&device.path),
+        16,
+        "the reader's cleanup must leave the owner's write-ahead log in place"
+    );
+    replica.close().await;
+    assert_eq!(statement_count(&device.path), 16);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
     let device = Device::new(600).await;
     let intact = blocks(&device.path);

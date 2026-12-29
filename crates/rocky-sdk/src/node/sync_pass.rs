@@ -588,13 +588,17 @@ impl Node {
         report: &std::sync::Mutex<Vec<PeerReconciliation>>,
     ) -> Result<Vec<Target>, Failure> {
         let inviter = self.awaited_inviter().await?;
+        let (owed, covered): (Vec<_>, Vec<_>) = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            targets.partition(|target| {
+                Some(target.peer) == inviter
+                    || retries
+                        .get(&target.peer)
+                        .is_some_and(PeerRetry::holds_known_difference)
+            })
+        };
         let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut owed = Vec::new();
-        for target in targets {
-            if Some(target.peer) == inviter {
-                owed.push(target);
-                continue;
-            }
+        for target in covered {
             choices.insert(target.peer, crate::PeerChoice::Covered);
             Self::add_peer_report(report, Self::skipped_peer(target.peer, SkipReason::Covered));
         }

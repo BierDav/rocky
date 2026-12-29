@@ -264,6 +264,7 @@ struct PeerRetry {
     short: bool,
     retry: crate::scheduling::Retry,
     pending: RepairWork,
+    differs: bool,
     link: bool,
     link_retry: crate::scheduling::Retry,
     last_immediate_authority_redial: Option<rocky_platform::time::Instant>,

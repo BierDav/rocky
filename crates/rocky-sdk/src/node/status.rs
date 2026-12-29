@@ -586,7 +586,8 @@ impl Node {
                     let switched_followed_tip =
                         result.is_ok() && self.replica.followed_tip().await != before;
                     if switched_followed_tip {
-                        self.run_sync_pass(transport, kind, &peers, first_attempt_id)
+                        let again = kind.after_the_tip_moved();
+                        self.run_sync_pass(transport, again, &peers, first_attempt_id)
                             .await
                     } else {
                         result

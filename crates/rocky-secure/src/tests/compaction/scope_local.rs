@@ -272,3 +272,149 @@ async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the
     admin.audit(items).await.unwrap();
     admin.audit(tags).await.unwrap();
 }
+
+struct RebuiltLog {
+    lineage: Lineage,
+    _dir: Scratch,
+    keys: [PrivateKey; 2],
+    second_key: PublicKey,
+    device: Replica,
+    peer: Replica,
+}
+
+impl RebuiltLog {
+    async fn before_its_writes_return() -> Self {
+        let lineage = Lineage::new();
+        let dir = Scratch::new().await;
+        let keys = [PrivateKey::new(), PrivateKey::new()];
+        let device = open(&lineage, &dir, "device", &keys[0]).await;
+        let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+        follow_main(&lineage, &device).await;
+        let node = lineage.next_line_node(3, &keys[0]);
+        let second_key = node.key.public_key();
+        device.register_line_node(node).await.unwrap();
+        insert(&device, "a", "first").await;
+        insert_tag(&device, "t").await.unwrap();
+        let first = seal(&lineage, &device).await;
+        device.compact(lineage.domain, 0).await.unwrap();
+        let losing = tags_seal_rivalled_above(&lineage, &device, own_mark(&first)).await;
+        let peer = open(&lineage, &dir, "peer", &keys[1]).await;
+        crate::tests::exchange_graphs(&device, &peer, lineage.domain).await;
+        peer.follow_bookmark(lineage.domain, "main").await.unwrap();
+        for scope in [items, tags] {
+            sync_scope(&lineage, &device, &peer, &keys[1], scope).await;
+        }
+        device
+            .set_retention_policy(
+                tags,
+                crate::RetentionPolicy {
+                    copies: 0,
+                    ..crate::RetentionPolicy::default()
+                },
+            )
+            .await
+            .unwrap();
+        let report = device.compact(lineage.domain, 0).await.unwrap();
+        assert_eq!(report.compacted, Some(losing.id().unwrap()));
+        assert!(report.pruned > 0, "{report:?}");
+        let (_, statements) = rival(&lineage, &losing);
+        for replica in [&device, &peer] {
+            replica.receive_tip_statements(&statements).await.unwrap();
+        }
+        peer.compact(lineage.domain, 0).await.unwrap();
+        let listed = list_checkpoints(&lineage, &peer).await;
+        device.receive_tip_statements(&listed).await.unwrap();
+        import_checkpoint(&lineage, &peer, &device, &keys[0], tags).await;
+        let rebuilt = Self {
+            lineage,
+            _dir: dir,
+            keys,
+            second_key,
+            device,
+            peer,
+        };
+        assert!(rebuilt.held_by(&rebuilt.device).await < rebuilt.held_by(&rebuilt.peer).await);
+        rebuilt
+    }
+    async fn held_by(&self, replica: &Replica) -> u64 {
+        let frontier = replica.frontier(self.lineage.scope("tags")).await.unwrap();
+        frontier.log(self.second_key).map_or(0, |log| log.held)
+    }
+    async fn hears_of(&self, positions: u64) {
+        let peer = &self.keys[1];
+        let mut frontier = self
+            .peer
+            .frontier(self.lineage.scope("tags"))
+            .await
+            .unwrap();
+        for log in &mut frontier.logs {
+            if log.author == self.second_key {
+                log.held = positions;
+            }
+        }
+        self.device
+            .acknowledge_frontier(
+                peer.public_key(),
+                &self.lineage.credentials(3, peer),
+                &frontier,
+            )
+            .await
+            .unwrap();
+    }
+    async fn receives_its_writes_back(&self) {
+        let domain = self.lineage.domain;
+        for scope in [self.lineage.scope("items"), self.lineage.scope("tags")] {
+            sync_scope(
+                &self.lineage,
+                &self.peer,
+                &self.device,
+                &self.keys[0],
+                scope,
+            )
+            .await;
+        }
+        self.device.finish_seal_rebootstrap(domain).await.unwrap();
+        self.device.finalize_path(domain).await.unwrap();
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_report_while_the_log_of_a_second_key_is_rebuilt_does_not_retire_the_device() {
+    let rebuilt = RebuiltLog::before_its_writes_return().await;
+    let written = rebuilt.held_by(&rebuilt.peer).await;
+    rebuilt.hears_of(written).await;
+    let early = insert_tag(&rebuilt.device, "early").await;
+    assert!(early.is_err(), "its next position is not known yet");
+    rebuilt.receives_its_writes_back().await;
+    let alerts = rebuilt.device.lane_alerts().await.unwrap();
+    assert_eq!(alerts.superseded, Vec::new());
+    assert_eq!(rebuilt.held_by(&rebuilt.device).await, written);
+    insert_tag(&rebuilt.device, "after").await.unwrap();
+    assert_eq!(rebuilt.held_by(&rebuilt.device).await, written + 1);
+    let tags = rebuilt.lineage.scope("tags");
+    sync_scope(
+        &rebuilt.lineage,
+        &rebuilt.device,
+        &rebuilt.peer,
+        &rebuilt.keys[1],
+        tags,
+    )
+    .await;
+    let labels = "SELECT key,label FROM tags ORDER BY key";
+    assert_eq!(
+        select(&rebuilt.device, labels).await,
+        select(&rebuilt.peer, labels).await
+    );
+    rebuilt.device.audit(tags).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_report_of_more_than_the_device_ever_wrote_still_retires_it_while_its_log_is_rebuilt() {
+    let rebuilt = RebuiltLog::before_its_writes_return().await;
+    let written = rebuilt.held_by(&rebuilt.peer).await;
+    rebuilt.hears_of(written + 1).await;
+    let alerts = rebuilt.device.lane_alerts().await.unwrap();
+    assert_eq!(alerts.superseded.len(), 1);
+    assert_eq!(alerts.superseded[0].reported, written + 1);
+    assert!(insert_tag(&rebuilt.device, "after").await.is_err());
+}

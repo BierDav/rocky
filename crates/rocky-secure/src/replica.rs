@@ -1034,10 +1034,35 @@ fn config_tables(
     rocky_credentials::WholeTables::new(manifest, &scopes.into_iter().collect::<Vec<_>>())
         .map_err(credential)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningAuthority {
+    Current,
+    AwaitingRenewal,
+}
+impl OpeningAuthority {
+    fn of(config: &SecureConfig, removals: &RevocationSet, time: u64) -> Result<Self, Error> {
+        let chain = &config.credentials;
+        if chain.expires() > time && !chain.ended_by_removals(removals).map_err(credential)? {
+            return Ok(Self::Current);
+        }
+        if chain.holder_ended(removals).map_err(credential)? {
+            return Err(denied("invalid or revoked credential"));
+        }
+        Ok(Self::AwaitingRenewal)
+    }
+    fn check_keys_at(self, chain: &CredentialChain, time: u64) -> u64 {
+        match self {
+            Self::Current => time,
+            Self::AwaitingRenewal => time.min(chain.expires().saturating_sub(1)),
+        }
+    }
+}
+
 fn check_config(
     config: &SecureConfig,
     manifest: &rocky_core::ApplicationManifest,
     whole_tables: &rocky_credentials::WholeTables,
+    authority: OpeningAuthority,
 ) -> Result<(), Error> {
     if config
         .credentials
@@ -1058,11 +1083,17 @@ fn check_config(
                 .map_err(credential)?,
         )
         .map_err(credential)?;
+    let time = authority.check_keys_at(&config.credentials, now()?);
+    let unrevoked = RevocationSet::new();
+    let policy = match authority {
+        OpeningAuthority::Current => &config.revocations,
+        OpeningAuthority::AwaitingRenewal => &unrevoked,
+    };
     let (grants, selectors) = config
         .credentials
-        .verified(config.publisher, &config.revocations, now()?, whole_tables)
+        .verified(config.publisher, policy, time, whole_tables)
         .map_err(credential)?
-        .selectors(config.node.public_key(), &config.revocations, now()?)
+        .selectors(config.node.public_key(), policy, time)
         .map_err(credential)?;
     let mut seen_scopes = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
@@ -1162,7 +1193,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .link(certificate.clone())
                 .map_err(credential)?;
         }
-        check_config(&config, &manifest, &whole_tables)?;
+        let supplied = OpeningAuthority::of(&config, &config.revocations, now()?)?;
+        check_config(&config, &manifest, &whole_tables, supplied)?;
         let (current, history) = keys::split(std::mem::take(&mut config.keys));
         config.keys = current;
         let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
@@ -1537,6 +1569,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
             } else {
                 inner.load_schemas().await?;
                 inner.load_opening_tips(&mut opening).await?;
+                let database = inner
+                    .config
+                    .credentials
+                    .database_context(inner.config.publisher)
+                    .map_err(credential)?;
+                if !inner.graphs.contains_key(&database.scope) {
+                    return Err(denied("credentials belong to another database"));
+                }
                 if inner.workspace.followed.is_some() {
                     identity =
                         generation::identity(inner.workspace.tip, inner.config.node.public_key())?;
@@ -1570,13 +1610,29 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a recorded projection rebuild would break a foreign key and is discarded"
             );
         }
-        inner.load_typed().await?;
+        let time = now()?;
+        let authority = OpeningAuthority::of(&inner.config, &inner.config.revocations, time)?;
+        if let Some(merged) = &inner.opening_revocations {
+            OpeningAuthority::of(&inner.config, merged, time)?;
+        }
+        inner.load_typed(authority).await?;
         inner.load_partitions().await?;
         inner.revision = inner.stored_revision().await?;
         inner.notifications.send_replace(inner.revision);
         let revisions = inner.notifications.subscribe();
-        inner.local_grants(now()?)?;
-        inner.validate_keys(now()?)?;
+        match authority {
+            OpeningAuthority::Current => inner.validate_keys(&inner.local_grants(time)?)?,
+            OpeningAuthority::AwaitingRenewal => {
+                let chain = &inner.config.credentials;
+                let original = inner.resolve_chain(
+                    chain,
+                    inner.config.node.public_key(),
+                    &RevocationSet::new(),
+                    authority.check_keys_at(chain, time),
+                )?;
+                inner.validate_keys(&original)?;
+            }
+        }
         inner.adopt_keys().await?;
         inner.load_direct().await?;
         inner.rebuild_queued_scopes().await?;
@@ -1976,8 +2032,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             return Err(denied("key differs from retained crypto state"));
         }
+        let current = inner.local_grants(now()?)?;
         inner.config.keys.push(key);
-        if let Err(error) = inner.validate_keys(now()?) {
+        if let Err(error) = inner.validate_keys(&current) {
             inner.config.keys.pop();
             return Err(error);
         }
@@ -2285,9 +2342,8 @@ impl<A: RowApplication> Inner<A> {
                 && grant.rights.contains(&Right::Read)
         })
     }
-    fn validate_keys(&self, time: u64) -> Result<(), Error> {
-        let readable: BTreeSet<_> = self
-            .local_grants(time)?
+    fn validate_keys(&self, grants: &[rocky_core::ResourceGrant]) -> Result<(), Error> {
+        let readable: BTreeSet<_> = grants
             .iter()
             .filter(|grant| grant.rows == RowSelection::All && grant.rights.contains(&Right::Read))
             .map(|grant| grant.scope)

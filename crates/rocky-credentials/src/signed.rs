@@ -906,7 +906,7 @@ impl CredentialChain {
                 if node || (capability.expires == crate::NEVER && lives_until_root_revokes) {
                     0
                 } else {
-                    capability.expires - capability.not_before
+                    capability.expires.saturating_sub(capability.not_before)
                 };
             let held = capability.grants.len() + extended.partitions.len();
             if signed.issuer != issuer
@@ -996,6 +996,17 @@ impl CredentialChain {
             || link
                 .attestation
                 .node_ended(current, self.protected_signer(index)?, link.issuer))
+    }
+    pub fn holder_ended(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let start = self
+            .identity_index()
+            .ok_or_else(|| denied("missing node holder"))?;
+        for (index, link) in self.0.iter().enumerate().skip(start) {
+            if revocations.ends_at(link, self.protected(index)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn ended_by_removals(&self, revocations: &RevocationSet) -> Result<bool, Error> {
         let whenever_signed = u64::MAX;

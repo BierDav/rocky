@@ -409,7 +409,7 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(super) async fn load_typed(&mut self) -> Result<(), Error> {
+    pub(super) async fn load_typed(&mut self, authority: OpeningAuthority) -> Result<(), Error> {
         let stored = rows(
             &self.conn,
             "SELECT descriptor,domain,readers FROM secure_typed WHERE id=1",
@@ -427,10 +427,12 @@ impl<A: RowApplication> Inner<A> {
             return Err(Error::Corrupt("typed table record".into()));
         };
         let schema = super::migrate::stored_schema(descriptor, "typed table descriptor")?;
-        let mut typed = self
-            .authorized_projection(Typed::new(schema, decode(domain)?, &decode(readers)?)?)
-            .await?;
+        let mut typed = Typed::new(schema, decode(domain)?, &decode(readers)?)?;
         if let Some(recorded) = self.projection_access().await? {
+            if authority == OpeningAuthority::Current {
+                let allowed = self.readable_names(&typed)?;
+                typed = typed.restrict(&allowed);
+            }
             typed = typed.restrict(&recorded);
         }
         self.workspace.typed = Some(Arc::new(typed));

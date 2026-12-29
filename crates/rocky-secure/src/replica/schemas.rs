@@ -994,7 +994,12 @@ impl<A: RowApplication> Inner<A> {
             None => config_tables(&security, &manifest)?,
         };
         security.revocations.clone_from(&self.config.revocations);
-        check_config(&security, &manifest, &whole_tables)?;
+        check_config(
+            &security,
+            &manifest,
+            &whole_tables,
+            OpeningAuthority::Current,
+        )?;
         let (current, mut history) = keys::split(std::mem::take(&mut security.keys));
         security.keys = current;
         for key in &self.config.keys {

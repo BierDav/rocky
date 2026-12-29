@@ -124,6 +124,29 @@ impl Member {
         self.start(hub, Install::Invited { code: code.clone() })
             .await
     }
+    pub(super) async fn link(&mut self, hub: &Arc<Hub>, sibling: &Self) -> Result<(), Failure> {
+        self.identity = sibling.identity.clone();
+        let contact = sibling.contact().await?;
+        let request = Install::Identity {
+            contact: contact.clone(),
+            confirmed: None,
+        };
+        let awaiting = self
+            .start(hub, request)
+            .await
+            .err()
+            .ok_or("linked without an approval")?
+            .downcast::<crate::self_enrollment::AwaitingLink>()?;
+        sibling
+            .database()?
+            .approve_link(crate::DeviceId::new(awaiting.node), &awaiting.code)
+            .await?;
+        let confirmed = Install::Identity {
+            contact,
+            confirmed: Some(Arc::new(*awaiting)),
+        };
+        self.start(hub, confirmed).await
+    }
     pub(super) async fn open(&mut self, hub: &Arc<Hub>) -> Result<(), Failure> {
         self.start(hub, Install::Installed).await
     }

@@ -1,9 +1,10 @@
-use super::*;
-use futures_util::stream::FuturesUnordered;
+use super::{live_links::DialTarget, *};
+use futures_util::{FutureExt, stream::FuturesUnordered};
 use rocky_platform::time::{Instant, timeout_at};
 use std::collections::BTreeSet;
 
 const LONGEST_RENEWAL: Duration = Duration::from_secs(15);
+const TURN_OF_ONE_ADMIN: Duration = Duration::from_secs(5);
 
 impl Node {
     pub(crate) fn opens_locked(&self) {
@@ -13,7 +14,7 @@ impl Node {
         &self,
         transport: &dyn Transport,
     ) -> Result<(), Failure> {
-        if self.sync_mode() == crate::SyncMode::Off {
+        if self.sync_mode() == crate::SyncMode::Off || self.ensure_not_revoked().await.is_err() {
             return Ok(());
         }
         let deadline = Instant::now() + LONGEST_RENEWAL;
@@ -24,22 +25,36 @@ impl Node {
             .map(|node| rocky_credentials::PeerId::of(*node))
             .collect();
         let mut contacts = saved.unresolved_contacts();
+        contacts.retain(|(id, contact)| DialTarget::Saved(*id, contact).checked(&saved).is_some());
         contacts.sort_by_key(|(id, _)| !admin_ids.contains(id));
         let mut lookups: FuturesUnordered<_> = contacts
-            .into_iter()
+            .iter()
             .take(crate::enrollment::MAX_DIALED)
-            .map(|(id, _)| saved.resolve_saved_route(transport, id))
+            .map(|(id, contact)| {
+                saved
+                    .resolve_saved_route(transport, *id)
+                    .map(move |answered| (DialTarget::Saved(*id, contact), answered))
+            })
             .collect();
-        while let Ok(Some(answered)) = timeout_at(deadline, lookups.next()).await {
+        while let Ok(Some((target, answered))) = timeout_at(deadline, lookups.next()).await {
             let Ok(Some(node)) = answered else {
                 continue;
             };
             let may_renew = {
                 let mut settings = self.settings.lock().await;
+                if target.checked(&settings).is_none() {
+                    continue;
+                }
                 settings.bind_saved_contact(node);
                 admins.contains(&node) || settings.issuers.contains(&node)
             };
-            if may_renew && self.renewed_before(deadline, transport, Some(node)).await? {
+            if !may_renew {
+                continue;
+            }
+            let turn = deadline.min(Instant::now() + TURN_OF_ONE_ADMIN);
+            if self.renewed_before(turn, transport, Some(node)).await?
+                || self.ensure_not_revoked().await.is_err()
+            {
                 return Ok(());
             }
         }

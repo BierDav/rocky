@@ -278,13 +278,16 @@ async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
             let (owner, key) =
                 listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
             let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
-            listing::promote(&owner, &key, &reader).await?;
+            for admin in [&reader, &nearby] {
+                listing::promote(&owner, &key, admin).await?;
+            }
             let covered = node_key(&owner)?;
             {
                 let settings = reader.settings.lock().await;
                 assert!(settings.issuer() && settings.epoch_sources().contains(&covered));
             }
             for _ in 0..3 {
+                pass(&nearby).await?;
                 pass(&reader).await?;
             }
             let requests = || hub.protocol_dials("reader", "owner", Protocol::Rpc);

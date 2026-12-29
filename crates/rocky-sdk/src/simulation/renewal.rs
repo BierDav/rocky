@@ -151,11 +151,13 @@ async fn an_expired_member_opens_locked_while_every_admin_stalls() -> Result<(),
             for peer in ["a", "c"] {
                 hub.stall_peer(peer, true);
             }
-            let opening = tokio::time::Instant::now();
+            let dials = || hub.dials_to("a") + hub.dials_to("c");
+            let before = dials();
             b.open(&hub).await?;
-            assert!(
-                opening.elapsed() < Duration::from_secs(20),
-                "opening waits for all peers together no longer than for one"
+            assert_eq!(
+                dials(),
+                before + 1,
+                "opening gives up before it turns from one stalled peer to the next"
             );
             assert_eq!(
                 b.database()?.status().await.unwrap_err().code(),

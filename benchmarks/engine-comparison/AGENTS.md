@@ -1,7 +1,6 @@
 # Engine benchmark work
 
-The root [AGENTS.md](../../AGENTS.md) also applies, including no comments in Rust code
-and the preference for focused documentation.
+The root [AGENTS.md](../../AGENTS.md) also applies. Its Rust comment rules and documentation limits carry over here.
 
 ## Scope
 
@@ -20,5 +19,4 @@ and the preference for focused documentation.
 - Choose additional reproduction runs based on the behavior being changed.
   Do not start the complete expensive matrix for unrelated baseline edits.
 - Do not extrapolate benchmark correctness into framework integration guarantees.
-- Consider splitting documentation around 200 lines; preserve historical context
-  when deciding whether an existing evidence document should remain intact.
+- Preserve historical context when reorganizing evidence.

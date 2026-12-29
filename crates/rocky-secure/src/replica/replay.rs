@@ -559,6 +559,55 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(positions)
     }
+    pub async fn pruned_sealed_positions(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<BTreeMap<Commitment, (i64, rocky_core::SecureStamp)>, Error> {
+        let corrupt = || Error::Corrupt("pruned position".into());
+        let inner = self.inner.lock(Class::Background).await;
+        let path = inner.path_ids(domain)?;
+        let mut positions: BTreeMap<Commitment, Order> = BTreeMap::new();
+        for row in collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT clock,author,sequence,txn,deciding_seal FROM secure_kept_outcomes k WHERE sealed=1 AND based=0 AND deciding_seal IS NOT NULL AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.txn=k.txn)",
+                    (),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Integer(clock),
+                SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
+                SqlValue::Blob(txn),
+                SqlValue::Blob(seal),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let seal = checkpoint::row_of(seal)?;
+            let Some(era) = path.iter().position(|known| *known == seal) else {
+                continue;
+            };
+            let order = (
+                era as i64,
+                Stamp {
+                    clock: stored_clock(*clock)?,
+                    author: stored_writer(author)?,
+                    sequence: *sequence as u64,
+                },
+            );
+            let txn = Commitment::try_from(txn.as_slice()).map_err(|_| corrupt())?;
+            positions
+                .entry(txn)
+                .and_modify(|least| *least = least.clone().min(order.clone()))
+                .or_insert(order);
+        }
+        Ok(positions)
+    }
     pub async fn base_covers(
         &self,
         scope: ResourceScope,

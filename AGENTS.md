@@ -1,59 +1,28 @@
-# Working in Rocky DB
+# Rocky
 
-## Navigation
+Rocky is an embedded SQLite database with encrypted sync. Read
+[the README](README.md) and applicable nested instructions first. Find the
+owning crate and feature set with `cargo metadata --no-deps --format-version 1`.
+Skip generated output and benchmark evidence when searching.
 
-- Read [README.md](README.md) and applicable nested `AGENTS.md` files first.
-- Learn behavior, ownership and phase prerequisites from source, manifests and
-  tests; map the workspace with `cargo metadata --no-deps --format-version 1`.
-- Search with `rg`, starting in the owning crate and following definitions and
-  callers. Skip generated output and benchmark evidence.
-- Documentation is AGENTS files, the root README and current `docs/features_xx`
-  roadmaps, which hold phase status and measured evidence. Add no other docs.
+Keep the SDK typed and Rust-native. Networking is optional and shutdown
+leaves application infrastructure running. Keep protocol types independent
+of storage, transport and UI. Apps own reducers and business rules. Keep
+the coordinator generic and transactions in rocky-secure. Commit projection,
+operation, outbox and revision atomically. Notify only after commit and
+keep external calls outside transactions. Use stable IDs and safe retries.
 
-## Design
-
-- Leave code more intuitive than you found it. Restructure modules, types and
-  crate boundaries when the current shape no longer makes sense, even when that
-  touches more code than a quick fix would. Remove unnecessary code.
-- Call out features that do not belong in their crate, or in Rocky at all, and
-  move them to the right crate or remove them.
-- Rocky's API is Rust-native and typed end to end; no stringly or JSON call
-  surface in the SDK; capability contracts stay open to ORM and transport
-  adapters. Networking is optional; shutdown never closes application-owned
-  infrastructure.
-- Protocol types stay independent of storage, transport and UI. The coordinator
-  owns generic metadata only; applications own reducers and business rules;
-  rocky-secure owns transactions, operation storage and observation.
-- Commit projection, operation, outbox and revision changes atomically; publish
-  and notify only after commit; keep external calls outside DB transactions.
-- Use precise operations with stable identities and safe retries.
-- Keep modules private unless a public boundary needs them; use traits only at
-  real replacement boundaries.
-- Return errors for expected failures; no production panics or casual unwraps.
-  Never report success for unimplemented behavior.
-- Keep one persisted/wire format and reject others: no migrations or legacy readers.
-
-## Comments
-
-- Rust code holds no comments: no `//` or `/* */` comments, no `#[doc = ...]`
-  text and no doc comments, with one exception (`scripts/lint-rust`). Code
-  explains itself through names, types, guards and tests.
-- The exception: `pub` items, enum variants and fields, and trait members in
-  the `src/` of the published app-facing crates (rocky-sdk, rocky-tcp,
-  rocky-iroh and rocky-coordinator) carry a one- or two-sentence `///` doc,
-  each `lib.rs` opens with such a `//!` doc, and those crates deny
-  `missing_docs`. A doc says what the item is for and
-  the one fact its type does not show: a limit, a default, what `None` means
-  or what clears a blocker. No restated names, no code blocks, no doctests.
-- Encode a reason or warning as, in order of preference: a type or guard that
-  makes the mistake impossible; a test named after the rule or an assertion
-  message; a clearer name for the item, parameter or constant; otherwise delete
-  it. Examples are ordinary tests or example programs, not doctests.
-
-## Version control
-
-- Preserve unrelated changes. Push or rewrite shared history only when asked.
-- Use Conventional Commits, validated by `scripts/commitlint`.
+- Keep modules private and traits for real replacement boundaries. Simplify
+  misplaced or unnecessary code and call out ownership mistakes. Return
+  typed errors. No production panics, casual unwraps or false success.
+  Keep one persisted and wire format without migrations or legacy readers.
+- Follow `scripts/lint-rust`. No Rust comments except the required short
+  public API docs in published app-facing crates. Explain purpose and one
+  non-obvious constraint there. Use types, guards, named tests and clear
+  names elsewhere. No doctests. Use reasoned `#[expect]`, never `allow`.
+- Limit documentation to AGENTS files, the root README and current feature
+  roadmaps. Preserve unrelated edits. Use Conventional Commits and only
+  push or rewrite shared history when asked.
 
 ## Verification
 

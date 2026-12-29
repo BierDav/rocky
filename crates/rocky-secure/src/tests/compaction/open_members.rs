@@ -204,7 +204,7 @@ async fn a_seal_that_ends_inside_a_transaction_leaves_it_out_for_every_holder() 
     assert_eq!(placed, [(1, false), (1, false)]);
 }
 
-async fn hold_tag_partitions(lineage: &Lineage, replica: &Replica, labels: &[&str]) {
+pub(super) async fn hold_tag_partitions(lineage: &Lineage, replica: &Replica, labels: &[&str]) {
     for (index, label) in labels.iter().enumerate() {
         let (scope, tuple) = lineage.tag_partition(label);
         replica
@@ -218,7 +218,7 @@ async fn hold_tag_partitions(lineage: &Lineage, replica: &Replica, labels: &[&st
     }
 }
 
-async fn an_item_and_two_tag_partitions(replica: &Replica, labels: &[&str]) {
+pub(super) async fn an_item_and_two_tag_partitions(replica: &Replica, labels: &[&str]) {
     let sql = session(replica).await;
     sql.run("BEGIN", vec![]).await.unwrap();
     identity_insert(
@@ -561,4 +561,125 @@ async fn sync(
             break;
         }
     }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_tag_cannot_apply_its_pending_item_during_a_direct_import() {
+    pending_bundle(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_waiting_bundle_applies_once_after_held_writes_replace_a_direct_import_and_reopen() {
+    pending_bundle(true).await;
+}
+
+async fn pending_bundle(from_writes: bool) {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    let source = open(&lineage, &dir, "source", &PrivateKey::new()).await;
+    follow_main(&lineage, &source).await;
+    for n in 0..8 {
+        insert(&source, &format!("base{n}"), &"a".repeat(1000)).await;
+    }
+    seal(&lineage, &source).await;
+    source.compact(lineage.domain, 0).await.unwrap();
+    let writer_key = PrivateKey::new();
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let key = PrivateKey::new();
+    let device = open(&lineage, &dir, "device", &key).await;
+    for replica in [&writer, &device] {
+        exchange_graphs(&source, replica, lineage.domain).await;
+        replica
+            .follow_bookmark(lineage.domain, "main")
+            .await
+            .unwrap();
+    }
+    sync(&lineage, &source, &writer, &writer_key, items).await;
+    writer.finalize_path(lineage.domain).await.unwrap();
+    let transaction = item_and_tag(&writer).await;
+    import_checkpoint(&lineage, &source, &device, &key, tags).await;
+    let offer = offer(&lineage, &source, &device, &key, items)
+        .await
+        .unwrap();
+    let checkpoint = offer.id().unwrap();
+    device.begin_rebootstrap(offer).await.unwrap();
+    let credentials = lineage.credentials(3, &key);
+    let page = source
+        .checkpoint_page(
+            key.public_key(),
+            &credentials,
+            items,
+            checkpoint,
+            None,
+            4096,
+        )
+        .await
+        .unwrap();
+    let cursor = page.next.expect("more than one page");
+    device.stage_checkpoint_page(page).await.unwrap();
+    assert!(device.imports_directly(items).await);
+    for scope in [items, tags] {
+        let frames = frames_of(&lineage, &writer, &device, &key, scope).await;
+        let member = frames
+            .into_iter()
+            .find(|frame| {
+                frame.operation_ref().unwrap().header.public_key == writer_key.public_key()
+            })
+            .expect("the writer's bundle member");
+        for status in device.receive_all(vec![member]).await {
+            status.unwrap();
+        }
+    }
+    assert_eq!(device.transaction_outcome(transaction).await.unwrap(), None);
+    let blockers = device.blockers().await.unwrap();
+    for scope in [items, tags] {
+        assert!(
+            blockers.iter().any(|blocker| {
+                blocker.scope == rocky_core::scope_label(&scope)
+                    && matches!(
+                        blocker.kind,
+                        rocky_core::BlockerKind::PendingFrames {
+                            reason: rocky_core::WaitReason::DirectImport,
+                            count: 1,
+                        }
+                    )
+            }),
+            "{blockers:?}"
+        );
+    }
+    let device = if from_writes {
+        sync(&lineage, &source, &device, &key, items).await;
+        assert_eq!(device.transaction_outcome(transaction).await.unwrap(), None);
+        device.drop_abandoned_imports().await.unwrap();
+        assert!(!device.imports_directly(items).await);
+        device.close().await;
+        open(&lineage, &dir, "device", &key).await
+    } else {
+        let rest = source
+            .checkpoint_page(
+                key.public_key(),
+                &credentials,
+                items,
+                checkpoint,
+                Some(cursor),
+                MAX_SECURE_FRAME,
+            )
+            .await
+            .unwrap();
+        assert!(rest.next.is_none());
+        device.stage_checkpoint_page(rest).await.unwrap();
+        let report = device.finish_rebootstrap(items).await.unwrap();
+        assert_eq!(report.checkpoint, checkpoint);
+        device
+    };
+    assert_eq!(titles(&device).await, titles(&writer).await);
+    assert_eq!(
+        select(&device, "SELECT key,label FROM tags").await,
+        vec![vec![text("t"), text("bundled")]]
+    );
+    assert_eq!(
+        device.transaction_outcome(transaction).await.unwrap(),
+        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: false })
+    );
 }

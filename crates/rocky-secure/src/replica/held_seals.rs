@@ -17,19 +17,8 @@ impl<A: RowApplication> Inner<A> {
             if !self.has_scope_key(scope) {
                 continue;
             }
-            let bound = match collect_rows(
-                self.conn
-                    .query(
-                        "SELECT position FROM secure_seal_bounds WHERE scope=? AND depth=?",
-                        [id, depth],
-                    )
-                    .await?,
-            )
-            .await?
-            .first()
-            .map(Vec::as_slice)
-            {
-                Some([SqlValue::Integer(position)]) => *position,
+            let bound = match self.cut_at(id, depth).await?.filter(|cut| cut.seal == seal) {
+                Some(cut) => cut.position,
                 None => match self.checkpoint_record(id, true).await? {
                     Some(record)
                         if record
@@ -42,7 +31,6 @@ impl<A: RowApplication> Inner<A> {
                     }
                     _ => return Ok(false),
                 },
-                _ => return Err(Error::Corrupt("seal bound".into())),
             };
             let beyond = collect_rows(
                 self.conn
@@ -70,8 +58,7 @@ impl<A: RowApplication> Inner<A> {
         let scopes = self.domain_scopes(domain).await?;
         let mut based = !scopes.is_empty();
         for (_, id) in scopes {
-            based &= self.base_seal(id).await? == Some(seal)
-                || self.available_pulled_seal(id).await? == Some(seal);
+            based &= self.base_seal(id).await? == Some(seal) || self.has_pulled(id, seal).await?;
         }
         Ok(based.then_some(HeldSeal::Checkpoint))
     }
@@ -84,17 +71,13 @@ pub(super) fn bookmark_seal(
     if let Some(seal) = graph.seal(tip).map_err(credential)? {
         return Ok(Some(seal.id().map_err(credential)?));
     }
-    for seal in graph.seals() {
-        if seal.successor().map_err(credential)? == Some(tip) {
-            return Ok(Some(seal.id().map_err(credential)?));
-        }
+    if let Some(seal) = graph.continuing(tip).map_err(credential)? {
+        return Ok(Some(seal.id().map_err(credential)?));
     }
-    for opening in graph.openings() {
-        if opening.tip().map_err(credential)? == tip {
-            return Ok(Some(opening.statement.seal));
-        }
-    }
-    Ok(None)
+    Ok(graph
+        .opening(tip)
+        .map_err(credential)?
+        .map(|opening| opening.statement.seal))
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {

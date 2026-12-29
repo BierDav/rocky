@@ -59,7 +59,7 @@ impl ScopeFrontier {
     pub fn log(&self, author: PublicKey) -> Option<&FrontierLog> {
         self.logs.iter().find(|log| log.author == author)
     }
-    fn held(&self, author: PublicKey) -> u64 {
+    pub(crate) fn held(&self, author: PublicKey) -> u64 {
         self.logs
             .binary_search_by_key(&author, |log| log.author)
             .map_or(0, |at| self.logs[at].held)
@@ -162,6 +162,91 @@ pub struct RangePage {
 impl RangePage {
     pub(crate) fn is_empty(&self) -> bool {
         self.frames.is_empty() && self.voids.is_empty()
+    }
+}
+
+pub(crate) struct RangeExport {
+    lower: ScopeFrontier,
+    upper: Arc<ScopeFrontier>,
+    after: Option<(PublicKey, u64)>,
+    authority: u64,
+    tip: TipId,
+    manifest: Commitment,
+    scope_id: Option<i64>,
+    scope_bytes: Vec<u8>,
+    voids: Arc<crate::sqlite::ChangedKeys>,
+    bases: Arc<crate::sqlite::RowWrites>,
+    base_version: u64,
+}
+
+impl RangeExport {
+    pub(crate) async fn start<A: RowApplication>(
+        replica: &EncryptedReplica<A>,
+        lower: ScopeFrontier,
+    ) -> Result<Self, Error> {
+        let inner = replica.inner.lock(Class::Background).await;
+        let scope_id = inner.find_scope_id(lower.scope).await?;
+        let physical = |name: &str| inner.conn.names().physical(name).unwrap_or(name).to_owned();
+        let connection = inner.conn.connection();
+        let bases = connection.watch_integer_rows(scope_id.into_iter().flat_map(|id| {
+            ["secure_checkpoints", "secure_replayed_base_source"]
+                .map(|table| (physical(table), 0, id))
+        }))?;
+        let voids = connection.watch_changed_keys(physical("secure_voids"), [0, 1], 256)?;
+        Ok(Self {
+            upper: inner.tip_frontier(lower.scope).await?,
+            scope_bytes: encode(&lower.scope)?,
+            lower,
+            after: None,
+            authority: inner.authority,
+            tip: inner.workspace.tip,
+            manifest: inner.manifest,
+            scope_id,
+            voids,
+            base_version: bases.count(),
+            bases,
+        })
+    }
+
+    pub(crate) async fn page<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        peer: PublicKey,
+        credentials: &CredentialChain,
+        quota: usize,
+    ) -> Result<RangePage, Error> {
+        let (page, commit, flusher) = {
+            let mut inner = replica.inner.lock(Class::Background).await;
+            if self.authority != inner.authority
+                || self.tip != inner.workspace.tip
+                || self.manifest != inner.manifest
+                || self.bases.count() != self.base_version
+                || self.scope_id != inner.find_scope_id(self.lower.scope).await?
+                || self
+                    .voids
+                    .take()
+                    .is_none_or(|keys| keys.iter().any(|(scope, _)| scope == &self.scope_bytes))
+            {
+                return Err(Error::Conflict);
+            }
+            let page = inner
+                .range(
+                    peer,
+                    credentials,
+                    &self.lower,
+                    self.after,
+                    quota,
+                    Some(&self.upper),
+                )
+                .await?;
+            (page, inner.locked_commit(), inner.flusher.clone())
+        };
+        flusher.run(commit).await?;
+        if self.after.is_some() && page.behind {
+            return Err(Error::Conflict);
+        }
+        self.after = page.next;
+        Ok(page)
     }
 }
 
@@ -377,7 +462,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(self.restoration_guard(scope).await?.is_some())
     }
     pub(crate) async fn frontier(&self, scope: ResourceScope) -> Result<ScopeFrontier, Error> {
-        self.tip_frontier(scope).await
+        Ok(self.tip_frontier(scope).await?.as_ref().clone())
     }
 
     fn peer_grants(
@@ -531,9 +616,10 @@ impl<A: RowApplication> Inner<A> {
         request: &ScopeFrontier,
         after: Option<(PublicKey, u64)>,
         byte_quota: usize,
+        upper: Option<&ScopeFrontier>,
     ) -> Result<RangePage, Error> {
         let mut page = self
-            .range_frames(peer, credentials, request, after, byte_quota, None)
+            .range_frames(peer, credentials, request, after, byte_quota, upper)
             .await?;
         if !page.behind
             && let Some(signed) = self
@@ -586,6 +672,103 @@ impl<A: RowApplication> Inner<A> {
         Ok(missing)
     }
 
+    async fn range_records(
+        &self,
+        scope: &[u8],
+        author: PublicKey,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Vec<SqlValue>>, Error> {
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
+                    bindings(vec![
+                        SqlValue::Blob(scope.to_vec()),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        SqlValue::Integer(start as i64),
+                        SqlValue::Integer(end as i64),
+                        SqlValue::Integer((RANGE_FRAMES + 1) as i64),
+                    ]),
+                )
+                .await?,
+        )
+        .await
+    }
+
+    pub(super) fn can_send_chain(&self, chain: &crate::wire::Chain) -> Result<bool, Error> {
+        Ok(self
+            .config
+            .revocations
+            .revoking(chain.credentials())
+            .map_err(credential)?
+            .is_none())
+    }
+    pub(super) async fn can_send_prefixes(
+        &self,
+        scope: ResourceScope,
+        marks: &[rocky_credentials::AuthorMark],
+    ) -> Result<bool, Error> {
+        if !self.holds(scope).await? || self.private_schema().await? {
+            return Ok(false);
+        }
+        let marks: BTreeMap<_, _> = marks
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect();
+        let mut required = BTreeMap::<PublicKey, u64>::new();
+        for span in self.log_spans(scope).await? {
+            let Some(through) = marks
+                .get(&span.author)
+                .and_then(|end| end.checked_sub(span.position))
+            else {
+                continue;
+            };
+            let last = span.last.min(span.first.saturating_add(through));
+            required
+                .entry(span.signer)
+                .and_modify(|end| *end = (*end).max(last))
+                .or_insert(last);
+        }
+        let frontier = self.frontier(scope).await?;
+        let staged = !self.unsent().await?.is_empty();
+        for (author, through) in required {
+            if frontier.held(author) <= through {
+                return Ok(false);
+            }
+            let prefix = || -> Result<_, Error> {
+                Ok(bindings(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Blob(author.as_bytes().to_vec()),
+                    SqlValue::Integer(
+                        i64::try_from(through)
+                            .map_err(|_| Error::Corrupt("range prefix".into()))?,
+                    ),
+                ]))
+            };
+            if staged && !collect_rows(self.conn.query(
+                "SELECT 1 FROM secure_publication_unsent u JOIN secure_operations o ON o.hash=u.hash WHERE o.scope=? AND o.author=? AND o.sequence<=? LIMIT 1",
+                prefix()?,
+            ).await?).await?.is_empty() {
+                return Ok(false);
+            }
+            if self.config.revocations.has_revocations() {
+                for row in collect_rows(self.conn.query(
+                    "SELECT DISTINCT chain FROM secure_operations WHERE scope=? AND author=? AND sequence<=?",
+                    prefix()?,
+                ).await?).await? {
+                    let [SqlValue::Blob(chain)] = row.as_slice() else {
+                        return Err(Error::Corrupt("retained chain".into()));
+                    };
+                    let chain = self.stored_chain(checkpoint::row_of(chain)?).await?;
+                    if !self.can_send_chain(&chain)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
     pub(super) async fn range_frames(
         &mut self,
         peer: PublicKey,
@@ -605,10 +788,11 @@ impl<A: RowApplication> Inner<A> {
         if !self.holds(scope).await? {
             return Err(denied("scope is not held by this replica"));
         }
-        let own = match upper {
-            Some(upper) if upper.scope == scope => upper.clone(),
+        let local = self.tip_frontier(scope).await?;
+        let own: &ScopeFrontier = match upper {
+            Some(upper) if upper.scope == scope => upper,
             Some(_) => return Err(denied("range upper scope")),
-            None => self.frontier(scope).await?,
+            None => &local,
         };
         let mut page = RangePage {
             state: None,
@@ -628,6 +812,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let blob = encode(&scope)?;
+        let mut chains = BTreeSet::new();
+        let mut chain_bytes = 0;
         let mut used = 0;
         let staged = self.unsent().await?;
         for log in &own.logs {
@@ -644,21 +830,12 @@ impl<A: RowApplication> Inner<A> {
                     start = start.max(next);
                 }
             }
-            let records = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT sequence,header,body FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<? ORDER BY sequence LIMIT ?",
-                        bindings(vec![
-                            SqlValue::Blob(blob.clone()),
-                            SqlValue::Blob(log.author.as_bytes().to_vec()),
-                            SqlValue::Integer(start as i64),
-                            SqlValue::Integer(if upper.is_some() { i64::try_from(log.held).map_err(|_| denied("range upper position"))? } else { i64::MAX }),
-                            SqlValue::Integer(RANGE_FRAMES as i64 + 1),
-                        ]),
-                    )
-                    .await?,
-            )
-            .await?;
+            let end = if upper.is_some() {
+                i64::try_from(log.held).map_err(|_| denied("range upper position"))? as u64
+            } else {
+                i64::MAX as u64
+            };
+            let records = self.range_records(&blob, log.author, start, end).await?;
             let mut voids = self
                 .voids_from(scope, log.author, start, RANGE_FRAMES + 1)
                 .await?
@@ -715,19 +892,20 @@ impl<A: RowApplication> Inner<A> {
                 }
 
                 let operation = frame.operation_ref()?;
-                if !self.visible_in_workspace(operation)?
+                let ends_the_log =
+                    *sequence as u64 >= log.held && !self.visible_in_workspace(operation)?;
+                if ends_the_log
                     || !self.offered(&operation.header).await?
-                    || self
-                        .config
-                        .revocations
-                        .revoking(frame.chain()?.credentials())
-                        .map_err(credential)?
-                        .is_some()
+                    || !self.can_send_chain(frame.chain()?)?
                 {
                     break;
                 }
                 let weight = frame.weight();
+                if upper.is_some() && chains.insert(frame.chain_digest()?) {
+                    chain_bytes += frame.chain()?.encoded_bytes;
+                }
                 if page.frames.len() + page.voids.len() == RANGE_FRAMES
+                    || chain_bytes > MAX_SECURE_FRAME
                     || used + weight > byte_quota
                 {
                     if page.frames.is_empty() && page.voids.is_empty() {
@@ -900,6 +1078,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     (),
                 )
                 .await?;
+            inner.direct_on_commit.insert(scope, false);
             Ok(operations.len() as u64)
         })
         .unwrap();
@@ -907,7 +1086,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.verified_at.remove(&id);
         }
         inner.publish_revision().await.unwrap();
-        inner.load_direct().await.unwrap();
         inner.retry_rederive(scope.domain).await.unwrap();
         dropped
     }
@@ -930,7 +1108,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let Some(guard) = inner.restoration_guard(scope).await? else {
                 return Ok(false);
             };
-            if !inner.restoration_complete(scope, guard).await? {
+            if !inner.restoration_complete(scope, guard).await?
+                || (inner.compaction_lost(scope.domain).await?.is_some()
+                    && inner.seal_need(scope).await?.is_some())
+            {
                 return Ok(false);
             }
             inner
@@ -1013,6 +1194,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .frontier(scope)
             .await
     }
+    pub(crate) async fn durable_frontier(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<ScopeFrontier, Error> {
+        let (frontier, commit, flusher) = {
+            let inner = self.inner.lock(Class::Background).await;
+            (
+                inner.frontier(scope).await?,
+                inner.locked_commit(),
+                inner.flusher.clone(),
+            )
+        };
+        flusher.run(commit).await?;
+        Ok(frontier)
+    }
     pub async fn range_page(
         &self,
         peer: PublicKey,
@@ -1024,7 +1220,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let (page, commit, flusher) = {
             let mut inner = self.inner.lock(crate::replica::Class::Background).await;
             let page = inner
-                .range(peer, credentials, request, after, byte_quota)
+                .range(peer, credentials, request, after, byte_quota, None)
                 .await?;
             (page, inner.locked_commit(), inner.flusher.clone())
         };
@@ -1061,10 +1257,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
         peer: PublicKey,
         scope: ResourceScope,
     ) -> Result<Option<ScopeFrontier>, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        self.inner
+            .lock(Class::Background)
+            .await
+            .recorded_frontier(peer, scope)
+            .await
+    }
+}
+impl<A: RowApplication> Inner<A> {
+    pub(crate) async fn recorded_frontier(
+        &self,
+        peer: PublicKey,
+        scope: ResourceScope,
+    ) -> Result<Option<ScopeFrontier>, Error> {
         let mut logs = Vec::new();
         for record in collect_rows(
-            inner
+            self
                 .conn
                 .query(
                     "SELECT author,held,applied FROM secure_peer_frontiers WHERE peer=? AND scope=? ORDER BY author",
@@ -1091,6 +1299,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((!logs.is_empty()).then_some(ScopeFrontier { scope, logs }))
     }
+}
+impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn exchange_frontiers(
         &self,
         peer: PublicKey,
@@ -1121,7 +1331,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             replies.push(FrontierReply::Held(FrontierState {
                 frontier: inner.frontier(frontier.scope).await?,
-                importing: inner.importing(frontier.scope).await?,
+                importing: inner.import_incomplete(frontier.scope).await?,
             }));
         }
         Ok(replies)

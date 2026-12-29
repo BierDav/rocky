@@ -2,7 +2,7 @@ use crate::{
     AuthorBinding, CredentialChain, Endorsement, Error, PeerId, PublicKey, RevocationSet, TipGraph,
     decode_bounded, denied, encode,
 };
-use rocky_core::{Commitment, MigrationPublicationStatement};
+use rocky_core::{Commitment, MigrationPublicationStatement, TipId};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_MIGRATION_DESCRIPTOR_BYTES: usize = 32 * 1024;
@@ -67,15 +67,23 @@ impl SignedMigrationPublication {
         graph: &TipGraph,
         current: Option<(&RevocationSet, u64)>,
     ) -> Result<(), Error> {
+        self.checked_opening(publisher, graph, current).map(drop)
+    }
+    fn checked_opening<'g>(
+        &self,
+        publisher: PublicKey,
+        graph: &'g TipGraph,
+        current: Option<(&RevocationSet, u64)>,
+    ) -> Result<&'g crate::SignedTipOpening, Error> {
         let s = &self.statement;
         s.validate().map_err(|e| denied(&e.to_string()))?;
         if graph.scope != s.scope {
             return Err(denied("migration descriptor domain"));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.opening_visits += 1);
         let opening = graph
-            .openings()
-            .iter()
-            .find(|opening| opening.id().ok() == Some(s.opening))
+            .opening(TipId(s.opening))?
             .ok_or_else(|| denied("migration opening missing"))?;
         match current {
             Some((revocations, time)) => {
@@ -103,7 +111,7 @@ impl SignedMigrationPublication {
         {
             return Err(denied("migration writer revoked"));
         }
-        Ok(())
+        Ok(opening)
     }
     pub fn verify_active(
         &self,
@@ -112,13 +120,8 @@ impl SignedMigrationPublication {
         revocations: &RevocationSet,
         time: u64,
     ) -> Result<(), Error> {
-        self.verify(publisher, graph, Some((revocations, time)))?;
+        let opening = self.checked_opening(publisher, graph, Some((revocations, time)))?;
         graph.schema(self.statement.tip)?;
-        let opening = graph
-            .openings()
-            .iter()
-            .find(|opening| opening.id().ok() == Some(self.statement.opening))
-            .ok_or_else(|| denied("migration opening missing"))?;
         if !graph.migration_opening(opening)? {
             return Err(denied("migration minimum is no longer eligible"));
         }

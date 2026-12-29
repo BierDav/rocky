@@ -330,6 +330,33 @@ impl<A: RowApplication> Inner<A> {
         Ok(rows)
     }
 
+    pub(super) async fn snapshot_rebuilt_cuts(&self) -> Result<(), Error> {
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return Ok(());
+        };
+        let Some(seal) = self.newest_finalized_seal(typed.domain).await? else {
+            return Ok(());
+        };
+        let seal = seal.id().map_err(credential)?;
+        if !self.follows_decision(seal)? {
+            return Ok(());
+        }
+        let missing=collect_rows(
+            self.conn.query(
+                "SELECT b.scope FROM secure_seal_bounds b JOIN secure_finalized f ON f.domain=b.domain AND f.depth=b.depth AND f.seal=b.seal WHERE b.domain=?1 AND b.depth=(SELECT MAX(depth) FROM secure_finalized WHERE domain=?1) AND f.compacted=0 AND b.position IS NOT NULL AND NOT EXISTS(SELECT 1 FROM secure_replayed_seals s WHERE s.scope=b.scope AND s.seal=b.seal)",
+                [encode(&typed.domain)?],
+            ).await?,
+        ).await?;
+        let mut scopes = Vec::new();
+        for row in missing {
+            let [SqlValue::Integer(id)] = row.as_slice() else {
+                return Err(Error::Corrupt("rebuilt seal scope".into()));
+            };
+            scopes.push((self.scope_of_id(*id).await?, *id));
+        }
+        self.take_seal_rows(seal, &scopes).await
+    }
+
     pub(in crate::replica) async fn take_seal_rows(
         &self,
         seal: Commitment,

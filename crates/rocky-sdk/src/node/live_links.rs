@@ -5,6 +5,7 @@ use rocky_secure::{
     network::link::{self, CloseReason, Frame, Message},
 };
 use std::collections::BTreeSet;
+mod admission;
 pub(super) mod io;
 mod liveness;
 mod scope_reading;
@@ -19,6 +20,49 @@ struct ChangeHint {
     scopes: Vec<ResourceScope>,
     control: bool,
 }
+#[derive(Clone, Copy)]
+pub(super) enum DialTarget<'a> {
+    Known(PublicKey, &'a Contact),
+    Saved(PeerId, &'a Contact),
+}
+
+impl DialTarget<'_> {
+    pub(super) fn id(self) -> PeerId {
+        match self {
+            Self::Known(peer, _) => PeerId::of(peer),
+            Self::Saved(id, _) => id,
+        }
+    }
+    pub(super) fn already_resolved(self, settings: &Settings) -> bool {
+        let Self::Saved(id, expected) = self else {
+            return false;
+        };
+        settings.resolved_refs.contains(&id)
+            && settings.peers.keys().any(|peer| {
+                PeerId::of(*peer) == id && Self::Known(*peer, expected).checked(settings).is_some()
+            })
+    }
+    pub(super) fn checked(self, settings: &Settings) -> Option<&Contact> {
+        let (expected, current) = match self {
+            Self::Known(peer, expected)
+                if !settings.peer_removed(&peer) && !settings.revocations.revokes(&peer) =>
+            {
+                (expected, settings.peers.get(&peer))
+            }
+            Self::Saved(id, expected) if !settings.revocations.revokes_reference(&id) => {
+                (expected, settings.unresolved_contact(id))
+            }
+            _ => return None,
+        };
+        current.filter(|contact| *contact == expected)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SIGNAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Entry {
     opened_at: u64,
     id: u64,
@@ -29,6 +73,8 @@ struct Entry {
     publishing: bool,
     republish: bool,
     cursor_generation: u64,
+    publication_view: Arc<link::PublicationView>,
+    examined: Option<link::PublicationStamp>,
     control_generation: Option<u64>,
     admission: Option<sync::Admission>,
     handle: link::channels::Handle,
@@ -36,6 +82,7 @@ struct Entry {
     close: watch::Sender<Option<CloseReason>>,
     released: watch::Sender<bool>,
     changed: watch::Sender<Option<ChangeHint>>,
+    public_tips: watch::Receiver<()>,
     tokens: BTreeMap<ResourceScope, ScopeToken>,
     cursors: BTreeMap<ResourceScope, rocky_secure::ScopeFrontier>,
 }
@@ -54,8 +101,11 @@ impl Entry {
     }
 }
 pub(super) struct Registry {
+    admissions: admission::Admissions,
     #[cfg(test)]
     pub(super) publishing: Mutex<()>,
+    #[cfg(test)]
+    pub(super) control_hints: AtomicU64,
     entries: std::sync::Mutex<BTreeMap<PublicKey, Entry>>,
     opening: std::sync::Mutex<BTreeMap<PublicKey, usize>>,
     accepting: std::sync::Mutex<BTreeMap<PublicKey, usize>>,
@@ -72,13 +122,25 @@ pub(super) struct Registry {
     #[cfg(test)]
     pub(super) dropped_pushes: AtomicU64,
     #[cfg(test)]
+    pub(super) redial_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    pub(super) handshake_bytes: std::sync::Mutex<Option<usize>>,
+    #[cfg(test)]
     pub(super) session_bytes: std::sync::Mutex<Option<usize>>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            admissions: Default::default(),
             #[cfg(test)]
             publishing: Mutex::new(()),
+            #[cfg(test)]
+            control_hints: Default::default(),
             entries: Default::default(),
             opening: Default::default(),
             accepting: Default::default(),
@@ -94,6 +156,10 @@ impl Default for Registry {
             scope_read_gate: Default::default(),
             #[cfg(test)]
             dropped_pushes: AtomicU64::new(0),
+            #[cfg(test)]
+            redial_gate: Default::default(),
+            #[cfg(test)]
+            handshake_bytes: Default::default(),
             #[cfg(test)]
             session_bytes: Default::default(),
         }
@@ -269,6 +335,14 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .values()
                 .any(|entry| entry.publishing || entry.receiving != 0)
+    }
+    #[cfg(test)]
+    pub(super) fn receiving_push(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .any(|entry| entry.receiving != 0)
     }
     fn claim_publications(&self) -> Vec<(PublicKey, u64)> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -501,15 +575,26 @@ impl Registry {
             .filter(|entry| entry.usable())
             .map(|entry| entry.handle.clone())
     }
+    pub(super) async fn stop_admissions(&self) {
+        self.admissions.stop().await;
+    }
     pub async fn wait_empty(&self) {
+        self.wait_while_registered(|_| true).await;
+    }
+    pub(super) async fn wait_closed(&self, closing: &BTreeSet<u64>) {
+        self.wait_while_registered(|entry| closing.contains(&entry.id))
+            .await;
+    }
+    async fn wait_while_registered(&self, matches: impl Fn(&Entry) -> bool) {
         let mut events = self.events.subscribe();
         loop {
             events.borrow_and_update();
-            if self
+            if !self
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
+                .values()
+                .any(&matches)
             {
                 return;
             }
@@ -518,15 +603,14 @@ impl Registry {
             }
         }
     }
-    pub fn close(&self, reason: CloseReason) {
-        for entry in self
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
+    pub fn close(&self, reason: CloseReason) -> BTreeSet<u64> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut closing = BTreeSet::new();
+        for entry in entries.values() {
             entry.close.send_replace(Some(reason));
+            closing.insert(entry.id);
         }
+        closing
     }
     pub fn contains(&self, peer: PublicKey) -> bool {
         self.entries
@@ -566,6 +650,16 @@ impl Registry {
             .map(|entry| entry.id)
     }
     #[cfg(test)]
+    pub(super) fn examined_publication(
+        &self,
+        peer: PublicKey,
+        id: u64,
+    ) -> Option<(Arc<link::PublicationView>, link::PublicationStamp)> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(&peer).filter(|entry| entry.id == id)?;
+        Some((entry.publication_view.clone(), entry.examined?))
+    }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries
             .lock()
@@ -599,6 +693,7 @@ impl Node {
         let mut stage = service.stage.subscribe();
         let mut frames = self.replica.observe_frames().await;
         let mut membership = self.replica.observe_membership().await;
+        let mut tips = self.replica.observe_public_tip_inserts().await;
         let mut revisions = self.replica.observe_revision();
         let mut ready = service.live.events.subscribe();
         let mut passes = stream::FuturesUnordered::new();
@@ -607,6 +702,7 @@ impl Node {
             tokio::select! {
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => break,
                 changed = membership.changed() => { if changed.is_err() { break; } },
+                changed = tips.changed() => { if changed.is_err() { break; } },
                 changed = frames.changed() => { if changed.is_err() { break; } },
                 changed = ready.changed() => { if changed.is_err() { break; } },
                 changed = revisions.changed() => { if changed.is_err() { break; } },
@@ -614,6 +710,7 @@ impl Node {
             }
             pace.start(&mut passes).await;
             membership.borrow_and_update();
+            tips.borrow_and_update();
             frames.borrow_and_update();
             ready.borrow_and_update();
             revisions.borrow_and_update();
@@ -639,22 +736,24 @@ impl Node {
                         error: (error.to_string()).to_owned(),
                     });
             }
+            self.signal_public_tips(service, peer, id);
             if !claim.rerun() {
                 return;
             }
         }
     }
     pub(super) async fn open_links(self: &Arc<Self>, service: &Arc<Link>) {
-        if self.sync_mode() != crate::SyncMode::Live {
+        if self.sync_mode() != crate::SyncMode::Live || self.settings.require_current().is_err() {
             return;
         }
         let settings = self.settings.lock().await.clone();
         let targets = self.dialed(&settings, true);
+        let guard = self.sync_guard().await;
         let attempts = stream::iter(targets)
             .map(|(peer, contact)| {
                 let node = self.clone();
                 let service = service.clone();
-                let settings = settings.clone();
+                let guard = &guard;
                 async move {
                     if service.live.registered(peer)
                         || !node
@@ -676,22 +775,15 @@ impl Node {
                         crate::AttemptOperation::OpenLink,
                         crate::AttemptStage::Dial,
                     );
-                    let result = async {
-                        let stream = service
-                            .transport
-                            .session(&contact.addresses(&*service.transport), node.domain().scope)
-                            .await?;
-                        attempt.stage(crate::AttemptStage::Admission);
-                        node.admit_link(
-                            service.clone(),
-                            stream,
-                            Some(PeerId::of(peer)),
-                            settings,
-                            None,
+                    let result = node
+                        .dial_link(
+                            &service,
+                            &*service.transport,
+                            DialTarget::Known(peer, &contact),
+                            guard,
+                            &mut attempt,
                         )
-                        .await
-                    }
-                    .await;
+                        .await;
                     let failure = result
                         .as_ref()
                         .err()
@@ -699,6 +791,10 @@ impl Node {
                     attempt.finish(failure);
                     if let Err(error) = result {
                         {
+                            let settings = node.settings.lock().await;
+                            if settings.peer_removed(&peer) || !settings.peers.contains_key(&peer) {
+                                return;
+                            }
                             let mut retries =
                                 node.retries.lock().unwrap_or_else(PoisonError::into_inner);
                             let state =
@@ -723,6 +819,59 @@ impl Node {
         tokio::pin!(attempts);
         while attempts.next().await.is_some() {}
     }
+    pub(super) async fn dial_link(
+        self: &Arc<Self>,
+        service: &Arc<Link>,
+        transport: &dyn Transport,
+        target: DialTarget<'_>,
+        guard: &SyncGuard,
+        attempt: &mut crate::status::Attempt,
+    ) -> Result<(), Failure> {
+        let mut sent = BTreeSet::new();
+        loop {
+            let mut active = service.live.admissions.subscribe().await;
+            let current = self.settings.lock().await.clone();
+            let (id, contact) = guard.check(self, target, &current)?;
+            if *service.stage.borrow() != Stage::Open
+                || self
+                    .current()
+                    .is_none_or(|current| !Arc::ptr_eq(&current, service))
+            {
+                return Err(Box::new(guard.stop(id)));
+            }
+            let addresses = contact.addresses(transport);
+            let stream = tokio::select! {
+                biased;
+                _ = active.changed() => return Err(Box::new(guard.stop(id))),
+                result = guard.open_session(transport, &addresses, self.domain().scope) => result.map_err(ServiceError::dial_failed)?,
+            };
+            let settings = self.settings.lock().await.clone();
+            if active.has_changed().unwrap_or(true) {
+                return Err(Box::new(guard.stop(id)));
+            }
+            drop(active);
+            guard.check(self, target, &settings)?;
+            attempt.stage(crate::AttemptStage::Admission);
+            let result = self
+                .admit_link(service.clone(), stream, Some(id), settings, None)
+                .await;
+            let Some(rocky_secure::Error::Application(cause)) = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<rocky_secure::Error>())
+            else {
+                return result;
+            };
+            let Some(progress) = cause.downcast_ref::<link::HistoryAdvanced>() else {
+                return result;
+            };
+            if progress.received == 0 && !progress.first_sent.is_some_and(|id| sent.insert(id)) {
+                return Err("peer did not retain the tip history it acknowledged".into());
+            }
+            attempt.stage(crate::AttemptStage::Dial);
+        }
+    }
+
     pub(super) async fn admit_link(
         self: &Arc<Self>,
         service: Arc<Link>,
@@ -731,13 +880,16 @@ impl Node {
         settings: Shared<Settings>,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), Failure> {
+        let active = service.live.admissions.subscribe().await;
         if !self.online.load(Ordering::SeqCst) || *service.stage.borrow() != Stage::Open {
             return Err("live links are disabled".into());
         }
         if let Some(statement) = self.revocation_notice.revoked(&settings).await? {
             return Err(Box::new(crate::enrollment::Revoked(statement)));
         }
+        settings.require_current()?;
         let pass = self.passes_started.load(Ordering::SeqCst);
+        let public_tips = self.replica.observe_public_tip_inserts().await;
         let mut authority = self.replica.observe_authority().await;
         let revocations_before = match expected {
             Some(peer)
@@ -755,6 +907,26 @@ impl Node {
         let local = PrivateKey::from_bytes(&self.vault.get("node")?);
         let own = local.public_key();
         let lanes = stream.take_lanes();
+        let undecided = admission::Admission::new(active.clone());
+        let stream = admission::Stream::new(stream, undecided.clone());
+        #[cfg(test)]
+        let budget = service
+            .live
+            .handshake_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(rocky_secure::MAX_SECURE_BYTES);
+        #[cfg(test)]
+        let opened = Box::pin(link::Link::open_with_budget(
+            stream,
+            &self.replica,
+            local,
+            settings.credentials.clone(),
+            expected,
+            budget,
+        ))
+        .await;
+        #[cfg(not(test))]
         let opened = Box::pin(link::Link::open(
             stream,
             &self.replica,
@@ -765,6 +937,30 @@ impl Node {
         .await;
         let already_linked = || expected.is_some_and(|peer| service.live.peer(peer).is_some());
         let admitted = match opened {
+            Err(rocky_secure::Error::Application(cause)) if cause.is::<link::HistoryAdvanced>() => {
+                self.absorb_revocations(None).await?;
+                drop((active, undecided));
+                if authority.has_changed()? {
+                    return Err(Box::new(sync::Learned));
+                }
+                #[cfg(test)]
+                if expected.is_some() {
+                    let gate = service
+                        .live
+                        .redial_gate
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some((entered, resume)) = gate {
+                        let _ = entered.send(());
+                        resume.await?;
+                    }
+                }
+                return match expected {
+                    None => Ok(()),
+                    Some(_) => Err(Box::new(rocky_secure::Error::Application(cause))),
+                };
+            }
             Err(_) if already_linked() => return Ok(()),
             Err(error) => return Err(admission_failure(error)),
             Ok(admitted) => admitted,
@@ -841,6 +1037,11 @@ impl Node {
             .map(|(scope, _)| *scope)
             .take(link::SIGNAL_SCOPES)
             .collect();
+        let differs = !initial.is_empty()
+            || !admission.comparison.agrees()
+            || admission.deliveries
+            || admission.held_changes
+            || greeting.discovery != theirs.discovery;
         if !initial.is_empty() {
             changed.send_replace(Some(ChangeHint {
                 scopes: initial,
@@ -866,6 +1067,9 @@ impl Node {
             {
                 return Err(Box::new(crate::enrollment::Revoked(statement)));
             }
+            if dialed && admission_excludes_revocation_receipt.peer_removed(&peer) {
+                return Err(refused("the contact was removed during link admission"));
+            }
             if dialed {
                 admission_excludes_revocation_receipt.bind_saved_contact(peer);
             }
@@ -883,7 +1087,17 @@ impl Node {
                 };
                 old_direction_kept && (old.usable() || old.draining_short())
             });
-            if authority.has_changed()? {
+            undecided.decided();
+            let mode = self.sync_mode();
+            if mode == crate::SyncMode::Off {
+                Some(CloseReason::NetworkingDisabled)
+            } else if *service.stage.borrow() != Stage::Open {
+                Some(CloseReason::Detached)
+            } else if active.has_changed().unwrap_or(true) {
+                Some(CloseReason::NetworkingDisabled)
+            } else if persistent && mode != crate::SyncMode::Live {
+                Some(CloseReason::WorkerDisabled)
+            } else if authority.has_changed()? {
                 Some(CloseReason::Authority)
             } else if existing_link_wins {
                 Some(CloseReason::Duplicate)
@@ -900,6 +1114,8 @@ impl Node {
                         publishing: false,
                         republish: false,
                         cursor_generation: 0,
+                        publication_view: opened.publication_view.clone(),
+                        examined: None,
                         control_generation: None,
                         admission: Some(admission),
                         handle: opened.channels.handle.clone(),
@@ -907,6 +1123,7 @@ impl Node {
                         close: close.clone(),
                         released: released.clone(),
                         changed: changed.clone(),
+                        public_tips,
                         tokens,
                         cursors,
                     },
@@ -922,13 +1139,16 @@ impl Node {
                 None
             }
         };
-        drop(accepting);
+        drop((accepting, active));
         if let Some(reason) = refused {
-            let _ = opened
-                .writer
-                .send(Frame::new(opened.direction, Message::Close { reason }))
-                .await;
-            let _ = opened.writer.finish().await;
+            let _ = rocky_platform::time::timeout(liveness::CLOSE, async {
+                let _ = opened
+                    .writer
+                    .send(Frame::new(opened.direction, Message::Close { reason }))
+                    .await;
+                opened.writer.finish().await
+            })
+            .await;
             return match reason {
                 CloseReason::Authority => Err(authority_changed()),
                 _ => Ok(()),
@@ -955,6 +1175,7 @@ impl Node {
             state.retry.wake();
             if persistent || dialed {
                 state.repair_all();
+                state.differs |= differs;
             }
             if state.pending.pending() && (persistent || dialed) {
                 self.link_events.send_replace(());
@@ -1080,9 +1301,84 @@ impl Node {
         self.background.spawn("live_link", running);
         Ok(())
     }
-    async fn signal_link(&self, service: &Link, peer: PublicKey, id: u64) -> Result<(), Failure> {
+    fn signal_public_tips(&self, service: &Link, peer: PublicKey, id: u64) {
+        let mut entries = service
+            .live
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = entries.get_mut(&peer).filter(|entry| entry.id == id) else {
+            return;
+        };
+        if !entry.public_tips.borrow_and_update().has_changed() {
+            return;
+        }
+        if entry.cursors.is_empty() {
+            drop(entries);
+            self.link_pending(peer);
+            return;
+        }
+        entry.changed.send_modify(|pending| {
+            let hint = pending.get_or_insert_with(|| ChangeHint {
+                scopes: entry
+                    .cursors
+                    .keys()
+                    .take(link::SIGNAL_SCOPES)
+                    .copied()
+                    .collect(),
+                control: true,
+            });
+            hint.control = true;
+        });
+        #[cfg(test)]
+        service.live.control_hints.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(super) async fn signal_link(
+        &self,
+        service: &Link,
+        peer: PublicKey,
+        id: u64,
+    ) -> Result<(), Failure> {
         #[cfg(test)]
         drop(service.live.publishing.lock().await);
+        let Some((generation, view, examined)) = service
+            .live
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .filter(|entry| entry.id == id && entry.receiving == 0)
+            .map(|entry| {
+                (
+                    entry.cursor_generation,
+                    entry.publication_view.clone(),
+                    entry.examined,
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let before = view.read(&self.replica).await;
+        if let Some((last, current)) = examined.zip(before)
+            && last.same_inputs(current)
+        {
+            self.replica.flush().await?;
+            if view.read(&self.replica).await == before
+                && service
+                    .live
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&peer)
+                    .is_some_and(|entry| {
+                        entry.id == id
+                            && entry.receiving == 0
+                            && entry.cursor_generation == generation
+                    })
+            {
+                return Ok(());
+            }
+        }
         let Some((cursor_generation, handle, old, cursors)) = service
             .live
             .entries
@@ -1107,6 +1403,8 @@ impl Node {
         let mut control = false;
         let mut changed = Vec::new();
         for scope in cursors.keys() {
+            #[cfg(test)]
+            SIGNAL_READS.update(|count| count + 1);
             let token = ScopeToken::read(self, *scope).await?;
             if old.get(scope) != Some(&token) {
                 changed.push(*scope);
@@ -1179,6 +1477,15 @@ impl Node {
             }
         }
         self.replica.flush().await?;
+        let examined = if generation == cursor_generation
+            && scopes.is_empty()
+            && before.is_some()
+            && view.read(&self.replica).await == before
+        {
+            before
+        } else {
+            None
+        };
         let mut entries = service
             .live
             .entries
@@ -1189,6 +1496,7 @@ impl Node {
         }) else {
             return Ok::<_, Failure>(());
         };
+        entry.examined = examined;
         entry.tokens = tokens;
         entry.cursors = next;
         entry.cursor_generation = entry.cursor_generation.wrapping_add(1);
@@ -1203,6 +1511,10 @@ impl Node {
                 if let Some(old_token) = old.get(scope) {
                     entry.tokens.insert(*scope, *old_token);
                 }
+            }
+            #[cfg(test)]
+            if control {
+                service.live.control_hints.fetch_add(1, Ordering::SeqCst);
             }
             entry.changed.send_replace(Some(ChangeHint {
                 scopes: scopes.into_iter().take(link::SIGNAL_SCOPES).collect(),
@@ -1241,6 +1553,7 @@ impl Node {
                 continue;
             };
             acknowledge(cursor, shared);
+            entry.examined = None;
             entry.cursor_generation = entry.cursor_generation.wrapping_add(1);
             if cursor == reading.frontier() {
                 entry.tokens.insert(scope, reading.token());
@@ -1278,19 +1591,17 @@ impl Node {
     }
     fn link_pending_scopes(&self, peer: PublicKey, scopes: &[ResourceScope]) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        retries
-            .entry(peer)
-            .or_insert_with(|| self.peer_retry(peer))
-            .repair_scopes(scopes);
+        let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
+        state.repair_scopes(scopes);
+        state.differs = true;
         drop(retries);
         self.link_events.send_replace(());
     }
     fn link_pending(&self, peer: PublicKey) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        retries
-            .entry(peer)
-            .or_insert_with(|| self.peer_retry(peer))
-            .repair_all();
+        let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
+        state.repair_all();
+        state.differs = true;
         drop(retries);
         self.link_events.send_replace(());
     }

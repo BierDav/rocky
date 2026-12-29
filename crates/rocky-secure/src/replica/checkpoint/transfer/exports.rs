@@ -105,14 +105,13 @@ pub(super) struct ExportRow {
     pub(super) clock: Option<u64>,
 }
 
-pub(super) type PageCut = (Option<Commitment>, Signature);
-
 pub(super) struct Snapshot {
     pub(super) signed: SignedCheckpoint,
     pub(super) key: (rocky_core::KeyEpoch, [u8; 32]),
     replayed: bool,
     rows: Vec<ExportRow>,
     pub(super) cuts: BTreeMap<Option<Commitment>, PageCut>,
+    pub(super) sources: BTreeMap<Commitment, SignedCheckpoint>,
     pub(super) headers: BTreeMap<Commitment, Commitment>,
 }
 
@@ -166,8 +165,10 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         snapshot: &Snapshot,
     ) -> Result<bool, Error> {
+        let signs_its_pages = self.checkpoint_key(&snapshot.signed).is_some();
         Ok(self.scope_key(scope)? == snapshot.key
             && self.replayed_scope(scope) == snapshot.replayed
+            && (signs_its_pages || snapshot.cuts.contains_key(&None))
             && snapshot.signed.verify_authority(self, now()?).is_ok())
     }
 
@@ -198,10 +199,17 @@ impl<A: RowApplication> Inner<A> {
                     })
             }
         };
-        Ok(
-            (matches && self.validates_retained_checkpoint(scope, snapshot)?)
-                .then(|| signed.clone()),
-        )
+        if !matches || !self.validates_retained_checkpoint(scope, snapshot)? {
+            return Ok(None);
+        }
+        if self.checkpoint_key(signed).is_none() {
+            for source in snapshot.sources.values() {
+                if !self.passes_page_source(signed, source)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(signed.clone()))
     }
 
     pub(super) fn validate_retained_export(
@@ -278,6 +286,7 @@ impl<A: RowApplication> Inner<A> {
             replayed,
             rows: Vec::new(),
             cuts: BTreeMap::new(),
+            sources: BTreeMap::new(),
             headers: BTreeMap::new(),
         };
         let mut bytes = signed.to_bytes()?.len();
@@ -318,7 +327,7 @@ impl<A: RowApplication> Inner<A> {
         const CUT_BYTES: usize = 256;
         let limit = EXPORT_SNAPSHOT_BYTES.saturating_sub(bytes) / CUT_BYTES + 1;
         let mut cuts = self.conn.query(
-            "SELECT after,next,signature FROM secure_checkpoint_pages WHERE scope=? ORDER BY after LIMIT ?",
+            "SELECT after,next,signature,cut,origin,statement FROM secure_checkpoint_pages WHERE scope=? ORDER BY after LIMIT ?",
             [id, limit as i64],
         ).await?;
         while let Some(cut) = cuts.next().await? {
@@ -329,9 +338,23 @@ impl<A: RowApplication> Inner<A> {
             let after: Vec<u8> = cut.get(0)?;
             let after = (!after.is_empty()).then(|| row_of(&after)).transpose()?;
             let next = crate::storage::sql_value(cut.get_value(1)?)?;
-            snapshot
-                .cuts
-                .insert(after, page_cut(&next, &cut.get::<Vec<u8>>(2)?)?);
+            let start = crate::storage::sql_value(cut.get_value(3)?)?;
+            let proof = PageCut::stored(
+                &start,
+                &next,
+                &cut.get::<Vec<u8>>(4)?,
+                &cut.get::<Vec<u8>>(2)?,
+            )?;
+            if let crate::sqlite::Value::Blob(source) = cut.get_value(5)? {
+                bytes += source.len();
+                if bytes > EXPORT_SNAPSHOT_BYTES {
+                    return Ok(None);
+                }
+                snapshot
+                    .sources
+                    .insert(proof.origin, SignedCheckpoint::from_bytes(&source)?);
+            }
+            snapshot.cuts.insert(after, proof);
         }
         Ok(Some(snapshot))
     }

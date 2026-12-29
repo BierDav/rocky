@@ -14,7 +14,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let needs = self.seal_rebootstraps(domain).await?;
             for need in &needs {
                 if need.replay == FrameReplay::Local {
-                    keep(self.replay_at_seals(need.scope, false).await);
+                    keep(self.replay_at_tip(need.scope, None).await);
                 }
             }
             if !needs.is_empty() || self.compaction_status(domain).await?.rebootstrap.is_some() {
@@ -40,38 +40,32 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn rederive(&self) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.earn_costly_repeats();
         if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
             inner.retry_rederive(domain).await?;
         }
         Ok(())
     }
     pub async fn holds_revoked_frames(&self, scope: ResourceScope) -> Result<bool, Error> {
-        let inner = self.inner.lock(crate::replica::Class::Background).await;
-        if !inner.config.revocations.has_revocations() {
+        let inner = self.inner.lock(Class::Background).await;
+        Ok(!inner.revoked_applied_heads(scope).await?.is_empty())
+    }
+    pub async fn holds_unfinalized_revoked_frames(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock(Class::Background).await;
+        let revoked = inner.revoked_applied_heads(scope).await?;
+        if revoked.is_empty() {
             return Ok(false);
         }
-        for record in collect_rows(
-            inner
-                .conn
-                .query(
-                    "SELECT header,body FROM secure_operations WHERE scope=? AND status='applied'",
-                    [encode(&scope)?],
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Blob(header), SqlValue::Blob(body)] = record.as_slice() else {
-                return Err(Error::Corrupt("applied operation".into()));
-            };
-            let frame = inner.stored_frame(header.clone(), body.clone()).await?;
-            if inner
-                .config
-                .revocations
-                .revoking(frame.chain()?.credentials())
-                .map_err(credential)?
-                .is_some()
-            {
+        let Some(seal) = inner.latest_finalized_on_path(scope.domain).await? else {
+            return Ok(true);
+        };
+        let graph = inner.graph_for(scope.domain)?;
+        let seal = graph.seal_by_id(seal).map_err(credential)?;
+        for (tip, author, sequence) in revoked {
+            if !inner.covers_on_followed_path(tip, author, sequence, seal)? {
                 return Ok(true);
             }
         }
@@ -87,5 +81,34 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 _ => Err(Error::Corrupt("restoration guard".into())),
             })
             .collect()
+    }
+}
+
+impl<A: RowApplication> Inner<A> {
+    async fn revoked_applied_heads(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<(TipId, WriterId, u64)>, Error> {
+        if !self.config.revocations.has_revocations() {
+            return Ok(Vec::new());
+        }
+        let mut heads = Vec::new();
+        let mut groups = self.conn.query(
+            "SELECT o.chain,p.tip,p.author,MAX(p.sequence) FROM secure_operations o LEFT JOIN secure_position_sources p ON p.hash=o.hash AND p.kind=0 WHERE o.scope=? AND o.status='applied' GROUP BY o.chain,p.tip,p.author",
+            [encode(&scope)?],
+        ).await?;
+        while let Some(row) = groups.next().await? {
+            let chain = self
+                .stored_chain(checkpoint::row_of(&row.get::<Vec<u8>>(0)?)?)
+                .await?;
+            if !self.can_send_chain(&chain)? {
+                let tip = TipId(checkpoint::row_of(&row.get::<Vec<u8>>(1)?)?);
+                let author = stored_writer(&row.get::<Vec<u8>>(2)?)?;
+                let sequence = u64::try_from(row.get::<i64>(3)?)
+                    .map_err(|_| Error::Corrupt("applied author position".into()))?;
+                heads.push((tip, author, sequence));
+            }
+        }
+        Ok(heads)
     }
 }

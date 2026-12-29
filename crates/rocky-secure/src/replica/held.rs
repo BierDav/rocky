@@ -13,6 +13,10 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_held(id BLOB PRIMARY KEY,change BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_held_frames(hash BLOB PRIMARY KEY,id BLOB NOT NULL,scope BLOB NOT NULL,frame BLOB NOT NULL,intent INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS secure_held_frames_scope ON secure_held_frames(scope,hash)",
+    "CREATE INDEX IF NOT EXISTS secure_held_frames_change ON secure_held_frames(id)",
+    "CREATE TRIGGER IF NOT EXISTS secure_retire_held_frame AFTER UPDATE OF status ON secure_operations WHEN OLD.status IN ('pending','held') AND NEW.status NOT IN ('pending','held') BEGIN DELETE FROM secure_held_frames WHERE hash=NEW.hash; END",
+    "CREATE TRIGGER IF NOT EXISTS secure_forget_held_frame AFTER DELETE ON secure_operations BEGIN DELETE FROM secure_held_frames WHERE hash=OLD.hash; END",
+    "CREATE TRIGGER IF NOT EXISTS secure_retire_held_change AFTER DELETE ON secure_held_frames BEGIN DELETE FROM secure_held WHERE id=OLD.id AND NOT EXISTS(SELECT 1 FROM secure_held_frames WHERE id=OLD.id); END",
     "CREATE TABLE IF NOT EXISTS secure_held_resolved(id BLOB PRIMARY KEY,authority BLOB NOT NULL) WITHOUT ROWID",
 ];
 const MAX_VOID_HEADERS: usize = 64;
@@ -20,21 +24,30 @@ pub(super) const UNOFFERED_FRAMES: &str = "SELECT u.hash,u.bundle,u.members,u.wr
 const HELD_WALKS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeldWalk {
+pub(crate) struct HeldTokens {
+    pub(crate) ours: Commitment,
+    pub(crate) theirs: Commitment,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeldWalk {
+    pub(crate) began_at: HeldTokens,
+    pub(crate) next: Option<HeldStep>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldStep {
     Pulling(Option<Hash>),
     Pushing(Option<Hash>),
 }
 #[derive(Default)]
 pub(crate) struct HeldWalks(BTreeMap<(PublicKey, ResourceScope), HeldWalk>);
 impl<A> EncryptedReplica<A> {
-    pub(crate) fn held_walk(&self, peer: PublicKey, scope: ResourceScope) -> HeldWalk {
+    pub(crate) fn held_walk(&self, peer: PublicKey, scope: ResourceScope) -> Option<HeldWalk> {
         self.held_walks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
             .get(&(peer, scope))
             .copied()
-            .unwrap_or(HeldWalk::Pulling(None))
     }
     pub(crate) fn keep_held_walk(
         &self,
@@ -144,7 +157,7 @@ pub struct HeldIntent {
     pub table: String,
     pub statements: Vec<rocky_core::replay::IntentStatement>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HeldKind {
     Insert,
     Update,
@@ -184,10 +197,7 @@ struct Stored {
 #[derive(Serialize, Deserialize)]
 struct StoredIntent {
     intent: HeldIntent,
-    tip: TipId,
-    #[serde(with = "rocky_core::byte_arrays::one")]
-    author: [u8; 32],
-    sequence: u64,
+    operation: Hash,
 }
 impl Stored {
     fn is_empty(&self) -> bool {
@@ -199,9 +209,21 @@ impl Stored {
             .map(|row| row.scope)
             .chain(self.intents.iter().map(|stored| stored.intent.scope))
     }
+    fn add_what_only_the_earlier_one_has(&mut self, earlier: Self) {
+        let written: BTreeSet<_> = self.rows.iter().map(StoredRow::write).collect();
+        let mut rows = earlier.rows;
+        rows.retain(|row| !written.contains(&row.write()));
+        self.rows.extend(rows);
+        let tables: BTreeSet<_> = self.intents.iter().map(|of| of.intent.scope).collect();
+        let mut intents = earlier.intents;
+        intents.retain(|of| !tables.contains(&of.intent.scope));
+        self.intents.extend(intents);
+        self.time = self.time.min(earlier.time);
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct StoredRow {
+    operation: Option<Hash>,
     scope: ResourceScope,
     table: String,
     #[serde(with = "rocky_core::byte_arrays::one")]
@@ -213,6 +235,11 @@ struct StoredRow {
         serde_bytes::ByteBuf,
         bool,
     )>,
+}
+impl StoredRow {
+    fn write(&self) -> (ResourceScope, Commitment, HeldKind) {
+        (self.scope, self.row, self.kind)
+    }
 }
 struct Unoffered {
     hash: Hash,
@@ -343,6 +370,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(0);
         }
         let graph = self.graph_for(scope)?;
+        let mut paths = tips::SealPaths::new(target);
         let mut removed_at = BTreeMap::<TipId, (HashSet<_>, HashSet<_>)>::new();
         let mut removed = Vec::with_capacity(frames.len());
         for frame in &frames {
@@ -351,13 +379,7 @@ impl<A: RowApplication> Inner<A> {
                 .author(&frame.header.public_key)
                 .ok_or_else(|| denied("node author missing"))?;
             if extension.scope.domain != scope
-                || !self.visible_frame(
-                    graph,
-                    extension.tip,
-                    author,
-                    extension.author_sequence,
-                    target,
-                )?
+                || !paths.admits::<A>(graph, extension.tip, author, extension.author_sequence)?
             {
                 removed.push(None);
                 continue;
@@ -490,7 +512,7 @@ impl<A: RowApplication> Inner<A> {
             };
             for frame in &members {
                 for (write, row) in &frame.writes {
-                    stored.rows.push(stored_row(write, *row, &names));
+                    stored.rows.push(stored_row(write, *row, &names, None));
                 }
             }
             self.conn
@@ -524,7 +546,7 @@ impl<A: RowApplication> Inner<A> {
         self.sign_voids().await?;
         for scope in scopes {
             if self.tables.contains(&scope.table) {
-                self.queue_ledger_rebuild(scope).await?;
+                self.queue_rebuild(scope).await?;
             }
         }
         Ok(recorded)
@@ -1116,6 +1138,7 @@ fn stored_row(
     write: &RowWrite,
     row: Commitment,
     names: &BTreeMap<Commitment, String>,
+    operation: Option<Hash>,
 ) -> StoredRow {
     let change = &write.change;
     let kind = match (&change.before, &change.after) {
@@ -1127,6 +1150,7 @@ fn stored_row(
     let image = change.after.as_ref().or(change.before.as_ref());
     let name = |id: &Commitment| item_name(id, names);
     StoredRow {
+        operation,
         scope: change.scope,
         table: name(&change.scope.table),
         row,
@@ -1176,10 +1200,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let admitted = transaction!(inner, |inner| {
                 let mut results = Vec::with_capacity(records.len());
                 for record in records {
-                    inner.conn.execute("SAVEPOINT void", ()).await?;
+                    let void_point = inner.savepoint("void").await?;
                     let result = inner.admit_void(record, time).await;
                     if result.is_err() {
-                        inner.conn.execute("ROLLBACK TO void", ()).await?;
+                        inner.rollback_to(&void_point).await?;
                         inner.invalidate_context();
                     }
                     inner.conn.execute("RELEASE void", ()).await?;
@@ -1201,4 +1225,90 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 fn shared(error: &Error) -> Error {
     Error::Rejected(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocky_core::{AppId, DomainId, MeshId};
+
+    fn table(table: u8) -> ResourceScope {
+        ResourceScope {
+            domain: rocky_core::Scope {
+                mesh: MeshId([1; 16]),
+                app: AppId([2; 16]),
+                domain: DomainId([3; 16]),
+            },
+            encryption: [table; 32],
+            table: [table; 32],
+        }
+    }
+    fn row(scope: ResourceScope, row: u8, kind: HeldKind) -> StoredRow {
+        StoredRow {
+            operation: None,
+            scope,
+            table: "rows".into(),
+            row: [row; 32],
+            kind,
+            fields: Vec::new(),
+        }
+    }
+    fn change(rows: Vec<StoredRow>, tables: &[ResourceScope], time: u64) -> Stored {
+        let statements_to = |scope: &ResourceScope| StoredIntent {
+            intent: HeldIntent {
+                scope: *scope,
+                table: "statements".into(),
+                statements: Vec::new(),
+            },
+            operation: Hash::from_bytes([time as u8; 32]),
+        };
+        Stored {
+            time,
+            rows,
+            intents: tables.iter().map(statements_to).collect(),
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_change_set_aside_again_without_one_frame_keeps_that_frames_rows_of_the_same_table() {
+        let more_than_a_frame = ROWS_PER_FRAME as u8 + 8;
+        let of_frames = |rows: std::ops::Range<u8>| {
+            rows.map(|number| row(table(1), number, HeldKind::Insert))
+                .collect::<Vec<_>>()
+        };
+        let earlier = change(of_frames(0..more_than_a_frame), &[], 1);
+        let mut again = change(of_frames(ROWS_PER_FRAME as u8..more_than_a_frame), &[], 2);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let mut listed: Vec<_> = again.rows.iter().map(|row| row.row[0]).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, (0..more_than_a_frame).collect::<Vec<_>>());
+        assert_eq!(again.time, 1);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_row_moved_in_a_change_set_aside_again_keeps_its_deletion_and_its_insertion() {
+        let moved = |kind| row(table(1), 7, kind);
+        let earlier = change(
+            vec![moved(HeldKind::Delete), moved(HeldKind::Insert)],
+            &[],
+            1,
+        );
+        let mut again = change(vec![moved(HeldKind::Insert)], &[], 1);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let kinds: Vec<_> = again.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, [HeldKind::Insert, HeldKind::Delete]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_change_set_aside_again_lists_each_tables_statements_once() {
+        let earlier = change(Vec::new(), &[table(1), table(2)], 1);
+        let mut again = change(Vec::new(), &[table(2), table(3)], 2);
+        again.add_what_only_the_earlier_one_has(earlier);
+        let listed = again
+            .intents
+            .iter()
+            .map(|of| (of.intent.scope, of.operation.as_bytes()[0]));
+        let listed: Vec<_> = listed.collect();
+        assert_eq!(listed, [(table(2), 2), (table(3), 2), (table(1), 1)]);
+    }
 }

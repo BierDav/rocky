@@ -1,3 +1,8 @@
+mod admission_latency;
+mod admission_off;
+mod grant_progress;
+mod identical_handover;
+
 use super::*;
 use crate::{
     Configuration, Database, Network, SyncMode,
@@ -437,6 +442,7 @@ impl Gate {
 }
 
 struct Intercepted {
+    observed: Option<Arc<grant_progress::Meter>>,
     inner: Arc<dyn rocky_core::net::Transport>,
     pages: Option<PageTamper>,
     before_link_enroll: Option<Arc<Gate>>,
@@ -477,7 +483,26 @@ impl rocky_core::net::Transport for Intercepted {
             {
                 gate.pass().await;
             }
-            let reply = self.inner.request(addresses, scope, request).await?;
+            let observed = match (&asked, &self.observed) {
+                (Ok(PeerRequest::TipStatements(request)), Some(observed)) => {
+                    observed.page(scope, request)?;
+                    Some(observed)
+                }
+                (Ok(PeerRequest::TipInventory(request)), Some(observed)) => {
+                    observed.inventory(request.offset)?;
+                    None
+                }
+                _ => None,
+            };
+            let reply = self.inner.request(addresses, scope, request).await;
+            if let Some(observed) = observed {
+                observed.returned();
+            }
+            let reply = reply?;
+            let limit = crate::tip_schemas::enrollment_limit(scope);
+            if reply.len() > limit {
+                return Err(format!("peer reply has {} bytes, limit {limit}", reply.len()).into());
+            }
             let (Ok(PeerRequest::TipStatements(_)), Some(tamper)) = (&asked, &self.pages) else {
                 return Ok(reply);
             };
@@ -521,6 +546,7 @@ impl Joiner {
     ) -> Result<Self, Failure> {
         let started = hub.connector("linked").start(false, [0; 32]).await?;
         let intercepted: Arc<dyn rocky_core::net::Transport> = Arc::new(Intercepted {
+            observed: None,
             inner: started.transport.clone(),
             pages,
             before_link_enroll,
@@ -889,11 +915,23 @@ async fn a_link_revoked_while_enrolling_saves_nothing_and_a_retry_links() -> Res
 #[tokio::test]
 async fn a_link_that_crashed_after_saving_opens_installed_and_drops_its_intent()
 -> Result<(), Failure> {
+    saved_link(0).await
+}
+
+#[tokio::test]
+async fn history_cost_reopening_a_saved_link_with_racing_admins() -> Result<(), Failure> {
+    saved_link(32).await
+}
+
+async fn saved_link(rounds: u32) -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
             let owner = Owner::create(root.path(), &hub).await?;
+            if rounds > 0 {
+                race_before_link(&owner, rounds).await?;
+            }
             let directory = root.path().join("linked");
             let keys = Arc::new(MemoryKeys::default());
             let linked = |hub: &Arc<Hub>| -> Result<Configuration, Failure> {
@@ -917,12 +955,39 @@ async fn a_link_that_crashed_after_saving_opens_installed_and_drops_its_intent()
                 intent.exists(),
                 "the crash leaves the link intent beside the saved database"
             );
+            let path = directory.join(crate::enrollment::REPLICA_FILE);
+            let seals = if rounds > 0 {
+                let mut settings = Settings::load(&path)?;
+                let saved = settings.bootstrap.as_mut().ok_or("saved bootstrap")?;
+                saved.graph.seals_mut().sort_by_key(|s| s.id().unwrap());
+                saved.graph.moves_mut().sort_by_key(|m| m.id().unwrap());
+                let count = saved.graph.seals().len();
+                assert!(count >= 2 * rounds as usize);
+                settings.save(&path).await?;
+                count
+            } else {
+                0
+            };
+            rocky_credentials::testing::measure_history();
             let reopened = Database::host(
                 &linked(&hub)?.identity(owner.identity.clone()),
                 Install::Installed,
                 Arc::default(),
             )
             .await?;
+            let work = rocky_credentials::testing::take_history_work();
+            if rounds > 0 {
+                println!(
+                    "history-r5 saved_link seals={seals} checks={} folds={}",
+                    work.seal_checks, work.frontier_folds
+                );
+                assert_eq!(
+                    running(&reopened)?.replica.followed_tip().await,
+                    running(&owner.hosted)?.replica.followed_tip().await
+                );
+                assert!(work.seal_checks >= seals);
+                assert!(work.frontier_folds <= 5 * seals, "{work:?}");
+            }
             assert!(
                 !intent.exists(),
                 "opening the installed database drops the stale intent"
@@ -959,4 +1024,252 @@ async fn a_link_that_fails_after_install_rolls_back_so_a_retry_links() -> Result
             Ok(())
         })
         .await
+}
+
+#[tokio::test]
+async fn a_committed_schema_reopens_after_a_successor_and_removal_of_its_ancestor()
+-> Result<(), Failure> {
+    recover_interrupted_follow(true).await
+}
+
+#[tokio::test]
+async fn a_prepared_schema_stays_uninstalled_after_a_successor_and_removal_of_its_ancestor()
+-> Result<(), Failure> {
+    recover_interrupted_follow(false).await
+}
+
+async fn recover_interrupted_follow(committed: bool) -> Result<(), Failure> {
+    use crate::database::fault::{STOPS, Stage};
+    use rocky_credentials::{SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+    tokio::task::LocalSet::new().run_until(async {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let (owner, c, admin, cut) = owner_following_an_admin_s_bookmark(root.path(), &hub).await?;
+        let a = running(&admin)?;
+        let scope = c.domain().scope;
+        let genesis = c.replica.follow_bookmark(scope, "main").await?;
+        let directory = root.path().join("follower");
+        let config = configuration(&directory, &hub, "follower")?.identity(Arc::new(crate::IdentityKey::generate()));
+        let invitation = owner.hosted.database.invite(crate::Invite::new(crate::Access::Full)).await?;
+        let follower = Database::host(&config, Install::Invited { code: invitation.code.clone() }, Arc::default()).await?;
+        follower.database.sync_now().await?;
+        let b = running(&follower)?;
+        assert_eq!(b.replica.followed_tip().await, genesis);
+        let (mut advance, mut at_b) = link_sessions(&a, &b).await?;
+        let (mut remove, mut at_c) = link_sessions(&b, &c).await?;
+        let schema = Schema::parse(super::line_nodes::SCHEMA_V2)?;
+        let settings = a.settings.lock().await.clone();
+        let engine = rocky_core::EngineIdentity::current();
+        let domain = crate::domain::Domain::at(&schema, *settings.publisher.as_bytes(), settings.mesh, settings.domain, 2, engine)?;
+        let signer = a.hold_chain(a.tip_signer(scope).await?, scope).await?;
+        let seal = signer.endorse::<SignedSeal>(SealStatement {
+            format: SEAL_FORMAT,
+            scope,
+            tip: genesis,
+            advances: a.replica.seal_frontier(scope, false).await?,
+            abandoned: vec![],
+            action: SealAction::Continue { schema: domain.manifest().hash() },
+        })?;
+        let target = seal.successor()?.ok_or("schema target")?;
+        let movement = Node::bookmark_move(&signer, scope, "main", Some(genesis), Some(target))?;
+        drop(signer);
+        a.replica.publish_tip_statements(&[rocky_secure::TipStatement::Seal(seal), movement]).await?;
+        let body = crate::tip_schemas::Record::new(&schema, 2, engine).bytes()?;
+        a.replica.install_tip_schema(target, domain.manifest(), body.clone()).await?;
+        assert!(a.follow_schema().await?);
+        tokio::select! {
+            result = advance.sync_tip_graph(&a.replica) => result?,
+            result = at_b.serve(&b.replica) => return Err(format!("push ended early {result:?}").into()),
+        }
+        b.replica.install_tip_schema(target, domain.manifest(), body).await?;
+        let stage = if committed { Stage::SchemaInstalled } else { Stage::SchemaPrepared };
+        STOPS.lock().unwrap().push((directory.clone(), stage));
+        let stopped = b.follow_schema().await.expect_err("the final settings commit is interrupted");
+        assert!(stopped.to_string().contains(&format!("{stage:?}")), "{stopped}");
+        assert_eq!(b.replica.followed_tip().await, if committed {target} else {genesis});
+        assert_eq!(b.settings.lock().await.pending.as_ref().map(|p| p.tip), Some(target));
+        a.seal_followed(scope).await?;
+        let successor = a.replica.followed_tip().await;
+        assert_ne!(target, successor);
+        tokio::select! {
+            result = advance.sync_tip_graph(&a.replica) => result?,
+            result = at_b.serve(&b.replica) => return Err(format!("successor push ended early {result:?}").into()),
+        }
+        assert_eq!(b.replica.followed_tip().await, if committed {successor} else {genesis});
+        revoke_before_the_side_move(&owner, &c, cut).await?;
+        tokio::select! {
+            result = remove.refresh_revocations(&b.replica) => result?,
+            result = at_c.serve(&c.replica) => return Err(format!("removal ended early {result:?}").into()),
+        }
+        assert_eq!(b.replica.tip_graph(scope).await?.bookmark("main")?, Some(genesis));
+        if committed {
+            assert_eq!(b.replica.pending_schema().await?.ok_or("return to v1")?.tip, genesis);
+        }
+        drop((advance, at_b, remove, at_c, b, a, c));
+        follower.database.crash().await;
+        admin.database.close().await?;
+        owner.hosted.database.close().await?;
+        let reopened = Database::host(&config, Install::Installed, Arc::default()).await?;
+        let node = running(&reopened)?;
+        assert_eq!(node.domain().manifest().hash() == domain.manifest().hash(), committed);
+        if committed {
+            assert!(node.follow_schema().await?);
+        }
+        assert_eq!(node.replica.followed_tip().await, genesis);
+        assert!(node.replica.pending_schema().await?.is_none());
+        drop(node);
+        reopened.database.close().await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn a_link_pages_the_inventory_including_past_cut_checkpoint_listings() -> Result<(), Failure>
+{
+    use crate::tip_schemas::{ENROLLMENT_LIMITS, statement_ids};
+    use rocky_credentials::{
+        CHECKPOINT_RECORD_FORMAT, CheckpointRecordStatement, SignedCheckpointRecord,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, giver, admin, cut) =
+                owner_following_an_admin_s_bookmark(root.path(), &hub).await?;
+            let scope = giver.domain().scope;
+            giver.replica.follow_bookmark(scope, "main").await?;
+            write_items(&owner.hosted.database, 1..=3).await?;
+            giver.seal_followed(scope).await?;
+            giver.finalize_seals().await;
+            giver.compact_tips(0).await?;
+            let active = giver.replica.tip_graph(scope).await?;
+            let seal = active.seals().last().ok_or("shared seal")?.id()?;
+            assert!(!active.checkpoints().is_empty());
+            let lister = running(&admin)?;
+            copy_tip_statements(&giver, &lister).await?;
+            let signer = lister
+                .hold_chain(lister.tip_signer(scope).await?, scope)
+                .await?;
+            let mut listings = Vec::new();
+            for index in 0..1280u64 {
+                let record =
+                    signer.endorse::<SignedCheckpointRecord>(CheckpointRecordStatement {
+                        format: CHECKPOINT_RECORD_FORMAT,
+                        scope,
+                        seal,
+                        table: lister.app_scopes()[0],
+                        checkpoint: rocky_core::commitment(
+                            "rocky.test.checkpoint",
+                            &index.to_le_bytes(),
+                        ),
+                        signer: signer.node.public_key(),
+                        rows: 3,
+                    })?;
+                listings.push(rocky_secure::TipStatement::Checkpoint(Box::new(record)));
+            }
+            drop(signer);
+            lister.replica.publish_tip_statements(&listings).await?;
+            drop(link_sessions(&lister, &giver).await?);
+            drop(lister);
+            admin.database.close().await?;
+            revoke_before_the_side_move(&owner, &giver, cut).await?;
+            giver.absorb_revocations(None).await?;
+            let graph = giver.replica.tip_graph(scope).await?;
+            assert_eq!(
+                graph.checkpoints_at(seal)?.len(),
+                active.checkpoints_at(seal)?.len()
+            );
+            let mut expected = statement_ids(&graph)?;
+            expected.sort_unstable();
+            let limit = 128 * 1024;
+            assert!(serde_json::to_vec(&statement_ids(&active)?)?.len() < limit / 8);
+            assert!(serde_json::to_vec(&expected)?.len() > limit);
+            let joiner = Joiner::start(root.path(), &hub, None, None).await?;
+            let pending = owner
+                .approved_link_over(joiner.configuration.clone())
+                .await?;
+            ENROLLMENT_LIMITS.lock().unwrap().insert(scope, limit);
+            let result = pending.confirm().await;
+            ENROLLMENT_LIMITS.lock().unwrap().remove(&scope);
+            result?.close().await?;
+            let reopened = Database::host(
+                &joiner.configuration.identity(owner.identity.clone()),
+                Install::Installed,
+                Arc::default(),
+            )
+            .await?;
+            let mut actual = statement_ids(&running(&reopened)?.replica.tip_graph(scope).await?)?;
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+            reopened.database.close().await?;
+            joiner.started.close().await;
+            drop(giver);
+            owner.hosted.database.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+async fn race_before_link(owner: &Owner, rounds: u32) -> Result<(), Failure> {
+    use rocky_credentials::{
+        Authority, BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, ChainLink, SEAL_FORMAT, SealAction,
+        SealStatement, SignedBookmarkMove, SignedSeal, Signer,
+    };
+    use rocky_secure::TipStatement;
+    let host = running(&owner.hosted)?;
+    let scope = host.domain().scope;
+    let schema = host.domain().manifest().hash();
+    let mut admins = Vec::new();
+    for seed in [11, 12] {
+        let identity = PrivateKey::from_bytes(&[seed; 32]);
+        let node = PrivateKey::from_bytes(&[seed + 2; 32]);
+        let grant = CredentialChain(vec![Authority::owner(&*owner.root).issue_trusted(
+            identity.public_key(),
+            scope,
+            now()?,
+        )?]);
+        let credentials = grant.clone().certify(&identity, &node)?;
+        let link = ChainLink::first(node.public_key());
+        admins.push((node, grant, credentials, link));
+    }
+    for key in 1..=rounds {
+        write_items(&owner.hosted.database, key..=key).await?;
+        let tip = host.replica.followed_tip().await;
+        let contents = host.replica.seal_contents(scope, tip, false).await?;
+        let mut batch = Vec::new();
+        for (node, grant, chain, link) in &mut admins {
+            let signer = Signer::node(node, chain)?;
+            let seal = SignedSeal::endorse_linked(
+                SealStatement {
+                    format: SEAL_FORMAT,
+                    scope,
+                    tip,
+                    advances: contents.advances.clone(),
+                    abandoned: contents.abandoned.clone(),
+                    action: SealAction::Continue { schema },
+                },
+                signer.clone(),
+                grant,
+                Some(*link),
+            )?;
+            *link = link.next(seal.id()?);
+            let movement = SignedBookmarkMove::endorse_linked(
+                BookmarkMoveStatement {
+                    format: BOOKMARK_MOVE_FORMAT,
+                    scope,
+                    name: "main".into(),
+                    from: Some(tip),
+                    to: seal.successor()?,
+                },
+                signer,
+                grant,
+                Some(*link),
+            )?;
+            *link = link.next(movement.id()?);
+            batch.push(TipStatement::Seal(seal));
+            batch.push(TipStatement::Bookmark(movement));
+        }
+        host.replica.receive_tip_statements(&batch).await?;
+    }
+    Ok(())
 }

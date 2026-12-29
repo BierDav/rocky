@@ -4,7 +4,7 @@ use rocky_core::RowApplication;
 use rocky_credentials::{SignedTipOpening, TipOpeningStatement};
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition() {
+async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_definition_is() {
     let lineage = Lineage::pinned(190);
     let dir = Scratch::new().await;
     let source_key = PrivateKey::from_bytes(&[191; 32]);
@@ -79,6 +79,12 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
         .unwrap();
     source.follow_bookmark(lineage.domain, "dev").await.unwrap();
     let publication = rocky_core::commitment("rocky.sdk.migration.v3", &source_tip.0);
+    let public = source
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .checked_sync_root(None)
+        .await;
     source
         .stage_schema(crate::SchemaStage {
             publication,
@@ -166,7 +172,43 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
         .admit_migration_publication(descriptor.clone())
         .await
         .unwrap();
+    source.inner.lock(crate::replica::Class::Background).await.conn.execute(
+        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        (),
+    ).await.unwrap();
+    assert!(matches!(
+        source.release_committed_schema(publication).await,
+        Err(Error::Rejected(_) | Error::Corrupt(_))
+    ));
+    assert!(source.staged_schema().await.unwrap().unwrap().1);
+    assert_eq!(
+        source
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(None)
+            .await,
+        public
+    );
+    source
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute("DROP TRIGGER damage_release", ())
+        .await
+        .unwrap();
     source.release_committed_schema(publication).await.unwrap();
+    assert_ne!(
+        source
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .checked_sync_root(None)
+            .await,
+        public
+    );
+    assert!(source.staged_schema().await.unwrap().is_none());
     let frames = identity_insert(
         &session(&source).await,
         "INSERT INTO items(key,title,note) VALUES('held','source3','exact source note')",
@@ -247,19 +289,11 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
             .is_none()
     );
     let before = super::super::compaction::audit::snapshot(&target).await;
-    let error = target
-        .receive_held_frames(frames.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("held source schema is not installed"),
-        "{error}"
-    );
+    target.receive_held_frames(frames.clone()).await.unwrap();
     assert_eq!(
         super::super::compaction::audit::snapshot(&target).await,
-        before
+        before,
+        "a write of an unknown version leaves no trace"
     );
     target.follow_bookmark(lineage.domain, "dev").await.unwrap();
     assert!(
@@ -293,6 +327,18 @@ async fn a_missing_held_source_catalog_refuses_then_retries_its_exact_definition
         )
         .await
         .unwrap();
+    target
+        .follow_bookmark(lineage.domain, "main")
+        .await
+        .unwrap();
+    let without_descriptor = super::super::compaction::audit::snapshot(&target).await;
+    target.receive_held_frames(frames.clone()).await.unwrap();
+    assert_eq!(
+        super::super::compaction::audit::snapshot(&target).await,
+        without_descriptor,
+        "a write behind an unknown migration leaves no trace"
+    );
+    target.follow_bookmark(lineage.domain, "dev").await.unwrap();
     target
         .admit_migration_publication(descriptor)
         .await

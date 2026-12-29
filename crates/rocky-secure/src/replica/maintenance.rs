@@ -61,7 +61,7 @@ impl<A: RowApplication> Inner<A> {
                 let found = collect_rows(
                     self.conn
                         .query(
-                            "SELECT scope FROM secure_pulled WHERE scope>? ORDER BY scope LIMIT ?",
+                            "SELECT slot,scope FROM secure_pulled WHERE slot>? ORDER BY slot LIMIT ?",
                             [pass.pulled, CLEANUP_ROWS as i64],
                         )
                         .await?,
@@ -71,14 +71,14 @@ impl<A: RowApplication> Inner<A> {
                     pass.phase = Phase::Payload;
                     return Ok(true);
                 };
-                let [SqlValue::Integer(id)] = record.as_slice() else {
+                let [SqlValue::Integer(slot), SqlValue::Integer(id)] = record.as_slice() else {
                     return Err(Error::Corrupt("pulled cleanup scope".into()));
                 };
                 self.cleanup_unit();
-                pass.pulled = *id;
-                if self.stale_pulled(*id).await? {
+                pass.pulled = *slot;
+                if self.stale_pulled(*slot, *id).await? {
                     self.conn
-                        .execute("DELETE FROM secure_pulled WHERE scope=?", [*id])
+                        .execute("DELETE FROM secure_pulled WHERE slot=?", [*slot])
                         .await?;
                 }
             }
@@ -87,14 +87,14 @@ impl<A: RowApplication> Inner<A> {
                 if let Some(id) = pass.deleting {
                     let replaced_by_completed_pull = !collect_rows(
                         self.conn
-                            .query("SELECT 1 FROM secure_pulled WHERE scope=?", [id])
+                            .query("SELECT 1 FROM secure_pulled WHERE slot=?", [id])
                             .await?,
                     )
                     .await?
                     .is_empty();
                     if !replaced_by_completed_pull {
                         let records = collect_rows(self.conn.query(
-                            format!("SELECT {key} FROM {table} WHERE scope=? ORDER BY {key} LIMIT ?"),
+                            format!("SELECT {key} FROM {table} WHERE slot=? ORDER BY {key} LIMIT ?"),
                             [id, CLEANUP_ROWS as i64],
                         ).await?).await?;
                         if let Some(record) = records.first() {
@@ -104,7 +104,7 @@ impl<A: RowApplication> Inner<A> {
                             self.cleanup_unit();
                             self.conn
                                 .execute(
-                                    format!("DELETE FROM {table} WHERE scope=? AND {key}=?"),
+                                    format!("DELETE FROM {table} WHERE slot=? AND {key}=?"),
                                     bindings(vec![
                                         SqlValue::Integer(id),
                                         SqlValue::Blob(value.clone()),
@@ -121,9 +121,7 @@ impl<A: RowApplication> Inner<A> {
                 let found = collect_rows(
                     self.conn
                         .query(
-                            format!(
-                                "SELECT scope FROM {table} WHERE scope>? ORDER BY scope LIMIT ?"
-                            ),
+                            format!("SELECT slot FROM {table} WHERE slot>? ORDER BY slot LIMIT ?"),
                             [pass.scope, CLEANUP_ROWS as i64],
                         )
                         .await?,
@@ -136,7 +134,7 @@ impl<A: RowApplication> Inner<A> {
                     self.cleanup_unit();
                     let header = collect_rows(
                         self.conn
-                            .query("SELECT 1 FROM secure_pulled WHERE scope=?", [*id])
+                            .query("SELECT 1 FROM secure_pulled WHERE slot=?", [*id])
                             .await?,
                     )
                     .await?;

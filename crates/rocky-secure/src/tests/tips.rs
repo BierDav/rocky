@@ -1,6 +1,9 @@
 use super::*;
 mod frontiers;
+#[cfg(not(target_family = "wasm"))]
+mod left_line;
 mod line_authors;
+mod missing_cut;
 mod refresh;
 use crate::storage::rows;
 use rocky_core::TipId;
@@ -61,7 +64,8 @@ async fn following_a_branch_replays_initially_held_history_in_causal_order() {
     );
     assert_eq!(
         scalar(&target, "SELECT max(sequence) FROM secure_logs").await,
-        0
+        2,
+        "ordinary intake advances the log through both inherited operations"
     );
     assert_eq!(target.frontier(f.public).await.unwrap().logs[0].applied, 3);
     target
@@ -632,7 +636,7 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
     b.follow_bookmark(f.public.domain, "main").await.unwrap();
     let common = insert(&f, &a, 1, "Common").await;
     b.receive(common.clone()).await.unwrap();
-    let statement = seal(&f, &a).await.statement;
+    let statement = seal(&f, &a).await.into_statement();
     let mut variants = Vec::new();
     for replica in [&a, &b] {
         let issuer = PrivateKey::new();
@@ -693,6 +697,31 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
     } else {
         a_write.clone()
     };
+    HistoryCost::take();
+    let required = a.required_schemas().await.unwrap();
+    let cost = HistoryCost::take();
+    let losing_tip = loser.operation().unwrap().header.extensions.tip;
+    assert!(!required.iter().any(|(tip, _)| *tip == losing_tip));
+    assert!(required.iter().any(|(tip, _)| *tip == expected));
+    println!(
+        "history-r1 losing headers={} probes={} off_path={}",
+        cost.schema_headers, cost.path_probes, cost.off_path
+    );
+    assert_eq!(cost.off_path, 1);
+    assert_eq!(cost.path_probes, cost.schema_headers);
+    HistoryCost::take();
+    let cut = a
+        .seal_contents(f.public.domain, expected, false)
+        .await
+        .unwrap();
+    let cost = HistoryCost::take();
+    println!(
+        "history-r2 losing headers={} hops={}",
+        cost.cut_headers, cost.cut_hops
+    );
+    assert_eq!(cut.advances.len(), 2);
+    assert_eq!(cost.cut_headers, 3);
+    assert_eq!(cost.cut_hops, 1);
     let third = open(&f, &dir.path().join("third.db"), &PrivateKey::new()).await;
     third.receive(common).await.unwrap();
     third
@@ -704,10 +733,8 @@ async fn concurrent_issuer_seals_choose_the_lower_continuation_and_carry_the_los
         .await
         .unwrap();
     let losing_tip = loser.operation().unwrap().header.extensions.tip;
-    assert!(
-        third.receive_held_frames(vec![loser]).await.is_err(),
-        "a losing continuation's write is a late write, not a held transfer"
-    );
+    third.receive_held_frames(vec![loser]).await.unwrap();
+    assert_eq!(third.snapshot(f.public).await.unwrap().rows.len(), 1);
     for write in [a_write, b_write] {
         third.receive(write).await.unwrap();
     }
@@ -1167,7 +1194,7 @@ async fn backward_bookmark_close_and_move_roll_back_together_then_hold_abandoned
     peer.follow_bookmark(f.public.domain, "main").await.unwrap();
     peer.receive(abandoned.clone()).await.unwrap();
     let old = replica.followed_tip().await;
-    let mut close = seal(&f, &replica).await.statement;
+    let mut close = seal(&f, &replica).await.into_statement();
     close.action = SealAction::Close;
     let records = vec![
         TipStatement::Seal(SignedSeal::sign(close, &f.publisher).unwrap()),
@@ -1251,7 +1278,7 @@ async fn offline_across_close_is_held_and_relayed_unchanged_by_every_holder() {
             .unwrap();
     }
     let offline = insert(&f, &b, 2, "Offline held").await;
-    let mut close = seal(&f, &a).await.statement;
+    let mut close = seal(&f, &a).await.into_statement();
     close.action = SealAction::Close;
     let close = SignedSeal::sign(close, &f.publisher).unwrap();
     let (next, mut records) = branch(&f, &close);
@@ -1316,7 +1343,7 @@ async fn a_held_difference_beyond_one_session_budget_advances_every_session_unti
     for row in 1..=HELD {
         insert(&f, &b, row, &format!("Offline {row}")).await;
     }
-    let mut statement = seal(&f, &a).await.statement;
+    let mut statement = seal(&f, &a).await.into_statement();
     statement.action = SealAction::Close;
     let closed = SignedSeal::sign(statement, &f.publisher).unwrap();
     let (_, mut records) = branch(&f, &closed);
@@ -1391,7 +1418,7 @@ async fn native_sessions_exchange_original_held_frames_across_followed_tips() {
         .await
         .unwrap();
     let original = insert(&f, &b, 1, "Offline").await;
-    let mut statement = seal(&f, &a).await.statement;
+    let mut statement = seal(&f, &a).await.into_statement();
     statement.action = SealAction::Close;
     let closed = SignedSeal::sign(statement, &f.publisher).unwrap();
     let (_, mut records) = branch(&f, &closed);
@@ -1533,7 +1560,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
         };
         TipStatement::Bookmark(
             SignedBookmarkMove::endorse(
-                unsigned.statement,
+                unsigned.into_statement(),
                 rocky_credentials::testing::lane_for(key, chain),
                 chain,
             )
@@ -1541,7 +1568,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
         )
     };
 
-    let statement = seal(&f, &a).await.statement;
+    let statement = seal(&f, &a).await.into_statement();
     let mut variants = Vec::new();
     for (replica, (key, chain)) in [&a, &b].into_iter().zip(&issuers) {
         let signed = SignedSeal::endorse(
@@ -1598,7 +1625,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
 
     let (key, chain) = &issuers[1 - winner];
     let forward = SignedSeal::endorse(
-        seal(&f, &b).await.statement,
+        seal(&f, &b).await.into_statement(),
         rocky_credentials::testing::lane_for(key, chain),
         chain,
     )
@@ -1612,7 +1639,7 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
         .await
         .unwrap();
     let forward_write = insert(&f, &b, 3, "Forward").await;
-    let mut close = seal(&f, &a).await.statement;
+    let mut close = seal(&f, &a).await.into_statement();
     close.action = SealAction::Close;
     let close = SignedSeal::sign(close, &f.publisher).unwrap();
     let (back, mut owner_closes_and_moves_main_back_on_a) = branch(&f, earlier);
@@ -1670,16 +1697,77 @@ async fn the_owners_backward_move_beats_an_issuers_forward_move_and_revocation_r
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
+async fn a_held_cut_reports_inactive_statements_across_exchange_and_restart() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
-    let a = open(&f, &dir.path().join("a.db"), &PrivateKey::new()).await;
+    let a_key = PrivateKey::new();
+    let a = open(&f, &dir.path().join("a.db"), &a_key).await;
     let b_key = PrivateKey::new();
     let b = open(&f, &dir.path().join("b.db"), &b_key).await;
     for replica in [&a, &b] {
         main(&f, replica).await;
     }
     let genesis = a.followed_tip().await;
+    let Cut {
+        trusted,
+        kept,
+        late,
+        revoked,
+        ..
+    } = cut_after_one_move(&f, genesis);
+    a.receive_tip_statements(&[TipStatement::Bookmark(kept.clone())])
+        .await
+        .unwrap();
+    b.receive_tip_statements(&[
+        TipStatement::Bookmark(kept.clone()),
+        TipStatement::Bookmark(late.clone()),
+    ])
+    .await
+    .unwrap();
+    for replica in [&a, &b] {
+        replica.learn_revocations(&revoked).await.unwrap();
+    }
+    a.receive_tip_statements(&[TipStatement::Bookmark(late.clone())])
+        .await
+        .unwrap();
+    for replica in [&a, &b] {
+        let graph = replica.tip_graph(f.public.domain).await.unwrap();
+        assert!(graph.moves().contains(&late));
+        assert_eq!(graph.bookmark("late").unwrap(), None);
+        assert_eq!(graph.past_cut.len(), 1);
+    }
+    let (near, far) = super::revocations::hello((&a_key, &a), (&b_key, &b), &f).await;
+    near.unwrap();
+    far.unwrap();
+    for replica in [&a, &b] {
+        let graph = replica.tip_graph(f.public.domain).await.unwrap();
+        assert_eq!(graph.bookmark("kept").unwrap(), Some(genesis));
+        assert!(graph.moves().contains(&late));
+        assert_eq!(graph.past_cut.len(), 1);
+        let past = graph.past_cut.first().unwrap();
+        assert_eq!(past.identity, trusted.public_key());
+        assert_eq!(past.link.lane, trusted.public_key());
+        assert_eq!(past.id, late.id().unwrap());
+        let held = replica.tip_statements(None, 32).await.unwrap();
+        assert!(held.contains(&TipStatement::Bookmark(late.clone())));
+    }
+    drop(b);
+    let b = open(&f, &dir.path().join("b.db"), &b_key).await;
+    let graph = b.tip_graph(f.public.domain).await.unwrap();
+    assert!(graph.moves().contains(&late));
+    assert_eq!(graph.bookmark("late").unwrap(), None);
+    assert_eq!(graph.past_cut.len(), 1);
+}
+
+struct Cut {
+    trusted: PrivateKey,
+    chain: CredentialChain,
+    kept: SignedBookmarkMove,
+    late: SignedBookmarkMove,
+    revoked: RevocationSet,
+}
+
+fn trusted_lane(f: &Fixture) -> (PrivateKey, CredentialChain) {
     let trusted = PrivateKey::new();
     let chain = CredentialChain(vec![
         Authority::owner_in(
@@ -1693,13 +1781,18 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
         .issue_trusted(trusted.public_key(), f.public.domain, now().unwrap())
         .unwrap(),
     ]);
+    (trusted, chain)
+}
+
+fn cut_after_one_move(f: &Fixture, genesis: TipId) -> Cut {
+    let (trusted, chain) = trusted_lane(f);
     let node_chain = chain.clone().certify(&trusted, &trusted).unwrap();
     let linked = |name: &str, link| {
-        let TipStatement::Bookmark(unsigned) = bookmark(&f, name, None, Some(genesis)) else {
+        let TipStatement::Bookmark(unsigned) = bookmark(f, name, None, Some(genesis)) else {
             unreachable!()
         };
         SignedBookmarkMove::endorse_linked(
-            unsigned.statement,
+            unsigned.into_statement(),
             rocky_credentials::Signer::node(&trusted, &node_chain).unwrap(),
             &chain,
             Some(link),
@@ -1709,15 +1802,83 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
     let first = rocky_credentials::ChainLink::first(trusted.public_key());
     let kept = linked("kept", first);
     let late = linked("late", first.next(kept.id().unwrap()));
-    a.receive_tip_statements(&[TipStatement::Bookmark(kept.clone())])
+    let revoked = cut_at(f, &trusted, 0, kept.id().unwrap());
+    Cut {
+        trusted,
+        chain,
+        kept,
+        late,
+        revoked,
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_kept_for_a_bookmark_travels_as_inactive_evidence() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&f, &dir.path().join("a.db"), &alice).await;
+    let b = open(&f, &dir.path().join("b.db"), &bob).await;
+    let genesis = a.followed_tip().await;
+    let Cut {
+        trusted,
+        chain,
+        kept,
+        revoked,
+        ..
+    } = cut_after_one_move(&f, genesis);
+    let node_chain = chain.clone().certify(&trusted, &trusted).unwrap();
+    let late = SignedSeal::endorse_linked(
+        seal(&f, &a).await.into_statement(),
+        rocky_credentials::Signer::node(&trusted, &node_chain).unwrap(),
+        &chain,
+        Some(kept.link.unwrap().next(kept.id().unwrap())),
+    )
+    .unwrap();
+    let dependent = bookmark(&f, "pinned", None, late.successor().unwrap());
+    let past = TipStatement::Seal(late);
+    for replica in [&a, &b] {
+        main(&f, replica).await;
+        replica
+            .receive_tip_statements(&[TipStatement::Bookmark(kept.clone())])
+            .await
+            .unwrap();
+    }
+    a.receive_tip_statements(&[past.clone(), dependent.clone()])
         .await
         .unwrap();
-    b.receive_tip_statements(&[
-        TipStatement::Bookmark(kept.clone()),
-        TipStatement::Bookmark(late.clone()),
-    ])
-    .await
-    .unwrap();
+    for replica in [&a, &b] {
+        replica.learn_revocations(&revoked).await.unwrap();
+    }
+    let retained = a.tip_statements(None, 32).await.unwrap();
+    assert!(retained.contains(&past) && retained.contains(&dependent));
+    let current = bookmark(&f, "current", None, Some(genesis));
+    a.receive_tip_statements(std::slice::from_ref(&current))
+        .await
+        .unwrap();
+    for expected in [3, 0] {
+        let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+        assert_eq!(left.unwrap().statements_sent, expected);
+        assert_eq!(right.unwrap().statements_sent, 0);
+        let received = b.tip_statements(None, 32).await.unwrap();
+        assert!(received.contains(&current));
+        assert!(received.contains(&past) && received.contains(&dependent));
+        assert!(
+            b.tip_graph(f.public.domain)
+                .await
+                .unwrap()
+                .revoked()
+                .contains(&past.id().unwrap())
+        );
+    }
+}
+
+fn cut_at(
+    f: &Fixture,
+    trusted: &PrivateKey,
+    sequence: u64,
+    id: rocky_core::Commitment,
+) -> RevocationSet {
     let statement = rocky_credentials::Revocation {
         app: f.public.domain.app,
         issuer: f.publisher.public_key(),
@@ -1728,14 +1889,11 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
         cut: vec![rocky_credentials::Cut {
             identity: trusted.public_key(),
             lane: trusted.public_key(),
-            statements: vec![rocky_credentials::Head {
-                sequence: 0,
-                id: kept.id().unwrap(),
-            }],
+            statements: vec![rocky_credentials::Head { sequence, id }],
         }],
         mode: rocky_credentials::RevocationMode::Lost,
     };
-    let revoked = RevocationSet::try_from(vec![
+    RevocationSet::try_from(vec![
         SignedRevocation::sign_in(
             statement,
             &f.publisher,
@@ -1747,33 +1905,320 @@ async fn a_held_cut_refuses_and_prunes_what_follows_its_head() {
         )
         .unwrap(),
     ])
-    .unwrap();
-    for replica in [&a, &b] {
-        replica.learn_revocations(&revoked).await.unwrap();
-    }
-    a.receive_tip_statements(&[TipStatement::Bookmark(late.clone())])
-        .await
-        .unwrap();
-    for replica in [&a, &b] {
-        let graph = replica.tip_graph(f.public.domain).await.unwrap();
-        assert_eq!(graph.bookmark("kept").unwrap(), Some(genesis));
-        assert!(!graph.moves().contains(&late));
-        assert!(graph.past_cut.is_empty());
+    .unwrap()
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_history_matches_a_full_load_after_random_branch_openings() {
+    use crate::replica::tips::{STORED_DECODES, VERIFICATIONS};
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let path = dir.path().join("open.db");
+    let key = PrivateKey::new();
+    let scope = f.public.domain;
+    let mut replica = open(&f, &path, &key).await;
+    main(&f, &replica).await;
+    let mut seed = 41_u32;
+    for _ in 0..8 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let records = advance(&f, &replica).await;
+        let TipStatement::Seal(seal) = &records[0] else {
+            panic!()
+        };
+        if seed & 0x8000 != 0 {
+            replica
+                .receive_tip_statements(&branch(&f, seal).1)
+                .await
+                .unwrap();
+        }
+        let stored = replica.tip_statements(None, 32).await.unwrap();
+        let mut twin = rocky_credentials::TipGraph::new(scope, f.app().definition().hash());
+        for statement in &stored {
+            statement.append(&mut twin);
+        }
+        for statement in &stored {
+            match statement {
+                TipStatement::Seal(s) => s.verify_historic(f.publisher.public_key(), &twin),
+                TipStatement::Opening(s) => s.verify_historic(f.publisher.public_key(), &twin),
+                TipStatement::Bookmark(s) => s.verify_historic(f.publisher.public_key(), &twin),
+                TipStatement::Checkpoint(s) => s.verify_historic(f.publisher.public_key(), &twin),
+            }
+            .unwrap();
+        }
+        twin.exclude_revoked(&f.policy).unwrap();
+        replica.close().await;
+        STORED_DECODES.set(0);
+        VERIFICATIONS.set(0);
+        replica = open(&f, &path, &key).await;
+        let counts = (STORED_DECODES.get(), VERIFICATIONS.get());
+        assert_eq!(replica.tip_graph(scope).await.unwrap(), twin);
         assert_eq!(
-            replica.past_cut_records(f.public.domain).await.unwrap(),
-            [(trusted.public_key(), trusted.public_key(), 1)]
+            Some(replica.followed_tip().await),
+            twin.bookmark("main").unwrap()
         );
-        let held = replica.tip_statements(None, 32).await.unwrap();
-        assert!(!held.contains(&TipStatement::Bookmark(late.clone())));
+        assert_eq!(counts, (stored.len(), stored.len()));
     }
-    drop(b);
-    let b = open(&f, &dir.path().join("b.db"), &b_key).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_history_refuses_damage_before_and_between_reads() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    for at in 0..4 {
+        let path = dir.path().join(format!("damaged-{at}.db"));
+        let replica = open(&f, &path, &key).await;
+        main(&f, &replica).await;
+        let genesis = replica.followed_tip().await;
+        advance(&f, &replica).await;
+        replica.close().await;
+        let file = ReplicaFile::check(&path).await.unwrap();
+        let damage = "UPDATE secure_tip_statements SET statement=zeroblob(length(statement))";
+        let result = async {
+            for (index, from) in [None, Some(genesis)].into_iter().enumerate() {
+                if index == at {
+                    crate::sqlite::Connection::open(&path).unwrap().execute(damage, ()).await.unwrap();
+                }
+                file.installed_tip_schema(f.public.domain, f.publisher.public_key(), from).await?;
+            }
+            if at >= 2 {
+                let sql = if at == 2 {
+                    damage.to_owned()
+                } else {
+                    format!("CREATE TRIGGER damage AFTER UPDATE OF identity ON secure_metadata BEGIN {damage}; END")
+                };
+                crate::sqlite::Connection::open(&path).unwrap().execute(sql, ()).await.unwrap();
+            }
+            EncryptedReplica::open_checked(file, f.app(), f.config(&key, f.full(), &[f.public]), None).await
+        }.await;
+        assert!(
+            matches!(result, Err(Error::Rejected(_) | Error::Corrupt(_))),
+            "read {at}"
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_publication_matches_rebuilding_after_an_intervening_commit() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let replica = open(&f, &dir.path().join("candidate.db"), &PrivateKey::new()).await;
+    main(&f, &replica).await;
+    let scope = f.public.domain;
+    let mut random = 111_u32;
+    let mut copies = Vec::new();
+    for step in 0..16 {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        let signed = seal(&f, &replica).await;
+        let from = signed.statement.tip;
+        let next = signed.successor().unwrap();
+        let mut batch = vec![
+            TipStatement::Seal(signed.clone()),
+            bookmark(&f, "main", Some(from), next),
+        ];
+        if random & 0x800 != 0 {
+            batch.extend(branch(&f, &signed).1);
+        }
+        let fresh = batch.len();
+        if random & 0x200 != 0 {
+            batch.push(batch[0].clone());
+            batch.push(bookmark(
+                &f,
+                "main",
+                None,
+                Some(replica.tip_graph(scope).await.unwrap().genesis()),
+            ));
+        }
+        let mut old_preview = replica.tip_graph(scope).await.unwrap();
+        for statement in &batch {
+            statement.append(&mut old_preview);
+        }
+        measure_history();
+        let preview = replica.preview_tip_statements(&batch).await.unwrap();
+        assert_eq!(preview.graph(scope).unwrap(), &old_preview);
+        let changed = random & 0x400 != 0;
+        let before = take_history_work().graph_copies;
+        if changed {
+            let competing = bookmark(&f, &format!("other-{step}"), None, Some(from));
+            replica.receive_tip_statements(&[competing]).await.unwrap();
+        }
+        let mut twin = replica.tip_graph(scope).await.unwrap();
+        for statement in &batch[..fresh] {
+            statement.append(&mut twin);
+        }
+        twin.exclude_revoked(&f.policy).unwrap();
+        measure_history();
+        assert_eq!(replica.publish_tip_candidate(preview).await.unwrap(), fresh);
+        copies.push((
+            before + take_history_work().graph_copies,
+            1 + usize::from(changed),
+        ));
+        assert_eq!(replica.tip_graph(scope).await.unwrap(), twin);
+        assert_eq!(
+            Some(replica.followed_tip().await),
+            twin.bookmark("main").unwrap()
+        );
+        assert_eq!(replica.publish_tip_statements(&batch).await.unwrap(), 0);
+    }
     assert!(
-        !b.tip_graph(f.public.domain)
-            .await
-            .unwrap()
-            .moves()
-            .contains(&late),
-        "a deleted statement stays out after reopening"
+        copies.iter().all(|(copies, expected)| copies == expected),
+        "{copies:?}"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let scope = f.public.domain;
+    for change in ["insert", "remove", "replace"] {
+        let path = dir.path().join(format!("changed-{change}.db"));
+        let replica = open(&f, &path, &key).await;
+        let genesis = replica.followed_tip().await;
+        let mut moves =
+            ["first", "other", "start"].map(|name| (name, bookmark(&f, name, None, Some(genesis))));
+        moves.sort_by_key(|(_, movement)| movement.id().unwrap());
+        let [
+            (main_name, main_move),
+            (first_name, first),
+            (other_name, other),
+        ] = moves;
+        replica
+            .publish_tip_statements(&[main_move, first.clone()])
+            .await
+            .unwrap();
+        replica.follow_bookmark(scope, main_name).await.unwrap();
+        replica.close().await;
+        let file = ReplicaFile::check(&path).await.unwrap();
+        let inspect = async || {
+            file.installed_tip_schema(scope, f.publisher.public_key(), None)
+                .await
+        };
+        inspect().await.unwrap().unwrap();
+        let writer = crate::sqlite::Connection::open(&path).unwrap();
+        let digest = first.id().unwrap().to_vec();
+        writer
+            .execute(
+                "UPDATE secure_tip_statements SET statement=zeroblob(300000) WHERE digest=?",
+                [digest.clone()],
+            )
+            .await
+            .unwrap();
+        HistoryCost::take();
+        assert!(inspect().await.is_err());
+        assert!(HistoryCost::take().peak_raw < 300000);
+        writer
+            .execute(
+                "UPDATE secure_tip_statements SET statement=? WHERE digest=?",
+                [encode(&first).unwrap(), digest.clone()],
+            )
+            .await
+            .unwrap();
+        inspect().await.unwrap().unwrap();
+        match change {
+            "insert" => writer
+                .execute(
+                    "INSERT INTO secure_tip_statements(digest,statement) VALUES(?,?)",
+                    [other.id().unwrap().to_vec(), encode(&other).unwrap()],
+                )
+                .await
+                .unwrap(),
+            "remove" => writer
+                .execute("DELETE FROM secure_tip_statements WHERE digest=?", [digest])
+                .await
+                .unwrap(),
+            _ => writer
+                .execute(
+                    "UPDATE secure_tip_statements SET statement=? WHERE digest=?",
+                    [encode(&other).unwrap(), digest],
+                )
+                .await
+                .unwrap(),
+        };
+        drop(writer);
+        let opened = EncryptedReplica::open_checked(
+            file,
+            f.app(),
+            f.config(&key, f.full(), &[f.public]),
+            None,
+        )
+        .await;
+        if change == "replace" {
+            assert!(matches!(opened, Err(Error::Corrupt(_))));
+        } else {
+            let opened = opened.unwrap();
+            let graph = opened.tip_graph(scope).await.unwrap();
+            for name in [first_name, other_name] {
+                assert_eq!(
+                    graph.bookmark(name).unwrap(),
+                    (change == "insert").then_some(genesis)
+                );
+            }
+            opened.close().await;
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_observation_and_cut_share_walks_for_returning_and_covered_writes() {
+    let mut measurements = Vec::new();
+    for rotated in [false, true] {
+        for depth in [8, 16] {
+            let f = Fixture::new();
+            let dir = Scratch::new().await;
+            let admin = open(&f, &dir.path().join("admin.db"), &PrivateKey::new()).await;
+            let offline = open(&f, &dir.path().join("offline.db"), &PrivateKey::new()).await;
+            let scope = f.public.domain;
+            main(&f, &admin).await;
+            main(&f, &offline).await;
+            let mut late = Vec::new();
+            for row in 1..=depth {
+                if rotated {
+                    insert(&f, &admin, row, "Covered").await;
+                } else {
+                    late.push(insert(&f, &offline, row, "Returning").await);
+                }
+                advance(&f, &admin).await;
+            }
+            if rotated {
+                admin
+                    .install_key_epoch(KeyMaterial::new(f.public, 2, [51; 32]))
+                    .await
+                    .unwrap();
+                assert!(admin.earlier_epoch_due().await);
+            }
+            for frame in late {
+                admin.receive(frame).await.unwrap();
+            }
+            let target = admin.followed_tip().await;
+            HistoryCost::take();
+            if rotated {
+                assert_eq!(
+                    admin.earlier_epoch_writes(scope).await.unwrap(),
+                    crate::EarlierEpochWrites::Covered
+                );
+            }
+            let seen = admin.tip_observation(scope).await.unwrap();
+            let before = HistoryCost::take();
+            let cut = admin.seal_contents(scope, target, false).await.unwrap();
+            let after = HistoryCost::take();
+            let hops = before.frame_hops + after.frame_hops;
+            println!(
+                "history-r9 rotated={rotated} depth={depth} observation={} cut={} total={hops}",
+                before.frame_hops, after.frame_hops
+            );
+            assert_eq!(
+                seen.operations_since_seal,
+                if rotated { 0 } else { u64::from(depth) }
+            );
+            assert_eq!(cut.advances.is_empty(), rotated);
+            assert_eq!(after.cut_headers, usize::from(depth));
+            measurements.push((depth, hops));
+        }
+    }
+    for (depth, hops) in measurements {
+        assert_eq!(hops, 2 * usize::from(depth));
+    }
 }

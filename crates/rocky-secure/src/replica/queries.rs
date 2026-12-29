@@ -5,12 +5,44 @@ use crate::{
     sql::{SqlError, Unavailable},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Touched {
     tables: BTreeSet<String>,
     causes: BTreeSet<Cause>,
     outcomes: crate::observe::Outcomes,
 }
+pub(super) struct Savepoint {
+    name: &'static str,
+    touched: Touched,
+}
+
+impl<A> Inner<A> {
+    pub(super) async fn savepoint(&self, name: &'static str) -> Result<Savepoint, Error> {
+        let touched = self
+            .workspace
+            .queries
+            .touched
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .clone();
+        self.conn.execute(format!("SAVEPOINT {name}"), ()).await?;
+        Ok(Savepoint { name, touched })
+    }
+
+    pub(super) async fn rollback_to(&self, point: &Savepoint) -> Result<(), Error> {
+        self.conn
+            .execute(format!("ROLLBACK TO {}", point.name), ())
+            .await?;
+        self.workspace
+            .queries
+            .touched
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .clone_from(&point.touched);
+        Ok(())
+    }
+}
+
 pub(crate) type Observable = Arc<std::sync::Mutex<Option<Arc<TableEvents>>>>;
 pub(crate) struct Queries {
     pub(super) cursors: Arc<CursorHost>,
@@ -191,7 +223,10 @@ impl<A: RowApplication> Inner<A> {
     pub(crate) fn move_authority_on_commit(&mut self) {
         self.authority_moves_on_commit = true;
     }
-    pub(crate) fn move_authority_if_committed(&mut self, committed: bool) {
+    pub(crate) fn signal_commit(&mut self, committed: bool) {
+        if std::mem::take(&mut self.public_tips_on_commit) && committed {
+            self.tip_inserts.send_replace(());
+        }
         if std::mem::take(&mut self.authority_moves_on_commit) && committed {
             self.bump_authority();
         }

@@ -450,7 +450,7 @@ fn lower_rival(lineage: &Lineage, seal: &SignedSeal) -> Option<SignedSeal> {
         })
         .find(|rival| rival.id().unwrap() < seal.id().unwrap())
 }
-async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
+async fn unpublished_seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
     let tip = replica.followed_tip().await;
     let advances = replica
         .seal_contents(lineage.domain, tip, false)
@@ -470,11 +470,19 @@ async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedS
     {
         return None;
     }
+    Some(seal)
+}
+async fn seal_with_rival(lineage: &Lineage, replica: &Replica) -> Option<SignedSeal> {
+    let seal = unpublished_seal_with_rival(lineage, replica).await?;
     Some(publish_seal(lineage, replica, seal).await)
 }
 async fn rivalled_seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
+    let seal = churn_until_a_seal_has_a_rival(lineage, replica).await;
+    publish_seal(lineage, replica, seal).await
+}
+async fn churn_until_a_seal_has_a_rival(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     for attempt in 0.. {
-        if let Some(seal) = seal_with_rival(lineage, replica).await {
+        if let Some(seal) = unpublished_seal_with_rival(lineage, replica).await {
             return seal;
         }
         churn(replica, 1, &format!("rival{attempt}-")).await;
@@ -564,6 +572,7 @@ async fn a_seal_left_uncompacted_that_loses_is_rebuilt_and_a_compacted_one_reboo
             scope,
             listed: Vec::new(),
             replay: crate::FrameReplay::Local,
+            alignment: None,
         }],
         "with no checkpoint listed at the winner, a device holding every frame replays them"
     );
@@ -605,6 +614,27 @@ pub(super) async fn import_checkpoint_report(
     scope: ResourceScope,
 ) -> crate::RebootstrapReport {
     let credentials = lineage.credentials(3, key);
+    import_checkpoint_with(credentials, source, target, key, scope).await
+}
+pub(super) async fn import_checkpoint_with(
+    credentials: rocky_credentials::CredentialChain,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) -> crate::RebootstrapReport {
+    let checkpoint = stage_checkpoint_with(credentials, source, target, key, scope).await;
+    let report = target.finish_rebootstrap(scope).await.unwrap();
+    assert_eq!(report.checkpoint, checkpoint);
+    report
+}
+async fn stage_checkpoint_with(
+    credentials: rocky_credentials::CredentialChain,
+    source: &Replica,
+    target: &Replica,
+    key: &PrivateKey,
+    scope: ResourceScope,
+) -> Commitment {
     source
         .admit_peer(key.public_key(), &credentials, target.followed_tip().await)
         .await
@@ -635,9 +665,7 @@ pub(super) async fn import_checkpoint_report(
             break;
         }
     }
-    let report = target.finish_rebootstrap(scope).await.unwrap();
-    assert_eq!(report.checkpoint, checkpoint);
-    report
+    checkpoint
 }
 pub(super) async fn last_operation(replica: &Replica, scope: ResourceScope) -> Hash {
     let inner = replica.inner.lock(crate::replica::Class::Background).await;
@@ -1135,6 +1163,7 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
     let sealed_applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
     let replayed = "SELECT count(*) FROM secure_replayed";
     let mut plateau = None;
+    let mut placed = std::collections::BTreeMap::new();
     for round in 1..=6 {
         churn(&a, 6, &format!("round{round}-")).await;
         insert(&a, &format!("live{round}"), "kept").await;
@@ -1148,9 +1177,18 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
         )
         .await
         .unwrap();
+        placed.extend(a.replayed_positions().await.unwrap());
         let report = a.compact(lineage.domain, 0).await.unwrap();
         assert_eq!(report.blocked, Vec::new());
         assert!(report.pruned > 0);
+        let pruned = a.pruned_sealed_positions(lineage.domain).await.unwrap();
+        for (transaction, position) in &pruned {
+            assert_eq!(
+                position, &placed[transaction].0,
+                "a pruned write reports the place its seal gave it"
+            );
+        }
+        assert!(pruned.contains_key(&first));
         a.audit(scope).await.unwrap();
         let remaining = (
             scalar(&a, replayed).await,
@@ -1200,6 +1238,83 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
     let mut held = titles(&a).await;
     held.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
     assert_eq!(held, expected);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn rebuilding_from_a_base_preserves_the_outcome_between_pruning_and_retirement() {
+    let lineage = Lineage::pinned(131);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[132; 32]);
+    let replica = open(&lineage, &dir, "writer", &key).await;
+    follow_main(&lineage, &replica).await;
+    let scope = lineage.scope("items");
+    replica
+        .set_retention_policy(
+            scope,
+            crate::RetentionPolicy {
+                copies: 0,
+                ..crate::RetentionPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let written = identity_insert(
+        &session(&replica).await,
+        "INSERT INTO items(key,title) VALUES('first','kept')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let token = replica.transaction_of(written.handle);
+    let applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
+    seal(&lineage, &replica).await;
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.pruned, 1);
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        1
+    );
+    assert_eq!(replica.transaction_outcome(token).await.unwrap(), applied);
+    replica.mark_rederive_for_test(scope).await.unwrap();
+    replica.rederive().await.unwrap();
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed_rederive").await,
+        0
+    );
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        0,
+        "a pruned frame can return with the same hash"
+    );
+    assert_eq!(
+        scalar(
+            &replica,
+            "SELECT count(*) FROM secure_kept_outcomes WHERE deciding_seal IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(replica.transaction_outcome(token).await.unwrap(), applied);
+    assert_eq!(
+        titles(&replica).await,
+        vec![vec![text("first"), text("kept")]]
+    );
+    insert(&replica, "second", "later").await;
+    seal(&lineage, &replica).await;
+    replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        scalar(&replica, "SELECT count(*) FROM secure_replayed").await,
+        1
+    );
+    drop(replica);
+    let reopened = lineage
+        .reopen(&dir.path().join("writer.db"), &key, 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(reopened.transaction_outcome(token).await.unwrap(), applied);
+    reopened.audit(scope).await.unwrap();
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1301,6 +1416,7 @@ async fn changing_one_table_keeps_the_other_base_observer_and_session_untouched(
     assert_eq!(rows.rows, vec![vec![text("kept")]]);
 }
 
+mod abandoned_imports;
 mod anchors;
 pub(in crate::tests) mod audit;
 #[cfg(not(target_family = "wasm"))]
@@ -1314,9 +1430,11 @@ mod lost_bases;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;
 mod open_members;
+mod outdated_bases;
 mod own;
 mod own_frames;
 mod partial_reads;
+mod passive;
 pub(super) mod pruned_peers;
 mod readiness;
 mod receipts;
@@ -1332,3 +1450,175 @@ mod restoration;
 mod state_advice;
 
 mod incremental;
+
+#[tokio::test]
+async fn losing_access_after_sealing_an_unacknowledged_write_preserves_the_decision() {
+    access_loss(false).await;
+}
+
+#[tokio::test]
+async fn losing_access_before_learning_the_seal_leaves_the_drop_open() {
+    access_loss(true).await;
+}
+
+async fn access_loss(before_learning_seal: bool) {
+    let lineage = Lineage::pinned(170);
+    let dir = Scratch::new().await;
+    let [a, b] = [PrivateKey::new(), PrivateKey::new()];
+    let writer = open(&lineage, &dir, "writer", &a).await;
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    for replica in [&writer, &reader] {
+        follow_main(&lineage, replica).await;
+    }
+    let commit = identity_insert(
+        &session(&writer).await,
+        "INSERT INTO tags(key,label) VALUES('tag','t')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let txn = writer.transaction_of(commit.handle);
+    for frame in commit.frames {
+        reader.receive(frame).await.unwrap();
+    }
+    seal(&lineage, &reader).await;
+    if before_learning_seal {
+        reader.finalize_path(lineage.domain).await.unwrap();
+        writer
+            .renew_credentials(lineage.credentials_over(&a, &["items"]))
+            .await
+            .unwrap();
+        writer
+            .receive_tip_statements(&all_tip_statements(&reader).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.transaction_outcome(txn).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+        );
+        assert_eq!(
+            writer.transaction_outcome(txn).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Dropped {
+                reason: rocky_core::replay::DropReason::Admission,
+                sealed: false
+            })
+        );
+        return;
+    }
+    writer
+        .receive_tip_statements(&all_tip_statements(&reader).await)
+        .await
+        .unwrap();
+    let applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
+    for replica in [&writer, &reader] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(replica.transaction_outcome(txn).await.unwrap(), applied);
+    }
+    let mut config = lineage.config(3, &a);
+    config.credentials = lineage.credentials_over(&a, &["items"]);
+    config
+        .keys
+        .retain(|key| key.scope == lineage.scope("items"));
+    writer
+        .renew_credentials(config.credentials.clone())
+        .await
+        .unwrap();
+    assert_eq!(writer.transaction_outcome(txn).await.unwrap(), applied);
+    assert!(writer.schema_drops().await.unwrap().is_empty());
+    drop((writer, reader));
+    let writer = lineage
+        .open_with(&dir.path().join("writer.db"), config, 3, None)
+        .await
+        .unwrap();
+    let reader = open(&lineage, &dir, "reader", &b).await;
+    for replica in [&writer, &reader] {
+        assert_eq!(replica.transaction_outcome(txn).await.unwrap(), applied);
+        assert!(replica.schema_drops().await.unwrap().is_empty());
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn sealed_outcome_lookups_share_a_single_bookmark_walk() {
+    use rocky_credentials::testing::bookmark_walks_on_this_thread;
+    let lineage = Lineage::pinned(171);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[172; 32]);
+    let replica = open(&lineage, &dir, "writer", &key).await;
+    follow_main(&lineage, &replica).await;
+    let mut tokens = Vec::new();
+    for index in 0..8 {
+        let written = identity_insert(
+            &session(&replica).await,
+            "INSERT INTO items(key,title) VALUES(?,'sealed')",
+            vec![text(&index.to_string())],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        tokens.push(replica.transaction_of(written.handle));
+        seal(&lineage, &replica).await;
+        replica.finalize_path(lineage.domain).await.unwrap();
+    }
+    let before = bookmark_walks_on_this_thread();
+    for token in &tokens {
+        assert_eq!(
+            replica.transaction_outcome(*token).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true })
+        );
+    }
+    let walks = bookmark_walks_on_this_thread() - before;
+    assert!(walks <= 1, "{walks} walks for the same bookmark");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn publishing_and_finalizing_one_seal_compare_each_move_once_per_walk() {
+    use rocky_credentials::testing::{
+        bookmark_moves_on_this_thread, bookmark_walks_on_this_thread,
+    };
+    let lineage = Lineage::pinned(190);
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::from_bytes(&[191; 32])).await;
+    follow_main(&lineage, &a).await;
+    let counts = || {
+        (
+            bookmark_walks_on_this_thread(),
+            bookmark_moves_on_this_thread(),
+        )
+    };
+    let mut work = Vec::new();
+    for depth in 0..=16 {
+        insert(&a, &depth.to_string(), "row").await;
+        let before = counts();
+        let seal = seal(&lineage, &a).await;
+        let published = counts();
+        a.finalize_path(lineage.domain).await.unwrap();
+        let finalized = counts();
+        if matches!(depth, 4 | 16) {
+            assert_eq!(
+                a.compaction_status(lineage.domain).await.unwrap().finalized,
+                Some(seal.id().unwrap())
+            );
+            let moves = a.tip_graph(lineage.domain).await.unwrap().moves().len() as u64;
+            work.push((
+                moves,
+                published.0 - before.0,
+                published.1 - before.1,
+                finalized.0 - published.0,
+                finalized.1 - published.1,
+            ));
+        }
+    }
+    for &(moves, walks, compared, final_walks, final_compared) in &work {
+        eprintln!(
+            "{moves} moves, publication {walks} walks and {compared} comparisons, finalization {final_walks} walks and {final_compared} comparisons"
+        );
+        assert!(
+            walks > 0 && compared > 0 && compared <= walks * moves,
+            "{work:?}"
+        );
+        assert_eq!((final_walks, final_compared), (0, 0), "{work:?}");
+    }
+}

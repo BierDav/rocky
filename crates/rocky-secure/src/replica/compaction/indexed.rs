@@ -70,6 +70,7 @@ impl<A: RowApplication> Inner<A> {
         let blob = encode(&scope)?;
         let runs = collect_rows(self.conn.query("SELECT tip,domain_author,min(start+delta),max(end+delta) FROM secure_log_ranges WHERE scope=? AND applied=1 GROUP BY tip,domain_author", [blob.clone()]).await?).await?;
         let mut excluded = BTreeMap::new();
+        let mut paths = tips::SealPaths::sealed(seal);
         for run in runs {
             let [
                 SqlValue::Blob(tip),
@@ -81,41 +82,26 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("seal position run".into()));
             };
             let source = TipId(checkpoint::row_of(tip)?);
-            let path = Self::sealed_frame_path(graph, source, seal)?;
+            let path = paths.path::<A>(graph, source)?;
             let writer = stored_writer(author)?;
             if *start < 0 || end < start {
                 return Err(Error::Corrupt("seal position run bounds".into()));
             }
-            let admits = |sequence: i64| path.admits(writer, sequence as u64);
-            let cut = if !admits(*start)? {
-                start - 1
-            } else if admits(*end)? {
-                *end
-            } else {
-                let (mut low, mut high) = (*start, *end);
-                while low < high {
-                    let distance = high - low;
-                    let mid = low + distance / 2 + distance % 2;
-                    if admits(mid)? {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
-                low
+            let interval = (*start as u64, *end as u64);
+            let first_left_out = match path.admitted_through(writer, interval)? {
+                Some(through) if through >= interval.1 => continue,
+                Some(through) => through as i64 + 1,
+                None => *start,
             };
             let params = vec![
                 SqlValue::Blob(blob.clone()),
                 SqlValue::Blob(tip.clone()),
                 SqlValue::Blob(author.clone()),
-                SqlValue::Integer(cut),
+                SqlValue::Integer(first_left_out),
                 SqlValue::Integer(id),
                 SqlValue::Integer(bound),
             ];
-            if cut >= *end {
-                continue;
-            }
-            for row in collect_rows(self.conn.query("SELECT a.position,a.hash FROM secure_position_sources p JOIN secure_applied a ON a.hash=p.hash WHERE p.scope=?1 AND p.tip=?2 AND p.author=?3 AND p.sequence>?4 AND p.kind=0 AND a.scope=?5 AND a.position>?6", bindings(params)).await?).await? {
+            for row in collect_rows(self.conn.query("SELECT a.position,a.hash FROM secure_position_sources p JOIN secure_applied a ON a.hash=p.hash WHERE p.scope=?1 AND p.tip=?2 AND p.author=?3 AND p.sequence>=?4 AND p.kind=0 AND a.scope=?5 AND a.position>?6", bindings(params)).await?).await? {
                 let [SqlValue::Integer(position), SqlValue::Blob(hash)] = row.as_slice() else { return Err(Error::Corrupt("seal excluded position".into())) };
                 excluded.insert(*position, hash.clone());
             }

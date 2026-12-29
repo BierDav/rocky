@@ -1,6 +1,6 @@
 use crate::{
     Failure,
-    enrollment::{AUTHORITY_IDENTITY_KEY, NewKey, Renewed, Settings, now},
+    enrollment::{AUTHORITY_IDENTITY_KEY, LocalAuthority, NewKey, Renewed, Settings, now},
     secrets::Vault,
 };
 use rocky_core::TypedRows;
@@ -33,15 +33,28 @@ impl<T: Clone> DerefMut for Shared<T> {
     }
 }
 
+struct Published {
+    settings: Shared<Settings>,
+    authority: LocalAuthority,
+}
+impl Published {
+    fn new(settings: &Shared<Settings>) -> Self {
+        Self {
+            settings: settings.clone(),
+            authority: settings.local_authority(),
+        }
+    }
+}
+
 pub struct SettingsCell {
     current: tokio::sync::Mutex<Shared<Settings>>,
-    published: std::sync::RwLock<Shared<Settings>>,
+    published: std::sync::RwLock<Published>,
 }
 impl SettingsCell {
     pub fn new(settings: Settings) -> Self {
         let settings = Shared::new(settings);
         Self {
-            published: std::sync::RwLock::new(settings.clone()),
+            published: std::sync::RwLock::new(Published::new(&settings)),
             current: tokio::sync::Mutex::new(settings),
         }
     }
@@ -62,20 +75,28 @@ impl SettingsCell {
         self.published
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .settings
             .clone()
+    }
+    pub fn require_current(&self) -> Result<(), Failure> {
+        self.published
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .authority
+            .require_current()
     }
 }
 
 pub struct SettingsGuard<'a> {
     held: tokio::sync::MutexGuard<'a, Shared<Settings>>,
-    published: &'a std::sync::RwLock<Shared<Settings>>,
+    published: &'a std::sync::RwLock<Published>,
 }
 impl SettingsGuard<'_> {
     fn publish(&self) {
         *self
             .published
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = self.held.clone();
+            .unwrap_or_else(PoisonError::into_inner) = Published::new(&self.held);
     }
     async fn relist(&self, replica: &EncryptedReplica<TypedRows>) {
         replica.configure_peers(self.held.kept()).await;

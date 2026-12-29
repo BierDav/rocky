@@ -1,7 +1,7 @@
 use super::*;
 use rocky_secure::network::{ContactHandler, ContactHint, ContactRequest, ContactResponse};
 
-pub(super) async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure> {
+async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure> {
     let link = to.network.read().await;
     let uri = to
         .settings
@@ -13,7 +13,7 @@ pub(super) async fn contact(from: &Node, to: &Node) -> Result<PublicKey, Failure
     from.configure(|settings| settings.add_peer(&from.vault, &uri))
         .await
 }
-pub(super) async fn pass(node: &Node) -> Result<Value, Failure> {
+async fn pass(node: &Node) -> Result<Value, Failure> {
     let link = node.network.read().await;
     Ok(node.sync(&*link.as_ref().ok_or("link")?.transport).await?.0)
 }
@@ -21,11 +21,11 @@ async fn background(node: &Node) -> Result<Value, Failure> {
     let link = node.network.read().await;
     let transport = &*link.as_ref().ok_or("link")?.transport;
     let (report, _) = node
-        .reconciliation_pass(Some(transport), true, false)
+        .reconciliation_pass(Some(transport), PassKind::Background)
         .await?;
     Ok(serde_json::to_value(report)?)
 }
-pub(super) fn writer() -> crate::Access {
+fn writer() -> crate::Access {
     crate::Access::Full
 }
 
@@ -139,7 +139,7 @@ async fn a_removed_peer_is_not_learned_again_until_the_application_adds_it() -> 
         .await
 }
 #[tokio::test]
-async fn a_sufficient_local_peer_is_the_only_dial_and_reports_the_skipped_issuer()
+async fn a_sufficient_local_peer_leaves_one_further_dial_and_reports_the_skipped_peer()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -148,15 +148,22 @@ async fn a_sufficient_local_peer_is_the_only_dial_and_reports_the_skipped_issuer
             let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
             let b = enrolled(&root.path().join("b"), &hub, "b", Some((&a, writer()))).await?;
             let c = enrolled(&root.path().join("c"), &hub, "c", Some((&a, writer()))).await?;
+            let d = enrolled(&root.path().join("d"), &hub, "d", Some((&a, writer()))).await?;
+            contact(&b, &d).await?;
             let key = contact(&b, &c).await?;
             b.configure(|settings| {
                 settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
                 Ok(())
             })
             .await?;
-            let dials = hub.dials_to("a");
-            assert_eq!(completed_peers(&pass(&b).await?), 1);
-            assert_eq!(hub.dials_to("a"), dials);
+            let dials = ["a", "d"].map(|name| hub.dials_to(name));
+            assert_eq!(completed_peers(&pass(&b).await?), 2);
+            let dialed = ["a", "d"].map(|name| hub.dials_to(name));
+            assert_eq!(
+                usize::from(dialed[0] > dials[0]) + usize::from(dialed[1] > dials[1]),
+                1,
+                "one of the two peers the local one covers is asked"
+            );
             let peers = b.observed_peers().await;
             assert_eq!(
                 peers
@@ -166,21 +173,414 @@ async fn a_sufficient_local_peer_is_the_only_dial_and_reports_the_skipped_issuer
                     .choice,
                 crate::PeerChoice::SelectedLocal
             );
-            assert_eq!(
-                peers
-                    .iter()
-                    .find(|peer| peer.is_issuer)
-                    .ok_or("issuer")?
-                    .choice,
-                crate::PeerChoice::Covered
-            );
+            let choices = |choice| peers.iter().filter(|peer| peer.choice == choice).count();
+            assert_eq!(choices(crate::PeerChoice::SelectedProbe), 1);
+            assert_eq!(choices(crate::PeerChoice::Covered), 1);
             assert!(!b.reached()?.get(&key).ok_or("reached")?.held.is_empty());
             assert!(
                 b.vault
                     .load_bytes("discovery")?
                     .is_none_or(|bytes| !bytes.is_empty())
             );
-            for node in [&a, &b, &c] {
+            for node in [&a, &b, &c, &d] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+const KEYS: &str = "SELECT key FROM items ORDER BY key";
+#[tokio::test]
+async fn repeated_manual_syncs_reach_every_holder_of_a_row_behind_a_local_peer()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
+            let mut members = Vec::new();
+            for name in ["reader", "nearby", "holder"] {
+                let member = enrolled(
+                    &root.path().join(name),
+                    &hub,
+                    name,
+                    Some((&owner, writer())),
+                )
+                .await?;
+                members.push(member);
+            }
+            let (reader, nearby, holder) = (&members[0], &members[1], &members[2]);
+            contact(reader, holder).await?;
+            let key = contact(reader, nearby).await?;
+            reader
+                .configure(|settings| {
+                    settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
+                    Ok(())
+                })
+                .await?;
+            add(holder, 1).await?;
+            add(&owner, 2).await?;
+            for _ in 0..2 {
+                pass(reader).await?;
+            }
+            assert_eq!(
+                read_rows(reader, KEYS).await?,
+                [[SqlValue::Text("1".into())], [SqlValue::Text("2".into())]],
+                "two passes ask both peers the local one covers"
+            );
+            for node in [&owner, reader, nearby, holder] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_covered_peer_leaves_the_pass_complete_and_waits_out_its_backoff()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(change_driven::frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let [owner, reader, nearby] = beside_a_local_peer(root.path(), &hub).await?;
+            hub.set_down("reader", "owner", true);
+            let covered = node_key(&owner)?;
+            assert!(asked_while_complete(&pass(&reader).await?, covered)?);
+            let deadline = reader
+                .retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&covered)
+                .and_then(|state| state.retry.deadline())
+                .ok_or("the failed dial scheduled no pause")?;
+            assert!(
+                !asked_while_complete(&pass(&reader).await?, covered)?,
+                "a covered peer is not dialed during its backoff"
+            );
+            tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+            assert!(
+                asked_while_complete(&pass(&reader).await?, covered)?,
+                "a covered peer is dialed again once its backoff ends"
+            );
+            for node in [&owner, &reader, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        }))
+        .await
+}
+#[tokio::test]
+async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, key) =
+                listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            owner.follow_main().await?;
+            let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
+            for admin in [&reader, &nearby] {
+                listing::promote(&owner, &key, admin).await?;
+                listing::joined(admin, &owner).await?;
+            }
+            let covered = node_key(&owner)?;
+            {
+                let settings = reader.settings.lock().await;
+                assert!(settings.issuer() && settings.epoch_sources().contains(&covered));
+            }
+            for _ in 0..3 {
+                pass(&nearby).await?;
+                pass(&reader).await?;
+            }
+            let requests = || hub.protocol_dials("reader", "owner", Protocol::Rpc);
+            let before = requests();
+            pass(&reader).await?;
+            let asked = reader
+                .observed_peers()
+                .await
+                .into_iter()
+                .find(|peer| peer.node.key() == covered)
+                .ok_or("owner")?;
+            assert_eq!(asked.choice, crate::PeerChoice::SelectedProbe);
+            assert_eq!(requests(), before, "the session alone asks a covered admin");
+            for node in [&owner, &reader, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+#[tokio::test]
+async fn a_sync_that_moves_to_a_new_tip_still_asks_one_covered_peer() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, key) =
+                listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            owner.follow_main().await?;
+            let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
+            let other = enrolled(
+                &root.path().join("other"),
+                &hub,
+                "other",
+                Some((&owner, writer())),
+            )
+            .await?;
+            contact(&reader, &other).await?;
+            listing::promote(&owner, &key, &nearby).await?;
+            for member in [&reader, &nearby, &other] {
+                listing::joined(member, &owner).await?;
+            }
+            for _ in 0..3 {
+                pass(&nearby).await?;
+                pass(&reader).await?;
+            }
+            for remote in ["owner", "other"] {
+                hub.set_down("reader", remote, true);
+            }
+            add(&nearby, 1).await?;
+            nearby.seal_followed(nearby.domain().scope).await?;
+            let dials = || hub.dials_to("owner") + hub.dials_to("other");
+            let (tip, before) = (reader.replica.followed_tip().await, dials());
+            pass(&reader).await?;
+            assert_ne!(reader.replica.followed_tip().await, tip);
+            assert_eq!(dials(), before + 1);
+            for node in [&owner, &reader, &nearby, &other] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+#[tokio::test]
+async fn only_a_requested_pass_asks_a_covered_peer() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let [owner, reader, nearby] = beside_a_local_peer(root.path(), &hub).await?;
+            let covered = node_key(&owner)?;
+            for (kind, asks) in [
+                (PassKind::Internal, false),
+                (PassKind::Background, false),
+                (PassKind::Requested, true),
+            ] {
+                let link = reader.network.read().await;
+                let transport = &*link.as_ref().ok_or("link")?.transport;
+                let (report, _) = reader.reconciliation_pass(Some(transport), kind).await?;
+                let owner_report = report
+                    .peers()
+                    .iter()
+                    .find(|peer| peer.node.key() == covered)
+                    .ok_or("owner")?;
+                assert_eq!(
+                    !owner_report.attempts.is_empty(),
+                    asks,
+                    "{kind:?}: {report}"
+                );
+            }
+            for node in [&owner, &reader, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+#[tokio::test(start_paused = true)]
+async fn a_covered_peer_whose_dial_never_ends_does_not_hold_up_the_pass() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let [owner, reader, nearby] = beside_a_local_peer(root.path(), &hub).await?;
+            let covered = node_key(&owner)?;
+            {
+                let link = reader.network.read().await;
+                let stalled = StalledDial {
+                    inner: &*link.as_ref().ok_or("link")?.transport,
+                    route: "owner",
+                };
+                let (report, _) = tokio::time::timeout(
+                    Duration::from_secs(600),
+                    reader.reconciliation_pass(Some(&stalled), PassKind::Requested),
+                )
+                .await
+                .map_err(|_| "the pass waited for a covered peer")??;
+                assert!(asked_while_complete(
+                    &serde_json::to_value(report)?,
+                    covered
+                )?);
+            }
+            for node in [&owner, &reader, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+fn node_key(node: &Node) -> Result<PublicKey, Failure> {
+    Ok(PrivateKey::from_bytes(&node.vault.get("node")?).public_key())
+}
+fn asked_while_complete(report: &Value, covered: PublicKey) -> Result<bool, Failure> {
+    let report: crate::SyncReport = serde_json::from_value(report.clone())?;
+    assert!(report.complete(), "{report}");
+    let peer = report
+        .peers()
+        .iter()
+        .find(|peer| peer.node.key() == covered)
+        .ok_or("covered peer")?;
+    assert_eq!(peer.skip, Some(crate::status::SkipReason::Covered));
+    Ok(!peer.attempts.is_empty())
+}
+async fn beside_a_local_peer(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+) -> Result<[Arc<Node>; 3], Failure> {
+    let owner = enrolled(&root.join("owner"), hub, "owner", None).await?;
+    let [reader, nearby] = members_beside(root, hub, &owner).await?;
+    Ok([owner, reader, nearby])
+}
+async fn members_beside(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    owner: &Arc<Node>,
+) -> Result<[Arc<Node>; 2], Failure> {
+    let reader = enrolled(&root.join("reader"), hub, "reader", Some((owner, writer()))).await?;
+    let nearby = enrolled(&root.join("nearby"), hub, "nearby", Some((owner, writer()))).await?;
+    let key = contact(&reader, &nearby).await?;
+    reader
+        .configure(|settings| {
+            settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
+            Ok(())
+        })
+        .await?;
+    Ok([reader, nearby])
+}
+struct StalledDial<'t> {
+    inner: &'t dyn Transport,
+    route: &'static str,
+}
+impl Transport for StalledDial<'_> {
+    fn schemes(&self) -> &[&str] {
+        self.inner.schemes()
+    }
+    fn address(&self) -> rocky_core::net::BoxFuture<'_, Result<Option<String>, Failure>> {
+        self.inner.address()
+    }
+    fn connect<'a>(
+        &'a self,
+        address: &'a str,
+        protocol: Protocol,
+        scope: Option<rocky_core::Scope>,
+    ) -> rocky_core::net::BoxFuture<'a, Result<Stream, Failure>> {
+        self.inner.connect(address, protocol, scope)
+    }
+    fn accept(&self) -> rocky_core::net::BoxFuture<'_, Option<rocky_core::net::Incoming>> {
+        self.inner.accept()
+    }
+    fn request<'a>(
+        &'a self,
+        addresses: &'a [String],
+        scope: rocky_core::Scope,
+        request: &'a [u8],
+    ) -> rocky_core::net::BoxFuture<'a, Result<Vec<u8>, Failure>> {
+        self.inner.request(addresses, scope, request)
+    }
+    fn session<'a>(
+        &'a self,
+        addresses: &'a [String],
+        scope: rocky_core::Scope,
+    ) -> rocky_core::net::BoxFuture<'a, Result<Stream, Failure>> {
+        if addresses.iter().any(|address| address.contains(self.route)) {
+            return Box::pin(std::future::pending());
+        }
+        self.inner.session(addresses, scope)
+    }
+    fn close(&self) -> rocky_core::net::BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+#[tokio::test]
+async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_base()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let race = line_nodes::lose_a_seal_race_in(Schema::parse(SCHEMA)?).await?;
+            let (lost, source) = (&race.loser, &race.winner);
+            let domain = source.domain().scope;
+            let items = source.app_scopes()[0];
+            let root = tempfile::tempdir()?;
+            let mut followers = Vec::new();
+            for name in ["device", "nearby"] {
+                race.hub.set_down(name, race.winner_name, true);
+                let follower = enrolled(
+                    &root.path().join(name),
+                    &race.hub,
+                    name,
+                    Some((lost, writer())),
+                )
+                .await?;
+                listing::joined(&follower, lost).await?;
+                pass(&follower).await?;
+                followers.push(follower);
+            }
+            let (device, nearby) = (&followers[0], &followers[1]);
+            listing::promote(lost, &race.root_key, nearby).await?;
+            for follower in [device, nearby] {
+                started_import::compact_and_prune(follower, items).await?;
+            }
+            lost.detach().await;
+            source.compact_tips(0).await?;
+            for follower in [device, nearby] {
+                listing::joined(follower, source).await?;
+                assert!(
+                    !follower.replica.seal_rebootstraps(domain).await?.is_empty(),
+                    "both lost their base with the losing seal"
+                );
+            }
+            race.hub.set_down("device", race.winner_name, false);
+            contact(device, source).await?;
+            let key = contact(device, nearby).await?;
+            device
+                .configure(|settings| {
+                    settings.contact_meta.get_mut(&key).ok_or("meta")?.local = true;
+                    Ok(())
+                })
+                .await?;
+            let first = pass(device).await?;
+            assert_eq!(
+                device.replica.seal_rebootstraps(domain).await?,
+                Vec::new(),
+                "{:?}: {first}",
+                device.replica.blockers().await?
+            );
+            assert_eq!(
+                read_rows(device, KEYS).await?,
+                read_rows(source, KEYS).await?
+            );
+            add(device, 3).await?;
+            let waiting = device.replica.blockers().await?;
+            let report = pass(device).await?;
+            let winner = crate::DeviceId::new(
+                PrivateKey::from_bytes(&source.vault.get("node")?).public_key(),
+            );
+            let choice = device
+                .observed_peers()
+                .await
+                .into_iter()
+                .find(|peer| peer.node == winner)
+                .ok_or("winner")?
+                .choice;
+            assert!(
+                matches!(
+                    choice,
+                    crate::PeerChoice::SelectedProbe | crate::PeerChoice::Covered
+                ),
+                "a device that waits for nothing has its nearby peer cover the winner, found {choice:?}: {waiting:?}, then {:?}: {report}",
+                device.replica.blockers().await?
+            );
+            for node in [device, source, nearby] {
                 node.detach().await;
             }
             Ok(())

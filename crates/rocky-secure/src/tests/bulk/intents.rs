@@ -16,6 +16,10 @@ pub(super) async fn staged(n: usize) -> Staged {
 }
 
 pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
+    stage_with_peer(n, labels, None).await
+}
+
+async fn stage_with_peer(n: usize, labels: usize, peer: Option<&PrivateKey>) -> Staged {
     let mut l = Lineage::new();
     l.partitioned = labels > 0;
     let dir = Scratch::new().await;
@@ -55,6 +59,12 @@ pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
     .unwrap();
     let target = opening.tip().unwrap();
     let publication = rocky_core::commitment("rocky.sdk.migration.v3", &target.0);
+    if let Some(peer) = peer {
+        replica
+            .admit_peer(peer.public_key(), &l.credentials(3, peer), target)
+            .await
+            .unwrap();
+    }
     replica
         .stage_schema(SchemaStage {
             publication,
@@ -266,14 +276,16 @@ async fn link_withholds(
     unsent: &[Hash],
 ) -> usize {
     let credentials = s.l.credentials(3, member_key);
-    s.replica
-        .admit_peer(
-            member_key.public_key(),
-            &credentials,
-            s.replica.followed_tip().await,
-        )
-        .await
-        .unwrap();
+    assert!(
+        s.replica
+            .admit_peer(
+                member_key.public_key(),
+                &credentials,
+                s.replica.followed_tip().await,
+            )
+            .await
+            .is_err()
+    );
     let mut served = Vec::new();
     for scope in scopes {
         let frontier = member.frontier(*scope).await.unwrap();
@@ -325,8 +337,8 @@ async fn link_withholds(
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_staged_publication_is_neither_offered_nor_served_before_its_record() {
-    let s = staged_tags(3, LABELS).await;
     let member_key = PrivateKey::new();
+    let s = stage_with_peer(3, LABELS, Some(&member_key)).await;
     let member =
         s.l.open(&s.dir.path().join("member.db"), &member_key, 2, None)
             .await

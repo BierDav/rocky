@@ -38,21 +38,9 @@ pub(super) struct HeaderScan {
     versions: Vec<u64>,
     authority: u64,
     tip: TipId,
-    graph: [usize; 5],
+    graph: Option<Arc<TipGraph>>,
     table: usize,
     after: Vec<u8>,
-}
-
-fn graph_shape(graph: Option<&TipGraph>) -> [usize; 5] {
-    graph.map_or([usize::MAX; 5], |graph| {
-        [
-            graph.seals().len(),
-            graph.openings().len(),
-            graph.moves().len(),
-            graph.checkpoints().len(),
-            graph.revoked().len(),
-        ]
-    })
 }
 
 impl HeaderScan {
@@ -86,15 +74,20 @@ impl HeaderScan {
             tables,
             authority: inner.authority,
             tip: inner.workspace.tip,
-            graph: graph_shape(inner.graphs.get(&domain).map(Arc::as_ref)),
+            graph: inner.graphs.get(&domain).cloned(),
             table: 0,
             after: Vec::new(),
         })
     }
     pub(super) fn check<A: RowApplication>(&self, inner: &Inner<A>) -> Result<(), Error> {
+        let same_graph = match (&self.graph, inner.graphs.get(&self.domain)) {
+            (Some(start), Some(current)) => Arc::ptr_eq(start, current),
+            (None, None) => true,
+            _ => false,
+        };
         if self.authority != inner.authority
             || self.tip != inner.workspace.tip
-            || self.graph != graph_shape(inner.graphs.get(&self.domain).map(Arc::as_ref))
+            || !same_graph
             || self
                 .tables
                 .iter()
@@ -164,21 +157,51 @@ impl HeaderScan {
     }
 }
 
+pub(super) struct HeaderPaths {
+    pub(super) graph: Arc<TipGraph>,
+    paths: tips::SealPaths,
+}
+
+impl HeaderPaths {
+    pub(super) fn new<A: RowApplication>(inner: &Inner<A>, scope: Scope) -> Result<Self, Error> {
+        Ok(Self {
+            graph: inner.scope_graph(scope)?,
+            paths: tips::SealPaths::new(inner.workspace.tip),
+        })
+    }
+
+    pub(super) fn visible<A: RowApplication>(
+        &mut self,
+        header: &ScannedHeader,
+        author: WriterId,
+    ) -> Result<bool, Error> {
+        self.paths
+            .admits::<A>(&self.graph, header.tip, author, header.author_sequence)
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(super) async fn fold_headers<S, T>(
         &self,
         domain: Scope,
-        begin: impl Fn(&Inner<A>) -> Result<S, Error>,
-        visit: impl AsyncFnMut(&mut Inner<A>, &mut S, Vec<ScannedHeader>) -> Result<(), Error>,
-        finish: impl AsyncFnOnce(&mut Inner<A>, S) -> Result<T, Error>,
+        begin: impl Fn(&Inner<A>, &TipGraph) -> Result<S, Error>,
+        mut visit: impl AsyncFnMut(
+            &mut Inner<A>,
+            &mut S,
+            &mut HeaderPaths,
+            Vec<ScannedHeader>,
+        ) -> Result<(), Error>,
+        finish: impl AsyncFnOnce(&mut Inner<A>, S, Arc<TipGraph>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut visit = visit;
         self.fold_scan(
             domain,
             false,
-            begin,
-            async |inner, state, _, headers| visit(inner, state, headers).await,
-            finish,
+            |inner| {
+                let paths = HeaderPaths::new(inner, domain)?;
+                Ok((begin(inner, &paths.graph)?, paths))
+            },
+            async |inner, (state, paths), _, headers| visit(inner, state, paths, headers).await,
+            async |inner, (state, paths)| finish(inner, state, paths.graph).await,
         )
         .await
     }

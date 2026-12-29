@@ -164,6 +164,45 @@ async fn tags_seal_rivalled_above(lineage: &Lineage, replica: &Replica, floor: u
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_base_signed_after_a_lost_compaction_holds_only_what_the_winning_seal_covers() {
+    let lineage = Lineage::pinned(141);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[142; 32]);
+    let replica = open(&lineage, &dir, "keep", &key).await;
+    follow_main(&lineage, &replica).await;
+    let losing = tags_seal_rivalled_above(&lineage, &replica, 0).await;
+    let written = own_mark(&losing) + 1;
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(losing.id().unwrap()));
+    let (winner, statements) = rival(&lineage, &losing);
+    let covered = own_mark(&winner) + 1;
+    assert!(covered < written);
+    replica.receive_tip_statements(&statements).await.unwrap();
+    for need in replica.seal_rebootstraps(lineage.domain).await.unwrap() {
+        replica.replay_at_seals(need.scope, false).await.unwrap();
+    }
+    let report = replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(winner.id().unwrap()));
+    let tags = lineage.scope("tags");
+    let base = replica
+        .checkpoint_status(tags)
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap()
+        .statement;
+    assert_eq!(base.seal, Some(winner.id().unwrap()));
+    assert_eq!(base.operations, covered);
+    assert_eq!(
+        base.rows.count, covered,
+        "a write only the losing seal covered stays out of the base"
+    );
+    let held = select(&replica, "SELECT key FROM tags").await;
+    assert_eq!(held.len() as u64, written, "the write itself is kept");
+    replica.audit(tags).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the_winner() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
@@ -172,7 +211,7 @@ async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the
     let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
     follow_main(&lineage, &admin).await;
     insert(&admin, "a", "first").await;
-    insert_tag(&admin, "t").await.unwrap();
+    let first_tag = insert_tag(&admin, "t").await.unwrap().committed.unwrap();
     let first_seal = seal(&lineage, &admin).await;
     let first = first_seal.id().unwrap();
     admin.compact(lineage.domain, 0).await.unwrap();
@@ -218,6 +257,14 @@ async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the
         (status.finalized, status.waiting),
         (Some(winner_id), None),
         "own tags frames pruned under the losing seal still fill their positions"
+    );
+    assert_eq!(
+        admin
+            .transaction_outcome(admin.transaction_of(first_tag.handle))
+            .await
+            .unwrap(),
+        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true }),
+        "the winner's base seals the device's own earlier write again"
     );
     insert_tag(&admin, "after").await.unwrap();
     insert(&admin, "b", "after").await;

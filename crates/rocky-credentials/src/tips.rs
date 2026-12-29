@@ -6,11 +6,13 @@ use crate::{
 use rocky_core::{Commitment, PrincipalKind, Scope, TipId};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+mod advances;
 mod frontier;
 mod schema;
 use schema::Schemas;
@@ -205,15 +207,45 @@ impl BookmarkMoveStatement {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SignedBody<T> {
+    pub statement: T,
+    pub link: Option<ChainLink>,
+    pub(crate) endorsement: Endorsement,
+    #[serde(skip)]
+    pub(crate) cached_id: std::sync::OnceLock<Commitment>,
+}
+
+impl<T: Clone + Serialize> Clone for SignedBody<T> {
+    fn clone(&self) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::copied_statement(self);
+        Self {
+            statement: self.statement.clone(),
+            link: self.link,
+            endorsement: self.endorsement.clone(),
+            cached_id: self.cached_id.clone(),
+        }
+    }
+}
+
 macro_rules! signed_statement {
     ($signed:ident, $statement:ident, $format:ident, $label:literal, $id:literal) => {
         #[derive(Clone, Debug, Serialize, Deserialize)]
-        pub struct $signed {
-            pub statement: $statement,
-            pub link: Option<$crate::tips::ChainLink>,
-            endorsement: Endorsement,
-            #[serde(skip)]
-            cached_id: std::sync::OnceLock<Commitment>,
+        #[serde(transparent)]
+        pub struct $signed(std::sync::Arc<$crate::tips::SignedBody<$statement>>);
+        impl std::ops::Deref for $signed {
+            type Target = $crate::tips::SignedBody<$statement>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for $signed {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                let body = std::sync::Arc::make_mut(&mut self.0);
+                body.cached_id.take();
+                body
+            }
         }
         impl PartialEq for $signed {
             fn eq(&self, other: &Self) -> bool {
@@ -224,6 +256,9 @@ macro_rules! signed_statement {
         }
         impl Eq for $signed {}
         impl $signed {
+            pub fn into_statement(self) -> $statement {
+                std::sync::Arc::unwrap_or_clone(self.0).statement
+            }
             pub fn sign(
                 statement: $statement,
                 owner: &dyn IdentityProvider,
@@ -251,21 +286,14 @@ macro_rules! signed_statement {
                         return Err(denied("a chained statement's lane is its signing node"));
                     }
                 }
-                let signed = Self {
+                let signed = Self(std::sync::Arc::new($crate::tips::SignedBody {
                     endorsement: Endorsement::sign(signer, chain, $label, &(&statement, &link))?,
                     statement,
                     link,
                     cached_id: std::sync::OnceLock::new(),
-                };
+                }));
                 signed.to_bytes()?;
                 Ok(signed)
-            }
-            pub fn verify_historic(
-                &self,
-                publisher: PublicKey,
-                graph: &TipGraph,
-            ) -> Result<(), Error> {
-                self.check(publisher, graph, None)
             }
             pub fn verify_current(
                 &self,
@@ -288,16 +316,12 @@ macro_rules! signed_statement {
                     link.validate()?;
                 }
                 let signer = self.endorsement.claimed_signer(publisher);
-                let current_unless_cut = current.filter(|(revocations, _)| {
-                    self.link
-                        .is_none_or(|link| revocations.cut(&signer, &link.lane).is_none())
-                });
                 let (trusted, node) = self.endorsement.verify_tip_statement(
                     publisher,
                     self.statement.scope,
                     $label,
                     &(&self.statement, &self.link),
-                    current_unless_cut,
+                    current,
                 )?;
                 if self.link.is_some_and(|link| Some(link.lane) != node) {
                     return Err(denied("a chained statement's lane is its signing node"));
@@ -389,10 +413,14 @@ signed_statement!(
 );
 
 impl SignedSeal {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        self.check(publisher, graph, None)
+    }
     fn check_graph(&self, graph: &TipGraph, _trusted: bool) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.seal_checks += 1);
         graph.schema_any(self.statement.tip)?;
-        graph.seal_frontier(self)?;
-        Ok(())
+        graph.check_seal_advances(self)
     }
     pub fn successor(&self) -> Result<Option<TipId>, Error> {
         match self.statement.action {
@@ -402,6 +430,41 @@ impl SignedSeal {
     }
 }
 impl SignedTipOpening {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        let version = OpeningVersion::new(publisher, graph);
+        {
+            let places = graph.index.places();
+            if let Some((verified, through)) = places.verified_openings
+                && verified == version
+                && let Some(id) = self.cached_id.get()
+                && let Some(&(position, _)) = places.openings.get(&TipId(*id))
+                && position < through
+                && graph
+                    .openings
+                    .get(position)
+                    .is_some_and(|known| Arc::ptr_eq(&known.0, &self.0))
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.historic_openings += 1);
+        self.check(publisher, graph, None)?;
+        let mut places = graph.index.places();
+        let next = places
+            .verified_openings
+            .filter(|(verified, _)| *verified == version)
+            .map_or(0, |(_, next)| next);
+        if graph
+            .openings
+            .get(next)
+            .is_some_and(|known| Arc::ptr_eq(&known.0, &self.0))
+        {
+            places.verified_openings = Some((version, next + 1));
+        }
+        Ok(())
+    }
+
     fn check_graph(&self, graph: &TipGraph, trusted: bool) -> Result<(), Error> {
         graph.seal_by_id(self.statement.seal)?;
         if !trusted && !graph.migration_opening(self)? {
@@ -414,6 +477,9 @@ impl SignedTipOpening {
     }
 }
 impl SignedBookmarkMove {
+    pub fn verify_historic(&self, publisher: PublicKey, graph: &TipGraph) -> Result<(), Error> {
+        self.check(publisher, graph, None)
+    }
     fn check_graph(&self, graph: &TipGraph, trusted: bool) -> Result<(), Error> {
         if let Some(from) = self.statement.from {
             graph.schema_any(from)?;
@@ -435,29 +501,18 @@ impl SignedBookmarkMove {
     }
 }
 
-fn kept(
-    chained: &[Chained<'_>],
-    identity: &PublicKey,
-    lane: &PublicKey,
-    heads: &BTreeSet<Head>,
-) -> BTreeSet<Commitment> {
-    let by_id: BTreeMap<Commitment, &Chained<'_>> = chained
-        .iter()
-        .filter(|item| item.identity == *identity && item.link.lane == *lane)
-        .map(|item| (item.id, item))
-        .collect();
-    let mut kept = BTreeSet::new();
-    for head in heads {
-        let mut cursor = Some(head.id);
-        while let Some(id) = cursor {
-            let Some(item) = by_id.get(&id) else { break };
-            if !kept.insert(id) {
-                break;
-            }
-            cursor = item.link.previous;
-        }
+type Lane = (PublicKey, PublicKey);
+
+struct GraphCuts<'a> {
+    effective: Cow<'a, RevocationSet>,
+    missing: BTreeMap<Lane, Vec<Walk>>,
+}
+impl GraphCuts<'_> {
+    fn may_precede_a_missing_head(&self, lane: Lane, sequence: u64, id: Commitment) -> bool {
+        self.missing
+            .get(&lane)
+            .is_some_and(|walks| !beyond(walks, sequence, id))
     }
-    kept
 }
 
 struct Walk {
@@ -479,6 +534,13 @@ impl Walk {
         }
         Self { head: *head, held }
     }
+    fn complete(&self) -> bool {
+        self.held
+            .first()
+            .is_some_and(|(sequence, _)| *sequence == self.head.sequence)
+            && self.held.last() == Some(&(0, None))
+            && u64::try_from(self.held.len()).ok() == self.head.sequence.checked_add(1)
+    }
     fn reaches(&self, sequence: u64, id: Commitment) -> bool {
         let next = sequence.saturating_add(1);
         let stop = self
@@ -497,13 +559,13 @@ fn walks(
     heads.iter().map(|head| Walk::new(links, head)).collect()
 }
 
-fn beyond(walks: &[Walk], link: &ChainLink, id: Commitment) -> bool {
+fn beyond(walks: &[Walk], sequence: u64, id: Commitment) -> bool {
     for walk in walks {
         if walk.head.id == id {
             return false;
         }
-        let below_head = link.sequence < walk.head.sequence;
-        if below_head && walk.reaches(link.sequence, id) {
+        let below_head = sequence < walk.head.sequence;
+        if below_head && walk.reaches(sequence, id) {
             return false;
         }
     }
@@ -512,28 +574,79 @@ fn beyond(walks: &[Walk], link: &ChainLink, id: Commitment) -> bool {
 
 #[derive(Default)]
 struct ChainIndex(Mutex<Places>);
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OpeningVersion {
+    publisher: PublicKey,
+    scope: Scope,
+    genesis: Commitment,
+    statements: IndexedPrefix,
+}
+
+impl OpeningVersion {
+    fn new(publisher: PublicKey, graph: &TipGraph) -> Self {
+        Self {
+            publisher,
+            scope: graph.scope,
+            genesis: graph.genesis_schema,
+            statements: IndexedPrefix {
+                seals: graph.seals.len(),
+                openings: graph.openings.len(),
+                moves: graph.moves.len(),
+                checkpoints: graph.checkpoints.len(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct IndexedPrefix {
     seals: usize,
     openings: usize,
     moves: usize,
     checkpoints: usize,
 }
+type MovesFrom = BTreeMap<Option<TipId>, Vec<usize>>;
+
+#[derive(Clone, Default)]
+struct BookmarkIndex {
+    indexed: usize,
+    by_name: BTreeMap<String, Arc<MovesFrom>>,
+}
+impl BookmarkIndex {
+    fn index(&mut self, position: usize, movement: &SignedBookmarkMove) {
+        if position < self.indexed {
+            return;
+        }
+        let body = &movement.statement;
+        let by_from = self.by_name.entry(body.name.clone()).or_default();
+        Arc::make_mut(by_from)
+            .entry(body.from)
+            .or_default()
+            .push(position);
+        self.indexed = position + 1;
+    }
+    fn for_name(&mut self, moves: &[SignedBookmarkMove], name: &str) -> Option<Arc<MovesFrom>> {
+        for (position, movement) in moves.iter().enumerate().skip(self.indexed) {
+            self.index(position, movement);
+        }
+        self.by_name.get(name).cloned()
+    }
+}
+
 type SealRank = (Reverse<TipAuthority>, Commitment, usize);
 #[derive(Clone, Default)]
 struct Places {
     ranked_in: Option<Scope>,
     prefix: IndexedPrefix,
     links: BTreeMap<Commitment, (PublicKey, ChainLink)>,
-    lanes: BTreeMap<(PublicKey, PublicKey), BTreeSet<Commitment>>,
-    refs: BTreeMap<Commitment, Vec<Commitment>>,
-    referrers: BTreeMap<Commitment, BTreeSet<Commitment>>,
     seals: BTreeMap<Commitment, usize>,
     sealing: BTreeMap<TipId, BTreeSet<SealRank>>,
     winning: BTreeMap<TipId, Option<SealRank>>,
     continuations: BTreeMap<TipId, usize>,
     openings: BTreeMap<TipId, (usize, TipAuthority)>,
+    verified_openings: Option<(OpeningVersion, usize)>,
     checkpoints: BTreeMap<Commitment, Vec<(usize, Commitment)>>,
+    bookmarks: BookmarkIndex,
     schemas: Schemas,
     frontiers: frontier::Frontiers,
 }
@@ -542,34 +655,18 @@ impl Places {
         self.winning.clear();
         self.schemas.clear_active();
     }
-    fn refer(&mut self, id: Commitment, refs: Vec<Commitment>) {
-        for target in &refs {
-            self.referrers.entry(*target).or_default().insert(id);
-        }
-        self.refs.entry(id).or_default().extend(refs);
-    }
-    fn chain(
-        &mut self,
-        id: Commitment,
-        mut refs: Vec<Commitment>,
-        link: Option<ChainLink>,
-        endorsement: &Endorsement,
-    ) {
-        refs.extend(link.and_then(|link| link.previous));
-        self.refer(id, refs);
+    fn chain(&mut self, id: Commitment, link: Option<ChainLink>, endorsement: &Endorsement) {
         if let (Some(link), Some(signer)) =
             (link, Endorsement::claimed_signer_of(&endorsement.chain))
         {
             self.links.insert(id, (signer, link));
-            self.lanes
-                .entry((signer, link.lane))
-                .or_default()
-                .insert(id);
         }
     }
 }
 impl Clone for ChainIndex {
     fn clone(&self) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::testing::count_history(|work| work.graph_copies += 1);
         Self(Mutex::new(self.places().clone()))
     }
 }
@@ -635,15 +732,11 @@ impl Indexed for SignedSeal {
                 slot.insert(position);
                 if places.openings.contains_key(&tip) {
                     places.schemas.clear();
+                    places.frontiers = frontier::Frontiers::default();
                 }
             }
         }
-        places.chain(
-            id,
-            vec![self.statement.tip.0],
-            self.link,
-            self.endorsement(),
-        );
+        places.chain(id, self.link, self.endorsement());
         Ok(())
     }
 }
@@ -659,15 +752,20 @@ impl Indexed for SignedTipOpening {
             .openings
             .entry(TipId(id))
             .or_insert_with(|| (position, TipAuthority::of(self.endorsement(), scope)));
-        places.chain(id, vec![self.statement.seal], self.link, self.endorsement());
+        places.chain(id, self.link, self.endorsement());
         Ok(())
     }
 }
 impl Indexed for SignedBookmarkMove {
-    fn index(&self, id: Commitment, _: usize, _: Scope, places: &mut Places) -> Result<(), Error> {
-        let tips = [self.statement.from, self.statement.to];
-        let refs = tips.into_iter().flatten().map(|tip| tip.0).collect();
-        places.chain(id, refs, self.link, self.endorsement());
+    fn index(
+        &self,
+        id: Commitment,
+        position: usize,
+        _: Scope,
+        places: &mut Places,
+    ) -> Result<(), Error> {
+        places.bookmarks.index(position, self);
+        places.chain(id, self.link, self.endorsement());
         Ok(())
     }
 }
@@ -685,7 +783,7 @@ impl Indexed for SignedCheckpointRecord {
             .entry(seal)
             .or_default()
             .push((position, id));
-        places.chain(id, vec![seal], self.link, self.endorsement());
+        places.chain(id, self.link, self.endorsement());
         Ok(())
     }
 }
@@ -788,6 +886,22 @@ impl TipGraph {
     pub fn push_checkpoint(&mut self, checkpoint: SignedCheckpointRecord) {
         self.checkpoints.push(checkpoint);
     }
+    pub fn truncate_unindexed_after(&mut self, prefix: &Self) -> bool {
+        let index = self.index.places();
+        if index.prefix.seals > prefix.seals.len()
+            || index.prefix.openings > prefix.openings.len()
+            || index.prefix.moves > prefix.moves.len()
+            || index.bookmarks.indexed > prefix.moves.len()
+            || index.prefix.checkpoints > prefix.checkpoints.len()
+        {
+            return false;
+        }
+        self.seals.truncate(prefix.seals.len());
+        self.openings.truncate(prefix.openings.len());
+        self.moves.truncate(prefix.moves.len());
+        self.checkpoints.truncate(prefix.checkpoints.len());
+        true
+    }
     pub fn seals_mut(&mut self) -> &mut Vec<SignedSeal> {
         self.index.reset();
         &mut self.seals
@@ -862,6 +976,7 @@ impl TipGraph {
             };
         }
         lists!(seals, openings, moves, checkpoints);
+        index.frontiers.for_genesis(self.genesis_schema);
         Ok(index)
     }
     #[expect(
@@ -873,7 +988,7 @@ impl TipGraph {
     ) -> impl Iterator<
         Item = (
             Box<dyn Fn() -> Result<Commitment, Error> + '_>,
-            &CredentialChain,
+            &Endorsement,
             Option<ChainLink>,
         ),
     > + '_ {
@@ -882,7 +997,7 @@ impl TipGraph {
                 $list.iter().map(|signed| {
                     (
                         Box::new(move || signed.id()) as Box<dyn Fn() -> Result<Commitment, Error>>,
-                        &signed.endorsement().chain,
+                        signed.endorsement(),
                         signed.link,
                     )
                 })
@@ -895,7 +1010,8 @@ impl TipGraph {
     }
     fn chained(&self) -> Result<Vec<Chained<'_>>, Error> {
         let mut statements = Vec::new();
-        for (id, credentials, link) in self.signed() {
+        for (id, endorsement, link) in self.signed() {
+            let credentials = &endorsement.chain;
             if let (Some(link), Some(identity)) =
                 (link, Endorsement::claimed_signer_of(credentials))
             {
@@ -909,14 +1025,69 @@ impl TipGraph {
         }
         Ok(statements)
     }
+    fn graph_cuts<'a>(&self, revocations: &'a RevocationSet) -> Result<GraphCuts<'a>, Error> {
+        let mut effective = Cow::Borrowed(revocations);
+        let mut missing = BTreeMap::<Lane, Vec<Walk>>::new();
+        if revocations.cut_lanes().next().is_none() {
+            return Ok(GraphCuts { effective, missing });
+        }
+        let index = self.indexed()?;
+        loop {
+            let mut waiting = BTreeSet::new();
+            for signed in effective.statements() {
+                if signed
+                    .database()
+                    .is_some_and(|context| context.scope != self.scope)
+                {
+                    continue;
+                }
+                for cut in &signed.statement.cut {
+                    let lane = (cut.identity, cut.lane);
+                    let Some(heads) = effective.cut(&cut.identity, &cut.lane) else {
+                        continue;
+                    };
+                    for head in cut
+                        .statements
+                        .iter()
+                        .filter(|head| heads.statements.contains(*head))
+                    {
+                        let walk = Walk::new(&index.links, head);
+                        let on_lane = index
+                            .links
+                            .get(&head.id)
+                            .is_some_and(|(identity, link)| (*identity, link.lane) == lane);
+                        if !on_lane || !walk.complete() {
+                            missing.entry(lane).or_default().push(walk);
+                            waiting.insert(signed.id()?);
+                        }
+                    }
+                }
+            }
+            if waiting.is_empty() {
+                break;
+            }
+            effective = Cow::Owned(effective.without(&waiting));
+        }
+        Ok(GraphCuts { effective, missing })
+    }
+    pub fn effective_revocations<'a>(
+        &self,
+        revocations: &'a RevocationSet,
+    ) -> Result<Cow<'a, RevocationSet>, Error> {
+        Ok(self.graph_cuts(revocations)?.effective)
+    }
     pub fn exclude_revoked(&mut self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let revocations = self.effective_revocations(revocations)?;
         let mut revoked = BTreeSet::new();
         let mut past_cut = BTreeSet::new();
         let mut equivocations = BTreeSet::new();
         let statements = self.chained()?;
-        let mut kept_statements = BTreeSet::new();
-        for ((identity, lane), heads) in revocations.cut_lanes() {
-            kept_statements.extend(kept(&statements, identity, lane, &heads.statements));
+        let mut cuts = BTreeMap::new();
+        if revocations.cut_lanes().next().is_some() {
+            let index = self.indexed()?;
+            for (lane, heads) in revocations.cut_lanes() {
+                cuts.insert(*lane, walks(&index.links, &heads.statements));
+            }
         }
         let mut places = BTreeMap::new();
         for item in &statements {
@@ -935,14 +1106,17 @@ impl TipGraph {
                     sequence: item.link.sequence,
                 });
             }
-            let cut = revocations.cut(&item.identity, &item.link.lane).is_some();
+            let cut = cuts.get(&(item.identity, item.link.lane));
             let out = match cut {
-                true => !kept_statements.contains(&item.id),
-                false => revocations.ends_chain(item.credentials)?,
+                Some(walks) => beyond(walks, item.link.sequence, item.id),
+                None => {
+                    revocations.ends_chain(item.credentials)?
+                        || revocations.ends_node_of(item.identity, item.link.lane, true)
+                }
             };
             if out {
                 revoked.insert(item.id);
-                if cut {
+                if cut.is_some() {
                     past_cut.insert(PastCut {
                         id: item.id,
                         identity: item.identity,
@@ -951,9 +1125,8 @@ impl TipGraph {
                 }
             }
         }
-        for (id, chain, link) in self.signed() {
-            let unchained = link.is_none();
-            if unchained && revocations.ends_chain(chain)? {
+        for (id, endorsement, link) in self.signed() {
+            if link.is_none() && endorsement.ended_for_tips(&revocations)? {
                 revoked.insert(id()?);
             }
         }
@@ -987,78 +1160,28 @@ impl TipGraph {
         }
         Ok(false)
     }
-    pub fn beyond_cut(
+    pub fn may_precede_a_missing_head(
         &self,
         revocations: &RevocationSet,
-        identity: &PublicKey,
+        identity: PublicKey,
         link: &ChainLink,
         id: Commitment,
     ) -> Result<bool, Error> {
-        let Some(heads) = revocations.cut(identity, &link.lane) else {
-            return Ok(false);
-        };
-        let index = self.indexed()?;
-        Ok(beyond(&walks(&index.links, &heads.statements), link, id))
+        Ok(self.graph_cuts(revocations)?.may_precede_a_missing_head(
+            (identity, link.lane),
+            link.sequence,
+            id,
+        ))
     }
-    pub fn prunable(
-        &self,
-        revocations: &RevocationSet,
-        pinned: &BTreeSet<Commitment>,
-    ) -> Result<BTreeSet<Commitment>, Error> {
-        let index = self.indexed()?;
-        let mut prunable = BTreeSet::new();
-        for ((identity, lane), heads) in revocations.cut_lanes() {
-            let Some(ids) = index.lanes.get(&(*identity, *lane)) else {
-                continue;
-            };
-            let walks = walks(&index.links, &heads.statements);
-            for id in ids.iter().filter(|id| !pinned.contains(*id)) {
-                if let Some((_, link)) = index.links.get(id)
-                    && beyond(&walks, link, *id)
-                {
-                    prunable.insert(*id);
-                }
-            }
-        }
-        let mut referenced_by_kept: Vec<Commitment> = prunable
-            .iter()
-            .filter(|id| {
-                index
-                    .referrers
-                    .get(*id)
-                    .is_some_and(|by| by.iter().any(|referrer| !prunable.contains(referrer)))
-            })
-            .copied()
-            .collect();
-        while let Some(id) = referenced_by_kept.pop() {
-            if prunable.remove(&id) {
-                referenced_by_kept.extend(
-                    index
-                        .refs
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|target| prunable.contains(*target)),
-                );
-            }
-        }
-        Ok(prunable)
-    }
-    pub fn remove_statements(&mut self, ids: &BTreeSet<Commitment>) -> Result<(), Error> {
-        macro_rules! remove {
-            ($($list:ident),*) => {$(
-                let mut kept = Vec::with_capacity(self.$list.len());
-                for signed in std::mem::take(&mut self.$list) {
-                    if !ids.contains(&signed.id()?) {
-                        kept.push(signed);
-                    }
-                }
-                self.$list = kept;
-            )*};
-        }
-        remove!(seals, openings, moves, checkpoints);
-        *self.index.places() = Places::default();
-        Ok(())
+    pub fn seals_of(&self, tip: TipId) -> Result<Vec<Commitment>, Error> {
+        Ok(self
+            .indexed()?
+            .sealing
+            .get(&tip)
+            .into_iter()
+            .flatten()
+            .map(|(_, id, _)| *id)
+            .collect())
     }
     pub fn heads(&self, identity: &PublicKey, lane: &PublicKey) -> Result<Cut, Error> {
         let statements = self.chained()?;
@@ -1140,14 +1263,25 @@ impl TipGraph {
         Ok((cut, dropped))
     }
     pub fn next_link(&self, signer: &PublicKey, lane: &PublicKey) -> Result<ChainLink, Error> {
+        self.next_link_excluding(signer, lane, &BTreeSet::new())
+    }
+    pub fn next_link_excluding(
+        &self,
+        signer: &PublicKey,
+        lane: &PublicKey,
+        staged: &BTreeSet<Commitment>,
+    ) -> Result<ChainLink, Error> {
         Ok(self
-            .chained()?
+            .indexed()?
+            .links
             .iter()
-            .filter(|item| item.identity == *signer && item.link.lane == *lane)
-            .min_by_key(|item| (Reverse(item.link.sequence), item.id))
-            .map_or(ChainLink::first(*lane), |head| ChainLink {
+            .filter(|(id, (identity, link))| {
+                identity == signer && link.lane == *lane && !staged.contains(*id)
+            })
+            .min_by_key(|(id, (_, link))| (Reverse(link.sequence), **id))
+            .map_or(ChainLink::first(*lane), |(id, (_, link))| ChainLink {
                 stage: None,
-                ..head.link.next(head.id)
+                ..link.next(*id)
             }))
     }
     pub fn trusted_grants(&self) -> Result<BTreeMap<PublicKey, u64>, Error> {
@@ -1225,6 +1359,10 @@ impl TipGraph {
         self.indexed_seal(&index, id)
             .ok_or_else(|| denied("unknown seal"))
     }
+    pub fn holds_seal(&self, id: Commitment) -> Result<bool, Error> {
+        let index = self.indexed()?;
+        Ok(self.indexed_seal(&index, id).is_some())
+    }
     fn indexed_seal(&self, index: &Places, id: Commitment) -> Option<&SignedSeal> {
         index
             .seals
@@ -1268,7 +1406,7 @@ impl TipGraph {
             .filter(|opening| opening.statement.scope == self.scope)
             .map(|opening| (opening, authority))
     }
-    pub fn late_anchor(&self, tip: TipId) -> Result<TipId, Error> {
+    pub fn late_anchor_before_removals(&self, tip: TipId) -> Result<TipId, Error> {
         if self.schema(tip).is_ok() {
             return Ok(tip);
         }
@@ -1281,9 +1419,6 @@ impl TipGraph {
             let Some(seal) = self.continued(cursor)? else {
                 return Ok(tip);
             };
-            if self.revoked.contains(&cursor.0) {
-                return Ok(tip);
-            }
             cursor = seal.statement.tip;
             if let Ok(active) = self.schema(cursor) {
                 return Ok(if active == schema { cursor } else { tip });
@@ -1460,17 +1595,29 @@ impl TipGraph {
         Ok(self.bookmark_walk(name)?.2)
     }
     fn bookmark_walk(&self, name: &str) -> Result<BookmarkWalk<'_>, Error> {
+        #[cfg(feature = "test-support")]
+        crate::testing::BOOKMARK_WALKS.with(|count| count.set(count.get() + 1));
+        let Some(moves) = self.index.places().bookmarks.for_name(&self.moves, name) else {
+            return Ok((None, Vec::new(), Vec::new()));
+        };
         let mut cursor = None;
         let mut losers = Vec::new();
         let mut path = Vec::new();
-        let mut visited = std::collections::BTreeSet::new();
+        let mut visited = std::collections::HashSet::new();
         while visited.insert(cursor) {
             let mut candidates = Vec::new();
-            for movement in self.moves.iter().filter(|movement| {
-                movement.statement.scope == self.scope
-                    && movement.statement.name == name
-                    && movement.statement.from == cursor
-            }) {
+            for &position in moves.get(&cursor).into_iter().flatten() {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::testing::count_history(|work| work.moves += 1);
+                #[cfg(feature = "test-support")]
+                crate::testing::BOOKMARK_MOVES.with(|count| count.set(count.get() + 1));
+                let movement = self
+                    .moves
+                    .get(position)
+                    .ok_or_else(|| denied("unknown bookmark move"))?;
+                if movement.statement.scope != self.scope {
+                    continue;
+                }
                 let id = movement.id()?;
                 if self.revoked.contains(&id) {
                     continue;

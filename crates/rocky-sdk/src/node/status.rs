@@ -194,6 +194,7 @@ impl Node {
         Ok(status)
     }
     pub(super) async fn observed_status(&self) -> Result<DatabaseStatus, Failure> {
+        self.require_unlocked().await?;
         let collects = self.collects().await;
         self.refresh_admin_watch(collects).await?;
         let settings = self.settings.lock().await.clone();
@@ -211,7 +212,7 @@ impl Node {
         }
         let recorded = self.bootstrap_intent.load_recorded().await?;
         let bootstrap_pending =
-            recorded.is_some() || imports.iter().any(|scope| scope.checkpoint.is_some());
+            recorded.is_some() || !self.replica.incomplete_imports().await?.is_empty();
         let renewal_routes = settings.renewal_routes();
         let revision = *self.replica.observe_revision().borrow();
         let mut blockers = self.blockers_with(recorded.as_ref()).await?;
@@ -547,13 +548,12 @@ impl Node {
     pub(super) async fn reconciliation_pass(
         &self,
         transport: Option<&dyn Transport>,
-        automatic: bool,
-        retry_only: bool,
+        kind: super::PassKind,
     ) -> Result<(SyncReport, super::PassOutcome), Failure> {
         if !self.online.load(Ordering::SeqCst) {
             return Err(ServiceError::SyncOff.into());
         }
-        if transport.is_some() {
+        if transport.is_some() && self.settings.require_current().is_ok() {
             self.deliver_unlinks().await?;
         }
         let _syncing = self.syncing.lock().await;
@@ -571,32 +571,28 @@ impl Node {
             let transport = transport.ok_or(ServiceError::NetworkRequired("sync"))?;
             let span = tracing::info_span!(
                 "sync_pass",
-                automatic,
-                retry_only,
+                automatic = kind.automatic(),
+                retry_only = kind.retry_only(),
                 peers = tracing::field::Empty,
                 outcome = tracing::field::Empty
             );
+            let guard = self.sync_guard().await;
             let result = tracing::Instrument::instrument(
-                async {
+                SYNC_PASS.scope(guard, async {
                     let before = self.replica.followed_tip().await;
                     let result = self
-                        .run_sync_pass(transport, automatic, retry_only, &peers, first_attempt_id)
+                        .run_sync_pass(transport, kind, &peers, first_attempt_id)
                         .await;
                     let switched_followed_tip =
                         result.is_ok() && self.replica.followed_tip().await != before;
                     if switched_followed_tip {
-                        self.run_sync_pass(
-                            transport,
-                            automatic,
-                            retry_only,
-                            &peers,
-                            first_attempt_id,
-                        )
-                        .await
+                        let again = kind.after_the_tip_moved();
+                        self.run_sync_pass(transport, again, &peers, first_attempt_id)
+                            .await
                     } else {
                         result
                     }
-                },
+                }),
                 span.clone(),
             )
             .await;
@@ -606,7 +602,7 @@ impl Node {
             );
             span.record("outcome", if result.is_ok() { "ok" } else { "error" });
 
-            self.replace_keys_still_exposed(retry_only).await;
+            self.replace_keys_still_exposed(kind.retry_only()).await;
             result
         };
         self.try_ensure_tip_node().await;
@@ -630,7 +626,11 @@ impl Node {
                 .last_syncs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for peer in report.peers.iter().filter(|peer| peer.skip.is_none()) {
+            for peer in report
+                .peers
+                .iter()
+                .filter(|peer| peer.skip.is_none() || !peer.attempts.is_empty())
+            {
                 last.insert(peer.node.key(), peer.clone());
             }
         }
@@ -692,17 +692,17 @@ fn scope_outcomes(
         Some((_, known)) => *known = outcome,
         None => outcomes.push((scope, outcome)),
     };
-    let reached = if interrupted {
-        ScopeSyncOutcome::Interrupted
-    } else {
-        ScopeSyncOutcome::Synced
-    };
     for scope in transfer
         .held
         .iter()
         .chain(transfer.scopes.iter().map(|(scope, _)| scope))
     {
-        set(*scope, reached.clone());
+        let outcome = if interrupted || transfer.open_imports.contains(scope) {
+            ScopeSyncOutcome::Interrupted
+        } else {
+            ScopeSyncOutcome::Synced
+        };
+        set(*scope, outcome);
     }
     for scope in &transfer.unfinished {
         set(*scope, ScopeSyncOutcome::Interrupted);

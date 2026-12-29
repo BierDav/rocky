@@ -6,6 +6,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE secure_position_sources(hash BLOB NOT NULL,kind INTEGER NOT NULL,scope BLOB NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,signer BLOB NOT NULL,tip BLOB NOT NULL,log_sequence INTEGER NOT NULL,pending INTEGER NOT NULL,applied INTEGER NOT NULL,PRIMARY KEY(hash,kind)) WITHOUT ROWID",
     "CREATE INDEX secure_position_sources_seal ON secure_position_sources(scope,tip,author,sequence,kind,hash)",
     "CREATE INDEX secure_position_sources_domain ON secure_position_sources(scope,author,sequence,kind,pending)",
+    "CREATE INDEX secure_position_sources_endpoint ON secure_position_sources(scope,author,signer,log_sequence) WHERE kind<>2",
     "CREATE INDEX secure_position_sources_log ON secure_position_sources(scope,signer,tip,author,applied,log_sequence)",
     "CREATE TABLE secure_position_ranges(scope BLOB NOT NULL,author BLOB NOT NULL,kind INTEGER NOT NULL,pending INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,CHECK(start<=end),PRIMARY KEY(scope,author,kind,pending,start)) WITHOUT ROWID",
     "CREATE TABLE secure_log_ranges(scope BLOB NOT NULL,author BLOB NOT NULL,tip BLOB NOT NULL,applied INTEGER NOT NULL,domain_author BLOB NOT NULL,delta INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,CHECK(start<=end),PRIMARY KEY(scope,author,tip,applied,domain_author,delta,start)) WITHOUT ROWID",
@@ -233,9 +234,47 @@ impl Runs {
         }
         next
     }
+    pub(super) fn end_of(&self, at: u64) -> Option<u64> {
+        self.0
+            .range(..=at)
+            .next_back()
+            .map(|(_, &end)| end)
+            .filter(|end| *end >= at)
+    }
     #[cfg(test)]
     fn expand(&self) -> BTreeSet<u64> {
         self.0.iter().flat_map(|(a, b)| *a..=*b).collect()
+    }
+}
+
+#[derive(Default)]
+struct LogRuns {
+    on_the_path: Runs,
+    retained: Runs,
+    settled: Runs,
+}
+impl LogRuns {
+    fn insert(&mut self, (start, end): (u64, u64), on_the_path: Option<u64>, applied: bool) {
+        self.retained.insert(start, end);
+        if let Some(last) = on_the_path {
+            self.on_the_path.insert(start, last);
+        }
+        let first_elsewhere = on_the_path.map_or(start, |last| last + 1);
+        if applied {
+            self.settled.insert(start, end);
+        } else if first_elsewhere <= end {
+            self.settled.insert(first_elsewhere, end);
+        }
+    }
+    fn reach(&self, start: u64) -> (u64, u64) {
+        let retained = self.retained.through(start);
+        let held = self
+            .on_the_path
+            .0
+            .range(..retained)
+            .next_back()
+            .map_or(start, |(_, last)| start.max(last + 1));
+        (held, self.settled.through(start).min(held))
     }
 }
 
@@ -556,6 +595,14 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+pub(super) struct LogSpan {
+    pub(super) signer: PublicKey,
+    pub(super) author: WriterId,
+    pub(super) first: u64,
+    pub(super) last: u64,
+    pub(super) position: u64,
+}
+
 type Positions = (
     BTreeMap<WriterId, Runs>,
     BTreeMap<(ResourceScope, WriterId), u64>,
@@ -576,6 +623,8 @@ impl<A: RowApplication> Inner<A> {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
             if !close && self.awaits_application(range, &ready) {
+                let elsewhere = self.pending_elsewhere(range).await?;
+                accounted.entry(author).or_default().extend(elsewhere);
                 continue;
             }
             if range.kind == 2 && custody.contains(&scope) {
@@ -594,6 +643,49 @@ impl<A: RowApplication> Inner<A> {
     fn awaits_application(&self, range: &PositionRange, ready: &BTreeSet<ResourceScope>) -> bool {
         range.pending && ready.contains(&range.scope) && self.has_scope_key(range.scope)
     }
+    async fn pending_elsewhere(&self, range: &PositionRange) -> Result<Vec<(u64, u64)>, Error> {
+        let corrupt = || Error::Corrupt("pending log range".into());
+        let stored = |sequence: u64| i64::try_from(sequence).map_err(|_| corrupt());
+        let graph = self.graph_for(range.scope.domain)?;
+        let mut elsewhere = Vec::new();
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT tip,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND domain_author=? AND applied=0 AND start+delta<=? AND end+delta>=?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&range.scope)?),
+                        writer_value(range.author),
+                        SqlValue::Integer(stored(range.end)?),
+                        SqlValue::Integer(stored(range.start)?),
+                    ]),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(tip),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let (start, end) = interval(*start, *end)?;
+            let (start, end) = (start.max(range.start), end.min(range.end));
+            let path = Self::frame_path(
+                graph,
+                TipId(checkpoint::row_of(tip)?),
+                self.workspace.tip,
+            )?;
+            match path.admitted_through(range.author, (start, end))? {
+                Some(last) if last >= end => {}
+                Some(last) => elsewhere.push((last + 1, end)),
+                None => elsewhere.push((start, end)),
+            }
+        }
+        Ok(elsewhere)
+    }
     pub(super) async fn held_positions(
         &self,
         domain: Scope,
@@ -608,6 +700,13 @@ impl<A: RowApplication> Inner<A> {
             let (scope, author, start, mut end) =
                 (range.scope, range.author, range.start, range.end);
             if self.awaits_application(range, &ready) {
+                let elsewhere = self.pending_elsewhere(range).await?;
+                if let Some(&(_, end)) = elsewhere.iter().max_by_key(|(_, end)| *end) {
+                    last.entry((scope, author))
+                        .and_modify(|n| *n = (*n).max(end))
+                        .or_insert(end);
+                    held.entry(author).or_default().extend(elsewhere);
+                }
                 continue;
             }
             if range.kind == 2 && held_scopes.contains(&scope) && ready.contains(&scope) {
@@ -645,12 +744,97 @@ impl<A: RowApplication> Inner<A> {
         Ok(result)
     }
 
+    pub(super) async fn other_table_positions(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<BTreeMap<WriterId, Runs>, Error> {
+        let mut positions = BTreeMap::<WriterId, Vec<(u64, u64)>>::new();
+        for range in self
+            .position_ranges(scope.domain)
+            .await?
+            .iter()
+            .filter(|range| range.scope != scope)
+        {
+            positions
+                .entry(range.author)
+                .or_default()
+                .push((range.start, range.end));
+        }
+        Ok(positions
+            .into_iter()
+            .map(|(author, ranges)| (author, Runs::union(ranges)))
+            .collect())
+    }
+
+    pub(super) async fn contiguous_position(
+        &self,
+        scope: ResourceScope,
+        author: WriterId,
+    ) -> Result<u64, Error> {
+        let keyed = self.has_scope_key(scope);
+        let mut last = 0;
+        for log in self.frontier(scope).await?.logs {
+            let through = if keyed { log.applied } else { log.held };
+            if through == 0 {
+                continue;
+            }
+            let mut rows = self.conn.query(
+                "SELECT sequence FROM secure_position_sources WHERE scope=? AND author=? AND signer=? AND log_sequence<? AND kind<>2 ORDER BY log_sequence DESC LIMIT 1",
+                bindings(vec![SqlValue::Blob(encode(&scope)?), writer_value(author), SqlValue::Blob(log.author.as_bytes().to_vec()), SqlValue::Integer(i64::try_from(through).unwrap_or(i64::MAX))]),
+            ).await?;
+            if let Some(row) = rows.next().await? {
+                let position = u64::try_from(row.get::<i64>(0)?)
+                    .map_err(|_| Error::Corrupt("log position".into()))?;
+                last = last.max(position);
+            }
+        }
+        Ok(last)
+    }
+
+    pub(in crate::replica) async fn log_spans(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<LogSpan>, Error> {
+        let spans = collect_rows(self.conn.query(
+            "SELECT author,domain_author,start,end,start+delta FROM secure_log_ranges WHERE scope=?",
+            [encode(&scope)?],
+        ).await?).await?;
+        #[cfg(test)]
+        self.span_rows
+            .fetch_add(spans.len() as u64, Ordering::Relaxed);
+        spans
+            .into_iter()
+            .map(|row| {
+                let [
+                    SqlValue::Blob(signer),
+                    SqlValue::Blob(author),
+                    SqlValue::Integer(start),
+                    SqlValue::Integer(end),
+                    SqlValue::Integer(position),
+                ] = row.as_slice()
+                else {
+                    return Err(Error::Corrupt("log span".into()));
+                };
+                let (first, last) = interval(*start, *end)?;
+                Ok(LogSpan {
+                    signer: crate::writer::writer_key(stored_writer(signer)?)?,
+                    author: stored_writer(author)?,
+                    first,
+                    last,
+                    position: u64::try_from(*position)
+                        .map_err(|_| Error::Corrupt("log position".into()))?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn pending_at(
         &self,
         scope: ResourceScope,
+        seal: &SignedSeal,
         frontier: &[rocky_credentials::AuthorMark],
     ) -> Result<bool, Error> {
-        Ok(self
+        let any = self
             .position_ranges(scope.domain)
             .await?
             .iter()
@@ -661,7 +845,34 @@ impl<A: RowApplication> Inner<A> {
                     && frontier
                         .iter()
                         .any(|mark| mark.author == range.author && range.start <= mark.sequence)
-            }))
+            });
+        if !any {
+            return Ok(false);
+        }
+        let corrupt = || Error::Corrupt("pending log range".into());
+        let graph = self.graph_for(scope.domain)?;
+        let blob = encode(&scope)?;
+        let mut paths = tips::SealPaths::sealed(seal);
+        for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
+            let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
+            let (first, end) = interval(*start, *end)?;
+            let covered = paths
+                .path::<A>(graph, TipId(checkpoint::row_of(tip)?))?
+                .admitted_through(stored_writer(author)?, (first, end))?;
+            if let Some(last) = covered {
+                let pending = collect_rows(self.conn.query("SELECT 1 FROM secure_position_sources WHERE scope=? AND tip=? AND author=? AND sequence BETWEEN ? AND ? AND kind=0 AND pending=1 LIMIT 1", bindings(vec![
+                    SqlValue::Blob(blob.clone()),
+                    SqlValue::Blob(tip.clone()),
+                    SqlValue::Blob(author.clone()),
+                    SqlValue::Integer(i64::try_from(first).map_err(|_| corrupt())?),
+                    SqlValue::Integer(i64::try_from(last).map_err(|_| corrupt())?),
+                ])).await?).await?;
+                if !pending.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     pub(in crate::replica) async fn deferred_at(
         &self,
@@ -690,24 +901,22 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<ScopeFrontier, Error> {
         #[cfg(test)]
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
-        let mut positions = BTreeMap::<[u8; 32], (Runs, Runs)>::new();
+        let mut positions = BTreeMap::<[u8; 32], LogRuns>::new();
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = Self::target_frame_paths(graph, self.workspace.tip)?;
+        let mut paths = tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?;
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(author),SqlValue::Blob(tip),SqlValue::Integer(applied),SqlValue::Blob(domain_author),SqlValue::Integer(delta),SqlValue::Integer(start),SqlValue::Integer(end)] = row.as_slice() else { return Err(Error::Corrupt("log range".into())); };
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;
             let tip = TipId(tip.as_slice().try_into().map_err(|_| Error::Corrupt("log range tip".into()))?);
             let domain_author = stored_writer(domain_author)?;
-            let (start, mut end) = interval(*start,*end)?;
-            let path = paths.path::<A>(tip)?;
-            let domain_sequence = |n:u64| -> Result<u64,Error> { u64::try_from(i128::from(n)+i128::from(*delta)).map_err(|_| Error::Corrupt("log range coordinates".into())) };
-            if !path.admits(domain_author,domain_sequence(start)?)? { continue; }
-            if !path.admits(domain_author,domain_sequence(end)?)? {
-                end = last_admitted(start, end, |n| path.admits(domain_author, domain_sequence(n)?))?;
-            }
-            let runs=positions.entry(author).or_default();
-            runs.0.insert(start,end);
-            if *applied != 0 { runs.1.insert(start,end); }
+            let (start, end) = interval(*start,*end)?;
+            let shifted = |n: u64, delta: i128| -> Result<u64, Error> { u64::try_from(i128::from(n) + delta).map_err(|_| Error::Corrupt("log range coordinates".into())) };
+            let delta = i128::from(*delta);
+            let on_the_path = match paths.path::<A>(graph, tip)?.admitted_through(domain_author, (shifted(start, delta)?, shifted(end, delta)?))? {
+                Some(last) => Some(shifted(last, -delta)?),
+                None => None,
+            };
+            positions.entry(author).or_default().insert((start, end), on_the_path, *applied != 0);
         }
         let mut starts = BTreeMap::new();
         if let Some(id) = self.find_scope_id(scope).await? {
@@ -725,17 +934,16 @@ impl<A: RowApplication> Inner<A> {
             let start = starts.get(&author).copied().unwrap_or(0);
             let (held, applied) = positions
                 .get(&author)
-                .map_or((start, start), |(held, applied)| {
-                    (held.through(start), applied.through(start))
-                });
+                .map_or((start, start), |runs| runs.reach(start));
             if held > 0 {
                 #[cfg(test)]
                 self.frontier_author_decodes.fetch_add(1, Ordering::Relaxed);
+                let author = PublicKey::from_bytes(&author)
+                    .map_err(|_| Error::Corrupt("log range signer".into()))?;
                 logs.push(FrontierLog {
-                    author: PublicKey::from_bytes(&author)
-                        .map_err(|_| Error::Corrupt("log range signer".into()))?,
+                    author,
                     held,
-                    applied: applied.min(held),
+                    applied,
                 });
             }
         }
@@ -750,24 +958,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(frontier)
     }
-}
-
-fn last_admitted(
-    start: u64,
-    end: u64,
-    mut admits: impl FnMut(u64) -> Result<bool, Error>,
-) -> Result<u64, Error> {
-    let mut low = start;
-    let mut high = end;
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if admits(middle)? {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    Ok(low)
 }
 
 fn interval(start: i64, end: i64) -> Result<(u64, u64), Error> {
@@ -1048,28 +1238,6 @@ mod source_scan_tests {
             }
         }
         check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
-    }
-}
-
-#[cfg(test)]
-mod prefix_tests {
-    use super::last_admitted;
-
-    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-    fn last_admitted_finds_the_end_of_an_admitted_prefix_probing_only_inside_the_range() {
-        for end in 3..12u64 {
-            for last in 3..=end {
-                let found = last_admitted(3, end, |position| {
-                    assert!(
-                        (3..=end).contains(&position),
-                        "probe {position} outside 3..={end}"
-                    );
-                    Ok(position <= last)
-                })
-                .unwrap();
-                assert_eq!(found, last, "admitted prefix 3..={last} of 3..={end}");
-            }
-        }
     }
 }
 

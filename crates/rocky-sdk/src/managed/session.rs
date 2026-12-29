@@ -113,8 +113,9 @@ impl Session {
                     }
                 }
                 (None, Some(intent)) => {
-                    let (settings, revision) =
-                        request.replace(schema, &vault, intent.installation).await?;
+                    let (settings, revision) = request
+                        .replace(path, schema, &vault, intent.installation)
+                        .await?;
                     (settings, revision)
                 }
                 _ => return Err("inconsistent managed startup".into()),
@@ -320,6 +321,7 @@ impl Client<'_> {
 
     async fn replace(
         &self,
+        path: &Path,
         schema: Option<&Schema>,
         vault: &Vault,
         installation: String,
@@ -375,6 +377,7 @@ impl Client<'_> {
         }
         let response = response
             .fetched(&crate::tip_schemas::PageSource {
+                path,
                 transport: self.transport,
                 addresses: &contact.addresses(self.transport),
                 database: grant.database.scope,

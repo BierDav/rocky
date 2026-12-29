@@ -7,46 +7,82 @@ impl Node {
         node: PublicKey,
         identity: PublicKey,
         listed: crate::tip_schemas::ListedStatements,
+        installation: Option<crate::EnrollmentId>,
     ) {
+        let mut grants = self
+            .listed_statements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(listed) = listed {
-            self.listed_statements
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .grant(
-                    (node, identity),
-                    listed,
-                    rocky_platform::time::Instant::now(),
-                );
+            grants.grant(
+                (node, identity),
+                installation,
+                listed,
+                rocky_platform::time::Instant::now(),
+            );
+        } else {
+            grants.withdraw(&node);
         }
+    }
+    pub(super) async fn listed_inventory_page(
+        &self,
+        request: &rocky_credentials::TipInventoryRequest,
+    ) -> Result<rocky_credentials::TipInventoryPage, Failure> {
+        request.verify(self.domain().scope)?;
+        let (progress, page) = self
+            .listed_statements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inventory_page(request, rocky_platform::time::Instant::now())
+            .map_err(|ungranted| refused(ungranted.reason()))?;
+        let response = rocky_credentials::TipInventoryPage::new(page)?;
+        self.authorize_page(progress).await?;
+        Ok(response)
+    }
+
+    async fn authorize_page(&self, page: listed_grants::Page) -> Result<(), Failure> {
+        let (identity, node) = (page.approval.identity, page.approval.node);
+        if let Some(id) = page.approval.installation {
+            self.check_installation_listing(id, node).await?;
+        }
+        let held = self.replica.revocations().await;
+        let mut settings = self.settings.lock().await.clone();
+        settings.learn_revocations(&held)?;
+        if settings.revocations.ends_node_of(identity, node, false)
+            || settings.tombstoned(&identity)
+            || settings.tombstoned(&node)
+        {
+            return Err(refused("the enrolling node or its identity was revoked"));
+        }
+        self.listed_statements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .served(page, rocky_platform::time::Instant::now())
+            .map_err(|ungranted| refused(ungranted.reason()))
     }
     pub(super) async fn listed_statement_page(
         &self,
         request: &rocky_credentials::TipStatementsRequest,
     ) -> Result<rocky_credentials::StatementPage<serde_bytes::ByteBuf>, Failure> {
-        let mut settings = self.settings.lock().await.clone();
-        settings.learn_revocations(&self.replica.revocations().await)?;
-        let ids = request.verify(settings.database_context()?.scope)?;
-        let identity = self
+        let ids = request.verify(self.domain().scope)?;
+        let progress = self
             .listed_statements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .identity_listing(&request.node, &ids, rocky_platform::time::Instant::now())
             .map_err(|ungranted| refused(ungranted.reason()))?;
-        if settings
-            .revocations
-            .ends_node_of(identity, request.node, false)
-            || settings.tombstoned(&identity)
-            || settings.tombstoned(&request.node)
-        {
-            return Err(refused("the enrolling node or its identity was revoked"));
-        }
         let mut page = Vec::new();
         for statement in self.replica.tip_statements_by_id(&ids).await? {
             page.push(serde_bytes::ByteBuf::from(rocky_credentials::encode(
                 &statement,
             )?));
         }
-        Ok(rocky_credentials::StatementPage::new(page)?)
+        if page.len() != ids.len() {
+            return Err(refused("a listed statement is unavailable"));
+        }
+        let response = rocky_credentials::StatementPage::new(page)?;
+        self.authorize_page(progress).await?;
+        Ok(response)
     }
     pub(super) fn answer_link(
         &self,
@@ -87,7 +123,7 @@ impl Node {
             }
             drop(requests);
             let (answer, listed) = settings.answer_identity(&self.vault, &request_bytes)?;
-            self.grant_listed_statements(request.node, settings.identity, listed);
+            self.grant_listed_statements(request.node, settings.identity, listed, None);
             return Ok(rocky_credentials::IdentityReply::Enrolled(answer));
         }
         if !requests
@@ -102,6 +138,10 @@ impl Node {
             {
                 requests.remove(&oldest);
             }
+            self.listed_statements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .withdraw(&request.node);
             requests.insert(
                 request.node,
                 HeldLink {

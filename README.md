@@ -19,8 +19,8 @@ Depend on Rocky by git tag. `rocky-sdk` has no networking of its own; add
 
 ```toml
 [dependencies]
-rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44" }
-rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44" }
+rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.45" }
+rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.45" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -307,9 +307,13 @@ or application; the joiner learns them from the issuing device's answer and
 fails with `JoinError::OtherApplication` when its schema is another
 application's. The issuing device has then admitted the device, so the join
 stays unfinished: repeating it in the same directory with the right schema
-resumes it. A device's credentials last 180 days and renew at every sync with
-an admin device; a device that meets none for 180 days holds expired
-credentials (`status().credentials_expired()`) until it does.
+resumes it. A member's credentials last 180 days by default and renew with an
+admin device at a sync, or while opening when they have expired. A member whose
+credentials expired, whose access changed or whose granting admin was removed
+opens locked while it reaches no admin: reads, writes, signing and `status()`
+return `ErrorKind::CredentialsExpired` or `ErrorKind::CredentialsWithdrawn`
+until a sync renews them. A write that no peer received before expiry can still
+be refused by peers after renewal.
 `Database::invitations` lists open and redeemed invitations, and
 `cancel_invitation` ends an unused one.
 
@@ -865,7 +869,7 @@ changes it:
 | `SyncMode` | Serves peers | Reaches out |
 | --- | --- | --- |
 | `Live` (default) | Yes | Automatically sends commits and catches up with peers |
-| `Manual` | Yes | Only on `sync_now` |
+| `Manual` | Yes | On `sync_now`, and while opening to renew expired credentials or finish a first sync |
 | `Off` | No | Never |
 
 When a peer drops or closes its live link, for example because it restarts, a
@@ -1221,10 +1225,10 @@ Rocky's encryption and authorization apply on top of every transport.
 
 ```toml
 [dependencies]
-rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44" }
+rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.45" }
 
 [dev-dependencies]
-rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.44", default-features = false }
+rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.45", default-features = false }
 ```
 
 `rocky-coordinator` adds gap-free counters and admit-once claims to a

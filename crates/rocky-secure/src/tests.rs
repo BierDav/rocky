@@ -289,6 +289,13 @@ pub(crate) fn proven(
 }
 pub(crate) const LIFETIME_START: &str = "ROCKY_TEST_LIFETIME_START";
 pub(crate) fn lifetime() -> (u64, u64) {
+    if rocky_platform::entropy::simulation::installed() {
+        let today = rocky_platform::time::since_epoch().unwrap().as_secs();
+        return (
+            today - rocky_credentials::DAY,
+            today + 300 * rocky_credentials::DAY,
+        );
+    }
     static LIFETIME: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIFETIME.get_or_init(|| {
         let start = std::env::var(LIFETIME_START).ok().map_or_else(
@@ -331,16 +338,22 @@ pub(crate) fn revoking_as(
     mode: rocky_credentials::RevocationMode,
     time: u64,
 ) -> RevocationSet {
-    let statement = Revocation {
-        app,
-        issuer: publisher.public_key(),
-        time,
-        nodes: BTreeSet::new(),
-        identities: users.iter().copied().collect(),
-        capabilities: capabilities.iter().copied().collect(),
-        cut: Default::default(),
-        mode,
-    };
+    signed_removal(
+        publisher,
+        Revocation {
+            app,
+            issuer: publisher.public_key(),
+            time,
+            nodes: BTreeSet::new(),
+            identities: users.iter().copied().collect(),
+            capabilities: capabilities.iter().copied().collect(),
+            cut: Default::default(),
+            mode,
+        },
+    )
+}
+pub(crate) fn signed_removal(publisher: &PrivateKey, statement: Revocation) -> RevocationSet {
+    let app = statement.app;
     RevocationSet::try_from(vec![
         SignedRevocation::sign_in(
             statement,
@@ -1566,7 +1579,7 @@ pub(crate) mod blockers;
 mod bundles;
 mod chains;
 mod compaction;
-mod delivery;
+pub(crate) mod delivery;
 mod failed_commit;
 mod formats;
 mod generations;

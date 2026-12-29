@@ -349,38 +349,78 @@ async fn import_while_a_frame_waits(
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
     sync_with_gap(lineage, &a, &b, &keys[1], items).await;
     import_checkpoint(lineage, &a, &b, &keys[1], items).await;
-    assert!(
-        !stored(&b, "SELECT 1 FROM secure_replayed_rederive")
-            .await
-            .is_empty()
-    );
     assert_eq!(
-        stored(&b, "SELECT key FROM tags ORDER BY key").await,
-        vec![vec![text("x")], vec![text("y")]],
-        "B's own tags redo after `l`, but the clear took `old`, a row of the `tags` base"
+        stored(
+            &b,
+            "SELECT count(*) FROM secure_operations WHERE status='pending'"
+        )
+        .await,
+        vec![vec![SqlValue::Integer(1)]]
     );
     let [key] = [keys[1].clone()];
     (a, b, key, late, expected)
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn children_return_when_a_frame_that_waited_through_an_import_arrives() {
+async fn children_return_though_a_waiting_frame_never_becomes_ready() {
     let lineage = linked();
     let dir = Scratch::new().await;
     let (a, b, key, late, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    let whole = async || {
+        assert!(!marked_for_rederive(&b).await);
+        assert_eq!(tags(&b).await, expected);
+        assert_eq!(
+            b.transaction_outcome(late).await.unwrap(),
+            Some(rocky_core::replay::TransactionOutcome::Applied { sealed: false })
+        );
+        b.audit(lineage.scope("tags")).await.unwrap();
+    };
+    whole().await;
+    b.mark_rederive_for_test(lineage.scope("items"))
+        .await
+        .unwrap();
+    b.settle().await.unwrap();
+    whole().await;
     sync_scope(&lineage, &a, &b, &key, lineage.scope("items")).await;
     b.settle().await.unwrap();
-    assert_eq!(tags(&b).await, expected);
+    whole().await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_audit_tells_rows_waiting_to_be_derived_again_from_a_divergence() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let (_a, b, _, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    let tag_scope = lineage.scope("tags");
+    let lose = async |sql: &str| {
+        let inner = b.inner.lock(crate::replica::Class::Background).await;
+        inner.conn.execute(sql, ()).await.unwrap();
+    };
+    lose("DELETE FROM tags WHERE key='old'").await;
+    let diverged = b.audit(tag_scope).await;
     assert!(
-        stored(&b, "SELECT 1 FROM secure_replayed_rederive")
-            .await
-            .is_empty()
+        matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
+        "{diverged:?}"
     );
-    assert_eq!(
-        b.transaction_outcome(late).await.unwrap(),
-        Some(rocky_core::replay::TransactionOutcome::Applied { sealed: false })
+    b.mark_rederive_for_test(tag_scope).await.unwrap();
+    let waiting = b.audit(tag_scope).await;
+    assert!(
+        matches!(&waiting, Err(Error::Blocked(blockers)) if blockers.iter().all(|blocker| matches!(
+            blocker.kind,
+            rocky_core::BlockerKind::Rederiving { .. }
+        ))),
+        "{waiting:?}"
     );
-    b.audit(lineage.scope("tags")).await.unwrap();
+    b.settle().await.unwrap();
+    assert_eq!(tags(&b).await, expected);
+    b.audit(tag_scope).await.unwrap();
+    b.mark_rederive_for_test(tag_scope).await.unwrap();
+    lose("UPDATE secure_scope_state SET rows=rows+1").await;
+    let diverged = b.audit(tag_scope).await;
+    assert!(
+        matches!(&diverged, Err(error) if !matches!(error, Error::Blocked(_))),
+        "a waiting table excuses only its own rows: {diverged:?}"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -388,6 +428,10 @@ async fn no_seal_finalizes_while_rows_wait_to_be_derived_again() {
     let lineage = linked();
     let dir = Scratch::new().await;
     let (a, b, key, _, expected) = import_while_a_frame_waits(&lineage, &dir).await;
+    b.mark_rederive_for_test(lineage.scope("items"))
+        .await
+        .unwrap();
+    b.forget_why_frames_wait().await;
     let before = b.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(b.finalize_arrived(lineage.domain).await.unwrap(), 0);
     let report = b.compact(lineage.domain, 0).await.unwrap();
@@ -820,21 +864,23 @@ async fn a_forged_drop_list_is_refused_on_import() {
         assert!(b.begin_rebootstrap(forged).await.is_err());
         assert!(b.rebootstrap_progress(tag_scope).await.unwrap().is_none());
     }
-    b.seal_replayed_for_test(tag_scope)
-        .await
-        .expect("B's own records, made final as a seal B finalized itself would");
-    b.cover_for_test(tag_scope, &SealedOutcomes::default())
+    sync_scope(&lineage, &a, &b, &keys[1], lineage.scope("items")).await;
+    b.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(b.transaction_outcome(late).await.unwrap(), sealed_drop());
+    b.cover_for_test(tag_scope, &offered.statement.outcomes)
         .await
         .expect("a base stating B's own outcomes imports");
     assert!(
-        b.cover_for_test(tag_scope, &offered.statement.outcomes)
+        b.cover_for_test(tag_scope, &SealedOutcomes::default())
             .await
             .is_err(),
-        "a base that drops a tag B applied contradicts B's seal"
+        "a base that applies a tag B dropped contradicts B's seal"
     );
     assert_eq!(late, listed.transaction);
     let _ = kept;
 }
+
+mod recovery;
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn kept_outcomes_go_once_records_return_and_stay_bounded() {
@@ -877,7 +923,7 @@ async fn kept_outcomes_go_once_records_return_and_stay_bounded() {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,0,NULL,1,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,0,NULL,1,NULL,0,NULL)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(vec![clock as u8; 32]),
                     SqlValue::Blob(vec![9; 32]),
@@ -1018,6 +1064,178 @@ async fn a_rebuild_that_cannot_hold_is_stuck_until_its_inputs_change() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MissingParent {
+    HeldWithoutItsRow,
+    NotReadyYet,
+}
+
+async fn missing_parent_costs_a_bounded_number_of_replays(missing: MissingParent) {
+    const WRITES_WHILE_IT_IS_MISSING: usize = 24;
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let replica = open(&lineage, &dir, "a", &keys[0]).await;
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "p", "parent").await;
+    tag(&replica, "old", "p").await;
+    seal(&lineage, &replica).await;
+    replica.compact(lineage.domain, 0).await.unwrap();
+    let writes = session(&replica).await;
+    for row in 0..1_200 {
+        identity_insert(
+            &writes,
+            "INSERT INTO items(key,title) VALUES(?,'history')",
+            vec![text(&format!("c{row}"))],
+        )
+        .await
+        .unwrap();
+    }
+    let before = tags(&replica).await;
+    let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
+    let peer = open(&lineage, &dir, "peer", &keys[1]).await;
+    crate::tests::exchange_graphs(&replica, &peer, lineage.domain).await;
+    peer.follow_bookmark(lineage.domain, "main").await.unwrap();
+    let base = [
+        "secure_replayed_base_rows VALUES(?,?,?)",
+        "secure_replayed_seal_rows VALUES(?,?,?,?,?)",
+    ];
+    let mut kept = Vec::new();
+    for table in base {
+        let (name, _) = table.split_once(' ').unwrap();
+        kept.push(stored(&replica, &format!("SELECT * FROM {name}")).await);
+    }
+    let guard = async |sql: &str, values: Vec<SqlValue>| {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(sql, crate::storage::bindings(values))
+            .await
+            .unwrap();
+    };
+    let guarded = SqlValue::Blob(encode(&items).unwrap());
+    if missing == MissingParent::NotReadyYet {
+        guard(
+            "INSERT INTO secure_restoration_guards VALUES(?,?,?)",
+            vec![
+                guarded.clone(),
+                SqlValue::Integer(1),
+                SqlValue::Blob(vec![7; 32]),
+            ],
+        )
+        .await;
+    }
+    clear_the_parent_base_a_child_references(&replica, items).await;
+    let scanned = async || {
+        replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .alignment_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let start = scanned().await;
+    replica.settle().await.unwrap();
+    let one_replay = scanned().await - start;
+    assert!(one_replay > 1_200, "{one_replay}");
+    assert!(marked_for_rederive(&replica).await);
+    assert_eq!(replica.clock_wait().await.unwrap(), None);
+    let peer_writes = async |write: usize| {
+        identity_insert(
+            &session(&peer).await,
+            "INSERT INTO tags(key,label) VALUES(?,'peer')",
+            vec![text(&format!("w{write}"))],
+        )
+        .await
+        .unwrap();
+        sync_scope(&lineage, &peer, &replica, &keys[0], tag_scope).await;
+        replica.settle().await.unwrap();
+        replica.finalize_arrived(lineage.domain).await.unwrap();
+    };
+    let brings_the_certificate_of_a_new_device = 0;
+    peer_writes(brings_the_certificate_of_a_new_device).await;
+    let mut start = scanned().await;
+    for _ in 0..8 {
+        replica.settle().await.unwrap();
+        replica.finalize_arrived(lineage.domain).await.unwrap();
+    }
+    assert_eq!(scanned().await, start, "nothing changed since the last try");
+    if missing == MissingParent::HeldWithoutItsRow {
+        let settle_after_an_unrelated_change = async || {
+            replica
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await
+                .invalidate_context();
+            replica.settle().await.unwrap();
+            scanned().await
+        };
+        let examined_the_first_new_write = settle_after_an_unrelated_change().await;
+        assert!(examined_the_first_new_write - start < 3 * one_replay);
+        start = examined_the_first_new_write;
+        assert_eq!(
+            settle_after_an_unrelated_change().await,
+            start,
+            "a try that reads no rows keeps the known cost"
+        );
+    }
+    for write in 1..WRITES_WHILE_IT_IS_MISSING {
+        peer_writes(write).await;
+    }
+    assert!(marked_for_rederive(&replica).await);
+    assert_eq!(
+        scanned().await,
+        start,
+        "{missing:?}: {WRITES_WHILE_IT_IS_MISSING} writes do not pay for {one_replay} rows"
+    );
+    for (table, rows) in base.iter().zip(kept) {
+        for row in rows {
+            guard(&format!("INSERT OR IGNORE INTO {table}"), row).await;
+        }
+    }
+    match missing {
+        MissingParent::NotReadyYet => {
+            guard(
+                "DELETE FROM secure_restoration_guards WHERE scope=?",
+                vec![guarded],
+            )
+            .await;
+            replica.settle().await.unwrap();
+        }
+        MissingParent::HeldWithoutItsRow => {
+            let mut passes = 0;
+            while replica.clock_wait().await.unwrap().is_some() {
+                replica.recover_locally().await.unwrap();
+                passes += 1;
+                assert!(passes <= 8, "a quiet device pays for the repeat by itself");
+            }
+            assert!(
+                passes > 1,
+                "one pass alone does not pay for {one_replay} rows"
+            );
+        }
+    }
+    assert!(!marked_for_rederive(&replica).await, "{missing:?}");
+    let mut expected = before;
+    let mut arrived: Vec<_> = (0..WRITES_WHILE_IT_IS_MISSING)
+        .map(|write| vec![text(&format!("w{write}")), SqlValue::Null, SqlValue::Null])
+        .collect();
+    arrived.sort_by_key(|row| format!("{row:?}"));
+    expected.extend(arrived);
+    assert_eq!(tags(&replica).await, expected);
+    replica.audit(tag_scope).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_missing_parent_row_costs_no_replay_per_write() {
+    missing_parent_costs_a_bounded_number_of_replays(MissingParent::HeldWithoutItsRow).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_parent_not_ready_yet_costs_no_replay_per_write_and_returns_rows_once_ready() {
+    missing_parent_costs_a_bounded_number_of_replays(MissingParent::NotReadyYet).await;
+}
+
 async fn clear_the_parent_base_a_child_references(replica: &Replica, items: ResourceScope) {
     lose_the_parent_base(replica, items).await;
     replica.mark_rederive_for_test(items).await.unwrap();
@@ -1086,6 +1304,10 @@ async fn a_tip_switch_whose_replay_orphans_a_child_is_refused_and_changes_nothin
     orphans_a_tag(
         replica.follow_bookmark(lineage.domain, "dev").await,
         "switching tips would replay rows",
+    );
+    assert_eq!(
+        replica.followed_bookmark().await,
+        Some((lineage.domain, "main".into()))
     );
     assert_eq!(visible(&replica).await, before);
 }
@@ -2150,7 +2372,7 @@ async fn cover_kept_uses_row_author_so_peer_drop_is_not_applied() {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,NULL,0,NULL,0)",
+                "INSERT INTO secure_kept_outcomes VALUES(?,?,?,?,?,?,NULL,0,NULL,0,NULL)",
                 crate::storage::bindings(vec![
                     SqlValue::Blob(peer_hash.clone()),
                     SqlValue::Blob(peer_txn.to_vec()),
@@ -2213,24 +2435,37 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
     let peer_key = PrivateKey::new();
     let replica = open(&lineage, &dir, "local", &local_key).await;
     follow_main(&lineage, &replica).await;
-    let local_txn = rocky_core::Commitment::from([0x11; 32]);
+    insert(&replica, "p", "parent").await;
+    let local_txn = tag(&replica, "first", "p").await;
+    tag(&replica, "second", "p").await;
+    replica
+        .set_retention_policy(
+            lineage.scope("tags"),
+            crate::RetentionPolicy {
+                copies: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    seal(&lineage, &replica).await;
+    replica.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(
+        scalar(
+            &replica,
+            &format!(
+                "SELECT COUNT(*) FROM secure_kept_outcomes WHERE txn=X'{}'",
+                hex(&local_txn)
+            )
+        )
+        .await,
+        1
+    );
     let peer_author = peer_key.public_key().as_bytes().to_vec();
     let cap = crate::replica::replay::KEPT_OUTCOMES;
     {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         let own = inner.config.node.public_key().as_bytes().to_vec();
-        inner
-            .conn
-            .execute(
-                "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,1,1,NULL,1,NULL,0)",
-                crate::storage::bindings(vec![
-                    SqlValue::Blob(vec![0x11; 32]),
-                    SqlValue::Blob(local_txn.to_vec()),
-                    SqlValue::Blob(own.clone()),
-                ]),
-            )
-            .await
-            .unwrap();
         inner.conn.execute("BEGIN", ()).await.unwrap();
         for i in 0..(cap + 10) {
             let mut hash = [0u8; 32];
@@ -2241,7 +2476,7 @@ async fn peer_kept_outcomes_do_not_evict_local_outcomes() {
             inner
                 .conn
                 .execute(
-                    "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,?,NULL,1,NULL,0)",
+                    "INSERT INTO secure_kept_outcomes VALUES(?,?,1,?,?,?,NULL,1,NULL,0,NULL)",
                     crate::storage::bindings(vec![
                         SqlValue::Blob(hash.to_vec()),
                         SqlValue::Blob(txn.to_vec()),
@@ -2601,4 +2836,444 @@ async fn a_repaired_link_to_a_table_without_a_grant_holds_no_seal_up() {
     assert!(matches!(judged, Some(TransactionOutcome::Dropped { .. })));
     let told = reads_only_tags.transaction_outcome(link).await.unwrap();
     assert_eq!(told, judged);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_recover_the_older_table_when_its_intervening_writes_cannot_replay() {
+    recover_linked_parent(false, false, 0).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_can_recover_the_exact_checkpoint_a_peer_saved_from_this_device() {
+    recover_linked_parent(true, false, 0).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_earlier_explicit_pull_survives_alignment_at_a_later_seal() {
+    recover_linked_parent(false, true, 0).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unchanged_alignment_plans_skip_old_seals_and_base_images() {
+    let mut work = Vec::new();
+    for prefix in [4, 16] {
+        work.push(recover_linked_parent(false, false, prefix).await);
+    }
+    assert_eq!(work, [(0, 0), (0, 0)]);
+}
+
+async fn recover_linked_parent(restored: bool, archive: bool, prefix: usize) -> (u64, u64) {
+    let mut lineage = Lineage::pinned(172);
+    lineage.linked = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [173, 174].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, children) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &writer).await;
+    for n in 0..prefix {
+        insert(&writer, "old", &n.to_string()).await;
+        delete(&writer, "old").await;
+        seal(&lineage, &writer).await;
+        writer.finalize_path(lineage.domain).await.unwrap();
+    }
+    if prefix > 0 {
+        writer.compact(lineage.domain, 0).await.unwrap();
+    }
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    let first = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    let q = insert_between(&writer).await;
+    sync_scope(&lineage, &writer, &device, &key, items).await;
+    assert_eq!(titles(&device).await.len(), 2);
+    let archive = if archive {
+        let middle = seal(&lineage, &writer).await.id().unwrap();
+        writer.compact(lineage.domain, 0).await.unwrap();
+        let other_key = PrivateKey::from_bytes(&[182; 32]);
+        let other = open(&lineage, &dir, "archive", &other_key).await;
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        import_checkpoint(&lineage, &writer, &other, &other_key, items).await;
+        Some((middle, other, other_key))
+    } else {
+        None
+    };
+    insert(&writer, "r", "last").await;
+    tag(&writer, "u", "r").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    let (device, source, source_key) = if restored {
+        device.close().await;
+        for suffix in ["", "-wal"] {
+            let path = |name| dir.path().join(format!("{name}.db{suffix}"));
+            if rocky_platform::fs::exists(path("device")) {
+                rocky_platform::fs::copy(path("device"), path("backup")).unwrap();
+            }
+        }
+        let device = open(&lineage, &dir, "device", &key).await;
+        for table in [items, children] {
+            sync_scope(&lineage, &writer, &device, &key, table).await;
+        }
+        assert_eq!(
+            device.compact(lineage.domain, 0).await.unwrap().compacted,
+            Some(newer)
+        );
+        let relay_key = PrivateKey::from_bytes(&[181; 32]);
+        let relay = open(&lineage, &dir, "relay", &relay_key).await;
+        crate::tests::exchange_graphs(&device, &relay, lineage.domain).await;
+        import_checkpoint(&lineage, &device, &relay, &relay_key, items).await;
+        let saved = relay
+            .checkpoint_status(items)
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        assert_eq!(saved.signer(), key.public_key());
+        device.close().await;
+        let backup = open(&lineage, &dir, "backup", &key).await;
+        assert!(backup.begin_rebootstrap(saved).await.is_err());
+        (backup, relay, relay_key)
+    } else {
+        (device, writer.clone(), writer_key.clone())
+    };
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    device.set_lists_checkpoints(restored).await;
+    device.recover_locally().await.unwrap();
+    assert_eq!(device.scope_base_seal(items).await, Some(first));
+    assert_eq!(device.scope_base_seal(children).await, Some(newer));
+    assert!(marked_for_rederive(&device).await);
+    let needs = device.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert_eq!(
+        needs.iter().map(|need| need.scope).collect::<Vec<_>>(),
+        vec![items],
+        "{needs:?}"
+    );
+    assert_eq!(needs[0].alignment, Some(newer));
+    assert!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .waiting
+            .is_some_and(|why| why.contains("peer checkpoint"))
+    );
+    let blockers = device.blockers().await.unwrap();
+    for scope in [items, children] {
+        assert!(blockers.iter().any(|blocker| {
+            blocker.scope == crate::scope_label(&scope) && blocker.clears_by == crate::ClearsBy::AnyPeer
+                && matches!(&blocker.kind, crate::BlockerKind::Rederiving { reason: Some(reason) } if reason.contains("seal"))
+        }), "{blockers:?}");
+    }
+    device
+        .know_a_costly_wait_and_write_for_test(lineage.domain)
+        .await
+        .unwrap();
+    let mut passes = 0;
+    while device.clock_wait().await.unwrap().is_some() {
+        device.recover_locally().await.unwrap();
+        passes += 1;
+        assert!(
+            passes <= 4,
+            "a device that needs a checkpoint waits for a peer, not for the clock"
+        );
+    }
+    assert!(passes > 0);
+    let work = async || {
+        let inner = device.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner
+                .alignment_visits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            inner
+                .alignment_rows
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    let mut before = work().await;
+    if prefix > 0 {
+        let other_key = PrivateKey::from_bytes(&[220; 32]);
+        let other = open(&lineage, &dir, "no-offer", &other_key).await;
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        for pass in 0..3 {
+            assert_eq!(
+                super::passive::planning_session(
+                    &lineage,
+                    (&device, &key),
+                    (&other, &other_key),
+                    items,
+                    false
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                device.seal_rebootstraps(lineage.domain).await.unwrap(),
+                needs
+            );
+            if pass == 0 {
+                before = work().await;
+            }
+        }
+    }
+    let after = work().await;
+    let mut device = device;
+    if let Some((middle, other, other_key)) = archive {
+        crate::tests::exchange_graphs(&writer, &other, lineage.domain).await;
+        device.want_seal(lineage.domain, middle).await.unwrap();
+        let mut pages = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                device.close().await;
+                device = open(&lineage, &dir, "device", &key).await;
+            }
+            pages.push(
+                super::passive::planning_session(
+                    &lineage,
+                    (&device, &key),
+                    (&other, &other_key),
+                    items,
+                    true,
+                )
+                .await,
+            );
+            assert_eq!(device.scope_base_seal(items).await, Some(first));
+        }
+        assert_eq!(pages, [1, 0, 0]);
+        assert!(
+            !device
+                .seal_pull_scopes(lineage.domain, middle)
+                .await
+                .unwrap()
+                .contains(&items)
+        );
+    }
+    for pass in 0..2 {
+        let (mut client, mut server) = crate::network::link::testing::sessions(
+            (&device, key.clone(), lineage.credentials(3, &key)),
+            (
+                &source,
+                source_key.clone(),
+                lineage.credentials(3, &source_key),
+            ),
+        )
+        .await
+        .unwrap();
+        let ((), pages) = tokio::join!(
+            async {
+                assert!(client.rebootstrap_at_seals(&device).await.unwrap());
+                client.close().await.unwrap();
+            },
+            server.serve_counting_pages(&source)
+        );
+        assert_eq!(pages, usize::from(pass == 0));
+        assert_eq!(device.scope_base_seal(items).await, Some(newer));
+        assert!(!marked_for_rederive(&device).await);
+        assert!(
+            device
+                .seal_rebootstraps(lineage.domain)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    device.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(newer)
+    );
+    assert_eq!(titles(&device).await, titles(&writer).await);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+    if let Some(answer) = device.transaction_outcome(q).await.unwrap() {
+        assert_eq!(Some(answer), writer.transaction_outcome(q).await.unwrap());
+    }
+    (after.0 - before.0, after.1 - before.1)
+}
+
+async fn insert_between(writer: &Replica) -> Commitment {
+    let rows = identity_insert(
+        &session(writer).await,
+        "INSERT INTO items(key,title) VALUES('q','between')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    transaction(writer, rows).await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_fetch_a_child_checkpoint_after_a_parent_key_is_reused() {
+    let mut lineage = Lineage::pinned(175);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [176, 177].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (parent, child) = (lineage.scope("boards"), lineage.scope("cards"));
+    follow_main(&lineage, &writer).await;
+    board(&writer, "b", "first").await;
+    card(&writer, "c", "b").await;
+    seal(&lineage, &writer).await;
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [parent, child] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    card(&writer, "d", "b").await;
+    sync_scope(&lineage, &writer, &device, &key, child).await;
+    assert_eq!(cards(&device).await.len(), 2);
+    session(&writer)
+        .await
+        .run("DELETE FROM boards WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    board(&writer, "b", "second").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, parent).await;
+    device.recover_locally().await.unwrap();
+    assert!(marked_for_rederive(&device).await);
+    let needs = device.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert!(needs.iter().any(|need| need.scope == child), "{needs:?}");
+    let (mut client, server) = crate::network::link::testing::sessions(
+        (&device, key.clone(), lineage.credentials(3, &key)),
+        (
+            &writer,
+            writer_key.clone(),
+            lineage.credentials(3, &writer_key),
+        ),
+    )
+    .await
+    .unwrap();
+    tokio::join!(
+        async {
+            assert!(client.rebootstrap_at_seals(&device).await.unwrap());
+            client.close().await.unwrap();
+        },
+        super::pruned_peers::serve(server, &writer)
+    );
+    assert_eq!(device.scope_base_seal(child).await, Some(newer));
+    assert!(!marked_for_rederive(&device).await);
+    assert!(cards(&device).await.is_empty());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_bases_with_a_common_replay_start_keep_the_older_table() {
+    let mut lineage = Lineage::pinned(178);
+    lineage.linked = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [179, 180].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let (items, children) = (lineage.scope("items"), lineage.scope("tags"));
+    follow_main(&lineage, &writer).await;
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    let first = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    insert(&device, "local", "open").await;
+    tag(&writer, "u", "p").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    device.recover_locally().await.unwrap();
+    assert_eq!(device.scope_base_seal(items).await, Some(first));
+    assert_eq!(device.scope_base_seal(children).await, Some(newer));
+    assert!(!marked_for_rederive(&device).await);
+    assert!(
+        device
+            .seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(titles(&device).await.len(), 2);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn replay_aligns_the_second_pair_even_if_only_the_first_pair_was_marked() {
+    let mut lineage = Lineage::pinned(183);
+    lineage.linked = true;
+    lineage.coded = true;
+    let dir = Scratch::new().await;
+    let [writer_key, key] = [184, 185].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &writer_key).await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    let [items, children, boards, linked_cards] =
+        ["items", "tags", "boards", "cards"].map(|name| lineage.scope(name));
+    follow_main(&lineage, &writer).await;
+    insert(&writer, "p", "first").await;
+    tag(&writer, "t", "p").await;
+    board(&writer, "b", "first").await;
+    card(&writer, "c", "b").await;
+    seal(&lineage, &writer).await;
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    for table in [items, children, boards, linked_cards] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    let q = insert_between(&writer).await;
+    sync_scope(&lineage, &writer, &device, &key, items).await;
+    tag(&writer, "u", "p").await;
+    session(&writer)
+        .await
+        .run("DELETE FROM boards WHERE key='b'", vec![])
+        .await
+        .unwrap();
+    board(&writer, "b", "second").await;
+    let newer = seal(&lineage, &writer).await.id().unwrap();
+    writer.compact(lineage.domain, 0).await.unwrap();
+    crate::tests::exchange_graphs(&writer, &device, lineage.domain).await;
+    import_checkpoint(&lineage, &writer, &device, &key, children).await;
+    assert!(!marked_for_rederive(&device).await);
+    for table in [boards, linked_cards] {
+        import_checkpoint(&lineage, &writer, &device, &key, table).await;
+    }
+    device.recover_locally().await.unwrap();
+    assert!(marked_for_rederive(&device).await);
+    let pages = super::passive::planning_session(
+        &lineage,
+        (&device, &key),
+        (&writer, &writer_key),
+        items,
+        false,
+    )
+    .await;
+    assert_eq!(pages, 1);
+    device.finalize_path(lineage.domain).await.unwrap();
+    device.close().await;
+    let device = open(&lineage, &dir, "device", &key).await;
+    assert!(!marked_for_rederive(&device).await);
+    assert_eq!(
+        device
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        Some(newer)
+    );
+    assert_eq!(titles(&device).await, titles(&writer).await);
+    assert_eq!(tags(&device).await, tags(&writer).await);
+    assert_eq!(cards(&device).await, cards(&writer).await);
+    let query = "SELECT key,title FROM boards ORDER BY key";
+    assert_eq!(select(&device, query).await, select(&writer, query).await);
+    if let Some(answer) = device.transaction_outcome(q).await.unwrap() {
+        assert_eq!(Some(answer), writer.transaction_outcome(q).await.unwrap());
+    }
 }

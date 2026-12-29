@@ -86,20 +86,11 @@ impl<A: RowApplication> Inner<A> {
         let previous_marks = base
             .and_then(|record| record.signed.as_ref())
             .map_or(&[][..], |signed| signed.statement.identities.as_slice());
-        let bound = collect_rows(
-            self.conn
-                .query(
-                    "SELECT position FROM secure_seal_bounds WHERE scope=? AND depth=?",
-                    [id, target.depth],
-                )
-                .await?,
-        )
-        .await?;
-        let through = match bound.first().map(Vec::as_slice) {
-            Some([SqlValue::Integer(through)]) => *through,
-            None => position,
-            _ => return Err(Error::Corrupt("base history bound".into())),
-        };
+        let through = self
+            .cut_at(id, target.depth)
+            .await?
+            .filter(|cut| cut.seal == target.seal)
+            .map_or(position, |cut| cut.position);
         if through < position {
             return Err(Error::Conflict);
         }
@@ -221,8 +212,8 @@ impl<A: RowApplication> Inner<A> {
             },
             records.len() as u64,
         );
-        let mut coverage =
-            left_out::SealCoverage::new(self.graph_for(work.seal.statement.scope)?, &work.seal);
+        let graph = self.graph_for(work.seal.statement.scope)?;
+        let mut paths = tips::SealPaths::sealed(&work.seal);
         for record in &records {
             let [
                 SqlValue::Integer(position),
@@ -263,7 +254,8 @@ impl<A: RowApplication> Inner<A> {
                     work.sole.update(hash);
                 }
             } else if let Some(author) = decoded.extensions.author(&decoded.public_key)
-                && coverage.covers::<A>(
+                && paths.admits::<A>(
+                    graph,
                     decoded.extensions.tip,
                     author,
                     decoded.extensions.author_sequence,

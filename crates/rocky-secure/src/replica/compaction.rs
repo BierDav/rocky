@@ -9,7 +9,8 @@ mod anchors;
 mod base_transition;
 pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION_SCHEMA};
 mod closed_cut;
-pub(super) use closed_cut::{author_mark, names_its_transaction};
+mod cuts;
+pub(super) use closed_cut::{author_mark, names, names_its_transaction, waits_for_a_later_seal};
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -25,6 +26,7 @@ pub(super) mod rebootstrap;
 mod relief;
 mod unlisted;
 mod verdicts;
+pub(crate) use rebootstrap::TableShortOfASeal;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
 pub use unlisted::UnlistedCandidate;
 pub(crate) use unlisted::UnlistedRepair;
@@ -35,6 +37,7 @@ pub(crate) use verdicts::VERDICT_WAITS;
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 const MAX_IDLE_BASE_LAG: usize = 8;
+const SNAPSHOT_WAIT: &str = "compaction waits for the replayed rows at the seal";
 
 pub(super) const FIRST_DEAD_ROW: &str =
     "SELECT 1 FROM secure_rows INDEXED BY secure_rows_dead WHERE scope=? AND live=0 LIMIT 1";
@@ -43,19 +46,30 @@ pub(super) const NEXT_DEAD_ROWS: &str = "SELECT row,fields FROM secure_rows INDE
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_seal_anchors(scope INTEGER PRIMARY KEY,frontier BLOB NOT NULL) WITHOUT ROWID",
     FINALIZED,
+    "CREATE INDEX IF NOT EXISTS secure_compacted_era ON secure_finalized(domain,depth) WHERE compacted=1",
     SEAL_BOUNDS,
+    "CREATE INDEX IF NOT EXISTS secure_seal_era ON secure_seal_bounds(domain,depth)",
+    "CREATE INDEX IF NOT EXISTS secure_seal_position ON secure_seal_bounds(scope,position,depth)",
+    "CREATE INDEX IF NOT EXISTS secure_unpositioned_cuts ON secure_seal_bounds(domain,scope) WHERE position IS NULL",
     SEAL_DROPS,
     COMPACTION_LOST,
 ];
 const FINALIZED: &str = "CREATE TABLE IF NOT EXISTS secure_finalized(domain BLOB NOT NULL,depth INTEGER NOT NULL,seal BLOB NOT NULL,compacted INTEGER NOT NULL,PRIMARY KEY(domain,depth)) WITHOUT ROWID";
-const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
-const SEAL_DROPS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_drops(scope INTEGER NOT NULL,depth INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB,PRIMARY KEY(scope,depth,row)) WITHOUT ROWID";
+const SEAL_BOUNDS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_bounds(scope INTEGER NOT NULL,depth INTEGER NOT NULL,position INTEGER,seal BLOB NOT NULL,domain BLOB NOT NULL,PRIMARY KEY(scope,depth)) WITHOUT ROWID";
+const SEAL_DROPS: &str = "CREATE TABLE IF NOT EXISTS secure_seal_drops(scope INTEGER NOT NULL,depth INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB,seal BLOB NOT NULL,PRIMARY KEY(scope,depth,row)) WITHOUT ROWID";
 const COMPACTION_LOST: &str = "CREATE TABLE IF NOT EXISTS secure_compaction_lost(domain BLOB PRIMARY KEY,seal BLOB NOT NULL) WITHOUT ROWID";
 
 impl checkpoint::CheckpointStatement {
     fn empty_partition_off(&self, seal: Commitment) -> bool {
         self.partition.is_some() && self.frontier.is_empty() && self.seal != Some(seal)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SealCut {
+    pub(super) depth: i64,
+    pub(super) position: i64,
+    pub(super) seal: Commitment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +81,9 @@ struct Finalized {
 
 pub(crate) const DEVICE_CREDENTIAL_EXPIRED: &str =
     "the device credential expired; renew it to continue compaction";
+
+pub(super) const LINE_KEY_RETIRED: &str =
+    "the line key is no longer valid, replace it to continue compaction";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactReport {
@@ -211,28 +228,60 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn path_ids(&self, domain: Scope) -> Result<Arc<[Commitment]>, Error> {
         Ok(self.followed_path(domain)?.ids)
     }
-    fn followed_path(&self, domain: Scope) -> Result<super::tips::FollowedPath, Error> {
+    pub(super) fn followed_path(&self, domain: Scope) -> Result<super::tips::FollowedPath, Error> {
         let Some(graph) = self.graphs.get(&domain) else {
             return Ok(Default::default());
         };
         if self.workspace.followed.as_ref().map(|(scope, _)| *scope) != Some(domain) {
             return Ok(Default::default());
         }
+        self.path_at(graph, self.workspace.tip)
+    }
+    pub(super) fn path_at(
+        &self,
+        graph: &rocky_credentials::TipGraph,
+        tip: TipId,
+    ) -> Result<super::tips::FollowedPath, Error> {
         let mut cache = self
             .graph_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (domain, self.workspace.tip);
+        let key = (graph.scope, tip);
         if let Some(path) = cache.paths.get(&key) {
             return Ok(path.clone());
         }
-        let seals = tip_path_seals(graph, self.workspace.tip)?;
+        let seals = tip_path_seals(graph, tip)?;
         let ids = seals
             .iter()
             .map(|seal| seal.id().map_err(credential))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut continuations = HashMap::new();
+        let mut start = 0;
+        let open = seals
+            .last()
+            .is_none_or(|last| last.statement.tip != tip)
+            .then_some(tip);
+        for (index, current) in seals
+            .iter()
+            .map(|seal| seal.statement.tip)
+            .chain(open)
+            .enumerate()
+        {
+            if index > 0 {
+                let prior = &seals[index - 1].statement;
+                if current != TipId(ids[index - 1])
+                    || !matches!(prior.action,rocky_credentials::SealAction::Continue { schema }
+                        if graph.schema_any(prior.tip).ok() == Some(schema))
+                {
+                    start = index;
+                }
+            }
+            continuations.insert(current, (index, start));
+        }
         let path = super::tips::FollowedPath {
             seals: seals.into(),
+            continuations: Arc::new(continuations),
+            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
             ids: ids.into(),
         };
         cache.paths.insert(key, path.clone());
@@ -243,7 +292,29 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         seal: Commitment,
     ) -> Result<Option<usize>, Error> {
-        Ok(self.path_ids(domain)?.iter().position(|id| *id == seal))
+        Ok(self.followed_path(domain)?.indices.get(&seal).copied())
+    }
+    pub(super) async fn latest_finalized_on_path(
+        &self,
+        domain: Scope,
+    ) -> Result<Option<Commitment>, Error> {
+        let path = self.followed_path(domain)?;
+        let mut stored = self
+            .conn
+            .query(
+                "SELECT seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC",
+                [encode(&domain)?],
+            )
+            .await?;
+        while let Some(row) = stored.next().await? {
+            #[cfg(test)]
+            self.finalized_expansions.fetch_add(1, Ordering::Relaxed);
+            let id = checkpoint::row_of(&row.get::<Vec<u8>>(0)?)?;
+            if path.indices.contains_key(&id) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
     async fn finalized(&self, domain: Scope) -> Result<Vec<Finalized>, Error> {
         let records = collect_rows(
@@ -271,6 +342,27 @@ impl<A: RowApplication> Inner<A> {
             })
             .collect()
     }
+    pub(in crate::replica) async fn finalized_through(
+        &self,
+        domain: Scope,
+        required: Commitment,
+    ) -> Result<bool, Error> {
+        let Some(required) = self.path_index(domain, required)? else {
+            return Ok(false);
+        };
+        let latest = self.finalized_row(
+            "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+            vec![SqlValue::Blob(encode(&domain)?)],
+        ).await?;
+        let Some((_, last)) = latest else {
+            return Ok(false);
+        };
+        Ok(self
+            .path_index(domain, last)?
+            .is_some_and(|at| required <= at)
+            && self.compaction_lost(domain).await?.is_none())
+    }
+
     pub(super) async fn finalized_depth(
         &self,
         domain: Scope,
@@ -300,43 +392,6 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("finalized seal".into())),
         }
     }
-    pub(super) async fn finalized_seal_at(
-        &self,
-        domain: Scope,
-        depth: i64,
-    ) -> Result<Option<Commitment>, Error> {
-        let blob = SqlValue::Blob(encode(&domain)?);
-        if let Some((_, seal)) = self
-            .finalized_row(
-                "SELECT depth,seal FROM secure_finalized WHERE domain=? AND depth=?",
-                vec![blob.clone(), SqlValue::Integer(depth)],
-            )
-            .await?
-        {
-            return Ok(Some(seal));
-        }
-        let Some((oldest, seal)) = self
-            .finalized_row(
-                "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth LIMIT 1",
-                vec![blob],
-            )
-            .await?
-            .filter(|(oldest, _)| *oldest > depth)
-        else {
-            return Ok(None);
-        };
-        let Some(at) = self.path_index(domain, seal)? else {
-            return Ok(None);
-        };
-        let Some(index) = oldest
-            .checked_sub(depth)
-            .and_then(|behind| usize::try_from(behind).ok())
-            .and_then(|behind| at.checked_sub(behind))
-        else {
-            return Ok(None);
-        };
-        Ok(self.path_ids(domain)?.get(index).copied())
-    }
     pub(super) async fn finalized_seals(
         &self,
         domain: Scope,
@@ -356,14 +411,30 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
+        #[cfg(test)]
+        self.finalized_expansions
+            .fetch_add(seals.len() as u64, Ordering::Relaxed);
         Ok(seals)
     }
-    pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<(i64, i64)>, Error> {
+    pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
+        self.read_cuts(
+            vec![SqlValue::Integer(id)],
+            "AND position IS NOT NULL ORDER BY depth",
+        )
+        .await
+    }
+    async fn read_cuts(
+        &self,
+        params: Vec<SqlValue>,
+        selection: &'static str,
+    ) -> Result<Vec<SealCut>, Error> {
         let records = collect_rows(
             self.conn
                 .query(
-                    "SELECT depth,position FROM secure_seal_bounds WHERE scope=? ORDER BY depth",
-                    [id],
+                    format!(
+                        "SELECT depth,position,seal FROM secure_seal_bounds WHERE scope=? {selection}"
+                    ),
+                    bindings(params),
                 )
                 .await?,
         )
@@ -371,25 +442,34 @@ impl<A: RowApplication> Inner<A> {
         records
             .into_iter()
             .map(|record| match record.as_slice() {
-                [SqlValue::Integer(depth), SqlValue::Integer(position)] => Ok((*depth, *position)),
+                [
+                    SqlValue::Integer(depth),
+                    SqlValue::Integer(position),
+                    SqlValue::Blob(seal),
+                ] => Ok(SealCut {
+                    depth: *depth,
+                    position: *position,
+                    seal: checkpoint::row_of(seal)?,
+                }),
                 _ => Err(Error::Corrupt("seal bound".into())),
             })
             .collect()
     }
-    pub(super) async fn drop_seal_bounds(&self, id: i64, position: i64) -> Result<(), Error> {
-        self.conn
-            .execute(
-                "DELETE FROM secure_seal_drops WHERE scope=?1 AND depth IN(SELECT depth FROM secure_seal_bounds WHERE scope=?1 AND position<=?2)",
-                [id, position],
-            )
-            .await?;
-        self.conn
-            .execute(
-                "DELETE FROM secure_seal_bounds WHERE scope=? AND position<=?",
-                [id, position],
-            )
-            .await?;
-        Ok(())
+    pub(super) async fn latest_cut(&self, id: i64) -> Result<Option<SealCut>, Error> {
+        self.read_cuts(
+            vec![SqlValue::Integer(id)],
+            "AND position IS NOT NULL ORDER BY depth DESC LIMIT 1",
+        )
+        .await
+        .map(|mut cuts| cuts.pop())
+    }
+    pub(super) async fn cut_at(&self, id: i64, depth: i64) -> Result<Option<SealCut>, Error> {
+        self.read_cuts(
+            vec![SqlValue::Integer(id), SqlValue::Integer(depth)],
+            "AND depth=? AND position IS NOT NULL",
+        )
+        .await
+        .map(|mut cuts| cuts.pop())
     }
     pub(super) async fn seal_finalized(&self, scope: ResourceScope) -> Result<bool, Error> {
         if !self.graphs.contains_key(&scope.domain) {
@@ -398,7 +478,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(false);
         };
-        if !self.seal_bounds(id).await?.is_empty() {
+        if self.latest_cut(id).await?.is_some() {
             return Ok(true);
         }
         Ok(self
@@ -421,7 +501,7 @@ impl<A: RowApplication> Inner<A> {
         let bounds = self.seal_bounds(id).await?;
         let end = bounds
             .iter()
-            .map(|(_, position)| *position)
+            .map(|cut| cut.position)
             .filter(|position| *position > after && *position <= through)
             .min()
             .unwrap_or(through);
@@ -436,8 +516,8 @@ impl<A: RowApplication> Inner<A> {
             )
             .await?;
         if last == Some(end) {
-            for (depth, _) in bounds.iter().filter(|(_, position)| *position == end) {
-                self.apply_drops(id, *depth, overlay, sets).await?;
+            for cut in bounds.iter().filter(|cut| cut.position == end) {
+                self.apply_drops(id, cut, overlay, sets).await?;
             }
         }
         Ok(last)
@@ -445,15 +525,15 @@ impl<A: RowApplication> Inner<A> {
     async fn apply_drops(
         &self,
         id: i64,
-        depth: i64,
+        cut: &SealCut,
         overlay: Overlay,
         sets: &mut Sets,
     ) -> Result<(), Error> {
         let drops = collect_rows(
             self.conn
                 .query(
-                    "SELECT row,fields FROM secure_seal_drops WHERE scope=? AND depth=? ORDER BY row",
-                    [id, depth],
+                    "SELECT row,fields FROM secure_seal_drops WHERE scope=? AND depth=? AND seal=? ORDER BY row",
+                    bindings(vec![SqlValue::Integer(id),SqlValue::Integer(cut.depth),SqlValue::Blob(cut.seal.to_vec())]),
                 )
                 .await?,
         )
@@ -489,8 +569,8 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
     pub(super) async fn last_bound(&self, id: i64) -> Result<i64, Error> {
-        if let Some((_, position)) = self.seal_bounds(id).await?.last() {
-            return Ok(*position);
+        if let Some(cut) = self.latest_cut(id).await? {
+            return Ok(cut.position);
         }
         Ok(self
             .checkpoint_record(id, true)
@@ -526,12 +606,23 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("frame header".into()));
             };
             let e = self.oracle_header(bytes)?;
-            if e.scope.domain != domain
-                || (*pending != 0 && ready.contains(&e.scope) && self.has_scope_key(e.scope))
-            {
+            if e.scope.domain != domain {
                 continue;
             }
             let Some(author) = e.author else { continue };
+            if *pending != 0
+                && ready.contains(&e.scope)
+                && self.has_scope_key(e.scope)
+                && self.visible_frame(
+                    self.graph_for(domain)?,
+                    e.tip,
+                    author,
+                    e.author_sequence,
+                    self.workspace.tip,
+                )?
+            {
+                continue;
+            }
             if *placed != 0
                 && held_scopes.contains(&e.scope)
                 && ready.contains(&e.scope)
@@ -581,7 +672,7 @@ impl<A: RowApplication> Inner<A> {
         credential_time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
         for (scope, _) in scopes {
-            if self.direct.contains(scope) || self.importing(*scope).await? {
+            if self.import_incomplete(*scope).await? {
                 return Ok(Some(FinalizationWait::peer(
                     "a scope is being imported".into(),
                 )));
@@ -696,7 +787,7 @@ impl<A: RowApplication> Inner<A> {
             if let Some(id) = id
                 && self.has_scope_key(*scope)
                 && self.has_seal_anchor(*id).await?
-                && self.pending_at(*scope, &frontier).await?
+                && self.pending_at(*scope, seal, &frontier).await?
             {
                 return Ok(Some(FinalizationWait::peer(Self::unverified_reason(
                     *scope,
@@ -712,18 +803,20 @@ impl<A: RowApplication> Inner<A> {
             } else {
                 previous
             };
-            if let Some((author, first_missing)) = blocking_gaps(
-                &frontier,
-                &self
-                    .seal_starts(*id, previous, introductions.frontier(scope.table, at))
-                    .await?,
-                &[(*scope, *id)],
-                &held,
-                &last,
-                1,
-            )
-            .into_iter()
-            .next()
+            if let Some((author, first_missing)) = self
+                .blocking_gaps(
+                    &frontier,
+                    &self
+                        .seal_starts(*id, previous, introductions.frontier(scope.table, at))
+                        .await?,
+                    *scope,
+                    &held,
+                    &last,
+                    1,
+                )
+                .await?
+                .into_iter()
+                .next()
             {
                 let unverified = unverified.contains(scope)
                     || match id {
@@ -803,6 +896,7 @@ impl<A: RowApplication> Inner<A> {
         indexed: bool,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let mut changes = Vec::new();
         for (scope, id) in scopes {
             let bound = self.last_bound(*id).await?;
@@ -847,7 +941,8 @@ impl<A: RowApplication> Inner<A> {
                     let author = e
                         .author(&header.public_key)
                         .ok_or_else(|| denied("node author missing"))?;
-                    if Self::sealed_frame_path(graph, e.tip, seal)?
+                    if paths
+                        .path::<A>(graph, e.tip)?
                         .admits(author, e.author_sequence)?
                     {
                         change.through = *position;
@@ -864,7 +959,7 @@ impl<A: RowApplication> Inner<A> {
             }
             changes.push(change);
         }
-        self.keep_transactions_whole(domain, seal, &mut changes)
+        self.keep_transactions_whole(self.seal_depth(domain, seal).await?, seal, &mut changes)
             .await?;
         for change in &mut changes {
             change.changed = change.through > change.bound || !change.excluded.is_empty();
@@ -906,65 +1001,74 @@ type Positions = (
     BTreeMap<WriterId, BTreeSet<u64>>,
     BTreeMap<(ResourceScope, WriterId), u64>,
 );
-pub(super) fn blocking_gaps(
-    frontier: &[rocky_credentials::AuthorMark],
-    starts: &BTreeMap<WriterId, u64>,
-    scopes: &[(ResourceScope, Option<i64>)],
-    held: &BTreeMap<WriterId, positions::Runs>,
-    last: &BTreeMap<(ResourceScope, WriterId), u64>,
-    limit: usize,
-) -> Vec<(WriterId, u64)> {
-    let mut gaps = Vec::new();
-    if scopes.is_empty() {
-        return gaps;
-    }
-    for mark in frontier {
-        let from = starts.get(&mark.author).copied().unwrap_or(0);
-        if from > mark.sequence
-            || highest_missing(held.get(&mark.author), from, mark.sequence).is_none()
-        {
-            continue;
-        }
-        let threshold = scopes
-            .iter()
-            .map(|(scope, _)| last.get(&(*scope, mark.author)).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0)
-            .max(from);
-        if threshold > mark.sequence {
-            continue;
-        }
-        let positions = held.get(&mark.author);
-        let mut expected = threshold;
-        for (start, end) in positions.into_iter().flat_map(|p| p.0.iter()) {
-            if *end < expected {
+impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) async fn blocking_gaps(
+        &self,
+        frontier: &[rocky_credentials::AuthorMark],
+        starts: &BTreeMap<WriterId, u64>,
+        scope: ResourceScope,
+        held: &BTreeMap<WriterId, positions::Runs>,
+        last: &BTreeMap<(ResourceScope, WriterId), u64>,
+        limit: usize,
+    ) -> Result<Vec<(WriterId, u64)>, Error> {
+        let mut gaps = Vec::new();
+        for mark in frontier {
+            let from = starts.get(&mark.author).copied().unwrap_or(0);
+            let positions = held.get(&mark.author);
+            if from > mark.sequence || highest_missing(positions, from, mark.sequence).is_none() {
                 continue;
             }
-            if *start > mark.sequence {
+            let mut threshold = from;
+            if last
+                .get(&(scope, mark.author))
+                .is_some_and(|end| *end > from)
+            {
+                threshold = threshold.max(self.contiguous_position(scope, mark.author).await?);
+            }
+            append_gaps(&mut gaps, mark, positions, threshold, limit);
+            if gaps.len() >= limit {
                 break;
             }
-            while expected < *start && expected <= mark.sequence {
-                gaps.push((mark.author, expected));
-                if gaps.len() >= limit {
-                    return gaps;
-                }
-                expected += 1;
-            }
-            expected = expected.max(end.saturating_add(1));
         }
-        while expected <= mark.sequence {
+        Ok(gaps)
+    }
+}
+fn append_gaps(
+    gaps: &mut Vec<(WriterId, u64)>,
+    mark: &rocky_credentials::AuthorMark,
+    positions: Option<&positions::Runs>,
+    threshold: u64,
+    limit: usize,
+) {
+    let mut expected = threshold;
+    for (start, end) in positions.into_iter().flat_map(|p| p.0.iter()) {
+        if *end < expected {
+            continue;
+        }
+        if *start > mark.sequence {
+            break;
+        }
+        while expected < *start && expected <= mark.sequence {
             gaps.push((mark.author, expected));
             if gaps.len() >= limit {
-                return gaps;
+                return;
             }
-            let Some(next) = expected.checked_add(1) else {
-                break;
-            };
-            expected = next;
+            expected += 1;
         }
+        expected = expected.max(end.saturating_add(1));
     }
-    gaps
+    while expected <= mark.sequence {
+        gaps.push((mark.author, expected));
+        if gaps.len() >= limit {
+            return;
+        }
+        let Some(next) = expected.checked_add(1) else {
+            break;
+        };
+        expected = next;
+    }
 }
+
 fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> Option<u64> {
     let mut expected = to;
     if let Some(positions) = positions {
@@ -1014,6 +1118,59 @@ impl<A: RowApplication> Inner<A> {
             _ => Err(Error::Corrupt("finalized depth".into())),
         }
     }
+    async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
+        for (position, hash) in &change.excluded {
+            let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
+            let touched = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT row FROM secure_row_positions WHERE position=?",
+                        [*position],
+                    )
+                    .await?,
+            )
+            .await?;
+            for row in &touched {
+                let [SqlValue::Blob(row)] = row.as_slice() else {
+                    return Err(Error::Corrupt("row position".into()));
+                };
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
+                        bindings(vec![
+                            SqlValue::Integer(change.id),
+                            SqlValue::Blob(row.clone()),
+                        ]),
+                    )
+                    .await?;
+            }
+            self.conn
+                .execute("DELETE FROM secure_applied WHERE position=?", [*position])
+                .await?;
+            self.conn
+                .execute(
+                    "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(change.id),
+                        SqlValue::Blob(hash.clone()),
+                    ]),
+                )
+                .await?;
+            for birth in births {
+                let [author, signer, sequence] = birth.as_slice() else {
+                    return Err(Error::Corrupt("birth position".into()));
+                };
+                self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
+            }
+            for row in touched {
+                let [SqlValue::Blob(row)] = row.as_slice() else {
+                    return Err(Error::Corrupt("row position".into()));
+                };
+                self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
+            }
+        }
+        Ok(())
+    }
     async fn finalize_seal_impl(
         &mut self,
         domain: Scope,
@@ -1062,56 +1219,7 @@ impl<A: RowApplication> Inner<A> {
             .execute("DELETE FROM secure_finalization_rows", ())
             .await?;
         for change in &changed {
-            for (position, hash) in &change.excluded {
-                let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
-                let touched = collect_rows(
-                    self.conn
-                        .query(
-                            "SELECT row FROM secure_row_positions WHERE position=?",
-                            [*position],
-                        )
-                        .await?,
-                )
-                .await?;
-                for row in &touched {
-                    let [SqlValue::Blob(row)] = row.as_slice() else {
-                        return Err(Error::Corrupt("row position".into()));
-                    };
-                    self.conn
-                        .execute(
-                            "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
-                            bindings(vec![
-                                SqlValue::Integer(change.id),
-                                SqlValue::Blob(row.clone()),
-                            ]),
-                        )
-                        .await?;
-                }
-                self.conn
-                    .execute("DELETE FROM secure_applied WHERE position=?", [*position])
-                    .await?;
-                self.conn
-                    .execute(
-                        "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(change.id),
-                            SqlValue::Blob(hash.clone()),
-                        ]),
-                    )
-                    .await?;
-                for birth in births {
-                    let [author, signer, sequence] = birth.as_slice() else {
-                        return Err(Error::Corrupt("birth position".into()));
-                    };
-                    self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
-                }
-                for row in touched {
-                    let [SqlValue::Blob(row)] = row.as_slice() else {
-                        return Err(Error::Corrupt("row position".into()));
-                    };
-                    self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
-                }
-            }
+            self.move_excluded(change).await?;
         }
         let mut whole = BTreeSet::new();
         for change in &restored {
@@ -1208,11 +1316,19 @@ impl<A: RowApplication> Inner<A> {
         for change in &changes {
             self.conn
                 .execute(
-                    "INSERT OR REPLACE INTO secure_seal_bounds VALUES(?,?,?)",
-                    [change.id, depth, change.through],
+                    "INSERT OR REPLACE INTO secure_seal_bounds VALUES(?,?,?,?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(change.id),
+                        SqlValue::Integer(depth),
+                        SqlValue::Integer(change.through),
+                        SqlValue::Blob(seal_id.to_vec()),
+                        SqlValue::Blob(encode(&domain)?),
+                    ]),
                 )
                 .await?;
-            self.seal_replayed(change.id, change.through).await?;
+            self.seal_replayed(change.id, change.bound, change.through, seal_id)
+                .await?;
+            self.prune_shadowed_outcomes(Some(change.id)).await?;
         }
         self.note_unfollowed_verdicts(seal_id, &settlement).await?;
         if !before_known_seals {
@@ -1231,12 +1347,13 @@ impl<A: RowApplication> Inner<A> {
             for (row, fields) in rows {
                 self.conn
                     .execute(
-                        "INSERT INTO secure_seal_drops VALUES(?,?,?,?)",
+                        "INSERT INTO secure_seal_drops VALUES(?,?,?,?,?)",
                         bindings(vec![
                             SqlValue::Integer(id),
                             SqlValue::Integer(depth),
                             SqlValue::Blob(row.to_vec()),
                             fields.map_or(SqlValue::Null, SqlValue::Blob),
+                            SqlValue::Blob(seal_id.to_vec()),
                         ]),
                     )
                     .await?;
@@ -1573,7 +1690,7 @@ impl<A: RowApplication> Inner<A> {
                 .iter()
                 .filter(|(_, seal)| Some(*seal) == base)
                 .map(|(depth, _)| *depth)
-                .chain(self.seal_bounds(id).await?.last().map(|(depth, _)| *depth))
+                .chain(self.latest_cut(id).await?.map(|cut| cut.depth))
                 .max()
                 .unwrap_or(0);
             for (depth, seal) in seals.iter().filter(|(depth, _)| *depth > covered) {
@@ -1740,7 +1857,16 @@ impl<A: RowApplication> Inner<A> {
             }
             valid += 1;
         }
-        if valid == finalized.len() {
+        let cuts_stand = if valid < finalized.len() {
+            false
+        } else if let Some((depth, seal)) = self.newest_cut(domain).await?
+            && finalized.last().is_none_or(|last| last.depth < depth)
+        {
+            self.follows_decision(seal)?
+        } else {
+            true
+        };
+        if cuts_stand {
             self.conn
                 .execute(
                     "DELETE FROM secure_compaction_lost WHERE domain=?",
@@ -1754,6 +1880,12 @@ impl<A: RowApplication> Inner<A> {
             .rev()
             .find(|known| known.compacted)
         {
+            for (scope, id) in self.domain_scopes(domain).await? {
+                if self.base_seal(id).await?.is_none() {
+                    self.anchor_seal_coverage(scope, id).await?;
+                }
+            }
+            self.discard_displaced_cuts(domain).await?;
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO secure_compaction_lost VALUES(?,?)",
@@ -1765,7 +1897,8 @@ impl<A: RowApplication> Inner<A> {
                 .await?;
             return Ok(false);
         }
-        self.reopen_finalized(domain, &finalized, valid, restore)
+        let removed = self.discard_displaced_cuts(domain).await?;
+        self.reopen_finalized(domain, &finalized, valid, restore, removed)
             .await
     }
     pub(super) async fn newest_finalized_seal(
@@ -1798,21 +1931,21 @@ impl<A: RowApplication> Inner<A> {
         finalized: &[Finalized],
         valid: usize,
         restore: bool,
+        removed: BTreeSet<i64>,
     ) -> Result<bool, Error> {
-        let Some(first) = finalized.get(valid) else {
-            return Ok(false);
-        };
-        self.conn
-            .execute(
-                "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
-                bindings(vec![
-                    SqlValue::Blob(encode(&domain)?),
-                    SqlValue::Integer(first.depth),
-                ]),
-            )
-            .await?;
+        if let Some(first) = finalized.get(valid) {
+            self.conn
+                .execute(
+                    "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&domain)?),
+                        SqlValue::Integer(first.depth),
+                    ]),
+                )
+                .await?;
+        }
         let mut reopened = false;
-        let open = finalized[..valid].last().map_or(0, |known| known.depth);
+        let open = self.open_era(domain).await?;
         for (scope, id) in self.domain_scopes(domain).await? {
             if self.replayed_scope(scope) {
                 self.conn
@@ -1823,35 +1956,8 @@ impl<A: RowApplication> Inner<A> {
                     .await?;
                 self.forget_seal_rows(id, 0).await?;
                 reopened |= self.join_open_era(id, open).await?;
-                reopened |= !collect_rows(
-                    self.conn
-                        .query(
-                            "SELECT 1 FROM secure_seal_bounds WHERE scope=? AND depth>=? LIMIT 1",
-                            [id, first.depth],
-                        )
-                        .await?,
-                )
-                .await?
-                .is_empty();
-            }
-            let dropped = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_seal_drops WHERE scope=? AND depth>=? LIMIT 1",
-                        [id, first.depth],
-                    )
-                    .await?,
-            )
-            .await?;
-            for table in ["secure_seal_bounds", "secure_seal_drops"] {
-                self.conn
-                    .execute(
-                        format!("DELETE FROM {table} WHERE scope=? AND depth>=?"),
-                        [id, first.depth],
-                    )
-                    .await?;
-            }
-            if restore && !dropped.is_empty() {
+                reopened |= removed.contains(&id);
+            } else if restore && removed.contains(&id) {
                 self.restore_rows(scope, i64::MAX).await?;
                 self.reproject(scope).await?;
             }
@@ -1958,9 +2064,15 @@ impl<A: RowApplication> Inner<A> {
                     .map(|rows| replay::base_sets(rows).rows_summary())
             })
         };
+        let passes_on = match base {
+            Some((_, signed)) => self.passes_on(id, signed).await?,
+            None => false,
+        };
+        let covers_nothing_new = base.is_some_and(|(position, _)| *position == through);
         let unchanged = match base {
-            Some((position, signed)) => {
-                *position == through
+            Some((_, signed)) => {
+                covers_nothing_new
+                    && passes_on
                     && seal_rows().is_none_or(|summary| summary == signed.statement.rows)
                     && signed.statement.key_epoch() == Some(key_epoch)
                     && signed.statement.revocations == self.revocation_digest()?
@@ -1976,11 +2088,7 @@ impl<A: RowApplication> Inner<A> {
             _ => false,
         };
         if unchanged && !realigned {
-            self.conn
-                .execute(
-                    "DELETE FROM secure_seal_bounds WHERE scope=? AND depth<?",
-                    [id, target.depth],
-                )
+            self.fold_replayed_cuts(id, target.depth - 1, through)
                 .await?;
             if prepared.is_some() {
                 self.publish_prepared_base(id, target).await?;
@@ -1997,10 +2105,12 @@ impl<A: RowApplication> Inner<A> {
         let rows = match taken {
             Some(rows) => rows,
             None if prepared.is_some() => Vec::new(),
-            None if base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) => {
-                return Ok(false);
+            None if realigned
+                || (covers_nothing_new && !passes_on)
+                || base.is_some_and(|(_, signed)| signed.statement.seal == Some(target.seal)) =>
+            {
+                self.stored_images("secure_replayed_base", id, None).await?
             }
-            None if realigned => self.stored_images("secure_replayed_base", id, None).await?,
             None if collect_rows(
                 self.conn
                     .query(
@@ -2014,11 +2124,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 self.replayed_images(scope).await?
             }
-            None => {
-                return Err(Error::Corrupt(
-                    "a replayed scope's rows at its seal are missing".into(),
-                ));
-            }
+            None => return Err(Error::Rejected(SNAPSHOT_WAIT.into())),
         };
         let outcomes = match outcomes {
             Some(outcomes) => outcomes,
@@ -2102,14 +2208,8 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        for table in ["secure_seal_bounds", "secure_seal_drops"] {
-            self.conn
-                .execute(
-                    format!("DELETE FROM {table} WHERE scope=? AND depth<=?"),
-                    [id, target.depth],
-                )
-                .await?;
-        }
+        self.fold_replayed_cuts(id, target.depth, base.map_or(0, |(position, _)| *position))
+            .await?;
         if borrowed {
             self.publish_prepared_base(id, target).await?;
         } else {
@@ -2230,12 +2330,10 @@ impl<A: RowApplication> Inner<A> {
             .filter(|(_, signed)| signed.statement.seal.is_some());
         let mut cursor = base.map_or(0, |(position, _)| *position);
         let bound = self
-            .seal_bounds(id)
+            .cut_at(id, target.depth)
             .await?
-            .into_iter()
-            .filter(|(depth, _)| *depth == target.depth)
-            .map(|(_, position)| position)
-            .next_back();
+            .filter(|cut| cut.seal == target.seal)
+            .map(|cut| cut.position);
         if bound.is_none()
             && base.is_none_or(|(_, signed)| signed.statement.seal != Some(target.seal))
         {
@@ -2293,7 +2391,8 @@ impl<A: RowApplication> Inner<A> {
         }
         let reusable = match base {
             Some((_, signed)) => {
-                signed.statement.key_epoch() == Some(key_epoch)
+                self.passes_on(id, signed).await?
+                    && signed.statement.key_epoch() == Some(key_epoch)
                     && signed.statement.revocations == self.revocation_digest()?
                     && !self.idle_base_due(scope.domain, signed, target)?
             }
@@ -2548,10 +2647,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<Vec<Commitment>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.listed_replacements(scope).await
+    }
+    pub(crate) async fn tables_short_of_the_next_seal(
+        &self,
+        domain: Scope,
+    ) -> Result<Vec<TableShortOfASeal>, Error> {
         self.inner
             .lock(crate::replica::Class::Background)
             .await
-            .listed_replacements(scope)
+            .tables_short_of_the_next_seal(domain, now()?)
             .await
     }
     pub(crate) async fn quarantine_replacement_allowed(
@@ -2606,6 +2712,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         (target, seal): &(Finalized, SignedSeal),
         credential_time: u64,
     ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, bool), Error> {
+        if inner.signs_with_a_retired_key(credential_time) {
+            return Err(denied(LINE_KEY_RETIRED));
+        }
         let authority = inner.authority;
         let at = inner.path_index(domain, target.seal)?;
         let mut undisturbed = true;
@@ -2743,10 +2852,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok((inner, undisturbed))
     }
-    async fn deferred_until_renewal<'a>(
+    async fn deferred_compaction<'a>(
         &'a self,
         mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
         domain: Scope,
+        reason: String,
     ) -> Result<CompactReport, Error> {
         let finalized = inner.finalized(domain).await?;
         inner = flush_guard(inner, &self.inner).await?;
@@ -2758,7 +2868,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .rev()
                 .find(|known| known.compacted)
                 .map(|known| known.seal),
-            waiting: Some(DEVICE_CREDENTIAL_EXPIRED.into()),
+            waiting: Some(reason),
             ..CompactReport::default()
         })
     }
@@ -2775,7 +2885,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.require_device_credential(credential_time)?;
         let waiting = inner.finalize_ready(domain, credential_time).await?.waiting;
         if !inner.device_credential_valid(now()?) {
-            return self.deferred_until_renewal(inner, domain).await;
+            return self
+                .deferred_compaction(inner, domain, DEVICE_CREDENTIAL_EXPIRED.into())
+                .await;
         }
         let rederiving = inner
             .rederive_marked
@@ -2808,9 +2920,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .await
             {
                 Ok(compacted) => compacted,
-                Err(Error::Rejected(reason)) if reason == DEVICE_CREDENTIAL_EXPIRED => {
+                Err(Error::Rejected(reason))
+                    if matches!(
+                        reason.as_str(),
+                        DEVICE_CREDENTIAL_EXPIRED | LINE_KEY_RETIRED | SNAPSHOT_WAIT
+                    ) =>
+                {
                     let inner = self.inner.lock(crate::replica::Class::Background).await;
-                    return self.deferred_until_renewal(inner, domain).await;
+                    return self.deferred_compaction(inner, domain, reason).await;
                 }
                 Err(error) => return Err(error),
             };
@@ -2918,14 +3035,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         required: Commitment,
     ) -> Result<bool, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        let path = inner.path_ids(domain)?;
-        let Some(last) = inner.finalized(domain).await?.last().map(|row| row.seal) else {
-            return Ok(false);
-        };
-        let Some(at) = path.iter().position(|seal| *seal == last) else {
-            return Ok(false);
-        };
-        Ok(path[..=at].contains(&required) && inner.compaction_lost(domain).await?.is_none())
+        inner.finalized_through(domain, required).await
     }
 
     pub async fn compaction_status(&self, domain: Scope) -> Result<CompactionStatus, Error> {
@@ -3004,7 +3114,7 @@ impl<A: RowApplication> Inner<A> {
             self.cut_wal().await;
             transaction!(self, |inner| {
                 for &(scope, id) in &ordered {
-                    if inner.importing(scope).await? {
+                    if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
                     inner
@@ -3022,7 +3132,7 @@ impl<A: RowApplication> Inner<A> {
             for (index, &(scope, id)) in scopes.iter().enumerate() {
                 self.cut_wal().await;
                 transaction!(self, |inner| {
-                    if inner.importing(scope).await? {
+                    if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
                     inner
@@ -3121,44 +3231,13 @@ mod tests {
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_gap_at_the_maximum_sequence_terminates() {
-        use rocky_core::{AppId, DomainId, MeshId};
-        use rocky_credentials::{AuthorMark, SEAL_FORMAT, SealAction, SealStatement};
-        let domain = Scope {
-            mesh: MeshId([1; 16]),
-            app: AppId([2; 16]),
-            domain: DomainId([3; 16]),
+        let author = WriterId::from_bytes([1; 32]);
+        let mark = rocky_credentials::AuthorMark {
+            author,
+            sequence: u64::MAX,
         };
-        let scope = ResourceScope {
-            domain,
-            encryption: [4; 32],
-            table: [5; 32],
-        };
-        let mut seal = SignedSeal::sign(
-            SealStatement {
-                format: SEAL_FORMAT,
-                scope: domain,
-                tip: TipId([6; 32]),
-                advances: vec![AuthorMark {
-                    author: WriterId::from_bytes([1; 32]),
-                    sequence: 1,
-                }],
-                abandoned: Vec::new(),
-                action: SealAction::Continue { schema: [7; 32] },
-            },
-            &PrivateKey::new(),
-        )
-        .unwrap();
-        seal.statement.advances[0].sequence = u64::MAX;
-        assert_eq!(
-            blocking_gaps(
-                &seal.statement.advances,
-                &BTreeMap::from([(WriterId::from_bytes([1; 32]), u64::MAX)]),
-                &[(scope, None)],
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                32
-            ),
-            vec![(WriterId::from_bytes([1; 32]), u64::MAX)]
-        );
+        let mut gaps = Vec::new();
+        append_gaps(&mut gaps, &mark, None, u64::MAX, 32);
+        assert_eq!(gaps, vec![(author, u64::MAX)]);
     }
 }

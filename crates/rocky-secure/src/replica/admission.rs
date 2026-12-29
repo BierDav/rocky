@@ -161,16 +161,36 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .admit_chain(node, chain, now()?)
     }
+    #[cfg(test)]
     pub(crate) async fn admit_peer(
         &self,
         node: PublicKey,
         chain: &CredentialChain,
         tip: TipId,
     ) -> Result<(), Error> {
+        let presented = self
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .config
+            .credentials
+            .clone();
+        self.admit_followed_tip(node, &presented, chain, tip)
+            .await
+            .map(|_| ())
+    }
+    pub(crate) async fn admit_followed_tip(
+        &self,
+        node: PublicKey,
+        presented: &CredentialChain,
+        chain: &CredentialChain,
+        tip: TipId,
+    ) -> Result<TipId, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.allow_tip_graph(presented, chain).await?;
         inner.admit_chain(node, chain, now()?)?;
         inner.known_peers.admit(PeerId::of(node), tip);
-        Ok(())
+        Ok(inner.workspace.tip)
     }
     pub async fn configure_peers(&self, peers: impl IntoIterator<Item = PublicKey>) {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;

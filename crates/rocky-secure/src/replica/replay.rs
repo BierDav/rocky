@@ -13,6 +13,7 @@ pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
 pub(super) mod owed;
 mod rebuild;
+pub(super) use rebuild::{NO_COMMON_SEAL, Rederived, partition_rows};
 mod references;
 mod restrictions;
 mod sealed;
@@ -26,7 +27,7 @@ pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
 
-const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
+const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,CHECK(sealed=0 OR deciding_seal IS NOT NULL),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_unsealed ON secure_replayed(txn) WHERE sealed=0";
 const REPLAYED_CLOCK_INDEX: &str =
@@ -34,7 +35,7 @@ const REPLAYED_CLOCK_INDEX: &str =
 const REPLAYED_AUTHOR_INDEX: &str = "CREATE INDEX IF NOT EXISTS secure_replayed_author ON secure_replayed(scope,era,author,sequence,clock)";
 pub(crate) const KEPT_OUTCOMES: i64 = 4096;
 pub(super) const UNSEALED_WRITES_OF_A_CUT: &str = "SELECT era,clock,author,sequence,hash FROM secure_replayed WHERE +scope=? AND +sealed=0 AND (era<>? OR dropped='admission') AND hash IN (SELECT hash FROM secure_applied WHERE scope=? AND position>? AND position<=?) ORDER BY clock,author,sequence";
-const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL) WITHOUT ROWID";
+const KEPT_OUTCOMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_kept_outcomes(hash BLOB PRIMARY KEY,txn BLOB NOT NULL,scope INTEGER NOT NULL,author BLOB NOT NULL,clock INTEGER NOT NULL,sequence INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,violated TEXT,based INTEGER NOT NULL,deciding_seal BLOB) WITHOUT ROWID";
 const REPLAYED_REDERIVE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS secure_replayed_rederive(scope INTEGER PRIMARY KEY)";
 const REPLAYED_STUCK_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed_stuck(id INTEGER PRIMARY KEY CHECK(id=1),inputs BLOB NOT NULL,violation TEXT NOT NULL)";
@@ -53,7 +54,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
 
 #[derive(Clone)]
 pub(super) struct Undo {
@@ -92,8 +93,15 @@ enum LeftOut {
     NamedByTheSeal,
 }
 
+struct ReturningDecision {
+    era: i64,
+    seal: Commitment,
+    dropped: Option<Dropped>,
+}
+
 #[derive(Clone, Copy)]
 struct Rules<'a> {
+    returning: Option<&'a ReturningDecision>,
     stated: Option<&'a StatedOutcomes>,
     seal_decides_before_era: i64,
     publishes: bool,
@@ -108,6 +116,7 @@ enum Decided {
 
 impl Rules<'_> {
     const ARRIVAL: Self = Self {
+        returning: None,
         stated: None,
         seal_decides_before_era: i64::MIN,
         publishes: true,
@@ -216,7 +225,7 @@ pub(crate) fn order_bindings(scope: i64, (era, stamp): &Order) -> Result<Vec<Sql
     ])
 }
 
-const OPEN_ERA: &str = "(SELECT COALESCE(MAX(depth),0) FROM secure_finalized WHERE domain=?)";
+const OPEN_ERA: &str = "(SELECT MAX(COALESCE((SELECT MAX(depth) FROM secure_seal_bounds WHERE domain=d.id),0),COALESCE((SELECT depth FROM secure_finalized WHERE domain=d.id AND compacted=1 AND NOT EXISTS(SELECT 1 FROM secure_compaction_lost WHERE domain=d.id) LIMIT 1),0)) FROM (SELECT ? AS id) d)";
 
 pub(crate) const KEY_WAITS: &str = "a rewound transaction waits for its partition key";
 
@@ -384,7 +393,73 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct DecisionPath {
+    graph: std::sync::Weak<rocky_credentials::TipGraph>,
+    bookmark: String,
+    target: Option<TipId>,
+    seals: Option<HashSet<Commitment>>,
+}
+
 impl<A: RowApplication> Inner<A> {
+    fn resolve_decision_path(
+        &self,
+        domain: rocky_core::Scope,
+        name: &str,
+    ) -> Result<std::sync::MutexGuard<'_, DecisionPath>, Error> {
+        let graph = self
+            .graphs
+            .get(&domain)
+            .ok_or_else(|| denied("unknown tip graph"))?;
+        let mut path = self
+            .decision_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if path.graph.as_ptr() != Arc::as_ptr(graph) || path.bookmark != name {
+            *path = DecisionPath {
+                graph: Arc::downgrade(graph),
+                bookmark: name.into(),
+                target: graph.bookmark(name).map_err(credential)?,
+                seals: None,
+            };
+        }
+        Ok(path)
+    }
+
+    pub(super) fn bookmark_target(
+        &self,
+        domain: rocky_core::Scope,
+        name: &str,
+    ) -> Result<Option<TipId>, Error> {
+        Ok(self.resolve_decision_path(domain, name)?.target)
+    }
+
+    pub(super) fn follows_decision(&self, seal: Commitment) -> Result<bool, Error> {
+        let Some((domain, name)) = &self.workspace.followed else {
+            return Ok(false);
+        };
+        let mut path = self.resolve_decision_path(*domain, name)?;
+        let Some(target) = path.target else {
+            return Ok(false);
+        };
+        if let Some(seals) = &path.seals {
+            return Ok(seals.contains(&seal));
+        }
+        let ids = self.path_at(self.graph_for(*domain)?, target)?.ids;
+        Ok(path
+            .seals
+            .insert(ids.iter().copied().collect())
+            .contains(&seal))
+    }
+
+    pub(super) fn decision_stands(&self, deciding_seal: &SqlValue) -> Result<bool, Error> {
+        match deciding_seal {
+            SqlValue::Blob(seal) => self.follows_decision(checkpoint::row_of(seal)?),
+            SqlValue::Null => Ok(false),
+            _ => Err(Error::Corrupt("deciding seal".into())),
+        }
+    }
+
     async fn outcome_of(
         &self,
         transaction: Commitment,
@@ -403,6 +478,7 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Integer(sealed),
                 violated,
                 SqlValue::Integer(based),
+                deciding_seal,
             ] = row.as_slice()
             else {
                 return Err(corrupt());
@@ -417,7 +493,8 @@ impl<A: RowApplication> Inner<A> {
                 _ => return Err(corrupt()),
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
-            let (rank, outcome) = match (reason, *sealed != 0, *based != 0) {
+            let on_path = self.decision_stands(deciding_seal)?;
+            let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),
                 (None, false, true) => (2, None),
@@ -431,10 +508,16 @@ impl<A: RowApplication> Inner<A> {
                 decided = Some((rank, outcome, violated));
             }
         }
-        match decided {
-            Some((_, outcome, violated)) => Ok(outcome.map(|outcome| (outcome, violated))),
-            None => self.checkpoint_listed_drop(transaction).await,
+        let Some((rank, outcome, violated)) = decided else {
+            return self.checkpoint_listed_drop(transaction).await;
+        };
+        if rank > 1
+            && let Some(listed @ (TransactionOutcome::Dropped { sealed: true, .. }, _)) =
+                self.checkpoint_listed_drop(transaction).await?
+        {
+            return Ok(Some(listed));
         }
+        Ok(outcome.map(|outcome| (outcome, violated)))
     }
 }
 
@@ -476,6 +559,55 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(positions)
     }
+    pub async fn pruned_sealed_positions(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<BTreeMap<Commitment, (i64, rocky_core::SecureStamp)>, Error> {
+        let corrupt = || Error::Corrupt("pruned position".into());
+        let inner = self.inner.lock(Class::Background).await;
+        let path = inner.followed_path(domain)?.indices;
+        let mut positions: BTreeMap<Commitment, Order> = BTreeMap::new();
+        for row in collect_rows(
+            inner
+                .conn
+                .query(
+                    "SELECT clock,author,sequence,txn,deciding_seal FROM secure_kept_outcomes k WHERE sealed=1 AND based=0 AND deciding_seal IS NOT NULL AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.txn=k.txn)",
+                    (),
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Integer(clock),
+                SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
+                SqlValue::Blob(txn),
+                SqlValue::Blob(seal),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let seal = checkpoint::row_of(seal)?;
+            let Some(era) = path.get(&seal) else {
+                continue;
+            };
+            let order = (
+                *era as i64,
+                Stamp {
+                    clock: stored_clock(*clock)?,
+                    author: stored_writer(author)?,
+                    sequence: *sequence as u64,
+                },
+            );
+            let txn = Commitment::try_from(txn.as_slice()).map_err(|_| corrupt())?;
+            positions
+                .entry(txn)
+                .and_modify(|least| *least = least.clone().min(order.clone()))
+                .or_insert(order);
+        }
+        Ok(positions)
+    }
     pub async fn base_covers(
         &self,
         scope: ResourceScope,
@@ -513,12 +645,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;
-        transaction!(inner, |inner| inner.seal_replayed(id, i64::MAX).await)
+        transaction!(inner, |inner| inner
+            .seal_replayed(id, 0, i64::MAX, [0; 32])
+            .await)
     }
 }
 
@@ -1031,7 +1165,7 @@ impl<A: RowApplication> Inner<A> {
         path: Option<&super::schemas::PathFields>,
     ) -> Result<Result<(), BrokenReference>, Error> {
         self.deferring_foreign_keys_or_rollback(async || {
-            self.conn.execute("SAVEPOINT rebuild_replayed", ()).await?;
+            let rebuild_replayed_point = self.savepoint("rebuild_replayed").await?;
             let result = async {
                 self.keep_trigger_bodies_on_rename(true).await?;
                 let set_aside = self.set_aside(installed, schema, tables, path).await;
@@ -1058,14 +1192,12 @@ impl<A: RowApplication> Inner<A> {
                     Ok(Ok(()))
                 }
                 Ok(Err(broken)) => {
-                    self.conn
-                        .execute("ROLLBACK TO rebuild_replayed", ())
-                        .await?;
+                    self.rollback_to(&rebuild_replayed_point).await?;
                     self.conn.execute("RELEASE rebuild_replayed", ()).await?;
                     Ok(Err(broken))
                 }
                 Err(error) => {
-                    let _ = self.conn.execute("ROLLBACK TO rebuild_replayed", ()).await;
+                    let _ = self.rollback_to(&rebuild_replayed_point).await;
                     let _ = self.conn.execute("RELEASE rebuild_replayed", ()).await;
                     Err(error)
                 }
@@ -1311,11 +1443,14 @@ impl<A: RowApplication> Inner<A> {
             };
             let frame = self.frame(super::checkpoint::hash_of(hash)?).await?;
             let visible = match &frame {
-                Some(frame) => {
-                    self.visible_in_workspace(&frame.operation()?)?
-                        && self.row_payload(frame)?.intent().is_some()
+                Some(frame) if self.visible_in_workspace(frame.operation_ref()?)? => {
+                    let extension = &frame.operation_ref()?.header.extensions;
+                    if self.opening_key(extension.scope, extension.generation).is_none() {
+                        return Ok(false);
+                    }
+                    self.row_payload(frame)?.intent().is_some()
                 }
-                None => false,
+                _ => false,
             };
             if visible != (*replayed != 0) {
                 return Ok(false);
@@ -1358,6 +1493,7 @@ impl<A: RowApplication> Inner<A> {
             }
             redo.sort_by(|a, b| a.order.cmp(&b.order));
             let rules = Rules {
+                returning: None,
                 stated: Some(stated),
                 seal_decides_before_era: era,
                 publishes: false,
@@ -1519,17 +1655,24 @@ impl<A: RowApplication> Inner<A> {
         Ok(differing)
     }
 
-    pub(super) async fn seal_replayed(&self, scope: i64, through: i64) -> Result<(), Error> {
-        const SEALING: &str = "scope=?1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position<=?2)";
+    pub(super) async fn seal_replayed(
+        &self,
+        scope: i64,
+        after: i64,
+        through: i64,
+        seal: Commitment,
+    ) -> Result<(), Error> {
+        const SEALING: &str = "+scope=?1 AND +sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1 AND position>?2 AND position<=?3)";
         if let Some(author) = self.node_author.as_ref().map(|author| author.writer) {
             for row in collect_rows(
                 self.conn
                     .query(
                         format!(
-                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?3"
+                            "SELECT DISTINCT txn FROM secure_replayed WHERE {SEALING} AND author=?4"
                         ),
                         bindings(vec![
                             SqlValue::Integer(scope),
+                            SqlValue::Integer(after),
                             SqlValue::Integer(through),
                             writer_value(author),
                         ]),
@@ -1551,16 +1694,22 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute(
                 format!("INSERT OR IGNORE INTO secure_schema_drops SELECT txn,(SELECT o.author FROM secure_operations o WHERE o.hash=secure_replayed.hash),clock,dropped FROM secure_replayed WHERE {SEALING} AND dropped='constraint' AND EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash)"),
-                [scope, through],
+                [scope, after, through],
             )
             .await?;
         self.conn
             .execute(
-                format!("UPDATE secure_replayed SET sealed=1,undo=NULL WHERE {SEALING}"),
-                [scope, through],
+                format!(
+                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4 WHERE {SEALING}"
+                ),
+                bindings(vec![
+                    SqlValue::Integer(scope),
+                    SqlValue::Integer(after),
+                    SqlValue::Integer(through),
+                    SqlValue::Blob(seal.to_vec()),
+                ]),
             )
             .await?;
-        self.prune_shadowed_outcomes(Some(scope)).await?;
         #[cfg(any(test, feature = "qualification"))]
         self.crash_at(|point| point == CrashPoint::UndoDeletion)?;
         Ok(())
@@ -1630,17 +1779,17 @@ impl<A: RowApplication> Inner<A> {
         check_unsettled: bool,
         decided: Decided,
     ) -> Result<(Vec<Replayed>, Option<Dropped>, bool), Error> {
-        self.conn.execute("SAVEPOINT intents", ()).await?;
+        let intents_point = self.savepoint("intents").await?;
         let outcome = async {
             let (mut replayed, dropped) =
                 self.replay_intents(intents, deferred_all, decided).await?;
             let mut withheld = false;
             if dropped.is_some() {
-                self.conn.execute("ROLLBACK TO intents", ()).await?;
+                self.rollback_to(&intents_point).await?;
                 self.clear_applied_cache();
                 replayed.clear();
             } else if check_unsettled && self.has_foreign_key_violation().await? {
-                self.conn.execute("ROLLBACK TO intents", ()).await?;
+                self.rollback_to(&intents_point).await?;
                 self.clear_applied_cache();
                 replayed.clear();
                 withheld = true;
@@ -1654,7 +1803,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(result)
             }
             Err(error) => {
-                let _ = self.conn.execute("ROLLBACK TO intents", ()).await;
+                let _ = self.rollback_to(&intents_point).await;
                 let _ = self.conn.execute("RELEASE intents", ()).await;
                 self.clear_applied_cache();
                 Err(error)
@@ -1669,9 +1818,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let (_, deferred_drop) = self
             .deferring_foreign_keys(async || {
-                self.conn.execute("SAVEPOINT intents_fk", ()).await?;
+                let intents_fk_point = self.savepoint("intents_fk").await?;
                 let res = self.replay_intents(intents, true, decided).await;
-                let rb = self.conn.execute("ROLLBACK TO intents_fk", ()).await;
+                let rb = self.rollback_to(&intents_fk_point).await;
                 let rel = self.conn.execute("RELEASE intents_fk", ()).await;
                 self.clear_applied_cache();
                 let res = res?;
@@ -1692,7 +1841,11 @@ impl<A: RowApplication> Inner<A> {
         rules: Rules<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
-            let stated = rules.stated.and_then(|stated| stated.get(&transaction));
+            let deciding_seal = rules.returning.map(|prior| prior.seal);
+            let stated = rules
+                .returning
+                .map(|prior| &prior.dropped)
+                .or_else(|| rules.stated.and_then(|stated| stated.get(&transaction)));
             if let Some(Some(dropped)) = stated {
                 for (frame, .., member) in intents {
                     self.record_replayed(
@@ -1701,6 +1854,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(dropped),
                         &[],
                         era,
+                        deciding_seal,
                     )
                     .await?;
                 }
@@ -1727,6 +1881,7 @@ impl<A: RowApplication> Inner<A> {
                             Some(&reason.into()),
                             &[],
                             era,
+                            deciding_seal,
                         )
                         .await?;
                     }
@@ -1778,6 +1933,10 @@ impl<A: RowApplication> Inner<A> {
                 dropped = None;
                 withheld = true;
             }
+            if deciding_seal.is_some() && dropped.is_some() {
+                dropped = None;
+                withheld = true;
+            }
             if withheld {
                 for (frame, ..) in intents {
                     let id = self.scope_id(frame.scope()?).await?;
@@ -1794,6 +1953,7 @@ impl<A: RowApplication> Inner<A> {
                     dropped.as_ref(),
                     undo,
                     era,
+                    deciding_seal,
                 )
                 .await?;
                 let scope = frame.scope()?;
@@ -1867,15 +2027,69 @@ impl<A: RowApplication> Inner<A> {
         })
     }
 
+    async fn take_replay_decision(&self, hash: Hash) -> Result<Option<ReturningDecision>, Error> {
+        let sql = "DELETE FROM secure_replayed WHERE hash=? RETURNING era,sealed,deciding_seal,dropped,violated";
+        let records = collect_rows(self.conn.query(sql, [hash.as_bytes().to_vec()]).await?).await?;
+        let Some(record) = records.first() else {
+            return Ok(None);
+        };
+        let [
+            SqlValue::Integer(era),
+            SqlValue::Integer(sealed),
+            seal,
+            dropped,
+            violated,
+        ] = record.as_slice()
+        else {
+            return Err(Error::Corrupt("returning replay decision".into()));
+        };
+        let (1, SqlValue::Blob(seal)) = (*sealed, seal) else {
+            return Ok(None);
+        };
+        let seal = checkpoint::row_of(seal)?;
+        if !self.follows_decision(seal)? {
+            return Ok(None);
+        }
+        let dropped = match dropped {
+            SqlValue::Null => None,
+            SqlValue::Text(reason) => Some(Dropped {
+                reason: reason_named(reason)?,
+                violated: match violated {
+                    SqlValue::Text(value) => Some(value.clone()),
+                    _ => None,
+                },
+            }),
+            _ => return Err(Error::Corrupt("returning replay decision".into())),
+        };
+        Ok(Some(ReturningDecision {
+            era: *era,
+            seal,
+            dropped,
+        }))
+    }
+
+    async fn precedes_a_sealed_write(&self, id: i64, order: &Order) -> Result<bool, Error> {
+        Ok(!collect_rows(self.conn.query(
+            "SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND r.dropped IS NULL AND (r.era,r.clock,r.author,r.sequence)>(?,?,?,?) LIMIT 1",
+            bindings(order_bindings(id, order)?),
+        ).await?).await?.is_empty())
+    }
+
     pub(super) async fn replay_arrival(
         &self,
         transaction: (Commitment, u16),
         intents: &[Replaying<'_>],
         time: u64,
+        returning: Option<Hash>,
     ) -> Result<(), Error> {
+        let decision = match returning {
+            Some(hash) => self.take_replay_decision(hash).await?,
+            None => None,
+        };
         let mut starts = Vec::with_capacity(intents.len());
-        let mut era = None;
-        for (frame, ..) in intents {
+        let mut era = decision.as_ref().map(|prior| prior.era);
+        for (frame, intent, ..) in intents {
+            self.note_left_out_heads(frame, &intent.base).await?;
             let header = &frame.operation_ref()?.header;
             let scope = header.extensions.scope;
             let era = match era {
@@ -1883,6 +2097,15 @@ impl<A: RowApplication> Inner<A> {
                 None => *era.insert(self.open_era(scope.domain).await?),
             };
             starts.push((self.scope_id(scope).await?, (era, stamp(header))));
+        }
+        for (id, order) in &starts {
+            if decision
+                .as_ref()
+                .is_some_and(|prior| prior.dropped.is_none())
+                && self.precedes_a_sealed_write(*id, order).await?
+            {
+                self.mark_rederive(Some(*id)).await?;
+            }
         }
         if transaction.1 > 1 {
             for row in collect_rows(
@@ -1919,11 +2142,13 @@ impl<A: RowApplication> Inner<A> {
             Box::pin(self.redo(redo, time)).await?;
             let redo = after;
             let mut admitted = true;
-            for (frame, .., member) in intents {
-                let header = &frame.operation_ref()?.header;
-                let place = (i64::from(*member), i64::from(transaction.1));
-                let open = self.open_era(header.extensions.scope.domain).await?;
-                admitted &= self.left_out(header, place, open).await? == LeftOut::No;
+            if decision.is_none() {
+                for (frame, .., member) in intents {
+                    let header = &frame.operation_ref()?.header;
+                    let place = (i64::from(*member), i64::from(transaction.1));
+                    let open = self.open_era(header.extensions.scope.domain).await?;
+                    admitted &= self.left_out(header, place, open).await? == LeftOut::No;
+                }
             }
             let own = own.map_or_else(Vec::new, |own| own.members);
             let mut opened = Vec::with_capacity(own.len());
@@ -1945,7 +2170,7 @@ impl<A: RowApplication> Inner<A> {
                     return Err(Error::Rejected(KEY_WAITS.into()));
                 }
                 let payload = self.row_payload(&frame)?;
-                let grants = self.replay_authority(&frame, admitted, time);
+                let grants = self.replay_authority(&frame, admitted);
                 opened.push((frame, payload, grants, member));
             }
             let mut joined: Vec<Replaying<'_>> = intents.to_vec();
@@ -1964,6 +2189,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(&DropReason::Admission.into()),
                         &[],
                         era,
+                        None,
                     )
                     .await?;
                 }
@@ -1976,8 +2202,12 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
-            Box::pin(self.replay_transaction(transaction, &joined, era, time, Rules::ARRIVAL))
-                .await?;
+            let rules = Rules {
+                returning: decision.as_ref(),
+                publishes: decision.is_none(),
+                ..Rules::ARRIVAL
+            };
+            Box::pin(self.replay_transaction(transaction, &joined, era, time, rules)).await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
@@ -2003,7 +2233,8 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(LeftOut::No);
         }
-        let path = Self::sealed_frame_path(graph, extension.tip, seal)?;
+        let mut paths = tips::SealPaths::sealed(seal);
+        let path = paths.path::<A>(graph, extension.tip)?;
         if !path.reaches_source() {
             return Ok(LeftOut::No);
         }
@@ -2124,7 +2355,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(eras.len() > 1)
     }
 
-    async fn open_era(&self, domain: rocky_core::Scope) -> Result<i64, Error> {
+    pub(super) async fn open_era(&self, domain: rocky_core::Scope) -> Result<i64, Error> {
         match collect_rows(
             self.conn
                 .query(format!("SELECT {OPEN_ERA}"), [encode(&domain)?])
@@ -2150,11 +2381,10 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
         admitted_before: bool,
-        time: u64,
     ) -> Option<Vec<rocky_core::ResourceGrant>> {
         match admitted_before {
             true => self.historical_frame_authority(frame).ok(),
-            false => self.admitted_frame_authority(frame, time).ok(),
+            false => self.admitted_frame_authority(frame).ok(),
         }
     }
     async fn redo_under(&self, redo: Vec<Redo>, time: u64, rules: Rules<'_>) -> Result<(), Error> {
@@ -2196,8 +2426,8 @@ impl<A: RowApplication> Inner<A> {
                     false => LeftOut::No,
                 };
                 let grants = match left_out {
-                    LeftOut::No => self.replay_authority(&frame, admitted, time),
-                    LeftOut::ByARevokedAuthor => self.replay_authority(&frame, false, time),
+                    LeftOut::No => self.replay_authority(&frame, admitted),
+                    LeftOut::ByARevokedAuthor => self.replay_authority(&frame, false),
                     LeftOut::NamedByTheSeal => None,
                 };
                 opened.push((frame, payload, grants, member));
@@ -2223,6 +2453,7 @@ impl<A: RowApplication> Inner<A> {
                         Some(&DropReason::Admission.into()),
                         &[],
                         era,
+                        None,
                     )
                     .await?;
                 }
@@ -2246,6 +2477,7 @@ impl<A: RowApplication> Inner<A> {
         dropped: Option<&Dropped>,
         undo: &[Undo],
         era: Option<i64>,
+        deciding_seal: Option<Commitment>,
     ) -> Result<(), Error> {
         let operation = frame.operation_ref()?;
         let header = &operation.header;
@@ -2269,7 +2501,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,0,?,?,NULL)"),
+                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,?,?,?,NULL,?)"),
                 bindings(vec![
                     SqlValue::Integer(id),
                     era.map_or(SqlValue::Null, SqlValue::Integer),
@@ -2284,10 +2516,12 @@ impl<A: RowApplication> Inner<A> {
                     dropped.map_or(SqlValue::Null, |dropped| {
                         SqlValue::Text(reason_name(dropped.reason).into())
                     }),
-                    undo_blob(undo)?,
+                    SqlValue::Integer(i64::from(deciding_seal.is_some())),
+                    if deciding_seal.is_some() { SqlValue::Null } else { undo_blob(undo)? },
                     dropped
                         .and_then(|dropped| dropped.violated.clone())
                         .map_or(SqlValue::Null, SqlValue::Text),
+                    deciding_seal.map_or(SqlValue::Null, |seal| SqlValue::Blob(seal.to_vec())),
                 ]),
             )
             .await?;

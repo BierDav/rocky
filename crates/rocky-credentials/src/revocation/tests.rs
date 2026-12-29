@@ -1098,3 +1098,30 @@ fn a_device_is_not_gone_while_a_chain_names_no_holder() {
     assert!(gone(&[&linked]));
     assert!(!gone(&[&unnamed, &linked]));
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn unchanged_exchange_reuses_ids_only_until_a_live_set_boundary() {
+    let publisher = PrivateKey::new();
+    let issuing = issuer(&publisher);
+    let revoked = signed(
+        statement(&issuing.0, NOW, PrivateKey::new().public_key()),
+        &issuing,
+    );
+    let expiry = revoked.expiry_day() * DAY;
+    let held = single(&revoked);
+    let before = held.exchange_digest(NOW).unwrap();
+    let reads = EXCHANGE_IDS.get();
+    assert_eq!(held.clone().exchange_digest(expiry - 1).unwrap(), before);
+    assert_eq!(EXCHANGE_IDS.get(), reads);
+    let after = held.exchange_digest(expiry).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(after, RevocationSet::new().exchange_digest(expiry).unwrap());
+    assert_eq!(held.exchange_digest(NOW).unwrap(), before);
+    let (_, certificates) = forked_links();
+    let mut set = RevocationSet::new();
+    for certificate in certificates {
+        let old = set.exchange_digest(NOW).unwrap();
+        set.link(certificate).unwrap();
+        assert_ne!(set.exchange_digest(NOW).unwrap(), old);
+    }
+}

@@ -197,7 +197,7 @@ async fn titles(device: &Device) -> Result<Vec<String>, Failure> {
 }
 
 struct Moved {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     hub: Arc<Hub>,
     old: Device,
     new: Device,
@@ -261,7 +261,7 @@ async fn moved() -> Result<Moved, Failure> {
         ["after the link", "before the move"]
     );
     Ok(Moved {
-        _root: root,
+        root,
         hub,
         old,
         new,
@@ -341,6 +341,69 @@ async fn an_owner_who_moved_devices_unlinks_dead_members_and_another_member_keep
     );
     unlink_dead(&moved, &moved.third).await?;
     syncs_a_later_write(&moved, 5, "after the third member").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reopened_after_the_inviting_device_was_unlinked_renews_by_syncing_alone()
+-> Result<(), Failure> {
+    reopen_after_unlink(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reopened_after_learning_of_the_inviting_devices_unlink_renews()
+-> Result<(), Failure> {
+    reopen_after_unlink(true).await
+}
+
+async fn reopen_after_unlink(restart_after_sync: bool) -> Result<(), Failure> {
+    let mut moved = moved().await?;
+    let old = device_of(&moved.old).await?;
+    moved.old.close().await;
+    moved.worker.close().await;
+    moved.new.database.unlink(old).await?;
+    let reopen = || async {
+        Device::new(
+            crate::common::configuration(
+                &moved.root.path().join("worker"),
+                &wards(),
+                None,
+                Some(crate::common::external_identity(
+                    &moved.root.path().join("worker"),
+                )),
+                Some(Network::Owned(moved.hub.connector("worker"))),
+            )
+            .open()
+            .await?,
+        )
+    };
+    moved.worker = reopen().await?;
+    if restart_after_sync {
+        let first = moved.worker.database.sync_now().await;
+        moved.worker.close().await;
+        moved.worker = reopen()
+            .await
+            .map_err(|error| format!("reopening after the unlink: {error}"))?;
+        let saved = crate::common::authority_json(&moved.root.path().join("worker"), "identity")?;
+        let removals: rocky_credentials::RevocationSet =
+            serde_json::from_value(saved["revocations"].clone())?;
+        assert_eq!(removals.len(), 1, "{first:?}");
+    }
+    let new = moved.new.node().await;
+    let mut outcomes = Vec::new();
+    for _ in 0..4 {
+        let outcome = moved.worker.database.sync_now().await;
+        if outcome.as_ref().is_ok_and(|report| {
+            report
+                .peers()
+                .iter()
+                .any(|peer| peer.node.to_string() == new && peer.reconciled())
+        }) {
+            break;
+        }
+        outcomes.push(outcome.map(|report| format!("{report:?}")));
+    }
+    assert!(outcomes.len() < 4, "never renewed: {outcomes:?}");
+    syncs_a_later_write(&moved, 3, "after the unlink").await
 }
 
 #[tokio::test(flavor = "multi_thread")]

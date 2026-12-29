@@ -328,7 +328,7 @@ fn receipt_bytes(
     )
 }
 
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 pub const MAX_MESSAGE: usize = 3 * crate::MAX_REVOCATION_SET_BYTES;
 
 #[derive(Serialize, Deserialize)]
@@ -345,15 +345,18 @@ pub enum PeerRequest {
         manifest: Commitment,
     },
     TipStatements(Box<TipStatementsRequest>),
+    TipInventory(Box<TipInventoryRequest>),
 }
 
 pub const TIP_STATEMENT_PAGE: usize = 32;
+pub const TIP_INVENTORY_PAGE: usize = 1024;
+pub type TipInventoryPage = StatementPage<serde_bytes::ByteArray<32>, TIP_INVENTORY_PAGE>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatementPage<T>(Vec<T>);
-impl<T> StatementPage<T> {
+pub struct StatementPage<T, const LIMIT: usize = TIP_STATEMENT_PAGE>(Vec<T>);
+impl<T, const LIMIT: usize> StatementPage<T, LIMIT> {
     pub fn new(items: Vec<T>) -> Result<Self, Error> {
-        if items.len() > TIP_STATEMENT_PAGE {
+        if items.len() > LIMIT {
             return Err(denied("tip statement page quota"));
         }
         Ok(Self(items))
@@ -362,30 +365,26 @@ impl<T> StatementPage<T> {
         &self.0
     }
 }
-impl<T: Serialize> Serialize for StatementPage<T> {
+impl<T: Serialize, const LIMIT: usize> Serialize for StatementPage<T, LIMIT> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
 }
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for StatementPage<T> {
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for StatementPage<T, LIMIT> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Bounded<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Bounded<T> {
+        struct Bounded<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de> for Bounded<T, LIMIT> {
             type Value = Vec<T>;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(
-                    formatter,
-                    "at most {TIP_STATEMENT_PAGE} tip statement entries"
-                )
+                write!(formatter, "at most {LIMIT} tip statement entries")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut entries: A,
             ) -> Result<Vec<T>, A::Error> {
-                let mut items =
-                    Vec::with_capacity(entries.size_hint().unwrap_or(0).min(TIP_STATEMENT_PAGE));
+                let mut items = Vec::with_capacity(entries.size_hint().unwrap_or(0).min(LIMIT));
                 while let Some(item) = entries.next_element()? {
-                    if items.len() == TIP_STATEMENT_PAGE {
+                    if items.len() == LIMIT {
                         return Err(serde::de::Error::invalid_length(items.len() + 1, &self));
                     }
                     items.push(item);
@@ -393,9 +392,60 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for StatementPage<T> {
                 Ok(items)
             }
         }
-        Ok(Self(
-            deserializer.deserialize_seq(Bounded(std::marker::PhantomData))?,
-        ))
+        Ok(Self(deserializer.deserialize_seq(Bounded::<T, LIMIT>(
+            std::marker::PhantomData,
+        ))?))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TipInventoryRequest {
+    pub node: PublicKey,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    pub digest: Commitment,
+    pub offset: u64,
+    signature: Signature,
+}
+
+impl TipInventoryRequest {
+    pub fn sign(
+        database: rocky_core::Scope,
+        digest: Commitment,
+        offset: u64,
+        node: &PrivateKey,
+    ) -> Result<Self, Error> {
+        let body = Self::body(database, node.public_key(), digest, offset)?;
+        Ok(Self {
+            node: node.public_key(),
+            digest,
+            offset,
+            signature: node.sign(&body),
+        })
+    }
+
+    pub fn verify(&self, database: rocky_core::Scope) -> Result<(), Error> {
+        if !self.node.verify(
+            &Self::body(database, self.node, self.digest, self.offset)?,
+            &self.signature,
+        ) {
+            return Err(denied(
+                "the tip inventory request is not signed by its node",
+            ));
+        }
+        Ok(())
+    }
+
+    fn body(
+        database: rocky_core::Scope,
+        node: PublicKey,
+        digest: Commitment,
+        offset: u64,
+    ) -> Result<Vec<u8>, Error> {
+        signing_bytes(
+            "rocky.peer.tip-inventory.v1",
+            &(database, node, digest, offset),
+        )
     }
 }
 
@@ -468,7 +518,9 @@ impl PeerRequest {
             Self::Identity(_) | Self::LinkEnroll(_) | Self::Unlink(_) => {
                 (PeerTrust::Identity, PeerAdmission::Membership)
             }
-            Self::TipStatements(_) => (PeerTrust::Invitation, PeerAdmission::Enrollment),
+            Self::TipStatements(_) | Self::TipInventory(_) => {
+                (PeerTrust::Invitation, PeerAdmission::Enrollment)
+            }
             Self::Policy | Self::Resolve(_) | Self::TipSchema { .. } => {
                 (PeerTrust::Public, PeerAdmission::Metadata)
             }
@@ -496,6 +548,7 @@ impl PeerRequest {
                 | (Self::Resolve(_), PeerReply::Resolve(_))
                 | (Self::TipSchema { .. }, PeerReply::TipSchema(_))
                 | (Self::TipStatements(_), PeerReply::TipStatements(_))
+                | (Self::TipInventory(_), PeerReply::TipInventory(_))
         )
     }
 }
@@ -516,6 +569,7 @@ pub enum PeerReply {
     Resolve(PeerResolutionProof),
     TipSchema(#[serde(with = "rocky_core::byte_arrays::one")] Option<Vec<u8>>),
     TipStatements(StatementPage<serde_bytes::ByteBuf>),
+    TipInventory(TipInventoryPage),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -768,6 +822,40 @@ mod tests {
             TipStatementsRequest::sign(database, &[[7; 32]; TIP_STATEMENT_PAGE + 1], &node)
                 .is_err()
         );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn an_inventory_page_is_bound_to_the_database_snapshot_and_offset() {
+        let node = PrivateKey::from_bytes(&[5; 32]);
+        let database = rocky_core::Scope {
+            mesh: rocky_core::MeshId([1; 16]),
+            app: rocky_core::AppId([2; 16]),
+            domain: rocky_core::DomainId([3; 16]),
+        };
+        let signed = TipInventoryRequest::sign(database, [3; 32], 1024, &node).unwrap();
+        let request = PeerRequest::TipInventory(Box::new(signed));
+        assert_eq!(
+            request.requirements(),
+            (PeerTrust::Invitation, PeerAdmission::Enrollment)
+        );
+        assert!(request.accepts(&PeerReply::TipInventory(
+            TipInventoryPage::new(Vec::new()).unwrap()
+        )));
+        let frame = PeerRequestFrame::from_bytes(&request.to_bytes().unwrap()).unwrap();
+        let PeerRequest::TipInventory(mut carried) = frame.request else {
+            panic!("inventory request changed kind");
+        };
+        carried.verify(database).unwrap();
+        let mut elsewhere = database;
+        elsewhere.domain = rocky_core::DomainId([4; 16]);
+        assert!(carried.verify(elsewhere).is_err());
+        carried.offset = 0;
+        assert!(carried.verify(database).is_err());
+        carried.offset = 1024;
+        carried.digest = [4; 32];
+        assert!(carried.verify(database).is_err());
+        let oversized = vec![serde_bytes::ByteArray::new([1u8; 32]); TIP_INVENTORY_PAGE + 1];
+        assert!(decode::<TipInventoryPage>(&encode(&oversized).unwrap()).is_err());
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

@@ -3,6 +3,32 @@ use crate::{PeerReconciliation, SkipReason};
 use std::{collections::BTreeSet, ops::ControlFlow};
 
 const PEER_BATCH: usize = 4;
+const COVERED_PEER_DIAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PassKind {
+    Requested,
+    Internal,
+    Background,
+    Retry,
+}
+impl PassKind {
+    pub(super) fn automatic(self) -> bool {
+        matches!(self, Self::Background | Self::Retry)
+    }
+    pub(super) fn retry_only(self) -> bool {
+        self == Self::Retry
+    }
+    pub(super) fn after_the_tip_moved(self) -> Self {
+        match self {
+            Self::Requested => Self::Internal,
+            repeated => repeated,
+        }
+    }
+    fn asks_a_covered_peer(self) -> bool {
+        self == Self::Requested
+    }
+}
 
 pub(super) struct PassOutcome {
     pub(super) status: SyncStatus,
@@ -24,7 +50,7 @@ impl PassOutcome {
 }
 
 struct Pass<'a> {
-    automatic: bool,
+    kind: PassKind,
     transport: &'a dyn Transport,
     settings: &'a Settings,
     needed: Vec<ResourceScope>,
@@ -38,16 +64,23 @@ struct RetryStamp {
     work_generation: u64,
 }
 
-#[derive(Clone)]
 struct Target {
     peer: PublicKey,
     contact: Contact,
     stamp: RetryStamp,
+    covered: bool,
 }
 
 struct Attempted {
     target: Target,
     result: Result<Exchanged, Failure>,
+}
+impl Attempted {
+    fn leaves_the_pass_complete(&self, state: Option<&PeerRetry>) -> bool {
+        self.target.covered
+            && self.result.is_err()
+            && !state.is_some_and(PeerRetry::holds_known_difference)
+    }
 }
 
 #[derive(Default)]
@@ -61,32 +94,53 @@ impl PassProgress {
     }
     fn record(&mut self, attempted: Attempted) {
         if let Ok(exchanged) = &attempted.result {
-            self.covered.extend(exchanged.transfer.held.iter().copied());
+            let transfer = &exchanged.transfer;
+            self.covered.extend(&transfer.held);
+            self.covered.retain(|scope| {
+                !transfer.open_imports.contains(scope) && !transfer.unfinished.contains(scope)
+            });
         }
         self.attempts.push(attempted);
     }
     fn renewal_peer(&self, settings: &Settings) -> Option<PublicKey> {
+        self.renewal_peer_among(&settings.issuers)
+    }
+    fn renewal_peer_among(&self, issuers: &[PublicKey]) -> Option<PublicKey> {
         self.attempts
             .iter()
             .filter(|attempted| {
-                fails_beyond_service(&attempted.result)
+                !attempted.target.covered
+                    && fails_beyond_service(&attempted.result)
                     && !attempted.result.as_ref().is_err_and(renewal_cannot_repair)
             })
-            .min_by_key(|attempted| !settings.issuers.contains(&attempted.target.peer))
+            .min_by_key(|attempted| !issuers.contains(&attempted.target.peer))
             .map(|attempted| attempted.target.peer)
     }
-    fn take_reruns(&mut self, rerun: Rerun, admitted: &BTreeSet<PublicKey>) -> Vec<Target> {
+    fn take_reruns(
+        &mut self,
+        rerun: Rerun,
+        admitted: &BTreeMap<PublicKey, Contact>,
+    ) -> Vec<Target> {
         self.attempts
-            .retain(|attempted| admitted.contains(&attempted.target.peer));
+            .retain(|attempted| admitted.contains_key(&attempted.target.peer));
         self.covered.clear();
+        let asked_again =
+            |attempted: &Attempted| !attempted.target.covered && rerun.includes(&attempted.result);
         let targets = self
             .attempts
             .iter()
-            .filter(|attempted| rerun.includes(&attempted.result))
-            .map(|attempted| attempted.target.clone())
+            .filter(|attempted| asked_again(attempted))
+            .filter_map(|attempted| {
+                let peer = attempted.target.peer;
+                Some(Target {
+                    peer,
+                    contact: admitted.get(&peer)?.clone(),
+                    stamp: attempted.target.stamp,
+                    covered: false,
+                })
+            })
             .collect();
-        self.attempts
-            .retain(|attempted| !rerun.includes(&attempted.result));
+        self.attempts.retain(|attempted| !asked_again(attempted));
         targets
     }
 }
@@ -108,7 +162,7 @@ impl Rerun {
 fn fails_beyond_service(result: &Result<Exchanged, Failure>) -> bool {
     result
         .as_ref()
-        .is_err_and(|error| !error.is::<ServiceError>())
+        .is_err_and(|error| !error.is::<ServiceError>() && !error.is::<SyncTargetChanged>())
 }
 fn learned_statements(result: &Result<Exchanged, Failure>) -> bool {
     result
@@ -120,13 +174,27 @@ impl Node {
     pub(super) async fn run_sync_pass(
         &self,
         transport: &dyn Transport,
-        automatic: bool,
-        retry_only: bool,
+        kind: PassKind,
         report: &std::sync::Mutex<Vec<PeerReconciliation>>,
         first_attempt_id: u64,
     ) -> Result<PassOutcome, Failure> {
+        let (automatic, retry_only) = (kind.automatic(), kind.retry_only());
         self.passes_started.fetch_add(1, Ordering::SeqCst);
         self.ensure_not_revoked().await?;
+        let before = self.settings.published();
+        if !before.issuer() && self.settings.require_current().is_err() {
+            if !automatic {
+                self.resolution_retries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
+            self.renew_when_due(transport, &before, automatic).await?;
+            if let Err(locked) = self.settings.require_current() {
+                self.renewal_retry().failed();
+                return Err(locked);
+            }
+        }
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
             return Ok(outcome);
         }
@@ -144,7 +212,7 @@ impl Node {
         }
         self.regard_admins_as_issuers().await?;
         let settings = self.settings.lock().await.clone();
-        self.renew_when_due(transport, &settings).await?;
+        self.renew_when_due(transport, &settings, automatic).await?;
         self.renew_for_rotated_keys(transport, &settings).await?;
         self.reset_backoff_on_another_tip().await;
         if !automatic {
@@ -163,7 +231,7 @@ impl Node {
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
-            automatic,
+            kind,
             transport,
             settings: &settings,
             needed: self.unpartitioned_scopes(),
@@ -217,6 +285,13 @@ impl Node {
         Ok(ControlFlow::Continue(()))
     }
     pub(super) async fn no_retry_is_due(&self) -> bool {
+        if self
+            .renewal_retry()
+            .deadline()
+            .is_some_and(|deadline| deadline <= rocky_platform::time::Instant::now())
+        {
+            return false;
+        }
         let every_peer_waits = {
             let targets = self.dialed(&*self.settings.lock().await, true);
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -297,6 +372,7 @@ impl Node {
         &self,
         transport: &dyn Transport,
         settings: &Settings,
+        automatic: bool,
     ) -> Result<(), Failure> {
         let member = !settings.issuer();
         let renew_to_widen_grants = member
@@ -306,22 +382,29 @@ impl Node {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(HEXLOWER.encode(&settings.domain()?.manifest().hash()));
-        let due =
-            renew_to_widen_grants || settings.expires() < now()?.saturating_add(settings.ttl / 2);
+        let retrying = self.renewal_retry().failing();
+        let due = renew_to_widen_grants
+            || retrying
+            || self.attaches_after_renewal.load(Ordering::SeqCst)
+            || settings.expires() < now()?.saturating_add(settings.ttl / 2)
+            || (member && self.replica.removals_end(&settings.credentials).await?);
         if !due {
             return Ok(());
         }
+        if automatic && !self.renewal_retry().ready() {
+            return settings.require_current();
+        }
         let renewed = self.renew(Some(transport), false, None, false).await;
         if let Err(error) = &renewed {
+            self.ensure_not_revoked().await?;
+            self.renewal_retry().failed();
             self.activity
-                .record(crate::activity::ActivityKind::RenewalFailed {
-                    error: (error.to_string()).to_owned(),
+                .record_changed(crate::activity::ActivityKind::RenewalFailed {
+                    error: error.to_string(),
                 });
-        }
-        if !member {
-            renewed?;
-        } else if renewed.is_err() && settings.expires() <= now()? {
-            return Err("credentials expired; an issuer must be reachable to renew".into());
+            if !member || settings.require_current().is_err() {
+                renewed?;
+            }
         }
         Ok(())
     }
@@ -409,6 +492,7 @@ impl Node {
                         generation: state.generation,
                         work_generation: state.work_generation,
                     },
+                    covered: false,
                 })
             })
             .collect()
@@ -449,14 +533,8 @@ impl Node {
                 None => self.renew_for_rights_notice(pass).await?,
             }
         {
-            let admitted: BTreeSet<_> = self
-                .settings
-                .lock()
-                .await
-                .targets()
-                .into_iter()
-                .map(|(peer, _)| peer)
-                .collect();
+            let admitted: BTreeMap<_, _> =
+                self.settings.lock().await.targets().into_iter().collect();
             let again = progress.take_reruns(rerun, &admitted);
             self.reconcile_batches(pass, again, &mut progress).await?;
             self.ensure_not_revoked().await?;
@@ -542,9 +620,9 @@ impl Node {
             if batch.is_empty() {
                 break;
             }
-            if progress.covers(&pass.needed) && !self.waits_for_a_peer().await? {
+            if progress.covers(&pass.needed) && !self.waits_for_a_peer(&pass.needed).await? {
                 batch = self
-                    .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass.report)
+                    .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass)
                     .await?;
                 if batch.is_empty() {
                     break;
@@ -552,9 +630,17 @@ impl Node {
             }
             let attempts = stream::iter(batch)
                 .map(|target| async move {
-                    let result = self
-                        .reconcile_and_deliver_epochs(pass.transport, &target, pass.automatic)
-                        .await;
+                    let asking = self.reconcile_and_deliver_epochs(
+                        pass.transport,
+                        &target,
+                        pass.kind.automatic(),
+                    );
+                    let result = if target.covered {
+                        let guard = self.sync_guard().await.dialing_within(COVERED_PEER_DIAL);
+                        SYNC_PASS.scope(guard, asking).await
+                    } else {
+                        asking.await
+                    };
                     Attempted { target, result }
                 })
                 .buffer_unordered(PEER_BATCH);
@@ -566,32 +652,72 @@ impl Node {
         }
         Ok(())
     }
-    async fn waits_for_a_peer(&self) -> Result<bool, Failure> {
+    async fn waits_for_a_peer(&self, needed: &[ResourceScope]) -> Result<bool, Failure> {
         use rocky_core::ClearsBy;
-        Ok(self
-            .replica
-            .blockers()
-            .await?
-            .iter()
-            .any(|blocker| matches!(blocker.clears_by, ClearsBy::AnyPeer | ClearsBy::Peer { .. })))
+        Ok(self.replica.has_open_import(needed).await?
+            || self.replica.blockers().await?.iter().any(|blocker| {
+                matches!(blocker.clears_by, ClearsBy::AnyPeer | ClearsBy::Peer { .. })
+            }))
     }
     async fn skip_covered(
         &self,
         targets: impl Iterator<Item = Target>,
-        report: &std::sync::Mutex<Vec<PeerReconciliation>>,
+        pass: &Pass<'_>,
     ) -> Result<Vec<Target>, Failure> {
         let inviter = self.awaited_inviter().await?;
+        let (mut owed, mut covered): (Vec<_>, Vec<_>) = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            targets.partition(|target| {
+                Some(target.peer) == inviter
+                    || retries
+                        .get(&target.peer)
+                        .is_some_and(PeerRetry::holds_known_difference)
+            })
+        };
+        let probe = match pass.kind.asks_a_covered_peer() {
+            true => self.longest_unasked(&covered)?,
+            false => None,
+        };
         let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut owed = Vec::new();
-        for target in targets {
-            if Some(target.peer) == inviter {
-                owed.push(target);
-                continue;
-            }
+        if let Some(probe) = probe {
+            let target = covered.remove(probe);
+            choices.insert(target.peer, crate::PeerChoice::SelectedProbe);
+            owed.push(Target {
+                covered: true,
+                ..target
+            });
+        }
+        for target in covered {
             choices.insert(target.peer, crate::PeerChoice::Covered);
-            Self::add_peer_report(report, Self::skipped_peer(target.peer, SkipReason::Covered));
+            Self::add_peer_report(
+                pass.report,
+                Self::skipped_peer(target.peer, SkipReason::Covered),
+            );
         }
         Ok(owed)
+    }
+    fn longest_unasked(&self, covered: &[Target]) -> Result<Option<usize>, Failure> {
+        let reached = self.reached()?;
+        let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(covered
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| {
+                retries
+                    .get(&target.peer)
+                    .is_none_or(|state| state.retry.ready())
+            })
+            .min_by_key(|(_, target)| {
+                let shuffled: Vec<u8> = target
+                    .peer
+                    .as_bytes()
+                    .iter()
+                    .zip(self.retry_seed.to_le_bytes())
+                    .map(|(byte, seed)| byte ^ seed)
+                    .collect();
+                (reached.get(&target.peer).map(|last| last.at), shuffled)
+            })
+            .map(|(index, _)| index))
     }
     async fn reconcile_and_deliver_epochs(
         &self,
@@ -600,6 +726,8 @@ impl Node {
         automatic: bool,
     ) -> Result<Exchanged, Failure> {
         let peer = target.peer;
+        let dial = live_links::DialTarget::Known(peer, &target.contact);
+        let mut guard = self.sync_guard().await;
         let mut result = self
             .reconcile(transport, peer, &target.contact, automatic)
             .await;
@@ -609,22 +737,25 @@ impl Node {
                 Some(rocky_secure::Error::Conflict)
             )
         }) {
+            self.revalidate_retry(&mut guard, dial).await?;
             result = self
                 .reconcile(transport, peer, &target.contact, automatic)
                 .await;
         }
         let settings = self.settings.lock().await.clone();
         let sources = settings.epoch_sources();
-        let owes_epochs = settings.issuer()
+        let owes_epochs = !target.covered
+            && self.sync_mode() != crate::SyncMode::Off
+            && settings.issuer()
             && sources.contains(&peer)
-            && !result
-                .as_ref()
-                .is_err_and(|error| error.is::<ServiceError>());
+            && (result.is_ok() || fails_beyond_service(&result));
         if !owes_epochs {
             return result;
         }
+        self.revalidate_retry(&mut guard, dial).await?;
         match self.renew(Some(transport), true, Some(peer), true).await {
             Ok(true) => {
+                self.revalidate_retry(&mut guard, dial).await?;
                 self.reconcile(transport, peer, &target.contact, automatic)
                     .await
             }
@@ -641,10 +772,16 @@ impl Node {
     }
     fn record_attempt(&self, pass: &Pass<'_>, attempted: &Attempted) -> Result<(), Failure> {
         let peer = attempted.target.peer;
-        Self::add_peer_report(
-            pass.report,
-            self.peer_reconciliation(peer, &attempted.result, pass.first_attempt_id),
-        );
+        let mut report = self.peer_reconciliation(peer, &attempted.result, pass.first_attempt_id);
+        let optional = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            attempted.leaves_the_pass_complete(retries.get(&peer))
+        };
+        if optional {
+            report.skip = Some(SkipReason::Covered);
+            report.retry_pending = false;
+        }
+        Self::add_peer_report(pass.report, report);
         let mut reached = self.reached()?;
         let before = reached.insert(peer, Reached::after(&attempted.result, now()?));
         drop(reached);
@@ -777,7 +914,64 @@ mod tests {
 
     #[test]
     fn no_needed_scope_means_peers_are_never_skipped_as_covered() {
-        let scope = ResourceScope {
+        let scope = test_scope();
+        let mut progress = PassProgress::default();
+        assert!(!progress.covers(&[]));
+        assert!(!progress.covers(&[scope]));
+        progress.covered.insert(scope);
+        assert!(!progress.covers(&[]));
+        assert!(progress.covers(&[scope]));
+    }
+
+    fn attempted(covered: bool, result: Result<Exchanged, Failure>) -> Attempted {
+        Attempted {
+            target: Target {
+                peer: PrivateKey::new().public_key(),
+                contact: Contact::default(),
+                stamp: RetryStamp {
+                    generation: 0,
+                    work_generation: 0,
+                },
+                covered,
+            },
+            result,
+        }
+    }
+
+    #[test]
+    fn a_covered_peer_never_causes_a_renewal_or_a_second_round() {
+        for rerun in [Rerun::Renewed, Rerun::Learned] {
+            for covered in [false, true] {
+                let asked = attempted(covered, learned());
+                let peer = asked.target.peer;
+                let mut progress = PassProgress::default();
+                progress.record(asked);
+                let admitted = [(peer, Contact::default())].into();
+                assert_eq!(progress.renewal_peer_among(&[]), (!covered).then_some(peer));
+                let again = progress.take_reruns(rerun, &admitted);
+                assert_eq!(again.len(), usize::from(!covered));
+                assert_eq!(progress.attempts.len(), usize::from(covered));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_covered_peer_leaves_the_pass_complete_unless_it_showed_a_difference() {
+        let settled = PeerRetry::default();
+        let mut differing = PeerRetry {
+            differs: true,
+            ..PeerRetry::default()
+        };
+        differing.repair_all();
+        assert!(attempted(true, failed()).leaves_the_pass_complete(None));
+        assert!(attempted(true, failed()).leaves_the_pass_complete(Some(&settled)));
+        assert!(!attempted(true, failed()).leaves_the_pass_complete(Some(&differing)));
+        assert!(!attempted(true, exchanged()).leaves_the_pass_complete(Some(&settled)));
+        assert!(!attempted(false, failed()).leaves_the_pass_complete(Some(&settled)));
+    }
+
+    fn test_scope() -> ResourceScope {
+        ResourceScope {
             domain: rocky_core::Scope {
                 mesh: rocky_core::MeshId([1; 16]),
                 app: rocky_core::AppId([2; 16]),
@@ -785,12 +979,21 @@ mod tests {
             },
             encryption: [4; 32],
             table: [5; 32],
-        };
+        }
+    }
+
+    #[test]
+    fn an_import_opened_by_a_second_peer_invalidates_earlier_coverage() {
+        let scope = test_scope();
         let mut progress = PassProgress::default();
-        assert!(!progress.covers(&[]));
-        assert!(!progress.covers(&[scope]));
-        progress.covered.insert(scope);
-        assert!(!progress.covers(&[]));
-        assert!(progress.covers(&[scope]));
+        for open in [false, true] {
+            let mut result = exchanged().unwrap();
+            result.transfer.held.push(scope);
+            if open {
+                result.transfer.open_imports.insert(scope);
+            }
+            progress.record(attempted(false, Ok(result)));
+            assert_eq!(progress.covers(&[scope]), !open);
+        }
     }
 }

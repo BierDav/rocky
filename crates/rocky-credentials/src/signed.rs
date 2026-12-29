@@ -160,14 +160,6 @@ impl Attestation {
                 || revocations.ends_node_of(identity, certificate.claimed_node(), protected)
         })
     }
-    pub(crate) fn link_signer_ended(
-        &self,
-        (revocations, time): (&RevocationSet, u64),
-        protected: bool,
-        identity: PublicKey,
-    ) -> bool {
-        self.node_ended((revocations, time), protected, identity)
-    }
     pub fn certificate(&self) -> Option<&Certificate> {
         self.certificate.as_ref()
     }
@@ -300,6 +292,15 @@ impl Endorsement {
             return Err(denied("the signing node is revoked"));
         }
         Ok(node)
+    }
+    pub(crate) fn ended_for_tips(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let Some(identity) = Self::claimed_signer_of(&self.chain) else {
+            return Ok(false);
+        };
+        Ok(revocations.ends_chain(&self.chain)?
+            || self
+                .claimed_node()
+                .is_some_and(|node| revocations.ends_node_of(identity, node, false)))
     }
     pub(crate) fn verify_tip_statement<T: Serialize>(
         &self,
@@ -893,12 +894,7 @@ impl CredentialChain {
                 Some((revocations, time)) => {
                     capability.not_before > time
                         || capability.expires <= time
-                        || revocations.ends_at(signed, self.protected(index)?)?
-                        || signed.attestation.link_signer_ended(
-                            (revocations, time),
-                            self.protected_signer(index)?,
-                            signed.issuer,
-                        )
+                        || self.link_ended((revocations, time), index)?
                 }
                 None => false,
             };
@@ -910,7 +906,7 @@ impl CredentialChain {
                 if node || (capability.expires == crate::NEVER && lives_until_root_revokes) {
                     0
                 } else {
-                    capability.expires - capability.not_before
+                    capability.expires.saturating_sub(capability.not_before)
                 };
             let held = capability.grants.len() + extended.partitions.len();
             if signed.issuer != issuer
@@ -993,6 +989,33 @@ impl CredentialChain {
                 && (link.capability.subject == trusted
                     || link.capability.kind == PrincipalKind::Node)
         }))
+    }
+    fn link_ended(&self, current: (&RevocationSet, u64), index: usize) -> Result<bool, Error> {
+        let link = &self.0[index];
+        Ok(current.0.ends_at(link, self.protected(index)?)?
+            || link
+                .attestation
+                .node_ended(current, self.protected_signer(index)?, link.issuer))
+    }
+    pub fn holder_ended(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let start = self
+            .identity_index()
+            .ok_or_else(|| denied("missing node holder"))?;
+        for (index, link) in self.0.iter().enumerate().skip(start) {
+            if revocations.ends_subject_at(link, self.protected(index)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub fn ended_by_removals(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        let whenever_signed = u64::MAX;
+        for index in 0..self.0.len() {
+            if self.link_ended((revocations, whenever_signed), index)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     fn protected_signer(&self, index: usize) -> Result<bool, Error> {
         Ok(self

@@ -74,7 +74,20 @@ fn genesis_and_statement_ids_roundtrip_and_refuse_other_formats() {
     assert_eq!(genesis_tip(graph.genesis_schema), graph.genesis());
     assert_ne!(genesis_tip([5; 32]), graph.genesis());
     let signed = seal(&graph, graph.genesis(), 3, &owner);
-    let decoded = SignedSeal::from_bytes(&signed.to_bytes().unwrap()).unwrap();
+    #[derive(serde::Serialize)]
+    struct Stored<'a, T> {
+        statement: &'a T,
+        link: Option<rocky_credentials::ChainLink>,
+        endorsement: &'a rocky_credentials::Endorsement,
+    }
+    let bytes = encode(&Stored {
+        statement: &signed.statement,
+        link: signed.link,
+        endorsement: signed.endorsement(),
+    })
+    .unwrap();
+    assert_eq!(signed.to_bytes().unwrap(), bytes);
+    let decoded = SignedSeal::from_bytes(&bytes).unwrap();
     decoded.verify_historic(owner.public_key(), &graph).unwrap();
     assert_eq!(decoded, signed);
     assert_eq!(
@@ -145,7 +158,7 @@ fn two_issuers_seal_concurrently_and_lower_digest_wins_in_every_order() {
     for (index, issuer) in issuers.iter().enumerate() {
         let chain = issuer_chain(&owner, issuer);
         let signed = SignedSeal::endorse_linked(
-            seal(&graph, graph.genesis(), index as u64, &owner).statement,
+            seal(&graph, graph.genesis(), index as u64, &owner).into_statement(),
             rocky_credentials::testing::lane_for(issuer, &chain),
             &chain,
             link(&graph, issuer, &chain),
@@ -277,7 +290,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
     let next = first.successor().unwrap().unwrap();
     graph.push_seal(first.clone());
     let opened = SignedTipOpening::endorse_linked(
-        opening(&graph, &first, &owner).statement,
+        opening(&graph, &first, &owner).into_statement(),
         rocky_credentials::testing::lane_for(&trusted, &trusted_chain),
         &trusted_chain,
         link(&graph, &trusted, &trusted_chain),
@@ -292,7 +305,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
     assert!(!graph.continues(next, branch).unwrap());
     assert!(
         SignedTipOpening::endorse_linked(
-            opened.statement,
+            opened.into_statement(),
             rocky_credentials::testing::lane_for(&issuer, &issuer_chain),
             &issuer_chain,
             link(&graph, &issuer, &issuer_chain)
@@ -308,7 +321,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
         (Some(next), Some(graph.genesis()), false),
         (Some(next), Some(branch), false),
     ] {
-        let statement = movement(&graph, "main", from, to, &owner).statement;
+        let statement = movement(&graph, "main", from, to, &owner).into_statement();
         let signed = SignedBookmarkMove::endorse_linked(
             statement.clone(),
             rocky_credentials::testing::lane_for(&issuer, &issuer_chain),
@@ -341,7 +354,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
     let forged_chain = CredentialChain(vec![issuer_chain.0[0].clone(), forged]);
     assert!(
         SignedTipOpening::endorse_linked(
-            opening(&graph, &first, &owner).statement,
+            opening(&graph, &first, &owner).into_statement(),
             rocky_credentials::testing::lane_for(&trusted, &forged_chain),
             &forged_chain,
             link(&graph, &trusted, &forged_chain)
@@ -351,7 +364,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
         .is_err()
     );
     let opened = SignedTipOpening::endorse_linked(
-        opening(&graph, &first, &owner).statement,
+        opening(&graph, &first, &owner).into_statement(),
         rocky_credentials::testing::lane_for(&trusted, &trusted_chain),
         &trusted_chain,
         link(&graph, &trusted, &trusted_chain),
@@ -381,7 +394,7 @@ fn issuers_move_only_forward_and_owner_controlled_trust_opens_and_moves_sideways
     let mut other = graph.clone();
     other.scope.domain = DomainId([7; 16]);
     let wrong = SignedSeal::endorse_linked(
-        seal(&other, other.genesis(), 0, &owner).statement,
+        seal(&other, other.genesis(), 0, &owner).into_statement(),
         rocky_credentials::testing::lane_for(&trusted, &trusted_chain),
         &trusted_chain,
         link(&graph, &trusted, &trusted_chain),
@@ -395,7 +408,7 @@ fn schema_changes_are_allowed_but_partial_and_node_authority_and_invalid_frontie
     let owner = PrivateKey::new();
     let user = PrivateKey::new();
     let graph = graph();
-    let mut statement = seal(&graph, graph.genesis(), 1, &owner).statement;
+    let mut statement = seal(&graph, graph.genesis(), 1, &owner).into_statement();
     statement.action = SealAction::Continue { schema: [8; 32] };
     SignedSeal::sign(statement.clone(), &owner)
         .unwrap()
@@ -456,7 +469,7 @@ fn schema_changes_are_allowed_but_partial_and_node_authority_and_invalid_frontie
     let chain = CredentialChain(vec![SignedCapability::sign(capability, &owner).unwrap()]);
     assert!(
         SignedSeal::endorse_linked(
-            seal(&graph, graph.genesis(), 1, &owner).statement,
+            seal(&graph, graph.genesis(), 1, &owner).into_statement(),
             rocky_credentials::testing::lane_for(&user, &chain),
             &chain,
             link(&graph, &user, &chain)
@@ -509,7 +522,7 @@ fn node_signatures_never_inherit_trusted_identity_control() {
     );
     assert!(
         SignedSeal::endorse_linked(
-            seal(&graph, graph.genesis(), 1, &owner).statement,
+            seal(&graph, graph.genesis(), 1, &owner).into_statement(),
             rocky_credentials::testing::lane_for(&node, &chain),
             &chain,
             link(&graph, &node, &chain)
@@ -572,7 +585,7 @@ fn endorsed(
     chain: &CredentialChain,
 ) -> SignedSeal {
     let signed = SignedSeal::endorse_linked(
-        seal(graph, tip, sequence, owner).statement,
+        seal(graph, tip, sequence, owner).into_statement(),
         rocky_credentials::testing::lane_for(signer, chain),
         chain,
         link(graph, signer, chain),
@@ -850,10 +863,10 @@ fn an_owners_backward_move_beats_an_issuers_forward_move_and_the_loser_is_listed
     let forward_tip = forward_seal.successor().unwrap().unwrap();
     let mut close = seal(&graph, main_tip, 3, &owner);
     close.statement.action = SealAction::Close;
-    let close = SignedSeal::sign(close.statement, &owner).unwrap();
+    let close = SignedSeal::sign(close.into_statement(), &owner).unwrap();
     graph.push_seal(forward_seal.clone());
     let forward = SignedBookmarkMove::endorse_linked(
-        movement(&graph, "main", Some(main_tip), Some(forward_tip), &owner).statement,
+        movement(&graph, "main", Some(main_tip), Some(forward_tip), &owner).into_statement(),
         rocky_credentials::testing::lane_for(&issuer, &chain),
         &chain,
         link(&graph, &issuer, &chain),
@@ -1187,10 +1200,6 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
     );
     assert_eq!(graph.bookmark("kept").unwrap(), Some(graph.genesis()));
     assert_eq!(graph.bookmark("other").unwrap(), None);
-    assert_eq!(
-        graph.prunable(&revocations, &Default::default()).unwrap(),
-        ids(&[&other, &after])
-    );
 
     graph
         .exclude_revoked(&cutting(&owner, trusted.public_key(), None))
@@ -1204,7 +1213,7 @@ fn a_forked_chain_is_flagged_and_a_cut_keeps_only_the_named_branch() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
-fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs() {
+fn a_cut_excludes_what_follows_its_head_whoever_builds_on_it() {
     let owner = PrivateKey::new();
     let trusted = PrivateKey::new();
     let chain = trusted_chain(&graph(), &owner, &trusted);
@@ -1220,30 +1229,24 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
         first.next(base.id().unwrap()),
     );
     let revocations = cutting(&owner, trusted.public_key(), Some(&base));
-    let place = |statement: &SignedBookmarkMove| {
-        graph
-            .beyond_cut(
-                &revocations,
-                &trusted.public_key(),
-                &statement.link.unwrap(),
-                statement.id().unwrap(),
-            )
-            .unwrap()
-    };
-    assert!(!place(&base), "the cut's head stays");
-    assert!(place(&late));
-    late.verify_current(owner.public_key(), &graph, &revocations, 300)
-        .unwrap();
+    let cut = &revocations.statements().next().unwrap().statement.cut[0];
+    assert!(graph.kept_by_cut(cut, base.id().unwrap()).unwrap());
+    assert!(!graph.kept_by_cut(cut, late.id().unwrap()).unwrap());
+    assert!(
+        late.verify_current(owner.public_key(), &graph, &revocations, 300)
+            .is_err()
+    );
+    late.verify_historic(owner.public_key(), &graph).unwrap();
     graph.push_move(late.clone());
     graph.exclude_revoked(&revocations).unwrap();
     assert_eq!(
-        graph.prunable(&revocations, &Default::default()).unwrap(),
-        ids(&[&late]),
+        graph.revoked(),
+        &ids(&[&late]),
         "the cut, not the revocation, judges a revoked identity's statement past the cut"
     );
     let next = late.link.unwrap().next(late.id().unwrap());
     let sealed = SignedSeal::endorse_linked(
-        seal(&graph, graph.genesis(), 1, &owner).statement,
+        seal(&graph, graph.genesis(), 1, &owner).into_statement(),
         rocky_credentials::testing::lane_for(&trusted, &chain),
         &chain,
         Some(next),
@@ -1259,13 +1262,15 @@ fn a_cut_refuses_what_follows_its_head_and_prunes_only_what_nothing_kept_needs()
     );
     graph.push_move(after.clone());
     graph.push_opening(opening(&graph, &sealed, &owner));
+    graph.exclude_revoked(&revocations).unwrap();
     assert_eq!(
-        graph.prunable(&revocations, &Default::default()).unwrap(),
-        ids(&[&after]),
-        "a late seal the owner opened a tip on stays held, and so does its predecessor"
+        graph.revoked(),
+        &[late.id(), sealed.id(), after.id()]
+            .map(Result::unwrap)
+            .into(),
+        "an opening on a late seal does not make the seal count"
     );
-    graph.remove_statements(&ids(&[&after])).unwrap();
-    assert_eq!(graph.moves(), [base, late]);
+    assert_eq!(graph.moves(), [base, late, after]);
     assert_eq!(graph.seals(), [sealed]);
 }
 
@@ -1553,7 +1558,7 @@ fn stage(
     chain: &CredentialChain,
     link: rocky_credentials::ChainLink,
 ) -> (SignedSeal, SignedBookmarkMove) {
-    let mut statement = seal(graph, graph.genesis(), 1, &PrivateKey::new()).statement;
+    let mut statement = seal(graph, graph.genesis(), 1, &PrivateKey::new()).into_statement();
     statement.action = rocky_credentials::SealAction::Continue { schema: [8; 32] };
     let opened = link.branch(&statement).unwrap();
     let sealed = SignedSeal::endorse_linked(
@@ -1647,7 +1652,7 @@ fn a_full_cut_leaves_out_the_oldest_stage_branches_and_refuses_too_many_forks() 
         graph.push_move(live.clone());
         link = link.next(live.id().unwrap());
         if n < 69 {
-            let mut statement = seal(&graph, graph.genesis(), n, &owner).statement;
+            let mut statement = seal(&graph, graph.genesis(), n, &owner).into_statement();
             statement.action = rocky_credentials::SealAction::Continue { schema: [8; 32] };
             let branch = link.branch(&statement).unwrap();
             let sealed = SignedSeal::endorse_linked(
@@ -1720,7 +1725,7 @@ fn sparse_seals_follow_the_signed_parent_through_races_and_openings() {
         let reopened = opened.tip().unwrap();
         graph.push_opening(opened);
         for tip in [parent.successor().unwrap().unwrap(), reopened] {
-            let mut statement = seal(&graph, tip, 1, &owner).statement;
+            let mut statement = seal(&graph, tip, 1, &owner).into_statement();
             statement.advances[0].author = rocky_core::WriterId::from_bytes([2; 32]);
             let child = SignedSeal::sign(statement, &owner).unwrap();
             child.verify_historic(owner.public_key(), &graph).unwrap();
@@ -1758,7 +1763,7 @@ fn a_seal_can_cover_more_history_than_one_signed_record_can_encode() {
     let mut tip = graph.genesis();
     let mut all = Vec::new();
     for batch in 0..24u64 {
-        let mut statement = seal(&graph, tip, 0, &owner).statement;
+        let mut statement = seal(&graph, tip, 0, &owner).into_statement();
         statement.advances = (0..300u64)
             .map(|offset| {
                 let mut key = [0; 32];
@@ -1774,7 +1779,7 @@ fn a_seal_can_cover_more_history_than_one_signed_record_can_encode() {
         tip = child.successor().unwrap().unwrap();
         graph.push_seal(child);
     }
-    let mut statement = seal(&graph, tip, 0, &owner).statement;
+    let mut statement = seal(&graph, tip, 0, &owner).into_statement();
     statement.advances.clear();
     let sparse = SignedSeal::sign(statement.clone(), &owner).unwrap();
     sparse.verify_historic(owner.public_key(), &graph).unwrap();

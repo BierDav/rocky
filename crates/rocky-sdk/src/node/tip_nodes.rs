@@ -92,7 +92,7 @@ impl Node {
         };
         let roots = match self
             .replica
-            .tip_graph(scope)
+            .shared_tip_graph(scope)
             .await?
             .author_line_roots(self.replica.followed_tip().await)
         {
@@ -252,7 +252,7 @@ impl Node {
         if retirable.is_empty() {
             return Ok(());
         }
-        let graph = self.replica.tip_graph(self.domain().scope).await?;
+        let graph = self.replica.shared_tip_graph(self.domain().scope).await?;
         let database = settings.database_context()?;
         let mut retired = Vec::new();
         for node in retirable {

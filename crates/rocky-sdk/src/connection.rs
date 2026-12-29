@@ -895,9 +895,7 @@ impl State {
         if self.active() || !self.results.is_empty() {
             return false;
         }
-        if let Some(opened) = &self.opened
-            && !opened.reset_for_reuse()
-        {
+        if !self.opened.as_ref().is_some_and(SecureSql::reset_for_reuse) {
             return false;
         }
         self.handle = None;

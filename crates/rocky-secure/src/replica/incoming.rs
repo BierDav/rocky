@@ -129,8 +129,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             }
             if !result? {
+                if inner.rebuild_queued_scopes().await? {
+                    continue;
+                }
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
                     inner.retry_rederive(domain).await?;
+                }
+                if !incremental {
+                    inner.released_direct = false;
                 }
                 return Ok(());
             }
@@ -144,13 +150,26 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         bytes: &[u8],
     ) -> Result<RowPayload, Error> {
+        self.decode_if_schema_available(frame, bytes)?
+            .ok_or_else(|| denied("source tip schema is not installed"))
+    }
+    pub(super) fn decode_if_schema_available(
+        &self,
+        frame: &EncryptedFrame,
+        bytes: &[u8],
+    ) -> Result<Option<RowPayload>, Error> {
         let extension = &frame.operation_ref()?.header.extensions;
         let manifest = self.manifest_of_tip(extension.tip)?;
-        let definition = self
-            .catalog
-            .get(&manifest)
-            .or_else(|| (self.manifest == manifest).then_some(&self.definition))
-            .ok_or_else(|| denied("source tip schema is not installed"))?;
+        let Some(definition) = self.definition_at(&manifest) else {
+            if frame.migration.is_some() {
+                return Ok(None);
+            }
+            let payload = RowPayload::decode_without_schema(bytes, extension.scope)?;
+            if payload.is_some() && !extension.births.is_empty() {
+                return Err(denied("frame creation statements differ from its births"));
+            }
+            return Ok(payload);
+        };
         let mut payload = RowPayload::decode_source(bytes, definition, extension.scope)?;
         if !extension.births.is_empty()
             || payload.writes().iter().any(|write| {
@@ -174,7 +193,15 @@ impl<A: RowApplication> Inner<A> {
             };
             payload.derive_births(frame, manifest, application)?;
         }
-        Ok(payload)
+        Ok(Some(payload))
+    }
+    pub(super) fn can_hold_without_schema(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let Ok(opened) = self.open_payload(frame) else {
+            return Ok(false);
+        };
+        Ok(self
+            .decode_if_schema_available(frame, &opened.payload)?
+            .is_some())
     }
     pub(super) fn row_payload(&self, frame: &EncryptedFrame) -> Result<RowPayload, Error> {
         self.decode_row_payload(frame, &self.open_payload(frame)?.payload)
@@ -415,7 +442,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(record) = records.into_iter().next() {
             let item = head(record)?;
             pass.cursor = Some((item.2.clone(), item.3.clone()));
-            pass.heads.insert(item);
+            pass.heads.extend(self.first_not_set_apart(item).await?);
         } else {
             pass.phase = PendingPhase::Apply;
         }
@@ -450,26 +477,31 @@ impl<A: RowApplication> Inner<A> {
     async fn pending_head(
         &mut self,
         pass: &mut PendingPass,
-        (sequence, hash, scope, author): Head,
+        item: Head,
         time: u64,
     ) -> Result<(), Error> {
-        let id = Hash::from_bytes(
-            hash.try_into()
-                .map_err(|_| denied("corrupt pending operation"))?,
-        );
+        let id = checkpoint::hash_of(&item.1)?;
         let frame = self
             .frame(id)
             .await?
             .ok_or_else(|| denied("missing pending operation"))?;
         pass.examined.insert(id);
-        if !self.pending_frame(pass, &frame, time).await? {
-            return Ok(());
+        match self.pending_frame(pass, &frame, time).await {
+            Ok(false) if !self.left_out_by_the_followed_path(&frame.operation_ref()?.header)? => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error)
+                if identity::receipts::semantic_refusal(&error)
+                    && self.is_set_aside_row_write(&frame)? =>
+            {
+                self.reject(id).await?;
+                self.unwait(id);
+            }
+            Err(error) => return Err(error),
         }
-        for record in collect_rows(self.conn.query(
-            "SELECT sequence,hash,scope,author FROM secure_operations WHERE scope=? AND author=? AND sequence>? AND status='pending' ORDER BY sequence LIMIT 1",
-            bindings(vec![SqlValue::Blob(scope), SqlValue::Blob(author), SqlValue::Integer(sequence)]),
-        ).await?).await? {
-            pass.heads.insert(head(record)?);
+        if let Some(next) = self.pending_after(&item, item.0).await? {
+            pass.heads.extend(self.first_not_set_apart(next).await?);
         }
         Ok(())
     }
@@ -506,7 +538,7 @@ impl<A: RowApplication> Inner<A> {
             self.hold_ahead(id, None);
             return Ok(false);
         }
-        self.conn.execute("SAVEPOINT quarantine", ()).await?;
+        let quarantine_point = self.savepoint("quarantine").await?;
         let outcome = Box::pin(self.apply_frame(frame, time)).await;
         let ahead = match &outcome {
             Ok(Outcome::Ahead(stamp)) => Some((frame.operation_ref()?.header.public_key, *stamp)),
@@ -518,22 +550,26 @@ impl<A: RowApplication> Inner<A> {
             Err(error) if quarantine::quarantines(error) => Some(error.category()),
             _ => None,
         };
-        if let Some(reason) = failure {
-            self.conn.execute("ROLLBACK TO quarantine", ()).await?;
-            self.conn.execute("RELEASE quarantine", ()).await?;
+        if failure.is_some() || outcome.is_err() {
+            self.rollback_to(&quarantine_point).await?;
             self.invalidate_context();
+        }
+        self.conn.execute("RELEASE quarantine", ()).await?;
+        if let Some(reason) = failure {
             self.quarantine(id, reason, time, pass.context).await?;
             pass.skipped.insert(id);
             self.wait(id, WaitReason::Quarantined, None);
             return Ok(false);
         }
-        self.conn.execute("RELEASE quarantine", ()).await?;
         if held.is_some() {
             self.release_quarantine(id).await?;
         }
         match outcome {
             Ok(Outcome::Waiting(reason)) => {
-                self.wait(id, reason, None);
+                match self.set_apart(frame, reason)? {
+                    true => self.unwait(id),
+                    false => self.wait(id, reason, None),
+                }
                 return Ok(false);
             }
             Ok(Outcome::Blocked(dependency)) => {
@@ -541,6 +577,12 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(false);
             }
             Ok(Outcome::Ahead(_)) => {
+                if self.frame_reach(frame)? == tips::FrameReach::Held {
+                    self.held_refresh
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&frame.operation_ref()?.header.extensions.scope);
+                }
                 self.wait(id, WaitReason::ClockAhead, None);
                 return Ok(false);
             }
@@ -556,6 +598,9 @@ impl<A: RowApplication> Inner<A> {
         pass.advanced = true;
         Ok(true)
     }
+    pub(super) fn waits_for_direct_import(&self, scope: ResourceScope) -> bool {
+        self.direct.contains(&scope) && self.direct_on_commit.get(&scope) != Some(&false)
+    }
     pub(super) fn apply_frame<'a>(
         &'a self,
         frame: &'a EncryptedFrame,
@@ -570,21 +615,26 @@ impl<A: RowApplication> Inner<A> {
                 _ => {}
             }
             #[cfg(test)]
+            if DEFER_FRAME
+                .try_with(|hash| *hash == operation.hash)
+                .unwrap_or(false)
+            {
+                return Ok(Outcome::Waiting(WaitReason::Dependencies));
+            }
+            #[cfg(test)]
             if self.poisoned.contains(&operation.hash) {
+                self.touch_dropped(
+                    *operation.hash.as_bytes(),
+                    rocky_core::replay::DropReason::Admission,
+                );
                 return Err(Error::Corrupt("poisoned frame".into()));
             }
             let reach = self.frame_reach(frame)?;
             if !self.frame_schema_ready(frame)? {
                 return Ok(Outcome::Waiting(WaitReason::Schema));
             }
-            if reach == tips::FrameReach::Unfollowed {
-                self.reject(operation.hash).await?;
-                return Ok(Outcome::Rejected(
-                    "frame belongs to a tip this replica does not follow".into(),
-                ));
-            }
             let extension = &operation.header.extensions;
-            if self.direct.contains(&extension.scope) {
+            if self.waits_for_direct_import(extension.scope) {
                 return Ok(Outcome::Waiting(WaitReason::DirectImport));
             }
             if !self.can_read_key(
@@ -596,23 +646,22 @@ impl<A: RowApplication> Inner<A> {
             let Some(key) = self.opening_key(extension.scope, extension.generation) else {
                 return Ok(Outcome::Waiting(WaitReason::OpeningKey));
             };
-            if reach == tips::FrameReach::Held
-                && let Err(error) = self.verify_frame_authority(frame, time)
-            {
-                self.reject(operation.hash).await?;
-                {
-                    return Ok(Outcome::Rejected(error.to_string()));
-                }
-            }
-            if reach == tips::FrameReach::Held {
-                if let Some(stamp) = self.clock_ahead(&operation.header)? {
-                    return Ok(Outcome::Ahead(stamp));
-                }
-                return self.hold_closed_one(frame, time).await;
-            }
             if self.revoked_before_it_applied(frame).await? {
                 self.reject(operation.hash).await?;
                 return Ok(Outcome::Rejected("the frame's author is revoked".into()));
+            }
+            if let Some(stamp) = self.clock_ahead(&operation.header)?
+                && !self.applied_before(operation.hash).await?
+            {
+                return Ok(Outcome::Ahead(stamp));
+            }
+            if matches!(reach, tips::FrameReach::Held | tips::FrameReach::Unfollowed) {
+                let once_applied = self.applied_before(operation.hash).await?;
+                if !once_applied && let Err(error) = self.admitted_frame_authority(frame) {
+                    self.reject(operation.hash).await?;
+                    return Ok(Outcome::Rejected(error.to_string()));
+                }
+                return self.hold_closed_one(frame, time, once_applied).await;
             }
             if !self
                 .own_chain_ready(&operation.header, &BTreeSet::new())
@@ -655,7 +704,7 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
             }
-            let grants = match self.applying_authority(frame, time).await {
+            let grants = match self.applying_authority(frame).await {
                 Ok(grants) => grants,
                 Err(error) => {
                     self.reject(operation.hash).await?;
@@ -669,10 +718,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Box::pin(self.apply_bundle(operation, membership, time)).await;
             }
-            if let Some(stamp) = self.clock_ahead(&operation.header)? {
-                return Ok(Outcome::Ahead(stamp));
-            }
-            self.conn.execute("SAVEPOINT pending", ()).await?;
+            let pending_point = self.savepoint("pending").await?;
             let materialized = match &payload {
                 Ok(payload) if payload.is_record() => Ok((Vec::new(), Default::default())),
                 Ok(payload) => {
@@ -702,7 +748,7 @@ impl<A: RowApplication> Inner<A> {
                     .await;
                     match applied {
                         Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => {
-                            self.conn.execute("ROLLBACK TO pending", ()).await?;
+                            self.rollback_to(&pending_point).await?;
                             self.invalidate_context();
                             Ok(Outcome::Waiting(WaitReason::OpeningKey))
                         }
@@ -710,12 +756,12 @@ impl<A: RowApplication> Inner<A> {
                     }
                 }
                 Err(Error::Rejected(reason)) if reason == identity::LEDGER_WAITS => {
-                    self.conn.execute("ROLLBACK TO pending", ()).await?;
+                    self.rollback_to(&pending_point).await?;
                     self.invalidate_context();
                     Ok(Outcome::Waiting(WaitReason::Ledger))
                 }
                 Err(error) if identity::receipts::semantic_refusal(&error) => {
-                    self.conn.execute("ROLLBACK TO pending", ()).await?;
+                    self.rollback_to(&pending_point).await?;
                     self.invalidate_context();
                     self.reject(operation.hash)
                         .await
@@ -724,7 +770,7 @@ impl<A: RowApplication> Inner<A> {
                 Err(error) => Err(error),
             };
             if result.is_err() {
-                self.conn.execute("ROLLBACK TO pending", ()).await?;
+                self.rollback_to(&pending_point).await?;
                 self.invalidate_context();
             }
             self.conn.execute("RELEASE pending", ()).await?;
@@ -802,7 +848,7 @@ impl<A: RowApplication> Inner<A> {
             .verify_header_authority(
                 &frame.operation_ref()?.header,
                 frame.chain()?.credentials(),
-                now()?,
+                frame.operation_ref()?.header.timestamp / 1_000_000,
             )
             .is_err())
     }
@@ -986,13 +1032,14 @@ impl<A: RowApplication> Inner<A> {
             if !bundle.contains(id) {
                 match self.status(*id).await? {
                     ReceiveStatus::Applied => {}
-                    ReceiveStatus::Held if self.visible_held_in_workspace(predecessor)? => {}
+                    ReceiveStatus::Held => {}
                     ReceiveStatus::Rejected
                         if self.read_head_of_revoked_author(
                             &operation.header,
                             *id,
                             &dependency,
                         )? => {}
+                    _ if self.left_out_by_the_followed_path(&predecessor.header)? => {}
                     _ => return Ok(Readiness::Dependency(*id)),
                 }
             }
@@ -1007,6 +1054,22 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         Ok(header.backlink != Some(id) && self.revoked_chain(dependency.chain()?)?)
     }
+    pub(super) fn left_out_by_the_followed_path(
+        &self,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        let extension = &header.extensions;
+        let author = extension
+            .author(&header.public_key)
+            .ok_or_else(|| denied("node author missing"))?;
+        Ok(!self.visible_frame(
+            self.graph_for(extension.scope.domain)?,
+            extension.tip,
+            author,
+            extension.author_sequence,
+            self.workspace.tip,
+        )?)
+    }
     async fn covered_heads(
         &self,
         header: &p2panda_core::Header<Extensions>,
@@ -1016,35 +1079,40 @@ impl<A: RowApplication> Inner<A> {
         let Some(intent) = payload.and_then(RowPayload::intent) else {
             return Ok(heads);
         };
-        let Some(scope) = self.find_scope_id(header.extensions.scope).await? else {
-            return Ok(heads);
-        };
-        let Some(base) = self
-            .checkpoint_record(scope, true)
-            .await?
-            .and_then(|record| record.signed)
-            .map(|signed| signed.statement)
-        else {
-            return Ok(heads);
-        };
-        let Some(seal) = base.seal else {
-            return Ok(heads);
-        };
         let graph = self.graph_for(header.extensions.scope.domain)?;
-        let Ok(seal) = graph.seal_by_id(seal) else {
-            return Ok(heads);
+        let base = match self.find_scope_id(header.extensions.scope).await? {
+            Some(scope) => self
+                .checkpoint_record(scope, true)
+                .await?
+                .and_then(|record| record.signed)
+                .map(|signed| signed.statement),
+            None => None,
         };
-        let frontier = graph.seal_frontier(seal).map_err(credential)?;
-        let mut covered: BTreeSet<_> = intent
-            .base
-            .iter()
-            .filter(|mark| {
+        let sealed_base = match base
+            .as_ref()
+            .and_then(|base| Some((base, graph.seal_by_id(base.seal?).ok()?)))
+        {
+            Some((base, seal)) => Some((base, graph.seal_frontier(seal).map_err(credential)?)),
+            None => None,
+        };
+        let mut covered = BTreeSet::new();
+        for mark in &intent.base {
+            let in_the_base = sealed_base.as_ref().is_some_and(|(base, frontier)| {
                 frontier.iter().any(|covered| {
                     covered.author == mark.author && mark.sequence <= covered.sequence
                 }) && !base.leaves_out(mark.author, mark.sequence)
-            })
-            .copied()
-            .collect();
+            });
+            let left_out_by_the_path = !self.visible_frame(
+                graph,
+                header.extensions.tip,
+                mark.author,
+                mark.sequence,
+                self.workspace.tip,
+            )?;
+            if in_the_base || left_out_by_the_path {
+                covered.insert(*mark);
+            }
+        }
         let backlink_is_a_head = intent.base.len() > header.previous.len();
         let mut stubbed = 0;
         for id in header
@@ -1189,8 +1257,8 @@ impl CoveredHeads {
     }
 }
 
-type Head = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
-fn head(record: Vec<SqlValue>) -> Result<Head, Error> {
+pub(super) type Head = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+pub(super) fn head(record: Vec<SqlValue>) -> Result<Head, Error> {
     match <[SqlValue; 4]>::try_from(record) {
         Ok(
             [

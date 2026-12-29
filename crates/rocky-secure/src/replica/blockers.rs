@@ -123,6 +123,7 @@ const STATE_TABLES: &[&str] = &[
     "secure_followed_tip",
     "secure_replayed_rederive",
     "secure_replayed_stuck",
+    "secure_rebuild_scopes",
     "secure_quarantine",
 ];
 
@@ -147,13 +148,78 @@ impl DomainReadiness {
     }
 }
 
+const ALIGNMENT_TABLES: &[&str] = &[
+    "secure_replayed",
+    "secure_replayed_base_rows",
+    "secure_replayed_base_source",
+    "secure_replayed_seals",
+    "secure_replayed_seal_rows",
+    "secure_replayed_fields",
+    "secure_applied",
+    "secure_operations",
+    "secure_keys",
+];
+
+#[derive(PartialEq, Eq)]
+struct AlignmentCauses {
+    domain: Scope,
+    context: ReadinessContext,
+    state: u64,
+    epoch: u64,
+    keys: Vec<(ResourceScope, rocky_core::KeyEpoch)>,
+    direct: BTreeSet<ResourceScope>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct AlignmentStamp {
+    causes: AlignmentCauses,
+    written: u64,
+}
+
+const ROWS_REPEATED_AT_ANY_CHANGE: u64 = 1_024;
+const ROWS_EARNED_BY_A_RECOVERY_PASS: u64 = 4_096;
+const REPEATS_EARNED_BEFORE_ONE_WITHOUT_A_CHANGE: u64 = 16;
+const POSTPONED_REPEAT_WAKES_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct CostlyAnswer<T> {
+    stamp: AlignmentStamp,
+    answer: T,
+    cost: u64,
+    earned: u64,
+}
+impl<T: Clone> CostlyAnswer<T> {
+    fn rows_written_until(&self, stamp: &AlignmentStamp) -> u64 {
+        stamp.written.wrapping_sub(self.stamp.written)
+    }
+    fn postpones_a_repeat(&self, stamp: &AlignmentStamp) -> bool {
+        self.stamp.causes == stamp.causes && self.rows_written_until(stamp) > 0
+    }
+    fn still_holds(&self, stamp: &AlignmentStamp) -> Option<T> {
+        let written = self.rows_written_until(stamp);
+        let repeating_is_paid_for = match written {
+            0 => {
+                self.earned / REPEATS_EARNED_BEFORE_ONE_WITHOUT_A_CHANGE
+                    >= self.cost.max(ROWS_REPEATED_AT_ANY_CHANGE)
+            }
+            _ => {
+                self.cost <= ROWS_REPEATED_AT_ANY_CHANGE
+                    || written.saturating_add(self.earned) >= self.cost
+            }
+        };
+        (self.stamp.causes == stamp.causes && !repeating_is_paid_for).then(|| self.answer.clone())
+    }
+}
+
 pub(crate) struct Readiness {
     writes: Arc<crate::sqlite::Writes>,
     tables: Vec<(String, bool)>,
+    alignment_tables: Vec<String>,
     cache: std::sync::Mutex<ReadinessCache>,
 }
 #[derive(Default)]
 struct ReadinessCache {
+    alignment: Option<CostlyAnswer<BTreeMap<ResourceScope, usize>>>,
+    rederived: Option<CostlyAnswer<replay::Rederived>>,
     generation: u64,
     domains: BTreeMap<Scope, (u64, u64, ReadinessContext, Arc<DomainReadiness>)>,
 }
@@ -175,9 +241,16 @@ impl Readiness {
             .map(|table| (physical(table), true))
             .chain([(physical("secure_scope_state"), false)])
             .collect::<Vec<_>>();
+        let alignment_tables: Vec<_> = ALIGNMENT_TABLES.iter().map(|name| physical(name)).collect();
         Ok(Self {
-            writes: conn.connection().watch_writes(tables.iter().cloned())?,
+            writes: conn.connection().watch_writes(
+                tables
+                    .iter()
+                    .cloned()
+                    .chain(alignment_tables.iter().cloned().map(|name| (name, true))),
+            )?,
             tables,
+            alignment_tables,
             cache: Default::default(),
         })
     }
@@ -232,6 +305,124 @@ impl Readiness {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(super) fn alignment_stamp(&self, domain: Scope) -> Result<AlignmentStamp, Error> {
+        let readiness = &self.readiness;
+        Ok(AlignmentStamp {
+            causes: AlignmentCauses {
+                domain,
+                context: self.readiness_context(domain)?,
+                state: readiness.writes(),
+                epoch: self.context_epoch.load(Ordering::Relaxed),
+                keys: self
+                    .config
+                    .keys
+                    .iter()
+                    .map(|key| (key.scope, key.generation))
+                    .collect(),
+                direct: self.direct.clone(),
+            },
+            written: self.replay_rows_written(),
+        })
+    }
+    fn replay_rows_written(&self) -> u64 {
+        self.readiness.writes.selected_count(
+            self.readiness
+                .alignment_tables
+                .iter()
+                .map(|table| (table.as_str(), true)),
+        )
+    }
+    pub(super) fn replay_work(&self) -> u64 {
+        self.alignment_rows
+            .load(Ordering::Relaxed)
+            .wrapping_add(self.replay_rows_written())
+    }
+    pub(super) fn known_rederive_wait(&self, stamp: &AlignmentStamp) -> Option<replay::Rederived> {
+        self.readiness
+            .cache()
+            .rederived
+            .as_ref()
+            .and_then(|known| known.still_holds(stamp))
+    }
+    pub(super) fn remember_rederive_wait(
+        &self,
+        stamp: AlignmentStamp,
+        answer: replay::Rederived,
+        cost: u64,
+    ) {
+        let mut cache = self.readiness.cache();
+        let cost = match &cache.rederived {
+            Some(known) if known.answer == answer => cost.max(known.cost),
+            _ => cost,
+        };
+        cache.rederived = Some(CostlyAnswer {
+            stamp,
+            answer,
+            cost,
+            earned: 0,
+        });
+    }
+    pub(super) fn forget_rederive_wait(&self) {
+        self.readiness.cache().rederived = None;
+    }
+    pub(super) fn postponed_repeat(&self) -> Result<Option<std::time::Duration>, Error> {
+        let marked = self.rederive_marked.load(Ordering::Relaxed);
+        let Some(typed) = self.workspace.typed.as_ref().filter(|_| marked) else {
+            return Ok(None);
+        };
+        let stamp = self.alignment_stamp(typed.domain)?;
+        let cache = self.readiness.cache();
+        let postponed = cache
+            .rederived
+            .as_ref()
+            .is_some_and(|known| known.postpones_a_repeat(&stamp))
+            || cache
+                .alignment
+                .as_ref()
+                .is_some_and(|known| known.postpones_a_repeat(&stamp));
+        Ok(postponed.then_some(POSTPONED_REPEAT_WAKES_AFTER))
+    }
+    pub(super) fn earn_costly_repeats(&self) {
+        let mut cache = self.readiness.cache();
+        let ReadinessCache {
+            alignment,
+            rederived,
+            ..
+        } = &mut *cache;
+        for earned in [
+            alignment.as_mut().map(|known| &mut known.earned),
+            rederived.as_mut().map(|known| &mut known.earned),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *earned = earned.saturating_add(ROWS_EARNED_BY_A_RECOVERY_PASS);
+        }
+    }
+    pub(super) fn cached_alignment(
+        &self,
+        stamp: &AlignmentStamp,
+    ) -> Option<BTreeMap<ResourceScope, usize>> {
+        self.readiness
+            .cache()
+            .alignment
+            .as_ref()
+            .and_then(|known| known.still_holds(stamp))
+    }
+    pub(super) fn remember_alignment(
+        &self,
+        stamp: AlignmentStamp,
+        answer: BTreeMap<ResourceScope, usize>,
+        cost: u64,
+    ) {
+        self.readiness.cache().alignment = Some(CostlyAnswer {
+            stamp,
+            answer,
+            cost,
+            earned: 0,
+        });
+    }
+
     fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
         let time = now()?;
         let custody = if self.device_credential_valid(time) {
@@ -277,7 +468,8 @@ impl<A: RowApplication> Inner<A> {
         }
         if self.graphs.contains_key(&domain) {
             for (scope, id) in self.domain_scopes(domain).await? {
-                if let Some(staging) = self.staging(id).await?
+                if self.waits_for_direct_import(scope)
+                    && let Some(staging) = self.staging(id).await?
                     && staging.signed.statement.seal.is_none()
                 {
                     readiness.add(
@@ -306,7 +498,12 @@ impl<A: RowApplication> Inner<A> {
                 },
             ));
         }
+        let mut unaligned = BTreeSet::new();
         for need in needs {
+            if need.alignment.is_some() {
+                unaligned.insert(need.scope);
+                unaligned.extend(self.linked_resource_scopes(need.scope)?);
+            }
             readiness.add(
                 need.scope,
                 blocker(
@@ -318,6 +515,7 @@ impl<A: RowApplication> Inner<A> {
                     match need.replay {
                         FrameReplay::Local => ClearsBy::LocalWork,
                         FrameReplay::Peers => ClearsBy::AnyPeer,
+                        FrameReplay::Never if need.alignment.is_some() => ClearsBy::AnyPeer,
                         FrameReplay::Never => ClearsBy::Admin,
                     },
                 ),
@@ -340,6 +538,20 @@ impl<A: RowApplication> Inner<A> {
                     },
                 ),
             );
+        }
+        for scope in self.queued_rebuilds().await? {
+            if scope.domain == domain {
+                readiness.add(
+                    scope,
+                    blocker(
+                        scope_label(&scope),
+                        BlockerKind::Rederiving {
+                            reason: Some(crypto::PAYLOAD_KEY_MISSING.into()),
+                        },
+                        ClearsBy::AnyPeer,
+                    ),
+                );
+            }
         }
         let mut rederiving = BTreeSet::new();
         for record in rows(
@@ -372,20 +584,23 @@ impl<A: RowApplication> Inner<A> {
                 Some([SqlValue::Text(violation)]) => Some(violation.clone()),
                 _ => None,
             };
-            let clears_by = if reason.is_some() {
-                ClearsBy::AnyPeer
-            } else {
-                ClearsBy::LocalWork
-            };
             for scope in rederiving {
+                let reason = if unaligned.contains(&scope) {
+                    Some(replay::NO_COMMON_SEAL.to_owned())
+                } else {
+                    reason.clone()
+                };
+                let clears_by = if reason.is_some() {
+                    ClearsBy::AnyPeer
+                } else {
+                    ClearsBy::LocalWork
+                };
                 readiness.add(
                     scope,
                     blocker(
                         scope_label(&scope),
-                        BlockerKind::Rederiving {
-                            reason: reason.clone(),
-                        },
-                        clears_by.clone(),
+                        BlockerKind::Rederiving { reason },
+                        clears_by,
                     ),
                 );
             }
@@ -547,7 +762,7 @@ impl<A: RowApplication> Inner<A> {
         let records = collect_rows(
             self.conn
                 .query(
-                    "SELECT h.scope,h.author,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
+                    "SELECT h.scope,h.author,h.sequence,o.hash,h.n,q.reason FROM (SELECT scope,author,min(sequence) AS sequence,count(*) AS n FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND (scope,author)>(?,?) GROUP BY scope,author ORDER BY scope,author LIMIT ?) h CROSS JOIN secure_operations o INDEXED BY secure_operations_scope ON o.author=h.author AND o.scope=h.scope AND o.sequence=h.sequence LEFT JOIN secure_quarantine q ON q.hash=o.hash ORDER BY h.scope,h.author",
                     bindings(vec![
                         SqlValue::Blob(after.0),
                         SqlValue::Blob(after.1),
@@ -563,6 +778,7 @@ impl<A: RowApplication> Inner<A> {
             let [
                 SqlValue::Blob(scope),
                 SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
                 SqlValue::Blob(hash),
                 SqlValue::Integer(count),
                 failure,
@@ -571,6 +787,17 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("pending operation".into()));
             };
             last = Some((scope.clone(), author.clone()));
+            let head = (*sequence, hash.clone(), scope.clone(), author.clone());
+            let Some((first, hash, ..)) = self.first_not_set_apart(head).await? else {
+                continue;
+            };
+            let later;
+            let (count, failure) = if first == *sequence {
+                (count, failure)
+            } else {
+                later = self.pending_from(scope, author, first, &hash).await?;
+                (&later.0, &later.1)
+            };
             let scope: ResourceScope = decode(scope)?;
             if let SqlValue::Text(reason) = failure {
                 *pending
@@ -579,11 +806,7 @@ impl<A: RowApplication> Inner<A> {
                     .or_default() += *count as u64;
                 continue;
             }
-            let hash = Hash::from_bytes(
-                hash.as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("pending operation".into()))?,
-            );
+            let hash = checkpoint::hash_of(&hash)?;
             let reason = self
                 .waits
                 .get(&hash)
@@ -606,12 +829,33 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(last.filter(|_| full))
     }
+    async fn pending_from(
+        &self,
+        scope: &[u8],
+        author: &[u8],
+        first: i64,
+        hash: &[u8],
+    ) -> Result<(i64, SqlValue), Error> {
+        let records = collect_rows(self.conn.query(
+            "SELECT count(*),(SELECT reason FROM secure_quarantine WHERE hash=?) FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending' AND scope=? AND author=? AND sequence>=?",
+            bindings(vec![
+                SqlValue::Blob(hash.to_vec()),
+                SqlValue::Blob(scope.to_vec()),
+                SqlValue::Blob(author.to_vec()),
+                SqlValue::Integer(first),
+            ]),
+        ).await?).await?;
+        match records.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(count), failure]) => Ok((*count, failure.clone())),
+            _ => Err(Error::Corrupt("pending operation".into())),
+        }
+    }
     async fn scope_state_blockers(&self) -> Result<Vec<Blocker>, Error> {
         let mut blockers = Vec::new();
         let mut staged = BTreeSet::new();
         for record in rows(
             &self.conn,
-            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r CROSS JOIN secure_scope_state s ON s.id=r.scope",
+            "SELECT s.scope,r.signed,r.complete FROM secure_rebootstrap r CROSS JOIN secure_scope_state s ON s.id=r.scope WHERE r.direct=1",
         )
         .await?
         {
@@ -637,8 +881,8 @@ impl<A: RowApplication> Inner<A> {
                 ClearsBy::AnyPeer,
             ));
         }
-        for scope in &self.importing {
-            if !staged.contains(scope) && self.importing(*scope).await? {
+        for scope in &self.bootstrap_intent {
+            if !staged.contains(scope) && self.import_incomplete(*scope).await? {
                 blockers.push(blocker(
                     scope_label(scope),
                     BlockerKind::Importing,

@@ -98,10 +98,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(changes.iter().any(|change| change.id == id)
             && !self.sealed_by_base(id, seal).await?
             && self
-                .seal_bounds(id)
+                .latest_cut(id)
                 .await?
-                .last()
-                .is_none_or(|(sealed, _)| *sealed < depth))
+                .is_none_or(|cut| cut.depth < depth))
     }
     async fn scopes_decided_here(
         &self,
@@ -516,6 +515,7 @@ impl<A: RowApplication> Inner<A> {
             .as_ref()
             .map(|author| author.key.public_key());
         let graph = self.graph_for(domain)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let seal_id = seal.id().map_err(credential)?;
         for (scope, id) in self.domain_scopes_at(domain, time).await? {
             if !self.replayed_scope(scope) {
@@ -523,10 +523,9 @@ impl<A: RowApplication> Inner<A> {
             }
             let finalized_here = self.sealed_by_base(id, seal).await?
                 || self
-                    .seal_bounds(id)
+                    .cut_at(id, depth)
                     .await?
-                    .iter()
-                    .any(|(sealed, _)| *sealed == depth);
+                    .is_some_and(|cut| cut.seal == seal_id);
             if !finalized_here {
                 continue;
             }
@@ -541,8 +540,13 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND (?3=1 OR members>1)",
-                        [id, depth - 1, i64::from(linked)],
+                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND deciding_seal=?3 AND (?4=1 OR members>1)",
+                        bindings(vec![
+                            SqlValue::Integer(id),
+                            SqlValue::Integer(depth - 1),
+                            SqlValue::Blob(seal_id.to_vec()),
+                            SqlValue::Integer(i64::from(linked)),
+                        ]),
                     )
                     .await?,
             )
@@ -576,7 +580,7 @@ impl<A: RowApplication> Inner<A> {
                 else {
                     return Err(corrupt());
                 };
-                if Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+                if paths.path::<A>(graph, TipId(checkpoint::row_of(tip)?))?
                     .admits(stored_writer(author)?, *sequence as u64)?
                 {
                     verdicts.insert(checkpoint::row_of(txn)?, SealVerdict::LeftOut);
@@ -740,7 +744,7 @@ impl<A: RowApplication> Inner<A> {
         (depth, seal): (i64, Commitment),
         time: u64,
     ) -> Result<bool, Error> {
-        let still_final = self.path_index(domain, seal)?.is_some()
+        let still_final = self.follows_decision(seal)?
             && self
                 .finalized(domain)
                 .await?
@@ -875,6 +879,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<Commitment>, Error> {
         let corrupt = || Error::Corrupt("left out transaction".into());
         let graph = self.graph_for(change.scope.domain)?;
+        let mut paths = tips::SealPaths::sealed(seal);
         let mut left_out = Vec::new();
         for hash in change.excluded.values() {
             for row in collect_rows(
@@ -896,7 +901,7 @@ impl<A: RowApplication> Inner<A> {
                 else {
                     return Err(corrupt());
                 };
-                if Self::sealed_frame_path(graph, TipId(checkpoint::row_of(tip)?), seal)?
+                if paths.path::<A>(graph, TipId(checkpoint::row_of(tip)?))?
                     .admits(stored_writer(author)?, *sequence as u64)?
                 {
                     left_out.push(checkpoint::row_of(txn)?);

@@ -2,6 +2,11 @@ use super::incoming::Outcome;
 use super::*;
 use rocky_core::replay::IntentStatement;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAIT_AFTER_REPLAY: std::cell::Cell<Option<Commitment>> = const { std::cell::Cell::new(None) };
+}
+
 pub const MAX_BUNDLE_FRAMES: usize = 64;
 pub const ROWS_PER_FRAME: usize = 32;
 pub const MAX_BUNDLE_ROWS: usize = MAX_BUNDLE_FRAMES * ROWS_PER_FRAME;
@@ -327,7 +332,7 @@ impl<A: RowApplication> Inner<A> {
                             },
                         )
                         .await?;
-                    self.record_replayed(&frame, recorded, None, &undo, None)
+                    self.record_replayed(&frame, recorded, None, &undo, None, None)
                         .await?;
                     replayed.push(authored.len());
                     authored.push(frame);
@@ -505,13 +510,17 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Outcome, Error> {
         let author = trigger.header.public_key;
         let scope = trigger.header.extensions.scope;
-        let required = match self.required_members(membership, scope, time).await {
+        let once_applied = self.applied_before(trigger.hash).await?;
+        let required = if once_applied {
+            self.own_member(trigger, membership).map(|own| vec![own])
+        } else {
+            self.required_members(membership, scope, time).await
+        };
+        let required = match required {
             Ok(required) => required,
             Err(error) => {
                 self.reject(trigger.hash).await?;
-                {
-                    return Ok(Outcome::Rejected(error.to_string()));
-                }
+                return Ok(Outcome::Rejected(error.to_string()));
             }
         };
         let own = Opening {
@@ -538,7 +547,14 @@ impl<A: RowApplication> Inner<A> {
                 Member::Missing => return Ok(Outcome::Waiting(WaitReason::Dependencies)),
                 Member::Settled(frame) => settled.extend(frame.map(|frame| (*index, frame))),
                 Member::Rejected => rejected = true,
-                Member::Pending(frame) => pending.push((*index, frame)),
+                Member::Pending(frame) => {
+                    if *index != usize::from(membership.index)
+                        && self.applied_before(frame.id()?).await?
+                    {
+                        return Ok(Outcome::Waiting(WaitReason::Dependencies));
+                    }
+                    pending.push((*index, frame));
+                }
             }
         }
         let hashes = pending
@@ -558,23 +574,22 @@ impl<A: RowApplication> Inner<A> {
                 return self.reject_members(&hashes, &error.to_string()).await;
             }
         }
+        if !once_applied {
+            let mut ahead = None;
+            for (_, frame) in &pending {
+                ahead = ahead.max(self.clock_ahead(&frame.operation_ref()?.header)?);
+            }
+            if let Some(stamp) = ahead {
+                return Ok(Outcome::Ahead(stamp));
+            }
+        }
         let mut members = Vec::with_capacity(pending.len());
         for (index, frame) in &pending {
-            match self
-                .open_member(frame, *index, membership, &hashes, time)
-                .await
-            {
+            match self.open_member(frame, *index, membership, &hashes).await {
                 Ok(Ok(member)) => members.push(member),
                 Ok(Err(reason)) => return Ok(Outcome::Waiting(reason)),
                 Err(error) => return self.reject_members(&hashes, &error.to_string()).await,
             }
-        }
-        let mut ahead = None;
-        for (frame, ..) in &members {
-            ahead = ahead.max(self.clock_ahead(&frame.operation_ref()?.header)?);
-        }
-        if let Some(stamp) = ahead {
-            return Ok(Outcome::Ahead(stamp));
         }
         if members
             .iter()
@@ -584,9 +599,23 @@ impl<A: RowApplication> Inner<A> {
                 .reject_members(&hashes, "a bundle mixes intents and rows")
                 .await;
         }
-        self.conn.execute("SAVEPOINT bundle", ()).await?;
+        let bundle_point = self.savepoint("bundle").await?;
         let result = async {
-            Box::pin(self.replay_members(&members, membership, time)).await?;
+            Box::pin(self.replay_members(
+                &members,
+                membership,
+                time,
+                once_applied.then_some(trigger.hash),
+            ))
+            .await?;
+            #[cfg(test)]
+            if WAIT_AFTER_REPLAY.with(|waiting| waiting.get() == Some(membership.transaction)) {
+                self.touch_dropped(
+                    membership.transaction,
+                    rocky_core::replay::DropReason::Admission,
+                );
+                return Err(denied(super::replay::KEY_WAITS));
+            }
             let mut actual = Vec::new();
             for (frame, payload, grants) in members
                 .iter()
@@ -617,7 +646,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Outcome::Applied)
             }
             Err(error) => {
-                self.conn.execute("ROLLBACK TO bundle", ()).await?;
+                self.rollback_to(&bundle_point).await?;
                 self.invalidate_context();
                 self.conn.execute("RELEASE bundle", ()).await?;
                 match error {
@@ -640,6 +669,7 @@ impl<A: RowApplication> Inner<A> {
         members: &[BundleMember],
         membership: &Membership,
         time: u64,
+        returning: Option<Hash>,
     ) -> Result<(), Error> {
         let mut intents = Vec::new();
         for (frame, payload, grants) in members {
@@ -655,7 +685,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         let transaction = (membership.transaction, membership.members.len() as u16);
-        Box::pin(self.replay_arrival(transaction, &intents, time)).await?;
+        Box::pin(self.replay_arrival(transaction, &intents, time, returning)).await?;
         for (frame, payload, _) in members
             .iter()
             .filter(|(_, payload, _)| payload.intent().is_some())
@@ -668,50 +698,43 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(super) async fn hold_closed_bundle(
+    pub(super) fn check_held_membership(
         &self,
-        trigger: &EncryptedFrame,
+        frame: &EncryptedFrame,
         membership: &Membership,
-        time: u64,
-        reseeds: &mut BTreeSet<ResourceScope>,
-    ) -> Result<Outcome, Error> {
-        let operation = trigger.operation_ref()?;
-        let required = self
-            .required_members(membership, operation.header.extensions.scope, time)
-            .await?;
-        if !required.iter().any(|(index, opening)| {
-            *index == usize::from(membership.index)
-                && opening.scope == operation.header.extensions.scope
-                && opening.sequence == operation.header.seq_num
-                && opening.author.unwrap_or(operation.header.public_key)
-                    == operation.header.public_key
-        }) {
-            return Err(denied("held frame is not its bundle member"));
+    ) -> Result<(), Error> {
+        self.own_member(frame.operation_ref()?, membership)
+            .map(drop)
+    }
+    fn own_member(
+        &self,
+        operation: &p2panda_core::Operation<Extensions>,
+        membership: &Membership,
+    ) -> Result<(usize, Opening), Error> {
+        let header = &operation.header;
+        let scope = header.extensions.scope;
+        let count = membership.members.len();
+        let index = usize::from(membership.index);
+        if count > MAX_BUNDLE_FRAMES || index >= count {
+            return Err(denied("invalid bundle membership"));
         }
-        let mut members = Vec::with_capacity(required.len());
-        for (index, opening) in required {
-            let frame = match self
-                .member(
-                    opening.author.unwrap_or(operation.header.public_key),
-                    &opening,
-                )
-                .await?
-            {
-                Member::Missing => return Ok(Outcome::Waiting(WaitReason::Dependencies)),
-                Member::Rejected => return Err(denied("a held bundle member was rejected")),
-                Member::Settled(None) => {
-                    return Err(denied("held bundle member history was pruned"));
-                }
-                Member::Settled(Some(frame)) | Member::Pending(frame) => frame,
-            };
-            if frame.operation_ref()?.header.public_key != operation.header.public_key {
-                return Err(denied("held bundle members have different authors"));
-            }
-            let payload = self.membership_of(&frame, index, membership)?;
-            members.push((frame, payload));
+        let key = self.member_key(&header.extensions)?;
+        let aad = member_aad(&membership.transaction, index, count, scope)?;
+        let bytes = decrypt(&key.key, &aad, &membership.members[index])?;
+        let (sequence, author) = decode::<(u64, Option<PublicKey>)>(&bytes)?;
+        if sequence != header.seq_num
+            || author != header.extensions.authored.then_some(header.public_key)
+        {
+            return Err(denied("frame is not its bundle member"));
         }
-        self.hold_members(&members, time, reseeds).await?;
-        Ok(Outcome::Applied)
+        Ok((
+            index,
+            Opening {
+                scope,
+                sequence,
+                author,
+            },
+        ))
     }
     async fn required_members(
         &self,
@@ -719,11 +742,24 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         time: u64,
     ) -> Result<Vec<(usize, Opening)>, Error> {
+        let grants = self.local_grants(time).unwrap_or_default();
+        let mut required = Vec::new();
+        for (index, opening) in self.opened_members(membership, scope)? {
+            if self.can_read_key(opening.scope, &grants) && self.holds(opening.scope).await? {
+                required.push((index, opening));
+            }
+        }
+        Ok(required)
+    }
+    fn opened_members(
+        &self,
+        membership: &Membership,
+        scope: ResourceScope,
+    ) -> Result<Vec<(usize, Opening)>, Error> {
         let count = membership.members.len();
         if count == 0 || count > MAX_BUNDLE_FRAMES || usize::from(membership.index) >= count {
             return Err(denied("invalid bundle membership"));
         }
-        let grants = self.local_grants(time).unwrap_or_default();
         let values = |scope| {
             self.partitions
                 .get(scope)
@@ -737,7 +773,7 @@ impl<A: RowApplication> Inner<A> {
                 own.is_none() || values(&key.scope) != own,
             )
         });
-        let mut required = Vec::new();
+        let mut opened = Vec::new();
         for (index, sealed) in membership.members.iter().enumerate() {
             for key in &keys {
                 let aad = member_aad(&membership.transaction, index, count, key.scope)?;
@@ -750,14 +786,12 @@ impl<A: RowApplication> Inner<A> {
                     sequence,
                     author,
                 };
-                if self.can_read_key(key.scope, &grants) && self.holds(key.scope).await? {
-                    required.push((index, opening));
-                }
+                opened.push((index, opening));
                 break;
             }
         }
-        required.sort_by_key(|(index, opening)| (opening.scope, opening.sequence, *index));
-        Ok(required)
+        opened.sort_by_key(|(index, opening)| (opening.scope, opening.sequence, *index));
+        Ok(opened)
     }
     pub(super) async fn publication_members(
         &self,
@@ -848,15 +882,17 @@ impl<A: RowApplication> Inner<A> {
         index: usize,
         expected: &Membership,
         bundle: &BTreeSet<Hash>,
-        time: u64,
     ) -> Result<Result<BundleMember, WaitReason>, Error> {
+        if self.waits_for_direct_import(frame.operation_ref()?.header.extensions.scope) {
+            return Ok(Err(WaitReason::DirectImport));
+        }
         if !self.frame_schema_ready(frame)? {
             return Ok(Err(WaitReason::Schema));
         }
         if !self.member_opens(frame)? {
             return Ok(Err(WaitReason::OpeningKey));
         }
-        let grants = self.applying_authority(frame, time).await?;
+        let grants = self.applying_authority(frame).await?;
         let payload = self.membership_of(frame, index, expected)?;
         if !self
             .own_chain_ready(&frame.operation_ref()?.header, bundle)

@@ -1,3 +1,4 @@
+mod abandoned;
 mod audit;
 mod audit_mark;
 #[cfg(test)]
@@ -16,6 +17,12 @@ pub(crate) use pulled::SCHEMA as PULLED_SCHEMA;
 mod served;
 mod transfer;
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadStart {
+    Restart,
+    Resume,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplayMode {
@@ -70,10 +77,12 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_checkpoint_overlay(scope INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB NOT NULL,PRIMARY KEY(scope,row)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_checkpoint_scratch(scope INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB NOT NULL,PRIMARY KEY(scope,row)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_retention(scope BLOB PRIMARY KEY,policy BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS secure_rebootstrap(scope INTEGER PRIMARY KEY,signed BLOB NOT NULL,cursor BLOB,complete INTEGER NOT NULL,sets BLOB NOT NULL,direct INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS secure_rebootstrap_pages(scope INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,PRIMARY KEY(scope,after)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_rebootstrap(scope INTEGER PRIMARY KEY,signed BLOB NOT NULL,cursor BLOB,complete INTEGER NOT NULL,sets BLOB NOT NULL,direct INTEGER NOT NULL,patience INTEGER NOT NULL DEFAULT 1,misses INTEGER NOT NULL DEFAULT 0,session BLOB)",
+    "CREATE TABLE IF NOT EXISTS secure_rebootstrap_pages(scope INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,cut BLOB,origin BLOB NOT NULL,statement BLOB,PRIMARY KEY(scope,after)) WITHOUT ROWID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS secure_rebootstrap_pages_origin ON secure_rebootstrap_pages(scope,origin) WHERE statement IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS secure_checkpoint_page_headers(scope INTEGER NOT NULL,header BLOB NOT NULL,first_row BLOB NOT NULL,PRIMARY KEY(scope,header)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS secure_checkpoint_pages(scope INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,PRIMARY KEY(scope,after)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_checkpoint_pages(scope INTEGER NOT NULL,after BLOB NOT NULL,next BLOB,signature BLOB NOT NULL,cut BLOB,origin BLOB NOT NULL,statement BLOB,PRIMARY KEY(scope,after)) WITHOUT ROWID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS secure_checkpoint_pages_origin ON secure_checkpoint_pages(scope,origin) WHERE statement IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS secure_rebootstrap_rows(scope INTEGER NOT NULL,row BLOB NOT NULL,fields BLOB NOT NULL,PRIMARY KEY(scope,row)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_rebootstrap_stubs(scope INTEGER NOT NULL,hash BLOB NOT NULL,clock INTEGER NOT NULL,PRIMARY KEY(scope,hash)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS secure_handles_hash ON secure_handles(hash)",
@@ -332,6 +341,20 @@ pub enum CheckpointState {
     NoFrames,
 }
 impl CheckpointStatement {
+    fn same_content(&self, other: &Self) -> bool {
+        self.seal.is_some()
+            && self.seal == other.seal
+            && self.scope == other.scope
+            && self.tip == other.tip
+            && self.schema == other.schema
+            && self.partition == other.partition
+            && self.state == other.state
+            && self.rows == other.rows
+            && self.creations == other.creations
+            && self.moves == other.moves
+            && self.tombstones == other.tombstones
+            && self.identities == other.identities
+    }
     pub fn key_epoch(&self) -> Option<rocky_core::KeyEpoch> {
         match &self.state {
             CheckpointState::Keyed { key_epoch } => Some(*key_epoch),
@@ -447,6 +470,34 @@ impl SignedCheckpoint {
             .unwrap_or(0);
         time / DAY >= rocky_credentials::revocation_expiry_day(not_before)
     }
+    fn a_missing_cut_head_can_still_keep_it<A: RowApplication>(
+        &self,
+        inner: &Inner<A>,
+        graph: &rocky_credentials::TipGraph,
+        revocations: &RevocationSet,
+    ) -> Result<bool, Error> {
+        let departed = matches!(
+            super::Standing::of(&self.credentials, revocations)?,
+            super::Standing::Departed { .. }
+        );
+        if !departed {
+            return Ok(false);
+        }
+        for record in self.pinning_records(graph)? {
+            let Some(link) = record.link.filter(|link| link.lane == self.node) else {
+                continue;
+            };
+            let identity = record.endorsement().claimed_signer(inner.config.publisher);
+            let id = record.id().map_err(credential)?;
+            if graph
+                .may_precede_a_missing_head(revocations, identity, &link, id)
+                .map_err(credential)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn pinned_authority<'r, A: RowApplication>(
         &self,
         inner: &Inner<A>,
@@ -463,7 +514,7 @@ impl SignedCheckpoint {
         if self.expired(time) && self.chain_revocations_may_be_pruned(time) {
             return Ok(None);
         }
-        match inner.standing(&self.credentials)? {
+        match super::Standing::of(&self.credentials, revocations)? {
             super::Standing::Unrevoked if self.expired(time) => Ok(Some((
                 Cow::Borrowed(revocations),
                 self.within_validity(time),
@@ -611,6 +662,17 @@ impl SignedCheckpoint {
             inner.manifest_of_tip(self.statement.tip)?,
             &inner.config.revocations,
         )?;
+        let effective = match inner.graphs.get(&self.statement.scope.domain) {
+            Some(graph)
+                if self.a_missing_cut_head_can_still_keep_it(inner, graph, revocations)? =>
+            {
+                graph
+                    .effective_revocations(revocations)
+                    .map_err(credential)?
+            }
+            _ => Cow::Borrowed(revocations),
+        };
+        let revocations = effective.as_ref();
         let grants = match self.checkpoint_grants(inner, revocations, time) {
             Ok(grants) => grants,
             Err(error) => {
@@ -1041,6 +1103,9 @@ impl<A: RowApplication> Inner<A> {
         &self,
         statement: CheckpointStatement,
     ) -> Result<SignedCheckpoint, Error> {
+        if self.signs_with_a_retired_key(now()?) {
+            return Err(denied(compaction::LINE_KEY_RETIRED));
+        }
         match self.node_author.as_ref() {
             Some(author) => {
                 SignedCheckpoint::sign(statement, &author.key, author.credentials.clone())
@@ -1587,7 +1652,8 @@ impl<A: RowApplication> Inner<A> {
             .work(super::lock::WorkUnit::ReplayedFrame, records.len() as u64);
         let mut last = None;
         let finalized = self.seal_finalized(scope).await?;
-        let mut paths = HashMap::new();
+        let mut paths = tips::SealPaths::new(target);
+        let mut workspace = tips::SealPaths::new(self.workspace.tip);
         for record in records {
             let [
                 SqlValue::Integer(position),
@@ -1605,12 +1671,7 @@ impl<A: RowApplication> Inner<A> {
             let e = &operation.header.extensions;
             let visible = match self.graphs.get(&scope.domain) {
                 Some(graph) => {
-                    let path = match paths.entry(e.tip) {
-                        std::collections::hash_map::Entry::Occupied(path) => path.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(Self::frame_path(graph, e.tip, target)?)
-                        }
-                    };
+                    let path = paths.path::<A>(graph, e.tip)?;
                     path.admits(
                         e.author(&operation.header.public_key)
                             .ok_or_else(|| denied("node author missing"))?,
@@ -1619,7 +1680,17 @@ impl<A: RowApplication> Inner<A> {
                 }
                 None => true,
             };
-            if !self.replay_eligible(status, operation, self.rebuilding_tip)? || !visible {
+            if !self.replay_eligible_on(
+                status,
+                operation,
+                self.rebuilding_tip,
+                (e.scope.domain == scope.domain).then_some(if target == self.workspace.tip {
+                    &mut paths
+                } else {
+                    &mut workspace
+                }),
+            )? || !visible
+            {
                 last = Some(*position);
                 continue;
             }

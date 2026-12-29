@@ -115,6 +115,9 @@ impl<A: RowApplication> Inner<A> {
         self.verify_no_frames_records().await?;
         let scopes: Vec<_> = self.config.keys.iter().map(|key| key.scope).collect();
         for scope in scopes {
+            if !self.tables.contains(&scope.table) {
+                continue;
+            }
             let Some(id) = self.find_scope_id(scope).await? else {
                 continue;
             };
@@ -126,6 +129,7 @@ impl<A: RowApplication> Inner<A> {
                 .tail = tail;
         }
         transaction!(@without_wal_checkpoint self, |inner| {
+            inner.repair_sync_roots().await?;
             for (id, (scope, audited)) in std::mem::take(&mut audited) {
                 inner.store_audit_mark(scope, id, audited).await?;
             }

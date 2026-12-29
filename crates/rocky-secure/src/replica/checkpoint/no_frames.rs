@@ -293,37 +293,36 @@ impl<A: RowApplication> Inner<A> {
         };
         let records = collect_rows(
             self.conn
-                .query("SELECT signed FROM secure_pulled WHERE scope=?", [id])
+                .query("SELECT slot,signed FROM secure_pulled WHERE scope=?", [id])
                 .await?,
         )
         .await?;
-        let Some(record) = records.first() else {
-            return Ok(());
-        };
-        let [SqlValue::Blob(bytes)] = record.as_slice() else {
-            return Err(Error::Corrupt("pulled checkpoint".into()));
-        };
-        let signed = SignedCheckpoint::from_bytes(bytes)?;
-        if !signed.statement.no_frames() {
-            return Ok(());
-        }
-        let covered = match (extensions.author(&header.public_key), signed.statement.seal) {
-            (Some(author), Some(sealed)) => {
-                possibly_covers(self.graph_for(extensions.scope.domain).and_then(|graph| {
-                    let seal = graph.seal_by_id(sealed).map_err(credential)?;
-                    Self::covers_exact(
-                        graph,
-                        extensions.tip,
-                        author,
-                        extensions.author_sequence,
-                        seal,
-                    )
-                }))
+        for record in records {
+            let [SqlValue::Integer(slot), SqlValue::Blob(bytes)] = record.as_slice() else {
+                return Err(Error::Corrupt("pulled checkpoint".into()));
+            };
+            let signed = SignedCheckpoint::from_bytes(bytes)?;
+            if !signed.statement.no_frames() {
+                continue;
             }
-            _ => true,
-        };
-        if covered {
-            self.drop_pulled(id).await?;
+            let covered = match (extensions.author(&header.public_key), signed.statement.seal) {
+                (Some(author), Some(sealed)) => {
+                    possibly_covers(self.graph_for(extensions.scope.domain).and_then(|graph| {
+                        let seal = graph.seal_by_id(sealed).map_err(credential)?;
+                        Self::covers_exact(
+                            graph,
+                            extensions.tip,
+                            author,
+                            extensions.author_sequence,
+                            seal,
+                        )
+                    }))
+                }
+                _ => true,
+            };
+            if covered {
+                self.drop_pulled(*slot).await?;
+            }
         }
         Ok(())
     }
@@ -391,7 +390,7 @@ impl<A: RowApplication> Inner<A> {
                     .map_err(|error| unverifiable(&error.to_string()))?;
             }
         }
-        for record in rows(&self.conn, "SELECT scope FROM secure_pulled").await? {
+        for record in rows(&self.conn, "SELECT slot FROM secure_pulled").await? {
             let [SqlValue::Integer(id)] = record.as_slice() else {
                 return Err(Error::Corrupt("pulled checkpoint".into()));
             };

@@ -976,12 +976,12 @@ impl<A: RowApplication> Inner<A> {
             "rocky.follow-handle.v1",
             &encode(&(&originals, destination))?,
         );
-        self.conn.execute("SAVEPOINT follow", ()).await?;
+        let follow_point = self.savepoint("follow").await?;
         let authored =
             Box::pin(self.author_bundle_carried((handle, input), &[write], &[], time, &carried))
                 .await;
         if let Err(error) = authored {
-            self.conn.execute("ROLLBACK TO follow", ()).await?;
+            self.rollback_to(&follow_point).await?;
             self.invalidate_context();
             self.conn.execute("RELEASE follow", ()).await?;
             return Err(error);

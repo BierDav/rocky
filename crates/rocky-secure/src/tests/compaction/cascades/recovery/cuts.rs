@@ -1,0 +1,399 @@
+use super::*;
+
+const FINAL: Option<TransactionOutcome> = Some(TransactionOutcome::Applied { sealed: true });
+
+async fn decided_by(replica: &Replica, token: Commitment, seal: Commitment) {
+    assert_eq!(replica.transaction_outcome(token).await.unwrap(), FINAL);
+    let records = stored(
+        replica,
+        &format!(
+            "SELECT deciding_seal FROM secure_replayed WHERE sealed=1 AND txn=X'{}'",
+            hex(&token)
+        ),
+    )
+    .await;
+    assert_eq!(records, vec![vec![SqlValue::Blob(seal.to_vec())]]);
+}
+
+async fn restart(
+    lineage: &Lineage,
+    dir: &Scratch,
+    key: &PrivateKey,
+    replica: Replica,
+    token: Commitment,
+    seal: Commitment,
+) -> Replica {
+    decided_by(&replica, token, seal).await;
+    let replica = reopen(lineage, dir, replica, key).await;
+    decided_by(&replica, token, seal).await;
+    replica
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn losing_the_second_shared_seal_keeps_the_first_decision() {
+    earlier_fork(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_first_seal_still_precedes_an_older_offline_insert_after_two_losses() {
+    earlier_fork(true).await;
+}
+
+async fn earlier_fork(conflict: bool) {
+    let lineage = Lineage::pinned(201);
+    let dir = Scratch::new().await;
+    let keys = [202, 203, 204].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    for replica in [&a, &b, &c] {
+        follow_main(&lineage, replica).await;
+    }
+    let offline = identity_insert(
+        &session(&c).await,
+        "INSERT INTO items(key,title) VALUES('x','offline')",
+        vec![],
+    )
+    .await
+    .unwrap()
+    .committed
+    .unwrap();
+    let late = c.transaction_of(offline.handle);
+    insert(&a, "clock", "later").await;
+    let token = insert_x(&a).await;
+    let first = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    sync(&lineage, &a, &b, &keys[1]).await;
+    b.finalize_path(lineage.domain).await.unwrap();
+    decided_by(&b, token, first).await;
+    insert(&a, "u", "between").await;
+    churn(&a, RIVAL_CHURN, "middle").await;
+    let second = rivalled_seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "tail").await;
+    let last = rivalled_seal(&lineage, &a).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(last.id().unwrap()));
+    assert_eq!(report.pruned, 0);
+    let (near, near_statements) = rival(&lineage, &last);
+    let (earlier, earlier_statements) = rival(&lineage, &second);
+    b.receive_tip_statements(&earlier_statements).await.unwrap();
+    a.receive_tip_statements(&near_statements).await.unwrap();
+    for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
+        assert_eq!(need.replay, crate::FrameReplay::Local);
+        a.replay_at_seals(need.scope, false).await.unwrap();
+    }
+    assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(near.id().unwrap())
+    );
+    decided_by(&a, token, first).await;
+    if conflict {
+        for frame in offline.frames {
+            assert_eq!(a.receive(frame).await.unwrap(), ReceiveStatus::Applied);
+        }
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            vec![vec![text("mine")]]
+        );
+    }
+    a.receive_tip_statements(&earlier_statements).await.unwrap();
+    if conflict {
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            vec![vec![text("mine")]]
+        );
+    }
+    let a = restart(&lineage, &dir, &keys[0], a, token, first).await;
+    sync(&lineage, &a, &b, &keys[1]).await;
+    for replica in [&a, &b] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            replica
+                .compaction_status(lineage.domain)
+                .await
+                .unwrap()
+                .finalized,
+            Some(earlier.id().unwrap())
+        );
+        decided_by(replica, token, first).await;
+    }
+    let end = seal(&lineage, &a).await.id().unwrap();
+    sync(&lineage, &a, &b, &keys[1]).await;
+    for replica in [&a, &b] {
+        replica.finalize_path(lineage.domain).await.unwrap();
+        assert_eq!(
+            replica
+                .compaction_status(lineage.domain)
+                .await
+                .unwrap()
+                .finalized,
+            Some(end)
+        );
+        decided_by(replica, token, first).await;
+        if conflict {
+            assert_eq!(
+                replica.transaction_outcome(late).await.unwrap(),
+                sealed_drop()
+            );
+        }
+        replica.audit(lineage.scope("items")).await.unwrap();
+    }
+    assert_eq!(titles(&a).await, titles(&b).await);
+}
+
+async fn standalone_tag(replica: &Replica, key: &str) -> Commitment {
+    let rows = identity_insert(
+        &session(replica).await,
+        "INSERT INTO tags(key,label) VALUES(?,'tag')",
+        vec![text(key)],
+    )
+    .await
+    .unwrap();
+    transaction(replica, rows).await
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn resetting_a_pruned_table_preserves_another_tables_cut_at_every_restart() {
+    let lineage = Lineage::pinned(205);
+    let dir = Scratch::new().await;
+    let keys = [206, 207].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    let token = standalone_tag(&a, "first").await;
+    insert(&a, "initial", "shared").await;
+    let shared = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    standalone_tag(&a, "second").await;
+    churn(&a, RIVAL_CHURN, "after").await;
+    for scope in [items, tags] {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    let lost = rivalled_seal(&lineage, &a).await;
+    copies(&a, items, 0).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert!(report.pruned > 0);
+    let (winner, statements) = rival(&lineage, &lost);
+    b.receive_tip_statements(&statements).await.unwrap();
+    b.finalize_path(lineage.domain).await.unwrap();
+    a.receive_tip_statements(&statements).await.unwrap();
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
+    for (scope, replay) in [
+        (tags, crate::FrameReplay::Local),
+        (items, crate::FrameReplay::Peers),
+    ] {
+        assert!(
+            needs
+                .iter()
+                .any(|need| need.scope == scope && need.replay == replay && need.listed.is_empty()),
+            "{needs:?}"
+        );
+    }
+    a.replay_at_seals(tags, false).await.unwrap();
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    a.replay_at_seals(items, true).await.unwrap();
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    sync(&lineage, &b, &a, &keys[0]).await;
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    a.restored(items).await.unwrap();
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    for replica in [&a, &b] {
+        assert_eq!(
+            replica
+                .compaction_status(lineage.domain)
+                .await
+                .unwrap()
+                .finalized,
+            Some(winner.id().unwrap())
+        );
+        decided_by(replica, token, shared).await;
+        replica.audit(items).await.unwrap();
+        replica.audit(tags).await.unwrap();
+    }
+    assert_eq!(titles(&a).await, titles(&b).await);
+    let sql = "SELECT key,label FROM tags ORDER BY key";
+    assert_eq!(select(&a, sql).await, select(&b, sql).await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn installing_an_older_listed_base_preserves_the_later_shared_cut() {
+    install_ancestor(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn installing_an_older_base_replays_a_sealed_delete_before_its_replacement() {
+    install_ancestor(true).await;
+}
+
+async fn install_ancestor(replacing: bool) {
+    let lineage = Lineage::pinned(208);
+    let dir = Scratch::new().await;
+    let keys = [209, 210].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let items = lineage.scope("items");
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, if replacing { "x" } else { "base" }, "early").await;
+    let base = seal(&lineage, &a).await.id().unwrap();
+    sync(&lineage, &a, &b, &keys[1]).await;
+    assert_eq!(
+        b.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(base)
+    );
+    list_checkpoints(&lineage, &b).await;
+    let checkpoint = b.checkpoint(items).await.unwrap().id().unwrap();
+    let (token, retained, deleted) = if replacing {
+        let c_key = PrivateKey::from_bytes(&[211; 32]);
+        let d_key = PrivateKey::from_bytes(&[212; 32]);
+        let c = open(&lineage, &dir, "c", &c_key).await;
+        let d = open(&lineage, &dir, "d", &d_key).await;
+        follow_main(&lineage, &c).await;
+        follow_main(&lineage, &d).await;
+        sync(&lineage, &a, &d, &d_key).await;
+        crate::tests::exchange_graphs(&a, &c, lineage.domain).await;
+        let deletion = session(&d)
+            .await
+            .run("DELETE FROM items WHERE key='x'", vec![])
+            .await
+            .unwrap()
+            .committed
+            .unwrap();
+        let prior = d.transaction_of(deletion.handle);
+        crate::CLOCK_SKEW.with(|skew| skew.set(1));
+        let insertion = identity_insert(
+            &session(&c).await,
+            "INSERT INTO items(key,title) VALUES('x','mine')",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        crate::CLOCK_SKEW.with(|skew| skew.set(0));
+        let token = c.transaction_of(insertion.handle);
+        let retained = insertion.frames[0].id().unwrap();
+        let removed = deletion.frames[0].id().unwrap();
+        assert!(
+            deletion.frames[0].operation_ref().unwrap().header.timestamp
+                < insertion.frames[0]
+                    .operation_ref()
+                    .unwrap()
+                    .header
+                    .timestamp
+        );
+        for received in a.receive_all(insertion.frames).await {
+            received.unwrap();
+        }
+        for received in a.receive_all(deletion.frames).await {
+            received.unwrap();
+        }
+        let position = |hash: Hash| {
+            format!(
+                "SELECT position FROM secure_applied WHERE hash=X'{}'",
+                hex(hash.as_bytes())
+            )
+        };
+        assert!(scalar(&a, &position(retained)).await < scalar(&a, &position(removed)).await);
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            [vec![text("mine")]]
+        );
+        (token, retained, Some(prior))
+    } else {
+        (insert_x(&a).await, last_operation(&a, items).await, None)
+    };
+    let shared = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    assert_eq!(a.compact(lineage.domain, 0).await.unwrap().pruned, 0);
+    let (winner, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    assert!(
+        a.seal_rebootstraps(lineage.domain)
+            .await
+            .unwrap()
+            .iter()
+            .any(|need| need.scope == items && need.listed.contains(&checkpoint))
+    );
+    decided_by(&a, token, shared).await;
+    if let Some(prior) = deleted {
+        decided_by(&a, prior, shared).await;
+    }
+    let report = import_checkpoint_report(&lineage, &b, &a, &keys[0], items).await;
+    assert_eq!(report.checkpoint, checkpoint);
+    assert!(report.rejected.is_empty(), "{report:?}");
+    assert!(report.reapplied.contains(&retained), "{report:?}");
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
+        a.replay_at_seals(need.scope, false).await.unwrap();
+    }
+    assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(winner.id().unwrap())
+    );
+    decided_by(&a, token, shared).await;
+    if let Some(prior) = deleted {
+        decided_by(&a, prior, shared).await;
+        assert_eq!(
+            select(&a, "SELECT title FROM items WHERE key='x'").await,
+            [vec![text("mine")]]
+        );
+    }
+    a.audit(items).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
+    let lineage = Lineage::pinned(211);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[212; 32]);
+    let a = open(&lineage, &dir, "a", &key).await;
+    follow_main(&lineage, &a).await;
+    let token = insert_x(&a).await;
+    let shared = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "later").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    insert(&a, "tail", "unsealed after fork").await;
+    seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        scalar(
+            &a,
+            &format!(
+                "SELECT count(*) FROM secure_replayed_seals WHERE seal=X'{}'",
+                hex(&shared)
+            )
+        )
+        .await,
+        0
+    );
+    let (_, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    let a = restart(&lineage, &dir, &key, a, token, shared).await;
+    let report = a.compact(lineage.domain, 1).await.unwrap();
+    assert_eq!(report.compacted, Some(shared), "{report:?}");
+    let base = a.checkpoint(lineage.scope("items")).await.unwrap();
+    assert_eq!(base.statement.seal, Some(shared));
+    assert_eq!(base.statement.rows.count, 1);
+    a.audit(lineage.scope("items")).await.unwrap();
+}

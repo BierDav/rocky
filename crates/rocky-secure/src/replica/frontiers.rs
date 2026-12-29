@@ -3,7 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Frontiers {
     generation: u64,
-    entries: HashMap<ResourceScope, (u64, TipId, ScopeFrontier)>,
+    entries: HashMap<ResourceScope, (u64, TipId, Arc<ScopeFrontier>)>,
     pub(super) replay_ledger: Option<ReplayLedger>,
 }
 pub(super) struct ReplayLedger {
@@ -65,7 +65,7 @@ impl<A> Inner<A> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
-    pub(crate) fn cached_frontier(&self, scope: ResourceScope) -> Option<ScopeFrontier> {
+    pub(super) fn cached_frontier(&self, scope: ResourceScope) -> Option<Arc<ScopeFrontier>> {
         let cache = self
             .tip_frontiers
             .lock()
@@ -78,7 +78,7 @@ impl<A> Inner<A> {
             })
             .map(|(_, _, frontier)| frontier.clone())
     }
-    pub(super) fn cache_frontier(&self, frontier: &ScopeFrontier) {
+    pub(super) fn cache_frontier(&self, frontier: &Arc<ScopeFrontier>) {
         let mut cache = self
             .tip_frontiers
             .lock()

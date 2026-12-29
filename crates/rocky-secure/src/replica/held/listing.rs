@@ -5,8 +5,8 @@ const LISTING_ROWS: usize = 1;
 
 struct Source {
     writes: Arc<crate::sqlite::Writes>,
-    tables: [String; 2],
-    versions: [u64; 2],
+    tables: [String; 4],
+    versions: [u64; 4],
     authority: u64,
     tip: TipId,
     manifest: Commitment,
@@ -30,10 +30,16 @@ impl Source {
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(super) async fn list_held_changes(&self) -> Result<Vec<HeldChange>, Error> {
-        let source = {
+        let (source, names) = {
             let mut inner = self.inner.lock(Class::Background).await;
             inner = flushed(inner, &self.inner).await?;
-            let tables = ["secure_held", "secure_rows"].map(|table| {
+            let tables = [
+                "secure_held",
+                "secure_rows",
+                "secure_tip_schemas",
+                "secure_operations",
+            ]
+            .map(|table| {
                 inner
                     .conn
                     .names()
@@ -45,14 +51,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .conn
                 .connection()
                 .watch_writes(tables.iter().map(|table| (table.clone(), true)))?;
-            Source {
+            let source = Source {
                 versions: tables.each_ref().map(|table| writes.table_count(table)),
                 writes,
                 tables,
                 authority: inner.authority,
                 tip: inner.workspace.tip,
                 manifest: inner.manifest,
-            }
+            };
+            (source, inner.item_names().await?)
         };
         let mut after = Vec::new();
         let mut changes = Vec::new();
@@ -65,7 +72,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     inner
                         .conn
                         .query(
-                            "SELECT id,change FROM secure_held WHERE id>? ORDER BY id LIMIT ?",
+                            "SELECT h.id,h.change,r.id IS NOT NULL FROM secure_held h LEFT JOIN secure_held_resolved r ON r.id=h.id WHERE h.id>? ORDER BY h.id LIMIT ?",
                             bindings(vec![
                                 SqlValue::Blob(after.clone()),
                                 SqlValue::Integer(LISTING_ROWS as i64),
@@ -98,25 +105,42 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             }
             for record in records {
-                let [SqlValue::Blob(id), SqlValue::Blob(bytes)] = record.as_slice() else {
+                let [
+                    SqlValue::Blob(id),
+                    SqlValue::Blob(bytes),
+                    SqlValue::Integer(reopened),
+                ] = record.as_slice()
+                else {
                     return Err(Error::Corrupt("held change".into()));
                 };
                 after = id.clone();
-                let stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
+                let id = id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("held change".into()))?;
+                let mut stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
                 let intents = {
                     let inner = self.inner.lock(Class::Background).await;
                     source.check(&inner)?;
+                    if *reopened != 0 {
+                        inner
+                            .restore_dropped_members(id, &mut stored, now()?)
+                            .await?;
+                        stored.rows.sort_unstable_by_key(StoredRow::write);
+                        stored.intents.sort_unstable_by_key(|of| of.intent.scope);
+                    }
                     let mut lost = Vec::with_capacity(stored.intents.len());
                     for held in stored.intents {
-                        if !inner.replays_held_intent(&held)? {
-                            lost.push(held.intent);
+                        if inner.still_held(held.operation).await? {
+                            let mut intent = held.intent;
+                            if let Some(name) = names.get(&intent.scope.table) {
+                                intent.table.clone_from(name);
+                            }
+                            lost.push(intent);
                         }
                     }
                     lost
                 };
-                if stored.rows.is_empty() && intents.is_empty() {
-                    continue;
-                }
                 let mut rows = Vec::with_capacity(stored.rows.len());
                 for row in stored.rows {
                     rocky_platform::task::yield_now().await;
@@ -127,13 +151,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .flusher
                         .measurements
                         .work(crate::replica::lock::WorkUnit::HeldListingRow, 1);
+                    if let Some(operation) = row.operation
+                        && !inner.still_held(operation).await?
+                    {
+                        continue;
+                    }
                     rows.push(inner.held_row(row).await?);
                 }
+                if rows.is_empty() && intents.is_empty() {
+                    continue;
+                }
                 changes.push(HeldChange {
-                    id: id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Corrupt("held change".into()))?,
+                    id,
                     time: stored.time,
                     rows,
                     intents,
@@ -153,21 +182,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
 }
 
 impl<A: RowApplication> Inner<A> {
-    fn replays_held_intent(&self, held: &StoredIntent) -> Result<bool, Error> {
-        let domain = held.intent.scope.domain;
-        let Some(graph) = self.graphs.get(&domain) else {
-            return Ok(false);
-        };
-        let author = rocky_core::WriterId::from_bytes(held.author);
-        let continued = match &self.workspace.followed {
-            Some((scope, name)) if *scope == domain => graph.bookmark(name).map_err(credential)?,
-            _ => None,
-        };
-        for target in std::iter::once(self.workspace.tip).chain(continued) {
-            if self.visible_frame(graph, held.tip, author, held.sequence, target)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn still_held(&self, operation: Hash) -> Result<bool, Error> {
+        Ok(matches!(
+            self.stored_status(operation).await?.as_deref(),
+            Some("pending" | "held")
+        ))
     }
 }

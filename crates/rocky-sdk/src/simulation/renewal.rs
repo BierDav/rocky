@@ -193,6 +193,99 @@ async fn stalled_members_do_not_keep_an_expired_one_from_its_admin() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_admin_that_stops_answering_leaves_time_to_ask_another_one() -> Result<(), Failure> {
+    use crate::delivery::fault::{PAUSES, Pause, Stage};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(123);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            let mut c = Member::new(root.path(), "c", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            join(&mut c, &hub, &a).await?;
+            let signer = a.root.clone().ok_or("root")?;
+            a.database()?
+                .make_admin(c.database()?.me().await?.person, signer)
+                .await?;
+            c.database()?.renew().await?;
+            c.sync().await?;
+            b.database()?.add_peer(&c.contact().await?).await?;
+            b.sync().await?;
+            b.close().await?;
+            simulation::pass(YEAR);
+            let mut admins = Vec::new();
+            let mut stalled = Vec::new();
+            let mut release_at_the_end = Vec::new();
+            for admin in [&a, &c] {
+                let node = admin.node_key.as_ref().ok_or("node key")?.parse()?;
+                let (reached, paused) = tokio::sync::oneshot::channel();
+                let (resume, release) = tokio::sync::oneshot::channel();
+                PAUSES.lock().map_err(|_| "poisoned")?.push(Pause {
+                    node,
+                    stage: Stage::Renewing,
+                    reached,
+                    release,
+                });
+                admins.push(node);
+                stalled.push(paused);
+                release_at_the_end.push(resume);
+            }
+            {
+                let mut opening = std::pin::pin!(b.open(&hub));
+                tokio::select! {
+                    biased;
+                    _ = &mut opening => return Err("opened before an admin stalled".into()),
+                    (first, _, _) = futures_util::future::select_all(stalled) => first?,
+                }
+                PAUSES
+                    .lock()
+                    .map_err(|_| "poisoned")?
+                    .retain(|pause| !admins.contains(&pause.node));
+                opening.await?;
+            }
+            assert!(b.keys().await?.is_empty());
+            drop(release_at_the_end);
+            b.close().await?;
+            c.close().await?;
+            a.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_member_never_asks_a_device_it_unlinked() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(124);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            let mut sibling = Member::new(root.path(), "sibling", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            sibling.link(&hub, &b).await?;
+            b.database()?.add_peer(&sibling.contact().await?).await?;
+            let unlinked = sibling.database()?.me().await?.device;
+            sibling.close().await?;
+            a.close().await?;
+            b.database()?.unlink(unlinked).await?;
+            b.close().await?;
+            simulation::pass(YEAR);
+            let dials = hub.dials_to("sibling");
+            let admin_dials = hub.dials_to("a");
+            b.open(&hub).await?;
+            assert_eq!(hub.dials_to("sibling"), dials);
+            assert!(hub.dials_to("a") > admin_dials);
+            b.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_expired_member_opens_locked_after_fifteen_seconds_of_stalled_peers()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
@@ -332,6 +425,11 @@ async fn a_person_or_device_removed_while_away_cannot_renew_or_reopen_by_turning
                     assert_removed(&b).await?;
                     assert!(a.keys().await?.is_empty());
                     b.close().await?;
+                    let dials = hub.dials_to("a");
+                    b.open(&hub).await?;
+                    assert_removed(&b).await?;
+                    b.close().await?;
+                    assert_eq!(hub.dials_to("a"), dials, "asked again after its removal");
                     a.close().await?;
                     b.open_offline().await?;
                     assert_removed(&b).await?;

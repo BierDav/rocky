@@ -86,12 +86,13 @@ impl OwnLog {
     fn authored(&self) -> bool {
         self.known_to_have_held > 0
     }
-    fn certainly_held(&self) -> u64 {
-        const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
-        match self.known_to_have_held {
-            ONLY_MARKS_THE_FIRST_WRITE => 0,
-            held => held,
-        }
+}
+
+fn certainly_held(authored: u64) -> u64 {
+    const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
+    match authored {
+        ONLY_MARKS_THE_FIRST_WRITE => 0,
+        held => held,
     }
 }
 
@@ -264,6 +265,29 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         author: PublicKey,
     ) -> Result<Option<Blocker>, Error> {
+        let records = collect_rows(
+            self.conn
+                .query(
+                    "SELECT COALESCE((SELECT MAX(sequence)+1 FROM secure_operations WHERE scope=?1 AND author=?2),0),COALESCE((SELECT authored FROM secure_own_logs WHERE scope=?1 AND author=?2),0),COALESCE((SELECT l.sequence+1 FROM secure_logs l JOIN secure_scope_state s ON s.id=l.scope WHERE s.scope=?1 AND l.author=?2),0)",
+                    [encode(&scope)?, author.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?;
+        let Some(
+            [
+                SqlValue::Integer(retained),
+                SqlValue::Integer(authored),
+                SqlValue::Integer(applied),
+            ],
+        ) = records.first().map(Vec::as_slice)
+        else {
+            return Err(Error::Corrupt("own log positions".into()));
+        };
+        let used = count(*retained)?.max(certainly_held(count(*authored)?));
+        if count(*applied)? >= used {
+            return Ok(None);
+        }
         let next = match self.find_scope_id(scope).await? {
             Some(id) => self
                 .author_tip(scope, id, author)
@@ -271,15 +295,6 @@ impl<A: RowApplication> Inner<A> {
                 .map_or(Ok(0), |log| count(log.sequence).map(|last| last + 1))?,
             None => 0,
         };
-        let retained = match self.retained_own_sequence(scope, author).await? {
-            Some(last) => count(last)? + 1,
-            None => 0,
-        };
-        let remembered = self
-            .own_log(scope, author)
-            .await?
-            .map_or(0, |log| log.certainly_held());
-        let used = retained.max(remembered);
         Ok((next < used).then(|| {
             lane_blocker(
                 &scope,

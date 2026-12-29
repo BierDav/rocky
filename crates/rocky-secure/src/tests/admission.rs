@@ -906,6 +906,7 @@ async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
     let person = identity_of(&node).public_key();
     let app = f.app().definition().app;
     for (name, policy, opens_locked) in [
+        ("expired.db", RevocationSet::new(), true),
         (
             "person.db",
             revoking(&f.publisher, app, &[person], &[]),
@@ -925,9 +926,11 @@ async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
         config.credentials = expired.clone();
         let file = ReplicaFile::check(&dir.path().join(name)).await.unwrap();
         let opened = EncryptedReplica::open_checked(file, f.app(), config, None).await;
-        assert_eq!(opened.is_ok(), opens_locked, "{name}");
-        if let Ok(locked) = opened {
+        if opens_locked {
+            let locked = opened.unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(!locked.device_credential_valid().await, "{name}");
+        } else {
+            assert!(opened.is_err(), "{name}");
         }
     }
 }

@@ -1453,7 +1453,8 @@ impl Node {
         self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
-        if let Some(transport) = transport {
+        let looks_up_contacts = limit.is_none();
+        if looks_up_contacts && let Some(transport) = transport {
             Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
         }
         let mut current = self.settings.lock().await.clone();

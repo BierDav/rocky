@@ -337,6 +337,7 @@ async fn a_creation_and_a_rotation_reach_an_offline_recipient_through_custody_al
     mesh.hub.record("third");
     let node = b.node().await?;
     b.online(false).await?;
+    third.online(false).await?;
     snap::value(
         a.database
             .remove(crate::PersonId::new(removed.identity().await?.parse()?)),
@@ -371,6 +372,7 @@ async fn a_creation_and_a_rotation_reach_an_offline_recipient_through_custody_al
         [json!(1), json!(2)],
         "B meets only custody, and both envelopes arrive and install"
     );
+    third.online(true).await?;
     snap::value(third.database.sync_now()).await?;
     relay(a, b).await?;
     assert_eq!(

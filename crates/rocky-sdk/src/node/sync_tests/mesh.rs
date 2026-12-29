@@ -294,7 +294,14 @@ async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
             }
             let requests = || hub.protocol_dials("reader", "owner", Protocol::Rpc);
             let before = requests();
-            assert!(asked_while_complete(&pass(&reader).await?, covered)?);
+            pass(&reader).await?;
+            let asked = reader
+                .observed_peers()
+                .await
+                .into_iter()
+                .find(|peer| peer.node.key() == covered)
+                .ok_or("owner")?;
+            assert_eq!(asked.choice, crate::PeerChoice::SelectedProbe);
             assert_eq!(requests(), before, "the session alone asks a covered admin");
             for node in [&owner, &reader, &nearby] {
                 node.detach().await;
@@ -423,11 +430,7 @@ fn asked_while_complete(report: &Value, covered: PublicKey) -> Result<bool, Fail
         .iter()
         .find(|peer| peer.node.key() == covered)
         .ok_or("covered peer")?;
-    assert_eq!(
-        peer.skip,
-        Some(crate::status::SkipReason::Covered),
-        "{report}"
-    );
+    assert_eq!(peer.skip, Some(crate::status::SkipReason::Covered));
     Ok(!peer.attempts.is_empty())
 }
 async fn beside_a_local_peer(

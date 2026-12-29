@@ -1453,9 +1453,17 @@ impl Node {
         self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
-        let looks_up_contacts = limit.is_none();
-        if looks_up_contacts && let Some(transport) = transport {
-            Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
+        let deadline = limit.map(|limit| rocky_platform::time::Instant::now() + limit);
+        if let Some(transport) = transport {
+            let resolving = Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request));
+            match deadline {
+                Some(deadline) => {
+                    let _ = rocky_platform::time::timeout_at(deadline, resolving).await;
+                }
+                None => {
+                    resolving.await;
+                }
+            }
         }
         let mut current = self.settings.lock().await.clone();
         if !epochs_only && !current.issuer() && current.require_current().is_err() {
@@ -1490,8 +1498,8 @@ impl Node {
                     .await
             }
         };
-        let answered = match limit {
-            Some(limit) => rocky_platform::time::timeout(limit, request).await?,
+        let answered = match deadline {
+            Some(deadline) => rocky_platform::time::timeout_at(deadline, request).await?,
             None => request.await,
         };
         let mut renewed = match answered {

@@ -42,6 +42,7 @@ struct Target {
     peer: PublicKey,
     contact: Contact,
     stamp: RetryStamp,
+    covered: bool,
 }
 
 struct Attempted {
@@ -96,6 +97,7 @@ impl PassProgress {
                     peer,
                     contact: admitted.get(&peer)?.clone(),
                     stamp: attempted.target.stamp,
+                    covered: attempted.target.covered,
                 })
             })
             .collect();
@@ -424,6 +426,7 @@ impl Node {
                         generation: state.generation,
                         work_generation: state.work_generation,
                     },
+                    covered: false,
                 })
             })
             .collect()
@@ -553,7 +556,7 @@ impl Node {
             }
             if progress.covers(&pass.needed) && !self.waits_for_a_peer(&pass.needed).await? {
                 batch = self
-                    .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass.report)
+                    .skip_covered(batch.into_iter().chain(remaining.by_ref()), pass)
                     .await?;
                 if batch.is_empty() {
                     break;
@@ -585,10 +588,10 @@ impl Node {
     async fn skip_covered(
         &self,
         targets: impl Iterator<Item = Target>,
-        report: &std::sync::Mutex<Vec<PeerReconciliation>>,
+        pass: &Pass<'_>,
     ) -> Result<Vec<Target>, Failure> {
         let inviter = self.awaited_inviter().await?;
-        let (owed, covered): (Vec<_>, Vec<_>) = {
+        let (mut owed, mut covered): (Vec<_>, Vec<_>) = {
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
             targets.partition(|target| {
                 Some(target.peer) == inviter
@@ -597,12 +600,50 @@ impl Node {
                         .is_some_and(PeerRetry::holds_known_difference)
             })
         };
+        let probe = match pass.automatic {
+            true => None,
+            false => self.longest_unasked(&covered)?,
+        };
         let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(probe) = probe {
+            let target = covered.remove(probe);
+            choices.insert(target.peer, crate::PeerChoice::SelectedProbe);
+            owed.push(Target {
+                covered: true,
+                ..target
+            });
+        }
         for target in covered {
             choices.insert(target.peer, crate::PeerChoice::Covered);
-            Self::add_peer_report(report, Self::skipped_peer(target.peer, SkipReason::Covered));
+            Self::add_peer_report(
+                pass.report,
+                Self::skipped_peer(target.peer, SkipReason::Covered),
+            );
         }
         Ok(owed)
+    }
+    fn longest_unasked(&self, covered: &[Target]) -> Result<Option<usize>, Failure> {
+        let reached = self.reached()?;
+        let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(covered
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| {
+                retries
+                    .get(&target.peer)
+                    .is_none_or(|state| state.retry.ready())
+            })
+            .min_by_key(|(_, target)| {
+                let shuffled: Vec<u8> = target
+                    .peer
+                    .as_bytes()
+                    .iter()
+                    .zip(self.retry_seed.to_le_bytes())
+                    .map(|(byte, seed)| byte ^ seed)
+                    .collect();
+                (reached.get(&target.peer).map(|last| last.at), shuffled)
+            })
+            .map(|(index, _)| index))
     }
     async fn reconcile_and_deliver_epochs(
         &self,
@@ -656,10 +697,12 @@ impl Node {
     }
     fn record_attempt(&self, pass: &Pass<'_>, attempted: &Attempted) -> Result<(), Failure> {
         let peer = attempted.target.peer;
-        Self::add_peer_report(
-            pass.report,
-            self.peer_reconciliation(peer, &attempted.result, pass.first_attempt_id),
-        );
+        let mut report = self.peer_reconciliation(peer, &attempted.result, pass.first_attempt_id);
+        if attempted.target.covered && attempted.result.is_err() {
+            report.skip = Some(SkipReason::Covered);
+            report.retry_pending = false;
+        }
+        Self::add_peer_report(pass.report, report);
         let mut reached = self.reached()?;
         let before = reached.insert(peer, Reached::after(&attempted.result, now()?));
         drop(reached);
@@ -831,6 +874,7 @@ mod tests {
                         generation: 0,
                         work_generation: 0,
                     },
+                    covered: false,
                 },
                 result: Ok(result),
             });

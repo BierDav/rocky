@@ -68,12 +68,25 @@ impl Member {
         Ok(copy)
     }
     pub(super) async fn start(&mut self, hub: &Arc<Hub>, install: Install) -> Result<(), Failure> {
+        self.start_with(Some(Network::Owned(hub.connector(&self.name))), install)
+            .await
+    }
+    pub(super) async fn open_offline(&mut self) -> Result<(), Failure> {
+        self.start_with(None, Install::Installed).await
+    }
+    async fn start_with(
+        &mut self,
+        network: Option<Network>,
+        install: Install,
+    ) -> Result<(), Failure> {
         let secrets: Arc<dyn SecretStore> = self.keys.clone();
         let schema = crate::Schema::parse(self.schema)?;
         let mut configuration = Configuration::new(&self.directory, &schema)?
             .secrets(secrets)
-            .network(Network::Owned(hub.connector(&self.name)))
             .sync(crate::SyncMode::Manual);
+        if let Some(network) = network {
+            configuration = configuration.network(network);
+        }
         if let Some(identity) = &self.identity {
             configuration = configuration.identity(identity.clone());
         }

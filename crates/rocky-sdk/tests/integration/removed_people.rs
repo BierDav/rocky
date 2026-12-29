@@ -91,11 +91,24 @@ async fn a_removed_device_that_learns_its_removal_purges_its_data_and_refuses_co
     learns_its_removal(&household.member).await?;
     revoked(read(&household.member).await)?;
     revoked(commit(&household.member, "Bread").await)?;
+    revoked(
+        rocky_sdk::extension::sign(&household.member.database, "rocky.ext.test", b"test").await,
+    )?;
+    revoked(household.member.database.renew().await)?;
     household.member.close().await;
-    let reopened = Device::open(&household.root.path().join("member"), None).await?;
-    revoked(read(&reopened).await)?;
-    revoked(commit(&reopened, "Butter").await)?;
-    reopened.close().await;
+    let directory = household.root.path().join("member");
+    let refused = common::configuration(
+        &directory,
+        common::parsed_schema(),
+        None,
+        Some(common::external_identity(&directory)),
+        None,
+    )
+    .open()
+    .await
+    .err()
+    .ok_or("removed device reopened offline")?;
+    assert_eq!(refused.kind(), &rocky_sdk::ErrorKind::Removed);
     household.owner.close().await;
     Ok(())
 }

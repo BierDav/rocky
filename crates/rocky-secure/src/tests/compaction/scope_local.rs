@@ -399,6 +399,13 @@ impl RebuiltLog {
         let listed = list_checkpoints(lineage, peer).await;
         device.receive_tip_statements(&listed).await.unwrap();
         import_checkpoint(lineage, peer, device, &self.keys[0], self.tags()).await;
+        assert!(
+            device
+                .finish_seal_rebootstrap(lineage.domain)
+                .await
+                .unwrap(),
+            "only the log is still incomplete"
+        );
     }
     async fn before_its_writes_return() -> Self {
         let (rebuilt, losing) = Self::pruned_on_a_losing_seal().await;

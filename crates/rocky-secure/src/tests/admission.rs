@@ -260,8 +260,7 @@ async fn a_revoked_peer_learns_its_statement_and_both_sides_end_the_session() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn another_session_version_is_refused_with_the_authentication_error() {
-    let first_parent_format_and_tip_carrying_hello = [1, 10, 30];
-    for version in first_parent_format_and_tip_carrying_hello {
+    for version in [1, 10, 30, crate::network::link::HANDSHAKE_VERSION - 1] {
         refused_session_version(version).await;
     }
 }
@@ -848,4 +847,111 @@ async fn revoked_peer_gets_no_tip(alice_side: Alice) {
         None,
         "a peer refused as revoked must not have its tip recorded"
     );
+}
+
+async fn open_as(
+    f: &Fixture,
+    path: &std::path::Path,
+    node: &PrivateKey,
+    credentials: &CredentialChain,
+) -> Result<EncryptedReplica<Employees>, Error> {
+    let mut config = f.config(node, f.full(), &[f.public]);
+    config.credentials = credentials.clone();
+    let file = ReplicaFile::check(path).await?;
+    EncryptedReplica::open_checked(file, f.app(), config, None).await
+}
+
+fn granted_for(
+    chain: &CredentialChain,
+    publisher: &PrivateKey,
+    (not_before, expires): (u64, u64),
+) -> CredentialChain {
+    let mut chain = chain.clone();
+    let capability = rocky_credentials::Capability {
+        not_before,
+        expires,
+        ..chain.0[0].capability.clone()
+    };
+    chain.0[0] = rocky_credentials::SignedCapability::sign(capability, publisher).unwrap();
+    chain
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reopening_never_accepts_a_forgery_a_foreign_chain_or_a_future_credential() {
+    let dir = Scratch::new().await;
+    let f = Fixture::new();
+    let node = PrivateKey::new();
+    let time = now().unwrap();
+    let past = (time - 10 * DAY, time - DAY);
+    let member = f.chain(&node, f.full(), &f.publisher, (time - 10 * DAY, time + DAY));
+    let expired = granted_for(&member, &f.publisher, past);
+    let mut forged = expired.clone();
+    forged.0[0].capability.expires -= 1;
+    let linked_today = f.chain(&node, f.full(), &f.publisher, (time, time + DAY));
+    let never_valid = granted_for(&linked_today, &f.publisher, past);
+    let mut other = Fixture::with_publisher(f.publisher.clone());
+    other.public.domain.mesh = MeshId([9; 16]);
+    other.private.domain.mesh = other.public.domain.mesh;
+    let stranger = f.chain(&PrivateKey::new(), f.full(), &f.publisher, past);
+    for (name, opened_with, reopened_with, opens) in [
+        ("expired", &member, expired, true),
+        ("forged", &member, forged, false),
+        (
+            "another database",
+            &member,
+            other.chain(&node, other.full(), &other.publisher, past),
+            false,
+        ),
+        ("another node", &member, stranger, false),
+        (
+            "future",
+            &member,
+            granted_for(&member, &f.publisher, (time + DAY, time + 2 * DAY)),
+            false,
+        ),
+        ("disjoint validity", &linked_today, never_valid, false),
+    ] {
+        let path = dir.path().join(format!("{name}.db"));
+        drop(open_as(&f, &path, &node, opened_with).await.unwrap());
+        let reopened = open_as(&f, &path, &node, &reopened_with).await;
+        assert_eq!(reopened.is_ok(), opens, "{name}: {:?}", reopened.err());
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let time = now().unwrap();
+    let member = f.chain(&node, f.full(), &f.publisher, (time - 5 * DAY, time + DAY));
+    let expired = granted_for(&member, &f.publisher, (time - 5 * DAY, time - DAY));
+    let person = identity_of(&node).public_key();
+    let app = f.app().definition().app;
+    let narrowed = expired.0[0].id().unwrap();
+    for (name, policy, opens_locked) in [
+        ("expired", RevocationSet::new(), true),
+        ("person", revoking(&f.publisher, app, &[person], &[]), false),
+        ("device", statements(&f, 1, &[node.public_key()]), false),
+        (
+            "capability",
+            revoking(&f.publisher, app, &[], &[narrowed]),
+            true,
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.db"));
+        let replica = open_as(&f, &path, &node, &member).await.unwrap();
+        replica.learn_revocations(&policy).await.unwrap();
+        drop(replica);
+        let reopened = open_as(&f, &path, &node, &expired).await;
+        assert_eq!(
+            reopened.as_ref().is_ok(),
+            opens_locked,
+            "{name}: {:?}",
+            reopened.as_ref().err()
+        );
+        if let Ok(locked) = reopened {
+            assert!(!locked.device_credential_valid().await, "{name}");
+        }
+    }
 }

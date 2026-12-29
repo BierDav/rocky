@@ -2,18 +2,32 @@ use super::*;
 use crate::replica::incoming::Outcome;
 
 const REFRESH_RECORDS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldFrom {
+    Arrival,
+    LeftLine,
+}
+
+enum PendingWrite {
+    Stands,
+    Waits,
+    Ahead,
+    Refused,
+}
 #[derive(Clone, Default)]
 struct Refresh {
     generation: Option<Commitment>,
     signer: Vec<u8>,
     sequence: i64,
     discover: bool,
+    ahead: bool,
     records: std::collections::VecDeque<Vec<SqlValue>>,
     version: Option<u64>,
 }
 const TOKEN_RECORDS: usize = 64;
 const PAGE_RECORDS: usize = 32;
-pub(in crate::replica) const NEXT_KEPT_WRITES: &str = "SELECT scope,author,sequence,header,body FROM secure_operations INDEXED BY secure_operations_scope WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?";
+pub(in crate::replica) const NEXT_KEPT_WRITES: &str = "SELECT scope,author,sequence,header,hash FROM secure_operations INDEXED BY secure_operations_scope WHERE status IN ('applied','pending') AND (scope,author,sequence)>(?,?,?) ORDER BY scope,author,sequence LIMIT ?";
 
 fn token_array_header(count: u64) -> Vec<u8> {
     match count {
@@ -48,6 +62,49 @@ impl TokenSource {
     }
 }
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) async fn reconcile_domain(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
+        let graph = self.graph_for(domain)?;
+        let mut returning = Vec::new();
+        let mut paths = None;
+        let mut candidates = self
+            .conn
+            .query(
+                "SELECT hash,header FROM secure_operations WHERE status='held'",
+                (),
+            )
+            .await?;
+        while let Some(row) = candidates.next().await? {
+            let header: Header<Extensions> = decode(&row.get::<Vec<u8>>(1)?)?;
+            let e = &header.extensions;
+            if e.scope.domain != domain {
+                continue;
+            }
+            let paths = match &mut paths {
+                Some(paths) => paths,
+                None => paths.insert(tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?),
+            };
+            let author = e
+                .author(&header.public_key)
+                .ok_or_else(|| denied("node author missing"))?;
+            if paths.admits::<A>(graph, e.tip, author, e.author_sequence)? {
+                returning.push(row.get::<Vec<u8>>(0)?);
+            }
+        }
+        drop(candidates);
+        for hash in returning {
+            self.conn
+                .execute(
+                    "UPDATE secure_operations SET status='pending' WHERE hash=? AND status='held'",
+                    [hash],
+                )
+                .await?;
+        }
+        self.reseed_domain_ledgers(domain).await
+    }
+
     pub(in crate::replica) fn authorize_held_reader(
         &self,
         peer: PublicKey,
@@ -60,197 +117,188 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-    pub(in crate::replica) async fn hold_members(
+    async fn stored_member(
         &self,
-        frames: &[(EncryptedFrame, RowPayload)],
+        frame: &EncryptedFrame,
+        payload: &RowPayload,
         time: u64,
-        reseeds: &mut BTreeSet<ResourceScope>,
-    ) -> Result<(), Error> {
-        let Some((first, payload)) = frames.first() else {
-            return Err(denied("empty held bundle"));
-        };
-        let id = payload.membership().map_or_else(
-            || first.id().map(|hash| *hash.as_bytes()),
-            |membership| Ok(membership.transaction),
-        )?;
-        #[cfg(any(test, feature = "qualification"))]
-        {
-            self.flusher.measurements.work(
-                crate::replica::lock::WorkUnit::HeldMemberFrame,
-                frames.len() as u64,
-            );
-            self.flusher.measurements.work(
-                crate::replica::lock::WorkUnit::HeldMemberRow,
-                frames
-                    .iter()
-                    .map(|(_, payload)| payload.writes().len() as u64)
-                    .sum(),
-            );
-        }
-        let names = self.item_names().await?;
-        let local = self.local_grants(time)?;
+        from: HeldFrom,
+    ) -> Result<Stored, Error> {
+        let operation = frame.operation_ref()?;
         let mut stored = Stored {
-            time: first.operation_ref()?.header.timestamp,
+            time: operation.header.timestamp,
             rows: Vec::new(),
             intents: Vec::new(),
         };
-        for (frame, payload) in frames {
-            let operation = frame.operation_ref()?;
-            let scope = operation.header.extensions.scope;
-            let grants = self.verify_frame_authority(frame, time)?;
-            if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
-                return Err(denied("held change requires a readable held scope"));
+        let scope = operation.header.extensions.scope;
+        let judged = match from {
+            HeldFrom::Arrival => {
+                let local = self.local_grants(time)?;
+                let grants = self.admitted_frame_authority(frame)?;
+                if !self.can_read_key(scope, &local) || !self.holds(scope).await? {
+                    return Err(denied("held change requires a readable held scope"));
+                }
+                Some((grants, self.authenticated_partition(scope)?))
             }
-            if payload.is_record() {
-                continue;
-            }
-            if let Some(intent) = payload.intent() {
-                let extension = &operation.header.extensions;
-                stored.intents.push(StoredIntent {
-                    intent: HeldIntent {
-                        scope,
-                        table: item_name(&scope.table, &names),
-                        statements: intent.statements.clone(),
-                    },
-                    tip: extension.tip,
-                    author: *extension
-                        .author(&operation.header.public_key)
-                        .ok_or_else(|| denied("node author missing"))?
-                        .as_bytes(),
-                    sequence: extension.author_sequence,
-                });
-                stored.time = stored.time.min(operation.header.timestamp);
-                continue;
-            }
-            let writes = payload.clone().into_writes();
-            if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
-                return Err(denied("held row change quota"));
-            }
-            let source = self
-                .graph_for(scope.domain)?
-                .schema_any(operation.header.extensions.tip)
-                .map_err(credential)?;
-            let definition = self.definition_at(&source).ok_or_else(|| {
-                Error::Incompatible("held source tip schema is not installed".into())
-            })?;
-            let source_fields: BTreeSet<_> =
-                definition.fields.iter().map(|field| field.id).collect();
-            if definition.publisher != *self.config.publisher.as_bytes()
-                || definition.app != scope.domain.app
-                || !definition
-                    .domains
+            HeldFrom::LeftLine => None,
+        };
+        if payload.is_record() {
+            return Ok(stored);
+        }
+        let names = self.item_names().await?;
+        if let Some(intent) = payload.intent() {
+            stored.intents.push(StoredIntent {
+                intent: HeldIntent {
+                    scope,
+                    table: item_name(&scope.table, &names),
+                    statements: intent.statements.clone(),
+                },
+                operation: operation.hash,
+            });
+            return Ok(stored);
+        }
+        let writes = payload.writes();
+        if writes.is_empty() || writes.len() > ROWS_PER_FRAME {
+            return Err(denied("held row change quota"));
+        }
+        let source = self
+            .graph_for(scope.domain)?
+            .schema_any(operation.header.extensions.tip)
+            .map_err(credential)?;
+        let definition = self
+            .definition_at(&source)
+            .ok_or_else(|| Error::Incompatible("held source tip schema is not installed".into()))?;
+        let source_fields: BTreeSet<_> = definition.fields.iter().map(|field| field.id).collect();
+        if definition.publisher != *self.config.publisher.as_bytes()
+            || definition.app != scope.domain.app
+            || !definition
+                .domains
+                .iter()
+                .any(|domain| domain.domain == scope.domain.domain)
+            || !definition
+                .entities
+                .iter()
+                .any(|table| table.id == scope.table)
+            || writes.iter().any(|write| {
+                write
+                    .change
+                    .before
                     .iter()
-                    .any(|domain| domain.domain == scope.domain.domain)
-                || !definition
-                    .entities
-                    .iter()
-                    .any(|table| table.id == scope.table)
-                || writes.iter().any(|write| {
-                    write
-                        .change
-                        .before
-                        .iter()
-                        .chain(&write.change.after)
-                        .any(|image| image.keys().any(|field| !source_fields.contains(field)))
-                })
-            {
-                return Err(denied(
-                    "held frame fields are outside its source tip schema",
+                    .chain(&write.change.after)
+                    .any(|image| image.keys().any(|field| !source_fields.contains(field)))
+            })
+        {
+            return Err(denied(
+                "held frame fields are outside its source tip schema",
+            ));
+        }
+        let owned;
+        let application: &dyn RowApplication = if source == self.manifest {
+            self.app.as_ref()
+        } else {
+            owned = self
+                .app
+                .source_application(definition)
+                .map_err(Error::Incompatible)?;
+            if owned.manifest().hash() != source {
+                return Err(Error::Incompatible(
+                    "held source validator has a different manifest".into(),
                 ));
             }
-            let owned;
-            let application: &dyn RowApplication = if source == self.manifest {
-                self.app.as_ref()
-            } else {
-                owned = self
-                    .app
-                    .source_application(definition)
-                    .map_err(Error::Incompatible)?;
-                if owned.manifest().hash() != source {
-                    return Err(Error::Incompatible(
-                        "held source validator has a different manifest".into(),
-                    ));
-                }
-                owned.as_ref()
-            };
-            let source_permissions = if source == self.manifest {
-                BTreeSet::new()
-            } else {
-                application.permission_fields()
-            };
-            for write in &writes {
-                if !write.valid()
-                    || write.change.scope != scope
-                    || !write.permitted_by(&grants)
-                    || write.published_fields().iter().any(|field| {
-                        self.permission_fields.contains(field) || source_permissions.contains(field)
-                    })
+            owned.as_ref()
+        };
+        let source_permissions = if source == self.manifest {
+            BTreeSet::new()
+        } else {
+            application.permission_fields()
+        };
+        for write in writes {
+            if !write.valid()
+                || write.change.scope != scope
+                || write.published_fields().iter().any(|field| {
+                    self.permission_fields.contains(field) || source_permissions.contains(field)
+                })
+            {
+                return Err(denied("held row/field transition denied"));
+            }
+            if let Some((grants, partition)) = &judged
+                && (!write.permitted_by(grants)
                     || application
                         .row_partition(&write.change)
                         .map_err(|error| denied(&error))?
                         .as_ref()
-                        != self.authenticated_partition(scope)?
-                {
-                    return Err(denied("held row/field transition denied"));
-                }
-                application
-                    .validate_write(write)
-                    .map_err(|error| denied(&error))?;
-                let row = match application
-                    .row_identity(&write.change)
-                    .map_err(|error| denied(&error))?
-                {
-                    Some(id) => super::identity::incarnation(id),
-                    None => write.change.row,
-                };
-                stored.rows.push(stored_row(write, row, &names));
-            }
-            stored.time = stored.time.min(operation.header.timestamp);
-        }
-        let mut migration = false;
-        for (frame, _) in frames {
-            let key = frame.id()?.as_bytes().to_vec();
-            if !collect_rows(
-                self.conn
-                    .query("SELECT 1 FROM secure_applied WHERE hash=?", [key])
-                    .await?,
-            )
-            .await?
-            .is_empty()
+                        != *partition)
             {
-                reseeds.insert(frame.operation_ref()?.header.extensions.scope);
+                return Err(denied("held row/field transition denied"));
             }
-            migration |= !collect_rows(
-                self.conn
-                    .query(
-                        "SELECT 1 FROM secure_migration_frames WHERE hash=?",
-                        [frame.id()?.as_bytes().to_vec()],
-                    )
-                    .await?,
-            )
-            .await?
-            .is_empty();
+            application
+                .validate_write(write)
+                .map_err(|error| denied(&error))?;
+            let row = match application
+                .row_identity(&write.change)
+                .map_err(|error| denied(&error))?
+            {
+                Some(id) => super::identity::incarnation(id),
+                None => write.change.row,
+            };
+            stored
+                .rows
+                .push(stored_row(write, row, &names, Some(operation.hash)));
         }
-        let resolved = collect_rows(
-            self.conn
-                .query(
-                    "SELECT authority FROM secure_held_resolved WHERE id=?",
-                    [id.to_vec()],
-                )
-                .await?,
-        )
-        .await?;
-        let resolved = match resolved.first().map(Vec::as_slice) {
-            Some([SqlValue::Blob(bytes)]) => {
-                let grants: Vec<rocky_core::ResourceGrant> = decode(bytes)?;
-                stored
-                    .scopes()
-                    .all(|scope| self.can_read_key(scope, &grants))
+        Ok(stored)
+    }
+    async fn hold_member(
+        &self,
+        frame: &EncryptedFrame,
+        time: u64,
+        from: HeldFrom,
+        reseeds: &mut BTreeMap<ResourceScope, i64>,
+    ) -> Result<(), Error> {
+        let operation = frame.operation_ref()?;
+        let payload = self.row_payload(frame)?;
+        let id = match payload.membership() {
+            Some(membership) => {
+                self.check_held_membership(frame, membership)?;
+                membership.transaction
             }
-            None => false,
-            _ => return Err(Error::Corrupt("held resolution authority".into())),
+            None => *operation.hash.as_bytes(),
         };
-        if !resolved && !migration && !stored.is_empty() {
+        #[cfg(any(test, feature = "qualification"))]
+        {
+            self.flusher
+                .measurements
+                .work(crate::replica::lock::WorkUnit::HeldMemberFrame, 1);
+            self.flusher.measurements.work(
+                crate::replica::lock::WorkUnit::HeldMemberRow,
+                payload.writes().len() as u64,
+            );
+        }
+        let mut stored = self.stored_member(frame, &payload, time, from).await?;
+        let written_rows = stored.rows.len();
+        let hash = operation.hash.as_bytes().to_vec();
+        let state = collect_rows(self.conn.query(
+            "SELECT EXISTS(SELECT 1 FROM secure_migration_frames WHERE hash=?1),EXISTS(SELECT 1 FROM secure_held_resolved WHERE id=?2),EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1 AND id=?2)",
+            [hash, id.to_vec()],
+        ).await?).await?;
+        let Some(
+            [
+                SqlValue::Integer(migration),
+                SqlValue::Integer(resolved),
+                SqlValue::Integer(known),
+            ],
+        ) = state.first().map(Vec::as_slice)
+        else {
+            return Err(Error::Corrupt("held member state".into()));
+        };
+        let dropped = *resolved != 0 && *known != 0;
+        if !dropped && *migration == 0 && !stored.is_empty() {
+            if let Some(earlier) = self.stored_held(id).await? {
+                stored.add_what_only_the_earlier_one_has(earlier);
+            } else if *resolved != 0 {
+                self.restore_dropped_members(id, &mut stored, time).await?;
+            }
+            stored.rows.sort_unstable_by_key(StoredRow::write);
+            stored.intents.sort_unstable_by_key(|of| of.intent.scope);
             self.conn
                 .execute(
                     "INSERT OR REPLACE INTO secure_held VALUES(?,?)",
@@ -258,84 +306,130 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
-        for (frame, payload) in frames {
-            if let Some(record) = payload.verdicts() {
-                self.keep_verdicts(frame, record).await?;
-            }
-            let operation = frame.operation_ref()?;
-            if !migration {
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_held_frames VALUES(?,?,?,?,?)",
-                        bindings(vec![
-                            SqlValue::Blob(operation.hash.as_bytes().to_vec()),
-                            SqlValue::Blob(id.to_vec()),
-                            SqlValue::Blob(encode(&operation.header.extensions.scope)?),
-                            SqlValue::Blob(encode(frame)?),
-                            SqlValue::Integer(i64::from(
-                                payload.intent().is_some() || payload.is_record(),
-                            )),
-                        ]),
-                    )
-                    .await?;
-            }
+        if let Some(record) = payload.verdicts() {
+            self.keep_verdicts(frame, record).await?;
+        }
+        if *migration == 0 {
             self.conn
                 .execute(
-                    "UPDATE secure_operations SET status='held' WHERE hash=?",
-                    [operation.hash.as_bytes().to_vec()],
-                )
-                .await?;
-            self.clear_applied_cache();
-            self.note_settled(operation.hash);
-            self.conn
-                .execute(
-                    "DELETE FROM secure_outbox WHERE hash=?",
-                    [operation.hash.as_bytes().to_vec()],
+                    "INSERT OR IGNORE INTO secure_held_frames VALUES(?,?,?,?,?)",
+                    bindings(vec![
+                        SqlValue::Blob(operation.hash.as_bytes().to_vec()),
+                        SqlValue::Blob(id.to_vec()),
+                        SqlValue::Blob(encode(&operation.header.extensions.scope)?),
+                        SqlValue::Blob(encode(frame)?),
+                        SqlValue::Integer(i64::from(
+                            payload.intent().is_some() || payload.is_record(),
+                        )),
+                    ]),
                 )
                 .await?;
         }
+        self.leave_line(frame, true, reseeds).await?;
+        self.rows_written
+            .fetch_add(written_rows as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn leave_line(
+        &self,
+        frame: &EncryptedFrame,
+        decoded: bool,
+        reseeds: &mut BTreeMap<ResourceScope, i64>,
+    ) -> Result<(), Error> {
+        let operation = frame.operation_ref()?;
+        let hash = operation.hash.as_bytes().to_vec();
+        if let Some(row) = self
+            .conn
+            .query(
+                "DELETE FROM secure_applied WHERE hash=? RETURNING position",
+                [hash.clone()],
+            )
+            .await?
+            .next()
+            .await?
+        {
+            let position = row.get::<i64>(0)?;
+            reseeds
+                .entry(operation.header.extensions.scope)
+                .and_modify(|first| *first = (*first).min(position))
+                .or_insert(position);
+        }
+        let status = if decoded { "held" } else { "pending" };
+        self.conn
+            .execute(
+                "UPDATE secure_operations SET status=? WHERE hash=?",
+                bindings(vec![SqlValue::Text(status.into()), SqlValue::Blob(hash)]),
+            )
+            .await?;
+        self.clear_applied_cache();
+        if decoded {
+            self.note_settled(operation.hash);
+        }
+        self.conn
+            .execute(
+                "DELETE FROM secure_outbox WHERE hash=?",
+                [operation.hash.as_bytes().to_vec()],
+            )
+            .await?;
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
                 (),
             )
             .await?;
-        self.frames_written
-            .fetch_add(frames.len() as u64, Ordering::Relaxed);
-        self.rows_written
-            .fetch_add(stored.rows.len() as u64, Ordering::Relaxed);
+        self.frames_written.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(in crate::replica) async fn hold_closed_frame(
+    pub(super) async fn restore_dropped_members(
         &self,
-        frame: &EncryptedFrame,
+        id: Commitment,
+        stored: &mut Stored,
         time: u64,
-        reseeds: &mut BTreeSet<ResourceScope>,
-    ) -> Result<Outcome, Error> {
-        let payload = self.row_payload(frame)?;
-        if let Some(membership) = payload.membership() {
-            return self
-                .hold_closed_bundle(frame, membership, time, reseeds)
-                .await;
-        }
-        self.hold_members(&[(frame.clone(), payload)], time, reseeds)
+    ) -> Result<(), Error> {
+        let mut earlier = self
+            .conn
+            .query(
+                "SELECT frame FROM secure_held_frames WHERE id=? LIMIT ?",
+                bindings(vec![
+                    SqlValue::Blob(id.to_vec()),
+                    SqlValue::Integer(MAX_BUNDLE_FRAMES as i64),
+                ]),
+            )
             .await?;
-        Ok(Outcome::Applied)
+        while let Some(row) = earlier.next().await? {
+            let frame: EncryptedFrame = decode_bounded(&row.get::<Vec<u8>>(0)?, MAX_SECURE_FRAME)?;
+            let Ok(payload) = self.row_payload(&frame) else {
+                continue;
+            };
+            let old = self
+                .stored_member(&frame, &payload, time, HeldFrom::LeftLine)
+                .await?;
+            stored.add_what_only_the_earlier_one_has(old);
+        }
+        Ok(())
     }
     pub(in crate::replica) async fn hold_closed_one(
         &self,
         frame: &EncryptedFrame,
         time: u64,
+        once_applied: bool,
     ) -> Result<Outcome, Error> {
-        let mut reseeds = BTreeSet::new();
-        let outcome = self.hold_closed_frame(frame, time, &mut reseeds).await?;
+        let mut reseeds = BTreeMap::new();
+        let from = if once_applied {
+            HeldFrom::LeftLine
+        } else {
+            HeldFrom::Arrival
+        };
+        self.hold_member(frame, time, from, &mut reseeds).await?;
         self.reseed_held(reseeds).await?;
-        Ok(outcome)
+        Ok(Outcome::Applied)
     }
-    async fn reseed_held(&self, scopes: BTreeSet<ResourceScope>) -> Result<(), Error> {
-        for scope in scopes {
+    async fn reseed_held(&self, scopes: BTreeMap<ResourceScope, i64>) -> Result<(), Error> {
+        for (scope, first) in scopes {
             if let Some(id) = self.find_scope_id(scope).await? {
+                self.invalidate_cuts_from(scope, id, first).await?;
                 self.reseed_ledger(scope, id).await?;
             }
         }
@@ -354,20 +448,27 @@ impl<A: RowApplication> Inner<A> {
             .map(|key| key.generation)
             .collect();
         let local: Vec<_> = grants.iter().filter(|grant| grant.scope == scope).collect();
+        let tip = self.workspace.tip;
+        let all_on_open_line = graph.openings().is_empty()
+            && graph.revoked().is_empty()
+            && graph.seal(tip).map_err(credential)?.is_none()
+            && self.path_at(graph, tip)?.seals.len() == graph.seals().len();
+        let branches = (!all_on_open_line).then_some((
+            tip,
+            graph.seals().len(),
+            graph.openings().len(),
+            graph.moves().len(),
+            graph.revoked(),
+        ));
         let generation = rocky_core::commitment(
             "rocky.held-refresh.v1",
             &encode(&(
-                self.workspace.tip,
+                branches,
                 self.manifest,
                 keys,
                 local,
                 self.can_read_key(scope, &grants),
                 self.config.revocations.digest(time).map_err(credential)?,
-                graph.seals().len(),
-                graph.openings().len(),
-                graph.moves().len(),
-                graph.checkpoints().len(),
-                graph.revoked(),
             ))?,
         );
         Ok(generation)
@@ -425,6 +526,9 @@ impl<A: RowApplication> Inner<A> {
                     [encode(&scope)?, pass.signer.clone()],
                 ).await?).await?;
                 let Some(record) = found.first() else {
+                    if pass.ahead {
+                        return Ok(false);
+                    }
                     self.held_refresh
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -534,7 +638,19 @@ impl<A: RowApplication> Inner<A> {
                     .opening_key(extension.scope, extension.generation)
                     .is_some()
             {
-                self.hold_closed_one(&frame, time).await?;
+                if status == "pending" {
+                    match self.checked_before_applying(&frame).await? {
+                        PendingWrite::Stands => {}
+                        PendingWrite::Ahead => {
+                            pass.ahead = true;
+                            return Ok(true);
+                        }
+                        PendingWrite::Waits | PendingWrite::Refused => return Ok(true),
+                    }
+                }
+                let once_applied =
+                    status == "applied" || self.applied_before(operation.hash).await?;
+                self.hold_closed_one(&frame, time, once_applied).await?;
             }
 
             return Ok(true);
@@ -544,21 +660,12 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn hold_line_writes(
         &self,
         scope: rocky_core::Scope,
-        source: TipId,
         target: TipId,
     ) -> Result<usize, Error> {
         let graph = self.graph_for(scope)?;
-        let mut line = BTreeSet::new();
-        let mut cursor = source;
-        while line.insert(cursor) {
-            match Self::tip_parent(graph, cursor)? {
-                Some((parent, _)) => cursor = parent,
-                None => break,
-            }
-        }
-        let mut paths = BTreeMap::new();
+        let mut paths = tips::SealPaths::new(target);
         let mut held = 0;
-        let mut reseeds = BTreeSet::new();
+        let mut reseeds = BTreeMap::new();
         let mut after = (Vec::new(), Vec::new(), -1);
         loop {
             let records = collect_rows(
@@ -592,61 +699,176 @@ impl<A: RowApplication> Inner<A> {
             };
             after = (log_scope.clone(), log_author.clone(), *sequence);
             for record in records {
-                let [_, _, _, SqlValue::Blob(header), SqlValue::Blob(body)] = record.as_slice()
+                let [_, _, _, SqlValue::Blob(header), SqlValue::Blob(bytes)] = record.as_slice()
                 else {
                     return Err(Error::Corrupt("held line frame".into()));
                 };
-                let frame = self.stored_frame(header.clone(), body.clone()).await?;
-                let operation = frame.operation_ref()?;
-                let extension = &operation.header.extensions;
-                if extension.scope.domain != scope || !line.contains(&extension.tip) {
+                let header: Header<Extensions> = decode(header)?;
+                let extension = &header.extensions;
+                if extension.scope.domain != scope {
                     continue;
                 }
                 let author = extension
-                    .author(&operation.header.public_key)
+                    .author(&header.public_key)
                     .ok_or_else(|| denied("node author missing"))?;
-                let path = match paths.entry(extension.tip) {
-                    std::collections::btree_map::Entry::Occupied(path) => path.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(Self::frame_path(graph, extension.tip, target)?)
-                    }
-                };
-                if !path.admits(author, extension.author_sequence)?
-                    && self.stored_status(operation.hash).await?.as_deref() != Some("held")
+                if paths
+                    .path::<A>(graph, extension.tip)?
+                    .admits(author, extension.author_sequence)?
                 {
-                    match self.hold_closed_frame(&frame, now()?, &mut reseeds).await? {
-                        Outcome::Applied => held += 1,
-                        Outcome::Waiting(_) | Outcome::Blocked(_) | Outcome::Ahead(_) => {
-                            return Err(denied("cannot leave an incomplete held bundle"));
+                    continue;
+                }
+                let frame = self
+                    .frame(hash_of(bytes)?)
+                    .await?
+                    .ok_or_else(|| Error::Corrupt("held line frame".into()))?;
+                let operation = frame.operation_ref()?;
+                let applied = match self.stored_status(operation.hash).await?.as_deref() {
+                    Some("applied") => true,
+                    Some("pending") => false,
+                    _ => continue,
+                };
+                let once_applied = applied || self.applied_before(operation.hash).await?;
+                if applied
+                    && self
+                        .opening_key(extension.scope, extension.generation)
+                        .is_none()
+                {
+                    self.leave_line(&frame, false, &mut reseeds).await?;
+                    held += 1;
+                    continue;
+                }
+                if !applied {
+                    match self.checked_before_applying(&frame).await? {
+                        PendingWrite::Stands => {}
+                        PendingWrite::Waits | PendingWrite::Ahead => {
+                            if self.conn.execute(
+                                "UPDATE secure_operations SET status='held' WHERE hash=?1 AND EXISTS(SELECT 1 FROM secure_held_frames WHERE hash=?1)",
+                                [operation.hash.as_bytes().to_vec()],
+                            ).await? > 0 {
+                                self.note_settled(operation.hash);
+                            }
+                            continue;
                         }
-                        Outcome::Rejected(reason) => return Err(denied(&reason)),
+                        PendingWrite::Refused => {
+                            self.reject(operation.hash).await?;
+                            continue;
+                        }
                     }
+                }
+                match self
+                    .hold_member(&frame, now()?, HeldFrom::LeftLine, &mut reseeds)
+                    .await
+                {
+                    Ok(()) => held += 1,
+                    Err(Error::Rejected(_)) if !once_applied => {
+                        self.reject(operation.hash).await?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
     }
 
-    pub(in crate::replica) async fn record_held_resolution(
-        &self,
-        id: Commitment,
-        authority: &[rocky_core::ResourceGrant],
-    ) -> Result<(), Error> {
+    async fn stored_held(&self, id: Commitment) -> Result<Option<Stored>, Error> {
         let held = collect_rows(
             self.conn
                 .query("SELECT change FROM secure_held WHERE id=?", [id.to_vec()])
                 .await?,
         )
         .await?;
-        if let Some([SqlValue::Blob(bytes)]) = held.first().map(Vec::as_slice) {
-            let stored: Stored = decode_bounded(bytes, MAX_BUNDLE_BYTES * 2)?;
-            if stored
-                .scopes()
-                .any(|scope| !self.can_read_key(scope, authority))
-            {
-                return Err(denied(
-                    "held resolution requires read authority for every held scope",
-                ));
-            }
+        match held.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(bytes)]) => decode_bounded(bytes, MAX_BUNDLE_BYTES * 2).map(Some),
+            None => Ok(None),
+            _ => Err(Error::Corrupt("held change".into())),
+        }
+    }
+    async fn checked_before_applying(&self, frame: &EncryptedFrame) -> Result<PendingWrite, Error> {
+        if self.revoked_before_it_applied(frame).await? {
+            return Ok(PendingWrite::Refused);
+        }
+        let operation = frame.operation_ref()?;
+        if self.clock_ahead(&operation.header)?.is_some()
+            && !self.applied_before(operation.hash).await?
+        {
+            return Ok(PendingWrite::Ahead);
+        }
+        let Ok(opened) = self.open_payload(frame) else {
+            return Ok(PendingWrite::Waits);
+        };
+        match self.decode_if_schema_available(frame, &opened.payload) {
+            Ok(Some(payload)) if !payload.is_rows() => Ok(PendingWrite::Stands),
+            Ok(Some(_)) if self.applied_before(frame.id()?).await? => Ok(PendingWrite::Stands),
+            Ok(_) => Ok(PendingWrite::Waits),
+            Err(Error::Rejected(_) | Error::Protocol(_)) => Ok(PendingWrite::Refused),
+            Err(error) => Err(error),
+        }
+    }
+    pub(in crate::replica) fn is_set_aside_row_write(
+        &self,
+        frame: &EncryptedFrame,
+    ) -> Result<bool, Error> {
+        Ok(self.frame_reach(frame)? == tips::FrameReach::Held
+            && self
+                .row_payload(frame)
+                .is_ok_and(|payload| payload.is_rows()))
+    }
+    async fn can_be_set_aside_here(
+        &self,
+        frame: &EncryptedFrame,
+        time: u64,
+    ) -> Result<bool, Error> {
+        let header = &frame.operation_ref()?.header;
+        let credentials = frame.chain()?.credentials();
+        let extension = &header.extensions;
+        if self
+            .graph_for(extension.scope.domain)?
+            .schema_any(extension.tip)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if let Err(refused) = self.verify_header_authority(header, credentials, time) {
+            let was_valid_when_written = self.historical_frame_authority(frame).is_ok();
+            return was_valid_when_written.then_some(false).ok_or(refused);
+        }
+        let reach = self.frame_reach(frame)?;
+        if reach == tips::FrameReach::Unfollowed {
+            return Ok(false);
+        }
+        if self
+            .opening_key(extension.scope, extension.generation)
+            .is_none()
+        {
+            self.refuse_no_frames_contradiction_before_queueing(header)
+                .await?;
+            return Ok(false);
+        }
+        if self
+            .lacks_migration_descriptor(extension.scope.domain, extension.tip)
+            .await?
+        {
+            return Ok(false);
+        }
+        if reach == tips::FrameReach::Held {
+            return Ok(!self.needs_schema_to_hold(frame)?);
+        }
+        Ok(self
+            .row_payload(frame)
+            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
+    }
+    pub(in crate::replica) async fn record_held_resolution(
+        &self,
+        id: Commitment,
+        authority: &[rocky_core::ResourceGrant],
+    ) -> Result<(), Error> {
+        if let Some(stored) = self.stored_held(id).await?
+            && stored.scopes().any(|scope| {
+                self.tables.contains(&scope.table) && !self.can_read_key(scope, authority)
+            })
+        {
+            return Err(denied(
+                "held resolution requires read authority for every held scope",
+            ));
         }
         self.conn.execute("INSERT INTO secure_held_resolved VALUES(?,?) ON CONFLICT(id) DO UPDATE SET authority=excluded.authority", [id.to_vec(), encode(&authority)?]).await?;
         self.conn
@@ -933,27 +1155,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok((frames, None))
     }
     pub async fn receive_held_frames(&self, frames: Vec<EncryptedFrame>) -> Result<(), Error> {
+        let mut acceptable = Vec::with_capacity(frames.len());
         {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
-            for frame in &frames {
-                inner.verify_frame_authority(frame, now()?)?;
-                let late = || -> Result<bool, Error> {
-                    let operation = frame.operation_ref()?;
-                    Ok(operation.header.extensions.tip != inner.workspace.tip
-                        && inner
-                            .row_payload(frame)
-                            .is_ok_and(|payload| payload.intent().is_some() || payload.is_record()))
-                };
-                match inner.frame_reach(frame)? {
-                    tips::FrameReach::Held => {}
-                    tips::FrameReach::Live | tips::FrameReach::Sealed if late()? => {}
-                    _ => return Err(denied("held transfer names a live or unrelated frame")),
+            for frame in frames {
+                if inner.can_be_set_aside_here(&frame, now()?).await? {
+                    acceptable.push(frame);
                 }
             }
         }
-        for status in self.receive_all(frames).await {
+        for status in self.receive_all(acceptable).await {
             match status? {
                 ReceiveStatus::Held
+                | ReceiveStatus::Pruned
                 | ReceiveStatus::Applied
                 | ReceiveStatus::Duplicate
                 | ReceiveStatus::PendingDependencies => {}

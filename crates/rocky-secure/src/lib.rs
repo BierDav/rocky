@@ -3,7 +3,11 @@ mod transaction;
 use rocky_storage::{
     capture, cursor, database, observe, scoped_connection, sql, sqlite, statement, storage,
 };
+#[cfg(any(test, feature = "test-support"))]
+mod history_cost;
 pub mod network;
+#[cfg(any(test, feature = "test-support"))]
+pub use history_cost::HistoryCost;
 mod replica;
 mod store;
 mod wire;
@@ -31,7 +35,7 @@ pub use replica::{
     ScopeFrontier, SealContents, SealRebootstrap, SealedOutcome, SealedOutcomes, SealedTransaction,
     SecureCommit, SecureConfig, SecurePage, SecureRows, SecureSession, SecureSnapshot, SecureSql,
     SecureTransaction, SessionStatus, SetSummary, SignedCheckpoint, SignedVoid, StateAdvice,
-    StoreSuperseded, TipDevice, TipNodeObservation, TipObservation, TipStatement,
+    StoreSuperseded, TipCandidate, TipDevice, TipNodeObservation, TipObservation, TipStatement,
     UnlistedCandidate, UpdateMode, created_name, installed_tip_schema, read_authority_entry,
     remove_authority_entry, write_authority_entry,
 };

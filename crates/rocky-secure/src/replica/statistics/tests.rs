@@ -46,7 +46,7 @@ fn never_analyzed(shape: Shape) -> rusqlite::Connection {
             SELECT row_number() OVER (ORDER BY rowid),1,hash FROM secure_operations WHERE status='applied';
         INSERT INTO secure_applied VALUES(1000001,1,x'01'),(1000002,1,x'02'),(1000003,1,x'03');
         INSERT INTO secure_replayed
-            SELECT 1,0,position,x'',position,hash,hash,0,1,NULL,position<=1000000,NULL,NULL,NULL FROM secure_applied;
+            SELECT 1,0,position,x'',position,hash,hash,0,1,NULL,position<=1000000,NULL,NULL,NULL,CASE WHEN position<=1000000 THEN zeroblob(32) END FROM secure_applied;
         INSERT INTO secure_operations VALUES
             (x'01',x'ff',x'ff',1,x'',x'','held',x''),(x'02',x'ff',x'ff',2,x'',x'','held',x'');
         INSERT INTO secure_unoffered

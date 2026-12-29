@@ -16,6 +16,7 @@ mod live_links;
 mod managed;
 mod membership;
 mod mesh;
+mod opening;
 mod partition;
 mod people;
 mod recovery;
@@ -25,7 +26,7 @@ mod schemas;
 mod shared;
 mod status;
 mod sync_pass;
-use sync_pass::PassOutcome;
+use sync_pass::{PassKind, PassOutcome};
 mod tip_nodes;
 #[cfg(any(test, feature = "test-support"))]
 mod tip_probes;
@@ -70,6 +71,104 @@ const INBOUND: usize = 32;
 const MET: usize = 64;
 const DRAIN: Duration = Duration::from_secs(5);
 const IMPORT_SOURCE: Duration = Duration::from_secs(180);
+
+tokio::task_local! {
+    static SYNC_PASS: SyncGuard;
+}
+
+type PassRoutes = BTreeMap<rocky_secure::PeerId, Option<Contact>>;
+
+#[derive(Clone)]
+struct SyncGuard {
+    node: std::sync::Weak<Node>,
+    mode: crate::SyncMode,
+    authority: watch::Receiver<u64>,
+    targets: Arc<std::sync::Mutex<PassRoutes>>,
+    dial_limit: Option<Duration>,
+}
+
+impl SyncGuard {
+    fn dialing_within(self, limit: Duration) -> Self {
+        Self {
+            dial_limit: Some(limit),
+            ..self
+        }
+    }
+    async fn open_session(
+        &self,
+        transport: &dyn Transport,
+        addresses: &[String],
+        scope: rocky_core::Scope,
+    ) -> Result<Stream, Failure> {
+        let session = transport.session(addresses, scope);
+        match self.dial_limit {
+            Some(limit) => rocky_platform::time::timeout(limit, session).await?,
+            None => session.await,
+        }
+    }
+    fn current(&self, node: &Node) -> bool {
+        self.mode != crate::SyncMode::Off
+            && node.sync_mode() == self.mode
+            && !self.authority.has_changed().unwrap_or(true)
+    }
+    fn stop(&self, id: rocky_secure::PeerId) -> SyncTargetChanged {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, None);
+        SyncTargetChanged
+    }
+    fn check<'a>(
+        &self,
+        node: &Node,
+        target: live_links::DialTarget<'_>,
+        settings: &'a Settings,
+    ) -> Result<(rocky_secure::PeerId, &'a Contact), SyncTargetChanged> {
+        let id = target.id();
+        if !self.current(node) {
+            return Err(self.stop(id));
+        }
+        let Some(contact) = target.checked(settings) else {
+            if target.already_resolved(settings) {
+                return Err(SyncTargetChanged);
+            }
+            return Err(self.stop(id));
+        };
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = targets.entry(id).or_insert_with(|| Some(contact.clone()));
+        if route.as_ref() != Some(contact) {
+            *route = None;
+            return Err(SyncTargetChanged);
+        }
+        Ok((id, contact))
+    }
+}
+
+pub(crate) async fn check_sync_issuer(peer: PublicKey, contact: &Contact) -> Result<(), Failure> {
+    let Ok(mut guard) = SYNC_PASS.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    let node = guard.node.upgrade().ok_or(SyncTargetChanged)?;
+    let issuer = live_links::DialTarget::Known(peer, contact);
+    node.revalidate(&mut guard, issuer, EndedChain::MayRenew)
+        .await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndedChain {
+    Stops,
+    MayRenew,
+}
+
+#[derive(Debug)]
+struct SyncTargetChanged;
+impl std::fmt::Display for SyncTargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sync target, service, mode or authority changed")
+    }
+}
+impl std::error::Error for SyncTargetChanged {}
 
 #[derive(Debug)]
 pub struct Refused(pub String);
@@ -185,6 +284,7 @@ struct PeerRetry {
     short: bool,
     retry: crate::scheduling::Retry,
     pending: RepairWork,
+    differs: bool,
     link: bool,
     link_retry: crate::scheduling::Retry,
     last_immediate_authority_redial: Option<rocky_platform::time::Instant>,
@@ -284,6 +384,8 @@ impl Pause {
 pub(crate) struct Node {
     owner: std::sync::OnceLock<std::sync::Weak<Node>>,
     pub(crate) background: crate::reactor::Background,
+    seals_left: AtomicBool,
+    finalizing: Mutex<()>,
     pub replica: EncryptedReplica<TypedRows>,
     domain: std::sync::RwLock<Arc<Domain>>,
     granted: std::sync::Mutex<Vec<ResourceScope>>,
@@ -316,6 +418,8 @@ pub(crate) struct Node {
     retry_seed: u64,
     retries: std::sync::Mutex<BTreeMap<PublicKey, PeerRetry>>,
     backoff_tip: std::sync::Mutex<Option<rocky_core::TipId>>,
+    renewal_retry: std::sync::Mutex<crate::scheduling::Retry>,
+    attaches_after_renewal: AtomicBool,
     resolution_retries:
         std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
     unlink_retries: std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
@@ -324,6 +428,7 @@ pub(crate) struct Node {
     pub(crate) first_pull: watch::Sender<Option<Result<(), crate::Error>>>,
     worker_running: watch::Sender<bool>,
     sync_state: watch::Sender<SyncActivityState>,
+    sync_transition: Mutex<()>,
     automatic: AtomicBool,
     sync_events: watch::Sender<u64>,
     link_events: watch::Sender<()>,
@@ -403,6 +508,7 @@ impl Node {
         bootstrap_intent.attach_replica(replica.clone());
         let revocation_notice = crate::enrollment::RevocationNotice::open(replica.clone());
         let observations = crate::status::Observations::default();
+        let retry_seed = rocky_platform::entropy::random_u64();
         Self {
             #[cfg(test)]
             status_clock: Default::default(),
@@ -432,6 +538,8 @@ impl Node {
             observations,
             owner: Default::default(),
             background: Default::default(),
+            seals_left: AtomicBool::new(false),
+            finalizing: Mutex::new(()),
             replica,
             granted: std::sync::Mutex::new(settings.granted(&domain)),
             domain: std::sync::RwLock::new(domain),
@@ -458,9 +566,13 @@ impl Node {
             #[cfg(test)]
             registry_awaits_key: AtomicBool::new(false),
             bootstrap_intent,
-            retry_seed: rocky_platform::entropy::random_u64(),
+            retry_seed,
             retries: std::sync::Mutex::new(BTreeMap::new()),
             backoff_tip: std::sync::Mutex::new(None),
+            attaches_after_renewal: AtomicBool::new(false),
+            renewal_retry: std::sync::Mutex::new(crate::scheduling::Retry::seeded(
+                retry_seed, b"renewal",
+            )),
             resolution_retries: std::sync::Mutex::new(BTreeMap::new()),
             unlink_retries: std::sync::Mutex::new(BTreeMap::new()),
             unlink_delivery: Mutex::new(()),
@@ -468,6 +580,7 @@ impl Node {
             first_pull: watch::channel(None).0,
             worker_running: watch::channel(false).0,
             sync_state: watch::channel(SyncActivityState::Idle).0,
+            sync_transition: Mutex::new(()),
             automatic: AtomicBool::new(false),
             sync_events: watch::channel(0).0,
             link_events: watch::channel(()).0,
@@ -531,9 +644,7 @@ impl Node {
         }
         settings.application(&self.declared)
     }
-    pub(crate) async fn removed_what_the_application_declares(
-        &self,
-    ) -> Result<Option<crate::Error>, Failure> {
+    async fn removed_what_the_application_declares(&self) -> Result<Option<crate::Error>, Failure> {
         let settings = self.settings.published();
         let Some((installed, declared)) = settings.upgrade_required(&self.declared)? else {
             return Ok(None);
@@ -625,7 +736,7 @@ impl Node {
             .filter(|scope| !self.domain().partitioned_table(scope))
             .collect()
     }
-    fn app_scopes(&self) -> Vec<ResourceScope> {
+    pub(crate) fn app_scopes(&self) -> Vec<ResourceScope> {
         let registry = self.domain().registry();
         self.scopes()
             .into_iter()
@@ -643,6 +754,7 @@ impl Node {
         if self.own_revocation().await?.is_some() {
             return Err(Box::new(crate::Error::removed()));
         }
+        self.settings.require_current()?;
         self.refuse_sql_while_declared_ahead().await
     }
     pub(crate) async fn sql_session(
@@ -964,11 +1076,34 @@ impl Node {
         if self.lifecycle.lock().await.is_logged_out() && !request.allowed_after_logout() {
             return Err(refused("this device logged out of the domain"));
         }
+        if matches!(
+            request,
+            crate::request::Request::SignExtension(..)
+                | crate::request::Request::DeviceCredential(_)
+        ) {
+            self.ensure_not_revoked().await?;
+        }
+        if !request.allowed_during_renewal() {
+            self.require_unlocked().await?;
+        }
         Ok(())
+    }
+    async fn require_unlocked(&self) -> Result<(), Failure> {
+        let current = self.settings.require_current();
+        if current.is_err() {
+            self.ensure_not_revoked().await?;
+        }
+        current
     }
     async fn own_revocation(&self) -> Result<Option<rocky_credentials::SignedRevocation>, Failure> {
         let settings = self.settings_snapshot().await;
         self.revocation_notice.revoked(&settings).await
+    }
+    pub(crate) async fn refuse_removed_declarations(&self) -> Result<(), Failure> {
+        match self.removed_what_the_application_declares().await? {
+            Some(mismatch) => Err(mismatch.into()),
+            None => Ok(()),
+        }
     }
     pub(crate) async fn purge_if_removed(&self) -> Result<(), Failure> {
         if let Ok(Some(_)) = self.own_revocation().await {
@@ -1249,7 +1384,7 @@ impl Node {
         }
         drop(settings);
         Box::pin(self.complete_revocation()).await?;
-        if let Err(error) = self.seal_for_members().await {
+        if let Err(error) = self.seal_for_members(tips::SealMode::AllowEmpty).await {
             self.activity
                 .record(crate::activity::ActivityKind::RevocationSealFailed {
                     error: (error.to_string()).to_owned(),
@@ -1295,12 +1430,32 @@ impl Node {
         first: Option<PublicKey>,
         epochs_only: bool,
     ) -> Result<bool, Failure> {
+        self.renew_answered_before(None, transport, (learn, first, epochs_only))
+            .await
+    }
+    async fn renew_answered_before(
+        &self,
+        deadline: Option<rocky_platform::time::Instant>,
+        transport: Option<&dyn Transport>,
+        (learn, first, epochs_only): (bool, Option<PublicKey>, bool),
+    ) -> Result<bool, Failure> {
+        self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
-        if let Some(transport) = transport {
+        let contacts_already_looked_up = deadline.is_some();
+        if !contacts_already_looked_up && let Some(transport) = transport {
             Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
         }
-        let current = self.settings.lock().await.clone();
+        let mut current = self.settings.lock().await.clone();
+        if !epochs_only && !current.issuer() && current.require_current().is_err() {
+            current.absorb_revocations(&self.replica.revocations().await)?;
+            match self.known_admin_contacts(&current).await {
+                Ok(admins) => {
+                    current.regard_as_issuers(&admins);
+                }
+                Err(error) => tracing::debug!(%error, "using saved contacts for renewal"),
+            }
+        }
         let deferred: std::collections::BTreeSet<PublicKey> = self
             .retries
             .lock()
@@ -1324,7 +1479,11 @@ impl Node {
                     .await
             }
         };
-        let mut renewed = match request.await {
+        let answered = match deadline {
+            Some(deadline) => rocky_platform::time::timeout_at(deadline, request).await?,
+            None => request.await,
+        };
+        let mut renewed = match answered {
             Ok(renewed) => renewed,
             Err(error) => {
                 if let Some(revoked) = error.downcast_ref::<crate::enrollment::Revoked>() {
@@ -1340,12 +1499,9 @@ impl Node {
                 return Err(error);
             }
         };
-        if let Some(peer) = renewed.contacted {
-            self.inbound_sync(peer);
-        }
         let admin_grant = renewed.admin_grant.take();
-        self.learned.store(false, Ordering::SeqCst);
         let mut settings = self.settings.lock().await;
+        self.ensure_not_revoked().await?;
         if !epochs_only && settings.issuer() && !current.issuer() {
             return Ok(false);
         }
@@ -1357,7 +1513,27 @@ impl Node {
         if epochs_only {
             renewed.chain = settings.credentials.clone();
         }
+        if !epochs_only && settings.require_current().is_err() {
+            self.attaches_after_renewal.store(true, Ordering::SeqCst);
+        }
+        let recovering = !epochs_only && self.attaches_after_renewal.load(Ordering::SeqCst);
+        if !epochs_only && renewed.contacted.is_some() {
+            let mut known = self.replica.revocations().await;
+            known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+            known.merge_in(&renewed.revocations, settings.database_context()?, now()?)?;
+            renewed
+                .chain
+                .verify_database(settings.database_context()?)?;
+            let time = now()?;
+            self.domain()
+                .verified(&renewed.chain, settings.publisher, &known, time)?
+                .selectors(Settings::node_key(&self.vault)?.public_key(), &known, time)?;
+        }
         let (keys, adopted) = settings.adopt(&self.replica, &self.vault, &renewed).await?;
+        self.learned.store(false, Ordering::SeqCst);
+        if let Some(peer) = renewed.contacted {
+            self.inbound_sync(peer);
+        }
         let promoted = match admin_grant {
             Some(link) if settings.admin_links().is_none() => {
                 let mut draft = (**settings).clone();
@@ -1386,7 +1562,10 @@ impl Node {
                     .record(crate::activity::ActivityKind::RoleChanged { partial });
             }
             let grants_widened = settings.granted(&self.domain()).len() > readable;
-            if grants_widened {
+            if recovering {
+                crate::enrollment::fault::check(crate::enrollment::fault::Stage::Renewed)?;
+            }
+            if grants_widened || recovering {
                 let domain = self.domain();
                 let mut widened = (**settings).clone();
                 if crate::database::attach(&self.replica, &mut widened, &self.vault, &domain)
@@ -1395,6 +1574,9 @@ impl Node {
                     settings.commit(Shared::new(widened), &self.replica).await?;
                 }
             }
+        }
+        if recovering {
+            crate::database::retain(&self.replica, &settings, &self.domain()).await?;
         }
         if settings.issuer() && !promoted {
             drop(settings);
@@ -1407,6 +1589,10 @@ impl Node {
         *self.granted.lock().map_err(|_| "scope catalog poisoned")? =
             settings.granted(&self.domain());
         drop(settings);
+        if recovering {
+            self.restore_line_signers().await?;
+            self.attaches_after_renewal.store(false, Ordering::SeqCst);
+        }
         self.refresh_importing().await?;
         if self.settings.lock().await.issuer() && !promoted {
             Box::pin(self.complete_revocation()).await?;
@@ -1423,6 +1609,9 @@ impl Node {
         if promoted {
             let _ = Box::pin(self.renew(None, true, None, true)).await;
             self.observations.touch();
+        }
+        if !epochs_only {
+            self.renewal_retry().reset();
         }
         self.wake_sync();
         Ok(true)
@@ -1516,7 +1705,7 @@ impl Node {
             .ok_or(ServiceError::NetworkRequired("bootstrap"))?;
         let mut stage = link.stage.subscribe();
         tokio::select! {
-            result = self.sync_optional(Some(&*link.transport)) => result.map(|_| ()),
+            result = self.sync_optional(Some(&*link.transport), PassKind::Internal) => result.map(|_| ()),
             _ = stage.wait_for(|stage| *stage == Stage::Cancelled) => Err(ServiceError::Closed("network service").into()),
         }
     }
@@ -1652,7 +1841,13 @@ impl Node {
             ..PeerRetry::default()
         }
     }
+    fn renewal_retry(&self) -> std::sync::MutexGuard<'_, crate::scheduling::Retry> {
+        self.renewal_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
     pub(super) fn reset_retry(&self, peer: Option<PublicKey>) {
+        self.renewal_retry().wake();
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
         for (node, state) in retries.iter_mut() {
             if peer.is_none_or(|peer| peer == *node) {
@@ -1707,6 +1902,10 @@ impl Node {
         }
     }
     fn retry_deadline(&self) -> Option<rocky_platform::time::Instant> {
+        let renewal = self.renewal_retry().deadline();
+        if renewal.is_some() && self.settings.require_current().is_err() {
+            return renewal;
+        }
         self.retries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1726,6 +1925,7 @@ impl Node {
                 ]
             })
             .flatten()
+            .chain(renewal)
             .chain(
                 self.resolution_retries
                     .lock()
@@ -1781,7 +1981,11 @@ impl Node {
                         if attached.as_ref().is_none_or(|current| current.id != link.id) {
                             return Ok(PassOutcome::idle());
                         }
-                        let result = self.sync_pass(&*link.transport, true, retry_only).await;
+                        let kind = match retry_only {
+                            true => PassKind::Retry,
+                            false => PassKind::Background,
+                        };
+                        let result = self.sync_pass(&*link.transport, kind).await;
                         self.open_links(&link).await;
                         result
                     } => result,
@@ -1804,7 +2008,11 @@ impl Node {
                 self.synced(SyncStatus::new(SyncState::NetworkingDisabled));
             }
             retry_only = false;
-            let deadline = self.retry_deadline();
+            let deadline = if self.sync_status.borrow().state == SyncState::Revoked {
+                None
+            } else {
+                self.retry_deadline()
+            };
             tokio::select! {
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => break,
                 _ = control.changed() => {},
@@ -1831,24 +2039,26 @@ impl Node {
     async fn sync_optional(
         &self,
         transport: Option<&dyn Transport>,
+        kind: PassKind,
     ) -> Result<(crate::SyncReport, bool), Failure> {
-        let result = self.reconciliation_pass(transport, false, false).await;
+        let result = self.reconciliation_pass(transport, kind).await;
         self.topics_changed();
         let (report, outcome) = result?;
         Ok((report, outcome.retry))
     }
     #[cfg(test)]
     async fn sync(&self, transport: &dyn Transport) -> Result<(serde_json::Value, bool), Failure> {
-        let (report, retry) = self.sync_optional(Some(transport)).await?;
+        let (report, retry) = self
+            .sync_optional(Some(transport), PassKind::Requested)
+            .await?;
         Ok((crate::test_snapshot::Snapshot::snapshot(report), retry))
     }
     async fn sync_pass(
         &self,
         transport: &dyn Transport,
-        automatic: bool,
-        retry_only: bool,
+        kind: PassKind,
     ) -> Result<PassOutcome, Failure> {
-        self.reconciliation_pass(Some(transport), automatic, retry_only)
+        self.reconciliation_pass(Some(transport), kind)
             .await
             .map(|(_, outcome)| outcome)
     }
@@ -2022,12 +2232,12 @@ impl Node {
     fn keeps_import_source(
         &self,
         scope: ResourceScope,
-        signer: PublicKey,
+        peer: PublicKey,
         cursor: Option<rocky_core::Commitment>,
     ) -> bool {
         let linked = self
             .current()
-            .is_some_and(|service| service.live.contains(signer));
+            .is_some_and(|service| service.live.contains(peer));
         let mut sources = self
             .import_sources
             .lock()
@@ -2126,6 +2336,50 @@ impl Node {
                     || (blocker.scope == domain && !served.is_empty()))
         })
     }
+    async fn sync_guard(&self) -> SyncGuard {
+        if let Ok(mut guard) = SYNC_PASS.try_with(Clone::clone) {
+            guard.authority.borrow_and_update();
+            return guard;
+        }
+        SyncGuard {
+            node: self.owner.get().cloned().unwrap_or_default(),
+            mode: self.sync_mode(),
+            authority: self.replica.observe_authority().await,
+            targets: Default::default(),
+            dial_limit: None,
+        }
+    }
+    async fn revalidate_retry(
+        &self,
+        guard: &mut SyncGuard,
+        target: live_links::DialTarget<'_>,
+    ) -> Result<Shared<Settings>, Failure> {
+        self.revalidate(guard, target, EndedChain::Stops).await
+    }
+    async fn revalidate(
+        &self,
+        guard: &mut SyncGuard,
+        target: live_links::DialTarget<'_>,
+        ended_chain: EndedChain,
+    ) -> Result<Shared<Settings>, Failure> {
+        let changed = if guard.authority.has_changed()? {
+            guard.authority.borrow_and_update();
+            self.ensure_not_revoked().await?;
+            Some(self.replica.revocations().await)
+        } else {
+            None
+        };
+        let settings = self.settings.lock().await.clone();
+        let (id, _) = guard.check(self, target, &settings)?;
+        if let Some(held) = changed
+            && (held.revokes_reference(&id)
+                || held.revoking_holder(&settings.credentials)?.is_some()
+                || (ended_chain == EndedChain::Stops && held.ends_chain(&settings.credentials)?))
+        {
+            return Err(Box::new(guard.stop(id)));
+        }
+        Ok(settings)
+    }
     async fn reconcile_observed(
         &self,
         transport: &dyn Transport,
@@ -2134,7 +2388,12 @@ impl Node {
         automatic: bool,
     ) -> Result<Exchanged, Failure> {
         let mut result = Err("link authority kept changing during reconciliation".into());
-        for _ in 0..4 {
+        let mut guard = self.sync_guard().await;
+        for index in 0..4 {
+            if index != 0 {
+                self.revalidate_retry(&mut guard, live_links::DialTarget::Known(peer, contact))
+                    .await?;
+            }
             let revocations = self.replica.revocation_digest().await?;
             let first_attempt_id = self.observations.next_id();
             let mut attempt = self.observations.begin(
@@ -2165,6 +2424,12 @@ impl Node {
                 .err()
                 .map(|error| crate::status::failure(error, &attempt.current_stage()));
             attempt.finish(failure);
+            if result
+                .as_ref()
+                .is_err_and(|error| error.is::<SyncTargetChanged>())
+            {
+                break;
+            }
             self.absorb_revocations(result.as_ref().err()).await?;
             if result.is_err() && self.replica.revocation_digest().await? != revocations {
                 result = Err(Box::new(sync::Learned));
@@ -2235,6 +2500,7 @@ impl Node {
         attempt: &mut Option<crate::status::Attempt>,
     ) -> Result<rocky_secure::network::link::channels::Handle, Failure> {
         let addresses = contact.addresses(transport);
+        let mut guard = self.sync_guard().await;
         let service = self
             .current()
             .ok_or(ServiceError::NetworkRequired("sync"))?;
@@ -2242,6 +2508,8 @@ impl Node {
             return Err(ServiceError::no_route("the peer", transport).into());
         }
         for _ in 0..4 {
+            self.revalidate_retry(&mut guard, live_links::DialTarget::Known(peer, contact))
+                .await?;
             if let Some(open) = service
                 .live
                 .usable_link_or_dial_slot(peer, automatic)
@@ -2270,23 +2538,17 @@ impl Node {
                 crate::AttemptOperation::OpenLink,
                 crate::AttemptStage::Dial,
             ));
-            let stream = transport
-                .session(&addresses, self.domain().scope)
-                .await
-                .map_err(ServiceError::dial_failed)?;
             let owner = self
                 .owner
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or("network owner ended")?;
-            let link_settings = self.settings.lock().await.clone();
-            current_attempt.stage(crate::AttemptStage::Admission);
-            let admitted = Box::pin(owner.admit_link(
-                service.clone(),
-                stream,
-                Some(rocky_secure::PeerId::of(peer)),
-                link_settings,
-                None,
+            let admitted = Box::pin(owner.dial_link(
+                &service,
+                transport,
+                live_links::DialTarget::Known(peer, contact),
+                &guard,
+                current_attempt,
             ))
             .await;
             if let Err(error) = admitted {
@@ -2337,6 +2599,7 @@ impl Node {
     }
 
     async fn answer_peer(&self, request: PeerRequest) -> Result<PeerReply, Failure> {
+        self.settings.require_current()?;
         if matches!(
             request,
             PeerRequest::Renew(_) | PeerRequest::Epochs(_) | PeerRequest::Policy
@@ -2432,6 +2695,9 @@ impl Node {
             }
             PeerRequest::Resolve(request) => Ok(PeerReply::Resolve(
                 request.answer(&Settings::node_key(&self.vault)?)?,
+            )),
+            PeerRequest::TipInventory(request) => Ok(PeerReply::TipInventory(
+                self.listed_inventory_page(&request).await?,
             )),
             PeerRequest::TipStatements(request) => Ok(PeerReply::TipStatements(
                 self.listed_statement_page(&request).await?,

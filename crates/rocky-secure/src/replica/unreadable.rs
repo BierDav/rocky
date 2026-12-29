@@ -67,6 +67,10 @@ impl<A: RowApplication> Inner<A> {
             .filter(|scope| declared(scope) && !readable.contains(scope))
             .collect())
     }
+    pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
+        self.keep_outcomes_where("scope=?1", vec![SqlValue::Integer(id)])
+            .await
+    }
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
         let blob = encode(&scope)?;
         let id = self.find_scope_id(scope).await?;
@@ -76,20 +80,14 @@ impl<A: RowApplication> Inner<A> {
             self.save_restoration_guard(scope).await?;
         }
         if let Some(id) = id {
-            self.conn
-                .execute(
-                    "INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE scope=? ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated WHERE secure_kept_outcomes.based=0",
-                    [id],
-                )
-                .await?;
+            self.keep_scope_outcomes(id).await?;
             let own = self.config.node.public_key().as_bytes().to_vec();
             let unsynced = collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.hash,r.txn,r.clock FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=?1 AND (r.author=?2 OR r.author IN (SELECT node FROM secure_line_nodes)) AND r.dropped IS NULL AND NOT EXISTS(SELECT 1 FROM secure_ack a WHERE a.hash=r.hash) AND NOT EXISTS(SELECT 1 FROM secure_peer_frontiers f WHERE f.scope=?3 AND f.author=o.author AND f.held>o.sequence)",
+                        "SELECT r.hash,r.txn,r.clock,r.deciding_seal FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=?1 AND r.author IN (SELECT node FROM secure_author_sequences) AND r.dropped IS NULL AND NOT EXISTS(SELECT 1 FROM secure_ack a WHERE a.hash=r.hash) AND NOT EXISTS(SELECT 1 FROM secure_peer_frontiers f WHERE f.scope=?2 AND f.author=o.author AND f.held>o.sequence)",
                         bindings(vec![
                             SqlValue::Integer(id),
-                            SqlValue::Blob(own.clone()),
                             SqlValue::Blob(blob.clone()),
                         ]),
                     )
@@ -101,13 +99,17 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(hash),
                     SqlValue::Blob(txn),
                     SqlValue::Integer(clock),
+                    deciding_seal,
                 ] = row.as_slice()
                 else {
                     return Err(Error::Corrupt("unsynced revoked write".into()));
                 };
+                if self.decision_stands(deciding_seal)? {
+                    continue;
+                }
                 self.conn
                     .execute(
-                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=1,violated=NULL,based=1 WHERE hash=?",
+                        "UPDATE secure_kept_outcomes SET dropped='admission',sealed=0,violated=NULL,based=1,deciding_seal=NULL WHERE hash=?",
                         [hash.clone()],
                     )
                     .await?;
@@ -185,6 +187,9 @@ impl<A: RowApplication> Inner<A> {
                 .execute(format!("DELETE FROM {table} WHERE scope=?"), [blob.clone()])
                 .await?;
         }
+        if self.direct.contains(&scope) {
+            self.direct_on_commit.insert(scope, false);
+        }
         Ok(id)
     }
     async fn settle_forgotten(
@@ -197,7 +202,6 @@ impl<A: RowApplication> Inner<A> {
         }
         self.lose_keys(|key| scopes.contains(&key.scope));
         self.publish_revision().await?;
-        self.load_direct().await?;
         let domains: BTreeSet<_> = scopes.iter().map(|scope| scope.domain).collect();
         for domain in domains {
             self.retry_rederive(domain).await?;
@@ -400,7 +404,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.secure_delete(false).await?;
         forgotten?;
         inner.publish_revision().await?;
-        inner.load_direct().await?;
         inner.scrub().await
     }
 }

@@ -107,7 +107,7 @@ impl<A: RowApplication> Inner<A> {
         if self.base_cleanup_step().await? {
             return Ok(true);
         }
-        if self.scope_key(scope).is_ok() && !self.importing(scope).await? {
+        if self.scope_key(scope).is_ok() && !self.import_incomplete(scope).await? {
             self.graph_for(scope.domain)?;
             self.finalize_at_most(scope.domain, 1, now()?).await?;
         }

@@ -2,6 +2,9 @@ use crate::{Failure, domain::Domain, enrollment::Settings, schema::Schema};
 use rocky_core::{Commitment, TipId};
 use serde::{Deserialize, Serialize};
 
+mod download;
+pub(crate) use download::discard_download;
+
 const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -115,21 +118,65 @@ pub(crate) struct Bootstrap {
 }
 const ENROLLMENT_ENVELOPE_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
+pub(crate) static ENROLLMENT_LIMITS: std::sync::Mutex<
+    std::collections::BTreeMap<rocky_core::Scope, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn enrollment_limit(scope: rocky_core::Scope) -> usize {
+    ENROLLMENT_LIMITS
+        .lock()
+        .unwrap()
+        .get(&scope)
+        .copied()
+        .unwrap_or(rocky_credentials::MAX_PEER_RPC_MESSAGE)
+}
+
 pub(crate) type ListedStatements = Option<Vec<Commitment>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Inventory {
+    count: u64,
+    #[serde(with = "rocky_core::byte_arrays::one")]
+    digest: Commitment,
+}
+
+impl Inventory {
+    pub(crate) fn digest(ids: &[Commitment]) -> Commitment {
+        rocky_core::commitment("rocky.enrollment-tip-ids.v1", ids.as_flattened())
+    }
+}
 
 pub(crate) fn enrollment_bytes<T: Serialize>(
     enrollment: &mut T,
-    carried: impl FnOnce(&mut T) -> (&mut Bootstrap, &mut ListedStatements),
+    carried: impl Fn(&mut T) -> (&mut Bootstrap, &mut Option<Inventory>),
 ) -> Result<(Vec<u8>, ListedStatements), Failure> {
-    let bytes = serde_json::to_vec(enrollment)?;
-    if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= rocky_credentials::MAX_PEER_RPC_MESSAGE {
-        return Ok((bytes, None));
+    let graph = &carried(enrollment).0.graph;
+    let count = graph.seals().len()
+        + graph.openings().len()
+        + graph.moves().len()
+        + graph.checkpoints().len();
+    #[cfg(test)]
+    let limit = enrollment_limit(graph.scope);
+    #[cfg(not(test))]
+    let limit = rocky_credentials::MAX_PEER_RPC_MESSAGE;
+    if count <= rocky_credentials::TIP_STATEMENT_PAGE {
+        let bytes = serde_json::to_vec(enrollment)?;
+        if bytes.len() + ENROLLMENT_ENVELOPE_BYTES <= limit {
+            return Ok((bytes, None));
+        }
     }
     let (bootstrap, listed) = carried(enrollment);
-    let ids = statement_ids(&bootstrap.graph)?;
+    let mut ids = statement_ids(&bootstrap.graph)?;
+    ids.sort_unstable();
     bootstrap.graph =
         rocky_credentials::TipGraph::new(bootstrap.graph.scope, bootstrap.graph.genesis_schema);
-    *listed = Some(ids.clone());
+    *listed = Some(Inventory {
+        count: ids.len() as u64,
+        digest: Inventory::digest(&ids),
+    });
     Ok((serde_json::to_vec(enrollment)?, Some(ids)))
 }
 
@@ -160,6 +207,7 @@ fn statement_free(graph: &rocky_credentials::TipGraph) -> bool {
 }
 
 pub(crate) struct PageSource<'a> {
+    pub path: &'a std::path::Path,
     pub transport: &'a dyn crate::transport::Transport,
     pub addresses: &'a [String],
     pub database: rocky_core::Scope,
@@ -169,7 +217,7 @@ pub(crate) struct PageSource<'a> {
 impl Bootstrap {
     pub(crate) async fn fetched(
         mut self,
-        listed: ListedStatements,
+        listed: Option<Inventory>,
         source: &PageSource<'_>,
     ) -> Result<Self, Failure> {
         let Some(listed) = listed else {
@@ -178,47 +226,10 @@ impl Bootstrap {
         if !statement_free(&self.graph) {
             return Err("a bootstrap that lists its tip statements carries none inline".into());
         }
-        if listed
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != listed.len()
-        {
-            return Err("a bootstrap lists a tip statement twice".into());
+        if self.graph.scope != source.database {
+            return Err("tip inventory belongs to another database".into());
         }
-        for ids in listed.chunks(rocky_credentials::TIP_STATEMENT_PAGE) {
-            let request =
-                rocky_credentials::TipStatementsRequest::sign(source.database, ids, source.node)?;
-            let reply = crate::enrollment::exchange(
-                source.transport,
-                source.addresses,
-                source.database,
-                &crate::peer::PeerRequest::TipStatements(Box::new(request)),
-            )
-            .await?;
-            let crate::peer::PeerReply::TipStatements(page) = reply else {
-                return Err("tip statement reply kind".into());
-            };
-            let mut wanted: std::collections::BTreeSet<Commitment> = ids.iter().copied().collect();
-            for bytes in page.items() {
-                let statement: rocky_secure::TipStatement = rocky_credentials::decode_bounded(
-                    bytes,
-                    rocky_credentials::MAX_PEER_RPC_MESSAGE,
-                )?;
-                if !wanted.remove(&statement.id()?) {
-                    return Err(
-                        "a tip statement page carries a statement it was not asked for".into(),
-                    );
-                }
-                if statement.scope() != self.graph.scope {
-                    return Err("a listed tip statement names another domain".into());
-                }
-                statement.append(&mut self.graph);
-            }
-            if !wanted.is_empty() {
-                return Err("the answering node withheld listed tip statements".into());
-            }
-        }
+        download::resume(source, listed, &mut self.graph).await?;
         Ok(self)
     }
     pub fn verify(&self, settings: &Settings) -> Result<(), Failure> {
@@ -230,7 +241,12 @@ impl Bootstrap {
         {
             return Err("enrollment graph differs from the domain root".into());
         }
-        for seal in self.graph.seals() {
+        for position in self.graph.seal_verification_order()? {
+            let seal = self
+                .graph
+                .seals()
+                .get(position)
+                .ok_or("invalid enrollment seal order")?;
             seal.verify_historic(settings.publisher, &self.graph)?;
         }
         for opening in self.graph.openings() {

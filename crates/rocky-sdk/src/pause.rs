@@ -3,6 +3,8 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     Bootstrap,
+    #[cfg(test)]
+    ResolvingSavedContacts,
     Teardown,
     Succeeding,
     BootstrapIntentLoaded,

@@ -146,7 +146,7 @@ async fn acknowledged(
 ) -> (u64, Option<ScopeFrontier>) {
     let scope = frontier.scope;
     let (mut c, mut s) = pair(client, server).await;
-    c.tell(RowMessage::Held { frontier }).await.unwrap();
+    c.tell(RowMessage::Held(frontier)).await.unwrap();
     let before = s.sent;
     s.serve_once(server).await.unwrap();
     let messages = s.sent - before;
@@ -189,8 +189,8 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
     vec![
         RowMessage::Range {
             frontier,
-            after: None,
-            quota: 1024,
+            state: false,
+            limits: (1024, MAX_SECURE_BYTES),
         }
         .into(),
         RowMessage::Push {
@@ -217,6 +217,7 @@ fn requests(scope: ResourceScope) -> Vec<Message> {
             after: None,
             quota: 1024,
             window: 4,
+            budget: MAX_SECURE_BYTES,
         }
         .into(),
     ]
@@ -903,8 +904,8 @@ async fn a_refused_scope_does_not_end_the_request_channel() {
                 scope: refused,
                 logs: vec![],
             },
-            after: None,
-            quota: 8192,
+            state: false,
+            limits: (8192, MAX_SECURE_BYTES),
         })
         .await
         .unwrap();

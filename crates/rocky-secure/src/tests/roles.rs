@@ -271,7 +271,7 @@ async fn range_sync_pages_by_frontier_and_rebootstraps_behind_a_pruned_gap() {
         pass.pages >= 4,
         "a page carries at most 32 of the 100 frames"
     );
-    assert_eq!(session.sent_counts.ranges, pass.pages);
+    assert_eq!(session.sent_counts.ranges, 1);
     assert_eq!(session.sent_counts.acknowledgments, 1);
     let again = session
         .catch_up(&device.replica, scope, QUOTA)
@@ -890,4 +890,394 @@ async fn a_sync_larger_than_a_session_continues_on_the_next() {
         all_rows(&device.replica, scope).await,
         all_rows(&full.replica, scope).await
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn range_export_fences_appends_and_stops_when_the_base_changes() {
+    use crate::replica::roles::RangeExport;
+
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..65, 1).await;
+    let (mut session, server) = connect(&reader, &source).await;
+    let lower = reader.replica.frontier(scope).await.unwrap();
+    let upper = source.replica.frontier(scope).await.unwrap();
+    let mut export = RangeExport::start(&source.replica, lower.clone())
+        .await
+        .unwrap();
+    let peer = reader.key.public_key();
+    let mut positions = Vec::new();
+    loop {
+        let page = export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await
+            .unwrap();
+        assert_eq!(page.frontier, upper);
+        positions.extend(
+            page.frames
+                .iter()
+                .map(|frame| frame.operation_ref().unwrap().header.seq_num),
+        );
+        if page.next.is_none() {
+            break;
+        }
+        if positions.len() == 32 {
+            insert(&f, &source, scope, 65..66, 1).await;
+        }
+    }
+    assert_eq!(positions, (0..65).collect::<Vec<_>>());
+    assert_eq!(
+        source.replica.frontier(scope).await.unwrap().logs[0].held,
+        66
+    );
+    let mut export = RangeExport::start(&source.replica, lower).await.unwrap();
+    assert!(
+        export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await
+            .unwrap()
+            .next
+            .is_some()
+    );
+    session
+        .catch_up(&reader.replica, scope, QUOTA)
+        .await
+        .unwrap();
+    compacted_base(&source.replica, &f.publisher, scope).await;
+    source
+        .replica
+        .set_retention_policy(scope, keep_one_copy())
+        .await
+        .unwrap();
+    let held = reader.replica.frontier(scope).await.unwrap();
+    source
+        .replica
+        .acknowledge_frontier(peer, &reader.credentials, &held)
+        .await
+        .unwrap();
+    assert_eq!(source.replica.prune(scope).await.unwrap().pruned, 66);
+    assert!(matches!(
+        export
+            .page(&source.replica, peer, &reader.credentials, QUOTA)
+            .await,
+        Err(Error::Conflict) | Ok(RangePage { behind: true, .. })
+    ));
+    drop(session);
+    server.await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_upload_uses_the_receivers_current_frontier_across_credit_refills() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..30, 1).await;
+    let frames = crate::tests::stored_frames(
+        &source.replica,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    let stale = reader.replica.frontier(scope).await.unwrap();
+    for frame in &frames[..3] {
+        reader.replica.receive(frame.clone()).await.unwrap();
+    }
+    let (mut client, server) = connect(&source, &reader).await;
+    let pushed = client
+        .push_beyond(&source.replica, scope, Some(stale), quota)
+        .await
+        .unwrap();
+    assert_eq!(pushed.frames, 27);
+    assert!(!pushed.behind && !pushed.exhausted);
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+    assert_eq!(
+        source
+            .replica
+            .recorded_frontier(reader.key.public_key(), scope)
+            .await
+            .unwrap(),
+        Some(reader.replica.frontier(scope).await.unwrap())
+    );
+    drop(client);
+    server.await.unwrap();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn row_stream_pull_outlives_one_request_with_verified_progress() {
+    paced_stream(false, false).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn row_stream_upload_outlives_one_request_with_verified_progress() {
+    paced_stream(true, false).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(start_paused = true)]
+async fn row_stream_compaction_between_windows_keeps_the_session() {
+    paced_stream(false, true).await;
+    paced_stream(true, true).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn paced_stream(upload: bool, compact: bool) {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let seals = if compact { 16 } else { 0 };
+    for index in 0..seals {
+        insert(&f, &source, scope, index..index + 1, 1).await;
+        seal_main(&source.replica, &f.publisher, scope.domain).await;
+    }
+    insert(&f, &source, scope, seals..400, 1).await;
+    exchange_tips_before_rows_move(&reader, &source).await;
+    let frames = crate::tests::stored_frames(
+        &source.replica,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    assert!(frames.iter().all(|frame| frame.weight() * 2 > quota));
+    let (caller, responder) = if upload {
+        (&source, &reader)
+    } else {
+        (&reader, &source)
+    };
+    let (mut client, mut server) = network::link::testing::sessions(
+        (
+            &caller.replica,
+            caller.key.clone(),
+            caller.credentials.clone(),
+        ),
+        (
+            &responder.replica,
+            responder.key.clone(),
+            responder.credentials.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut gate = reader.replica.gate_next_receive().await;
+    let paced = async {
+        let mut earlier = None;
+        for index in 1..=frames.len() {
+            let (arrived, release) = gate;
+            arrived.await.unwrap();
+            gate = reader.replica.gate_next_receive().await;
+            if compact && index.is_multiple_of(24) {
+                let keep = seals as usize - index / 24;
+                let report = source.replica.compact(scope.domain, keep).await.unwrap();
+                assert_ne!(report.compacted, earlier, "keep={keep} {report:?}");
+                earlier = report.compacted;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(600)).await;
+            release.send(()).unwrap();
+        }
+    };
+    let exchange = async {
+        let count = if upload {
+            let pushed = client.push(&source.replica, scope, quota).await.unwrap();
+            assert!(!pushed.exhausted);
+            pushed.frames
+        } else {
+            let pulled = client.trade(&reader.replica, scope, quota).await.unwrap();
+            assert!(!pulled.exhausted);
+            assert_eq!(client.sent_counts.ranges, 1 + seals as usize);
+            pulled.frames
+        };
+        assert_eq!(count, frames.len());
+        assert_eq!(
+            client.peer_frontier(&caller.replica, scope).await.unwrap(),
+            source.replica.frontier(scope).await.unwrap()
+        );
+        client.close().await.unwrap();
+    };
+    let ((), served, ()) = tokio::join!(exchange, server.serve_to_end(&responder.replica), paced);
+    served.unwrap();
+    if upload {
+        assert_eq!(server.sent_counts.ranges, 1 + seals as usize);
+    }
+    assert!(started.elapsed() >= std::time::Duration::from_secs(240));
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_export_ignores_checkpoint_maintenance_in_another_scope() {
+    use crate::replica::roles::RangeExport;
+
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scopes = [department(&f, 0), department(&f, 1)];
+    let [scope, other] = scopes;
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &scopes,
+        &scopes,
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &scopes,
+        &scopes,
+    )
+    .await;
+    insert(&f, &source, scope, 0..65, 1).await;
+    insert(&f, &source, other, 65..66, 1).await;
+    compacted_base(&source.replica, &f.publisher, other).await;
+    link_up(&source.replica, &reader.replica, scope.domain).await;
+    let lower = reader.replica.frontier(scope).await.unwrap();
+    let mut export = RangeExport::start(&source.replica, lower).await.unwrap();
+    let mut frames = 0;
+    for _ in 0..3 {
+        {
+            let inner = source
+                .replica
+                .inner
+                .lock(crate::replica::Class::Background)
+                .await;
+            let affected = inner.conn.execute(
+                "UPDATE secure_checkpoints SET signed=signed WHERE scope=(SELECT id FROM secure_scope_state WHERE scope=?)",
+                [encode(&other).unwrap()],
+            ).await.unwrap();
+            assert_eq!(affected, 1);
+        }
+        let page = export
+            .page(
+                &source.replica,
+                reader.key.public_key(),
+                &reader.credentials,
+                QUOTA,
+            )
+            .await
+            .unwrap();
+        frames += page.frames.len();
+    }
+    assert_eq!(frames, 65);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn row_stream_pruned_after_a_window_rechecks_the_committed_prefix() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let scope = department(&f, 0);
+    let source = open_node(
+        &f,
+        &dir.path().join("source.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    let reader = open_node(
+        &f,
+        &dir.path().join("reader.db"),
+        &PrivateKey::new(),
+        &[scope],
+        &[scope],
+    )
+    .await;
+    insert(&f, &source, scope, 0..10, 1).await;
+    compacted_base(&source.replica, &f.publisher, scope).await;
+    source
+        .replica
+        .set_retention_policy(scope, keep_one_copy())
+        .await
+        .unwrap();
+    insert(&f, &source, scope, 10..30, 1).await;
+    let frames =
+        crate::tests::stored_frames(&source.replica, "SELECT header,body FROM secure_operations")
+            .await;
+    let quota = frames.iter().map(EncryptedFrame::weight).max().unwrap();
+    let (mut client, server) = connect(&reader, &source).await;
+    let mut gate = reader.replica.gate_next_receive().await;
+    let prune = async {
+        for index in 1..=24 {
+            let (arrived, release) = gate;
+            arrived.await.unwrap();
+            gate = reader.replica.gate_next_receive().await;
+            if index == 24 {
+                let held = reader.replica.durable_frontier(scope).await.unwrap();
+                source
+                    .replica
+                    .acknowledge_frontier(reader.key.public_key(), &reader.credentials, &held)
+                    .await
+                    .unwrap();
+                assert_eq!(source.replica.prune(scope).await.unwrap().pruned, 10);
+            }
+            release.send(()).unwrap();
+        }
+        drop(gate.1);
+    };
+    let (caught, ()) = tokio::join!(client.catch_up(&reader.replica, scope, quota), prune);
+    let caught = caught.unwrap();
+    assert!(!caught.behind && !caught.exhausted, "{caught:?}");
+    assert_eq!((caught.frames, client.sent_counts.ranges), (30, 2));
+    assert_eq!(
+        all_rows(&reader.replica, scope).await,
+        all_rows(&source.replica, scope).await
+    );
+    drop(client);
+    server.await.unwrap();
 }

@@ -41,7 +41,12 @@ impl PeerRetry {
     pub(super) fn finish_repair(&mut self, generation: u64) {
         if self.work_generation == generation {
             self.pending = RepairWork::Empty;
+            self.differs = false;
         }
+    }
+
+    pub(super) fn holds_known_difference(&self) -> bool {
+        self.differs && self.pending.pending()
     }
 
     pub(super) fn repair_all(&mut self) {
@@ -83,6 +88,21 @@ mod tests {
         assert!(matches!(state.pending, RepairWork::All));
         state.finish_repair(state.work_generation);
         assert!(!state.pending.pending());
+    }
+    #[test]
+    fn a_known_difference_outlives_an_older_completion_and_ends_with_its_own() {
+        let mut state = PeerRetry::default();
+        state.repair_all();
+        assert!(!state.holds_known_difference());
+        let started = state.work_generation;
+        state.repair_scopes(&[scope(1)]);
+        state.differs = true;
+        state.finish_repair(started);
+        assert!(state.holds_known_difference());
+        state.finish_repair(state.work_generation);
+        assert!(!state.holds_known_difference());
+        state.repair_all();
+        assert!(!state.holds_known_difference());
     }
     #[test]
     fn repair_hints_do_not_invalidate_the_retry_reset_generation() {

@@ -1,10 +1,61 @@
 use super::*;
+use crate::replica::checkpoint::DownloadStart;
 use crate::replica::roles::MAX_FRONTIER_SCOPES;
 use rocky_core::Scope;
 use rows::{CatchUp, ScopeSync};
 
+#[derive(Default)]
+pub(super) struct PageOrigins {
+    sent: KnownOrigins<()>,
+    received: KnownOrigins<std::sync::Arc<SignedCheckpoint>>,
+    #[cfg(test)]
+    after_origin: AfterOrigin,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+enum AfterOrigin {
+    #[default]
+    SendItsPage,
+    Stop,
+    TimeOut,
+}
+
+struct KnownOrigins<T> {
+    oldest_first: std::collections::VecDeque<(Commitment, usize, T)>,
+    bytes: usize,
+}
+impl<T> Default for KnownOrigins<T> {
+    fn default() -> Self {
+        Self {
+            oldest_first: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+impl<T> KnownOrigins<T> {
+    fn get(&self, origin: Commitment) -> Option<&T> {
+        self.oldest_first
+            .iter()
+            .find(|(known, _, _)| *known == origin)
+            .map(|(_, _, held)| held)
+    }
+    fn remember_as_the_other_side_does(&mut self, origin: Commitment, bytes: usize, held: T) {
+        self.oldest_first.push_back((origin, bytes, held));
+        self.bytes += bytes;
+        while self.bytes > KNOWN_ORIGIN_BYTES && self.oldest_first.len() > 1 {
+            if let Some((_, bytes, _)) = self.oldest_first.pop_front() {
+                self.bytes -= bytes;
+            }
+        }
+    }
+}
+
+const KNOWN_ORIGIN_BYTES: usize = 2 * MAX_SECURE_FRAME;
 const PAGES_PER_STAGING_TRANSACTION: usize = 16;
-pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - 8192;
+const FRAME_OVERHEAD: usize = MAX_SECURE_FRAME - SECURE_MESSAGE_BYTES;
+const WINDOW_OVERHEAD: usize = 2 * FRAME_OVERHEAD;
+pub(super) const CHECKPOINT_PAGE: usize = MAX_SECURE_FRAME - WINDOW_OVERHEAD;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum CheckpointOfferReply {
@@ -20,6 +71,7 @@ pub(super) enum CheckpointMessage {
     },
     PrunedLogs {
         page: PrunedPage,
+        gaps: Vec<rocky_credentials::AuthorMark>,
     },
     CheckpointOffers {
         scopes: Vec<ResourceScope>,
@@ -43,127 +95,165 @@ pub(super) enum CheckpointMessage {
         after: Option<Commitment>,
         quota: usize,
         window: u8,
+        budget: usize,
     },
+    CheckpointOrigin {
+        signed: Box<SignedCheckpoint>,
+    },
+    CheckpointPaused,
     CheckpointRows {
         page: Box<CheckpointPage>,
         last: bool,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SealPull {
-    Held,
-    Unavailable,
+#[derive(Debug, Default)]
+pub struct SealImports {
+    pub exhausted: bool,
+    pub failed: Vec<(ResourceScope, Error)>,
+}
+impl SealImports {
+    fn failed_for(&self, scope: ResourceScope) -> bool {
+        self.failed.iter().any(|(failed, _)| *failed == scope)
+    }
+    fn all(self) -> Result<bool, Error> {
+        match self.failed.into_iter().next() {
+            Some((_, error)) if !self.exhausted => Err(error),
+            _ => Ok(!self.exhausted),
+        }
+    }
+}
+
+enum Download {
+    Exact,
+    Import { surface: bool },
+}
+
+enum Replacement {
+    Installed,
+    Skipped,
     Exhausted,
 }
 
 impl NativeSession {
-    async fn pull_seal_scopes<A: RowApplication>(
+    async fn defers_offer<A: RowApplication>(
+        &self,
+        replica: &EncryptedReplica<A>,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        replica
+            .defer_competing_checkpoint(signed, self.signing)
+            .await
+    }
+    async fn pull_seal_scope<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        (domain, seal): (Scope, Commitment),
-        selected: &[ResourceScope],
-    ) -> Result<SealPull, Error> {
-        let scopes: Vec<_> = replica
-            .seal_pull_scopes(domain, seal)
-            .await?
-            .into_iter()
-            .filter(|scope| selected.is_empty() || selected.contains(scope))
-            .collect();
-        let mut missing = false;
-        for scope in scopes {
-            match replica
-                .authorize_held_reader(self.peer, &self.credentials, scope)
-                .await
-            {
-                Ok(()) => {}
-                Err(Error::Rejected(_)) => {
-                    missing = true;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            if !self.try_scoped_holding(replica, &[scope], true).await? {
-                missing = true;
-                continue;
-            }
-            self.send(CheckpointMessage::SealOffer { scope, seal })
-                .await?;
-            let Some(signed) = self.offered(scope).await? else {
-                missing = true;
-                continue;
-            };
-            if signed.statement.seal != Some(seal) {
-                return Err(denied("the peer offers another seal's checkpoint"));
-            }
-            let checkpoint = signed.id()?;
-            let staged = replica.rebootstrap_progress(scope).await?;
-            let span = import_span(scope, checkpoint, staged.as_ref());
-            let pulled = tracing::Instrument::instrument(
-                async {
-                    let progress = match staged {
-                        Some((staged, cursor, complete)) if staged == checkpoint => {
-                            (cursor, complete)
-                        }
-                        _ => {
-                            replica.begin_seal_pull(*signed).await?;
-                            replaced(&span, checkpoint, staged.as_ref());
-                            staged_progress(replica, scope).await?
-                        }
-                    };
-                    if !self
-                        .fetch_pages(replica, scope, checkpoint, progress, CHECKPOINT_PAGE)
-                        .await?
-                    {
-                        return Ok(false);
-                    }
-                    replica.finish_seal_pull(scope).await?;
-                    Ok(true)
-                },
-                span.clone(),
-            )
-            .await;
-            finish_import_span(&span, &pulled, |finished| *finished);
-            if !pulled? {
-                return Ok(SealPull::Exhausted);
-            }
+        scope: ResourceScope,
+        seal: Commitment,
+    ) -> Result<Replacement, Error> {
+        match replica
+            .authorize_held_reader(self.peer, &self.credentials, scope)
+            .await
+        {
+            Ok(()) => {}
+            Err(Error::Rejected(_)) => return Ok(Replacement::Skipped),
+            Err(error) => return Err(error),
         }
-        Ok(if missing {
-            SealPull::Unavailable
+        if !self.try_scoped_holding(replica, &[scope], true).await? {
+            return Ok(Replacement::Skipped);
+        }
+        let Some(signed) = self.offer_at_seal(scope, seal).await? else {
+            return Ok(Replacement::Skipped);
+        };
+        if signed.signer() == replica.node_key() {
+            return Ok(Replacement::Skipped);
+        }
+        if self.defers_offer(replica, &signed).await? {
+            return Ok(Replacement::Skipped);
+        }
+        let checkpoint = signed.id()?;
+        let staged = replica.rebootstrap_progress(scope).await?;
+        let span = import_span(scope, checkpoint, staged.as_ref());
+        let pulled = tracing::Instrument::instrument(
+            async {
+                if !self
+                    .fetch_pages(
+                        replica,
+                        *signed,
+                        staged,
+                        Download::Exact,
+                        CHECKPOINT_PAGE,
+                        &span,
+                    )
+                    .await?
+                {
+                    return Ok(false);
+                }
+                replica.finish_seal_pull(scope).await?;
+                Ok(true)
+            },
+            span.clone(),
+        )
+        .await;
+        finish_import_span(&span, &pulled, |finished| *finished);
+        Ok(if pulled? {
+            Replacement::Installed
         } else {
-            SealPull::Held
+            Replacement::Exhausted
         })
     }
     pub async fn pull_wanted_seals<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
     ) -> Result<bool, Error> {
-        self.pull_wanted_seals_for_scopes(replica, &[]).await
+        self.pull_wanted_seals_for_scopes(replica, &[]).await?.all()
     }
     pub async fn pull_wanted_seals_for_scopes<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
-    ) -> Result<bool, Error> {
-        let wanted = replica.wanted_seals_of_every_domain().await?;
-        for (domain, seal) in &wanted {
-            if self
-                .pull_seal_scopes(replica, (*domain, *seal), scopes)
-                .await?
-                == SealPull::Exhausted
-            {
-                return Ok(false);
+    ) -> Result<SealImports, Error> {
+        let mut imports = SealImports::default();
+        let wanted = replica.scheduled_seals().await?;
+        let mut supplied = std::collections::BTreeSet::new();
+        for (domain, seal, explicit) in &wanted {
+            if *explicit && supplied.contains(domain) {
+                continue;
+            }
+            for (scope, wait_for_progress) in replica.scheduled_pull_scopes(*domain, *seal).await? {
+                if wait_for_progress && !supplied.contains(domain) {
+                    continue;
+                }
+                if !(scopes.is_empty() || scopes.contains(&scope)) || imports.failed_for(scope) {
+                    continue;
+                }
+                match self.pull_seal_scope(replica, scope, *seal).await {
+                    Ok(Replacement::Installed) => {
+                        if *explicit {
+                            supplied.insert(*domain);
+                        }
+                    }
+                    Ok(Replacement::Skipped) => {}
+                    Ok(Replacement::Exhausted) => {
+                        imports.exhausted = true;
+                        return Ok(imports);
+                    }
+                    Err(error) if fails_only_its_table(&error) => {
+                        imports.failed.push((scope, error));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         let domains: std::collections::BTreeSet<Scope> = wanted
             .into_iter()
-            .map(|(domain, _)| domain)
+            .map(|(domain, _, _)| domain)
             .chain(replica.followed_bookmark().await.map(|(domain, _)| domain))
             .collect();
         for domain in domains {
             replica.finish_seal_rebootstrap(domain).await?;
         }
-        Ok(true)
+        Ok(imports)
     }
     pub async fn rebootstrap<A: RowApplication>(
         &mut self,
@@ -194,15 +284,16 @@ impl NativeSession {
         &mut self,
         replica: &EncryptedReplica<A>,
     ) -> Result<bool, Error> {
-        self.rebootstrap_scopes_at_seals(replica, &[]).await
+        self.rebootstrap_scopes_at_seals(replica, &[]).await?.all()
     }
     pub async fn rebootstrap_scopes_at_seals<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
-    ) -> Result<bool, Error> {
+    ) -> Result<SealImports, Error> {
+        let mut imports = SealImports::default();
         let Some((domain, _)) = replica.followed_bookmark().await else {
-            return Ok(true);
+            return Ok(imports);
         };
         let wanted = |needs: Vec<SealRebootstrap>| -> Vec<SealRebootstrap> {
             needs
@@ -238,7 +329,7 @@ impl NativeSession {
                 .rebootstrap
                 .is_none()
         {
-            return Ok(true);
+            return Ok(imports);
         }
         let shared = replica
             .peer_holds(
@@ -253,22 +344,24 @@ impl NativeSession {
             .into_iter()
             .flat_map(|node| node.items)
             .collect();
-        let mut first_failure = None;
         for need in needs {
-            let empty_only = empty_bases.contains(&need.scope);
+            let scope = need.scope;
+            let empty_only = empty_bases.contains(&scope);
             match self
                 .rebootstrap_need(replica, &shared, need, empty_only)
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => return Ok(false),
-                Err(error) => {
-                    first_failure.get_or_insert(error);
+                Ok(false) => {
+                    imports.exhausted = true;
+                    return Ok(imports);
                 }
+                Err(error) if fails_only_its_table(&error) => imports.failed.push((scope, error)),
+                Err(error) => return Err(error),
             }
         }
         replica.finish_seal_rebootstrap(domain).await?;
-        first_failure.map_or(Ok(true), Err)
+        Ok(imports)
     }
     async fn rebootstrap_need<A: RowApplication>(
         &mut self,
@@ -288,6 +381,9 @@ impl NativeSession {
             && need.listed.contains(&signed.id()?)
             && replica.quarantine_replacement_allowed(&signed).await?
         {
+            if self.defers_offer(replica, &signed).await? {
+                return Ok(true);
+            }
             return Ok(self
                 .import_within(replica, signed, CHECKPOINT_PAGE, false)
                 .await?
@@ -296,29 +392,43 @@ impl NativeSession {
         if empty_only {
             return Ok(true);
         }
+        if shared && let Some(seal) = need.alignment {
+            let at_seal = self.offer_at_seal(scope, seal).await?;
+            return self.import_repair(replica, scope, at_seal).await;
+        }
         match need.replay {
-            FrameReplay::Local => replica.replay_at_seals(scope, false).await?,
-            FrameReplay::Peers if shared && self.retains_history(replica, scope).await? => {
-                replica.replay_at_seals(scope, true).await?
-            }
+            FrameReplay::Local => replica.replay_at_tip(scope, None).await?,
             FrameReplay::Peers if shared => {
-                return self.import_unlisted(replica, scope).await;
+                if replica.imports_directly(scope).await {
+                    return Ok(true);
+                }
+                let tip = replica.followed_tip().await;
+                if !self.can_replay_from_peer(replica, scope).await? {
+                    return self.import_repair(replica, scope, None).await;
+                }
+                replica.replay_at_tip(scope, Some(tip)).await?
             }
             FrameReplay::Peers | FrameReplay::Never => {}
         }
         Ok(true)
     }
-    async fn import_unlisted<A: RowApplication>(
+    async fn import_repair<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
+        at_seal: Option<Box<SignedCheckpoint>>,
     ) -> Result<bool, Error> {
-        let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
-            return Ok(true);
+        let signed = match at_seal {
+            Some(signed) => signed,
+            None => match self.checkpoint_offer(replica, scope).await? {
+                Some(signed) => signed,
+                None => return Ok(true),
+            },
         };
         let checkpoint = signed.id()?;
         if replica.import_failures(scope, checkpoint).await? >= crate::IMPORT_ATTEMPTS
             || replica.unlisted_repair(&signed).await? != crate::replica::UnlistedRepair::Allowed
+            || self.defers_offer(replica, &signed).await?
         {
             return Ok(true);
         }
@@ -352,21 +462,94 @@ impl NativeSession {
         let Some(signed) = self.checkpoint_offer(replica, scope).await? else {
             return Ok(true);
         };
+        let replacement = self.replace_with_offered(replica, signed, &listed).await?;
+        Ok(!matches!(replacement, Replacement::Exhausted))
+    }
+    pub async fn replace_outdated_bases<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+    ) -> Result<SealImports, Error> {
+        let mut imports = SealImports::default();
+        let answers = self.ask_for_placements(replica, &[]).await?;
+        let Some((domain, _)) = replica.followed_bookmark().await else {
+            return Ok(imports);
+        };
+        if answers.is_empty() {
+            return Ok(imports);
+        }
+        let mut outdated = replica.tables_short_of_the_next_seal(domain).await?;
+        outdated.retain(|table| {
+            answers
+                .iter()
+                .any(|answer| answer.proves_absent(table.author, table.first_missing))
+        });
+        let scopes: Vec<_> = outdated.iter().map(|table| table.scope).collect();
+        let shared = replica
+            .peer_holds(self.peer, &self.credentials, &scopes)
+            .await?;
+        let proven = self.proven_scopes(replica, shared, false).await?;
+        outdated.retain(|table| proven.contains(&table.scope));
+        if outdated.is_empty() {
+            return Ok(imports);
+        }
+        let outdated: Vec<_> = replica
+            .dependency_graph(outdated, |table| table.scope)
+            .await?
+            .into_iter()
+            .flat_map(|node| node.items)
+            .collect();
+        let scopes: Vec<_> = outdated.iter().map(|table| table.scope).collect();
+        let offers = self.checkpoint_offers_in_batches(replica, &scopes).await?;
+        let mut installed = Vec::new();
+        for (table, offer) in outdated.iter().zip(offers) {
+            let Ok(Some(signed)) = offer else {
+                continue;
+            };
+            let seal = signed.statement.seal;
+            match self
+                .replace_with_offered(replica, signed, &table.listed)
+                .await
+            {
+                Ok(Replacement::Installed) => installed.extend(seal),
+                Ok(Replacement::Skipped) => {}
+                Ok(Replacement::Exhausted) => {
+                    imports.exhausted = true;
+                    return Ok(imports);
+                }
+                Err(error) if fails_only_its_table(&error) => {
+                    imports.failed.push((table.scope, error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !installed.is_empty() && imports.failed.is_empty() {
+            self.ask_for_placements(replica, &installed).await?;
+        }
+        Ok(imports)
+    }
+    async fn replace_with_offered<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        signed: Box<SignedCheckpoint>,
+        listed: &[Commitment],
+    ) -> Result<Replacement, Error> {
         if !listed.contains(&signed.id()?)
             || !replica.quarantine_replacement_allowed(&signed).await?
+            || self.defers_offer(replica, &signed).await?
         {
-            return Ok(true);
+            return Ok(Replacement::Skipped);
         }
         match self
             .import_within(replica, signed, CHECKPOINT_PAGE, false)
             .await
         {
-            Ok(imported) => Ok(imported.is_some()),
-            Err(error) if super::refuses_candidate(&error) => Ok(true),
+            Ok(Some(_)) => Ok(Replacement::Installed),
+            Ok(None) => Ok(Replacement::Exhausted),
+            Err(error) if super::refuses_candidate(&error) => Ok(Replacement::Skipped),
             Err(error) => Err(error),
         }
     }
-    async fn retains_history<A: RowApplication>(
+    async fn can_replay_from_peer<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,
@@ -374,14 +557,22 @@ impl NativeSession {
         self.ensure_holding(replica, &[scope]).await?;
         self.send(CheckpointMessage::Pruned { scope, after: None })
             .await?;
-        let CheckpointMessage::PrunedLogs { page } = self.reply::<CheckpointMessage>().await?
-        else {
-            return Err(denied("unexpected pruned_prefix response"));
+        let (page, gaps) = match self.reply::<CheckpointMessage>().await {
+            Ok(CheckpointMessage::PrunedLogs { page, gaps }) => (page, gaps),
+            Ok(_) => return Err(denied("unexpected pruned_prefix response")),
+            Err(Error::Application(cause))
+                if cause.downcast_ref::<RequestRefusal>() == Some(&RequestRefusal::Unavailable) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
         if page.scope != scope {
             return Err(denied("pruned_prefix outside subscription"));
         }
-        Ok(page.logs.is_empty())
+        Ok(page.logs.is_empty()
+            && self.follows_same_tip(replica).await
+            && replica.covers_history_gaps(scope, &gaps).await?)
     }
     pub async fn offered_rows<A: RowApplication>(
         &mut self,
@@ -389,9 +580,31 @@ impl NativeSession {
         scopes: &[ResourceScope],
     ) -> Result<Vec<Result<Option<(Commitment, u64)>, Error>>, Error> {
         self.ensure_holding(replica, scopes).await?;
+        let mut offered = Vec::with_capacity(scopes.len());
+        for signed in self.checkpoint_offers_in_batches(replica, scopes).await? {
+            offered.push(match signed {
+                Ok(Some(signed))
+                    if signed.statement.seal.is_some()
+                        || !replica.owns_checkpoint_signer(&signed).await =>
+                {
+                    signed
+                        .id()
+                        .map(|id| Some((id, signed.statement.rows.count)))
+                }
+                Ok(_) => Ok(None),
+                Err(error) => Err(error),
+            });
+        }
+        Ok(offered)
+    }
+    async fn checkpoint_offers_in_batches<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scopes: &[ResourceScope],
+    ) -> Result<Vec<Result<Option<Box<SignedCheckpoint>>, Error>>, Error> {
         let mut remaining = scopes;
         let mut batch_size = MAX_FRONTIER_SCOPES;
-        let mut offered = Vec::with_capacity(scopes.len());
+        let mut offers = Vec::with_capacity(scopes.len());
         while !remaining.is_empty() {
             let count = batch_size.min(remaining.len());
             let (batch, rest) = remaining.split_at(count);
@@ -409,24 +622,15 @@ impl NativeSession {
                 }
                 Err(error) => return Err(error),
             };
-            for signed in replies {
-                offered.push(match signed {
+            for reply in replies {
+                offers.push(match reply {
                     Ok(Some(signed)) if !replica.takes_offer(&signed).await? => Ok(None),
-                    Ok(Some(signed))
-                        if signed.statement.seal.is_some()
-                            || !replica.owns_checkpoint_signer(&signed).await =>
-                    {
-                        signed
-                            .id()
-                            .map(|id| Some((id, signed.statement.rows.count)))
-                    }
-                    Ok(_) => Ok(None),
-                    Err(error) => Err(error),
+                    reply => reply,
                 });
             }
             remaining = rest;
         }
-        Ok(offered)
+        Ok(offers)
     }
     async fn checkpoint_offer<A: RowApplication>(
         &mut self,
@@ -475,10 +679,13 @@ impl NativeSession {
             })
             .collect()
     }
-    async fn offered(
+    async fn offer_at_seal(
         &mut self,
         scope: ResourceScope,
+        seal: Commitment,
     ) -> Result<Option<Box<SignedCheckpoint>>, Error> {
+        self.send(CheckpointMessage::SealOffer { scope, seal })
+            .await?;
         let CheckpointMessage::Checkpoint { signed } = self.reply::<CheckpointMessage>().await?
         else {
             return Err(denied("unexpected checkpoint offer response"));
@@ -488,6 +695,12 @@ impl NativeSession {
             .is_some_and(|signed| signed.statement.scope != scope)
         {
             return Err(denied("checkpoint outside subscription"));
+        }
+        if signed
+            .as_ref()
+            .is_some_and(|signed| signed.statement.seal != Some(seal))
+        {
+            return Err(denied("the peer offers another seal's checkpoint"));
         }
         Ok(signed)
     }
@@ -504,21 +717,20 @@ impl NativeSession {
         let span = import_span(scope, checkpoint, staged.as_ref());
         let imported = tracing::Instrument::instrument(
             async {
-                let progress = match staged {
-                    Some((staged, cursor, complete)) if staged == checkpoint => (cursor, complete),
-                    _ => {
-                        replica.begin_import(*signed, surface).await?;
-                        replaced(&span, checkpoint, staged.as_ref());
-                        staged_progress(replica, scope).await?
-                    }
-                };
                 if !self
-                    .fetch_pages(replica, scope, checkpoint, progress, quota)
+                    .fetch_pages(
+                        replica,
+                        *signed,
+                        staged,
+                        Download::Import { surface },
+                        quota,
+                        &span,
+                    )
                     .await?
                 {
                     return Ok(None);
                 }
-                Ok(Some(replica.finish_rebootstrap(scope).await?))
+                Ok(Some(replica.finish_import(scope, surface).await?))
             },
             span.clone(),
         )
@@ -529,22 +741,90 @@ impl NativeSession {
     async fn fetch_pages<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
-        scope: ResourceScope,
-        checkpoint: Commitment,
-        progress: (Option<Commitment>, bool),
+        signed: SignedCheckpoint,
+        staged: Option<(Commitment, Option<Commitment>, bool)>,
+        target: Download,
         quota: usize,
+        span: &tracing::Span,
     ) -> Result<bool, Error> {
         if !(4096..=CHECKPOINT_PAGE).contains(&quota) {
             return Err(denied("native page quota"));
         }
+        let scope = signed.statement.scope;
+        let checkpoint = signed.id()?;
+        let progress = match staged {
+            Some((known, cursor, complete)) if known == checkpoint => (cursor, complete),
+            _ => {
+                let first = if matches!(staged, Some((_, Some(_), _)))
+                    && replica.displaces_download(&signed).await?
+                {
+                    if self.checkpoint_window(quota) == 0 {
+                        return Ok(false);
+                    }
+                    self.request_checkpoint_pages(scope, checkpoint, None, quota, 1)
+                        .await?;
+                    let mut left = 1;
+                    let Some(page) = self.next_checkpoint_page(&mut left).await? else {
+                        return Ok(false);
+                    };
+                    replica.verify_replacement_page(&signed, &page).await?;
+                    Some(*page)
+                } else {
+                    None
+                };
+                match target {
+                    Download::Exact => {
+                        replica
+                            .prepare_seal_pull(signed, DownloadStart::Resume)
+                            .await?
+                    }
+                    Download::Import { surface } => {
+                        replica
+                            .begin_import(signed, surface, DownloadStart::Resume)
+                            .await?
+                    }
+                }
+                let progress = staged_progress(replica, scope).await?;
+                if progress.0.is_none() {
+                    replaced(span, checkpoint, staged.as_ref());
+                }
+                if let Some(first) = first
+                    && progress == (None, false)
+                {
+                    let next = first.next;
+                    self.stage_received_pages(replica, vec![first]).await?;
+                    (next, next.is_none())
+                } else {
+                    progress
+                }
+            }
+        };
         let mut received = Vec::new();
         let pulled = self
             .pull_pages(replica, (scope, checkpoint), progress, quota, &mut received)
             .await;
-        let staged = replica.stage_checkpoint_pages(received).await;
+        let staged = self.stage_received_pages(replica, received).await;
         let pulled = pulled?;
         staged?;
         Ok(pulled)
+    }
+    async fn request_checkpoint_pages(
+        &mut self,
+        scope: ResourceScope,
+        checkpoint: Commitment,
+        after: Option<Commitment>,
+        quota: usize,
+        window: u8,
+    ) -> Result<(), Error> {
+        self.send(CheckpointMessage::CheckpointPull {
+            scope,
+            checkpoint,
+            after,
+            quota,
+            window,
+            budget: self.remaining.saturating_sub(WINDOW_OVERHEAD),
+        })
+        .await
     }
     async fn pull_pages<A: RowApplication>(
         &mut self,
@@ -561,58 +841,125 @@ impl NativeSession {
                 if window == 0 {
                     return Ok(false);
                 }
-                self.send(CheckpointMessage::CheckpointPull {
-                    scope,
-                    checkpoint,
-                    after,
-                    quota,
-                    window,
-                })
-                .await?;
+                self.request_checkpoint_pages(scope, checkpoint, after, quota, window)
+                    .await?;
                 left = window;
             }
-            let CheckpointMessage::CheckpointRows { page, last } =
-                self.reply::<CheckpointMessage>().await?
-            else {
-                return Err(denied("unexpected checkpoint response"));
+            let Some(page) = self.next_checkpoint_page(&mut left).await? else {
+                return Ok(false);
             };
             if page.scope != scope || page.checkpoint != checkpoint || page.after != after {
+                self.skip_requested_pages(left).await?;
                 return Err(denied("checkpoint page outside request"));
             }
-            left -= 1;
-            if !last && (left == 0 || page.next.is_none()) {
+            if left > 0 && page.next.is_none() {
+                self.skip_requested_pages(left).await?;
                 return Err(denied("checkpoint window outside request"));
             }
             (after, complete) = (page.next, page.next.is_none());
-            if last {
-                left = 0;
-            }
             received.push(*page);
             let next_window = self.checkpoint_window(quota);
-            if last && !complete && next_window > 0 {
-                self.send(CheckpointMessage::CheckpointPull {
-                    scope,
-                    checkpoint,
-                    after,
-                    quota,
-                    window: next_window,
-                })
-                .await?;
+            if left == 0 && !complete && next_window > 0 {
+                self.request_checkpoint_pages(scope, checkpoint, after, quota, next_window)
+                    .await?;
                 left = next_window;
             }
-            if complete || received.len() >= PAGES_PER_STAGING_TRANSACTION {
-                replica
-                    .stage_checkpoint_pages(std::mem::take(received))
-                    .await?;
+            if (complete || received.len() >= PAGES_PER_STAGING_TRANSACTION)
+                && let Err(error) = self
+                    .stage_received_pages(replica, std::mem::take(received))
+                    .await
+            {
+                self.skip_requested_pages(left).await.inspect_err(|_| {
+                    tracing::debug!(reason = %error, "staging failed before the checkpoint window was interrupted");
+                })?;
+                return Err(error);
             }
         }
         Ok(true)
+    }
+    async fn stage_received_pages<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        pages: Vec<CheckpointPage>,
+    ) -> Result<(), Error> {
+        let Some(first) = pages.first() else {
+            return Ok(());
+        };
+        let (scope, checkpoint) = (first.scope, first.checkpoint);
+        replica.stage_checkpoint_pages(pages).await?;
+        replica
+            .remember_import_source(scope, checkpoint, self.peer)
+            .await;
+        Ok(())
+    }
+    async fn next_checkpoint_page(
+        &mut self,
+        left: &mut u8,
+    ) -> Result<Option<Box<CheckpointPage>>, Error> {
+        let _page = self.transfer.start();
+        let mut message = self.answered().await?;
+        let source = match message {
+            Message::Checkpoints(CheckpointMessage::CheckpointPaused) => {
+                *left = 0;
+                return Ok(None);
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOrigin { signed }) => {
+                self.transfer.advance();
+                message = self.answered().await?;
+                Some(signed)
+            }
+            _ => None,
+        };
+        let Message::Checkpoints(CheckpointMessage::CheckpointRows { mut page, last }) = message
+        else {
+            return Err(denied("link interrupted the checkpoint window"));
+        };
+        if let Some(source) = source {
+            if page.origin == page.checkpoint
+                || source.id()? != page.origin
+                || self.page_origins.received.get(page.origin).is_some()
+            {
+                return Err(denied("unexpected checkpoint origin"));
+            }
+            let bytes = source.to_bytes()?.len();
+            self.page_origins.received.remember_as_the_other_side_does(
+                page.origin,
+                bytes,
+                source.into(),
+            );
+        }
+        page.source = match page.origin == page.checkpoint {
+            true => None,
+            false => Some(
+                self.page_origins
+                    .received
+                    .get(page.origin)
+                    .ok_or_else(|| denied("checkpoint origin missing before page"))?
+                    .clone(),
+            ),
+        };
+        *left = match (last, *left) {
+            (true, _) => 0,
+            (false, remaining) if remaining > 1 => remaining - 1,
+            _ => return Err(denied("link exceeded the checkpoint window")),
+        };
+        Ok(Some(page))
+    }
+    async fn skip_requested_pages(&mut self, mut left: u8) -> Result<(), Error> {
+        while left > 0 {
+            match self.next_checkpoint_page(&mut left).await {
+                Ok(_) => {}
+                Err(Error::Application(cause)) if cause.is::<RequestRefusal>() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
     fn checkpoint_window(&self, quota: usize) -> u8 {
         if self.budget_low(quota) {
             return 0;
         }
-        ((self.remaining.saturating_sub(64 * 1024) / (quota + 8192)).min(4)) as u8
+        ((self.remaining.saturating_sub(64 * 1024) / (quota + WINDOW_OVERHEAD)).min(4)) as u8
     }
     #[cfg(test)]
     pub(crate) async fn serve_counting_pages<A: RowApplication>(
@@ -630,6 +977,26 @@ impl NativeSession {
             }
         }
         pages
+    }
+    #[cfg(test)]
+    pub(crate) async fn serve_until_origin<A: RowApplication>(
+        mut self,
+        replica: &EncryptedReplica<A>,
+    ) {
+        self.page_origins.after_origin = AfterOrigin::Stop;
+        while self.sent_counts.checkpoint_origins == 0 {
+            self.serve_once(replica).await.unwrap();
+        }
+        assert_eq!(self.sent_counts.checkpoint_pages, 0);
+        self.close().await.unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) async fn serve_timing_out_after_the_first_origin<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+    ) {
+        self.page_origins.after_origin = AfterOrigin::TimeOut;
+        self.serve(replica).await.unwrap();
     }
     #[cfg(test)]
     pub(crate) async fn serve_pulls<A: RowApplication>(
@@ -729,7 +1096,7 @@ impl NativeSession {
         scope: ResourceScope,
         quota: usize,
     ) -> Result<ScopeSync, Error> {
-        let held_exhausted = if replica.tip_statements(None, 1).await?.is_empty() {
+        let held_exhausted = if !replica.has_listed_statements().await? {
             false
         } else {
             self.sync_held_changes(replica, &[scope], quota).await?
@@ -768,10 +1135,11 @@ impl NativeSession {
         }
         match message {
             CheckpointMessage::Pruned { scope, after } => {
-                let page = replica
-                    .pruned_page(self.peer, &self.credentials, scope, after)
+                let (page, gaps) = replica
+                    .history_page(self.peer, &self.credentials, scope, after)
                     .await?;
-                self.send(CheckpointMessage::PrunedLogs { page }).await
+                self.send(CheckpointMessage::PrunedLogs { page, gaps })
+                    .await
             }
             CheckpointMessage::CheckpointOffers { scopes } => {
                 if scopes.is_empty() || scopes.len() > MAX_FRONTIER_SCOPES {
@@ -803,7 +1171,7 @@ impl NativeSession {
             }
             CheckpointMessage::SealOffer { scope, seal } => {
                 let signed = replica
-                    .seal_checkpoint_offer(self.peer, &self.credentials, scope, seal)
+                    .requested_seal_checkpoint(self.peer, &self.credentials, scope, seal)
                     .await?;
                 self.send(CheckpointMessage::Checkpoint {
                     signed: signed.map(Box::new),
@@ -816,12 +1184,15 @@ impl NativeSession {
                 mut after,
                 quota,
                 window,
+                budget,
             } => {
                 if quota > CHECKPOINT_PAGE || !(1..=4).contains(&window) {
                     return Err(denied("native page quota"));
                 }
+                let start = self.remaining;
+                let credit = budget.min(start);
                 for index in 0..window {
-                    let page = replica
+                    let mut page = replica
                         .checkpoint_page(
                             self.peer,
                             &self.credentials,
@@ -839,13 +1210,50 @@ impl NativeSession {
                                 "checkpoint page refused"
                             );
                         })?;
+                    let source = page
+                        .source
+                        .take()
+                        .filter(|_| self.page_origins.sent.get(page.origin).is_none());
+                    let source_bytes = match source.as_deref() {
+                        Some(source) => Some(source.to_bytes()?.len()),
+                        None => None,
+                    };
+                    let proof_bytes = source_bytes.map_or(0, |bytes| bytes + FRAME_OVERHEAD);
+                    let left = credit.saturating_sub(start - self.remaining);
+                    if left < quota + proof_bytes + FRAME_OVERHEAD {
+                        self.send(CheckpointMessage::CheckpointPaused).await?;
+                        break;
+                    }
+                    if let Some(source) = source {
+                        self.send(CheckpointMessage::CheckpointOrigin {
+                            signed: Box::new(std::sync::Arc::unwrap_or_clone(source)),
+                        })
+                        .await?;
+                        #[cfg(test)]
+                        match std::mem::take(&mut self.page_origins.after_origin) {
+                            AfterOrigin::SendItsPage => {}
+                            AfterOrigin::Stop => {
+                                self.flush().await?;
+                                break;
+                            }
+                            AfterOrigin::TimeOut => {
+                                return Err(super::link::timed_out("request lifetime timeout"));
+                            }
+                        }
+                    }
                     after = page.next;
+                    let origin = page.origin;
                     let last = after.is_none() || index + 1 == window || self.budget_low(quota);
                     self.send(CheckpointMessage::CheckpointRows {
                         page: Box::new(page),
                         last,
                     })
                     .await?;
+                    if let Some(bytes) = source_bytes {
+                        self.page_origins
+                            .sent
+                            .remember_as_the_other_side_does(origin, bytes, ());
+                    }
                     if last {
                         break;
                     }
@@ -903,8 +1311,24 @@ async fn staged_progress<A: RowApplication>(
         .map_or((None, false), |(_, cursor, complete)| (cursor, complete)))
 }
 
-fn counts_against_checkpoint(error: &Error) -> bool {
+fn fails_only_its_table(error: &Error) -> bool {
+    counts_against_checkpoint(error)
+        && match error {
+            Error::Storage(_)
+            | Error::Durability(_)
+            | Error::Rollback { .. }
+            | Error::RetryExhausted => false,
+            Error::Rejected(reason) => reason != super::BUDGET_EXHAUSTED,
+            _ => true,
+        }
+}
+
+pub fn counts_against_checkpoint(error: &Error) -> bool {
+    if super::refuses_candidate(error) {
+        return false;
+    }
     match error {
+        Error::Application(cause) => !cause.is::<super::link::LinkEnded>(),
         Error::Io(_) | Error::Closed => false,
         Error::Rejected(reason) => !reason.starts_with("link "),
         _ => true,
@@ -914,6 +1338,110 @@ fn counts_against_checkpoint(error: &Error) -> bool {
 #[cfg(test)]
 mod format_tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_checkpoint_fragment_expires_even_with_working_signals() {
+        use link::channels::Packet;
+
+        let channels = link::channels::tests::channels();
+        let mut client = channels.handle.open().await.unwrap();
+        let scope = crate::tests::Fixture::new().public;
+        client
+            .request_checkpoint_pages(scope, [1; 32], None, CHECKPOINT_PAGE, 4)
+            .await
+            .unwrap();
+        let packet = |packet| link::Frame {
+            channel: 2,
+            through: Vec::new(),
+            direction: false,
+            message: link::Message::Channel(packet),
+        };
+        let start = tokio::time::Instant::now();
+        let never_finish = async {
+            loop {
+                tokio::time::sleep(WORKING_INTERVAL).await;
+                let next = if start.elapsed() == REQUEST_LIMIT / 2 {
+                    Packet::Data {
+                        generation: 0,
+                        bytes: vec![1; IO_CHUNK],
+                        last: false,
+                    }
+                } else {
+                    Packet::Working { generation: 0 }
+                };
+                channels.accept(packet(next)).unwrap();
+            }
+        };
+        let mut left = 4;
+        let result = tokio::select! {
+            biased;
+            result = client.next_checkpoint_page(&mut left) => result,
+            () = never_finish => unreachable!(),
+            () = tokio::time::sleep(REQUEST_LIMIT * 2) => panic!("a partial page never expired"),
+        };
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+        let SessionIo::Channel(io) = &client.stream else {
+            panic!("channel")
+        };
+        assert!(io.require_open().is_err());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn both_sides_forget_the_same_origins_and_keep_the_newest_oversized_one() {
+        let (mut sent, mut received) = (KnownOrigins::default(), KnownOrigins::default());
+        let quarter = KNOWN_ORIGIN_BYTES / 4;
+        let sizes = [
+            quarter,
+            quarter,
+            quarter,
+            quarter,
+            1,
+            2 * KNOWN_ORIGIN_BYTES,
+        ];
+        let kept = [
+            vec![0],
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![0, 1, 2, 3],
+            vec![1, 2, 3, 4],
+            vec![5],
+        ];
+        for ((origin, bytes), kept) in (0u8..).zip(sizes).zip(kept) {
+            sent.remember_as_the_other_side_does([origin; 32], bytes, ());
+            received.remember_as_the_other_side_does([origin; 32], bytes, origin);
+            for known in 0..6 {
+                assert_eq!(sent.get([known; 32]).is_some(), kept.contains(&known));
+                assert_eq!(
+                    received.get([known; 32]).copied(),
+                    kept.contains(&known).then_some(known)
+                );
+            }
+        }
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn an_ended_session_or_a_failing_store_ends_the_pass_instead_of_one_table() {
+        use crate::network::link::{self, LinkEnded};
+        for everywhere in [
+            link::ended(LinkEnded::Link),
+            link::timed_out("request lifetime timeout"),
+            Error::Closed,
+            denied(crate::network::BUDGET_EXHAUSTED),
+            Error::Durability("the disk is full".into()),
+            Error::RetryExhausted,
+        ] {
+            assert!(!fails_only_its_table(&everywhere), "{everywhere}");
+        }
+        for one_table in [
+            Error::Application(Box::new(crate::network::CheckpointSourceChanged)),
+            Error::Corrupt("checkpoint rows differ from the signed checkpoint".into()),
+            denied("checkpoint page outside request"),
+        ] {
+            assert!(fails_only_its_table(&one_table), "{one_table}");
+        }
+    }
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn a_parent_checkpoint_offer_with_removed_metadata_is_refused() {
         #[derive(Serialize)]

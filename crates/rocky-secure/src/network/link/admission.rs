@@ -62,6 +62,10 @@ pub struct Comparison {
     agreed: Option<Opening>,
 }
 impl Comparison {
+    pub fn agrees(&self) -> bool {
+        self.agreed.is_some()
+    }
+
     fn of(
         ours: &BTreeMap<ResourceScope, ScopeState>,
         theirs: &BTreeMap<ResourceScope, StateSummary>,
@@ -122,7 +126,7 @@ impl Admitted {
         &self,
         replica: &EncryptedReplica<A>,
     ) -> Result<bool, Error> {
-        if replica.tip_statements(None, 1).await?.is_empty() {
+        if !replica.has_listed_statements().await? {
             return Ok(false);
         }
         if self.held.len() > SIGNAL_SCOPES || !self.session.follows_same_tip(replica).await {
@@ -201,7 +205,23 @@ impl Admitted {
             return Err(denied("link handshake requires a transport"));
         };
         let (read, write) = tokio::io::split(stream);
+        let sent: BTreeMap<_, _> = local_states
+            .iter()
+            .map(|(scope, state)| (*scope, StateSummary::from(state)))
+            .collect();
+        let reports = rocky_core::commitment(
+            "rocky.link-admission-reports.v1",
+            &encode(&(&sent, &states))?,
+        );
+        let publication_view = PublicationView::new(
+            session.peer,
+            session.credentials.clone(),
+            expires,
+            local_states.keys().copied(),
+            reports,
+        )?;
         let link = Link {
+            publication_view: std::sync::Arc::new(publication_view),
             peer: session.peer,
             channels,
             comparison,
@@ -256,6 +276,7 @@ impl Link {
         (local, credentials): (PrivateKey, CredentialChain),
         expected: Option<PeerId>,
         version: u32,
+        byte_budget: usize,
     ) -> Result<Admitted, Error> {
         let side = if expected.is_some() {
             Side::Initiator
@@ -268,7 +289,7 @@ impl Link {
             replica,
             (local, credentials),
             (side, expected),
-            MAX_SECURE_BYTES,
+            byte_budget,
             version,
         )
         .await?;
@@ -385,7 +406,7 @@ impl NativeSession {
     ) -> Result<(GraphState, GraphSnapshot), Error> {
         let graph = self.graph_snapshot(replica).await?;
         let state = GraphState {
-            statements: crate::network::tips::graph_digest(&graph)?,
+            statements: graph.digest,
             followed: replica
                 .allowed_followed_tip(&self.presented, &self.credentials)
                 .await?,
@@ -433,7 +454,7 @@ impl NativeSession {
                     }
                 };
                 replica
-                    .admit_peer(self.peer, &self.credentials, followed)
+                    .admit_followed_tip(self.peer, &self.presented, &self.credentials, followed)
                     .await?;
             }
             _ => self.exchange_tips(replica, initiator).await?,

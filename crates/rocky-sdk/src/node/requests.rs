@@ -205,10 +205,16 @@ impl Node {
             .ok_or_else(|| ServiceError::Closed("database").into())
     }
     pub(super) async fn sync_once(&self) -> Result<crate::SyncReport, Failure> {
+        self.sync_once_for(super::PassKind::Requested).await
+    }
+    pub(super) async fn sync_once_for(
+        &self,
+        kind: super::PassKind,
+    ) -> Result<crate::SyncReport, Failure> {
         let attached = self.network.read().await;
         let transport = attached.as_ref().map(|link| &*link.transport);
         let work = async {
-            let (report, _) = self.sync_optional(transport).await?;
+            let (report, _) = self.sync_optional(transport, kind).await?;
             if report.reconciled() == 0 {
                 return Err(ServiceError::NoPeerReached(Box::new(report)).into());
             }
@@ -224,10 +230,12 @@ impl Node {
         }
     }
     pub(super) async fn set_sync(&self, mode: crate::SyncMode) -> Result<(), Failure> {
+        let _transition = self.sync_transition.lock().await;
         match mode {
             crate::SyncMode::Off => {
-                self.set_automatic_sync(false).await?;
-                self.set_networking_enabled(false).await
+                self.automatic.store(false, Ordering::SeqCst);
+                self.set_networking_enabled(false).await?;
+                self.wait_for_worker().await
             }
             crate::SyncMode::Manual => {
                 self.set_networking_enabled(true).await?;
@@ -261,18 +269,23 @@ impl Node {
         }
         self.control_sync();
         if !enabled {
-            if let Some(service) = self.current() {
-                service
+            let closing = self.current().map(|service| {
+                let links = service
                     .live
                     .close(rocky_secure::network::link::CloseReason::WorkerDisabled);
-            }
-            let mut running = self.worker_running.subscribe();
-            running.wait_for(|running| !running).await?;
-            if let Some(service) = self.current() {
-                service.live.wait_empty().await;
+                (service, links)
+            });
+            self.wait_for_worker().await?;
+            if let Some((service, links)) = closing {
+                service.live.wait_closed(&links).await;
             }
             self.synced(SyncStatus::new(SyncState::Idle));
         }
+        Ok(())
+    }
+    async fn wait_for_worker(&self) -> Result<(), Failure> {
+        let mut running = self.worker_running.subscribe();
+        running.wait_for(|running| !running).await?;
         Ok(())
     }
     pub(super) async fn set_networking_enabled(&self, enabled: bool) -> Result<(), Failure> {
@@ -293,6 +306,7 @@ impl Node {
             service
                 .live
                 .close(rocky_secure::network::link::CloseReason::NetworkingDisabled);
+            service.live.stop_admissions().await;
         }
         self.control_sync();
         if !enabled && let Some(service) = self.current() {

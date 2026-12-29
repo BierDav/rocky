@@ -263,6 +263,7 @@ impl Node {
             tokio::select! {
                 biased;
                 _ = authority.changed() => Exit::Close(CloseReason::Authority),
+                () = channels.readmission_requested() => Exit::Close(CloseReason::Detached),
                 () = &mut health => Exit::Close(CloseReason::Detached),
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => Exit::Close(CloseReason::Detached),
                 reason = close.wait_for(|reason| reason.is_some()) => Exit::Close((*reason?).ok_or("link close reason")?),

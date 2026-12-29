@@ -66,8 +66,9 @@ pub use peer_rpc::{
     EpochRequest, IdentityEnrollment, IdentityEnrollmentRequest, IdentityReply, InstallationAction,
     InstallationRequest, InvitedEnrollmentRequest, MAX_MESSAGE as MAX_PEER_RPC_MESSAGE,
     PeerAdmission, PeerError, PeerReply, PeerReplyFrame, PeerRequest, PeerRequestFrame,
-    PeerResolutionProof, PeerResolutionRequest, PeerTrust, StatementPage, TIP_STATEMENT_PAGE,
-    TipStatementsRequest, UnlinkReply, VERSION as PEER_RPC_VERSION,
+    PeerResolutionProof, PeerResolutionRequest, PeerTrust, StatementPage, TIP_INVENTORY_PAGE,
+    TIP_STATEMENT_PAGE, TipInventoryPage, TipInventoryRequest, TipStatementsRequest, UnlinkReply,
+    VERSION as PEER_RPC_VERSION,
 };
 pub use possession::NodePossession;
 pub use revocation::{

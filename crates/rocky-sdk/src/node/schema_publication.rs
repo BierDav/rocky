@@ -32,7 +32,7 @@ impl Node {
             return Ok(());
         };
         let source = self.replica.followed_tip().await;
-        let graph = self.replica.tip_graph(scope).await?;
+        let graph = self.replica.shared_tip_graph(scope).await?;
         if graph.bookmark(&bookmark)? != Some(source) || graph.seal(source)?.is_some() {
             return Ok(());
         }
@@ -112,6 +112,18 @@ impl Node {
             }
         }
         let publication = rocky_core::commitment("rocky.sdk.migration.v3", &target.0);
+        let stage = SchemaStage {
+            publication,
+            scope,
+            bookmark,
+            source,
+            target,
+            from_version: settings.generation,
+            statements,
+            program: serde_json::to_vec(&self.declared)?,
+            parents: parents.into_iter().collect(),
+        };
+        stage.check_size()?;
         self.change_rights_after(
             Some(publication),
             self.declared.version,
@@ -120,19 +132,7 @@ impl Node {
         )
         .await?;
         self.check_fault(crate::database::fault::Stage::RightsChangeRecorded)?;
-        self.replica
-            .stage_schema(SchemaStage {
-                publication,
-                scope,
-                bookmark,
-                source,
-                target,
-                from_version: settings.generation,
-                statements,
-                program: serde_json::to_vec(&self.declared)?,
-                parents: parents.into_iter().collect(),
-            })
-            .await?;
+        self.replica.stage_schema(stage).await?;
         drop(signer);
         self.replica
             .install_tip_schema(
@@ -191,7 +191,7 @@ impl Node {
             return Ok(());
         }
         let scope = self.domain().scope;
-        let graph = self.replica.tip_graph(scope).await?;
+        let graph = self.replica.shared_tip_graph(scope).await?;
         let followed = self.replica.followed_tip().await;
         let must_first_adopt_bookmark_winner = match self.replica.followed_bookmark().await {
             Some((_, name)) => graph.bookmark(&name)? != Some(followed),
@@ -360,6 +360,8 @@ impl Node {
             )?;
             self.replica.admit_migration_publication(signed).await?;
         }
+        #[cfg(test)]
+        self.check_fault(crate::database::fault::Stage::MigrationEndorsed)?;
         self.replica
             .release_committed_schema(stage.publication)
             .await?;
@@ -370,7 +372,7 @@ impl Node {
     async fn withdraw_stage(&self, stage: &SchemaStage) -> Result<(), Failure> {
         let manifest = self
             .replica
-            .tip_graph(stage.scope)
+            .shared_tip_graph(stage.scope)
             .await?
             .schema(stage.source)?;
         let bytes = self

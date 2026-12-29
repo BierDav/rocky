@@ -193,16 +193,7 @@ impl<A: RowApplication> Inner<A> {
                 if merged == self.config.revocations {
                     Some((added, None))
                 } else {
-                    let authority_changed = !added.is_empty()
-                        || self.config.revocations.certificates().any(|certificate| {
-                            let node = certificate.capability.subject;
-                            merged.ends_node_of(certificate.issuer, node, false)
-                                != self.config.revocations.ends_node_of(
-                                    certificate.issuer,
-                                    node,
-                                    false,
-                                )
-                        });
+                    let authority_changed = !self.config.revocations.same_authority(&merged);
                     let membership_changed = merged
                         .certificates()
                         .ne(self.config.revocations.certificates());

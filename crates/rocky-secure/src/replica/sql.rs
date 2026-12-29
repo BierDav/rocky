@@ -449,7 +449,7 @@ impl<A: RowApplication> SecureSql<A> {
             None => table.scope,
         };
         if !self.session.status.writable.contains(&scope) {
-            let may_become_writable = inner.importing(scope).await?
+            let may_become_writable = inner.import_incomplete(scope).await?
                 || (inner.partitions.contains_key(&scope)
                     && !self.session.status.scopes.contains(&scope));
             if may_become_writable {
@@ -1139,6 +1139,7 @@ impl<A: RowApplication> SecureSql<A> {
             }
             Sealed::Commit(committed) => committed,
         };
+        inner.finish_sync_roots().await?;
         inner.finish_admission_revision().await?;
         let conn = inner.conn.connection();
         #[cfg(feature = "qualification")]
@@ -1524,7 +1525,7 @@ impl<A: RowApplication> SecureSql<A> {
     ) -> Result<(ScopeFrontier, usize), Error> {
         let lease = self.lease.lock().await;
         let held = lease.held.as_ref().ok_or(Error::Closed)?;
-        let frontier = held.inner.tip_frontier(scope).await?;
+        let frontier = held.inner.frontier(scope).await?;
         Ok((frontier, held.inner.frontier_cache_stats().1))
     }
 }

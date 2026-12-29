@@ -53,6 +53,7 @@ pub(crate) const INCOMPLETE_FRAME: &str = "incomplete frame: its credential chai
 #[derive(Clone, Debug)]
 pub(crate) struct Chain {
     digest: Commitment,
+    pub(crate) encoded_bytes: usize,
     credentials: Arc<CredentialChain>,
 }
 impl Chain {
@@ -65,6 +66,7 @@ impl Chain {
     fn of_bytes(bytes: &[u8], credentials: CredentialChain) -> Self {
         Self {
             digest: rocky_core::commitment("rocky.credential-chain.v1", bytes),
+            encoded_bytes: bytes.len(),
             credentials: Arc::new(credentials),
         }
     }
@@ -579,7 +581,14 @@ impl RowPayload {
         definition: &rocky_core::ApplicationManifest,
         scope: ResourceScope,
     ) -> Result<Self, Error> {
-        ordinals::expand(bytes, definition, scope)
+        ordinals::expand(bytes, Some(definition), scope)?
+            .ok_or_else(|| denied("source tip schema is not installed"))
+    }
+    pub(crate) fn decode_without_schema(
+        bytes: &[u8],
+        scope: ResourceScope,
+    ) -> Result<Option<Self>, Error> {
+        ordinals::expand(bytes, None, scope)
     }
     pub(crate) fn check_formats(plaintext: &[u8]) -> Result<(), Error> {
         #[derive(Deserialize)]
@@ -717,6 +726,9 @@ impl RowPayload {
     }
     pub(crate) fn is_record(&self) -> bool {
         self.outcome.is_some() || self.verdicts.is_some()
+    }
+    pub(crate) fn is_rows(&self) -> bool {
+        !self.is_record() && self.intent().is_none()
     }
     pub(crate) fn into_writes(self) -> Vec<RowWrite> {
         self.writes

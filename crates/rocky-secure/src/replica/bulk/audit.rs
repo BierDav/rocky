@@ -47,9 +47,8 @@ impl<A: RowApplication> Inner<A> {
                         let stage: SchemaStage = decode(encoded)?;
                         let graph = self.graph_for(s.scope)?;
                         let opening = graph
-                            .openings()
-                            .iter()
-                            .find(|o| o.id().ok() == Some(s.opening))
+                            .opening(TipId(s.opening))
+                            .map_err(credential)?
                             .ok_or_else(|| denied("migration opening missing"))?;
                         opening
                             .verify_historic(self.config.publisher, graph)

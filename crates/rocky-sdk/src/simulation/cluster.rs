@@ -49,13 +49,47 @@ impl Member {
             admin_stale_after: None,
         }
     }
+    pub(super) fn declares(&mut self, schema: &'static str) {
+        self.schema = schema;
+    }
+    pub(super) fn copy_closed(&self, root: &Path) -> Result<Self, Failure> {
+        use rocky_credentials::KeyProvider;
+        assert!(self.running.is_none());
+        let mut copy = Self::new(root, &self.name, self.schema);
+        std::fs::create_dir(&copy.directory)?;
+        let file = crate::enrollment::REPLICA_FILE;
+        for name in [file.to_owned(), format!("{file}-wal")] {
+            let from = self.directory.join(&name);
+            if from.exists() {
+                std::fs::copy(from, copy.directory.join(name))?;
+            }
+        }
+        for (name, secret) in self.keys.secrets() {
+            copy.keys.store(&name, &secret)?;
+        }
+        copy.identity = self.identity.clone();
+        Ok(copy)
+    }
     pub(super) async fn start(&mut self, hub: &Arc<Hub>, install: Install) -> Result<(), Failure> {
+        self.start_with(Some(Network::Owned(hub.connector(&self.name))), install)
+            .await
+    }
+    pub(super) async fn open_offline(&mut self) -> Result<(), Failure> {
+        self.start_with(None, Install::Installed).await
+    }
+    async fn start_with(
+        &mut self,
+        network: Option<Network>,
+        install: Install,
+    ) -> Result<(), Failure> {
         let secrets: Arc<dyn SecretStore> = self.keys.clone();
         let schema = crate::Schema::parse(self.schema)?;
         let mut configuration = Configuration::new(&self.directory, &schema)?
             .secrets(secrets)
-            .network(Network::Owned(hub.connector(&self.name)))
             .sync(crate::SyncMode::Manual);
+        if let Some(network) = network {
+            configuration = configuration.network(network);
+        }
         if let Some(identity) = &self.identity {
             configuration = configuration.identity(identity.clone());
         }
@@ -89,6 +123,29 @@ impl Member {
         }
         self.start(hub, Install::Invited { code: code.clone() })
             .await
+    }
+    pub(super) async fn link(&mut self, hub: &Arc<Hub>, sibling: &Self) -> Result<(), Failure> {
+        self.identity = sibling.identity.clone();
+        let contact = sibling.contact().await?;
+        let request = Install::Identity {
+            contact: contact.clone(),
+            confirmed: None,
+        };
+        let awaiting = self
+            .start(hub, request)
+            .await
+            .err()
+            .ok_or("linked without an approval")?
+            .downcast::<crate::self_enrollment::AwaitingLink>()?;
+        sibling
+            .database()?
+            .approve_link(crate::DeviceId::new(awaiting.node), &awaiting.code)
+            .await?;
+        let confirmed = Install::Identity {
+            contact,
+            confirmed: Some(Arc::new(*awaiting)),
+        };
+        self.start(hub, confirmed).await
     }
     pub(super) async fn open(&mut self, hub: &Arc<Hub>) -> Result<(), Failure> {
         self.start(hub, Install::Installed).await

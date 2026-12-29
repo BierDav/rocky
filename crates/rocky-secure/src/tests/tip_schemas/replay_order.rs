@@ -1205,7 +1205,7 @@ async fn an_imported_base_does_not_seal_the_outcome_of_an_edit_it_leaves_out() {
     inner
         .conn
         .execute(
-            format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0 FROM secure_replayed WHERE {own_edit}"),
+            format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {own_edit}"),
             (),
         )
         .await
@@ -1610,8 +1610,7 @@ async fn a_revocation_around_a_base_leaves_the_same_rows(
     titles("after a later seal").await;
 }
 
-#[tokio::test]
-async fn a_revocation_learned_around_a_base_leaves_the_same_rows_on_every_device() {
+async fn a_revocation_learned_around_a_base_leaves_the_same_rows(second_seal: SecondSeal) {
     const WHEN: [Learns; 3] = [
         Learns::BetweenTheSeals,
         Learns::AfterTheCoveringSeal,
@@ -1620,17 +1619,26 @@ async fn a_revocation_learned_around_a_base_leaves_the_same_rows_on_every_device
     for sealer in WHEN {
         for importer in WHEN {
             for plain in WHEN {
-                for second_seal in [
-                    SecondSeal::CoversTheWrite,
-                    SecondSeal::AbandonsIt,
-                    SecondSeal::LeavesItOut,
-                ] {
-                    let learns = [sealer, importer, plain];
-                    a_revocation_around_a_base_leaves_the_same_rows(learns, second_seal).await;
-                }
+                let learns = [sealer, importer, plain];
+                a_revocation_around_a_base_leaves_the_same_rows(learns, second_seal).await;
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_revocation_around_a_base_whose_write_the_next_seal_covers_leaves_the_same_rows() {
+    a_revocation_learned_around_a_base_leaves_the_same_rows(SecondSeal::CoversTheWrite).await;
+}
+
+#[tokio::test]
+async fn a_revocation_around_a_base_whose_write_the_next_seal_abandons_leaves_the_same_rows() {
+    a_revocation_learned_around_a_base_leaves_the_same_rows(SecondSeal::AbandonsIt).await;
+}
+
+#[tokio::test]
+async fn a_revocation_around_a_base_whose_write_the_next_seal_leaves_out_leaves_the_same_rows() {
+    a_revocation_learned_around_a_base_leaves_the_same_rows(SecondSeal::LeavesItOut).await;
 }
 
 async fn unsealed_edits<const N: usize>(devices: &Devices<N>, device: usize) -> usize {

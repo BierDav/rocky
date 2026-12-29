@@ -6,7 +6,7 @@ use rocky_credentials::TipGraph;
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_tip_schemas(manifest BLOB PRIMARY KEY,definition BLOB NOT NULL,record BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS secure_schema_switch(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,source BLOB NOT NULL,target BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS secure_pending_schema(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL,manifest BLOB NOT NULL,moved INTEGER NOT NULL CHECK(moved IN (0,1)))",
+    "CREATE TABLE IF NOT EXISTS secure_pending_schema(id INTEGER PRIMARY KEY CHECK(id=1),scope BLOB NOT NULL,bookmark TEXT NOT NULL,tip BLOB NOT NULL,manifest BLOB NOT NULL)",
 ];
 
 static IN_PLACE_SWITCH_CHANGES: std::sync::atomic::AtomicI64 =
@@ -44,8 +44,58 @@ pub async fn installed_tip_schema(
         .await
 }
 
+async fn schema_record(conn: &ScopedConnection, manifest: Commitment) -> Result<Vec<u8>, Error> {
+    let records = collect_rows(
+        conn.query(
+            "SELECT definition,record FROM secure_tip_schemas WHERE manifest=?",
+            [manifest.to_vec()],
+        )
+        .await?,
+    )
+    .await?;
+    let Some([SqlValue::Blob(definition), SqlValue::Blob(record)]) =
+        records.first().map(Vec::as_slice)
+    else {
+        return Err(Error::Corrupt("installed tip schema".into()));
+    };
+    if ApplicationManifest::from_body(definition)
+        .map_err(|error| Error::Corrupt(error.to_string()))?
+        .hash()
+        != manifest
+    {
+        return Err(Error::Corrupt("installed tip commitment".into()));
+    }
+    Ok(record.clone())
+}
+
+pub(super) async fn committed_schema_record(
+    conn: &ScopedConnection,
+    scope: Scope,
+    pending: Commitment,
+) -> Result<Option<Vec<u8>>, Error> {
+    let records = rows(
+        conn,
+        "SELECT scope,manifest FROM secure_followed_tip WHERE id=1",
+    )
+    .await?;
+    let Some(row) = records.first() else {
+        return Ok(None);
+    };
+    let [SqlValue::Blob(domain), SqlValue::Blob(manifest)] = row.as_slice() else {
+        return Err(Error::Corrupt("installed workspace schema".into()));
+    };
+    if decode::<Scope>(domain)? != scope {
+        return Err(denied("installed tip scope mismatch"));
+    }
+    if manifest.as_slice() != pending {
+        return Ok(None);
+    }
+    schema_record(conn, pending).await.map(Some)
+}
+
 pub(super) async fn installed_tip_schema_of(
     conn: &ScopedConnection,
+    opening: &mut tips::OpeningTips,
     scope: Scope,
     publisher: PublicKey,
     from: Option<TipId>,
@@ -80,48 +130,32 @@ pub(super) async fn installed_tip_schema_of(
         return Err(Error::Corrupt("installed tip root".into()));
     };
     let root = checkpoint::row_of(root)?;
-    let mut graph = rocky_credentials::TipGraph::new(scope, root);
-    let mut statements = Vec::new();
-    for row in rows(conn, "SELECT statement FROM secure_tip_statements").await? {
-        let [SqlValue::Blob(bytes)] = row.as_slice() else {
-            return Err(Error::Corrupt("installed tip statement".into()));
-        };
-        let statement: TipStatement = decode(bytes)?;
-        if statement.scope() == scope {
-            statement.append(&mut graph);
-            statements.push(statement);
+    opening.read(conn, MAX_SECURE_FRAME)?;
+    let verified = opening.verify(scope, root, publisher)?;
+    let manifest = verified.graph.schema_any(tip).map_err(credential)?;
+    let record = schema_record(conn, manifest).await?;
+    let continues = match from {
+        None => false,
+        Some(source) if source == tip => true,
+        Some(source) => {
+            let metadata = rows(conn, "SELECT revocations FROM secure_metadata WHERE id=1").await?;
+            let Some([SqlValue::Blob(bytes)]) = metadata.first().map(Vec::as_slice) else {
+                return Err(Error::Corrupt("installed tip revocations".into()));
+            };
+            let removals = RevocationSet::from_bytes(bytes).map_err(credential)?;
+            removals
+                .verify_in(rocky_credentials::DatabaseContext { publisher, scope })
+                .map_err(credential)?;
+            verified
+                .applying(&removals)?
+                .continues(source, tip)
+                .unwrap_or(false)
         }
-    }
-    for statement in statements {
-        statement.verify(publisher, &graph, None)?;
-    }
-    let manifest = graph.schema_any(tip).map_err(credential)?;
-    let records = collect_rows(
-        conn.query(
-            "SELECT definition,record FROM secure_tip_schemas WHERE manifest=?",
-            [manifest.to_vec()],
-        )
-        .await?,
-    )
-    .await?;
-    let Some([SqlValue::Blob(definition), SqlValue::Blob(record)]) =
-        records.first().map(Vec::as_slice)
-    else {
-        return Err(Error::Corrupt("installed tip schema".into()));
     };
-    if ApplicationManifest::from_body(definition)
-        .map_err(|error| Error::Corrupt(error.to_string()))?
-        .hash()
-        != manifest
-    {
-        return Err(Error::Corrupt("installed tip commitment".into()));
-    }
-    let continues =
-        from.is_some_and(|from| from == tip || graph.continues(from, tip).unwrap_or(false));
     Ok(Some(InstalledTipSchema {
         tip,
         manifest,
-        record: record.clone(),
+        record,
         continues,
     }))
 }
@@ -204,8 +238,9 @@ impl<A: RowApplication> Inner<A> {
             .graph_for(e.scope.domain)?
             .schema_any(e.tip)
             .map_err(credential)?;
-        if !self.catalog.contains_key(&source) {
-            return Ok(false);
+        if self.definition_at(&source).is_none() {
+            return Ok(self.frame_reach(frame)? == tips::FrameReach::Held
+                && self.can_hold_without_schema(frame)?);
         }
         if matches!(
             self.frame_reach(frame)?,
@@ -265,26 +300,6 @@ impl<A: RowApplication> Inner<A> {
         ).await?;
         Ok(())
     }
-    pub(super) async fn pending_intent(&self) -> Result<Option<(Scope, String, bool)>, Error> {
-        match rows(
-            &self.conn,
-            "SELECT scope,bookmark,moved FROM secure_pending_schema WHERE id=1",
-        )
-        .await?
-        .first()
-        .map(Vec::as_slice)
-        {
-            Some(
-                [
-                    SqlValue::Blob(scope),
-                    SqlValue::Text(bookmark),
-                    SqlValue::Integer(moved),
-                ],
-            ) => Ok(Some((decode(scope)?, bookmark.clone(), *moved == 1))),
-            None => Ok(None),
-            _ => Err(Error::Corrupt("pending schema switch".into())),
-        }
-    }
     pub(super) fn on_workspace_path(&self, scope: Scope, tip: TipId) -> Result<bool, Error> {
         let graph = self.graph_for(scope)?;
         let mut cursor = self.workspace.tip;
@@ -327,7 +342,9 @@ impl<A: RowApplication> Inner<A> {
             return Ok(fields);
         }
         let graph = self.graph_for(scope)?;
-        let anchor = graph.late_anchor(source).map_err(credential)?;
+        let anchor = graph
+            .late_anchor_before_removals(source)
+            .map_err(credential)?;
         let mut path = Vec::new();
         let mut cursor = target;
         let mut visited = BTreeSet::new();
@@ -374,15 +391,18 @@ impl<A: RowApplication> Inner<A> {
         let Some((scope, name)) = &self.workspace.followed else {
             return Ok(None);
         };
-        let graph = self.graph_for(*scope)?;
+        let graph = self
+            .graphs
+            .get(scope)
+            .ok_or_else(|| denied("unknown tip graph"))?;
         let Some(target) = graph.bookmark(name).map_err(credential)? else {
             return Ok(None);
         };
         let mut path = vec![target];
         let mut cursor = target;
-        let mut visited = BTreeSet::from([target]);
+        let mut members = HashSet::from([target]);
         while let Some((parent, _)) = Self::tip_parent(graph, cursor)? {
-            if !visited.insert(parent) {
+            if !members.insert(parent) {
                 return Err(denied("cyclic tip path"));
             }
             path.push(parent);
@@ -390,8 +410,9 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(Some(Requirements {
             domain: *scope,
-            graph: graph.clone(),
+            graph: Arc::clone(graph),
             path,
+            members,
             retained: BTreeSet::new(),
             required: BTreeSet::new(),
         }))
@@ -424,21 +445,24 @@ impl<A: RowApplication> Inner<A> {
             domain,
             graph,
             path,
+            members,
             mut retained,
             mut required,
         } = requirements;
         let scopes = self.domain_scopes(domain).await?;
-        if !scopes.is_empty() && path.contains(&self.workspace.tip) {
+        if !scopes.is_empty() && members.contains(&self.workspace.tip) {
             retained.insert(self.workspace.tip);
         }
         let mut genesis_base = scopes.is_empty();
-        for (_, id) in scopes {
+        for (scope, id) in scopes {
             if let Some(seal) = self.base_seal(id).await? {
                 retained.insert(graph.seal_by_id(seal).map_err(credential)?.statement.tip);
             } else {
                 genesis_base = true;
             }
-            if let Some(staging) = self.staging(id).await? {
+            if self.waits_for_direct_import(scope)
+                && let Some(staging) = self.staging(id).await?
+            {
                 retained.insert(staging.signed.statement.tip);
             }
         }
@@ -481,6 +505,23 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+struct Installing<'a, A> {
+    inner: &'a mut Inner<A>,
+    source: generation::Definition<A>,
+    projection: Option<Arc<typed::Typed>>,
+    authority: u64,
+    installed: bool,
+}
+
+impl<A> Drop for Installing<'_, A> {
+    fn drop(&mut self) {
+        if !self.installed && self.authority == self.inner.authority {
+            self.source.swap(self.inner);
+            self.inner.workspace.typed = self.projection.take();
+        }
+    }
+}
+
 async fn reinstall_switch_source<A: RowApplication>(
     inner: &mut Inner<A>,
     source: &mut generation::Definition<A>,
@@ -493,8 +534,9 @@ async fn reinstall_switch_source<A: RowApplication>(
 
 struct Requirements {
     domain: rocky_core::Scope,
-    graph: TipGraph,
+    graph: Arc<TipGraph>,
     path: Vec<TipId>,
+    members: HashSet<TipId>,
     retained: BTreeSet<TipId>,
     required: BTreeSet<(TipId, Commitment)>,
 }
@@ -506,10 +548,19 @@ impl Requirements {
     ) -> Result<(), Error> {
         for header in headers {
             match source {
-                HeaderSource::Retained if self.path.contains(&header.tip) => {
-                    self.retained.insert(header.tip);
+                HeaderSource::Retained => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    HistoryCost::count(|c| {
+                        c.schema_headers += 1;
+                        c.path_probes += 1;
+                    });
+                    if self.members.contains(&header.tip) {
+                        self.retained.insert(header.tip);
+                    } else {
+                        #[cfg(any(test, feature = "test-support"))]
+                        HistoryCost::count(|c| c.off_path += 1);
+                    }
                 }
-                HeaderSource::Retained => {}
                 HeaderSource::HeldFrame => {
                     let schema = self.graph.schema_any(header.tip).map_err(credential)?;
                     self.required.insert((header.tip, schema));
@@ -599,6 +650,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.settle().await
     }
     pub async fn tip_schema(&self, manifest: Commitment) -> Result<Option<Vec<u8>>, Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.schema_reads += 1);
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let records = collect_rows(
             inner
@@ -627,7 +680,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner
             .conn
             .execute(
-                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest",
+                "INSERT INTO secure_pending_schema VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest",
                 bindings(vec![
                     SqlValue::Blob(encode(&scope)?),
                     SqlValue::Text(bookmark.into()),
@@ -715,12 +768,20 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         IN_PLACE_SWITCH_CHANGES.store(-1, std::sync::atomic::Ordering::SeqCst);
         let inner = self;
+        if !config.security.revocations.is_empty() {
+            inner
+                .merge_revocations(&config.security.revocations)
+                .await?;
+        }
         let manifest = app.manifest();
         if manifest.engine != inner.engine {
             return Err(Error::Incompatible(
                 super::generation::ENGINE_UPGRADE_REQUIRED.into(),
             ));
         }
+        inner
+            .merge_revocations(&config.security.revocations)
+            .await?;
         let (scope, name) = inner
             .workspace
             .followed
@@ -755,11 +816,16 @@ impl<A: RowApplication> Inner<A> {
         let mut definition = inner
             .switch_definition(tip, app, config.security, config.tables.as_ref())
             .await?;
-        let old_typed = inner.workspace.typed.clone();
-        definition.swap(inner);
-        inner.invalidate_context();
         let changes_before = inner.conn.connection().total_changes()?;
-        let staged = transaction!(inner, |inner| {
+        definition.swap(inner);
+        let mut switch = Installing {
+            projection: inner.workspace.typed.clone(),
+            authority: inner.authority,
+            source: definition,
+            inner,
+            installed: false,
+        };
+        let staged = transaction!(@without_wal_checkpoint switch.inner, |inner| {
             inner
                 .conn
                 .execute(
@@ -812,12 +878,15 @@ impl<A: RowApplication> Inner<A> {
         let in_place = match staged {
             Ok(in_place) => in_place,
             Err(error) => {
-                reinstall_switch_source(inner, &mut definition, old_typed).await?;
+                drop(switch);
+                inner.load_schemas().await?;
                 return Err(error);
             }
         };
         if in_place {
-            let changes = inner
+            switch.installed = true;
+            let changes = switch
+                .inner
                 .conn
                 .connection()
                 .total_changes()?
@@ -826,22 +895,31 @@ impl<A: RowApplication> Inner<A> {
                 i64::try_from(changes).unwrap_or(i64::MAX),
                 std::sync::atomic::Ordering::SeqCst,
             );
-        }
-        if !in_place {
-            inner.load_schemas().await?;
-            let finished = inner.finish_plan().await;
-            if !matches!(finished, Ok(Ok(()))) {
-                if inner.schema_switching().await? {
-                    reinstall_switch_source(inner, &mut definition, old_typed).await?;
-                    if matches!(finished, Ok(Err(_))) {
+        } else if config.tables.is_some() {
+            switch.inner.load_schemas().await?;
+            let failure = match switch.inner.finish_plan().await {
+                Ok(Ok(())) => None,
+                Ok(Err(broken)) => Some((broken.refuses(Rebuilding::SchemaProjection), true)),
+                Err(error) => Some((error, false)),
+            };
+            if let Some((error, withdraw)) = failure {
+                let restore = switch.inner.schema_switching().await?;
+                switch.installed = !restore;
+                drop(switch);
+                if restore {
+                    inner.load_schemas().await?;
+                    if withdraw {
                         transaction!(inner, |inner| {
                             inner.withdraw_schema_switch(scope, &name).await
                         })?;
                     }
                 }
-                finished?.map_err(|broken| broken.refuses(Rebuilding::SchemaProjection))?;
+                return Err(error);
             }
         }
+        switch.installed = true;
+        drop(switch);
+        inner.checkpoint_if_due().await;
         inner.load_schemas().await?;
         inner.load_partitions().await?;
         inner.start_events();
@@ -915,7 +993,13 @@ impl<A: RowApplication> Inner<A> {
             }
             None => config_tables(&security, &manifest)?,
         };
-        check_config(&security, &manifest, &whole_tables)?;
+        security.revocations.clone_from(&self.config.revocations);
+        check_config(
+            &security,
+            &manifest,
+            &whole_tables,
+            OpeningAuthority::Current,
+        )?;
         let (current, mut history) = keys::split(std::mem::take(&mut security.keys));
         security.keys = current;
         for key in &self.config.keys {
@@ -1051,9 +1135,18 @@ impl<A: RowApplication> Inner<A> {
         {
             return self.reconcile_staged_switch().await;
         }
-        if let Some(target) = self.graph_for(scope)?.bookmark(name).map_err(credential)? {
-            self.switch_tip(scope, name, target).await?;
+        if let Some(target) = self.bookmark_target(scope, name)? {
+            return self.switch_tip(scope, name, target).await;
         }
+        self.conn
+            .execute(
+                "DELETE FROM secure_pending_schema WHERE id=1 AND scope=? AND bookmark=?",
+                bindings(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Text(name.into()),
+                ]),
+            )
+            .await?;
         Ok(())
     }
     pub(super) async fn reconcile_staged_switch(&mut self) -> Result<(), Error> {
@@ -1089,6 +1182,14 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(false)
+    }
+    async fn retire_members_of_an_absent_table(&self, id: i64) -> Result<(), Error> {
+        self.keep_scope_outcomes(id).await?;
+        self.clear_seal_anchor(id).await?;
+        self.conn
+            .execute("DELETE FROM secure_replayed WHERE scope=?", [id])
+            .await?;
+        Ok(())
     }
     pub(super) async fn withdraw_schema_switch(
         &mut self,
@@ -1266,7 +1367,8 @@ impl<A: RowApplication> Inner<A> {
             }
             inner.forget_undeclared_scopes(stage.scope).await?;
             inner.restore_source(stage.scope, &stage.bookmark).await?;
-            inner.load_tip_graphs().await
+            inner.load_tip_graphs().await?;
+            inner.reconcile_domain(stage.scope).await
         });
         match (restored, reinstalled) {
             (Ok(()), reinstalled) => Ok(reinstalled.is_some()),
@@ -1428,7 +1530,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let resource: ResourceScope = decode(bytes)?;
             if resource.domain == scope && !self.tables.contains(&resource.table) {
-                self.clear_seal_anchor(*id).await?;
+                self.retire_members_of_an_absent_table(*id).await?;
             }
         }
         self.invalidate_context();
@@ -1439,7 +1541,7 @@ impl<A: RowApplication> Inner<A> {
         {
             self.switch_tip(scope, bookmark, followed).await?;
         }
-        self.rebuild_voided_in_transaction().await?;
+        self.rebuild_queued_in_transaction().await?;
         self.conn
             .execute("DELETE FROM secure_schema_switch WHERE id=1", ())
             .await?;
@@ -1492,7 +1594,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a partially authored schema publication never withdraws",
             ));
         }
-        inner.withdraw_stage(&stage, app, config).await
+        inner
+            .merge_revocations(&config.security.revocations)
+            .await?;
+        inner.withdraw_stage(&stage, app, config).await?;
+        drop(inner);
+        self.settle().await
     }
 }
 

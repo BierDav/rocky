@@ -898,6 +898,7 @@ impl Settings {
             serde_json::from_slice(&IdentityAnswer::from_bytes(&sealed)?.open(&request, &secret)?)?;
         let enrollment = enrollment
             .fetched(&crate::tip_schemas::PageSource {
+                path,
                 transport,
                 addresses: &addresses,
                 database: invite.database.scope,

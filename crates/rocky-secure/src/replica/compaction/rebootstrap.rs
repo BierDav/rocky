@@ -8,6 +8,47 @@ pub struct SealRebootstrap {
     pub scope: ResourceScope,
     pub listed: Vec<Commitment>,
     pub replay: FrameReplay,
+    pub alignment: Option<Commitment>,
+}
+
+pub(crate) struct TableShortOfASeal {
+    pub(crate) scope: ResourceScope,
+    pub(crate) listed: Vec<Commitment>,
+    pub(crate) author: WriterId,
+    pub(crate) first_missing: u64,
+}
+
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn covers_history_gaps(
+        &self,
+        scope: ResourceScope,
+        gaps: &[rocky_credentials::AuthorMark],
+    ) -> Result<bool, Error> {
+        if gaps.is_empty() {
+            return Ok(true);
+        }
+        if gaps.len() > placements::MAX_PLACEMENTS {
+            return Err(denied("history gaps outside response quota"));
+        }
+        let inner = self.inner.lock(Class::Background).await;
+        let path = inner.path_seals(scope.domain)?;
+        let Some(seal) = path.last() else {
+            return Ok(false);
+        };
+        let frontier = inner.resolved_frontier(seal)?;
+        let other = inner.other_table_positions(scope).await?;
+        for gap in gaps {
+            let Some(mark) = frontier.iter().find(|mark| mark.author == gap.author) else {
+                return Ok(false);
+            };
+            if gap.sequence > mark.sequence
+                || highest_missing(other.get(&gap.author), gap.sequence, mark.sequence).is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 const QUARANTINE_CHECKPOINT_MISSES: usize = 64;
@@ -22,6 +63,48 @@ struct QuarantinedFrame {
 }
 
 impl<A: RowApplication> Inner<A> {
+    pub(in crate::replica) async fn history_gaps(
+        &self,
+        peer: PublicKey,
+        scope: ResourceScope,
+    ) -> Result<Vec<rocky_credentials::AuthorMark>, Error> {
+        let unavailable =
+            || Error::Application(Box::new(crate::network::RequestRefusal::Unavailable));
+        self.same_tip_peer(peer)?;
+        let domain = scope.domain;
+        let path = self.path_seals(domain)?;
+        let seal = path.last().ok_or_else(unavailable)?;
+        let frontier = self.resolved_frontier(seal)?;
+        if !self.can_send_prefixes(scope, &frontier).await? {
+            return Err(unavailable());
+        }
+        let introductions = self.table_introductions(domain)?;
+        let at = path.len().checked_sub(1);
+        if introductions.before_table(scope.table, at) {
+            return Ok(Vec::new());
+        }
+        let starts = self
+            .seal_starts(None, None, introductions.frontier(scope.table, at))
+            .await?;
+        let (held, last) = self
+            .held_positions(domain, &[(scope, None)], &self.custody_scopes(now()?)?)
+            .await?;
+        let mut gaps = Vec::new();
+        for mark in frontier.iter() {
+            if let Some((author, sequence)) = self
+                .blocking_gaps(std::slice::from_ref(mark), &starts, scope, &held, &last, 1)
+                .await?
+                .first()
+                .copied()
+            {
+                if gaps.len() == placements::MAX_PLACEMENTS {
+                    return Err(unavailable());
+                }
+                gaps.push(rocky_credentials::AuthorMark { author, sequence });
+            }
+        }
+        Ok(gaps)
+    }
     pub(in crate::replica) async fn base_seal(&self, id: i64) -> Result<Option<Commitment>, Error> {
         Ok(self
             .checkpoint_record(id, true)
@@ -121,16 +204,17 @@ impl<A: RowApplication> Inner<A> {
     async fn base_precedes(
         &self,
         id: Option<i64>,
-        path: &[Commitment],
+        domain: Scope,
         seal: usize,
     ) -> Result<bool, Error> {
         let base = match id {
             Some(id) => self.base_seal(id).await?,
             None => None,
         };
-        Ok(base
-            .and_then(|base| path.iter().position(|known| *known == base))
-            .is_none_or(|at| at < seal))
+        Ok(match base {
+            Some(base) => self.path_index(domain, base)?.is_none_or(|at| at < seal),
+            None => true,
+        })
     }
     pub(in crate::replica) fn last_removing_seal(
         &self,
@@ -228,6 +312,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(Some(RebootstrapPlan {
             domain,
             removing: self.last_removing_seal(domain)?,
+            alignment: self.alignment_cuts(domain).await?,
             path,
             unverified: unverified.into_iter().map(|(scope, _)| scope).collect(),
             scopes,
@@ -351,7 +436,7 @@ impl<A: RowApplication> Inner<A> {
             if self
                 .seal_rebootstrap_of(&plan, *scope, *id)
                 .await?
-                .is_some_and(|need| need.replay == FrameReplay::Never)
+                .is_some_and(|need| need.replay == FrameReplay::Never && need.alignment.is_none())
             {
                 return Ok(Some(FinalizationWait::peer(
                     "a scope waits for a listed checkpoint".into(),
@@ -370,7 +455,7 @@ impl<A: RowApplication> Inner<A> {
         let graph = self.graph_for(domain)?;
         let lost = self.lost_its_base(scope).await?;
         if let Some(removing) = plan.removing
-            && self.base_precedes(id, path, removing).await?
+            && self.base_precedes(id, domain, removing).await?
         {
             let listed = self.listed_bases(graph, scope, path[removing..].iter().rev(), lost)?;
             if !listed.is_empty() {
@@ -378,11 +463,22 @@ impl<A: RowApplication> Inner<A> {
                     scope,
                     listed,
                     replay: FrameReplay::Never,
+                    alignment: None,
                 }));
             }
         }
-        if let Some(cut) = self.linked_cut(scope, path).await?
-            && self.base_precedes(id, path, cut).await?
+        if let Some(&cut) = plan.alignment.get(&scope)
+            && self.base_precedes(id, domain, cut).await?
+        {
+            return Ok(Some(SealRebootstrap {
+                scope,
+                listed: self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?,
+                replay: FrameReplay::Never,
+                alignment: Some(path[cut]),
+            }));
+        }
+        if let Some(cut) = self.linked_cut(scope).await?
+            && self.base_precedes(id, domain, cut).await?
         {
             let listed = self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?;
             if !listed.is_empty() {
@@ -390,6 +486,7 @@ impl<A: RowApplication> Inner<A> {
                     scope,
                     listed,
                     replay: FrameReplay::Never,
+                    alignment: None,
                 }));
             }
         }
@@ -427,17 +524,15 @@ impl<A: RowApplication> Inner<A> {
         } else {
             false
         };
-        let needed = unknown
-            || (anchor_is_only_proof && missing)
-            || match base {
-                Some(seal) => !path.contains(&seal),
-                None => pruned,
-            };
+        let base_stands_in_for_pruned = match base {
+            Some(seal) => self.path_index(domain, seal)?.is_some(),
+            None => !pruned,
+        };
+        let needed = unknown || (anchor_is_only_proof && missing) || !base_stands_in_for_pruned;
         if !needed {
             return Ok(None);
         }
         let listed = self.listed_bases(graph, scope, path.iter().rev(), lost)?;
-        let base_stands_in_for_pruned = base.map_or(!pruned, |seal| path.contains(&seal));
         if unknown && !missing && base_stands_in_for_pruned {
             return Ok(None);
         }
@@ -449,6 +544,7 @@ impl<A: RowApplication> Inner<A> {
             scope,
             listed,
             replay,
+            alignment: None,
         }))
     }
     pub(in crate::replica) async fn seal_need(
@@ -491,7 +587,100 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(None)
     }
-    pub(super) async fn listed_replacements(
+    pub(super) async fn tables_short_of_the_next_seal(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Vec<TableShortOfASeal>, Error> {
+        let Some(graph) = self.graphs.get(&domain) else {
+            return Ok(Vec::new());
+        };
+        let path = self.path_seals(domain)?;
+        let finalized = self.finalized(domain).await?;
+        let next = offset(&path, &finalized).map(|start| start + finalized.len());
+        let Some((next, seal)) = next.and_then(|next| Some((next, path.get(next)?))) else {
+            return Ok(Vec::new());
+        };
+        let previous = next.checked_sub(1).and_then(|index| path.get(index));
+        let scopes = self.readiness_scopes_at(domain, time).await?;
+        let custody = self.custody_scopes(time)?;
+        let (held, last) = self.held_positions(domain, &scopes, &custody).await?;
+        let introductions = self.table_introductions(domain)?;
+        let frontier = self.resolved_frontier(seal)?;
+        let seals = self.path_ids(domain)?;
+        let mut short = Vec::new();
+        for (scope, id) in scopes {
+            if introductions.before_table(scope.table, Some(next)) {
+                continue;
+            }
+            let introduced = introductions.frontier(scope.table, Some(next));
+            let starts = self.seal_starts(id, previous, introduced).await?;
+            let gaps = self
+                .blocking_gaps(&frontier, &starts, scope, &held, &last, 1)
+                .await?;
+            let Some((author, first_missing)) = gaps.first().copied() else {
+                continue;
+            };
+            let listed = self.listed_at(graph, scope, seals[next..].iter().rev())?;
+            if !listed.is_empty() {
+                short.push(TableShortOfASeal {
+                    scope,
+                    listed,
+                    author,
+                    first_missing,
+                });
+            }
+        }
+        Ok(short)
+    }
+    pub(in crate::replica) async fn needs_direct_import(
+        &self,
+        id: i64,
+        signed: &SignedCheckpoint,
+    ) -> Result<bool, Error> {
+        let started = &signed.statement;
+        let scope = started.scope;
+        let held = self.frontier(scope).await?;
+        if started.frontier.iter().any(|position| {
+            held.log(position.author)
+                .is_none_or(|log| log.held <= position.sequence)
+        }) {
+            return Ok(true);
+        }
+        let pending = self.conn.query(
+            "SELECT o.header,EXISTS(SELECT 1 FROM secure_quarantine q WHERE q.hash=o.hash) FROM secure_operations o WHERE o.scope=? AND o.status='pending'",
+            [encode(&scope)?],
+        ).await?;
+        for row in collect_rows(pending).await? {
+            let [SqlValue::Blob(bytes), SqlValue::Integer(quarantined)] = row.as_slice() else {
+                return Err(Error::Corrupt("pending checkpoint write".into()));
+            };
+            let header: p2panda_core::Header<Extensions> = decode(bytes)?;
+            if started.frontier.iter().any(|position| {
+                position.author == header.public_key && header.seq_num <= position.sequence
+            }) && (*quarantined != 0
+                || self
+                    .opening_key(scope, header.extensions.generation)
+                    .is_none())
+            {
+                return Ok(true);
+            }
+        }
+        if self.misses_left_out(scope, id).await?
+            || self
+                .verdict_waits
+                .get(&scope.domain)
+                .is_some_and(|waits| waits.contains_key(&scope))
+        {
+            return Ok(true);
+        }
+        let need = self.seal_need(scope).await?;
+        let checkpoint = signed.id()?;
+        Ok(need.is_some_and(|need| {
+            need.replay == FrameReplay::Never && need.listed.contains(&checkpoint)
+        }))
+    }
+    pub(in crate::replica) async fn listed_replacements(
         &self,
         scope: ResourceScope,
     ) -> Result<Vec<Commitment>, Error> {
@@ -679,15 +868,11 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(true)
     }
-    async fn linked_cut(
-        &self,
-        scope: ResourceScope,
-        path: &[Commitment],
-    ) -> Result<Option<usize>, Error> {
+    async fn linked_cut(&self, scope: ResourceScope) -> Result<Option<usize>, Error> {
         let mut cut = None;
         for linked in self.linked_scopes_of(scope).await? {
             if let Some(base) = self.base_seal(linked).await?
-                && let Some(at) = path.iter().position(|known| *known == base)
+                && let Some(at) = self.path_index(scope.domain, base)?
             {
                 cut = cut.max(Some(at));
             }
@@ -706,11 +891,6 @@ impl<A: RowApplication> Inner<A> {
             self.anchor_seal_coverage(scope, id).await?;
         }
         self.clear_checkpoints(scope, id).await?;
-        for table in ["secure_seal_bounds", "secure_seal_drops"] {
-            self.conn
-                .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
-                .await?;
-        }
         if !reset {
             return Ok(());
         }
@@ -737,6 +917,12 @@ impl<A: RowApplication> Inner<A> {
         ] {
             self.conn.execute(sql, [id]).await?;
         }
+        self.conn
+            .execute(
+                "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",
+                [id],
+            )
+            .await?;
         self.store_scope_state(id, 0, 0, &checkpoint::LtHash16::new(), 0)
             .await?;
         if self.replayed_scope(scope) {
@@ -780,12 +966,10 @@ impl<A: RowApplication> Inner<A> {
             let Some(id) = self.find_scope_id(need.scope).await? else {
                 continue;
             };
-            if let Some(seal) = self.pulled_seal(id).await?
-                && self.path_index(domain, seal)?.is_some()
-            {
-                installed |= self.install_pulled_at(need.scope, id, time).await?
-                    == checkpoint::pulled::PulledInstall::Installed;
-            }
+            installed |= self
+                .install_pulled_at(need.scope, id, need.alignment, time)
+                .await?
+                == checkpoint::pulled::PulledInstall::Installed;
         }
         Ok(installed)
     }
@@ -798,46 +982,58 @@ impl<A: RowApplication> Inner<A> {
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
+        let mut reopened = self.reposition_reset_cuts(domain).await?;
         if self.compaction_lost(domain).await?.is_none() {
-            self.rederive_replayed(None, now()?).await?;
+            if reopened {
+                self.replay_from_frames(now()?)
+                    .await?
+                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+            }
+            let stamp = self.alignment_stamp(domain)?;
+            if reopened || self.known_rederive_wait(&stamp).is_none() {
+                self.rederive_replayed(None, now()?).await?;
+            }
             return Ok(true);
         }
-        for (scope, id) in self.domain_scopes(domain).await? {
-            let based = match self.base_seal(id).await? {
-                Some(seal) => self.path_index(domain, seal)?.is_some(),
-                None => false,
-            };
-            if !based {
-                self.anchor_seal_coverage(scope, id).await?;
-            }
-        }
+        let shared = self.newest_cut(domain).await?;
+        let open = shared.map_or(0, |(depth, _)| depth);
+        let scopes = self.domain_scopes(domain).await?;
         let blob = encode(&domain)?;
-        for sql in [
-            "DELETE FROM secure_finalized WHERE domain=?",
-            "DELETE FROM secure_compaction_lost WHERE domain=?",
-        ] {
-            self.conn.execute(sql, [blob.clone()]).await?;
-        }
-        let mut reordered = false;
-        for (scope, id) in self.domain_scopes(domain).await? {
-            if self.replayed_scope(scope) {
-                reordered |= self.join_open_era(id, 0).await?;
-            }
+        self.conn
+            .execute(
+                "DELETE FROM secure_finalized WHERE domain=? AND depth>?",
+                bindings(vec![SqlValue::Blob(blob.clone()), SqlValue::Integer(open)]),
+            )
+            .await?;
+        if let Some((depth, seal)) = shared {
             self.conn
                 .execute(
-                    "UPDATE secure_kept_outcomes SET sealed=0,based=0 WHERE scope=?",
-                    [id],
+                    "INSERT OR IGNORE INTO secure_finalized VALUES(?,?,?,0)",
+                    bindings(vec![
+                        SqlValue::Blob(blob.clone()),
+                        SqlValue::Integer(depth),
+                        SqlValue::Blob(seal.to_vec()),
+                    ]),
                 )
                 .await?;
-            for table in ["secure_seal_bounds", "secure_seal_drops"] {
-                self.conn
-                    .execute(format!("DELETE FROM {table} WHERE scope=?"), [id])
-                    .await?;
-            }
+        }
+        self.conn
+            .execute("DELETE FROM secure_compaction_lost WHERE domain=?", [blob])
+            .await?;
+        for (scope, id) in scopes {
             self.conn.execute(HELD_IS_NOT_APPLIED, [id]).await?;
+            let base = self.checkpoint_record(id, true).await?;
+            if self.replayed_scope(scope) {
+                reopened |= self.join_open_era(id, open).await?;
+                let floor = base.as_ref().map_or(0, |record| record.position);
+                reopened |= !collect_rows(self.conn.query("SELECT 1 FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash WHERE r.scope=? AND r.sealed=1 AND a.position>? LIMIT 1",[id,floor]).await?).await?.is_empty();
+            }
+            if let Some(base) = base.and_then(|record| record.signed) {
+                self.cover_kept(scope, id, &base.statement).await?;
+            }
         }
         self.rebuild_tip_workspace(domain).await?;
-        if reordered {
+        if reopened {
             self.replay_from_frames(now()?)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
@@ -851,6 +1047,7 @@ pub(in crate::replica) struct RebootstrapPlan {
     domain: Scope,
     path: Arc<[Commitment]>,
     removing: Option<usize>,
+    alignment: BTreeMap<ResourceScope, usize>,
     unverified: BTreeSet<ResourceScope>,
     scopes: Vec<(ResourceScope, Option<i64>)>,
     credential_time: u64,
@@ -914,16 +1111,41 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let Some(removing) = inner.last_removing_seal(domain)? else {
             return Ok(false);
         };
-        let path = inner.path_ids(domain)?;
         for (_, id) in inner.domain_scopes(domain).await? {
-            if inner.base_precedes(Some(id), &path, removing).await? {
+            if inner.base_precedes(Some(id), domain, removing).await? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
-    pub async fn replay_at_seals(&self, scope: ResourceScope, reset: bool) -> Result<(), Error> {
+    #[cfg(test)]
+    pub(crate) async fn replay_at_seals(
+        &self,
+        scope: ResourceScope,
+        reset: bool,
+    ) -> Result<(), Error> {
+        self.replay_at_tip(scope, reset.then_some(self.followed_tip().await))
+            .await
+    }
+    pub(crate) async fn replay_at_tip(
+        &self,
+        scope: ResourceScope,
+        peer_tip: Option<TipId>,
+    ) -> Result<(), Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
+        if peer_tip.is_some_and(|tip| tip != inner.workspace.tip) {
+            return Err(Error::Conflict);
+        }
+        let reset = peer_tip.is_some();
+        if inner.waits_for_direct_import(scope) {
+            return Ok(());
+        }
+        if let Some(id) = inner.find_scope_id(scope).await?
+            && let Some(base) = inner.base_seal(id).await?
+            && inner.path_index(scope.domain, base)?.is_some()
+        {
+            return Ok(());
+        }
         let need = inner
             .seal_need(scope)
             .await?
@@ -994,7 +1216,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if !inner.owns_key(signed.signer())
                 || graph.seal_by_id(seal).is_err()
                 || graph
-                    .checkpoints()
+                    .checkpoints_at(seal)
+                    .map_err(credential)?
                     .iter()
                     .any(|record| record.statement.checkpoint == checkpoint)
             {

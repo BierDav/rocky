@@ -329,6 +329,24 @@ impl Node {
         Ok(())
     }
 
+    pub(super) async fn check_installation_listing(
+        &self,
+        id: EnrollmentId,
+        node: PublicKey,
+    ) -> Result<(), Failure> {
+        if self
+            .installations(id)
+            .await?
+            .slots
+            .get(&id)
+            .and_then(Slot::node)
+            != Some(node)
+        {
+            return Err(refused("the installation no longer holds this enrollment"));
+        }
+        Ok(())
+    }
+
     async fn inspect_slot(&self, slot: &Slot) -> Result<Inspection, Failure> {
         let identity = slot.person.key();
         let mut settings = self.settings.lock().await.clone();
@@ -597,7 +615,8 @@ impl Node {
         drop(settings);
         if rotated {
             Box::pin(self.complete_revocation()).await?;
-            self.seal_for_members().await?;
+            self.seal_for_members(super::tips::SealMode::AllowEmpty)
+                .await?;
             self.prepare_recovery_base().await?;
         }
         self.wake_sync();
@@ -711,7 +730,7 @@ impl Node {
         self.commit(changes).await?;
         self.see(device.identity, device.node).await?;
         self.replica.flush().await?;
-        self.grant_listed_statements(device.node, device.identity, listed);
+        self.grant_listed_statements(device.node, device.identity, listed, Some(id));
         Ok(answer)
     }
 }
@@ -774,7 +793,7 @@ impl Node {
             return Err(refused("the token names no local replayed transaction"));
         }
         self.replica.flush().await?;
-        self.sync_once().await?;
+        self.sync_once_for(super::PassKind::Internal).await?;
         let bytes = self
             .installation_call(InstallationAction::Durable {
                 revision: session.revision,

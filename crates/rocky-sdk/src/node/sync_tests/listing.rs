@@ -1,6 +1,6 @@
 use super::*;
 
-async fn owned(
+pub(super) async fn owned(
     root: &std::path::Path,
     hub: &Arc<Hub>,
     schema: &Schema,
@@ -59,6 +59,12 @@ pub(super) async fn contact_of(node: &Node, peer: &Node) -> Result<(PublicKey, C
 
 pub(super) async fn exchange(node: &Node, peer: (PublicKey, &Contact)) -> Result<(), Failure> {
     let transport = node.current().ok_or("service")?.transport.clone();
+    node.settings
+        .lock()
+        .await
+        .peers
+        .entry(peer.0)
+        .or_insert_with(|| peer.1.clone());
     node.reconcile(&*transport, peer.0, peer.1, false).await?;
     Ok(())
 }
@@ -87,6 +93,272 @@ fn unlisted(blockers: &[rocky_core::Blocker]) -> Vec<(crate::CheckpointId, rocky
             _ => None,
         })
         .collect()
+}
+
+enum AdminHistory {
+    Finalized,
+    Open,
+    Missing,
+}
+
+async fn bootstrap_after_admin_removal(
+    history: AdminHistory,
+    continuations: u8,
+) -> Result<(), Failure> {
+    let open_write = matches!(history, AdminHistory::Open);
+    let missing = matches!(history, AdminHistory::Missing);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let schema = if continuations == 0 {
+                Schema::parse(SCHEMA)?
+            } else {
+                let mut definition: Value = serde_json::from_str(SCHEMA)?;
+                let mut tags = definition["tables"][0].clone();
+                tags["name"] = json!("tags");
+                definition["tables"]
+                    .as_array_mut()
+                    .ok_or("table list")?
+                    .push(tags);
+                Schema::parse(&definition.to_string())?
+            };
+            let (owner, key) = owned(&root.path().join("owner"), &hub, &schema).await?;
+            owner.follow_main().await?;
+            let domain = owner.domain().scope;
+            let scope = owner
+                .domain()
+                .scopes()
+                .find(|(name, _)| *name == "items")
+                .ok_or("items scope")?
+                .1;
+            let full = || Some((&owner, crate::Access::Full));
+            let admin =
+                enrolled_schema(&root.path().join("admin"), &hub, "admin", full(), &schema).await?;
+            let peer =
+                enrolled_schema(&root.path().join("peer"), &hub, "peer", full(), &schema).await?;
+            let device =
+                enrolled_schema(&root.path().join("device"), &hub, "device", full(), &schema)
+                    .await?;
+            promote(&owner, &key, &admin).await?;
+            joined(&admin, &owner).await?;
+            let person = admin.me().await?.person;
+            let (host, contact) = contact_of(&admin, &owner).await?;
+            add(&admin, 1).await?;
+            exchange(&admin, (host, &contact)).await?;
+            owner.seal_followed(domain).await?;
+            for n in 0..continuations {
+                let sql = owner.sql_session(SqlOptions::default()).await?;
+                sql.run("BEGIN", Vec::new()).await?;
+                sql.run(
+                    "INSERT INTO tags(key,title) VALUES(?,'other')",
+                    vec![SqlValue::Text(n.to_string())],
+                )
+                .await?;
+                sql.commit(commitment("rocky.sdk.mutation.v1", &[n + 10; 32]))
+                    .await?;
+                owner.seal_followed(domain).await?;
+            }
+            let seal = owner
+                .replica
+                .compaction_status(domain)
+                .await?
+                .finalized
+                .ok_or("owner seal")?;
+            if open_write {
+                exchange(&admin, (host, &contact)).await?;
+                add(&admin, 2).await?;
+                exchange(&admin, (host, &contact)).await?;
+            }
+            for node in [&device, &peer] {
+                joined(node, &owner).await?;
+                let (host, contact) = contact_of(node, &owner).await?;
+                exchange(node, (host, &contact)).await?;
+                node.replica.finalize_path(domain).await?;
+                assert_eq!(
+                    node.replica.compaction_status(domain).await?.finalized,
+                    Some(seal)
+                );
+                assert_eq!(
+                    count(node, "items").await?,
+                    vec![vec![SqlValue::Integer(if open_write { 2 } else { 1 })]]
+                );
+            }
+            let mut peer_seal = seal;
+            if missing {
+                exchange(&admin, (host, &contact)).await?;
+                add(&admin, 2).await?;
+                exchange(&admin, (host, &contact)).await?;
+                owner.seal_followed(domain).await?;
+                let (host, contact) = contact_of(&peer, &owner).await?;
+                exchange(&peer, (host, &contact)).await?;
+                peer.replica.finalize_path(domain).await?;
+                peer_seal = peer
+                    .replica
+                    .compaction_status(domain)
+                    .await?
+                    .finalized
+                    .ok_or("second seal")?;
+                assert_ne!(peer_seal, seal);
+                joined(&device, &owner).await?;
+                assert_eq!(
+                    device.replica.followed_tip().await,
+                    peer.replica.followed_tip().await
+                );
+                assert!(device.replica.wanted_seals(domain).await?.is_empty());
+                assert_eq!(
+                    count(&peer, "items").await?,
+                    vec![vec![SqlValue::Integer(2)]]
+                );
+            }
+            change_driven::targets(&device, std::slice::from_ref(&peer)).await?;
+            let (remote, route) = contact_of(&device, &peer).await?;
+            admin.detach().await;
+            for member in ["peer", "device"] {
+                hub.set_down("owner", member, true);
+            }
+            let signer: Arc<dyn crate::IdentityProvider> = key;
+            owner
+                .revoke_admin(
+                    person,
+                    crate::Removal::Departed,
+                    &Root::lent(Some(crate::identities::Loan::untracked(signer))),
+                )
+                .await?;
+            let revocations = owner.replica.revocations().await;
+            owner.detach().await;
+            for (node, expected_seal) in [(&device, seal), (&peer, peer_seal)] {
+                node.replica.learn_revocations(&revocations).await?;
+                assert!(node.replica.holds_revoked_frames(scope).await?);
+                assert_eq!(
+                    node.replica.holds_unfinalized_revoked_frames(scope).await?,
+                    open_write
+                );
+                assert_eq!(
+                    node.replica.compaction_status(domain).await?.finalized,
+                    Some(expected_seal)
+                );
+                let status = node.replica.checkpoint_status(scope).await?;
+                assert!(status.checkpoint.is_none() && status.pruned_prefix.is_empty());
+                assert_eq!(
+                    node.replica
+                        .frontier(scope)
+                        .await?
+                        .logs
+                        .iter()
+                        .map(|log| log.applied)
+                        .sum::<u64>(),
+                    if open_write || expected_seal != seal {
+                        2
+                    } else {
+                        1
+                    }
+                );
+            }
+            device.absorb_revocations(None).await?;
+            assert!(device.bootstrap_intent.exists().await);
+            if missing {
+                let transport = change_driven::transport(&device).await?;
+                let result = device.reconcile(&*transport, remote, &route, false).await;
+                let report = device.peer_reconciliation(remote, &result, 0);
+                result?;
+                let outcome = report
+                    .scopes
+                    .iter()
+                    .find(|entry| entry.scope == device.observed_scope(scope))
+                    .ok_or("items outcome")?
+                    .outcome
+                    .clone();
+                let pending = device.bootstrap_intent.exists().await;
+                assert_eq!(
+                    count(&device, "items").await?,
+                    vec![vec![SqlValue::Integer(1)]]
+                );
+                if continuations > 0 {
+                    exchange(&device, (remote, &route)).await?;
+                    assert!(device.bootstrap_intent.exists().await);
+                    assert_eq!(
+                        count(&device, "items").await?,
+                        vec![vec![SqlValue::Integer(1)]]
+                    );
+                }
+                let vault = device.vault.clone();
+                device.detach().await;
+                device.replica.flush().await?;
+                drop(device);
+                peer.replica.compact(domain, 0).await?;
+                let status = peer.replica.checkpoint_status(scope).await?;
+                assert!(status.pruned_prefix.is_empty());
+                assert_eq!(
+                    status.checkpoint.and_then(|signed| signed.statement.seal),
+                    Some(peer_seal)
+                );
+                let path = root.path().join("device");
+                let settings = Settings::load(&path.join("rocky.sqlite"))?;
+                let transport = hub
+                    .connector("reopened")
+                    .start(false, Settings::route_secret(&vault)?)
+                    .await?;
+                let reopened = node(&path, settings, vault, transport).await?;
+                for _ in 0..2 {
+                    exchange(&reopened, (remote, &route)).await?;
+                }
+                reopened.replica.finalize_path(domain).await?;
+                let rows = count(&reopened, "items").await?;
+                assert_eq!(
+                    (pending, outcome, rows),
+                    (
+                        true,
+                        crate::status::ScopeSyncOutcome::Interrupted,
+                        vec![vec![SqlValue::Integer(2)]]
+                    )
+                );
+                assert_eq!(
+                    reopened.replica.compaction_status(domain).await?.finalized,
+                    Some(peer_seal)
+                );
+                assert!(!reopened.bootstrap_intent.exists().await);
+                reopened.detach().await;
+                peer.detach().await;
+                return Ok(());
+            }
+            exchange(&device, (remote, &route)).await?;
+            assert_eq!(device.bootstrap_intent.exists().await, open_write);
+            device.detach().await;
+            peer.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_missing_finalized_write_keeps_the_removal_marker_until_a_worker_offers_its_base()
+-> Result<(), Failure> {
+    bootstrap_after_admin_removal(AdminHistory::Missing, 0).await
+}
+
+#[tokio::test]
+async fn a_removed_admins_finalized_writes_do_not_keep_an_offerless_bootstrap_open()
+-> Result<(), Failure> {
+    bootstrap_after_admin_removal(AdminHistory::Finalized, 0).await
+}
+
+#[tokio::test]
+async fn a_removed_admins_open_write_keeps_an_offerless_bootstrap_waiting() -> Result<(), Failure> {
+    bootstrap_after_admin_removal(AdminHistory::Open, 0).await
+}
+
+#[tokio::test]
+async fn removal_after_unrelated_continuations_preserves_the_marker_and_rows() -> Result<(), Failure>
+{
+    for history in [
+        AdminHistory::Finalized,
+        AdminHistory::Open,
+        AdminHistory::Missing,
+    ] {
+        bootstrap_after_admin_removal(history, 6).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -161,6 +433,7 @@ async fn an_admin_offline_while_a_worker_compacted_catches_up_by_frames_and_stay
 }
 
 struct Behind {
+    hub: Arc<Hub>,
     _root: tempfile::TempDir,
     a: Arc<Node>,
     admin: Arc<Node>,
@@ -171,6 +444,9 @@ struct Behind {
 
 impl Behind {
     async fn new() -> Result<Self, Failure> {
+        Self::with_rows(5).await
+    }
+    async fn with_rows(rows: u8) -> Result<Self, Failure> {
         let root = tempfile::tempdir()?;
         let hub = Arc::new(Hub::default());
         let schema = Schema::parse(SCHEMA)?;
@@ -187,7 +463,7 @@ impl Behind {
             let (owner, contact) = contact_of(node, &a).await?;
             exchange(node, (owner, &contact)).await?;
         }
-        for handle in 2..=5 {
+        for handle in 2..=rows {
             add(&a, handle).await?;
         }
         a.seal_followed(a.domain().scope).await?;
@@ -212,6 +488,7 @@ impl Behind {
         assert!(pruned.pruned > 0, "{:?}", pruned.blocked);
         joined(&admin, &a).await?;
         Ok(Self {
+            hub,
             _root: root,
             a,
             admin,
@@ -308,7 +585,7 @@ impl Relieved {
             }
             exchange(&worker, (peer, &contact)).await?;
         }
-        a.seal_for_members().await?;
+        a.seal_for_members(tips::SealMode::AllowEmpty).await?;
         exchange(&worker, (peer, &contact)).await?;
         worker.finalize_seals().await;
         let settings = worker.settings_snapshot().await;
@@ -628,6 +905,69 @@ async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
             for node in [&a, &admin] {
                 node.detach().await;
             }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_reopened_admin_can_approve_the_resumed_worker_checkpoint() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut behind = Behind::with_rows(64).await?;
+            behind.sync_admin().await?;
+            let checkpoint = behind.waiting().await?;
+            let scope = behind.scope;
+            let admin = &behind.admin;
+            let key = PrivateKey::from_bytes(&admin.vault.get("node")?).public_key();
+            let credentials = admin.settings.lock().await.credentials.clone();
+            let worker = &behind.worker.replica;
+            let signed = worker
+                .checkpoint_offer(key, &credentials, scope)
+                .await?
+                .ok_or("worker checkpoint")?;
+            let id = signed.id()?;
+            assert_eq!(checkpoint, crate::CheckpointId::from(id));
+            admin.approve_checkpoint(checkpoint).await?;
+            admin.replica.begin_rebootstrap(signed).await?;
+            let page = worker
+                .checkpoint_page(key, &credentials, scope, id, None, 4096)
+                .await?;
+            assert!(page.next.is_some());
+            admin.replica.stage_checkpoint_page(page).await?;
+            let rows = admin.replica.imported_rows(scope, id).await?;
+            assert!(rows > 0);
+            let vault = admin.vault.clone();
+            admin.detach().await;
+            admin.replica.flush().await?;
+            drop(behind.admin);
+            let path = behind._root.path().join("admin");
+            let settings = Settings::load(&path.join("rocky.sqlite"))?;
+            let hub = behind.hub.clone();
+            let transport = hub
+                .connector("reopened")
+                .start(false, Settings::route_secret(&vault)?)
+                .await?;
+            behind.admin = node(&path, settings, vault, transport).await?;
+            assert_eq!(behind.admin.replica.imported_rows(scope, id).await?, rows);
+            behind.sync_admin().await?;
+            assert_eq!(behind.waiting().await?, checkpoint);
+            assert!(behind.admin.replica.imported_rows(scope, id).await? >= rows);
+            behind.admin.approve_checkpoint(checkpoint).await?;
+            behind.sync_admin().await?;
+            assert_eq!(
+                count(&behind.admin, "items").await?,
+                vec![vec![SqlValue::Integer(64)]]
+            );
+            assert!(
+                behind
+                    .admin
+                    .replica
+                    .rebootstrap_progress(scope)
+                    .await?
+                    .is_none()
+            );
+            behind.detach().await;
             Ok(())
         })
         .await

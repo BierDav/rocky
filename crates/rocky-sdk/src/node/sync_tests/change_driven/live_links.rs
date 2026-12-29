@@ -108,8 +108,16 @@ impl PublicationTraffic {
 }
 
 async fn pair(root: &std::path::Path, hub: &Arc<Hub>) -> Result<(Arc<Node>, Arc<Node>), Failure> {
+    pair_with_access(root, hub, crate::Access::Read).await
+}
+
+async fn pair_with_access(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    access: crate::Access,
+) -> Result<(Arc<Node>, Arc<Node>), Failure> {
     let a = enrolled(&root.join("a"), hub, "a", None).await?;
-    let b = enrolled(&root.join("b"), hub, "b", Some((&a, crate::Access::Read))).await?;
+    let b = enrolled(&root.join("b"), hub, "b", Some((&a, access))).await?;
     targets(&a, std::slice::from_ref(&b)).await?;
     targets(&b, std::slice::from_ref(&a)).await?;
     start(&a, true).await?;
@@ -374,14 +382,21 @@ async fn authority_offline_disable_and_detach_end_owned_links() -> Result<(), Fa
                     .all(|(peer, id)| service.live.id(*peer).is_some_and(|new| Some(new) != *id))
             })
             .await;
+            let pausing = peers.map(|peer| (peer, service.live.id(peer)));
             let before_pause = tokio::time::Instant::now();
             start(&a, false).await?;
             assert!(tokio::time::Instant::now() - before_pause < Duration::from_secs(1));
-            assert_eq!(
-                service.live.len(),
-                0,
-                "pause acknowledges only after every link closes"
-            );
+            for (peer, previous) in pausing {
+                if let Some(current) = service.live.id(peer) {
+                    assert_ne!(
+                        Some(current),
+                        previous,
+                        "pause must close the original link"
+                    );
+                    assert!(service.live.inbound_short(peer));
+                }
+            }
+            until(|| service.live.len() == 0).await;
             assert!(
                 a.observed_peers()
                     .await
@@ -405,6 +420,46 @@ async fn authority_offline_disable_and_detach_end_owned_links() -> Result<(), Fa
             Ok(())
         }))
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_linked_peer_learns_that_networking_was_switched_off() -> Result<(), Failure> {
+    for dialer_switches_off in [true, false] {
+        tokio::task::LocalSet::new()
+            .run_until(frozen(async {
+                let root = tempfile::tempdir()?;
+                let hub = Arc::new(Hub::default());
+                let (a, b) = pair(root.path(), &hub).await?;
+                let service = a.current().ok_or("service")?;
+                let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+                let a_dialed = service.live.dialed(peer).ok_or("link")?;
+                let (off, linked) = match a_dialed == dialer_switches_off {
+                    true => (&a, &b),
+                    false => (&b, &a),
+                };
+                let before = linked.activity.after(0).token;
+                snap::value(off.set_sync(crate::SyncMode::Off)).await?;
+                until(|| linked.current().is_some_and(|s| s.live.len() == 0)).await;
+                let closed: Vec<_> = linked
+                    .activity
+                    .after(before)
+                    .events
+                    .into_iter()
+                    .filter_map(|event| match event.detail {
+                        crate::activity::ActivityKind::LinkClosed { reason, error, .. } => {
+                            Some((reason, error))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(closed, [("networking_disabled".to_owned(), None)]);
+                a.detach().await;
+                b.detach().await;
+                Ok::<_, Failure>(())
+            }))
+            .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -674,6 +729,92 @@ async fn a_dial_only_device_redials_a_peer_that_closed_its_link_until_it_detache
                 dials,
                 "a detached device stops redialing"
             );
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_only_one_peer_holds_arrives_although_another_peer_covers_the_pass()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = small_directory()?;
+            let hub = Arc::new(Hub::default());
+            let nearby = enrolled(&root.path().join("nearby"), &hub, "nearby", None).await?;
+            let mut members = Vec::new();
+            for name in ["remote", "device"] {
+                members.push(
+                    enrolled(
+                        &root.path().join(name),
+                        &hub,
+                        name,
+                        Some((&nearby, crate::Access::Full)),
+                    )
+                    .await?,
+                );
+            }
+            let (remote, device) = (&members[0], &members[1]);
+            add(&nearby, 1).await?;
+            relink(remote, &hub, "remote", false).await?;
+            relink(device, &hub, "device", true).await?;
+            targets(device, &[nearby.clone(), remote.clone()]).await?;
+            hub.set_down("remote", "nearby", true);
+            let key = |node: &Arc<Node>| -> Result<PublicKey, Failure> {
+                Ok(PrivateKey::from_bytes(&node.vault.get("node")?).public_key())
+            };
+            let (nearby_key, remote_key) = (key(&nearby)?, key(remote)?);
+            device
+                .configure(|settings| {
+                    settings
+                        .contact_meta
+                        .get_mut(&nearby_key)
+                        .ok_or("nearby contact")?
+                        .local = true;
+                    Ok(())
+                })
+                .await?;
+            for node in [&nearby, remote, device] {
+                start(node, true).await?;
+            }
+            let links = device.current().ok_or("service")?;
+            until(|| links.live.contains(nearby_key) && links.live.contains(remote_key)).await;
+            while rows(remote).await? != ["1"] {
+                tokio::task::yield_now().await;
+            }
+            for node in [&nearby, remote, device] {
+                settled(node).await;
+            }
+
+            hub.set_distance("device", "nearby", Duration::from_millis(200), None);
+            hub.sever_links("device");
+            until(|| links.live.len() == 0).await;
+            add(remote, 2).await?;
+            settled(remote).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            until(|| links.live.contains(remote_key)).await;
+            let_every_task_run().await;
+            assert!(!links.live.contains(nearby_key));
+            assert_eq!(
+                rows(device).await?,
+                ["1"],
+                "the pass that would fetch the row waits for the slower dial"
+            );
+
+            advance_seconds(10).await;
+            assert!(links.live.contains(nearby_key));
+            while *device.worker_running.borrow() || !links.live.is_idle() {
+                tokio::time::advance(Duration::from_millis(100)).await;
+                let_every_task_run().await;
+            }
+            assert_eq!(
+                rows(device).await?,
+                ["1", "2"],
+                "a peer whose link reported a difference is asked even if another peer covers the pass"
+            );
+            for node in [device, remote, &nearby] {
+                node.detach().await;
+            }
             Ok(())
         }))
         .await
@@ -3002,4 +3143,559 @@ async fn a_control_hint_matching_local_state_schedules_no_repair() -> Result<(),
             Ok(())
         }))
         .await
+}
+
+async fn admission_pair(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+) -> Result<(Arc<Node>, Arc<Node>), Failure> {
+    let a = enrolled(&root.join("a"), hub, "a", None).await?;
+    let b = enrolled(&root.join("b"), hub, "b", Some((&a, crate::Access::Read))).await?;
+    targets(&b, std::slice::from_ref(&a)).await?;
+    hub.stall_peer("b", true);
+    a.automatic.store(true, Ordering::SeqCst);
+    Ok((a, b))
+}
+
+async fn switch_after_greeting(
+    mode: crate::SyncMode,
+    reason: link::CloseReason,
+) -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let gate = crate::node::live_links::ScopeReadGate::arm(
+                &service.live,
+                crate::node::live_links::ScopeReadSite::LinkOpen,
+                a.app_scopes()[0],
+            );
+            let completing = completing_link(&b, &a).await?;
+            let greeting = link::Greeting {
+                persistent: true,
+                ..Default::default()
+            };
+            let (opened, theirs) = completing.ready(&b.replica, &greeting).await?;
+            assert!(theirs.persistent);
+            gate.entered.acquire().await?.forget();
+            let mut switching = Box::pin(a.set_sync(mode));
+            let switched = futures_util::poll!(&mut switching);
+            assert_eq!(a.sync_mode(), mode);
+            gate.resume.add_permits(1);
+            match switched {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending => switching.await?,
+            }
+            until(|| !service.live.accepts(peer)).await;
+            assert_eq!(
+                service.live.len(),
+                0,
+                "registered a persistent link in {mode:?}"
+            );
+            assert_eq!(
+                crate::node::live_links::close_by_the_peer(opened).await?,
+                reason
+            );
+            assert!(!a.activity.after(0).events.iter().any(|event| matches!(
+                event.detail,
+                crate::activity::ActivityKind::LinkOpened { .. }
+                    | crate::activity::ActivityKind::LinkAdmissionFailed { .. }
+            )));
+            if mode == crate::SyncMode::Manual {
+                add(&a, 1).await?;
+                let dials = hub.protocol_dials("b", "a", Protocol::Link);
+                let report = snap::value(b.sync_once()).await?;
+                assert_eq!(completed_peers(&report), 1);
+                assert_eq!(rows(&b).await?, ["1"]);
+                assert_eq!(hub.protocol_dials("b", "a", Protocol::Link), dials + 1);
+            }
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn switching_after_a_live_greeting_refuses_the_link_in_manual_mode() -> Result<(), Failure> {
+    switch_after_greeting(crate::SyncMode::Manual, link::CloseReason::WorkerDisabled).await
+}
+
+#[tokio::test]
+async fn switching_after_a_live_greeting_refuses_the_link_when_offline() -> Result<(), Failure> {
+    switch_after_greeting(crate::SyncMode::Off, link::CloseReason::NetworkingDisabled).await
+}
+
+#[tokio::test]
+async fn switching_to_manual_does_not_wait_for_a_later_short_request() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            a.worker_running.send_replace(true);
+            let pause = a.set_automatic_sync(false);
+            tokio::pin!(pause);
+            assert!(futures_util::poll!(&mut pause).is_pending());
+            let completing = completing_link(&b, &a).await?;
+            let (request, theirs) = completing
+                .ready(&b.replica, &link::Greeting::default())
+                .await?;
+            assert!(!theirs.persistent);
+            until(|| !service.live.accepts(peer)).await;
+            assert!(service.live.inbound_short(peer));
+            a.worker_running.send_replace(false);
+            assert!(
+                matches!(
+                    futures_util::poll!(&mut pause),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "a later short request holds the switch to Manual"
+            );
+            assert!(service.live.contains(peer));
+            drop(request);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn live_requested_while_off_drains_the_registry_takes_effect_last() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = admission_pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let completing = completing_link(&b, &a).await?;
+            let (request, _) = completing
+                .ready(&b.replica, &link::Greeting::default())
+                .await?;
+            until(|| !service.live.accepts(peer)).await;
+            assert!(service.live.inbound_short(peer));
+            let off = a.set_sync(crate::SyncMode::Off);
+            tokio::pin!(off);
+            assert!(futures_util::poll!(&mut off).is_pending());
+            assert_eq!(a.sync_mode(), crate::SyncMode::Off);
+            let live = a.set_sync(crate::SyncMode::Live);
+            tokio::pin!(live);
+            assert!(
+                futures_util::poll!(&mut live).is_pending(),
+                "Live overtook Off while it was draining"
+            );
+            assert_eq!(a.sync_mode(), crate::SyncMode::Off);
+            drop(request);
+            off.await?;
+            live.await?;
+            assert_eq!(a.sync_mode(), crate::SyncMode::Live);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_link_forwards_a_received_bookmark_without_a_write() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let scope = a.domain().scope;
+            let tip = a.replica.followed_tip().await;
+            let signer = a.hold_chain(a.tip_signer(scope).await?, scope).await?;
+            let item = Node::bookmark_move(&signer, scope, "forwarded", None, Some(tip))?;
+            drop(signer);
+            let dials = [hub.dials_to("a"), hub.dials_to("b")];
+            let local = a.replica.observe_public_tip_inserts().await;
+            let mut remote = b.replica.observe_public_tip_inserts().await;
+            assert_eq!(a.replica.receive_tip_statements(&[item]).await?, 1);
+            assert!(local.has_changed()?);
+            while b.replica.tip_graph(scope).await?.bookmark("forwarded")? != Some(tip) {
+                remote.changed().await?;
+            }
+            assert_eq!(dials, [hub.dials_to("a"), hub.dials_to("b")]);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+#[derive(Clone, Copy)]
+enum Forward {
+    Seal,
+    ListingWithLocalRow,
+    ListingWithIncomingRow,
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_seal_prefix_reaches_a_quiet_third_device() -> Result<(), Failure> {
+    forward_after_intake(Forward::Seal).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_push_cannot_acknowledge_a_new_checkpoint_listing() -> Result<(), Failure> {
+    forward_after_intake(Forward::ListingWithLocalRow).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_receipt_cannot_acknowledge_a_new_checkpoint_listing() -> Result<(), Failure> {
+    forward_after_intake(Forward::ListingWithIncomingRow).await
+}
+
+async fn forward_after_intake(case: Forward) -> Result<(), Failure> {
+    use super::super::{listing, missed_seals, started_import::NOTHING_REQUIRES_FRAMES};
+    tokio::task::LocalSet::new().run_until(frozen(async {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+        a.follow_main().await?;
+        let domain = a.domain().scope;
+        let scope = a.app_scopes()[0];
+        let full = || Some((&a, crate::Access::Full));
+        let b = enrolled(&root.path().join("b"), &hub, "b", full()).await?;
+        let c = enrolled(&root.path().join("c"), &hub, "c", full()).await?;
+        for resource in a.scopes() {
+            a.replica.set_retention_policy(resource, NOTHING_REQUIRES_FRAMES).await?;
+        }
+        add(&a, 1).await?;
+        if !matches!(case, Forward::Seal) {
+            a.seal_followed(domain).await?;
+        }
+        let source = Settings::node_key(&a.vault)?.public_key();
+        for node in [&b, &c] {
+            listing::joined(node, &a).await?;
+            let (peer, contact) = listing::contact_of(node, &a).await?;
+            listing::exchange(node, (peer, &contact)).await?;
+            node.remove_peer(source).await?;
+        }
+        a.detach().await;
+        targets(&b, std::slice::from_ref(&c)).await?;
+        targets(&c, std::slice::from_ref(&b)).await?;
+        let sb = b.current().ok_or("relay")?;
+        let sc = c.current().ok_or("recipient")?;
+        let recipient = Settings::node_key(&c.vault)?.public_key();
+        let relay = Settings::node_key(&b.vault)?.public_key();
+        start(&b, true).await?;
+        start(&c, true).await?;
+        until(|| sb.live.contains(recipient) && sc.live.contains(relay)).await;
+        b.sync(&*sb.transport).await?;
+        c.sync(&*sc.transport).await?;
+        let idle = || [(&b, &sb, recipient), (&c, &sc, relay)].iter().all(|(node, service, peer)| {
+            !*node.worker_running.borrow() && service.live.is_idle()
+                && !service.live.publishing_or_receiving()
+                && node.retries.lock().unwrap().get(peer).is_none_or(|state| !state.pending.pending())
+        });
+        until(idle).await;
+        assert_eq!(b.replica.frontier(scope).await?, c.replica.frontier(scope).await?);
+        assert_eq!(rows(&c).await?, ["1"]);
+        let link = sb.live.handle(recipient).ok_or("open link")?;
+        let before = sb.live.control_hints.load(Ordering::SeqCst);
+        let mut inserted = c.replica.observe_public_tip_inserts().await;
+        let publishing = sb.live.publishing.lock().await;
+        let gate = Arc::new(Semaphore::new(0));
+        if matches!(case, Forward::ListingWithIncomingRow) {
+            *sb.live.push_gate.lock().unwrap() = Some(gate.clone());
+            add(&c, 2).await?;
+            until(|| sb.live.receiving_push()).await;
+        }
+        let original = c.replica.followed_tip().await;
+        let mut listed = None;
+        match case {
+            Forward::Seal => {
+                a.seal_followed(domain).await?;
+                missed_seals::publish_bookmarks(&a).await?;
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let credentials = a.settings.lock().await.credentials.clone();
+                let receiving = b.settings.lock().await.credentials.clone();
+                let (left, right) = tokio::join!(
+                    link::Link::open_with_budget(near, &a.replica, Settings::node_key(&a.vault)?, credentials, Some(rocky_secure::PeerId::of(relay)), 24*1024),
+                    link::Link::open_with_budget(far, &b.replica, Settings::node_key(&b.vault)?, receiving, None, 24*1024),
+                );
+                for result in [left, right] {
+                    let error = result.err().ok_or("history fit one admission")?;
+                    assert!(matches!(&error, rocky_secure::Error::Application(cause) if cause.is::<link::HistoryAdvanced>()), "{error}");
+                }
+                assert_ne!(b.replica.followed_tip().await, original);
+                assert_eq!(b.replica.followed_tip().await, a.replica.followed_tip().await);
+            }
+            _ => {
+                a.replica.compact(domain, 0).await?;
+                let record = a.replica.unlisted_checkpoints(domain).await?.into_iter()
+                    .find(|record| record.table == scope).ok_or("missing listing")?;
+                a.list_checkpoints(domain).await?;
+                let graph = a.replica.tip_graph(domain).await?;
+                let item = graph.checkpoints_at(record.seal)?.into_iter().find(|signed| signed.statement == record).ok_or("unsigned listing")?;
+                let statement = rocky_secure::TipStatement::Checkpoint(Box::new(item.clone()));
+                let history = a.replica.tip_statements(None, 32).await?;
+                b.replica.receive_tip_statements(&history).await?;
+                listed = Some(statement.id()?);
+                if matches!(case, Forward::ListingWithLocalRow) {
+                    add(&b, 2).await?;
+                } else {
+                    *sb.live.push_gate.lock().unwrap() = None;
+                    gate.add_permits(1);
+                    until(|| !sb.live.receiving_push()).await;
+                    assert_eq!(rows(&b).await?, ["1", "2"]);
+                }
+            }
+        }
+        assert_eq!(original, c.replica.followed_tip().await);
+        let generation = sb.live.linked_scope(recipient, scope).ok_or("cursor")?.0;
+        drop(publishing);
+        until(|| sb.live.linked_scope(recipient, scope).is_some_and(|(next, ..)| next != generation)).await;
+        assert!(sb.live.control_hints.load(Ordering::SeqCst) > before, "the relay never advertised its new statements");
+        loop {
+            let received = match listed {
+                None => c.replica.followed_tip().await == a.replica.followed_tip().await,
+                Some(id) => !c.replica.tip_statements_by_id(&[id]).await?.is_empty(),
+            };
+            if received {
+                break;
+            }
+            inserted.changed().await?;
+        }
+        until(idle).await;
+        if listed.is_some() {
+            assert_eq!(rows(&c).await?, ["1", "2"]);
+        }
+        assert!(!link.is_closed());
+        for node in [&b, &c] {
+            node.detach().await;
+        }
+        Ok(())
+    })).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_a_row_stream_discards_queued_pages_until_the_peer_is_enabled_again()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for remove in [false, true] {
+                let root = tempfile::tempdir()?;
+                let hub = Arc::new(Hub::default());
+                let source = enrolled(&root.path().join("source"), &hub, "source", None).await?;
+                let reader = enrolled(
+                    &root.path().join("reader"),
+                    &hub,
+                    "reader",
+                    Some((&source, crate::Access::Full)),
+                )
+                .await?;
+                let peer = Settings::node_key(&source.vault)?.public_key();
+                let service = reader.current().ok_or("receiver")?;
+                reader.sync(&*service.transport).await?;
+                for index in 1..=99 {
+                    add(&source, index).await?;
+                }
+                let (first, resume_first) = reader.replica.gate_next_receive().await;
+                let stop = async {
+                    first.await?;
+                    let (second, resume_second) = reader.replica.gate_next_receive().await;
+                    resume_first.send(()).map_err(|_| "first page abandoned")?;
+                    second.await?;
+                    assert_eq!(rows(&reader).await?.len(), 32);
+                    let dials = hub.dials_to("source");
+                    if remove {
+                        reader.remove_peer(peer).await?;
+                        service.live.wait_empty().await;
+                    } else {
+                        reader.set_sync(crate::SyncMode::Off).await?;
+                    }
+                    assert!(!service.live.registered(peer));
+                    let _ = resume_second.send(());
+                    Ok::<_, Failure>(dials)
+                };
+                let (interrupted, stopped) = tokio::join!(reader.sync(&*service.transport), stop);
+                assert_eq!(hub.dials_to("source"), stopped?, "{interrupted:?}");
+                assert!(
+                    (32..=64).contains(&rows(&reader).await?.len()),
+                    "queued pages applied after cancellation"
+                );
+                if remove {
+                    targets(&reader, std::slice::from_ref(&source)).await?;
+                } else {
+                    reader.set_sync(crate::SyncMode::Manual).await?;
+                }
+                reader.sync(&*service.transport).await?;
+                assert_eq!(rows(&reader).await?, rows(&source).await?);
+                assert!(reader.replica.blockers().await?.is_empty());
+                reader.detach().await;
+                source.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_publication_signal_visits_no_linked_scopes() -> Result<(), Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair(root.path(), &hub).await?;
+            let service = a.current().ok_or("service")?;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            let id = service.live.id(peer).ok_or("link")?;
+            until(|| !service.live.publishing_or_receiving()).await;
+            a.signal_link(&service, peer, id).await?;
+            let before = *hub.written().borrow();
+            SIGNAL_READS.set(0);
+            a.signal_link(&service, peer, id).await?;
+            assert_eq!(SIGNAL_READS.get(), 0);
+            assert_eq!(*hub.written().borrow(), before);
+            let mut changes = b.replica.observe_tables(Some(&["items"]))?;
+            add(&a, 1).await?;
+            changes.next().await?;
+            assert_eq!(rows(&b).await?, ["1"]);
+            assert!(SIGNAL_READS.get() > 0);
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+async fn prime_publication(node: &Node, peer: PublicKey) -> Result<u64, Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    let service = node.current().ok_or("service")?;
+    for _ in 0..32 {
+        settled(node).await;
+        until(|| service.live.contains(peer) && !service.live.publishing_or_receiving()).await;
+        let id = service.live.id(peer).ok_or("link")?;
+        node.signal_link(&service, peer, id).await?;
+        SIGNAL_READS.set(0);
+        node.signal_link(&service, peer, id).await?;
+        if SIGNAL_READS.get() == 0 && service.live.examined_publication(peer, id).is_some() {
+            return Ok(id);
+        }
+        tokio::task::yield_now().await;
+    }
+    Err("repeated signals never reused the examined publication".into())
+}
+
+async fn check_receipt_invalidation(
+    a: &Node,
+    b: &Node,
+    peer: PublicKey,
+    id: u64,
+    handle: u8,
+) -> Result<(), Failure> {
+    use crate::node::live_links::{ScopeReadGate, ScopeReadSite};
+    let service = a.current().ok_or("service")?;
+    let live = &service.live;
+    let scope = b.app_scopes()[0];
+    let publish = live.publishing.lock().await;
+    let gate = ScopeReadGate::arm(live, ScopeReadSite::Receipt, scope);
+    add(b, handle).await?;
+    gate.entered.acquire().await?.forget();
+    let (generation, _, before) = live.linked_scope(peer, scope).ok_or("link")?;
+    assert!(live.examined_publication(peer, id).is_some());
+    let received = a.replica.frontier(scope).await?;
+    assert_ne!(before, received);
+    gate.resume.add_permits(1);
+    until(|| !live.receiving_push()).await;
+    assert_eq!(live.id(peer), Some(id));
+    let (after, _, cursor) = live.linked_scope(peer, scope).ok_or("link")?;
+    assert_ne!(after, generation);
+    assert_eq!(cursor, received);
+    assert!(
+        live.examined_publication(peer, id).is_none(),
+        "the receipt must invalidate the examined publication before another write"
+    );
+    drop(publish);
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BetweenSignals {
+    Receipt,
+    Seal,
+    RemovalWithNewKeys,
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_between_two_signals_never_hides_the_next_write() -> Result<(), Failure> {
+    use crate::node::live_links::SIGNAL_READS;
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (a, b) = pair_with_access(root.path(), &hub, crate::Access::Full).await?;
+            let service = a.current().ok_or("service")?;
+            let removed = enrolled(
+                &root.path().join("c"),
+                &hub,
+                "c",
+                Some((&a, crate::Access::Read)),
+            )
+            .await?;
+            let person = removed.settings.lock().await.identity;
+            removed.detach().await;
+            let peer = PrivateKey::from_bytes(&b.vault.get("node")?).public_key();
+            a.follow_main().await?;
+            super::super::listing::joined(&b, &a).await?;
+            let mut handle = 0;
+            for event in [
+                BetweenSignals::Receipt,
+                BetweenSignals::Seal,
+                BetweenSignals::RemovalWithNewKeys,
+            ] {
+                let id = prime_publication(&a, peer).await?;
+                let (view, examined) = service
+                    .live
+                    .examined_publication(peer, id)
+                    .ok_or("unprimed link")?;
+                match event {
+                    BetweenSignals::Receipt => {
+                        handle += 1;
+                        check_receipt_invalidation(&a, &b, peer, id, handle).await?;
+                    }
+                    BetweenSignals::Seal => a.seal_followed(a.domain().scope).await?,
+                    BetweenSignals::RemovalWithNewKeys => {
+                        a.revoke(crate::enrollment::Revoke::Identity(person))
+                            .await?;
+                    }
+                }
+                if !matches!(event, BetweenSignals::Receipt) && service.live.id(peer) == Some(id) {
+                    assert!(
+                        view.read(&a.replica)
+                            .await
+                            .is_none_or(|now| !examined.same_inputs(now)),
+                        "{event:?} must change the publication inputs or replace the link"
+                    );
+                }
+                SIGNAL_READS.set(0);
+                handle += 1;
+                add(&a, handle).await?;
+                until_rows(&b, handle).await?;
+                assert!(SIGNAL_READS.get() > 0, "{event:?}");
+            }
+            prime_publication(&a, peer).await?;
+            a.detach().await;
+            b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+async fn until_rows(node: &Node, count: u8) -> Result<(), Failure> {
+    let mut changes = node.replica.observe_tables(Some(&["items"]))?;
+    while rows(node).await?.len() < usize::from(count) {
+        changes.next().await?;
+    }
+    Ok(())
 }

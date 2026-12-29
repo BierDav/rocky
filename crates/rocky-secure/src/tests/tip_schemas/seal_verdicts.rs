@@ -416,7 +416,7 @@ async fn a_verdict_that_arrives_after_its_tip_closed_still_decides_the_seal() {
     let tip = devices.publish(full.followed_tip().await, covered).await;
     partial.pull(lineage, full).await;
     assert!(partial.waiting(lineage).await.is_some());
-    let mut close = sign_seal(lineage, tip, Vec::new()).statement;
+    let mut close = sign_seal(lineage, tip, Vec::new()).into_statement();
     close.action = rocky_credentials::SealAction::Close;
     let close = rocky_credentials::SignedSeal::sign(close, lineage.publisher()).unwrap();
     partial

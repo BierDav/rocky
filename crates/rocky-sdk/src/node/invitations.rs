@@ -120,6 +120,7 @@ impl Node {
             redeemed.device.node,
             redeemed.device.identity,
             redeemed.listed,
+            None,
         );
         if redeemed.first {
             self.activity

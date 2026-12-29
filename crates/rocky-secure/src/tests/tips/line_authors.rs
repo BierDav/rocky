@@ -123,7 +123,7 @@ async fn lose_a_plain_continue_race() -> LostRace {
     b.follow_bookmark(f.public.domain, "main").await.unwrap();
     let common = insert(&f, &a, 1, "Common").await;
     b.receive(common.clone()).await.unwrap();
-    let statement = seal(&f, &a).await.statement;
+    let statement = seal(&f, &a).await.into_statement();
     let seals = [
         issuer_endorsed(&f, statement.clone()),
         issuer_endorsed(&f, statement),
@@ -323,7 +323,7 @@ async fn a_node_whose_losing_tip_was_sealed_again_needs_a_new_line_node() {
         .unwrap();
     let common = insert(&f, &winner, 1, "Common").await;
     loser.receive(common).await.unwrap();
-    let statement = seal(&f, &winner).await.statement;
+    let statement = seal(&f, &winner).await.into_statement();
     let mut seals = [
         issuer_endorsed(&f, statement.clone()),
         issuer_endorsed(&f, statement),
@@ -340,7 +340,7 @@ async fn a_node_whose_losing_tip_was_sealed_again_needs_a_new_line_node() {
         .unwrap();
     let lost_write = insert(&f, &loser, 2, "On the losing tip").await;
     let lost = loser.followed_tip().await;
-    let nested = issuer_endorsed(&f, seal(&f, &loser).await.statement);
+    let nested = issuer_endorsed(&f, seal(&f, &loser).await.into_statement());
     loser
         .receive_tip_statements(&moved_to(&f, &nested))
         .await
@@ -382,7 +382,7 @@ async fn a_close_racing_a_continue_does_not_let_either_line_rejoin() {
     main(&f, &replica).await;
     insert(&f, &replica, 1, "Common").await;
     let tip = replica.followed_tip().await;
-    let continuing = seal(&f, &replica).await.statement;
+    let continuing = seal(&f, &replica).await.into_statement();
     let closing = SealStatement {
         action: SealAction::Close,
         ..continuing.clone()
@@ -705,4 +705,76 @@ async fn a_device_expiring_before_the_last_scope_compacts_does_not_advance_the_m
         report.waiting.as_deref(),
         Some(crate::replica::DEVICE_CREDENTIAL_EXPIRED)
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn history_cost_each_losing_continuation_is_resolved_once_across_header_pages() {
+    use rocky_credentials::testing::{measure_history, take_history_work};
+    let mut measurements = Vec::new();
+    for depth in [8, 16] {
+        let f = Fixture::with_publisher(PrivateKey::from_bytes(&[71; 32]));
+        let dir = Scratch::new().await;
+        let winner = open(&f, &dir.path().join("won.db"), &PrivateKey::new()).await;
+        let loser = open(&f, &dir.path().join("lost.db"), &PrivateKey::new()).await;
+        let scope = f.public.domain;
+        main(&f, &winner).await;
+        main(&f, &loser).await;
+        let winning = seal(&f, &winner).await;
+        let losing = issuer_endorsed(&f, winning.statement.clone());
+        let target = winning.successor().unwrap().unwrap();
+        winner
+            .receive_tip_statements(&moved_to(&f, &winning))
+            .await
+            .unwrap();
+        let mut history = moved_to(&f, &losing);
+        loser.receive_tip_statements(&history).await.unwrap();
+        let mut frames = Vec::new();
+        for row in 1..=depth {
+            frames.push(insert(&f, &loser, row, "Lost").await);
+            if row < depth {
+                history.extend(advance(&f, &loser).await);
+            }
+        }
+        winner.receive_tip_statements(&history).await.unwrap();
+        assert_eq!(winner.followed_tip().await, target);
+        let last = frames.last().unwrap().operation().unwrap();
+        let writer = last
+            .header
+            .extensions
+            .author(&last.header.public_key)
+            .unwrap();
+        let sequence = last.header.extensions.author_sequence;
+        for frame in frames {
+            winner.receive(frame).await.unwrap();
+        }
+        winner
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .reload_frontier_graphs()
+            .await
+            .unwrap();
+        measure_history();
+        HistoryCost::take();
+        let cut = winner.seal_contents(scope, target, false).await.unwrap();
+        let cost = HistoryCost::take();
+        let work = take_history_work();
+        println!(
+            "history-r8 depth={depth} headers={} source={} target={}",
+            cost.cut_headers, work.source_hops, cost.frame_hops
+        );
+        assert_eq!(cost.cut_headers, usize::from(depth));
+        assert_eq!(
+            cut.advances,
+            vec![AuthorMark {
+                author: writer,
+                sequence
+            }]
+        );
+        measurements.push((depth, work.source_hops, cost.frame_hops));
+    }
+    for (depth, source, target) in measurements {
+        assert_eq!(source, usize::from(depth));
+        assert_eq!(target, 1);
+    }
 }

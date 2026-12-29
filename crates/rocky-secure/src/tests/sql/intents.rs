@@ -538,7 +538,8 @@ async fn a_seal_ends_rewinds_and_makes_drops_final() {
     for frame in [earlier.clone(), later.clone()] {
         assert_eq!(carol.receive(frame).await.unwrap(), ReceiveStatus::Applied);
     }
-    carol.seal_replayed_for_test(t.salaries).await.unwrap();
+    crate::tests::seal_main(&carol, &t.publisher, t.domain).await;
+    carol.finalize_path(t.domain).await.unwrap();
     assert_eq!(
         undo_records(&carol).await,
         0,

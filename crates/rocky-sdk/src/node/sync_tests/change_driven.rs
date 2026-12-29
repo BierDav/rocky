@@ -550,12 +550,111 @@ async fn a_retry_wakeup_still_initializes_an_unattempted_peer() -> Result<(), Fa
                     .unwrap_or_else(PoisonError::into_inner)
                     .is_empty()
             );
-            let outcome = a.sync_pass(&*transport(&a).await?, true, true).await?;
+            let outcome = a.sync_pass(&*transport(&a).await?, PassKind::Retry).await?;
             assert_eq!(outcome.status.state, SyncState::Connected);
             assert!(!outcome.retry);
             assert_eq!(rows(&b).await?, ["1"]);
             a.detach().await;
             b.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewals_that_cannot_finish_pause_longer_each_time() -> Result<(), Failure> {
+    use crate::enrollment::fault::{STOP, Stage};
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let _clock = rocky_platform::entropy::simulation::seed(1048);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let member = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&admin, crate::Access::Full)),
+            )
+            .await?;
+            let network = transport(&member).await?;
+            rocky_platform::entropy::simulation::pass(Duration::from_secs(365 * 86400));
+            let mut previous = Duration::ZERO;
+            for _ in 0..3 {
+                STOP.with(|stop| stop.set(Some((Stage::Renewed, 0))));
+                let _ = member.sync_pass(&*network, PassKind::Background).await;
+                assert!(STOP.with(std::cell::Cell::get).is_none());
+                let deadline = member.renewal_retry().deadline().ok_or("no pause")?;
+                let pause = deadline - tokio::time::Instant::now();
+                assert!(pause > previous);
+                previous = pause;
+                tokio::time::advance(pause).await;
+            }
+            member.sync_pass(&*network, PassKind::Background).await?;
+            assert!(!member.renewal_retry().failing());
+            member.detach().await;
+            admin.detach().await;
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_renewals_back_off_across_wakes_but_manual_sync_tries_immediately()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let _clock = rocky_platform::entropy::simulation::seed(1047);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let member = enrolled(
+                &root.path().join("b"),
+                &hub,
+                "b",
+                Some((&admin, crate::Access::Full)),
+            )
+            .await?;
+            let network = transport(&member).await?;
+            hub.set_down("a", "b", true);
+            rocky_platform::entropy::simulation::pass(Duration::from_secs(365 * 86400));
+            let mut previous = Duration::ZERO;
+            for _ in 0..3 {
+                let before = hub.dials_to("a");
+                assert!(
+                    member
+                        .sync_pass(&*network, PassKind::Background)
+                        .await
+                        .is_err()
+                );
+                let attempts = hub.dials_to("a");
+                assert!(attempts > before);
+                let deadline = member.retry_deadline().ok_or("no retry scheduled")?;
+                let pause = deadline - tokio::time::Instant::now();
+                assert!(pause > previous);
+                previous = pause;
+                for kind in [PassKind::Retry, PassKind::Background] {
+                    assert!(member.sync_pass(&*network, kind).await.is_err());
+                    assert_eq!(hub.dials_to("a"), attempts);
+                    assert_eq!(member.retry_deadline(), Some(deadline));
+                }
+                tokio::time::advance(pause).await;
+            }
+            assert!(
+                member
+                    .sync_pass(&*network, PassKind::Background)
+                    .await
+                    .is_err()
+            );
+            let attempts = hub.dials_to("a");
+            hub.set_down("a", "b", false);
+            assert!(!member.renewal_retry().ready());
+            member.sync_once().await?;
+            assert!(hub.dials_to("a") > attempts);
+            assert!(member.replica.device_credential_valid().await);
+            assert!(member.renewal_retry().deadline().is_none());
+            member.detach().await;
+            admin.detach().await;
             Ok(())
         }))
         .await

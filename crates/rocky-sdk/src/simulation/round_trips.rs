@@ -1,3 +1,5 @@
+mod slow_link;
+
 use super::cluster::{Member, SCHEMA};
 use crate::{
     Failure,
@@ -52,8 +54,6 @@ impl Pair {
             written: 0,
         };
         pair.open_sync_and_close(&[PHONE]).await?;
-        pair.hub
-            .set_distance(WATCH, PHONE, ONE_WAY_FAR_ABOVE_ANY_LOCAL_WAIT);
         Ok(pair)
     }
     async fn open_sync_and_close(&mut self, writers: &[&str]) -> Result<Spent, Failure> {
@@ -94,6 +94,8 @@ async fn a_reopened_device_syncs_over_one_link_and_asks_only_for_what_differs()
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut pair = Pair::paired(root.path()).await?;
+            pair.hub
+                .set_distance(WATCH, PHONE, ONE_WAY_FAR_ABOVE_ANY_LOCAL_WAIT, None);
             let mut spent = Vec::new();
             for writers in [&[][..], &[PHONE], &[WATCH], &[WATCH, PHONE]] {
                 spent.push(pair.open_sync_and_close(writers).await?);
@@ -105,6 +107,66 @@ async fn a_reopened_device_syncs_over_one_link_and_asks_only_for_what_differs()
                 "nothing new, a change on the phone, on the watch, and on both"
             );
             Ok(())
+        })
+        .await
+}
+
+const FAR_MORE_SEALS_THAN_ONE_PASS_FINALIZES: u64 = 40;
+const OUTLASTS_A_LOADED_CI_HOST: Duration = Duration::from_secs(60);
+
+impl Pair {
+    async fn phone_seals_while_the_watch_is_away() -> Result<(tempfile::TempDir, Self), Failure> {
+        let root = tempfile::tempdir()?;
+        let mut pair = Self::paired(root.path()).await?;
+        for seal in 0..FAR_MORE_SEALS_THAN_ONE_PASS_FINALIZES {
+            pair.phone.write(&format!("restock{seal}"), seal).await?;
+            assert!(pair.phone.database()?.seal().await?);
+        }
+        pair.watch.open(&pair.hub).await?;
+        Ok((root, pair))
+    }
+    async fn watch_reaches_the_phones_final_seal(&self) -> Result<(), Failure> {
+        let latest = self.phone.database()?.compaction().await?.finalized;
+        assert!(latest.is_some());
+        tokio::time::timeout(OUTLASTS_A_LOADED_CI_HOST, async {
+            while self.watch.database()?.compaction().await?.finalized != latest {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Ok::<_, Failure>(())
+        })
+        .await
+        .map_err(|_| "the watch stopped before the phone's final seal")??;
+        assert_eq!(self.watch.keys().await?, self.phone.keys().await?);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn one_sync_is_enough_to_finalize_every_missed_seal() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_root, mut pair) = Pair::phone_seals_while_the_watch_is_away().await?;
+            pair.watch.sync().await?;
+            pair.watch_reaches_the_phones_final_seal().await?;
+            pair.watch.close().await?;
+            pair.phone.close().await
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_device_closes_cleanly_while_missed_seals_are_finalized_and_has_them_after_reopening()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_root, mut pair) = Pair::phone_seals_while_the_watch_is_away().await?;
+            pair.watch.sync().await?;
+            pair.watch.close().await?;
+            pair.watch.open(&pair.hub).await?;
+            pair.watch.sync().await?;
+            pair.watch_reaches_the_phones_final_seal().await?;
+            pair.watch.close().await?;
+            pair.phone.close().await
         })
         .await
 }

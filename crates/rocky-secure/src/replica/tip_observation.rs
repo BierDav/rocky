@@ -1,4 +1,5 @@
 use super::abandoned_writes::SeenAuthors;
+use super::headers::HeaderPaths;
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -103,20 +104,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(headers)
     }
-    pub(super) fn visible_header(
-        &self,
-        graph: &TipGraph,
-        header: &headers::ScannedHeader,
-    ) -> Result<bool, Error> {
-        let author = header.author.ok_or_else(|| denied("node author missing"))?;
-        self.visible_frame(
-            graph,
-            header.tip,
-            author,
-            header.author_sequence,
-            self.workspace.tip,
-        )
-    }
     pub(crate) async fn seal_frontier(
         &self,
         scope: Scope,
@@ -128,14 +115,14 @@ impl<A: RowApplication> Inner<A> {
         if close {
             self.refuse_pruned_close(scope).await?;
         }
-        let graph = self.scope_graph(scope)?;
-        let inherited = self.inherited_marks(&graph)?;
+        let mut paths = HeaderPaths::new(self, scope)?;
+        let inherited = self.inherited_marks(&paths.graph)?;
         let mut seen = SeenAuthors::after(&inherited);
         let headers = self
             .domain_headers_from(scope, self.engine_matches())
             .await?;
-        self.fold_authors(&graph, &mut seen, headers)?;
-        self.gap_free_cut(&graph, scope, seen, inherited, close)
+        self.fold_authors(&mut seen, &mut paths, headers)?;
+        self.gap_free_cut(&paths.graph, scope, seen, inherited, close)
             .await
     }
     async fn gap_free_cut(
@@ -351,15 +338,21 @@ impl<A: RowApplication> Inner<A> {
     }
     fn fold_authors(
         &self,
-        graph: &TipGraph,
         seen: &mut SeenAuthors,
+        paths: &mut HeaderPaths,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        let before = HistoryCost::frame_hops();
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.cut_headers += headers.len());
         for header in headers {
             let author = header.author.ok_or_else(|| denied("node author missing"))?;
-            let visible = self.visible_header(graph, &header)?;
+            let visible = paths.visible::<A>(&header, author)?;
             seen.add(author, &header, visible);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        HistoryCost::count(|c| c.cut_hops += c.frame_hops - before);
         Ok(())
     }
     fn sealed_baseline(&self, graph: &TipGraph) -> Result<Arc<[AuthorMark]>, Error> {
@@ -502,13 +495,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         self.fold_headers(
             scope,
-            |inner| {
-                let graph = inner.scope_graph(scope)?;
-                let inherited = inner.inherited_marks(&graph)?;
-                Ok((SeenAuthors::after(&inherited), inherited, graph))
+            |inner, graph| {
+                let inherited = inner.inherited_marks(graph)?;
+                Ok((SeenAuthors::after(&inherited), inherited))
             },
-            async |inner, (seen, _, graph), headers| inner.fold_authors(graph, seen, headers),
-            async |inner, (seen, inherited, graph)| {
+            async |inner, (seen, _), paths, headers| inner.fold_authors(seen, paths, headers),
+            async |inner, (seen, inherited), graph| {
                 if close {
                     inner.refuse_pruned_close(scope).await?;
                 }
@@ -526,23 +518,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let found = self
             .fold_headers(
                 scope,
-                |inner| {
-                    let graph = inner.scope_graph(scope)?;
-                    let sealed = inner.sealed_baseline(&graph)?;
+                |inner, graph| {
                     Ok(EpochScan {
-                        graph,
-                        sealed,
+                        sealed: inner.sealed_baseline(graph)?,
                         bases: BTreeMap::new(),
                         found: EarlierEpochWrites::Covered,
                     })
                 },
-                async |inner, scan, headers| {
+                async |inner, scan, paths, headers| {
                     if scan.found != EarlierEpochWrites::Unsealed {
-                        inner.scan_earlier_epochs(scan, headers).await?;
+                        inner.scan_earlier_epochs(scan, paths, headers).await?;
                     }
                     Ok(())
                 },
-                async |inner, scan| {
+                async |inner, scan, _| {
                     inner
                         .earlier_epoch
                         .store(scan.found != EarlierEpochWrites::Covered, Ordering::Relaxed);
@@ -578,7 +567,6 @@ impl<A: RowApplication> Inner<A> {
 }
 
 struct EpochScan {
-    graph: Arc<TipGraph>,
     sealed: Arc<[AuthorMark]>,
     bases: BTreeMap<ResourceScope, Option<Arc<[AuthorMark]>>>,
     found: EarlierEpochWrites,
@@ -588,6 +576,7 @@ impl<A: RowApplication> Inner<A> {
     async fn scan_earlier_epochs(
         &mut self,
         scan: &mut EpochScan,
+        paths: &mut HeaderPaths,
         headers: Vec<headers::ScannedHeader>,
     ) -> Result<(), Error> {
         for header in headers {
@@ -601,7 +590,7 @@ impl<A: RowApplication> Inner<A> {
                 .find(|key| key.scope == header.scope)
                 .map(|key| key.generation);
             if current.is_none_or(|current| header.generation >= current)
-                || !self.visible_header(&scan.graph, &header)?
+                || !paths.visible::<A>(&header, author)?
             {
                 continue;
             }
@@ -609,21 +598,27 @@ impl<A: RowApplication> Inner<A> {
                 scan.found = EarlierEpochWrites::Unsealed;
                 return Ok(());
             }
-            if !scan.bases.contains_key(&header.scope) {
-                let frontier = match self.served_checkpoint(header.scope).await? {
-                    Some((_, signed)) => match signed.statement.seal {
-                        Some(seal) => Some(
-                            scan.graph
-                                .seal_frontier(scan.graph.seal_by_id(seal).map_err(credential)?)
-                                .map_err(credential)?,
-                        ),
+            let base = match scan.bases.entry(header.scope) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let frontier = match self.served_checkpoint(header.scope).await? {
+                        Some((_, signed)) => match signed.statement.seal {
+                            Some(seal) => Some(
+                                paths
+                                    .graph
+                                    .seal_frontier(
+                                        paths.graph.seal_by_id(seal).map_err(credential)?,
+                                    )
+                                    .map_err(credential)?,
+                            ),
+                            None => None,
+                        },
                         None => None,
-                    },
-                    None => None,
-                };
-                scan.bases.insert(header.scope, frontier);
-            }
-            if let Some(Some(base)) = scan.bases.get(&header.scope)
+                    };
+                    entry.insert(frontier)
+                }
+            };
+            if let Some(base) = base
                 && !covers(base, &header, author)
             {
                 scan.found = EarlierEpochWrites::Unbased;
@@ -637,11 +632,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn tip_observation(&self, scope: Scope) -> Result<TipObservation, Error> {
         self.fold_headers(
             scope,
-            |inner| {
-                let graph = inner.scope_graph(scope)?;
-                Ok((inner.sealed_baseline(&graph)?, graph, None, 0))
-            },
-            async |inner, (baseline, graph, verdict_frames, operations), headers| {
+            |inner, graph| Ok((inner.sealed_baseline(graph)?, None, 0)),
+            async |inner, (baseline, verdict_frames, operations), paths, headers| {
                 let verdict_frames = match verdict_frames {
                     Some(known) => known,
                     None => verdict_frames.insert(inner.verdict_frames().await?),
@@ -651,14 +643,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     let writes = !verdict_frames.contains(&(author, header.author_sequence));
                     if writes
                         && !covers(baseline, &header, author)
-                        && inner.visible_header(graph, &header)?
+                        && paths.visible::<A>(&header, author)?
                     {
                         *operations += 1;
                     }
                 }
                 Ok(())
             },
-            async |inner, (_, _, _, operations_since_seal)| {
+            async |inner, (_, _, operations_since_seal), _| {
                 Ok(TipObservation {
                     bookmark: inner
                         .workspace
@@ -767,17 +759,17 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn needs_line_node(&self, time: u64) -> bool {
         self.workspace.followed.is_some()
             && self.device_credential_valid(time)
-            && match &self.node_author {
-                None => true,
-                Some(author) => {
-                    author.key.public_key() != self.config.node.public_key()
-                        && !self.valid_node_credential(
-                            &author.credentials,
-                            author.key.public_key(),
-                            time,
-                        )
-                }
-            }
+            && !self.node_author_valid(time)
+    }
+    pub(super) fn signs_with_a_retired_key(&self, time: u64) -> bool {
+        self.node_author.is_some() && !self.node_author_valid(time)
+    }
+    fn node_author_valid(&self, time: u64) -> bool {
+        self.node_author.as_ref().is_some_and(|author| {
+            let key = author.key.public_key();
+            key == self.config.node.public_key()
+                || self.valid_node_credential(&author.credentials, key, time)
+        })
     }
     async fn authored_unsealed_on_line(&self, node: PublicKey) -> Result<bool, Error> {
         let author = node.as_bytes().to_vec();

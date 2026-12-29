@@ -40,6 +40,24 @@ enum HeaderSource {
     Placement,
 }
 
+pub(crate) struct PlacementAnswer {
+    request: PlacementRequest,
+    offered: Vec<u64>,
+    pub(crate) stored: usize,
+}
+impl PlacementAnswer {
+    pub(crate) fn proves_absent(&self, author: WriterId, sequence: u64) -> bool {
+        let asked = self.request.author == author
+            && (self.request.from..=self.request.to).contains(&sequence);
+        let answer_reaches_it = self
+            .offered
+            .iter()
+            .max()
+            .is_none_or(|last| *last > sequence);
+        asked && answer_reaches_it && !self.offered.contains(&sequence)
+    }
+}
+
 struct PlacementPlan {
     authority: u64,
     tip: TipId,
@@ -56,13 +74,26 @@ struct PlacementPlan {
 }
 
 impl<A: RowApplication> Inner<A> {
-    async fn placement_plan(&self, domain: Scope) -> Result<PlacementPlan, Error> {
+    async fn placement_plan(
+        &self,
+        domain: Scope,
+        after_bases_at: &[Commitment],
+    ) -> Result<PlacementPlan, Error> {
         let path = self.path_seals(domain)?;
+        let first_open = if after_bases_at.is_empty() {
+            0
+        } else {
+            let replaced: BTreeSet<_> = after_bases_at.iter().copied().collect();
+            self.path_ids(domain)?
+                .iter()
+                .position(|seal| replaced.contains(seal))
+                .map_or(0, |base| base + 1)
+        };
         let scopes = self.readiness_scopes(domain).await?;
         let held_scopes = self.custody_scopes(now()?)?;
         let (held, last) = self.held_positions(domain, &scopes, &held_scopes).await?;
         let mut checks = Vec::new();
-        for (index, seal) in path.iter().enumerate() {
+        for (index, seal) in path.iter().enumerate().skip(first_open) {
             let id = seal.id().map_err(credential)?;
             if self.finalized_depth(domain, id).await?.is_some() {
                 continue;
@@ -208,6 +239,7 @@ impl<A: RowApplication> Inner<A> {
                 .then_with(|| a.1.cmp(&b.1))
         });
         let mut bytes = 0usize;
+        let mut paths = tips::SealPaths::sealed(&seal);
         for (decoded, header, source) in candidates {
             let e = &decoded.extensions;
             if staged.contains(&decoded.hash()) {
@@ -229,7 +261,8 @@ impl<A: RowApplication> Inner<A> {
                 let Some(chain) = self.find_chain(e.chain).await? else {
                     continue;
                 };
-                if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+                if !paths
+                    .path::<A>(self.graph_for(domain)?, e.tip)?
                     .admits(request.author, e.author_sequence)?
                 {
                     continue;
@@ -285,7 +318,7 @@ impl<A: RowApplication> Inner<A> {
         request: PlacementRequest,
         placements: Vec<Placement>,
         chains: Vec<CredentialChain>,
-    ) -> Result<usize, Error> {
+    ) -> Result<PlacementAnswer, Error> {
         if placements.len() > MAX_PLACEMENTS || chains.len() > MAX_PLACEMENTS {
             return Err(denied("placement page quota"));
         }
@@ -315,6 +348,7 @@ impl<A: RowApplication> Inner<A> {
         let custody = self.custody_scopes(time)?;
         let mut verified = Vec::new();
         let mut offered = Vec::new();
+        let mut paths = tips::SealPaths::sealed(&seal);
         for Placement(bytes) in placements {
             let header = crate::wire::verified_header(&bytes)?;
             let e = &header.extensions;
@@ -327,7 +361,8 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Err(denied("placement outside its request"));
             }
-            if !Self::sealed_frame_path(self.graph_for(domain)?, e.tip, &seal)?
+            if !paths
+                .path::<A>(self.graph_for(domain)?, e.tip)?
                 .admits(request.author, e.author_sequence)?
             {
                 return Err(denied("placement not inside the seal's state"));
@@ -357,9 +392,13 @@ impl<A: RowApplication> Inner<A> {
         })?;
         if let Some(peer) = peer {
             self.finalization_observation
-                .reply(&self.known_peers, peer, request, offered);
+                .reply(&self.known_peers, peer, request, offered.clone());
         }
-        Ok(stored)
+        Ok(PlacementAnswer {
+            request,
+            offered,
+            stored,
+        })
     }
     pub(in crate::replica) async fn place_superseded(
         &self,
@@ -641,11 +680,7 @@ impl<A: RowApplication> Inner<A> {
                     && (self.lists_checkpoints() || self.owns_key(signed.signer()))
             });
             let verified = match reader_depth {
-                Some(depth) => self
-                    .seal_bounds(id)
-                    .await?
-                    .iter()
-                    .any(|(at, _)| *at == depth),
+                Some(depth) => self.cut_at(id, depth).await?.is_some(),
                 _ => false,
             };
             if !publishes
@@ -698,12 +733,18 @@ impl<A: RowApplication> Inner<A> {
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn wanted_placements(&self) -> Result<Vec<PlacementRequest>, Error> {
+        self.wanted_placements_after(&[]).await
+    }
+    pub(crate) async fn wanted_placements_after(
+        &self,
+        after_bases_at: &[Commitment],
+    ) -> Result<Vec<PlacementRequest>, Error> {
         let plan = {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
             let Some((domain, _)) = inner.workspace.followed.clone() else {
                 return Ok(Vec::new());
             };
-            inner.placement_plan(domain).await?
+            inner.placement_plan(domain, after_bases_at).await?
         };
         let mut requests: Vec<PlacementRequest> = Vec::new();
         for (at, seal, previous) in &plan.checks {
@@ -730,14 +771,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         plan.introductions.frontier(scope.table, Some(*at)),
                     )
                     .await?;
-                gaps.extend(compaction::blocking_gaps(
-                    inner.resolved_frontier(seal)?.as_ref(),
-                    &starts,
-                    &[(*scope, *scope_id)],
-                    &plan.held,
-                    &plan.last,
-                    MAX_REQUESTS * MAX_PLACEMENTS,
-                ));
+                gaps.extend(
+                    inner
+                        .blocking_gaps(
+                            inner.resolved_frontier(seal)?.as_ref(),
+                            &starts,
+                            *scope,
+                            &plan.held,
+                            &plan.last,
+                            MAX_REQUESTS * MAX_PLACEMENTS,
+                        )
+                        .await?,
+                );
             }
             for (author, position) in gaps {
                 if requests.iter().any(|request| {
@@ -784,23 +829,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
         request: PlacementRequest,
         page: PlacementPage,
     ) -> Result<usize, Error> {
-        self.receive_placements_from(None, request, page).await
+        let answer = self.receive_placements_from(None, request, page).await?;
+        Ok(answer.stored)
     }
     pub(crate) async fn receive_placements_from(
         &self,
         peer: impl Into<Option<PublicKey>>,
         request: PlacementRequest,
         page: PlacementPage,
-    ) -> Result<usize, Error> {
+    ) -> Result<PlacementAnswer, Error> {
         let peer = peer.into();
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
-        let stored = inner
+        let answer = inner
             .receive_placements(peer, request, page.headers, page.chains)
             .await?;
-        if stored > 0 {
+        if answer.stored > 0 {
             inner.publish_revision().await?;
         }
-        Ok(stored)
+        Ok(answer)
     }
     pub async fn equivocations(&self) -> Result<usize, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;

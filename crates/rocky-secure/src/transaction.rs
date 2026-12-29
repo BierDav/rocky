@@ -25,8 +25,12 @@ macro_rules! transaction {
                     owner.untouch();
                     let result: ::core::result::Result<_, $crate::Error> = async {
                         let $name = &mut *owner;
+                        let before = $name.conn.connection().total_changes()?;
                         let body_result: ::core::result::Result<_, $crate::Error> = async { $body }.await;
                         let value = body_result?;
+                        if $name.conn.connection().total_changes()? != before {
+                            $name.finish_sync_roots().await?;
+                        }
                         $name.finish_admission_revision().await?;
                         Ok(value)
                     }
@@ -57,7 +61,8 @@ impl<A: RowApplication> Inner<A> {
         attempt: usize,
         result: Result<T, Error>,
     ) -> Option<Result<T, Error>> {
-        self.move_authority_if_committed(result.is_ok());
+        self.signal_commit(result.is_ok());
+        self.update_direct_if_committed(result.is_ok());
         if result.is_err() {
             self.invalidate_context();
             self.invalidate_held_refresh();

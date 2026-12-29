@@ -66,11 +66,10 @@ impl<A: RowApplication> Inner<A> {
         let (order, domain) = least.ok_or_else(corrupt)?;
         let after_seal = match order.0 {
             0 => None,
-            era => Some(
-                self.finalized_seal_at(domain, era)
-                    .await?
-                    .ok_or_else(corrupt)?,
-            ),
+            era => {
+                let depth = usize::try_from(era).map_err(|_| corrupt())?;
+                Some(*self.path_ids(domain)?.get(depth - 1).ok_or_else(corrupt)?)
+            }
         };
         Ok(ReplayPosition { order, after_seal })
     }

@@ -212,3 +212,52 @@ pub fn chain_verifications_on_this_thread() -> u64 {
 pub fn signature_verifications_on_this_thread() -> u64 {
     crate::memo::SIGNATURE_VERIFICATIONS.with(std::cell::Cell::get)
 }
+
+std::thread_local! {
+    pub(crate) static BOOKMARK_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static BOOKMARK_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub fn bookmark_walks_on_this_thread() -> u64 {
+    BOOKMARK_WALKS.with(std::cell::Cell::get)
+}
+
+pub fn bookmark_moves_on_this_thread() -> u64 {
+    BOOKMARK_MOVES.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct HistoryWork {
+    pub graph_copies: usize,
+    pub seal_checks: usize,
+    pub frontier_folds: usize,
+    pub source_hops: usize,
+    pub opening_visits: usize,
+    pub historic_openings: usize,
+    pub statement_bytes: usize,
+    pub moves: usize,
+}
+
+thread_local! {
+    static HISTORY: std::cell::Cell<Option<HistoryWork>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn measure_history() {
+    HISTORY.set(Some(HistoryWork::default()));
+}
+
+pub fn take_history_work() -> HistoryWork {
+    HISTORY.take().expect("history measurement started")
+}
+
+pub(crate) fn count_history(work: impl FnOnce(&mut HistoryWork)) {
+    if let Some(mut history) = HISTORY.get() {
+        work(&mut history);
+        HISTORY.set(Some(history));
+    }
+}
+
+pub(crate) fn copied_statement(statement: &impl serde::Serialize) {
+    count_history(|work| {
+        work.statement_bytes += crate::encode(statement).expect("signed statement").len()
+    });
+}

@@ -56,8 +56,6 @@ pub enum ServiceError {
     Unreachable(Cause),
     /// The dial timed out, and `std::error::Error::source` yields the transport's error; retry.
     TimedOut(Cause),
-    /// This device's credentials expired and it needs a network to renew them with an admin device.
-    CredentialsExpired,
     /// The database or network is closed.
     Closed(&'static str),
     /// Sync is `Off`.
@@ -120,7 +118,7 @@ impl ServiceError {
     /// A stable snake-case code.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NetworkRequired(_) | Self::CredentialsExpired => "network_required",
+            Self::NetworkRequired(_) => "network_required",
             Self::NetworkAttached | Self::NoRoute { .. } => "rejected",
             Self::Unreachable(_) | Self::TimedOut(_) | Self::NoPeerReached(_) => "unreachable",
             Self::Closed(_) => "closed",
@@ -153,9 +151,6 @@ impl std::fmt::Display for ServiceError {
             ),
             Self::Unreachable(cause) => write!(f, "peer unreachable: {cause}"),
             Self::TimedOut(cause) => write!(f, "dial timed out: {cause}"),
-            Self::CredentialsExpired => {
-                f.write_str("credentials expired; open with a network that reaches an issuer")
-            }
             Self::Closed(handle) => write!(f, "{handle} closed"),
             Self::SyncOff => f.write_str("sync is off; set the sync mode to Manual or Live"),
             Self::NoPeerReached(report) if report.peers.is_empty() => {
@@ -192,7 +187,8 @@ impl std::error::Error for ServiceError {
 pub enum SyncMode {
     /// Neither serves peers nor reaches out.
     Off,
-    /// Serves peers but reaches out only on `sync_now`.
+    /// Serves peers but reaches out only on `sync_now`, and while opening to renew expired
+    /// credentials or finish a first sync.
     Manual,
     /// The default: serves peers and syncs commits automatically.
     Live,
@@ -278,6 +274,7 @@ impl Database {
         self.send(|reply| Request::SetSync(mode, reply)).await
     }
     /// Who this device is, where its data stands and what the network does.
+    /// A locked member gets CredentialsExpired or CredentialsWithdrawn until it syncs with an admin.
     pub async fn status(&self) -> Result<DatabaseStatus, crate::Error> {
         self.send(Request::Status).await
     }

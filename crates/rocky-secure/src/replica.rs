@@ -44,13 +44,16 @@ pub(crate) use replay::KEY_WAITS;
 mod crash;
 #[cfg(any(test, feature = "qualification"))]
 pub use crash::CrashPoint;
+mod elsewhere;
 mod file;
 mod frontiers;
 pub(crate) mod generation;
+mod left_out_heads;
 pub use file::ReplicaFile;
 mod schemas;
 mod staging;
 mod statistics;
+pub(crate) mod sync_roots;
 pub use staging::SchemaStage;
 mod inplace;
 pub use schemas::{
@@ -84,6 +87,7 @@ pub(crate) use records::INTERNED;
 mod stamp_authors;
 pub(crate) use partition::PartitionOffer;
 pub use partition::created_name;
+pub(crate) use placements::PlacementAnswer;
 pub use placements::{MAX_PLACEMENTS, Placement, PlacementPage, PlacementRequest};
 pub(crate) mod publication;
 mod quarantine;
@@ -111,11 +115,15 @@ pub use tip_observation::{
     TipObservation,
 };
 pub(crate) mod tips;
-pub use tips::{LineNode, MigrationPending, TipStatement};
+pub use tips::{LineNode, MigrationPending, TipCandidate, TipStatement};
 mod typed;
 mod unreadable;
 mod workspace;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DEFER_FRAME: Hash;
+}
 #[cfg(test)]
 thread_local! {
     static HELD_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -158,8 +166,8 @@ pub use checkpoint::{
     SealedTransaction, SetSummary, SignedCheckpoint,
 };
 pub use generation::{EngineStatus, GenerationStatus};
-pub(crate) use held::HeldWalk;
 pub use held::{CurrentValue, HeldChange, HeldField, HeldIntent, HeldKind, HeldRow, SignedVoid};
+pub(crate) use held::{HeldStep, HeldTokens, HeldWalk};
 pub use migrate::ProjectionPlan;
 use p2panda_core::validate_backlink;
 use p2panda_store::operations::LocalOperationStore;
@@ -427,6 +435,11 @@ mod byte_fields {
 type AppliedHead = (Hash, p2panda_core::Header<Extensions>);
 type AppliedHeads = HashMap<ResourceScope, (TipId, Vec<AppliedHead>)>;
 
+struct ImportSource {
+    checkpoint: Commitment,
+    peer: PublicKey,
+}
+
 pub(super) struct Inner<A> {
     pub(super) conn: Arc<ScopedConnection>,
     pub(super) app: Arc<A>,
@@ -449,6 +462,13 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     frontier_headers: std::sync::Mutex<tips::StoredHeaders>,
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
+    #[cfg(test)]
+    pub(crate) alignment_visits: AtomicU64,
+    pub(crate) alignment_rows: AtomicU64,
+    #[cfg(test)]
+    pub(crate) span_rows: AtomicU64,
+    #[cfg(test)]
+    pub(crate) finalized_expansions: AtomicU64,
     #[cfg(test)]
     frontier_queries: AtomicU64,
     #[cfg(test)]
@@ -475,6 +495,8 @@ pub(super) struct Inner<A> {
     catalog: BTreeMap<Commitment, rocky_core::ApplicationManifest>,
     path_fields: std::sync::Mutex<BTreeMap<(TipId, TipId), schemas::PathFields>>,
     graph_cache: std::sync::Mutex<tips::GraphCache>,
+    listed_tips: Option<tips::ListedTips>,
+    decision_path: std::sync::Mutex<replay::DecisionPath>,
     pub(super) workspace: workspace::Workspace,
     line_nodes: BTreeMap<TipId, identity::NodeAuthor>,
     line_node_failure: Option<rocky_core::LineNodeFailure>,
@@ -489,6 +511,8 @@ pub(super) struct Inner<A> {
     pub(super) authority: u64,
     authority_moves_on_commit: bool,
     membership_events: watch::Sender<()>,
+    tip_inserts: watch::Sender<()>,
+    public_tips_on_commit: bool,
     pub(super) authority_events: watch::Sender<u64>,
     recovery_events: watch::Sender<i64>,
     membership_revision: MembershipRevision,
@@ -501,12 +525,16 @@ pub(super) struct Inner<A> {
     local: std::sync::Mutex<Option<LocalGrants>>,
     deferred_maintenance: BTreeSet<ResourceScope>,
     statistics_due: u64,
-    importing: BTreeSet<ResourceScope>,
+    bootstrap_intent: BTreeSet<ResourceScope>,
+    bootstrap_generation: u64,
     waits: BTreeMap<Hash, WaitReason>,
     blocked: incoming::Blocked,
+    elsewhere: std::sync::Mutex<elsewhere::Elsewhere>,
     settled: std::sync::Mutex<Option<BTreeSet<Hash>>>,
     #[cfg(test)]
     pending_attempts: u64,
+    #[cfg(test)]
+    pub(crate) pending_headers_read: AtomicU64,
     ahead: BTreeMap<Hash, (PublicKey, u64)>,
     earlier_epoch: AtomicBool,
     owed_outcomes: Arc<replay::owed::OwedOutcomes>,
@@ -518,7 +546,11 @@ pub(super) struct Inner<A> {
     follow_pass: moves::FollowPass,
     context_epoch: AtomicU64,
     direct: BTreeSet<ResourceScope>,
+    direct_on_commit: BTreeMap<ResourceScope, bool>,
+    released_direct: bool,
+    import_sources: BTreeMap<ResourceScope, ImportSource>,
     rederive_marked: std::sync::atomic::AtomicBool,
+    rebuilds_waiting_at: Option<(u64, u64)>,
     pragma_free_deferral: replay::PragmaFreeDeferral,
     recompacted: Option<compaction::Recompaction>,
     local_selectors: std::sync::Mutex<Option<LocalSelectors>>,
@@ -854,12 +886,14 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::VERDICT_SCHEMA,
         roles::SCHEMA,
         applied_before::SCHEMA,
+        left_out_heads::SCHEMA,
         keys::SCHEMA,
         chains::SCHEMA,
         publication::SCHEMA,
         publication::INTENT_SCHEMA,
         bulk::SCHEMA,
         positions::SCHEMA,
+        sync_roots::SCHEMA,
         quarantine::SCHEMA,
         authority::SCHEMA,
         lanes::SCHEMA,
@@ -1000,10 +1034,35 @@ fn config_tables(
     rocky_credentials::WholeTables::new(manifest, &scopes.into_iter().collect::<Vec<_>>())
         .map_err(credential)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpeningAuthority {
+    Current,
+    AwaitingRenewal,
+}
+impl OpeningAuthority {
+    fn of(config: &SecureConfig, removals: &RevocationSet, time: u64) -> Result<Self, Error> {
+        let chain = &config.credentials;
+        if chain.expires() > time && !chain.ended_by_removals(removals).map_err(credential)? {
+            return Ok(Self::Current);
+        }
+        if chain.holder_ended(removals).map_err(credential)? {
+            return Err(denied("invalid or revoked credential"));
+        }
+        Ok(Self::AwaitingRenewal)
+    }
+    fn check_keys_at(self, chain: &CredentialChain, time: u64) -> u64 {
+        match self {
+            Self::Current => time,
+            Self::AwaitingRenewal => time.min(chain.expires().saturating_sub(1)),
+        }
+    }
+}
+
 fn check_config(
     config: &SecureConfig,
     manifest: &rocky_core::ApplicationManifest,
     whole_tables: &rocky_credentials::WholeTables,
+    authority: OpeningAuthority,
 ) -> Result<(), Error> {
     if config
         .credentials
@@ -1024,11 +1083,17 @@ fn check_config(
                 .map_err(credential)?,
         )
         .map_err(credential)?;
+    let time = authority.check_keys_at(&config.credentials, now()?);
+    let unrevoked = RevocationSet::new();
+    let policy = match authority {
+        OpeningAuthority::Current => &config.revocations,
+        OpeningAuthority::AwaitingRenewal => &unrevoked,
+    };
     let (grants, selectors) = config
         .credentials
-        .verified(config.publisher, &config.revocations, now()?, whole_tables)
+        .verified(config.publisher, policy, time, whole_tables)
         .map_err(credential)?
-        .selectors(config.node.public_key(), &config.revocations, now()?)
+        .selectors(config.node.public_key(), policy, time)
         .map_err(credential)?;
     let mut seen_scopes = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
@@ -1128,12 +1193,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .link(certificate.clone())
                 .map_err(credential)?;
         }
-        check_config(&config, &manifest, &whole_tables)?;
+        let supplied = OpeningAuthority::of(&config, &config.revocations, now()?)?;
+        check_config(&config, &manifest, &whole_tables, supplied)?;
         let (current, history) = keys::split(std::mem::take(&mut config.keys));
         config.keys = current;
         let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
         let opened = DatabaseOwner::open_read_through(path.as_path(), file.connection()?).await;
-        file.hand_over();
+        let mut opening = file.hand_over();
         let (owner, raw) = opened?;
         let conn = Arc::new(ScopedConnection::new(raw, None, SCHEMA));
         if rocky_platform::fs::len(path.as_path()).is_ok_and(|len| len > 0) {
@@ -1193,6 +1259,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             frontier_headers: Default::default(),
             migration_syntax: Default::default(),
             #[cfg(test)]
+            alignment_visits: AtomicU64::new(0),
+            alignment_rows: AtomicU64::new(0),
+            #[cfg(test)]
+            span_rows: AtomicU64::new(0),
+            #[cfg(test)]
+            finalized_expansions: AtomicU64::new(0),
+            #[cfg(test)]
             frontier_queries: AtomicU64::new(0),
             #[cfg(test)]
             frontier_decodes: AtomicU64::new(0),
@@ -1221,6 +1294,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             catalog: BTreeMap::new(),
             path_fields: Default::default(),
             graph_cache: Default::default(),
+            listed_tips: None,
+            decision_path: Default::default(),
             line_nodes: BTreeMap::new(),
             line_node_failure: None,
             lanes: Default::default(),
@@ -1232,6 +1307,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             authority: 1,
             authority_moves_on_commit: false,
             membership_events: watch::channel(()).0,
+            tip_inserts: watch::channel(()).0,
+            public_tips_on_commit: false,
             authority_events: watch::channel(1).0,
             recovery_events: watch::channel(0).0,
             membership_revision: MembershipRevision::default(),
@@ -1246,12 +1323,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             local_selectors: Default::default(),
             deferred_maintenance: BTreeSet::new(),
             statistics_due: 0,
-            importing: BTreeSet::new(),
+            bootstrap_intent: BTreeSet::new(),
+            bootstrap_generation: 0,
             waits: BTreeMap::new(),
             blocked: Default::default(),
+            elsewhere: Default::default(),
             settled: std::sync::Mutex::new(Some(BTreeSet::new())),
             #[cfg(test)]
             pending_attempts: 0,
+            #[cfg(test)]
+            pending_headers_read: AtomicU64::new(0),
             ahead: BTreeMap::new(),
             earlier_epoch: AtomicBool::new(false),
             owed_outcomes: Arc::new(replay::owed::OwedOutcomes::unknown_since_the_start()),
@@ -1263,7 +1344,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             follow_pass: Default::default(),
             context_epoch: AtomicU64::new(0),
             direct: BTreeSet::new(),
+            direct_on_commit: BTreeMap::new(),
+            released_direct: false,
+            import_sources: BTreeMap::new(),
             rederive_marked: std::sync::atomic::AtomicBool::new(true),
+            rebuilds_waiting_at: None,
             pragma_free_deferral: Default::default(),
             recompacted: None,
             notifications,
@@ -1392,6 +1477,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .await?;
                 inner.create_admission_context().await?;
             }
+            for statement in sync_roots::capture_schema() {
+                inner.conn.execute(statement, ()).await?;
+            }
             if fresh {
                 if inner.manifest != genesis.hash() && bootstrap.is_none() {
                     return Err(denied(
@@ -1452,9 +1540,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         return Err(denied("enrollment genesis mismatch"));
                     }
                     let statements = tips::graph_statements(graph);
-                    for statement in &statements {
-                        statement.verify(inner.config.publisher, graph, None)?;
-                    }
+                    tips::verify_history(graph, inner.config.publisher, statements.iter())?;
                     let mut graph = graph.clone();
                     graph
                         .exclude_revoked(&inner.config.revocations)
@@ -1482,7 +1568,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 }
             } else {
                 inner.load_schemas().await?;
-                inner.load_tip_graphs().await?;
+                inner.load_opening_tips(&mut opening).await?;
+                let database = inner
+                    .config
+                    .credentials
+                    .database_context(inner.config.publisher)
+                    .map_err(credential)?;
+                if !inner.graphs.contains_key(&database.scope) {
+                    return Err(denied("credentials belong to another database"));
+                }
                 if inner.workspace.followed.is_some() {
                     identity =
                         generation::identity(inner.workspace.tip, inner.config.node.public_key())?;
@@ -1505,7 +1599,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Ok(())
         })?;
         inner.load_schemas().await?;
-        inner.load_tip_graphs().await?;
+        inner.load_opening_tips(&mut opening).await?;
+        opening.seed_comparison(&mut inner).await?;
+        drop(opening);
         if !inner.schema_switching().await?
             && let Err(replay::BrokenReference(violation)) = inner.finish_or_discard_plan().await?
         {
@@ -1514,16 +1610,32 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a recorded projection rebuild would break a foreign key and is discarded"
             );
         }
-        inner.load_typed().await?;
+        let time = now()?;
+        let authority = OpeningAuthority::of(&inner.config, &inner.config.revocations, time)?;
+        if let Some(merged) = &inner.opening_revocations {
+            OpeningAuthority::of(&inner.config, merged, time)?;
+        }
+        inner.load_typed(authority).await?;
         inner.load_partitions().await?;
         inner.revision = inner.stored_revision().await?;
         inner.notifications.send_replace(inner.revision);
         let revisions = inner.notifications.subscribe();
-        inner.local_grants(now()?)?;
-        inner.validate_keys(now()?)?;
+        match authority {
+            OpeningAuthority::Current => inner.validate_keys(&inner.local_grants(time)?)?,
+            OpeningAuthority::AwaitingRenewal => {
+                let chain = &inner.config.credentials;
+                let original = inner.resolve_chain(
+                    chain,
+                    inner.config.node.public_key(),
+                    &RevocationSet::new(),
+                    authority.check_keys_at(chain, time),
+                )?;
+                inner.validate_keys(&original)?;
+            }
+        }
         inner.adopt_keys().await?;
         inner.load_direct().await?;
-        inner.rebuild_voided().await?;
+        inner.rebuild_queued_scopes().await?;
         inner.verify_open().await.map_err(|error| match error {
             Error::Corrupt(reason) => Error::Application(Box::new(ReplicaDiverged { reason })),
             error => error,
@@ -1595,6 +1707,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .frames
             .subscribe()
     }
+    pub async fn observe_public_tip_inserts(&self) -> watch::Receiver<()> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .tip_inserts
+            .subscribe()
+    }
     pub async fn observe_membership(&self) -> watch::Receiver<()> {
         self.inner
             .lock(crate::replica::Class::Background)
@@ -1625,13 +1744,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn clock_wait(&self) -> Result<Option<std::time::Duration>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let postponed = inner.postponed_repeat()?;
         let Some(stamp) = inner.ahead.values().map(|(_, stamp)| *stamp).min() else {
-            return Ok(None);
+            return Ok(postponed);
         };
         let due = stamp.saturating_sub(MAX_CLOCK_AHEAD.as_micros() as u64);
-        Ok(Some(std::time::Duration::from_micros(
-            due.saturating_sub(micros()?),
-        )))
+        let ahead = std::time::Duration::from_micros(due.saturating_sub(micros()?));
+        Ok(Some(
+            postponed.map_or(ahead, |postponed| postponed.min(ahead)),
+        ))
     }
     pub fn observe_revision(&self) -> watch::Receiver<u64> {
         self.revisions.clone()
@@ -1867,10 +1988,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
     }
     pub async fn set_importing(&self, scopes: BTreeSet<ResourceScope>) {
-        self.inner
-            .lock(crate::replica::Class::Background)
-            .await
-            .importing = scopes;
+        let mut inner = self.inner.lock(Class::Background).await;
+        if inner.bootstrap_intent != scopes {
+            inner.bootstrap_intent = scopes;
+            inner.bootstrap_generation = inner.bootstrap_generation.wrapping_add(1);
+        }
     }
     pub async fn durable_commit(&self) -> u64 {
         self.inner
@@ -1910,11 +2032,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         {
             return Err(denied("key differs from retained crypto state"));
         }
+        let current = inner.local_grants(now()?)?;
         inner.config.keys.push(key);
-        if let Err(error) = inner.validate_keys(now()?) {
+        if let Err(error) = inner.validate_keys(&current) {
             inner.config.keys.pop();
             return Err(error);
         }
+        inner.bump_authority();
         drop(inner);
         self.settle().await
     }
@@ -1985,6 +2109,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .config
             .revocations
             .clone()
+    }
+    pub async fn removals_end(&self, credentials: &CredentialChain) -> Result<bool, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        credentials
+            .ended_by_removals(&inner.config.revocations)
+            .map_err(credential)
     }
     pub async fn revocation_digest(&self) -> Result<Commitment, Error> {
         self.inner
@@ -2212,9 +2342,8 @@ impl<A: RowApplication> Inner<A> {
                 && grant.rights.contains(&Right::Read)
         })
     }
-    fn validate_keys(&self, time: u64) -> Result<(), Error> {
-        let readable: BTreeSet<_> = self
-            .local_grants(time)?
+    fn validate_keys(&self, grants: &[rocky_core::ResourceGrant]) -> Result<(), Error> {
+        let readable: BTreeSet<_> = grants
             .iter()
             .filter(|grant| grant.rows == RowSelection::All && grant.rights.contains(&Right::Read))
             .map(|grant| grant.scope)
@@ -2267,24 +2396,29 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        let operation = frame.operation_ref()?;
-        let frame_manifest = self.manifest_of_tip(operation.header.extensions.tip)?;
-        if !self.catalog.contains_key(&frame_manifest)
-            && self.frame_reach(frame)? == tips::FrameReach::Held
-        {
+        let header = &frame.operation_ref()?.header;
+        let grants = self.verify_header_authority(header, frame.chain()?.credentials(), time)?;
+        if self.needs_schema_to_hold(frame)? {
             return Err(denied("held source schema is not installed"));
         }
-        self.verify_header_authority(&operation.header, frame.chain()?.credentials(), time)
+        Ok(grants)
+    }
+    fn needs_schema_to_hold(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let header = &frame.operation_ref()?.header;
+        let schema = self.manifest_of_tip(header.extensions.tip)?;
+        let extension = &header.extensions;
+        Ok(self
+            .opening_key(extension.scope, extension.generation)
+            .is_some()
+            && self.definition_at(&schema).is_none()
+            && self.frame_reach(frame)? == tips::FrameReach::Held
+            && !self.can_hold_without_schema(frame)?)
     }
     pub(super) fn admitted_frame_authority(
         &self,
         frame: &EncryptedFrame,
-        time: u64,
     ) -> Result<Vec<rocky_core::ResourceGrant>, Error> {
-        self.verify_frame(frame, time).or_else(|_| {
-            let authored_at = frame.operation_ref()?.header.timestamp / 1_000_000;
-            self.verify_frame(frame, authored_at)
-        })
+        self.verify_frame_authority(frame, frame.operation_ref()?.header.timestamp / 1_000_000)
     }
     pub(super) fn historical_frame_authority(
         &self,
@@ -2313,21 +2447,7 @@ impl<A: RowApplication> Inner<A> {
         self.header_authority(header, credentials, &self.config.revocations, time)
     }
     pub(super) fn standing(&self, credentials: &CredentialChain) -> Result<Standing, Error> {
-        let ending = self
-            .config
-            .revocations
-            .ending(credentials)
-            .map_err(credential)?;
-        if ending.iter().any(|revocation| {
-            revocation.statement.mode == rocky_credentials::RevocationMode::Compromised
-        }) {
-            return Ok(Standing::Distrusted);
-        }
-        Ok(ending
-            .iter()
-            .map(|revocation| revocation.statement.time)
-            .min()
-            .map_or(Standing::Unrevoked, |at| Standing::Departed { at }))
+        Standing::of(credentials, &self.config.revocations)
     }
     pub(super) fn written_before_departure(
         &self,
@@ -2636,6 +2756,21 @@ pub(super) enum Standing {
     Departed { at: u64 },
     Distrusted,
 }
+impl Standing {
+    fn of(credentials: &CredentialChain, revocations: &RevocationSet) -> Result<Self, Error> {
+        let ending = revocations.ending(credentials).map_err(credential)?;
+        if ending.iter().any(|revocation| {
+            revocation.statement.mode == rocky_credentials::RevocationMode::Compromised
+        }) {
+            return Ok(Self::Distrusted);
+        }
+        Ok(ending
+            .iter()
+            .map(|revocation| revocation.statement.time)
+            .min()
+            .map_or(Self::Unrevoked, |at| Self::Departed { at }))
+    }
+}
 
 enum PragmaValue {
     Text(&'static str),
@@ -2772,15 +2907,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(added);
         }
         self.revise_membership();
-        let authority_changed = !added.is_empty()
-            || self.config.revocations.certificates().any(|certificate| {
-                let node = certificate.capability.subject;
-                merged.ends_node_of(certificate.issuer, node, false)
-                    != self
-                        .config
-                        .revocations
-                        .ends_node_of(certificate.issuer, node, false)
-            });
+        let authority_changed = !self.config.revocations.same_authority(&merged);
         let membership_changed = merged
             .certificates()
             .ne(self.config.revocations.certificates());

@@ -16,7 +16,7 @@ test-support = []
 rocky-core.workspace = true
 rocky-platform.workspace = true
 p2panda-core = "=0.5.2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_bytes = "0.11"
 serde_json = "1"
 chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }

@@ -259,10 +259,9 @@ impl<A: RowApplication> Inner<A> {
                 Some(last) => {
                     let bound = match id {
                         Some(id) => self
-                            .seal_bounds(id)
+                            .cut_at(id, last.depth)
                             .await?
-                            .iter()
-                            .any(|(depth, _)| *depth == last.depth),
+                            .is_some_and(|cut| cut.seal == last.seal),
                         None => false,
                     };
                     let based = match state {

@@ -7,6 +7,7 @@ pub struct ReplicaFile {
 
 struct Reader {
     conn: ScopedConnection,
+    opening: tokio::sync::Mutex<tips::OpeningTips>,
     format_checked: bool,
     found_sidecars: bool,
 }
@@ -33,6 +34,19 @@ impl ReplicaFile {
             None => Ok(None),
         }
     }
+    pub async fn committed_schema_record(
+        &self,
+        scope: rocky_core::Scope,
+        pending: Commitment,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(reader) = self.reader()? else {
+            return Ok(None);
+        };
+        if !reader.format_checked {
+            check_replica_format_of(&reader.conn).await?;
+        }
+        schemas::committed_schema_record(&reader.conn, scope, pending).await
+    }
     pub async fn installed_tip_schema(
         &self,
         scope: rocky_core::Scope,
@@ -45,7 +59,8 @@ impl ReplicaFile {
         if !reader.format_checked {
             check_replica_format_of(&reader.conn).await?;
         }
-        schemas::installed_tip_schema_of(&reader.conn, scope, publisher, from).await
+        let mut opening = reader.opening.lock().await;
+        schemas::installed_tip_schema_of(&reader.conn, &mut opening, scope, publisher, from).await
     }
     pub(super) fn connection(&self) -> Result<Option<&crate::sqlite::Connection>, Error> {
         Ok(self.reader()?.map(|reader| reader.conn.connection()))
@@ -53,8 +68,11 @@ impl ReplicaFile {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-    pub(super) fn hand_over(mut self) {
-        drop(self.reader.take());
+    pub(super) fn hand_over(mut self) -> tips::OpeningTips {
+        self.reader
+            .take()
+            .map(|reader| reader.opening.into_inner())
+            .unwrap_or_default()
     }
     fn reader(&self) -> Result<Option<&Reader>, Error> {
         if let Some(reader) = self.reader.get() {
@@ -76,6 +94,7 @@ impl ReplicaFile {
                 None,
                 SCHEMA,
             ),
+            opening: Default::default(),
             format_checked: false,
             found_sidecars,
         }))

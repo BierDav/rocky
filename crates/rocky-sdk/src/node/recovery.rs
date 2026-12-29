@@ -1,3 +1,4 @@
+use super::tips::SealMode;
 use super::*;
 use rocky_core::{Blocker, ClearsBy, Scope};
 use rocky_secure::EarlierEpochWrites;
@@ -35,6 +36,9 @@ fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
 
 impl Node {
     pub(crate) async fn recover_locally(&self) -> Result<Vec<Blocker>, Failure> {
+        if self.settings.require_current().is_err() {
+            return Ok(Vec::new());
+        }
         if let Some(installation) = &self.managed
             && self
                 .replica
@@ -72,14 +76,19 @@ impl Node {
         &self,
         relieving: rocky_secure::ReliefRequests,
     ) -> Result<bool, Failure> {
-        self.seal_written().await?;
+        let scope = self.domain().scope;
+        let observed = self.replica.tip_observation(scope).await?;
+        if observed.operations_since_seal > 0 {
+            self.seal_observed(scope, observed.tip, SealMode::RequireProgress)
+                .await?;
+        }
         let Some(alone_since) = self.only_device().await? else {
             return Ok(false);
         };
         self.before_relief_prunes().await?;
         pruned(
             self.replica
-                .compact_as_only_replica(self.domain().scope, alone_since, relieving)
+                .compact_as_only_replica(scope, alone_since, relieving)
                 .await,
         )
     }
@@ -92,8 +101,11 @@ impl Node {
         {
             return Ok(false);
         }
-        if self.relief_seal_due().await?
-            && let Err(error) = self.seal_written().await
+        let scope = self.domain().scope;
+        if let Some(tip) = self.relief_seal_due(scope).await?
+            && let Err(error) = self
+                .seal_observed(scope, tip, SealMode::RequireProgress)
+                .await
         {
             self.activity
                 .record_changed(crate::activity::ActivityKind::RoutineSealFailed {
@@ -101,23 +113,22 @@ impl Node {
                 });
         }
         self.finalize_seals().await;
-        let scope = self.domain().scope;
         let relieved = pruned(self.replica.relieve_history(scope, relieving).await)?;
         self.list_checkpoints(scope).await?;
         Ok(relieved)
     }
-    async fn relief_seal_due(&self) -> Result<bool, Failure> {
+    async fn relief_seal_due(&self, scope: Scope) -> Result<Option<rocky_core::TipId>, Failure> {
         if self.routine_sealing == crate::RoutineSealing::Manual
             || self.settings.lock().await.admin_links().is_none()
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let observed = self.replica.tip_observation(self.domain().scope).await?;
+        let observed = self.replica.tip_observation(scope).await?;
         if observed.operations_since_seal < OPERATIONS_WORTH_A_RELIEF_SEAL {
-            return Ok(false);
+            return Ok(None);
         }
         let own = Settings::node_key(&self.vault)?.public_key();
-        Ok(self.live_lower_admins(own).await == 0)
+        Ok((self.live_lower_admins(own).await == 0).then_some(observed.tip))
     }
     #[cfg(not(test))]
     async fn before_relief_prunes(&self) -> Result<(), Failure> {
@@ -198,7 +209,7 @@ impl Node {
             match self.replica.earlier_epoch_writes(scope).await? {
                 EarlierEpochWrites::Unsealed => {
                     sealing = true;
-                    return self.seal_for_members().await;
+                    return self.seal_for_members(SealMode::RequireProgress).await;
                 }
                 EarlierEpochWrites::Unbased => {
                     self.compact_for_members(scope).await?;
@@ -292,7 +303,8 @@ impl Node {
                 return Ok(due.then(|| crate::SealSkip::NoTipAuthority(error.to_string())));
             }
             if routine_due {
-                self.seal_observed(scope, observed).await?;
+                self.seal_observed(scope, observed, SealMode::RequireProgress)
+                    .await?;
             }
             Ok::<_, Failure>(None)
         }

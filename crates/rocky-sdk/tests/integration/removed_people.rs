@@ -91,10 +91,15 @@ async fn a_removed_device_that_learns_its_removal_purges_its_data_and_refuses_co
     learns_its_removal(&household.member).await?;
     revoked(read(&household.member).await)?;
     revoked(commit(&household.member, "Bread").await)?;
+    revoked(
+        rocky_sdk::extension::sign(&household.member.database, "rocky.ext.test", b"test").await,
+    )?;
+    revoked(household.member.database.renew().await)?;
     household.member.close().await;
     let reopened = Device::open(&household.root.path().join("member"), None).await?;
     revoked(read(&reopened).await)?;
     revoked(commit(&reopened, "Butter").await)?;
+    revoked(rocky_sdk::extension::sign(&reopened.database, "rocky.ext.test", b"test").await)?;
     reopened.close().await;
     household.owner.close().await;
     Ok(())

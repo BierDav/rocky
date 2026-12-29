@@ -2,9 +2,10 @@ use super::*;
 use rocky_credentials::PeerId;
 use tokio::io::{ReadHalf, WriteHalf};
 
-pub(crate) const HANDSHAKE_VERSION: u32 = 46;
+pub(crate) const HANDSHAKE_VERSION: u32 = 49;
 pub const CHANNELS: u16 = 6;
 pub(super) mod admission;
+pub use crate::replica::sync_roots::{PublicationStamp, PublicationView};
 pub use admission::{Admitted, Comparison, Greeting};
 pub mod channels;
 mod lanes;
@@ -115,6 +116,7 @@ impl ScopeState {
 }
 
 pub struct Link {
+    pub publication_view: std::sync::Arc<PublicationView>,
     pub peer: PublicKey,
     pub comparison: Comparison,
     pub held: Vec<ResourceScope>,
@@ -150,6 +152,17 @@ impl std::fmt::Display for AuthorityChanged {
     }
 }
 impl std::error::Error for AuthorityChanged {}
+#[derive(Debug)]
+pub struct HistoryAdvanced {
+    pub received: usize,
+    pub first_sent: Option<Commitment>,
+}
+impl std::fmt::Display for HistoryAdvanced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another connection is needed to finish exchanging tip history")
+    }
+}
+impl std::error::Error for HistoryAdvanced {}
 #[derive(Debug)]
 pub struct Busy;
 impl std::fmt::Display for Busy {
@@ -203,6 +216,26 @@ impl Link {
             (local, credentials),
             expected,
             HANDSHAKE_VERSION,
+            MAX_SECURE_BYTES,
+        ))
+        .await
+    }
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_budget<A: RowApplication>(
+        stream: impl SessionStream + 'static,
+        replica: &EncryptedReplica<A>,
+        local: PrivateKey,
+        credentials: CredentialChain,
+        expected: Option<PeerId>,
+        budget: usize,
+    ) -> Result<Admitted, Error> {
+        Box::pin(Self::open_as(
+            stream,
+            replica,
+            (local, credentials),
+            expected,
+            HANDSHAKE_VERSION,
+            budget,
         ))
         .await
     }
@@ -220,6 +253,7 @@ impl Link {
             (local, credentials),
             expected,
             version,
+            MAX_SECURE_BYTES,
         ))
         .await
     }
@@ -229,6 +263,7 @@ impl Link {
         local: (PrivateKey, CredentialChain),
         expected: Option<PeerId>,
         version: u32,
+        budget: usize,
     ) -> Result<Admitted, Error> {
         let span = tracing::debug_span!(
             "admission",
@@ -242,7 +277,7 @@ impl Link {
             async {
                 timeout(
                     ADMISSION_LIMIT,
-                    Self::admit(stream, replica, local, expected, version),
+                    Self::admit(stream, replica, local, expected, version, budget),
                 )
                 .await
                 .map_err(|_| timed_out("link admission timeout"))?
@@ -332,6 +367,11 @@ pub(crate) async fn scope_tokens<A: RowApplication>(
         .collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCOPE_TOKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 async fn scope_states<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scopes: &[ResourceScope],
@@ -346,8 +386,6 @@ async fn scope_states<A: RowApplication>(
             .revocations
             .exchange_digest(now()?)
             .map_err(credential)?;
-        let mut metadata_by_domain =
-            std::collections::HashMap::<rocky_core::Scope, Vec<Commitment>>::new();
         let mut read = Vec::with_capacity(scopes.len());
         for &scope in scopes {
             let frontier = inner.frontier(scope).await?;
@@ -356,31 +394,16 @@ async fn scope_states<A: RowApplication>(
                 .iter()
                 .map(|log| (log.author, log.held))
                 .collect();
-            let metadata = match metadata_by_domain.entry(scope.domain) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut metadata = Vec::new();
-                    if let Some(graph) = inner.graphs.get(&scope.domain) {
-                        for seal in graph.seals() {
-                            metadata.push(seal.id().map_err(credential)?);
-                        }
-                        for opening in graph.openings() {
-                            metadata.push(opening.id().map_err(credential)?);
-                        }
-                        for movement in graph.moves() {
-                            metadata.push(movement.id().map_err(credential)?);
-                        }
-                        for checkpoint in graph.checkpoints() {
-                            metadata.push(checkpoint.id().map_err(credential)?);
-                        }
-                    }
-                    metadata.sort_unstable();
-                    metadata.dedup();
-                    entry.insert(metadata)
-                }
-            };
-            let bytes = encode(&(logs, metadata.as_slice(), revocations))?;
-            read.push((scope, bytes, frontier, inner.importing(scope).await?));
+            let metadata = inner.graph_token(scope.domain)?;
+            let bytes = encode(&(logs, metadata, revocations))?;
+            #[cfg(test)]
+            SCOPE_TOKEN_BYTES.update(|total| total + bytes.len());
+            read.push((
+                scope,
+                bytes,
+                frontier,
+                inner.import_incomplete(scope).await?,
+            ));
         }
         (read, inner.flusher.clone(), inner.locked_commit())
     };
@@ -589,7 +612,7 @@ mod tests {
     fn only_current_link_name_and_handshake_label() {
         assert_eq!(
             session_label(HANDSHAKE_VERSION),
-            "rocky.link.v46",
+            "rocky.link.v49",
             "the cryptographic handshake accepts one current version"
         );
     }
@@ -748,6 +771,32 @@ pub(crate) mod testing {
                 Some(PeerId::of(expected))
             ),
             Link::open(far, server, server_key, server_chain, None),
+        )
+    }
+    pub(crate) async fn links_with_budget<A: RowApplication, B: RowApplication>(
+        (client, client_key, client_chain): End<'_, A>,
+        (server, server_key, server_chain): End<'_, B>,
+        budget: usize,
+    ) -> (Result<Admitted, Error>, Result<Admitted, Error>) {
+        let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
+        let expected = PeerId::of(server_key.public_key());
+        tokio::join!(
+            Link::admit(
+                near,
+                client,
+                (client_key, client_chain),
+                Some(expected),
+                HANDSHAKE_VERSION,
+                budget
+            ),
+            Link::admit(
+                far,
+                server,
+                (server_key, server_chain),
+                None,
+                HANDSHAKE_VERSION,
+                budget
+            ),
         )
     }
     pub(crate) async fn greeted<A: RowApplication, B: RowApplication>(

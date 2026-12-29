@@ -1,13 +1,17 @@
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const FRAGMENT: usize = IO_CHUNK;
 const QUEUE: usize = 64;
+const BULK_BACKLOG: usize = 16;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
+pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
+pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
+const ROW_WINDOWS: usize = 2;
 type Queued = (Vec<u8>, OwnedSemaphorePermit);
 
 #[cfg(any(test, feature = "qualification"))]
@@ -132,7 +136,7 @@ struct State {
     slots: BTreeMap<(bool, u16), Slot>,
     ended_before_the_link: BTreeMap<(bool, u16), u64>,
     unsent_ends: BTreeSet<((bool, u16), u64)>,
-    deferred: Vec<Frame>,
+    deferred: VecDeque<Frame>,
     #[cfg(any(test, feature = "qualification"))]
     session_bytes: Option<usize>,
     #[cfg(test)]
@@ -163,19 +167,45 @@ pub struct Handle {
     admission: Admission,
     direction: bool,
     state: Arc<Mutex<State>>,
-    send: mpsc::Sender<Frame>,
+    send: mpsc::Sender<Outbound>,
+    bulk: Arc<Semaphore>,
     events: tokio::sync::watch::Sender<()>,
+    readmit: Arc<tokio::sync::Notify>,
+    row_windows: Arc<Semaphore>,
+    peer_window_progress: tokio::sync::watch::Sender<rocky_platform::time::Instant>,
+}
+pub struct Outbound {
+    frame: Frame,
+    _bulk: Option<OwnedSemaphorePermit>,
+}
+impl Outbound {
+    fn control(frame: Frame) -> Self {
+        Self { frame, _bulk: None }
+    }
+
+    pub(crate) fn into_frame(self) -> Frame {
+        self.frame
+    }
 }
 pub struct Channels {
     pub handle: Handle,
-    pub outgoing: mpsc::Receiver<Frame>,
+    pub outgoing: mpsc::Receiver<Outbound>,
+}
+#[derive(PartialEq, Eq)]
+enum Lifecycle {
+    Opening,
+    Open,
+    Retired,
 }
 pub(crate) struct Io {
     handle: Handle,
     key: (bool, u16),
     generation: u64,
     receive: mpsc::Receiver<Queued>,
-    closed: bool,
+    sent: Arc<tokio::sync::Notify>,
+    lifecycle: Lifecycle,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fragment_delay: Duration,
     pub(crate) publication: Option<(usize, rocky_platform::time::Instant)>,
     pub(crate) decoded: usize,
     pub(crate) opened: web_time::Instant,
@@ -199,7 +229,14 @@ impl Channels {
                 direction,
                 state: Default::default(),
                 send,
+                bulk: Arc::new(Semaphore::new(BULK_BACKLOG)),
                 events: tokio::sync::watch::channel(()).0,
+                readmit: Default::default(),
+                row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
+                peer_window_progress: tokio::sync::watch::channel(
+                    rocky_platform::time::Instant::now(),
+                )
+                .0,
             },
             outgoing,
         }
@@ -410,26 +447,27 @@ impl Channels {
 pub struct Reconcile {
     handle: Handle,
     generation: u64,
-    closed: bool,
+    needs_finish: bool,
 }
 impl Reconcile {
+    fn finish(&self) -> Frame {
+        Frame::new(
+            self.handle.direction,
+            Message::Reconcile {
+                generation: self.generation,
+                started: false,
+            },
+        )
+    }
+
     pub async fn close(mut self) -> Result<(), Error> {
         if self.handle.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
-        timeout(
-            TIMEOUT,
-            self.handle.send.send(Frame::new(
-                self.handle.direction,
-                Message::Reconcile {
-                    generation: self.generation,
-                    started: false,
-                },
-            )),
-        )
-        .await
-        .map_err(|_| timed_out("link reconcile close timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))?;
+        timeout(TIMEOUT, self.handle.enqueue(self.finish(), false))
+            .await
+            .map_err(|_| timed_out("link reconcile close timeout"))??;
+        self.needs_finish = false;
         let mut events = self.handle.events.subscribe();
         timeout(TIMEOUT, async {
             loop {
@@ -452,37 +490,22 @@ impl Reconcile {
         })
         .await
         .map_err(|_| timed_out("link reconcile finish timeout"))??;
-        self.mark_closed();
         Ok(())
     }
-    fn mark_closed(&mut self) {
-        self.closed = true;
+}
+impl Drop for Reconcile {
+    fn drop(&mut self) {
         let mut state = self
             .handle
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.needs_finish {
+            self.handle.queue_locked(&mut state, self.finish());
+        }
         if state.reconciling.get(&self.handle.direction) == Some(&self.generation) {
             state.reconciling.remove(&self.handle.direction);
-        }
-        self.handle.events.send_replace(());
-    }
-}
-impl Drop for Reconcile {
-    fn drop(&mut self) {
-        if !self.closed {
-            let finish = Frame::new(
-                self.handle.direction,
-                Message::Reconcile {
-                    generation: self.generation,
-                    started: false,
-                },
-            );
-            if self.handle.queue(finish) {
-                self.mark_closed();
-            } else {
-                self.closed = true;
-            }
+            self.handle.events.send_replace(());
         }
     }
 }
@@ -503,16 +526,54 @@ impl Handle {
             .traffic
             .clone()
     }
-    fn queue(&self, frame: Frame) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.queue_locked(&mut state, frame)
+    fn queue_locked(&self, state: &mut State, frame: Frame) {
+        if state.closed || self.send.is_closed() {
+            return;
+        }
+        if state.deferred.is_empty()
+            && let Ok(room) = self.send.try_reserve()
+        {
+            room.send(Outbound::control(frame));
+        } else {
+            state.deferred.push_back(frame);
+        }
     }
-    fn queue_locked(&self, state: &mut State, frame: Frame) -> bool {
-        let Err(mpsc::error::TrySendError::Full(frame)) = self.send.try_send(frame) else {
-            return true;
+    fn next_deferred(&self, state: &mut State) -> Option<Frame> {
+        let frame = state.deferred.pop_front()?;
+        if state.deferred.is_empty() {
+            self.events.send_replace(());
+        }
+        Some(frame)
+    }
+    async fn enqueue(&self, frame: Frame, bulk: bool) -> Result<(), Error> {
+        let permit = if bulk {
+            Some(
+                self.bulk
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ended(LinkEnded::Link))?,
+            )
+        } else {
+            None
         };
-        state.deferred.push(frame);
-        false
+        loop {
+            let place = self
+                .send
+                .reserve()
+                .await
+                .map_err(|_| ended(LinkEnded::Link))?;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(earlier) = self.next_deferred(&mut state) {
+                place.send(Outbound::control(earlier));
+            } else {
+                place.send(Outbound {
+                    frame,
+                    _bulk: permit,
+                });
+                return Ok(());
+            }
+        }
     }
     fn end(&self, key: (bool, u16), generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -568,12 +629,12 @@ impl Handle {
     pub async fn write(
         &self,
         writer: &mut Writer,
-        frame: Frame,
-        outgoing: &mut mpsc::Receiver<Frame>,
+        frame: Outbound,
+        outgoing: &mut mpsc::Receiver<Outbound>,
     ) -> Result<(), Error> {
         let mut finished = None;
         let mut ends = Vec::new();
-        let mut batch = std::collections::VecDeque::from([frame]);
+        let mut batch = VecDeque::from([frame.into_frame()]);
         let mut written = 0;
         while let Some(frame) = batch.pop_front() {
             if let Message::Reconcile {
@@ -590,7 +651,7 @@ impl Handle {
             }
             batch.extend(self.take_deferred(outgoing));
             if batch.is_empty() && written < FRAGMENT {
-                batch.extend(outgoing.try_recv());
+                batch.extend(outgoing.try_recv().map(Outbound::into_frame));
             }
         }
         writer.flush().await?;
@@ -600,26 +661,12 @@ impl Handle {
         }
         Ok(())
     }
-    fn take_deferred(&self, outgoing: &mpsc::Receiver<Frame>) -> Vec<Frame> {
+    fn take_deferred(&self, outgoing: &mpsc::Receiver<Outbound>) -> Vec<Frame> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !outgoing.is_empty() {
             return Vec::new();
         }
-        let frames = std::mem::take(&mut state.deferred);
-        for frame in &frames {
-            if let Message::Reconcile {
-                generation,
-                started: false,
-            } = frame.message
-                && state.reconciling.get(&frame.direction) == Some(&generation)
-            {
-                state.reconciling.remove(&frame.direction);
-            }
-        }
-        if !frames.is_empty() {
-            self.events.send_replace(());
-        }
-        frames
+        std::iter::from_fn(|| self.next_deferred(&mut state)).collect()
     }
     #[cfg(test)]
     fn pause_after_end_queued(
@@ -662,6 +709,9 @@ impl Handle {
             .unwrap_or_else(PoisonError::into_inner)
             .retired_frames
     }
+    pub async fn readmission_requested(&self) {
+        self.readmit.notified().await;
+    }
     pub fn is_closed(&self) -> bool {
         self.send.is_closed()
             || self
@@ -671,6 +721,8 @@ impl Handle {
                 .closed
     }
     pub fn close(&self) {
+        self.row_windows.close();
+        self.bulk.close();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.unsent_ends.clear();
@@ -705,24 +757,27 @@ impl Handle {
             state.reconciling.insert(self.direction, generation);
             generation
         };
-        let lease = Reconcile {
+        let mut lease = Reconcile {
             handle: self.clone(),
             generation,
-            closed: false,
+            needs_finish: false,
         };
         timeout(
             TIMEOUT,
-            self.send.send(Frame::new(
-                self.direction,
-                Message::Reconcile {
-                    generation,
-                    started: true,
-                },
-            )),
+            self.enqueue(
+                Frame::new(
+                    self.direction,
+                    Message::Reconcile {
+                        generation,
+                        started: true,
+                    },
+                ),
+                false,
+            ),
         )
         .await
-        .map_err(|_| timed_out("link reconcile start timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))?;
+        .map_err(|_| timed_out("link reconcile start timeout"))??;
+        lease.needs_finish = true;
         Ok(lease)
     }
 
@@ -745,7 +800,10 @@ impl Handle {
                 events.borrow_and_update();
                 let drained = {
                     let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.slots.values().all(|slot| slot.closed) && state.reconciling.is_empty()
+                    state.closed
+                        || (state.slots.values().all(|slot| slot.closed)
+                            && state.reconciling.is_empty()
+                            && state.deferred.is_empty())
                 };
                 if drained {
                     return Ok(());
@@ -829,7 +887,15 @@ impl Handle {
         })
         .await
         .map_err(|_| timed_out("link channel quota timeout"))??;
-        let session = self.session(key, generation, receive, incoming)?;
+        let mut session = self.session(key, generation, receive, incoming)?;
+        let packet = match publication {
+            Some(bytes) => Packet::Publication { generation, bytes },
+            None => Packet::Open { generation },
+        };
+        self.send_frame(key, packet, false).await?;
+        if let SessionIo::Channel(io) = &mut session.stream {
+            io.lifecycle = Lifecycle::Open;
+        }
         #[cfg(any(test, feature = "qualification"))]
         let session = match self
             .state
@@ -840,11 +906,6 @@ impl Handle {
             Some(bytes) => session.with_budget(bytes),
             None => session,
         };
-        let packet = match publication {
-            Some(bytes) => Packet::Publication { generation, bytes },
-            None => Packet::Open { generation },
-        };
-        self.send_frame(key, packet).await?;
         Ok(session)
     }
     fn session(
@@ -865,7 +926,14 @@ impl Handle {
                 key,
                 generation,
                 receive,
-                closed: false,
+                sent: Default::default(),
+                #[cfg(all(test, not(target_family = "wasm")))]
+                fragment_delay: Duration::ZERO,
+                lifecycle: if key.0 == self.direction {
+                    Lifecycle::Opening
+                } else {
+                    Lifecycle::Open
+                },
                 publication,
                 decoded: 0,
                 opened: web_time::Instant::now(),
@@ -876,12 +944,17 @@ impl Handle {
             presented: admission.presented.clone(),
             peer_chain: admission.peer_chain.clone(),
             chains: Default::default(),
+            row_receipt: None,
+            transfer: Default::default(),
+            page_origins: Default::default(),
             signing: frame_binding(&binding),
             binding: admission.binding,
             proved: admission.proved.clone(),
             offered: admission.offered.clone(),
             tip_incoming: Vec::new(),
             tip_graph: None,
+            #[cfg(test)]
+            disconnect_before_pull: false,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
             #[cfg(test)]
@@ -903,46 +976,102 @@ impl Handle {
         &self,
         (direction, channel): (bool, u16),
         packet: Packet,
+        bulk: bool,
     ) -> Result<(), Error> {
         if self.is_closed() {
             return Err(ended(LinkEnded::Link));
         }
-        timeout(
-            TIMEOUT,
-            self.send.send(Frame {
-                channel,
-                through: Vec::new(),
-                direction,
-                message: Message::Channel(packet),
-            }),
-        )
-        .await
-        .map_err(|_| timed_out("link channel write timeout"))?
-        .map_err(|_| ended(LinkEnded::Link))
+        let frame = Frame {
+            channel,
+            through: Vec::new(),
+            direction,
+            message: Message::Channel(packet),
+        };
+        timeout(TIMEOUT, self.enqueue(frame, bulk))
+            .await
+            .map_err(|_| timed_out("link channel write timeout"))?
     }
 }
 #[derive(Clone)]
 pub(crate) struct Progress {
     handle: Handle,
+    sent: Arc<tokio::sync::Notify>,
     key: (bool, u16),
     generation: u64,
 }
 impl Progress {
     pub(crate) async fn run(&self) -> Result<(), Error> {
         loop {
-            rocky_platform::time::sleep(WORKING_INTERVAL).await;
+            tokio::select! {
+                biased;
+                () = self.sent.notified() => continue,
+                () = rocky_platform::time::sleep(WORKING_INTERVAL) => {}
+            }
             self.handle
                 .send_frame(
                     self.key,
                     Packet::Working {
                         generation: self.generation,
                     },
+                    false,
                 )
                 .await?;
         }
     }
 }
 impl Io {
+    pub(crate) fn require_open(&self) -> Result<(), Error> {
+        if self.lifecycle != Lifecycle::Open || self.handle.is_closed() {
+            return Err(ended(LinkEnded::Link));
+        }
+        Ok(())
+    }
+    pub(crate) fn record_peer_window_progress(&self) {
+        if self.handle.peer_window_progress.receiver_count() > 0 {
+            self.handle
+                .peer_window_progress
+                .send_replace(rocky_platform::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn peer_window_progress(
+        &self,
+    ) -> tokio::sync::watch::Receiver<rocky_platform::time::Instant> {
+        self.handle.peer_window_progress.subscribe()
+    }
+
+    pub(crate) fn row_window(
+        &self,
+    ) -> impl Future<Output = Result<OwnedSemaphorePermit, Error>> + use<> {
+        let windows = self.handle.row_windows.clone();
+        async move {
+            windows
+                .acquire_owned()
+                .await
+                .map_err(|_| ended(LinkEnded::Link))
+        }
+    }
+    pub(in crate::network) async fn await_upload_window(
+        &mut self,
+        available: impl Future<Output = Result<OwnedSemaphorePermit, Error>>,
+    ) -> Result<OwnedSemaphorePermit, Error> {
+        tokio::select! {
+            biased;
+            message = self.receive.recv() => match message {
+                Some(_) => {
+                    self.retire();
+                    Err(denied("upload data before window grant"))
+                }
+                None => Err(Error::Io(super::closed_by_peer())),
+            },
+            permit = available => permit,
+        }
+    }
+
+    pub(crate) fn require_readmission(&self) {
+        self.handle.close();
+        self.handle.readmit.notify_one();
+    }
     #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn record_sent(
         &self,
@@ -1008,22 +1137,41 @@ impl Io {
     pub(crate) fn progress(&self) -> Progress {
         Progress {
             handle: self.handle.clone(),
+            sent: self.sent.clone(),
             key: self.key,
             generation: self.generation,
         }
     }
     pub(crate) fn retire(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            self.handle.end(self.key, self.generation);
+        match std::mem::replace(&mut self.lifecycle, Lifecycle::Retired) {
+            Lifecycle::Opening => {
+                let mut state = self
+                    .handle
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.slots.remove(&self.key);
+                self.handle.events.send_replace(());
+            }
+            Lifecycle::Open => self.handle.end(self.key, self.generation),
+            Lifecycle::Retired => {}
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn disconnect(&self) {
+        self.handle.close();
+    }
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
-    pub async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        if self.closed {
+    pub(in crate::network) async fn send(
+        &mut self,
+        bytes: Vec<u8>,
+        class: QueueClass,
+        transfer: &deadline::Transfer,
+    ) -> Result<(), Error> {
+        if self.lifecycle != Lifecycle::Open {
             return Err(Error::Io(super::closed_by_peer()));
         }
         if bytes.is_empty() || bytes.len() > MAX_SECURE_FRAME {
@@ -1031,6 +1179,10 @@ impl Io {
         }
         let count = bytes.len().div_ceil(FRAGMENT);
         for (index, bytes) in bytes.chunks(FRAGMENT).enumerate() {
+            #[cfg(all(test, not(target_family = "wasm")))]
+            if !self.fragment_delay.is_zero() {
+                tokio::time::sleep(self.fragment_delay).await;
+            }
             self.handle
                 .send_frame(
                     self.key,
@@ -1039,9 +1191,17 @@ impl Io {
                         bytes: bytes.to_vec(),
                         last: index + 1 == count,
                     },
+                    class != QueueClass::Control,
                 )
                 .await?;
+            if class == QueueClass::RowWindow {
+                self.record_peer_window_progress();
+            }
+            if bytes.len() == FRAGMENT {
+                transfer.advance();
+            }
         }
+        self.sent.notify_one();
         #[cfg(any(test, feature = "qualification"))]
         {
             let mut state = self
@@ -1053,10 +1213,20 @@ impl Io {
         }
         Ok(())
     }
-    pub async fn receive(&mut self) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    async fn receive(&mut self) -> Result<Vec<u8>, Error> {
         self.receive_with_idle(false).await
     }
-    pub(crate) async fn receive_with_idle(&mut self, idle: bool) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    async fn receive_with_idle(&mut self, idle: bool) -> Result<Vec<u8>, Error> {
+        self.receive_with_progress(idle, &deadline::Transfer::default())
+            .await
+    }
+    pub(in crate::network) async fn receive_with_progress(
+        &mut self,
+        idle: bool,
+        transfer: &deadline::Transfer,
+    ) -> Result<Vec<u8>, Error> {
         let mut events = self.handle.events.subscribe();
         let received = || {
             self.handle
@@ -1093,10 +1263,12 @@ impl Io {
                 changed = events.changed() => {
                     changed.map_err(|_| Error::Io(super::closed_by_peer()))?;
                     let (total, working, _) = received();
-                    let earns_another_deadline = working > progress
-                        || (total > covered
-                            && (deadline.is_none() || total.saturating_sub(covered) >= FRAGMENT));
-                    if earns_another_deadline {
+                    let fragment = total.saturating_sub(covered) >= FRAGMENT;
+                    if fragment {
+                        transfer.advance();
+                    }
+                    if fragment || (deadline.is_some() && working > progress)
+                        || (deadline.is_none() && total > covered) {
                         progress = working;
                         covered = total;
                         deadline = Some(rocky_platform::time::Instant::now() + TIMEOUT);
@@ -1106,7 +1278,7 @@ impl Io {
         }
     }
     pub async fn close(&mut self) -> Result<(), Error> {
-        if !self.closed {
+        if self.lifecycle == Lifecycle::Open {
             if self.handle.is_closed() {
                 let ended_by_peer = self
                     .handle
@@ -1406,7 +1578,7 @@ pub(crate) mod tests {
     fn drain(channels: &mut Channels) -> Vec<Frame> {
         let mut written = Vec::new();
         while let Ok(frame) = channels.outgoing.try_recv() {
-            written.push(frame);
+            written.push(frame.into_frame());
         }
         written.extend(channels.handle.take_deferred(&channels.outgoing));
         let ends: Vec<_> = written
@@ -1428,12 +1600,204 @@ pub(crate) mod tests {
             .collect()
     }
     fn fill(channels: &Channels) {
-        while channels
-            .handle
-            .send
-            .try_send(frame(5, Packet::Working { generation: 9 }))
-            .is_ok()
-        {}
+        let refill = async {
+            loop {
+                channels
+                    .handle
+                    .send_frame((true, 5), Packet::Working { generation: 9 }, false)
+                    .await
+                    .unwrap();
+            }
+        };
+        let refill = tokio::task::unconstrained(refill);
+        tokio::pin!(refill);
+        assert!(futures_now(&mut refill).is_none());
+        assert_eq!(channels.outgoing.len(), QUEUE);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn refilling_row_streams_cannot_starve_an_end_or_reconcile_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let open = |channel| {
+            channels
+                .accept(frame(channel, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap()
+        };
+        let (first, second, third) = (open(2), open(3), open(4));
+        let stream = |mut session: NativeSession| async move {
+            let scope = crate::tests::Fixture::new().public;
+            loop {
+                session
+                    .send(RowMessage::Push {
+                        scope,
+                        frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 25])],
+                        voids: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let (a, b) = (stream(first), stream(second));
+        tokio::pin!(a, b);
+        assert!(futures_now(&mut a).is_none());
+        assert!(futures_now(&mut b).is_none());
+        assert_eq!(channels.outgoing.len(), 16);
+        drop(third);
+        drop(reconcile);
+        let mut written = Vec::new();
+        while written.len() < QUEUE {
+            written.push(channels.outgoing.try_recv().unwrap().into_frame());
+            written.extend(channels.handle.take_deferred(&channels.outgoing));
+            rocky_platform::task::yield_now().await;
+            assert!(futures_now(&mut a).is_none());
+            assert!(futures_now(&mut b).is_none());
+        }
+        assert_eq!(ends(&written), [(true, 4, 0)]);
+        assert!(matches!(
+            written[16].message,
+            Message::Channel(Packet::End { .. })
+        ));
+        assert!(matches!(
+            written[17].message,
+            Message::Reconcile { started: false, .. }
+        ));
+        for channel in [2, 3] {
+            assert!(written[18..].iter().any(|frame| frame.channel == channel));
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn refilling_a_full_queue_cannot_overtake_a_deferred_end_or_reconcile_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        fill(&channels);
+        drop(session);
+        drop(reconcile);
+        let mut written = Vec::new();
+        while written.len() < QUEUE + 2 {
+            written.push(channels.outgoing.try_recv().unwrap().into_frame());
+            written.extend(channels.handle.take_deferred(&channels.outgoing));
+            rocky_platform::task::yield_now().await;
+            fill(&channels);
+        }
+        assert_eq!(ends(&written[QUEUE..]), [(true, 2, 0)]);
+        assert!(matches!(
+            written[QUEUE + 1].message,
+            Message::Reconcile { started: false, .. }
+        ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn chain_batches_make_progress_through_a_slow_bulk_queue() {
+        let mut channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let fixture = crate::tests::Fixture::new();
+        let chain =
+            crate::wire::Chain::new(fixture.credentials(&PrivateKey::new(), fixture.full()))
+                .unwrap();
+        let count = (126 * 1024) / chain.encoded_bytes;
+        let limit = session.transfer.start();
+        let stream = async {
+            for _ in 0..4 {
+                session
+                    .send(ChainMessage::Carry {
+                        chains: vec![chain.clone(); count],
+                    })
+                    .await?;
+            }
+            Ok(())
+        };
+        let slow_reader = async {
+            loop {
+                tokio::time::sleep(TIMEOUT / 2).await;
+                drop(channels.outgoing.recv().await.unwrap());
+            }
+        };
+        tokio::select! {
+            result = limit.run(stream) => result.unwrap(),
+            () = slow_reader => unreachable!(),
+        }
+        assert_eq!(session.sent, 4);
+    }
+
+    fn checkpoint_rows(scope: ResourceScope, fragments: usize) -> CheckpointMessage {
+        CheckpointMessage::CheckpointRows {
+            page: Box::new(CheckpointPage {
+                scope,
+                checkpoint: [0; 32],
+                after: None,
+                rows: EncryptedPackage {
+                    scope,
+                    generation: rocky_core::KeyEpoch::new(1, &[1; 32]),
+                    kind: PackageKind::Checkpoint,
+                    bytes: vec![1; FRAGMENT * fragments],
+                },
+                next: None,
+                origin: [0; 32],
+                source: None,
+            }),
+            last: true,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_checkpoint_writer_still_times_out_at_the_bulk_limit() {
+        let channels = channels();
+        let mut server = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let page = checkpoint_rows(crate::tests::Fixture::new().public, BULK_BACKLOG + 1);
+        let start = tokio::time::Instant::now();
+        let limit = server.transfer.start();
+        let error = limit.run(server.send(page)).await.unwrap_err();
+        assert!(error.to_string().contains("link channel write timeout"));
+        assert_eq!(start.elapsed(), TIMEOUT);
+        assert_eq!(channels.outgoing.len(), BULK_BACKLOG);
+        assert_eq!(server.sent, 0);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn checkpoint_pages_share_the_row_backlog_and_leave_short_messages_room() {
+        let channels = channels();
+        let open = |channel| {
+            channels
+                .accept(frame(channel, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap()
+        };
+        let (mut rows, mut pages, mut other) = (open(2), open(3), open(4));
+        let scope = crate::tests::Fixture::new().public;
+        rows.send(RowMessage::Push {
+            scope,
+            frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 7])],
+            voids: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let page = pages.send(checkpoint_rows(scope, 12));
+        tokio::pin!(page);
+        assert!(futures_now(&mut page).is_none());
+        assert_eq!(channels.outgoing.len(), 16);
+        let short = other.send(RowMessage::Stop);
+        tokio::pin!(short);
+        futures_now(&mut short)
+            .expect("a short message has room")
+            .unwrap();
+        assert_eq!(channels.outgoing.len(), 17);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -1585,6 +1949,95 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn an_unqueued_open_releases_its_slot_without_sending_an_end() {
+        for publication in [None, Some(1)] {
+            for cancel in [true, false] {
+                let mut channels = channels();
+                let handle = channels.handle.clone();
+                fill(&channels);
+                let mut opening = Box::pin(handle.open_mode(publication));
+                assert!(futures_now(&mut opening).is_none());
+                assert!(!handle.is_idle());
+                if cancel {
+                    drop(opening);
+                } else {
+                    assert!(
+                        matches!(opening.await, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+                    );
+                }
+                let written = drain(&mut channels);
+                assert!(ends(&written).is_empty());
+                assert!(handle.is_idle());
+                let session = handle.open_mode(publication).await.unwrap();
+                assert_eq!(session.channel(), 2);
+                drop(session);
+                assert_eq!(ends(&drain(&mut channels)), [(false, 2, 1)]);
+            }
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn cancelling_a_blocked_reconcile_start_sends_no_finish() {
+        let mut channels = channels();
+        fill(&channels);
+        let mut starting = Box::pin(channels.handle.begin_reconcile());
+        assert!(futures_now(&mut starting).is_none());
+        drop(starting);
+        assert_eq!(drain(&mut channels).len(), QUEUE);
+        assert!(channels.handle.state.lock().unwrap().reconciling.is_empty());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn cancelling_a_reconcile_during_flush_sends_only_one_finish() {
+        let mut channels = channels();
+        let reconcile = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        let mut closing = Box::pin(reconcile.close());
+        assert!(futures_now(&mut closing).is_none());
+        assert_eq!(channels.outgoing.len(), 1);
+        drop(closing);
+        let written = drain(&mut channels);
+        assert_eq!(written.len(), 1);
+        assert!(matches!(
+            written[0].message,
+            Message::Reconcile {
+                generation: 0,
+                started: false
+            }
+        ));
+        assert!(channels.handle.state.lock().unwrap().reconciling.is_empty());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn the_next_reconcile_starts_behind_a_cancelled_pass_on_a_full_link() {
+        let mut channels = channels();
+        let first = channels.handle.begin_reconcile().await.unwrap();
+        drain(&mut channels);
+        fill(&channels);
+        drop(first);
+
+        let handle = channels.handle.clone();
+        let mut next = Box::pin(handle.begin_reconcile());
+        assert!(futures_now(&mut next).is_none());
+        channels.outgoing.try_recv().unwrap();
+        assert!(futures_now(&mut next).is_none());
+        channels.outgoing.try_recv().unwrap();
+        drop(next.await.unwrap());
+        let markers = drain(&mut channels)
+            .into_iter()
+            .filter_map(|frame| match frame.message {
+                Message::Reconcile {
+                    generation,
+                    started,
+                } => Some((generation, started)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(markers, [(0, false), (1, true), (1, false)]);
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn a_dropped_reconcile_finish_waits_for_the_queue_instead_of_vanishing() {
         let mut channels = channels();
@@ -1592,8 +2045,11 @@ pub(crate) mod tests {
         drain(&mut channels);
         fill(&channels);
         drop(reconcile);
-        assert!(channels.handle.begin_reconcile().await.is_err());
+        let handle = channels.handle.clone();
+        let mut draining = Box::pin(handle.drain());
+        assert!(futures_now(&mut draining).is_none());
         let written = drain(&mut channels);
+        draining.await.unwrap();
         assert!(matches!(
             written.last().unwrap().message,
             Message::Reconcile {
@@ -1647,6 +2103,14 @@ pub(crate) mod tests {
         assert_eq!(open.receive().await.unwrap(), [2]);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pace_fragments(session: &mut NativeSession, delay: Duration) {
+        let SessionIo::Channel(io) = &mut session.stream else {
+            panic!("channel")
+        };
+        io.fragment_delay = delay;
+    }
+
     pub(crate) fn channels() -> Channels {
         let credentials = CredentialChain(vec![]);
         let (send, outgoing) = mpsc::channel(QUEUE);
@@ -1666,10 +2130,102 @@ pub(crate) mod tests {
                 direction: false,
                 state: Default::default(),
                 send,
+                bulk: Arc::new(Semaphore::new(BULK_BACKLOG)),
                 events: tokio::sync::watch::channel(()).0,
+                readmit: Default::default(),
+                row_windows: Arc::new(Semaphore::new(ROW_WINDOWS)),
+                peer_window_progress: tokio::sync::watch::channel(
+                    rocky_platform::time::Instant::now(),
+                )
+                .0,
             },
             outgoing,
         }
+    }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn row_data_leaves_room_for_a_short_answer_on_another_channel() {
+        let mut channels = channels();
+        let mut sender = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let mut other = channels
+            .accept(frame(3, Packet::Open { generation: 1 }))
+            .unwrap()
+            .unwrap();
+        let push = sender.send(RowMessage::Push {
+            scope: crate::tests::Fixture::new().public,
+            frames: vec![EncryptedFrame::bare(vec![1], vec![1; FRAGMENT * 25])],
+            voids: Vec::new(),
+        });
+        tokio::pin!(push);
+        tokio::select! {
+            biased;
+            result = &mut push => panic!("a row burst filled the shared queue: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(channels.outgoing.len(), 16);
+        let short = other.send(RowMessage::Stop);
+        tokio::pin!(short);
+        futures_now(&mut short)
+            .expect("a waiting row cannot reserve short message capacity")
+            .unwrap();
+        let drain = async {
+            let mut rows = 0;
+            while let Some(frame) = channels.outgoing.recv().await {
+                let frame = frame.into_frame();
+                if frame.channel == 3 {
+                    return rows;
+                }
+                rows += 1;
+                channels.handle.writing(&frame);
+                rocky_platform::task::yield_now().await;
+            }
+            panic!("lost the short answer")
+        };
+        let delivery = async {
+            tokio::pin!(drain);
+            tokio::select! {
+                result = &mut push => { result.unwrap(); drain.await }
+                count = &mut drain => count,
+            }
+        };
+        let ahead = delivery.await;
+        assert!(
+            ahead <= 17,
+            "{ahead} row fragments delayed the short answer"
+        );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn row_windows_share_a_link_and_release_on_cancel_or_close() {
+        let channels = channels();
+        let mut sessions = Vec::new();
+        for channel in 2..5 {
+            sessions.push(
+                channels
+                    .accept(frame(channel, Packet::Open { generation: 0 }))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let io = |index: usize| match &sessions[index].stream {
+            SessionIo::Channel(io) => io,
+            _ => panic!("request channel"),
+        };
+        let first = io(0).row_window().await.unwrap();
+        let _second = io(1).row_window().await.unwrap();
+        let third = io(2).row_window();
+        tokio::pin!(third);
+        tokio::select! {
+            biased;
+            _ = &mut third => panic!("third full window"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        let _third = third.await.unwrap();
+        channels.handle.close();
+        assert!(io(0).row_window().await.is_err());
     }
     fn frame(channel: u16, packet: Packet) -> Frame {
         Frame {
@@ -1791,6 +2347,43 @@ pub(crate) mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn late_working_cannot_start_an_idle_channels_read_timeout() {
+        let channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let SessionIo::Channel(io) = &mut session.stream else {
+            panic!("channel")
+        };
+        let request = io.receive_with_idle(true);
+        tokio::pin!(request);
+        assert!(futures_now(&mut request).is_none());
+        channels
+            .accept(frame(2, Packet::Working { generation: 0 }))
+            .unwrap();
+        assert!(futures_now(&mut request).is_none());
+        tokio::time::advance(TIMEOUT * 2).await;
+        assert!(futures_now(&mut request).is_none());
+        channels
+            .accept(frame(
+                2,
+                Packet::Data {
+                    generation: 0,
+                    bytes: vec![1],
+                    last: false,
+                },
+            ))
+            .unwrap();
+        assert!(futures_now(&mut request).is_none());
+        tokio::time::advance(TIMEOUT).await;
+        assert!(
+            matches!(request.await, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn working_renews_only_its_channel_and_the_request_still_has_a_lifetime_limit() {
         let channels = channels();
         let mut session = channels
@@ -1824,6 +2417,37 @@ pub(crate) mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
+    async fn flowing_row_credits_postpone_working_until_the_channel_is_quiet() {
+        let mut channels = channels();
+        let mut session = channels
+            .accept(frame(2, Packet::Open { generation: 0 }))
+            .unwrap()
+            .unwrap();
+        let work = session.working();
+        let observe = async {
+            for through in 1..=4 {
+                rocky_platform::time::sleep(Duration::from_secs(3)).await;
+                session.send(RowMessage::Credit { through }).await.unwrap();
+                assert!(matches!(
+                    channels.outgoing.recv().await.unwrap().into_frame().message,
+                    Message::Channel(Packet::Data { .. })
+                ));
+            }
+            let quiet = rocky_platform::time::Instant::now();
+            assert!(matches!(
+                channels.outgoing.recv().await.unwrap().into_frame().message,
+                Message::Channel(Packet::Working { .. })
+            ));
+            assert_eq!(quiet.elapsed(), WORKING_INTERVAL);
+        };
+        tokio::select! {
+            () = observe => {}
+            result = work => panic!("worker ended: {result:?}"),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_response_sends_working_every_four_seconds() {
         let mut channels = channels();
         let session = channels
@@ -1837,7 +2461,7 @@ pub(crate) mod tests {
         let start = rocky_platform::time::Instant::now();
         let observed = async {
             for index in 1..=4 {
-                let frame = channels.outgoing.recv().await.unwrap();
+                let frame = channels.outgoing.recv().await.unwrap().into_frame();
                 assert!(matches!(
                     frame.message,
                     Message::Channel(Packet::Working { generation: 0 })
@@ -1895,7 +2519,7 @@ pub(crate) mod tests {
             .unwrap();
         let (outgoing, handle) = (&mut channels.outgoing, &channels.handle);
         let (closed, written) = tokio::join!(session.close(), async {
-            let frame = outgoing.recv().await.unwrap();
+            let frame = outgoing.recv().await.unwrap().into_frame();
             let end = handle.writing(&frame).unwrap();
             handle.sent(&[end]);
             frame
@@ -2309,7 +2933,7 @@ mod reconcile_tests {
         let close = second.close();
         let write = async {
             loop {
-                let frame = channels.outgoing.recv().await.unwrap();
+                let frame = channels.outgoing.recv().await.unwrap().into_frame();
                 if let Message::Reconcile {
                     generation,
                     started: false,

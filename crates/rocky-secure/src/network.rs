@@ -10,10 +10,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 mod budgets;
 mod chains;
 mod checkpoints;
-pub use checkpoints::SealPull;
+pub use checkpoints::{SealImports, counts_against_checkpoint};
 mod contacts;
 pub mod link;
 pub use contacts::{ContactFuture, ContactHandler, ContactHint, ContactRequest, ContactResponse};
+mod deadline;
 mod delivery;
 mod frontiers;
 mod held;
@@ -38,6 +39,8 @@ use holdings::HoldingMessage;
 use placements::PlacementMessage;
 use revocations::RevocationMessage;
 use rows::RowMessage;
+#[cfg(feature = "qualification")]
+pub use rows::take_row_window_peak;
 pub use rows::{CatchUp, Pushed, ScopeSync};
 use tips::TipMessage;
 
@@ -59,6 +62,7 @@ impl std::fmt::Display for Revoked {
 }
 impl std::error::Error for Revoked {}
 const AUTHENTICATION_FAILED: &str = "link authentication failed";
+const BUDGET_EXHAUSTED: &str = "native session byte budget exhausted";
 
 #[derive(Serialize, Deserialize)]
 struct Hello {
@@ -240,7 +244,7 @@ enum Message {
 }
 impl Message {
     fn awaits_answer(&self) -> bool {
-        !matches!(self, Self::Rows(RowMessage::Held { .. }))
+        !matches!(self, Self::Rows(RowMessage::Held(_)))
     }
     fn family(&self) -> &'static str {
         match self {
@@ -303,23 +307,48 @@ enum Side {
     Acceptor,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueClass {
+    Control,
+    Bulk,
+    RowWindow,
+}
+
 enum SessionIo {
     Native(tokio::io::BufWriter<Box<dyn SessionStream>>),
     Channel(Box<link::channels::Io>),
 }
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowCut {
+    Page(usize),
+    Commit(usize),
+    BeforeCredit,
+    AfterCredit,
+    BeforeHeld,
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SentCounts {
+    pub row_cut: Option<RowCut>,
+    pub credits: usize,
+    pub placement_requests: usize,
     pub statements: usize,
     pub ranges: usize,
     pub acknowledgments: usize,
     pub checkpoint_requests: usize,
+    pub seal_offers: Vec<(ResourceScope, Commitment)>,
+    pub checkpoint_offers: usize,
+    pub checkpoint_origins: usize,
     pub checkpoint_pages: usize,
     pub held_frames: usize,
     pub held_token_requests: usize,
     pub held_token_scopes: usize,
 }
 pub struct NativeSession {
+    #[cfg(test)]
+    pub(crate) disconnect_before_pull: bool,
     #[cfg(test)]
     pub(crate) sent_counts: SentCounts,
     #[cfg(test)]
@@ -331,6 +360,9 @@ pub struct NativeSession {
     presented: CredentialChain,
     peer_chain: crate::wire::Chain,
     chains: ChainTable,
+    row_receipt: Option<(u64, rows::Offered)>,
+    transfer: deadline::Transfer,
+    page_origins: checkpoints::PageOrigins,
     signing: Commitment,
     binding: Commitment,
     proved: std::collections::BTreeSet<ResourceScope>,
@@ -448,6 +480,9 @@ impl NativeSession {
             peer: peer.node,
             peer_chain: crate::wire::Chain::new(peer.credentials.clone())?,
             chains: Default::default(),
+            row_receipt: None,
+            transfer: Default::default(),
+            page_origins: Default::default(),
             credentials: peer.credentials,
             presented: hello.credentials.clone(),
             signing: frame_binding(&binding),
@@ -456,6 +491,8 @@ impl NativeSession {
             offered: Default::default(),
             tip_incoming: Vec::new(),
             tip_graph: None,
+            #[cfg(test)]
+            disconnect_before_pull: false,
             #[cfg(test)]
             sent_counts: SentCounts::default(),
             #[cfg(test)]
@@ -504,15 +541,44 @@ impl NativeSession {
     }
     async fn send(&mut self, message: impl Into<Message>) -> Result<(), Error> {
         let message = message.into();
+        let class = match &message {
+            Message::Rows(RowMessage::RangeFrames { .. } | RowMessage::Push { .. })
+            | Message::Chains(_)
+            | Message::Checkpoints(CheckpointMessage::CheckpointRows { .. }) => QueueClass::Bulk,
+            _ => QueueClass::Control,
+        };
+        self.dispatch(message, class).await
+    }
+    async fn dispatch(&mut self, message: Message, class: QueueClass) -> Result<(), Error> {
         #[cfg(test)]
         match &message {
             Message::Tips(
-                TipMessage::Statements { statements, .. } | TipMessage::Push { statements, .. },
+                TipMessage::Statements { statements, .. }
+                | TipMessage::Push { statements, .. }
+                | TipMessage::History { statements, .. },
             ) => self.sent_counts.statements += statements.len(),
+            Message::Placements(PlacementMessage::Request(_)) => {
+                self.sent_counts.placement_requests += 1
+            }
             Message::Rows(RowMessage::Range { .. }) => self.sent_counts.ranges += 1,
-            Message::Rows(RowMessage::Held { .. }) => self.sent_counts.acknowledgments += 1,
+            Message::Rows(RowMessage::Held(_)) => self.sent_counts.acknowledgments += 1,
+            Message::Rows(RowMessage::Credit { .. }) => self.sent_counts.credits += 1,
+            Message::Checkpoints(CheckpointMessage::SealOffer { scope, seal }) => {
+                self.sent_counts.seal_offers.push((*scope, *seal))
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOffers { .. }) => {
+                self.sent_counts.checkpoint_offers += 1
+            }
             Message::Checkpoints(CheckpointMessage::CheckpointPull { .. }) => {
+                if self.disconnect_before_pull
+                    && let SessionIo::Channel(channel) = &self.stream
+                {
+                    channel.disconnect();
+                }
                 self.sent_counts.checkpoint_requests += 1
+            }
+            Message::Checkpoints(CheckpointMessage::CheckpointOrigin { .. }) => {
+                self.sent_counts.checkpoint_origins += 1
             }
             Message::Checkpoints(CheckpointMessage::CheckpointRows { .. }) => {
                 self.sent_counts.checkpoint_pages += 1
@@ -559,25 +625,32 @@ impl NativeSession {
                 .get_or_insert_with(|| trace::Request::start(&self.span, channel, family))
                 .sent(length);
         }
-        let deadline = self.request.as_ref().map_or_else(
-            || rocky_platform::time::Instant::now() + REQUEST_LIMIT,
-            trace::Request::deadline,
-        );
-        let written = rocky_platform::time::timeout_at(deadline, async {
-            match &mut self.stream {
-                SessionIo::Channel(channel) => channel.send(frame).await,
-                SessionIo::Native(stream) => write_frame(stream, &frame).await,
-            }
-        })
-        .await;
+        let limit = self.transfer.limit(self.request.as_ref());
+        let written = limit
+            .within(async {
+                match &mut self.stream {
+                    SessionIo::Channel(channel) => channel.send(frame, class, &self.transfer).await,
+                    SessionIo::Native(stream) => write_frame(stream, &frame).await,
+                }
+            })
+            .await;
         match written {
-            Ok(result) => result?,
-            Err(_) => {
+            Some(result) => result?,
+            None => {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }
                 return Err(link::timed_out("request lifetime timeout"));
             }
+        }
+        if matches!(
+            message,
+            Message::Checkpoints(
+                CheckpointMessage::CheckpointRows { .. }
+                    | CheckpointMessage::CheckpointOrigin { .. }
+            ) | Message::Chains(_)
+        ) {
+            self.transfer.advance();
         }
         tracing::trace!(name: "dispatched", family, bytes = length, serving = self.serving);
         #[cfg(any(test, feature = "qualification"))]
@@ -639,8 +712,9 @@ impl NativeSession {
     }
     async fn receive_with_idle(&mut self, idle: bool) -> Result<Message, Error> {
         let bytes = match &mut self.stream {
-            SessionIo::Channel(channel) if idle => channel.receive_with_idle(true).await,
-            SessionIo::Channel(channel) => channel.receive().await,
+            SessionIo::Channel(channel) => {
+                channel.receive_with_progress(idle, &self.transfer).await
+            }
             SessionIo::Native(stream) => read_frame(stream).await,
         };
         let bytes = match bytes {
@@ -687,13 +761,15 @@ impl NativeSession {
         Ok(message)
     }
     async fn answered(&mut self) -> Result<Message, Error> {
-        let deadline = self.oldest_request().map_or_else(
-            || rocky_platform::time::Instant::now() + REQUEST_LIMIT,
-            |request| request.deadline(),
-        );
-        match rocky_platform::time::timeout_at(deadline, self.answered_with_idle(false)).await {
-            Ok(result) => result,
-            Err(_) => {
+        let limit = self
+            .transfer
+            .limit(self.pipelined.front().or(self.request.as_ref()));
+        self.answered_with_limit(limit).await
+    }
+    async fn answered_with_limit(&mut self, limit: deadline::Limit) -> Result<Message, Error> {
+        match limit.within(self.answered_with_idle(false)).await {
+            Some(result) => result,
+            None => {
                 if let SessionIo::Channel(channel) = &mut self.stream {
                     channel.retire();
                 }
@@ -737,7 +813,7 @@ impl NativeSession {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
-            .ok_or_else(|| denied("native session byte budget exhausted"))?;
+            .ok_or_else(|| denied(BUDGET_EXHAUSTED))?;
         Ok(())
     }
     pub async fn serve<A: RowApplication>(
@@ -763,6 +839,18 @@ impl NativeSession {
         let message = self.answered_request().await?;
         self.respond(replica, message, None, None).await
     }
+    fn working(&self) -> impl Future<Output = Result<(), Error>> + use<> {
+        let progress = match &self.stream {
+            SessionIo::Channel(channel) => Some(channel.progress()),
+            SessionIo::Native(_) => None,
+        };
+        async move {
+            match progress {
+                Some(progress) => progress.run().await,
+                None => std::future::pending().await,
+            }
+        }
+    }
     async fn respond<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
@@ -772,40 +860,50 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let span = trace::serve(&self.span, self.channel(), message.family());
         let awaits_answer = message.awaits_answer();
-        let progress = match &self.stream {
-            SessionIo::Channel(channel) => Some(channel.progress()),
-            SessionIo::Native(_) => None,
-        };
+        let work = self.working();
         self.serving = true;
         let result = {
             let answer = async {
-                match (message, deliveries, handler) {
-                    (Message::Contacts(message), _, Some(handler)) => {
-                        self.answer_contact(replica, handler, message).await
-                    }
-                    (Message::Delivery(message), Some(deliveries), _) => {
-                        self.answer_delivery(deliveries, message).await
-                    }
-                    (message, _, _) => self.answer(replica, message).await,
-                }
+                let _window = if let Message::Rows(RowMessage::Upload { scope, .. }) = &message {
+                    deadline::Limit::request()
+                        .run(async {
+                            self.require_holding(replica, *scope).await?;
+                            replica
+                                .authorize_scope_peer(self.peer, &self.credentials, *scope)
+                                .await
+                        })
+                        .await?;
+                    let window = self.receive_window().await?;
+                    self.send(RowMessage::Granted).await?;
+                    window
+                } else {
+                    None
+                };
+                let limit = match &message {
+                    Message::Rows(RowMessage::Range { .. } | RowMessage::Upload { .. })
+                    | Message::Checkpoints(CheckpointMessage::CheckpointPull { .. })
+                    | Message::HeldChanges(HeldMessage::Pull { .. }) => self.transfer.start(),
+                    _ => deadline::Limit::request(),
+                };
+                limit
+                    .run(async {
+                        match (message, deliveries, handler) {
+                            (Message::Contacts(message), _, Some(handler)) => {
+                                self.answer_contact(replica, handler, message).await
+                            }
+                            (Message::Delivery(message), Some(deliveries), _) => {
+                                self.answer_delivery(deliveries, message).await
+                            }
+                            (message, _, _) => self.answer(replica, message).await,
+                        }
+                    })
+                    .await
             };
-            let work = async {
-                match progress {
-                    Some(progress) => progress.run().await,
-                    None => std::future::pending().await,
-                }
+            let result = tokio::select! {
+                biased;
+                result = tracing::Instrument::instrument(answer, span.clone()) => result,
+                result = work => result,
             };
-            let result = rocky_platform::time::timeout(REQUEST_LIMIT, async {
-                let answer = tracing::Instrument::instrument(answer, span.clone());
-                tokio::pin!(answer, work);
-                tokio::select! {
-                    biased;
-                    result = &mut answer => result,
-                    result = &mut work => result,
-                }
-            })
-            .await
-            .unwrap_or_else(|_| Err(link::timed_out("request lifetime timeout")));
             trace::outcome(&span, &result);
             result
         };
@@ -839,7 +937,10 @@ impl NativeSession {
             Message::Checkpoints(message) => self.answer_checkpoints(replica, message).await,
             Message::Frontiers(message) => self.answer_frontiers(replica, message).await,
             Message::HeldChanges(message) => self.answer_held(replica, message).await,
-            Message::Tips(message) => self.answer_tips(replica, message).await,
+            Message::Tips(message) => {
+                let result = self.answer_tips(replica, message).await;
+                self.finish_tip_request(result)
+            }
             Message::Placements(message) => self.answer_placements(replica, message).await,
             Message::Delivery(_) => Err(denied("this peer serves no envelope delivery")),
             _ => Err(denied("unexpected native request")),

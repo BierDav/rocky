@@ -122,16 +122,9 @@ async fn candidate_kind(n: usize, tags: bool, issuer: bool) -> (Candidate, Optio
         )
         .await
         .unwrap();
-    let writer = PrivateKey::new();
-    let credentials = l.certified(3, signer, &writer);
-    let author = crate::writer::writer(&writer.public_key());
-    replica
-        .register_line_node(LineNode {
-            key: writer,
-            credentials,
-        })
-        .await
-        .unwrap();
+    let writer = replica.enroll_line_node(signer).await.unwrap();
+    let author = crate::writer::writer(&writer.key.public_key());
+    replica.register_line_node(writer).await.unwrap();
     let scopes = [l.scope("items"), l.scope("tags")].into();
     let sql = replica
         .session(scopes)

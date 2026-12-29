@@ -10,6 +10,10 @@ on:
     - cron: "41 3 * * *"
   workflow_dispatch:
     inputs:
+      transactions:
+        description: Eight-device transaction count (32 to 1825000)
+        type: string
+        default: "4096"
       first:
         description: First relational soak seed (default advances with each run)
         type: string
@@ -50,6 +54,14 @@ jobs:
         run: ./scripts/ci/install-rustup
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: ./source/.github/actions/setup-sccache
+      - name: Run the eight-device history
+        if: matrix.wall == 'running'
+        working-directory: source
+        env:
+          ROCKY_LONG_TRANSACTIONS: ${{ inputs.transactions || '4096' }}
+        run: |
+          cargo test --locked --release -p rocky-sdk --lib \
+            simulation::driver::longevity::long_run -- --ignored --nocapture --exact
       # Each run covers new seeds; a failure prints its seed for
       # `simulation::relational_tests::replay`.
       - name: Run the relational soak

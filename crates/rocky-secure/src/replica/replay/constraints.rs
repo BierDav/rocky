@@ -454,7 +454,7 @@ impl<A: RowApplication> Inner<A> {
         undo_in_applied_order: &[&[Undo]],
         read: impl AsyncFnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.conn.execute("SAVEPOINT before_replayed", ()).await?;
+        let before_replayed_point = self.savepoint("before_replayed").await?;
         let read = async {
             let mut plans = BTreeMap::new();
             let combined: Vec<Undo> = undo_in_applied_order
@@ -465,7 +465,7 @@ impl<A: RowApplication> Inner<A> {
             read().await
         }
         .await;
-        let rolled_back = self.conn.execute("ROLLBACK TO before_replayed", ()).await;
+        let rolled_back = self.rollback_to(&before_replayed_point).await;
         let released = self.conn.execute("RELEASE before_replayed", ()).await;
         let read = read?;
         rolled_back?;

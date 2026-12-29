@@ -45,11 +45,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             Ok(())
         })?;
         drop(flush_guard(inner, &self.inner).await?);
-        let failures = self.import_failures(scope, checkpoint).await?;
-        if failures >= IMPORT_ATTEMPTS {
-            self.cancel_rebootstrap(scope, checkpoint).await?;
-        }
-        Ok(failures)
+        self.import_failures(scope, checkpoint).await
     }
 }
 

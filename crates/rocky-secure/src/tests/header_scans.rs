@@ -95,3 +95,51 @@ async fn header_scans_page_their_reads_and_restart_on_a_changed_source() {
         );
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn seal_paths_span_pages_and_restart_when_a_graph_of_the_same_size_replaces_them() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = lineage
+        .open(&dir.path().join("paths.db"), &PrivateKey::new(), 3, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &replica).await;
+    let domain = lineage.domain;
+    for key in 0..8 {
+        insert(&replica, &key.to_string(), "sealed").await;
+        super::compaction::seal(&lineage, &replica).await;
+    }
+    insert(&replica, "last", "unsealed").await;
+    let tip = replica.followed_tip().await;
+    HistoryCost::take();
+    let cut = replica.seal_contents(domain, tip, false).await.unwrap();
+    let cost = HistoryCost::take();
+    println!(
+        "history-r2 paged headers={} hops={}",
+        cost.cut_headers, cost.cut_hops
+    );
+    assert_eq!(cost.cut_headers, 9);
+    assert_eq!(cost.cut_hops, 8);
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    replica.pause_header_scan_for_test(reached, paused).await;
+    let change = async {
+        waiting.await.unwrap();
+        replica
+            .inner
+            .lock(Class::Background)
+            .await
+            .reload_frontier_graphs()
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(replica.seal_contents(domain, tip, false), change);
+    assert_eq!(result.unwrap(), cut);
+    let retried = HistoryCost::take();
+    assert_eq!(
+        retried.cut_headers,
+        cost.cut_headers + crate::replica::headers::HEADER_ROWS
+    );
+}

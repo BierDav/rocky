@@ -137,19 +137,33 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
 }
 impl<A: RowApplication> Inner<A> {
-    pub(super) fn replay_eligible(
+    pub(super) fn replay_eligible_on(
         &self,
         status: &str,
         operation: &p2panda_core::Operation<Extensions>,
         workspace: bool,
+        paths: Option<&mut tips::SealPaths>,
     ) -> Result<bool, Error> {
-        Ok(status != "abandoned"
-            && (status != "held" || self.visible_held_in_workspace(operation)?)
-            && (!workspace
-                || !self
-                    .graphs
-                    .contains_key(&operation.header.extensions.scope.domain)
-                || self.visible_in_workspace(operation)?))
+        if status == "abandoned" {
+            return Ok(false);
+        }
+        let e = &operation.header.extensions;
+        let Some(graph) = self.graphs.get(&e.scope.domain) else {
+            return Ok(status != "held");
+        };
+        if !workspace && status != "held" {
+            return Ok(true);
+        }
+        let Some(paths) = paths else {
+            return self.visible_in_workspace(operation);
+        };
+        paths.admits::<A>(
+            graph,
+            e.tip,
+            e.author(&operation.header.public_key)
+                .ok_or_else(|| denied("node author missing"))?,
+            e.author_sequence,
+        )
     }
 
     pub(super) async fn reserve_author_sequence(&self, node: PublicKey) -> Result<u64, Error> {
@@ -506,7 +520,7 @@ impl<A: RowApplication> Inner<A> {
         self.ledger_marks(scope).await
     }
     async fn ledger_suspended(&self, scope: ResourceScope) -> Result<bool, Error> {
-        Ok(!self.ledger_readable(scope) || self.ledger_queued(scope).await?)
+        Ok(!self.ledger_readable(scope) || self.rebuild_queued(scope).await?)
     }
     pub(super) async fn ledger_waits(&self, scope: ResourceScope) -> Result<bool, Error> {
         if self.ledger_suspended(scope).await? {
@@ -552,6 +566,7 @@ impl<A: RowApplication> Inner<A> {
             }
             (None, None) => (0, IdentityLedger::default()),
         };
+        let mut paths = tips::SealPaths::new(self.workspace.tip);
         loop {
             let records = collect_rows(self.conn.query(
                 "SELECT a.position,o.header,o.body,o.status FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? ORDER BY a.position LIMIT 256",
@@ -575,10 +590,19 @@ impl<A: RowApplication> Inner<A> {
                 };
                 after = *position;
                 let frame = self.chained_frame(header.clone(), body.clone()).await?;
-                if self.replay_eligible(status, frame.operation_ref()?, true)? {
-                    for birth in self.birth_marks(&frame)? {
-                        if !birth.carried {
-                            ledger.merge(birth.mark)?;
+                let operation = frame.operation_ref()?;
+                let same_domain = operation.header.extensions.scope.domain == scope.domain;
+                if self.replay_eligible_on(
+                    status,
+                    operation,
+                    true,
+                    same_domain.then_some(&mut paths),
+                )? {
+                    if !operation.header.extensions.births.is_empty() {
+                        for birth in self.birth_marks(&frame)? {
+                            if !birth.carried {
+                                ledger.merge(birth.mark)?;
+                            }
                         }
                     }
                     for mark in self.replayed_births(frame.id()?).await? {
@@ -630,12 +654,14 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn reseed_ledger(&self, scope: ResourceScope, id: i64) -> Result<(), Error> {
         if !self.ledger_readable(scope) {
-            return self.queue_ledger_rebuild(scope).await;
+            return self.queue_rebuild(scope).await;
         }
-        self.replace_ledger(scope, self.recomputed_ledger(scope, id).await?)
-            .await
+        match self.recomputed_ledger(scope, id).await {
+            Err(error) if crypto::waits_for_a_key(&error) => self.queue_rebuild(scope).await,
+            ledger => self.replace_ledger(scope, ledger?).await,
+        }
     }
-    pub(crate) async fn queue_ledger_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
+    pub(crate) async fn queue_rebuild(&self, scope: ResourceScope) -> Result<(), Error> {
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO secure_rebuild_scopes VALUES(?)",
@@ -647,7 +673,7 @@ impl<A: RowApplication> Inner<A> {
     fn ledger_readable(&self, scope: ResourceScope) -> bool {
         self.opening_keys().any(|key| key.scope == scope)
     }
-    async fn ledger_queued(&self, scope: ResourceScope) -> Result<bool, Error> {
+    pub(super) async fn rebuild_queued(&self, scope: ResourceScope) -> Result<bool, Error> {
         Ok(!collect_rows(
             self.conn
                 .query(
@@ -758,7 +784,7 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("identity ledger scope".into()));
             };
             let scope: ResourceScope = decode(scope)?;
-            if self.ledger_queued(scope).await? {
+            if self.rebuild_queued(scope).await? {
                 self.replace_ledger(scope, IdentityLedger::default())
                     .await?;
                 continue;
@@ -809,7 +835,7 @@ impl<A: RowApplication> Inner<A> {
             let scope: ResourceScope = decode(scope)?;
             let permanent = self.identity_marks(scope).await?;
             let ledger = self.ledger_marks(scope).await?;
-            let queued = self.ledger_queued(scope).await?;
+            let queued = self.rebuild_queued(scope).await?;
             let recomputed = match (queued, self.ledger_readable(scope)) {
                 (false, true) => Some(match rebuilt.remove(id) {
                     Some(rebuilt) => rebuilt,

@@ -6,6 +6,8 @@ pub(crate) enum Stage {
     Started,
     InstallationReady,
     LinkSaved,
+    #[cfg(test)]
+    MigrationEndorsed,
     RightsChangeRecorded,
     RightsChangeCommitted,
     RevocationBegun,
@@ -15,6 +17,10 @@ pub(crate) enum Stage {
     SyncReconciled,
     SchemasAcquired,
     SchemaFollow,
+    #[cfg(test)]
+    SchemaPrepared,
+    #[cfg(test)]
+    SchemaInstalled,
     TipsSettled,
     FollowWait,
     DeferredBegin,

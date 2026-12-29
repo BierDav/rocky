@@ -583,21 +583,31 @@ async fn failed_renewals_back_off_across_wakes_but_manual_sync_tries_immediately
             let mut previous = Duration::ZERO;
             for _ in 0..3 {
                 let before = hub.dials_to("a");
-                assert!(member.sync_pass(&*network, true, false).await.is_err());
+                assert!(
+                    member
+                        .sync_pass(&*network, PassKind::Background)
+                        .await
+                        .is_err()
+                );
                 let attempts = hub.dials_to("a");
                 assert!(attempts > before);
                 let deadline = member.retry_deadline().ok_or("no retry scheduled")?;
                 let pause = deadline - tokio::time::Instant::now();
                 assert!(pause > previous);
                 previous = pause;
-                for retry_only in [true, false] {
-                    assert!(member.sync_pass(&*network, true, retry_only).await.is_err());
+                for kind in [PassKind::Retry, PassKind::Background] {
+                    assert!(member.sync_pass(&*network, kind).await.is_err());
                     assert_eq!(hub.dials_to("a"), attempts);
                     assert_eq!(member.retry_deadline(), Some(deadline));
                 }
                 tokio::time::advance(pause).await;
             }
-            assert!(member.sync_pass(&*network, true, false).await.is_err());
+            assert!(
+                member
+                    .sync_pass(&*network, PassKind::Background)
+                    .await
+                    .is_err()
+            );
             let attempts = hub.dials_to("a");
             hub.set_down("a", "b", false);
             assert!(!member.renewal_retry().ready());

@@ -83,12 +83,124 @@ async fn offline_reopen_after_a_year_renews_and_delivers_new_writes() -> Result<
         .await
 }
 
+fn refused_opening(opened: Result<(), Failure>) -> Result<ErrorKind, Failure> {
+    let error = opened.err().ok_or("opened")?;
+    Ok(crate::Error::failed(error).kind().clone())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_member_that_reaches_an_admin_reads_as_soon_as_it_is_open() -> Result<(), Failure>
+{
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(118);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            b.write("before", 1).await?;
+            b.sync().await?;
+            b.close().await?;
+            simulation::pass(YEAR);
+            b.open(&hub).await?;
+            assert_eq!(b.keys().await?, ["before-a", "before-b"]);
+            assert!(!b.database()?.status().await?.credentials_expired());
+            b.write("after", 2).await?;
+            b.sync().await?;
+            assert_eq!(
+                a.keys().await?,
+                ["after-a", "after-b", "before-a", "before-b"]
+            );
+            b.close().await?;
+            a.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_member_opens_locked_while_every_admin_stalls() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(119);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            let mut c = Member::new(root.path(), "c", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            join(&mut c, &hub, &a).await?;
+            b.database()?.add_peer(&c.contact().await?).await?;
+            b.write("before", 1).await?;
+            b.sync().await?;
+            b.close().await?;
+            simulation::pass(YEAR);
+            for peer in ["a", "c"] {
+                hub.stall_peer(peer, true);
+            }
+            let opening = tokio::time::Instant::now();
+            b.open(&hub).await?;
+            assert!(
+                opening.elapsed() < Duration::from_secs(20),
+                "opening waits for all peers together no longer than for one"
+            );
+            assert_eq!(
+                b.database()?.status().await.unwrap_err().code(),
+                "credentials_expired"
+            );
+            for peer in ["a", "c"] {
+                hub.stall_peer(peer, false);
+            }
+            b.sync().await?;
+            assert_eq!(b.keys().await?, ["before-a", "before-b"]);
+            b.close().await?;
+            c.close().await?;
+            a.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_application_that_uses_removed_columns_never_opens_an_expired_member()
+-> Result<(), Failure> {
+    const CURRENT: &str = r#"{"application":"simulation","version":2,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true},{"name":"title","type":"text","not_null":true}],"primary_key":["key"]}]}"#;
+    const OUTDATED: &str = r#"{"application":"simulation","version":1,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true},{"name":"title","type":"text","not_null":true},{"name":"note","type":"text"}],"primary_key":["key"]}]}"#;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(120);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", CURRENT);
+            let mut b = Member::new(root.path(), "b", CURRENT);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            b.close().await?;
+            b.declares(OUTDATED);
+            let mismatch = ErrorKind::SchemaMismatch {
+                installed: 2,
+                declared: 1,
+            };
+            assert_eq!(refused_opening(b.open_offline().await)?, mismatch);
+            simulation::pass(YEAR);
+            assert_eq!(refused_opening(b.open_offline().await)?, mismatch);
+            assert_eq!(refused_opening(b.open(&hub).await)?, mismatch);
+            b.declares(CURRENT);
+            b.open(&hub).await?;
+            assert!(b.keys().await?.is_empty());
+            b.close().await?;
+            a.close().await
+        })
+        .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_person_or_device_removed_while_away_cannot_renew_or_reopen_by_turning_back_time()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for person in [true, false] {
+            for (person, online) in [(true, true), (true, false), (false, true), (false, false)] {
                 let root = tempfile::tempdir()?;
                 let hub = Arc::new(Hub::default());
                 let mut a = Member::new(root.path(), "a", SCHEMA);
@@ -108,15 +220,22 @@ async fn a_person_or_device_removed_while_away_cannot_renew_or_reopen_by_turning
                     a.close().await?;
                     simulation::pass(YEAR);
                     a.open(&hub).await?;
-                    b.open(&hub).await?;
-                    assert!(b.database()?.sync_now().await.is_err());
-                    assert_eq!(
-                        b.database()?.renew().await.unwrap_err().kind(),
-                        &ErrorKind::Removed
-                    );
-                    assert!(b.keys().await.is_err());
+                    if online {
+                        assert_eq!(refused_opening(b.open(&hub).await)?, ErrorKind::Removed);
+                    } else {
+                        b.open_offline().await?;
+                        b.database()?
+                            .attach(Network::Owned(hub.connector("b")))
+                            .await?;
+                        assert!(b.database()?.sync_now().await.is_err());
+                        assert_eq!(
+                            b.database()?.renew().await.unwrap_err().kind(),
+                            &ErrorKind::Removed
+                        );
+                        assert!(b.keys().await.is_err());
+                        b.close().await?;
+                    }
                     assert!(a.keys().await?.is_empty());
-                    b.close().await?;
                     a.close().await?;
                     assert!(b.open_offline().await.is_err());
                 }

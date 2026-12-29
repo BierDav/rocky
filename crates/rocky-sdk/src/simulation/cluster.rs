@@ -49,6 +49,9 @@ impl Member {
             admin_stale_after: None,
         }
     }
+    pub(super) fn declares(&mut self, schema: &'static str) {
+        self.schema = schema;
+    }
     pub(super) fn copy_closed(&self, root: &Path) -> Result<Self, Failure> {
         use rocky_credentials::KeyProvider;
         assert!(self.running.is_none());

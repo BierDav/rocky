@@ -70,6 +70,7 @@ const INBOUND: usize = 32;
 const MET: usize = 64;
 const DRAIN: Duration = Duration::from_secs(5);
 const IMPORT_SOURCE: Duration = Duration::from_secs(180);
+const OPENING_RENEWAL: Duration = Duration::from_secs(15);
 
 tokio::task_local! {
     static SYNC_PASS: SyncGuard;
@@ -641,9 +642,7 @@ impl Node {
         }
         settings.application(&self.declared)
     }
-    pub(crate) async fn removed_what_the_application_declares(
-        &self,
-    ) -> Result<Option<crate::Error>, Failure> {
+    async fn removed_what_the_application_declares(&self) -> Result<Option<crate::Error>, Failure> {
         let settings = self.settings.published();
         let Some((installed, declared)) = settings.upgrade_required(&self.declared)? else {
             return Ok(None);
@@ -1091,6 +1090,12 @@ impl Node {
         let settings = self.settings_snapshot().await;
         self.revocation_notice.revoked(&settings).await
     }
+    pub(crate) async fn refuse_removed_declarations(&self) -> Result<(), Failure> {
+        match self.removed_what_the_application_declares().await? {
+            Some(mismatch) => Err(mismatch.into()),
+            None => Ok(()),
+        }
+    }
     pub(crate) async fn purge_if_removed(&self) -> Result<(), Failure> {
         if let Ok(Some(_)) = self.own_revocation().await {
             self.replica.forget_everything().await?;
@@ -1416,6 +1421,31 @@ impl Node {
         first: Option<PublicKey>,
         epochs_only: bool,
     ) -> Result<bool, Failure> {
+        self.renew_answered_within(None, transport, (learn, first, epochs_only))
+            .await
+    }
+    pub(crate) async fn renew_while_opening(
+        &self,
+        transport: &dyn Transport,
+    ) -> Result<(), Failure> {
+        let renewed = self
+            .renew_answered_within(Some(OPENING_RENEWAL), Some(transport), (false, None, false))
+            .await;
+        if self.own_revocation().await?.is_some() {
+            self.purge_if_removed().await?;
+            return Err(Box::new(crate::Error::removed()));
+        }
+        if let Err(error) = renewed {
+            tracing::debug!(%error, "opening locked until a sync renews the credentials");
+        }
+        Ok(())
+    }
+    async fn renew_answered_within(
+        &self,
+        limit: Option<Duration>,
+        transport: Option<&dyn Transport>,
+        (learn, first, epochs_only): (bool, Option<PublicKey>, bool),
+    ) -> Result<bool, Failure> {
         self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
@@ -1455,7 +1485,11 @@ impl Node {
                     .await
             }
         };
-        let mut renewed = match request.await {
+        let answered = match limit {
+            Some(limit) => rocky_platform::time::timeout(limit, request).await?,
+            None => request.await,
+        };
+        let mut renewed = match answered {
             Ok(renewed) => renewed,
             Err(error) => {
                 if let Some(revoked) = error.downcast_ref::<crate::enrollment::Revoked>() {

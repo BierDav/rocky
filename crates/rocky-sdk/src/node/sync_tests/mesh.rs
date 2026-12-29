@@ -235,36 +235,62 @@ async fn repeated_manual_syncs_reach_every_holder_of_a_row_behind_a_local_peer()
         })
         .await
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_covered_peer_leaves_the_pass_complete_and_waits_out_its_backoff()
 -> Result<(), Failure> {
     tokio::task::LocalSet::new()
-        .run_until(async {
+        .run_until(change_driven::frozen(async {
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
             let [owner, reader, nearby] = beside_a_local_peer(root.path(), &hub).await?;
             hub.set_down("reader", "owner", true);
             let covered = node_key(&owner)?;
             assert!(asked_while_complete(&pass(&reader).await?, covered)?);
-            for _ in 0..8 {
-                reader
-                    .retries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_mut(&covered)
-                    .ok_or("retry")?
-                    .retry
-                    .failed();
-            }
+            let deadline = reader
+                .retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&covered)
+                .and_then(|state| state.retry.deadline())
+                .ok_or("the failed dial scheduled no pause")?;
             assert!(
                 !asked_while_complete(&pass(&reader).await?, covered)?,
                 "a covered peer is not dialed during its backoff"
             );
-            reader.reset_retry(Some(covered));
+            tokio::time::advance(deadline - tokio::time::Instant::now()).await;
             assert!(
                 asked_while_complete(&pass(&reader).await?, covered)?,
                 "a covered peer is dialed again once its backoff ends"
             );
+            for node in [&owner, &reader, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        }))
+        .await
+}
+#[tokio::test]
+async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, key) =
+                listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
+            listing::promote(&owner, &key, &reader).await?;
+            let covered = node_key(&owner)?;
+            {
+                let settings = reader.settings.lock().await;
+                assert!(settings.issuer() && settings.epoch_sources().contains(&covered));
+            }
+            for _ in 0..3 {
+                pass(&reader).await?;
+            }
+            let requests = || hub.protocol_dials("reader", "owner", Protocol::Rpc);
+            let before = requests();
+            assert!(asked_while_complete(&pass(&reader).await?, covered)?);
+            assert_eq!(requests(), before, "the session alone asks a covered admin");
             for node in [&owner, &reader, &nearby] {
                 node.detach().await;
             }
@@ -357,20 +383,16 @@ async fn beside_a_local_peer(
     hub: &Arc<Hub>,
 ) -> Result<[Arc<Node>; 3], Failure> {
     let owner = enrolled(&root.join("owner"), hub, "owner", None).await?;
-    let reader = enrolled(
-        &root.join("reader"),
-        hub,
-        "reader",
-        Some((&owner, writer())),
-    )
-    .await?;
-    let nearby = enrolled(
-        &root.join("nearby"),
-        hub,
-        "nearby",
-        Some((&owner, writer())),
-    )
-    .await?;
+    let [reader, nearby] = members_beside(root, hub, &owner).await?;
+    Ok([owner, reader, nearby])
+}
+async fn members_beside(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    owner: &Arc<Node>,
+) -> Result<[Arc<Node>; 2], Failure> {
+    let reader = enrolled(&root.join("reader"), hub, "reader", Some((owner, writer()))).await?;
+    let nearby = enrolled(&root.join("nearby"), hub, "nearby", Some((owner, writer()))).await?;
     let key = contact(&reader, &nearby).await?;
     reader
         .configure(|settings| {
@@ -378,7 +400,7 @@ async fn beside_a_local_peer(
             Ok(())
         })
         .await?;
-    Ok([owner, reader, nearby])
+    Ok([reader, nearby])
 }
 struct StalledDial<'t> {
     inner: &'t dyn Transport,

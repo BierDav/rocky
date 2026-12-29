@@ -4,6 +4,10 @@ pub(super) use candidate::PreparedCandidate;
 pub use candidate::TipCandidate;
 mod opening;
 pub(super) use opening::{OpeningTips, verify_history};
+mod proven;
+pub(crate) use proven::HistoryProver;
+#[cfg(test)]
+pub(crate) use proven::{CHECKED_AGAIN_PER_OPENING, RULES, blocks_signed_by};
 pub(super) mod refresh;
 #[cfg(test)]
 mod seal_paths_tests;
@@ -1060,7 +1064,7 @@ impl<A: RowApplication> Inner<A> {
             self.known(schema)?;
             roots.insert(scope, schema);
         }
-        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES)?;
+        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES, self.history_prover()?)?;
         opening.check_store(&roots)?;
         let mut graphs = BTreeMap::new();
         for (scope, root) in roots {
@@ -1863,8 +1867,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     )
                     .await?;
             }
-            if let Some(stage) = stage {
-                inner.record_schema_stage(stage).await?;
+            match stage {
+                Some(stage) => inner.record_schema_stage(stage).await?,
+                None => {
+                    let verified = new.iter().map(|(id, _)| *id).collect();
+                    inner.record_verified_history(verified).await?;
+                }
             }
             if let Some((scope, name)) = old_followed.clone() {
                 inner.follow_resolved(scope, &name).await?;

@@ -1158,8 +1158,10 @@ async fn confirm_removals(
         return Ok(());
     };
     let settings = Settings::load_from(file)?;
+    let device = rocky_credentials::Endorsement::claimed_signer_of(&settings.credentials)
+        .ok_or("the installed credentials name no device")?;
     let has_tip_schema = file
-        .installed_tip_schema(settings.domain()?.scope, settings.publisher, None)
+        .installed_tip_schema(settings.domain()?.scope, settings.publisher, device, None)
         .await?
         .is_some();
     if has_tip_schema {

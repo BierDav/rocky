@@ -1,4 +1,5 @@
 mod longevity;
+mod twins;
 
 use super::{
     cluster::Member,
@@ -172,6 +173,9 @@ pub(super) async fn run_steps(
     report.coverage = std::mem::take(&mut simulation.coverage);
     report.states = simulation.states().await;
     simulation.stop().await;
+    if let Err(difference) = simulation.same_answers_without_proven_history().await {
+        report.safety = Some(format!("without its proven history: {difference}"));
+    }
     Ok(report)
 }
 

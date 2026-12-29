@@ -222,16 +222,22 @@ impl<A: RowApplication> Inner<A> {
         {
             return Err(denied("staged schema no longer wins its bookmark"));
         }
+        let mut released = Vec::new();
         for statement in &stage.statements {
-            self.public_tips_on_commit |= self
+            let id = statement.id()?;
+            let changed = self
                 .conn
                 .execute(
                     "UPDATE secure_tip_statements SET staged=0 WHERE digest=? AND staged=1",
-                    [statement.id()?.to_vec()],
+                    [id.to_vec()],
                 )
-                .await?
-                != 0;
+                .await?;
+            if changed != 0 {
+                released.push(id);
+            }
         }
+        self.public_tips_on_commit |= !released.is_empty();
+        self.record_verified_history(released).await?;
         self.conn
             .execute(
                 "UPDATE secure_staged_schema SET state='released' WHERE publication=?",

@@ -17,6 +17,7 @@ mod frontier;
 mod schema;
 use schema::Schemas;
 
+pub const HISTORY_RULES: u32 = 1;
 pub const SEAL_FORMAT: u32 = 7;
 pub const TIP_OPENING_FORMAT: u32 = 5;
 pub const BOOKMARK_MOVE_FORMAT: u32 = 3;

@@ -645,7 +645,12 @@ async fn file_continuity_uses_the_same_surviving_seal_as_the_running_replica() {
     let file = ReplicaFile::check(&path).await.unwrap();
     for from in [None, Some(source)] {
         let installed = file
-            .installed_tip_schema(lineage.domain, lineage.publisher().public_key(), from)
+            .installed_tip_schema(
+                lineage.domain,
+                lineage.publisher().public_key(),
+                key.public_key(),
+                from,
+            )
             .await
             .unwrap()
             .unwrap();

@@ -1,3 +1,4 @@
+use super::proven::{HistoryProver, ProvenHistory};
 use super::*;
 
 #[derive(Default)]
@@ -5,11 +6,56 @@ pub(in crate::replica) struct OpeningTips {
     statements: Vec<StoredTip>,
     checked_ids: bool,
     verified: BTreeMap<Scope, VerifiedGraph>,
+    proven: Option<ProvenHistory>,
+    read_at: Option<ReadPoint>,
 }
 
 struct StoredTip {
     digest: Option<Commitment>,
+    staged: bool,
     statement: TipStatement,
+}
+
+struct ReadPoint {
+    writes: Arc<sqlite::Writes>,
+    table: String,
+    written: u64,
+    committed_elsewhere: i64,
+}
+
+impl ReadPoint {
+    fn now(conn: &ScopedConnection) -> Result<Self, Error> {
+        let table = "secure_tip_statements";
+        let table = conn.names().physical(table).unwrap_or(table).to_owned();
+        let writes = conn.connection().watch_writes([(table.clone(), true)])?;
+        Ok(Self {
+            written: writes.table_count(&table),
+            committed_elsewhere: Self::commits_elsewhere(conn)?,
+            writes,
+            table,
+        })
+    }
+
+    fn commits_elsewhere(conn: &ScopedConnection) -> Result<i64, Error> {
+        match conn
+            .connection()
+            .rows("PRAGMA data_version", ())?
+            .first()
+            .map(Vec::as_slice)
+        {
+            Some([sqlite::Value::Integer(version)]) => Ok(*version),
+            _ => Err(Error::Corrupt("data version".into())),
+        }
+    }
+
+    fn unchanged(&self, conn: &ScopedConnection) -> Result<bool, Error> {
+        let writes = conn
+            .connection()
+            .watch_writes([(self.table.clone(), true)])?;
+        Ok(Arc::ptr_eq(&writes, &self.writes)
+            && writes.table_count(&self.table) == self.written
+            && Self::commits_elsewhere(conn)? == self.committed_elsewhere)
+    }
 }
 
 pub(in crate::replica) struct VerifiedGraph {
@@ -127,20 +173,83 @@ impl OpeningTips {
             .into_iter()
             .map(|(id, statement)| StoredTip {
                 digest: Some(id),
+                staged: false,
                 statement,
             })
             .collect();
         Ok(opening)
     }
 
+    pub(in crate::replica) fn hand_over(
+        &mut self,
+        reader: &ScopedConnection,
+        owner: &ScopedConnection,
+    ) -> Result<(), Error> {
+        let owned_from = ReadPoint::now(owner)?;
+        self.read_at = match self.read_at.take() {
+            Some(read_at) if read_at.unchanged(reader)? => Some(owned_from),
+            _ => None,
+        };
+        Ok(())
+    }
+
     pub(in crate::replica) fn read(
         &mut self,
         conn: &ScopedConnection,
         limit: usize,
+        prover: HistoryProver,
     ) -> Result<(), Error> {
+        let another_prover = self
+            .proven
+            .as_ref()
+            .is_some_and(|proven| *proven.prover() != prover);
+        if another_prover {
+            self.verified.clear();
+        }
+        let unchanged = match &self.read_at {
+            Some(read_at) => read_at.unchanged(conn)?,
+            None => false,
+        };
+        if unchanged && self.proven.is_some() && !another_prover {
+            return Ok(());
+        }
+        if !unchanged {
+            self.read_at = None;
+            let read_at = ReadPoint::now(conn)?;
+            self.scan(conn, limit)?;
+            self.read_at = Some(read_at);
+        }
+        let public: Vec<_> = self.public().filter_map(|record| record.digest).collect();
+        self.proven = Some(ProvenHistory::read(conn, prover)?.covered_by(&public));
+        Ok(())
+    }
+
+    fn public(&self) -> impl Iterator<Item = &StoredTip> {
+        self.statements.iter().filter(|record| !record.staged)
+    }
+
+    pub(in crate::replica) async fn record_proven<A: RowApplication>(
+        &self,
+        inner: &Inner<A>,
+    ) -> Result<(), Error> {
+        let proven = self
+            .proven
+            .as_ref()
+            .filter(|_| self.checked_ids)
+            .ok_or_else(|| Error::Corrupt("unread tip statements".into()))?;
+        let unproven = self
+            .public()
+            .filter_map(|record| record.digest)
+            .filter(|id| !proven.contains(*id))
+            .collect();
+        inner.record_opened_history(proven, unproven).await
+    }
+
+    fn scan(&mut self, conn: &ScopedConnection, limit: usize) -> Result<(), Error> {
         let sql = conn.sql(
             "SELECT CASE WHEN typeof(digest)='blob' AND length(digest)=32 THEN digest END,
-                    CASE WHEN typeof(statement)!='blob' THEN 0 WHEN length(statement)<=? THEN statement END
+                    CASE WHEN typeof(statement)!='blob' THEN 0 WHEN length(statement)<=? THEN statement END,
+                    staged
              FROM secure_tip_statements ORDER BY digest",
         );
         let mut history = std::mem::take(self);
@@ -181,9 +290,13 @@ impl OpeningTips {
         row: &[sqlite::Value],
         limit: usize,
     ) -> Result<(), Error> {
-        let (digest, bytes) = match row {
-            [digest, sqlite::Value::Blob(bytes)] => (digest, bytes),
-            [_, sqlite::Value::Null] => return Err(denied("secure frame quota")),
+        let (digest, bytes, staged) = match row {
+            [
+                digest,
+                sqlite::Value::Blob(bytes),
+                sqlite::Value::Integer(staged),
+            ] => (digest, bytes, *staged != 0),
+            [_, sqlite::Value::Null, _] => return Err(denied("secure frame quota")),
             _ => return Err(Error::Corrupt("tip statement".into())),
         };
         let digest = match digest {
@@ -197,7 +310,7 @@ impl OpeningTips {
             c.raw_read += payload;
             c.peak_raw = c.peak_raw.max(payload + bytes.len());
         });
-        if let Some(saved) = self.statements.get(position)
+        if let Some(saved) = self.statements.get_mut(position)
             && digest.is_some()
             && saved.digest == digest
         {
@@ -205,6 +318,7 @@ impl OpeningTips {
             #[cfg(any(test, feature = "test-support"))]
             HistoryCost::count(|c| c.peak_raw = c.peak_raw.max(payload + canonical.len()));
             if canonical == *bytes {
+                saved.staged = staged;
                 return Ok(());
             }
         }
@@ -215,6 +329,7 @@ impl OpeningTips {
         HistoryCost::count(|c| c.stored_decodes += 1);
         self.statements.push(StoredTip {
             digest,
+            staged,
             statement: decode_bounded(bytes, limit)?,
         });
         Ok(())
@@ -257,7 +372,12 @@ impl OpeningTips {
         for statement in statements.clone() {
             statement.append(&mut graph);
         }
-        verify_history(&graph, publisher, statements)?;
+        let proven = self.proven.as_ref().filter(|proven| {
+            proven.prover().publisher == publisher && proven.prover().genesis == root
+        });
+        verify_history(&graph, publisher, statements, |id| {
+            proven.is_some_and(|proven| proven.spares(id))
+        })?;
         Ok(entry
             .insert_entry(VerifiedGraph {
                 publisher,
@@ -272,7 +392,12 @@ pub(in crate::replica) fn verify_history<'a>(
     graph: &TipGraph,
     publisher: PublicKey,
     statements: impl Iterator<Item = &'a TipStatement> + Clone,
+    proven: impl Fn(Commitment) -> bool,
 ) -> Result<(), Error> {
+    let check = |statement: &TipStatement| match proven(statement.record().id()?) {
+        true => Ok(()),
+        false => statement.verify(publisher, graph, None),
+    };
     let seals: Vec<_> = statements
         .clone()
         .filter(|s| matches!(s, TipStatement::Seal(_)))
@@ -284,10 +409,10 @@ pub(in crate::replica) fn verify_history<'a>(
         let seal = seals
             .get(position)
             .ok_or_else(|| Error::Corrupt("seal order".into()))?;
-        seal.verify(publisher, graph, None)?;
+        check(seal)?;
     }
     for statement in statements.filter(|s| !matches!(s, TipStatement::Seal(_))) {
-        statement.verify(publisher, graph, None)?;
+        check(statement)?;
     }
     Ok(())
 }

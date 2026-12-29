@@ -458,6 +458,19 @@ impl Simulation {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )?
         };
+        let twins = self.same_answers_of(&self.members[0]).await?;
+        for (twin, name) in twins.iter().zip(["with", "without"]) {
+            println!(
+                "fleet-twin tx={} blocks={name} open_us={} scans={} decodes={} checks={} blocks_read={} block_bytes={}",
+                self.authored.len(),
+                twin.micros,
+                twin.cost.raw_scans,
+                twin.cost.stored_decodes,
+                twin.cost.historic_checks,
+                twin.cost.blocks_read,
+                twin.cost.block_bytes
+            );
+        }
         rocky_secure::HistoryCost::take();
         let started = Instant::now();
         self.reopen(0).await?;

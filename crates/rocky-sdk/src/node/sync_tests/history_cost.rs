@@ -397,9 +397,9 @@ async fn measure_raw_history() -> Result<(), Failure> {
             work.historic_checks
         );
         assert_eq!(work.stored_decodes, sizes.len());
-        assert_eq!(work.historic_checks, sizes.len());
-        assert_eq!(work.raw_scans, 3);
-        assert_eq!(work.raw_read, work.raw_scans * bytes);
+        assert_eq!(work.historic_checks, sizes.len().min(64));
+        assert_eq!(work.raw_scans, 1);
+        assert_eq!(work.raw_read, bytes);
         measured.push((work.peak_raw, largest));
     }
     hosted.database.close().await?;
@@ -518,11 +518,13 @@ async fn history_cost_reopening_checks_as_much_after_3000_seals_as_after_300() -
                 let elapsed = started.elapsed();
                 let work = rocky_secure::HistoryCost::take();
                 println!(
-                    "history-r11 seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} open_us={}",
+                    "history-r11 seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} blocks={} block_bytes={} open_us={}",
                     work.raw_scans,
                     work.raw_read,
                     work.stored_decodes,
                     work.historic_checks,
+                    work.blocks_read,
+                    work.block_bytes,
                     elapsed.as_micros()
                 );
                 reopened.push((bytes, work));
@@ -531,6 +533,9 @@ async fn history_cost_reopening_checks_as_much_after_3000_seals_as_after_300() -
             for (bytes, work) in &reopened {
                 assert_eq!(work.raw_scans, 1);
                 assert_eq!(work.raw_read as u64, *bytes);
+                assert_eq!(work.blocks_read, work.stored_decodes.div_ceil(256));
+                assert_eq!(work.block_signatures, 1);
+                assert!(work.block_bytes <= 40 * work.stored_decodes);
             }
             assert_eq!(reopened[0].1.historic_checks, 64);
             assert_eq!(reopened[1].1.historic_checks, 64);

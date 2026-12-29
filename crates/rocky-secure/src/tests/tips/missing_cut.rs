@@ -112,18 +112,18 @@ async fn a_rival_cut_head_keeps_the_write_made_while_waiting() {
     missing_head(Resolution::Rival).await;
 }
 
-fn after(item: &TipStatement) -> ChainLink {
+pub(super) fn after(item: &TipStatement) -> ChainLink {
     item.chain_place().unwrap().1.next(item.id().unwrap())
 }
 
-struct Lane {
+pub(super) struct Lane {
     identity: PrivateKey,
     key: PrivateKey,
     chain: CredentialChain,
     node: CredentialChain,
 }
 impl Lane {
-    fn new(f: &Fixture) -> Self {
+    pub(super) fn new(f: &Fixture) -> Self {
         let (key, chain) = trusted_lane(f);
         let node = chain.clone().certify(&key, &key).unwrap();
         Self {
@@ -151,10 +151,10 @@ impl Lane {
     fn signer(&self) -> rocky_credentials::Signer<'_> {
         rocky_credentials::Signer::node(&self.key, &self.node).unwrap()
     }
-    fn first(&self) -> ChainLink {
+    pub(super) fn first(&self) -> ChainLink {
         ChainLink::first(self.key.public_key())
     }
-    fn movement(
+    pub(super) fn movement(
         &self,
         f: &Fixture,
         name: &str,
@@ -178,7 +178,7 @@ impl Lane {
     fn moves(&self, f: &Fixture, genesis: TipId, count: usize) -> Vec<TipStatement> {
         self.moves_after(f, "kept", genesis, count, self.first())
     }
-    fn moves_after(
+    pub(super) fn moves_after(
         &self,
         f: &Fixture,
         name: &str,
@@ -204,7 +204,7 @@ impl Lane {
             }],
         }
     }
-    fn cut(&self, f: &Fixture, head: &TipStatement) -> RevocationSet {
+    pub(super) fn cut(&self, f: &Fixture, head: &TipStatement) -> RevocationSet {
         let (_, link) = head.chain_place().unwrap();
         cut_at(f, &self.key, link.sequence, head.id().unwrap())
     }
@@ -235,7 +235,7 @@ impl Lane {
             SignedSeal::endorse_linked(statement, self.signer(), &self.chain, Some(link)).unwrap(),
         )
     }
-    async fn seal_and_follow(
+    pub(super) async fn seal_and_follow(
         &self,
         f: &Fixture,
         device: &Replica,

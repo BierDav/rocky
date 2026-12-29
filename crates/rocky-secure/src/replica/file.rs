@@ -51,6 +51,7 @@ impl ReplicaFile {
         &self,
         scope: rocky_core::Scope,
         publisher: PublicKey,
+        device: PublicKey,
         from: Option<TipId>,
     ) -> Result<Option<InstalledTipSchema>, Error> {
         let Some(reader) = self.reader()? else {
@@ -60,7 +61,8 @@ impl ReplicaFile {
             check_replica_format_of(&reader.conn).await?;
         }
         let mut opening = reader.opening.lock().await;
-        schemas::installed_tip_schema_of(&reader.conn, &mut opening, scope, publisher, from).await
+        schemas::installed_tip_schema_of(&reader.conn, &mut opening, scope, publisher, device, from)
+            .await
     }
     pub(super) fn connection(&self) -> Result<Option<&crate::sqlite::Connection>, Error> {
         Ok(self.reader()?.map(|reader| reader.conn.connection()))
@@ -68,11 +70,16 @@ impl ReplicaFile {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-    pub(super) fn hand_over(mut self) -> tips::OpeningTips {
-        self.reader
-            .take()
-            .map(|reader| reader.opening.into_inner())
-            .unwrap_or_default()
+    pub(super) fn hand_over(
+        mut self,
+        owner: &ScopedConnection,
+    ) -> Result<tips::OpeningTips, Error> {
+        let Some(reader) = self.reader.get_mut() else {
+            return Ok(tips::OpeningTips::default());
+        };
+        let mut opening = std::mem::take(reader.opening.get_mut());
+        opening.hand_over(&reader.conn, owner)?;
+        Ok(opening)
     }
     fn reader(&self) -> Result<Option<&Reader>, Error> {
         if let Some(reader) = self.reader.get() {

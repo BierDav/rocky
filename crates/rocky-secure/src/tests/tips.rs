@@ -4,6 +4,7 @@ mod frontiers;
 mod left_line;
 mod line_authors;
 mod missing_cut;
+mod proven;
 mod refresh;
 use crate::storage::rows;
 use rocky_core::TipId;
@@ -2029,7 +2030,7 @@ async fn open_history_refuses_damage_before_and_between_reads() {
                 if index == at {
                     crate::sqlite::Connection::open(&path).unwrap().execute(damage, ()).await.unwrap();
                 }
-                file.installed_tip_schema(f.public.domain, f.publisher.public_key(), from).await?;
+                file.installed_tip_schema(f.public.domain, f.publisher.public_key(), key.public_key(), from).await?;
             }
             if at >= 2 {
                 let sql = if at == 2 {
@@ -2143,7 +2144,7 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
         replica.close().await;
         let file = ReplicaFile::check(&path).await.unwrap();
         let inspect = async || {
-            file.installed_tip_schema(scope, f.publisher.public_key(), None)
+            file.installed_tip_schema(scope, f.publisher.public_key(), key.public_key(), None)
                 .await
         };
         inspect().await.unwrap().unwrap();

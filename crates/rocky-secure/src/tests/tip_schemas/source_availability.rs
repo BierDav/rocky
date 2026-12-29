@@ -198,7 +198,13 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .execute("DROP TRIGGER damage_release", ())
         .await
         .unwrap();
+    let proven = source.proven_statements().await;
     source.release_committed_schema(publication).await.unwrap();
+    assert!(source.proven_statements().await > proven);
+    assert_eq!(
+        source.proven_statements().await,
+        source.tip_statements(None, 32).await.unwrap().len()
+    );
     assert_ne!(
         source
             .inner

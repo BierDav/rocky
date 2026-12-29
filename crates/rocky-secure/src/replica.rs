@@ -1202,9 +1202,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         config.keys = current;
         let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
         let opened = DatabaseOwner::open_read_through(path.as_path(), file.connection()?).await;
-        let mut opening = file.hand_over();
         let (owner, raw) = opened?;
         let conn = Arc::new(ScopedConnection::new(raw, None, SCHEMA));
+        let mut opening = file.hand_over(&conn)?;
         if rocky_platform::fs::len(path.as_path()).is_ok_and(|len| len > 0) {
             check_replica_format_of(&conn).await?;
         }
@@ -1543,7 +1543,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         return Err(denied("enrollment genesis mismatch"));
                     }
                     let statements = tips::graph_statements(graph);
-                    tips::verify_history(graph, inner.config.publisher, statements.iter())?;
+                    tips::verify_history(graph, inner.config.publisher, statements.iter(), |_| {
+                        false
+                    })?;
                     let mut graph = graph.clone();
                     graph
                         .exclude_revoked(&inner.config.revocations)
@@ -1558,9 +1560,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     if graph.schema(target).map_err(credential)? != inner.manifest {
                         return Err(denied("enrollment schema mismatch"));
                     }
+                    let mut verified = Vec::with_capacity(statements.len());
                     for statement in statements {
-                        inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [statement.id()?.to_vec(), encode(&statement)?]).await?;
+                        let id = statement.id()?;
+                        if inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [id.to_vec(), encode(&statement)?]).await? != 0 {
+                            verified.push(id);
+                        }
                     }
+                    inner.record_verified_history(verified).await?;
                     if let Some(name) = bookmark {
                         inner.invalidate_context();
                         inner.workspace.tip = target;
@@ -1572,6 +1579,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             } else {
                 inner.load_schemas().await?;
                 inner.load_opening_tips(&mut opening).await?;
+                opening.record_proven(inner).await?;
                 let database = inner
                     .config
                     .credentials

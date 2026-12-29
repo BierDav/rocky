@@ -36,11 +36,12 @@ pub async fn installed_tip_schema(
     path: &Path,
     scope: Scope,
     publisher: PublicKey,
+    device: PublicKey,
     from: Option<TipId>,
 ) -> Result<Option<InstalledTipSchema>, Error> {
     ReplicaFile::check(path)
         .await?
-        .installed_tip_schema(scope, publisher, from)
+        .installed_tip_schema(scope, publisher, device, from)
         .await
 }
 
@@ -98,6 +99,7 @@ pub(super) async fn installed_tip_schema_of(
     opening: &mut tips::OpeningTips,
     scope: Scope,
     publisher: PublicKey,
+    device: PublicKey,
     from: Option<TipId>,
 ) -> Result<Option<InstalledTipSchema>, Error> {
     let has_table = !rows(
@@ -130,7 +132,16 @@ pub(super) async fn installed_tip_schema_of(
         return Err(Error::Corrupt("installed tip root".into()));
     };
     let root = checkpoint::row_of(root)?;
-    opening.read(conn, MAX_SECURE_FRAME)?;
+    opening.read(
+        conn,
+        MAX_SECURE_FRAME,
+        tips::HistoryProver {
+            device,
+            publisher,
+            database: scope,
+            genesis: root,
+        },
+    )?;
     let verified = opening.verify(scope, root, publisher)?;
     let manifest = verified.graph.schema_any(tip).map_err(credential)?;
     let record = schema_record(conn, manifest).await?;

@@ -1,0 +1,633 @@
+use super::missing_cut::{Lane, after};
+use super::*;
+use crate::replica::tips::{CHECKED_AGAIN_PER_OPENING, HistoryProver, RULES, blocks_signed_by};
+use crate::sqlite;
+use rocky_core::Commitment;
+use std::path::PathBuf;
+
+type Blocks = Vec<(String, Vec<u8>)>;
+
+fn raw(path: &Path) -> sqlite::Connection {
+    sqlite::Connection::open(path).unwrap()
+}
+
+fn blocks(path: &Path) -> Blocks {
+    raw(path)
+        .rows(
+            "SELECT key,value FROM secure_authority_state WHERE key LIKE 'proven-history/%' ORDER BY key",
+            (),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [sqlite::Value::Text(key), sqlite::Value::Blob(value)] => (key.clone(), value.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn replace_blocks(path: &Path, blocks: &Blocks) {
+    let conn = raw(path);
+    conn.run_now("DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'")
+        .unwrap();
+    for (key, value) in blocks {
+        conn.rows(
+            "INSERT INTO secure_authority_state VALUES(?,?,0)",
+            vec![
+                sqlite::Value::Text(key.clone()),
+                sqlite::Value::Blob(value.clone()),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn statement_count(path: &Path) -> usize {
+    raw(path)
+        .rows("SELECT digest FROM secure_tip_statements", ())
+        .unwrap()
+        .len()
+}
+
+fn store_statement(path: &Path, digest: Commitment, bytes: Vec<u8>) {
+    raw(path)
+        .rows(
+            "INSERT OR REPLACE INTO secure_tip_statements(digest,statement) VALUES(?,?)",
+            vec![
+                sqlite::Value::Blob(digest.to_vec()),
+                sqlite::Value::Blob(bytes),
+            ],
+        )
+        .unwrap();
+}
+
+struct Device {
+    f: Fixture,
+    dir: Scratch,
+    key: PrivateKey,
+    path: PathBuf,
+    genesis: TipId,
+}
+
+impl Device {
+    async fn with(f: Fixture, key: PrivateKey, moves: usize) -> Self {
+        let dir = Scratch::new().await;
+        let path = dir.path().join("history.db");
+        let replica = open(&f, &path, &key).await;
+        main(&f, &replica).await;
+        let genesis = replica.followed_tip().await;
+        let device = Self {
+            f,
+            dir,
+            key,
+            path,
+            genesis,
+        };
+        replica
+            .receive_tip_statements(&device.moves("first", moves))
+            .await
+            .unwrap();
+        replica.close().await;
+        device
+    }
+
+    async fn new(moves: usize) -> Self {
+        Self::with(Fixture::new(), PrivateKey::new(), moves).await
+    }
+
+    fn moves(&self, name: &str, count: usize) -> Vec<TipStatement> {
+        (0..count)
+            .map(|n| bookmark(&self.f, &format!("{name}-{n}"), None, Some(self.genesis)))
+            .collect()
+    }
+
+    fn prover(&self) -> HistoryProver {
+        HistoryProver {
+            device: self.key.public_key(),
+            publisher: self.f.publisher.public_key(),
+            database: self.f.public.domain,
+            genesis: self.f.app().definition().hash(),
+        }
+    }
+
+    async fn try_open(&self) -> Result<(Replica, HistoryCost), Error> {
+        HistoryCost::take();
+        let config = self.f.config(&self.key, self.f.full(), &[self.f.public]);
+        let replica = EncryptedReplica::open(&self.path, self.f.app(), config).await?;
+        Ok((replica, HistoryCost::take()))
+    }
+
+    async fn reopen(&self) -> Result<HistoryCost, Error> {
+        let (replica, cost) = self.try_open().await?;
+        replica.close().await;
+        Ok(cost)
+    }
+
+    fn forged(&self) -> TipStatement {
+        let TipStatement::Bookmark(genuine) = bookmark(&self.f, "forged", None, Some(self.genesis))
+        else {
+            unreachable!()
+        };
+        TipStatement::Bookmark(
+            SignedBookmarkMove::sign(genuine.into_statement(), &PrivateKey::new()).unwrap(),
+        )
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_verified_history_is_read_once_and_partly_checked_at_each_opening() {
+    let device = Device::new(600).await;
+    let stored = blocks(&device.path);
+    assert_eq!(stored.len(), 3);
+    for _ in 0..2 {
+        let cost = device.reopen().await.unwrap();
+        assert_eq!(cost.raw_scans, 1);
+        assert_eq!(cost.stored_decodes, 601);
+        assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING);
+        assert_eq!(cost.blocks_read, 3);
+        assert_eq!(cost.block_signatures, 1);
+        assert!(
+            cost.block_bytes < 601 * 36 + 3 * 1024,
+            "{} bytes",
+            cost.block_bytes
+        );
+        assert_eq!(blocks(&device.path), stored);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
+    let device = Device::new(600).await;
+    let intact = blocks(&device.path);
+    let flipped = |block: usize, at: fn(usize) -> usize| {
+        let mut changed = intact.clone();
+        let value = &mut changed[block].1;
+        let at = at(value.len());
+        value[at] ^= 1;
+        changed
+    };
+    let mut cases = vec![
+        ("no blocks", Vec::new(), 601),
+        ("first missing", intact[1..].to_vec(), 601),
+        (
+            "middle missing",
+            vec![intact[0].clone(), intact[2].clone()],
+            601,
+        ),
+        (
+            "last missing",
+            intact[..2].to_vec(),
+            601 - 512 + CHECKED_AGAIN_PER_OPENING,
+        ),
+        (
+            "swapped",
+            vec![
+                (intact[0].0.clone(), intact[1].1.clone()),
+                (intact[1].0.clone(), intact[0].1.clone()),
+                intact[2].clone(),
+            ],
+            601,
+        ),
+        (
+            "another key",
+            [
+                intact.clone(),
+                vec![("proven-history/zz".into(), intact[2].1.clone())],
+            ]
+            .concat(),
+            601,
+        ),
+        (
+            "too large",
+            [
+                intact[..2].to_vec(),
+                vec![(intact[2].0.clone(), vec![0; 1024 * 1024])],
+            ]
+            .concat(),
+            601,
+        ),
+        (
+            "cut short",
+            [
+                intact[..2].to_vec(),
+                vec![(intact[2].0.clone(), intact[2].1[..100].to_vec())],
+            ]
+            .concat(),
+            601,
+        ),
+    ];
+    for block in 0..3 {
+        cases.push(("changed start", flipped(block, |_| 0), 601));
+        cases.push(("changed id", flipped(block, |len| len / 2), 601));
+        cases.push(("changed signature", flipped(block, |len| len - 1), 601));
+    }
+    for (name, damaged, checks) in cases {
+        replace_blocks(&device.path, &damaged);
+        let cost = device.reopen().await.unwrap();
+        assert_eq!(cost.historic_checks, checks, "{name}");
+        assert_eq!(cost.raw_scans, 1, "{name}");
+        let cost = device.reopen().await.unwrap();
+        assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING, "{name}");
+        assert_eq!(blocks(&device.path).len(), 3, "{name}");
+    }
+    raw(&device.path)
+        .run_now("UPDATE secure_authority_state SET value='text' WHERE key LIKE 'proven-history/%'")
+        .unwrap();
+    assert_eq!(device.reopen().await.unwrap().historic_checks, 601);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn blocks_of_another_device_or_database_are_not_trusted() {
+    let device = Device::new(100).await;
+    let twin = Device::with(
+        Fixture::with_publisher(device.f.publisher.clone()),
+        PrivateKey::new(),
+        100,
+    )
+    .await;
+    let other = Device::with(Fixture::new(), device.key.clone(), 100).await;
+    for foreign in [&twin, &other] {
+        replace_blocks(&device.path, &blocks(&foreign.path));
+        assert_eq!(device.reopen().await.unwrap().historic_checks, 101);
+        assert_eq!(
+            device.reopen().await.unwrap().historic_checks,
+            CHECKED_AGAIN_PER_OPENING
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn other_verification_rules_check_the_whole_history_again() {
+    let device = Device::new(100).await;
+    for rules in [
+        rocky_credentials::HISTORY_RULES + 1,
+        rocky_credentials::HISTORY_RULES,
+    ] {
+        RULES.set(rules);
+        assert_eq!(device.reopen().await.unwrap().historic_checks, 101);
+        assert_eq!(
+            device.reopen().await.unwrap().historic_checks,
+            CHECKED_AGAIN_PER_OPENING
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_forged_statement_with_forged_blocks_is_refused() {
+    let device = Device::new(100).await;
+    let genuine = blocks(&device.path);
+    let forged = device.forged();
+    let id = forged.id().unwrap();
+    store_statement(&device.path, id, encode(&forged).unwrap());
+    let ids: Vec<Commitment> = raw(&device.path)
+        .rows("SELECT digest FROM secure_tip_statements", ())
+        .unwrap()
+        .iter()
+        .map(|row| match row.as_slice() {
+            [sqlite::Value::Blob(id)] => Commitment::try_from(id.as_slice()).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let thief = PrivateKey::new();
+    let own_name = HistoryProver {
+        device: thief.public_key(),
+        ..device.prover()
+    };
+    for blocks in [
+        genuine,
+        Vec::new(),
+        blocks_signed_by(&thief, device.prover(), ids.clone()),
+        blocks_signed_by(&thief, own_name, ids),
+    ] {
+        replace_blocks(&device.path, &blocks);
+        assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_statement_accepted_by_mistake_is_found_within_one_round_of_openings() {
+    let device = Device::new(300).await;
+    let forged = device.forged();
+    let id = forged.id().unwrap();
+    store_statement(&device.path, id, encode(&forged).unwrap());
+    let (replica, _) = {
+        let mut ids = vec![id];
+        ids.extend(device.moves("first", 300).iter().map(|m| m.id().unwrap()));
+        replace_blocks(
+            &device.path,
+            &blocks_signed_by(&device.key, device.prover(), ids),
+        );
+        match device.try_open().await {
+            Ok(opened) => opened,
+            Err(error) => {
+                assert!(matches!(error, Error::Rejected(_)));
+                return;
+            }
+        }
+    };
+    replica.close().await;
+    let round = statement_count(&device.path).div_ceil(CHECKED_AGAIN_PER_OPENING);
+    for _ in 1..round {
+        if let Err(error) = device.reopen().await {
+            assert!(matches!(error, Error::Rejected(_)));
+            return;
+        }
+    }
+    panic!("{round} openings checked every statement except the forged one");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_proven_id_never_vouches_for_other_bytes() {
+    let device = Device::new(100).await;
+    let moves = device.moves("first", 100);
+    let id = moves[7].id().unwrap();
+    let genuine = encode(&moves[7]).unwrap();
+    let mut another_signature = genuine.clone();
+    *another_signature.last_mut().unwrap() ^= 1;
+    let changed: TipStatement =
+        rocky_credentials::decode_bounded(&another_signature, 64 * 1024).unwrap();
+    assert_ne!(changed.id().unwrap(), id);
+    for bytes in [
+        encode(&moves[8]).unwrap(),
+        another_signature.clone(),
+        vec![0; genuine.len()],
+    ] {
+        store_statement(&device.path, id, bytes);
+        assert!(matches!(
+            device.reopen().await,
+            Err(Error::Corrupt(_) | Error::Rejected(_))
+        ));
+    }
+    store_statement(&device.path, id, genuine);
+    assert_eq!(
+        device.reopen().await.unwrap().historic_checks,
+        CHECKED_AGAIN_PER_OPENING
+    );
+    raw(&device.path)
+        .rows(
+            "DELETE FROM secure_tip_statements WHERE digest=?",
+            [id.to_vec()],
+        )
+        .unwrap();
+    store_statement(&device.path, changed.id().unwrap(), another_signature);
+    assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_statement_missing_from_the_table_leads_to_a_full_check() {
+    let device = Device::new(100).await;
+    let lost = device.moves("first", 100)[7].id().unwrap();
+    raw(&device.path)
+        .rows(
+            "DELETE FROM secure_tip_statements WHERE digest=?",
+            [lost.to_vec()],
+        )
+        .unwrap();
+    let (replica, cost) = device.try_open().await.unwrap();
+    assert_eq!(cost.historic_checks, 100);
+    let graph = replica.tip_graph(device.f.public.domain).await.unwrap();
+    assert_eq!(graph.bookmark("first-7").unwrap(), None);
+    replica.close().await;
+    assert_eq!(
+        device.reopen().await.unwrap().historic_checks,
+        CHECKED_AGAIN_PER_OPENING
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn statements_missing_in_older_blocks_are_checked_and_added() {
+    let device = Device::new(100).await;
+    let older = blocks(&device.path);
+    let (replica, _) = device.try_open().await.unwrap();
+    replica
+        .receive_tip_statements(&device.moves("second", 40))
+        .await
+        .unwrap();
+    replica.close().await;
+    replace_blocks(&device.path, &older);
+    let cost = device.reopen().await.unwrap();
+    assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING + 40);
+    let cost = device.reopen().await.unwrap();
+    assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_failure_at_any_block_keeps_neither_statements_nor_blocks() {
+    let device = Device::new(100).await;
+    let before = blocks(&device.path);
+    let batch = device.moves("second", 600);
+    for block in 0..3 {
+        let (replica, _) = device.try_open().await.unwrap();
+        replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .conn
+            .execute(
+                format!("CREATE TEMP TRIGGER stop BEFORE INSERT ON secure_authority_state WHEN NEW.key='proven-history/{block:016x}' BEGIN SELECT RAISE(ABORT,'stopped'); END"),
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(replica.receive_tip_statements(&batch).await.is_err());
+        replica.close().await;
+        assert_eq!(statement_count(&device.path), 101);
+        assert_eq!(blocks(&device.path), before);
+    }
+    let (replica, _) = device.try_open().await.unwrap();
+    replica.fail_publication_after(3).await;
+    assert!(replica.receive_tip_statements(&batch).await.is_err());
+    assert_eq!(replica.receive_tip_statements(&batch).await.unwrap(), 600);
+    replica.close().await;
+    assert_eq!(blocks(&device.path).len(), 3);
+    assert_eq!(
+        device.reopen().await.unwrap().historic_checks,
+        CHECKED_AGAIN_PER_OPENING
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_first_opening_stopped_at_any_block_starts_over() {
+    let device = Device::new(600).await;
+    replace_blocks(&device.path, &Vec::new());
+    for block in 0..3 {
+        raw(&device.path)
+            .run_now(&format!("CREATE TRIGGER stop BEFORE INSERT ON secure_authority_state WHEN NEW.key='proven-history/{block:016x}' BEGIN SELECT RAISE(ABORT,'stopped'); END"))
+            .unwrap();
+        assert!(device.reopen().await.is_err());
+        assert!(blocks(&device.path).is_empty());
+        raw(&device.path).run_now("DROP TRIGGER stop").unwrap();
+    }
+    assert_eq!(device.reopen().await.unwrap().historic_checks, 601);
+    assert_eq!(
+        device.reopen().await.unwrap().historic_checks,
+        CHECKED_AGAIN_PER_OPENING
+    );
+}
+
+async fn answers(device: &Device, replica: &Replica) -> String {
+    let domain = device.f.public.domain;
+    let graph = replica.tip_graph(domain).await.unwrap();
+    let path = graph.bookmark_path("main").unwrap();
+    let mut described = format!(
+        "tip {:?}\npath {path:?}\nrevoked {:?}\npast cut {:?}\nequivocations {:?}\n",
+        replica.followed_tip().await,
+        graph.revoked(),
+        graph.past_cut,
+        graph.equivocations,
+    );
+    for (tip, _) in &path {
+        described += &format!("schema {:?}\n", graph.schema(*tip).ok());
+        if let Some(seal) = graph.seal(*tip).unwrap() {
+            described += &format!(
+                "marks {:?} {:?}\n",
+                graph.seal_frontier(seal).unwrap(),
+                graph.abandoned_writes(seal).unwrap()
+            );
+        }
+    }
+    described
+        + &format!(
+            "rows {:?}\nheld {:?}\nblockers {:?}\ncompaction {:?}\nstatements {:?}",
+            replica.snapshot(device.f.public).await.unwrap().rows,
+            replica.held_changes().await.unwrap(),
+            replica.blockers().await.unwrap(),
+            replica.compaction_status(domain).await.unwrap(),
+            graph,
+        )
+}
+
+async fn check_same_answers_without_blocks(device: &Device, step: usize) {
+    let statements = statement_count(&device.path);
+    let mut described = Vec::new();
+    for with_blocks in [true, false] {
+        let path = device.dir.path().join(format!("{step}-{with_blocks}.db"));
+        rocky_platform::fs::copy(&device.path, &path).unwrap();
+        if !with_blocks {
+            replace_blocks(&path, &Vec::new());
+        }
+        HistoryCost::take();
+        let replica = open(&device.f, &path, &device.key).await;
+        let checks = HistoryCost::take().historic_checks;
+        let expected = match with_blocks {
+            true => CHECKED_AGAIN_PER_OPENING,
+            false => statements,
+        };
+        assert_eq!(checks, expected);
+        described.push(answers(device, &replica).await);
+        replica.close().await;
+    }
+    assert_eq!(described[0], described[1], "step {step}");
+}
+
+struct Admin {
+    lane: Lane,
+    last: Option<TipStatement>,
+    withheld: Vec<TipStatement>,
+    removed: bool,
+}
+
+async fn random_history(seed: u32) -> [usize; 3] {
+    let device = Device::new(150).await;
+    let f = &device.f;
+    let mut random = seed;
+    let mut draw = |below: u32| {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) % below
+    };
+    let mut admins: Vec<Admin> = Vec::new();
+    let mut seen = [0; 3];
+    let (mut replica, _) = device.try_open().await.unwrap();
+    for step in 0..32 {
+        let genesis = device.genesis;
+        match draw(8) {
+            0 => {
+                insert(f, &replica, step as u8 + 1, "row").await;
+            }
+            1 => {
+                advance(f, &replica).await;
+            }
+            2 => {
+                let winning = seal(f, &replica).await;
+                let losing = line_authors::issuer_endorsed(f, winning.statement.clone());
+                replica
+                    .receive_tip_statements(&line_authors::moved_to(f, &losing))
+                    .await
+                    .unwrap();
+                insert(f, &replica, step as u8 + 1, "on a lost seal").await;
+                replica
+                    .receive_tip_statements(&line_authors::moved_to(f, &winning))
+                    .await
+                    .unwrap();
+                seen[0] += 1;
+            }
+            3 => admins.push(Admin {
+                lane: Lane::new(f),
+                last: None,
+                withheld: Vec::new(),
+                removed: false,
+            }),
+            4 | 5 => {
+                let count = 1 + draw(4) as usize;
+                let kept_back = draw(3) as usize;
+                let which = draw(admins.len().max(1) as u32) as usize;
+                if let Some(admin) = admins.get_mut(which).filter(|admin| !admin.removed) {
+                    let link = admin.last.as_ref().map_or(admin.lane.first(), after);
+                    let mut moves =
+                        admin
+                            .lane
+                            .moves_after(f, &format!("lane-{step}"), genesis, count, link);
+                    if draw(2) == 0 && admin.withheld.is_empty() {
+                        moves = admin.lane.seal_and_follow(f, &replica, link).await.into();
+                    }
+                    admin.last = moves.last().cloned();
+                    let mut arriving = std::mem::take(&mut admin.withheld);
+                    arriving.append(&mut moves);
+                    admin.withheld = arriving.split_off(arriving.len().saturating_sub(kept_back));
+                    replica.receive_tip_statements(&arriving).await.unwrap();
+                }
+            }
+            6 => {
+                if let Some(admin) = admins
+                    .iter_mut()
+                    .find(|admin| !admin.removed && admin.last.is_some())
+                {
+                    let removal = admin.lane.cut(f, admin.last.as_ref().unwrap());
+                    replica.learn_revocations(&removal).await.unwrap();
+                    admin.removed = true;
+                    seen[1] += 1;
+                    seen[2] += usize::from(!admin.withheld.is_empty());
+                }
+            }
+            _ => {
+                for admin in &mut admins {
+                    let arriving = std::mem::take(&mut admin.withheld);
+                    replica.receive_tip_statements(&arriving).await.unwrap();
+                }
+            }
+        }
+        if step % 8 == 7 {
+            replica.close().await;
+            check_same_answers_without_blocks(&device, step).await;
+            (replica, _) = device.try_open().await.unwrap();
+        }
+    }
+    replica.close().await;
+    check_same_answers_without_blocks(&device, 32).await;
+    seen
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn random_histories_answer_the_same_with_and_without_blocks() {
+    let mut seen = [0; 3];
+    for seed in 1..=6 {
+        for (total, count) in seen.iter_mut().zip(random_history(seed).await) {
+            *total += count;
+        }
+    }
+    let [lost_seals, removals, removals_before_their_lane] = seen;
+    println!(
+        "proven random lost={lost_seals} removals={removals} early={removals_before_their_lane}"
+    );
+    assert!(lost_seals > 0 && removals > 0 && removals_before_their_lane > 0);
+}

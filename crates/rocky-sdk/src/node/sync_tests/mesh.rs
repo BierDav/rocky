@@ -277,9 +277,11 @@ async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
             let hub = Arc::new(Hub::default());
             let (owner, key) =
                 listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            owner.follow_main().await?;
             let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
             for admin in [&reader, &nearby] {
                 listing::promote(&owner, &key, admin).await?;
+                listing::joined(admin, &owner).await?;
             }
             let covered = node_key(&owner)?;
             {
@@ -309,6 +311,7 @@ async fn a_sync_that_moves_to_a_new_tip_still_asks_one_covered_peer() -> Result<
             let hub = Arc::new(Hub::default());
             let (owner, key) =
                 listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            owner.follow_main().await?;
             let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
             let other = enrolled(
                 &root.path().join("other"),
@@ -319,6 +322,9 @@ async fn a_sync_that_moves_to_a_new_tip_still_asks_one_covered_peer() -> Result<
             .await?;
             contact(&reader, &other).await?;
             listing::promote(&owner, &key, &nearby).await?;
+            for member in [&reader, &nearby, &other] {
+                listing::joined(member, &owner).await?;
+            }
             for _ in 0..3 {
                 pass(&nearby).await?;
                 pass(&reader).await?;
@@ -417,7 +423,11 @@ fn asked_while_complete(report: &Value, covered: PublicKey) -> Result<bool, Fail
         .iter()
         .find(|peer| peer.node.key() == covered)
         .ok_or("covered peer")?;
-    assert_eq!(peer.skip, Some(crate::status::SkipReason::Covered));
+    assert_eq!(
+        peer.skip,
+        Some(crate::status::SkipReason::Covered),
+        "{report}"
+    );
     Ok(!peer.attempts.is_empty())
 }
 async fn beside_a_local_peer(

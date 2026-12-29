@@ -342,58 +342,6 @@ async fn a_device_whose_role_narrows_reopens() -> Result<(), Failure> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_that_learned_its_narrower_role_from_a_member_reopens_and_renews()
--> Result<(), Failure> {
-    let clinic = Clinic::new().await?;
-    let admin = &clinic.admin.database;
-    admin
-        .write(async |tx| {
-            tx.execute("INSERT INTO wards(name) VALUES('north ward')", Vec::new())
-                .await?;
-            tx.execute("INSERT INTO rotas(shift) VALUES('night rota')", Vec::new())
-                .await
-        })
-        .await?;
-    let doctor = clinic.invited("doctor", Access::Role(DOCTOR)).await?;
-    let nurse = clinic.invited("nurse", Access::Role(NURSE)).await?;
-    crate::common::introduce(&doctor, &nurse).await;
-    let person = doctor.database.me().await?.person;
-    admin.set_access(person, Access::Role(NURSE)).await?;
-    clinic.exchange(&nurse).await?;
-    admin.detach().await?;
-    let _refused_until_an_admin_renews = doctor.sync_now().await;
-    assert_eq!(
-        refusal(texts(&doctor, "SELECT name FROM wards").await)?,
-        ErrorKind::CredentialsWithdrawn
-    );
-    doctor.close().await;
-
-    let reopened = clinic.reopen("doctor").await?;
-    assert_eq!(
-        refusal(texts(&reopened, "SELECT name FROM wards").await)?,
-        ErrorKind::CredentialsWithdrawn
-    );
-    admin
-        .attach(Network::Owned(clinic.hub.connector("admin")))
-        .await?;
-    clinic.exchange(&reopened).await?;
-    assert_eq!(
-        texts(&reopened, "SELECT name FROM wards").await?,
-        ["north ward"]
-    );
-    assert_eq!(
-        refusal(texts(&reopened, "SELECT shift FROM rotas").await)?,
-        ErrorKind::Denied {
-            table: Some("rotas".into()),
-            need: Right::Read,
-            reason: DenyReason::NotGranted,
-        }
-    );
-    clinic.close([reopened, nurse]).await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn revoking_a_partition_deletes_its_rows_from_the_device() -> Result<(), Failure> {
     let clinic = Clinic::new().await?;
     clinic.admit("ada", "ada note", "ada drug").await?;

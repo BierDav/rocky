@@ -453,28 +453,23 @@ async fn revocation_rotates_the_keys_remaining_readers_receive() -> Result<(), F
         device.close().await;
     }
 
-    let removed = open(&root.join("c"), &hub, "c")
-        .open()
-        .await
-        .err()
-        .ok_or("removed device reopened")?;
-    assert_eq!(removed.kind(), &rocky_sdk::ErrorKind::Removed);
+    let reopened = reopen(root, &hub, "c").await?;
+    assert!(
+        !snap::ok(reopened.database.status()).await["authority"]["verified_revocation"].is_null()
+    );
+    reopened.close().await;
     let c_dir = root.join("c");
     let original = common::authority_bytes(&c_dir, "revoked")?.ok_or("revoked notice")?;
     let mut tampered: Value = serde_json::from_slice(&original)?;
     assert_eq!(tampered["version"], 3);
     tampered["statement"]["statement"]["time"] = json!(999);
     common::write_authority(&c_dir, "revoked", &serde_json::to_vec(&tampered)?).await?;
-    let forged = open(&c_dir, &hub, "c")
-        .open()
-        .await
-        .err()
-        .ok_or("forged notice accepted")?;
-    assert_ne!(
-        forged.kind(),
-        &rocky_sdk::ErrorKind::Removed,
+    let reopened = reopen(root, &hub, "c").await?;
+    assert!(
+        snap::observe(reopened.database.status()).await.is_err(),
         "a local file cannot forge a publisher's revocation notice"
     );
+    reopened.close().await;
     common::write_authority(&c_dir, "revoked", &original).await?;
 
     let before = secrets(root, "b")?;

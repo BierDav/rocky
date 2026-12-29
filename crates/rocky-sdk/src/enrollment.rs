@@ -641,7 +641,7 @@ pub(crate) fn reads(grants: &[ResourceGrant], scope: rocky_core::ResourceScope) 
 #[derive(Clone, Copy)]
 pub(crate) enum LocalAuthority {
     Granted { not_before: u64, expires: u64 },
-    IssuerRemoved,
+    Withdrawn,
     Changed,
 }
 
@@ -649,9 +649,9 @@ impl LocalAuthority {
     pub(crate) fn require_current(self) -> Result<(), Failure> {
         let time = now()?;
         let error = match self {
-            Self::IssuerRemoved => crate::Error::new(
-                crate::ErrorKind::IssuerRemoved,
-                "credential issuer removed, waiting for renewal from an admin device",
+            Self::Withdrawn => crate::Error::new(
+                crate::ErrorKind::CredentialsWithdrawn,
+                "credentials withdrawn, waiting for renewal from an admin device",
             ),
             Self::Granted { expires, .. } if expires <= time => crate::Error::new(
                 crate::ErrorKind::CredentialsExpired,
@@ -1112,7 +1112,7 @@ impl Settings {
                 expires: self.expires(),
             },
             Ok(true) if matches!(self.credentials.holder_ended(&self.revocations), Ok(false)) => {
-                LocalAuthority::IssuerRemoved
+                LocalAuthority::Withdrawn
             }
             _ => LocalAuthority::Changed,
         }
@@ -1120,14 +1120,10 @@ impl Settings {
     pub(crate) fn require_current(&self) -> Result<(), Failure> {
         self.local_authority().require_current()
     }
-    pub(crate) fn check_installed(&self, file: &rocky_secure::ReplicaFile) -> Result<(), Failure> {
+    pub(crate) fn check_installed(&self) -> Result<(), Failure> {
         self.credentials.verify_database(self.database_context()?)?;
         if self.credentials.principal() != Some(self.identity) {
             return Err("credential belongs to another person".into());
-        }
-        if let Some((bytes, _)) = file.authority_entry(AUTHORITY_REVOKED_KEY)? {
-            Recorded::parse(self, &bytes)?;
-            return Err(Box::new(crate::Error::removed()));
         }
         Ok(())
     }

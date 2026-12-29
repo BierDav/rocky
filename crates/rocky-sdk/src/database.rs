@@ -1314,7 +1314,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             bootstrap_intent.join(*inviter).await?;
         }
         if opens_installed {
-            settings.check_installed(&file)?;
+            settings.check_installed()?;
         }
         let completed_interrupted_revocation = settings.rotate(&vault)?.is_some();
         if completed_interrupted_revocation {
@@ -1403,13 +1403,15 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     }
     let started = async {
         if locked {
+            node.opens_locked();
             if opens_installed {
                 node.refuse_removed_declarations().await?;
             }
             if let Some((transport, _)) = &link {
-                node.signed(node.renew_while_opening(&**transport)).await?;
+                node.signed(node.renew_while_opening(&**transport)).await;
             }
             if node.settings.require_current().is_err() {
+                node.purge_if_removed().await?;
                 return Ok(true);
             }
         }

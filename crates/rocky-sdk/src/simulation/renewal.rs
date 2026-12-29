@@ -83,6 +83,17 @@ async fn offline_reopen_after_a_year_renews_and_delivers_new_writes() -> Result<
         .await
 }
 
+async fn assert_removed(member: &Member) -> Result<(), Failure> {
+    let database = member.database()?;
+    let read = database.query("SELECT key FROM items", Vec::new()).await;
+    assert_eq!(read.err().ok_or("read")?.kind(), &ErrorKind::Removed);
+    let written = member.write("removed", 9).await.err().ok_or("wrote")?;
+    assert_eq!(crate::Error::failed(written).kind(), &ErrorKind::Removed);
+    let signed = crate::extension::sign(database, "rocky.ext.test", b"test").await;
+    assert_eq!(signed.err().ok_or("signed")?.kind(), &ErrorKind::Removed);
+    Ok(())
+}
+
 fn refused_opening(opened: Result<(), Failure>) -> Result<ErrorKind, Failure> {
     let error = opened.err().ok_or("opened")?;
     Ok(crate::Error::failed(error).kind().clone())
@@ -221,26 +232,31 @@ async fn a_person_or_device_removed_while_away_cannot_renew_or_reopen_by_turning
                     simulation::pass(YEAR);
                     a.open(&hub).await?;
                     if online {
-                        assert_eq!(refused_opening(b.open(&hub).await)?, ErrorKind::Removed);
+                        b.open(&hub).await?;
                     } else {
                         b.open_offline().await?;
                         b.database()?
                             .attach(Network::Owned(hub.connector("b")))
                             .await?;
                         assert!(b.database()?.sync_now().await.is_err());
-                        assert_eq!(
-                            b.database()?.renew().await.unwrap_err().kind(),
-                            &ErrorKind::Removed
-                        );
-                        assert!(b.keys().await.is_err());
-                        b.close().await?;
                     }
+                    assert_eq!(
+                        b.database()?.renew().await.unwrap_err().kind(),
+                        &ErrorKind::Removed
+                    );
+                    assert_removed(&b).await?;
                     assert!(a.keys().await?.is_empty());
+                    b.close().await?;
                     a.close().await?;
-                    assert!(b.open_offline().await.is_err());
+                    b.open_offline().await?;
+                    assert_removed(&b).await?;
+                    b.close().await?;
                 }
                 let _earlier = simulation::seed(97);
-                assert!(b.open_offline().await.is_err());
+                if b.open_offline().await.is_ok() {
+                    assert_removed(&b).await?;
+                    b.close().await?;
+                }
             }
             Ok(())
         })

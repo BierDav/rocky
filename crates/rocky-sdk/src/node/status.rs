@@ -194,7 +194,7 @@ impl Node {
         Ok(status)
     }
     pub(super) async fn observed_status(&self) -> Result<DatabaseStatus, Failure> {
-        self.settings.require_current()?;
+        self.require_unlocked().await?;
         let collects = self.collects().await;
         self.refresh_admin_watch(collects).await?;
         let settings = self.settings.lock().await.clone();

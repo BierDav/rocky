@@ -419,6 +419,7 @@ pub(crate) struct Node {
     retries: std::sync::Mutex<BTreeMap<PublicKey, PeerRetry>>,
     backoff_tip: std::sync::Mutex<Option<rocky_core::TipId>>,
     renewal_retry: std::sync::Mutex<crate::scheduling::Retry>,
+    attaches_after_renewal: AtomicBool,
     resolution_retries:
         std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
     unlink_retries: std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
@@ -568,6 +569,7 @@ impl Node {
             retry_seed,
             retries: std::sync::Mutex::new(BTreeMap::new()),
             backoff_tip: std::sync::Mutex::new(None),
+            attaches_after_renewal: AtomicBool::new(false),
             renewal_retry: std::sync::Mutex::new(crate::scheduling::Retry::seeded(
                 retry_seed, b"renewal",
             )),
@@ -1082,9 +1084,16 @@ impl Node {
             self.ensure_not_revoked().await?;
         }
         if !request.allowed_during_renewal() {
-            self.settings.require_current()?;
+            self.require_unlocked().await?;
         }
         Ok(())
+    }
+    async fn require_unlocked(&self) -> Result<(), Failure> {
+        let current = self.settings.require_current();
+        if current.is_err() {
+            self.ensure_not_revoked().await?;
+        }
+        current
     }
     async fn own_revocation(&self) -> Result<Option<rocky_credentials::SignedRevocation>, Failure> {
         let settings = self.settings_snapshot().await;
@@ -1424,21 +1433,16 @@ impl Node {
         self.renew_answered_within(None, transport, (learn, first, epochs_only))
             .await
     }
-    pub(crate) async fn renew_while_opening(
-        &self,
-        transport: &dyn Transport,
-    ) -> Result<(), Failure> {
+    pub(crate) fn opens_locked(&self) {
+        self.attaches_after_renewal.store(true, Ordering::SeqCst);
+    }
+    pub(crate) async fn renew_while_opening(&self, transport: &dyn Transport) {
         let renewed = self
             .renew_answered_within(Some(OPENING_RENEWAL), Some(transport), (false, None, false))
             .await;
-        if self.own_revocation().await?.is_some() {
-            self.purge_if_removed().await?;
-            return Err(Box::new(crate::Error::removed()));
-        }
         if let Err(error) = renewed {
             tracing::debug!(%error, "opening locked until a sync renews the credentials");
         }
-        Ok(())
     }
     async fn renew_answered_within(
         &self,
@@ -1519,7 +1523,10 @@ impl Node {
         if epochs_only {
             renewed.chain = settings.credentials.clone();
         }
-        let recovering = !epochs_only && settings.require_current().is_err();
+        if !epochs_only && settings.require_current().is_err() {
+            self.attaches_after_renewal.store(true, Ordering::SeqCst);
+        }
+        let recovering = !epochs_only && self.attaches_after_renewal.load(Ordering::SeqCst);
         if !epochs_only && renewed.contacted.is_some() {
             let mut known = self.replica.revocations().await;
             known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
@@ -1594,6 +1601,7 @@ impl Node {
         drop(settings);
         if recovering {
             self.restore_line_signers().await?;
+            self.attaches_after_renewal.store(false, Ordering::SeqCst);
         }
         self.refresh_importing().await?;
         if self.settings.lock().await.issuer() && !promoted {
@@ -2598,7 +2606,9 @@ impl Node {
     }
 
     async fn answer_peer(&self, request: PeerRequest) -> Result<PeerReply, Failure> {
-        self.settings.require_current()?;
+        if !matches!(request, PeerRequest::Unlink(_)) {
+            self.settings.require_current()?;
+        }
         if matches!(
             request,
             PeerRequest::Renew(_) | PeerRequest::Epochs(_) | PeerRequest::Policy

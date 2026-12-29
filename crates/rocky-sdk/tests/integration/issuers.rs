@@ -123,7 +123,7 @@ async fn assert_locked(member: &Device) -> Result<(), Failure> {
         .await
         .err()
         .ok_or("read with an ended credential")?;
-    assert_eq!(read.code(), "issuer_removed", "{read}");
+    assert_eq!(read.code(), "credentials_withdrawn", "{read}");
     let write = member
         .database
         .write(async |tx| tx.execute("DELETE FROM items", Vec::new()).await)
@@ -453,12 +453,21 @@ async fn creator_revocation(mode: RevocationMode) -> Result<(), Failure> {
             device.close().await;
         }
         drop(early);
-        let refusal = open(&root.join("early"), &hub, "early")
-            .open()
-            .await
-            .err()
-            .ok_or("cascaded member reopened")?;
-        assert_eq!(refusal.kind(), &rocky_sdk::ErrorKind::Removed);
+        let early = Device::new(open(&root.join("early"), &hub, "early").open().await?)?;
+        let status = early.database.status().await?;
+        assert_eq!(
+            status
+                .authority()
+                .verified_revocation
+                .as_ref()
+                .map(|notice| &notice.reason),
+            Some(&rocky_sdk::status::RevocationReason::Cascade {
+                admin: rocky_sdk::PersonId::new(a_identity.parse()?)
+            }),
+            "{status:?}"
+        );
+        assert!(early.database.renew().await.is_err());
+        early.close().await;
         return Ok(());
     }
 

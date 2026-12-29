@@ -940,18 +940,37 @@ impl RevocationSet {
             || node.is_some_and(|node| self.membership_ends(link.issuer, node)))
     }
     fn ends_for_good_at(&self, link: &SignedCapability, protected: bool) -> Result<bool, Error> {
-        let extended = link.capability.extended()?;
-        let (subjects, references, capabilities) = if protected {
-            let root = &self.root;
-            (&root.subjects, &root.references, &root.capabilities)
+        let capabilities = if protected {
+            &self.root.capabilities
         } else {
-            (&self.subjects, &self.references, &self.capabilities)
+            &self.capabilities
+        };
+        Ok(capabilities.contains(&link.id()?) || self.ends_subject_for_good_at(link, protected)?)
+    }
+    pub(crate) fn ends_subject_at(
+        &self,
+        link: &SignedCapability,
+        protected: bool,
+    ) -> Result<bool, Error> {
+        let node = link.capability.extended()?.node;
+        Ok(self.ends_subject_for_good_at(link, protected)?
+            || node.is_some_and(|node| self.membership_ends(link.issuer, node)))
+    }
+    fn ends_subject_for_good_at(
+        &self,
+        link: &SignedCapability,
+        protected: bool,
+    ) -> Result<bool, Error> {
+        let extended = link.capability.extended()?;
+        let (subjects, references) = if protected {
+            (&self.root.subjects, &self.root.references)
+        } else {
+            (&self.subjects, &self.references)
         };
         Ok(subjects.contains(&link.capability.subject)
             || extended.node.is_some_and(|node| {
                 references.contains(&node) || self.holder_ended_for_good(link.issuer, node)
             })
-            || capabilities.contains(&link.id()?)
             || extended
                 .origin
                 .is_some_and(|origin| self.revokes_origin(&origin.identity)))

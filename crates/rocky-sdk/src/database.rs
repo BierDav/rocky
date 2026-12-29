@@ -1408,7 +1408,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 node.refuse_removed_declarations().await?;
             }
             if let Some((transport, _)) = &link {
-                node.signed(node.renew_while_opening(&**transport)).await;
+                node.signed(node.renew_while_opening(&**transport)).await?;
             }
             if node.settings.require_current().is_err() {
                 node.purge_if_removed().await?;

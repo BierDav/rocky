@@ -756,6 +756,7 @@ async fn a_row_only_one_peer_holds_arrives_although_another_peer_covers_the_pass
             }
             let (remote, device) = (&members[0], &members[1]);
             add(&nearby, 1).await?;
+            relink(remote, &hub, "remote", false).await?;
             relink(device, &hub, "device", true).await?;
             targets(device, &[nearby.clone(), remote.clone()]).await?;
             hub.set_down("remote", "nearby", true);
@@ -802,7 +803,10 @@ async fn a_row_only_one_peer_holds_arrives_although_another_peer_covers_the_pass
 
             advance_seconds(10).await;
             assert!(links.live.contains(nearby_key));
-            settled(device).await;
+            while *device.worker_running.borrow() || !links.live.is_idle() {
+                tokio::time::advance(Duration::from_millis(100)).await;
+                let_every_task_run().await;
+            }
             assert_eq!(
                 rows(device).await?,
                 ["1", "2"],

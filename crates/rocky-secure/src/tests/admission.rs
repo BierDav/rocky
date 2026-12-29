@@ -848,3 +848,82 @@ async fn revoked_peer_gets_no_tip(alice_side: Alice) {
         "a peer refused as revoked must not have its tip recorded"
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reopening_never_accepts_a_forgery_a_foreign_chain_or_a_future_credential() {
+    let dir = Scratch::new().await;
+    let f = Fixture::new();
+    let node = PrivateKey::new();
+    drop(open(&f, &dir, "member.db", &node).await);
+    let path = dir.path().join("member.db");
+    let time = now().unwrap();
+    let expired = (time - 10 * DAY, time - DAY);
+    let mut forged = f.chain(&node, f.full(), &f.publisher, expired);
+    forged.0[0].capability.expires -= 1;
+    let mut never_valid = f.chain(&node, f.full(), &f.publisher, expired);
+    never_valid.0[1] = f
+        .chain(&node, f.full(), &f.publisher, (time, time + DAY))
+        .0
+        .remove(1);
+    let mut other = Fixture::with_publisher(f.publisher.clone());
+    other.public.domain.mesh = MeshId([9; 16]);
+    other.private.domain.mesh = other.public.domain.mesh;
+    for (name, chain) in [
+        ("forged", forged),
+        (
+            "another database",
+            other.chain(&node, other.full(), &other.publisher, expired),
+        ),
+        (
+            "another node",
+            f.chain(&PrivateKey::new(), f.full(), &f.publisher, expired),
+        ),
+        (
+            "future",
+            f.chain(&node, f.full(), &f.publisher, (time + DAY, time + 2 * DAY)),
+        ),
+        ("disjoint validity", never_valid),
+    ] {
+        let mut config = f.config(&node, f.full(), &[]);
+        config.credentials = chain;
+        let file = ReplicaFile::check(&path).await.unwrap();
+        assert!(
+            EncryptedReplica::open_checked(file, f.app(), config, None)
+                .await
+                .is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let time = now().unwrap();
+    let expired = f.chain(&node, f.full(), &f.publisher, (time - 5 * DAY, time - DAY));
+    let person = identity_of(&node).public_key();
+    let app = f.app().definition().app;
+    for (name, policy) in [
+        ("person.db", revoking(&f.publisher, app, &[person], &[])),
+        ("device.db", statements(&f, 1, &[node.public_key()])),
+        (
+            "capability.db",
+            revoking(&f.publisher, app, &[], &[expired.0[0].id().unwrap()]),
+        ),
+    ] {
+        let replica = open(&f, &dir, name, &node).await;
+        replica.learn_revocations(&policy).await.unwrap();
+        drop(replica);
+        let mut config = f.config(&node, f.full(), &[f.public]);
+        config.credentials = expired.clone();
+        let file = ReplicaFile::check(&dir.path().join(name)).await.unwrap();
+        assert!(
+            EncryptedReplica::open_checked(file, f.app(), config, None)
+                .await
+                .is_err(),
+            "{name}"
+        );
+    }
+}

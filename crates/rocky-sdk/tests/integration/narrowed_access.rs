@@ -434,13 +434,13 @@ async fn a_removed_device_keeps_no_replicated_rows_on_disk() -> Result<(), Failu
             "{needle} stays in the file"
         );
     }
-    let reopened = clinic.reopen("member").await?;
-    let refused = texts(&reopened, "SELECT name FROM wards")
+    let refused = Clinic::configuration(clinic.root.path(), &clinic.schema, &clinic.hub, "member")
+        .open()
         .await
         .err()
-        .ok_or("a removed device read")?;
+        .ok_or("removed device reopened")?;
     assert_eq!(refused.kind(), &ErrorKind::Removed, "{refused}");
-    clinic.close([reopened]).await;
+    clinic.close([]).await;
     Ok(())
 }
 

@@ -98,31 +98,117 @@ async fn a_compromised_creator_ends_its_early_enrollee_by_cascade() -> Result<()
 
 #[tokio::test]
 async fn a_member_reopened_after_its_inviter_left_renews_by_syncing_alone() -> Result<(), Failure> {
+    after_departure(Recovery::Sync).await
+}
+
+#[tokio::test]
+async fn a_member_reopened_after_learning_its_inviter_left_renews_by_syncing_alone()
+-> Result<(), Failure> {
+    after_departure(Recovery::Reopen).await
+}
+
+#[tokio::test]
+async fn a_running_and_reopened_member_are_locked_alike_until_an_admin_returns()
+-> Result<(), Failure> {
+    for recovery in [Recovery::Running, Recovery::ReopenAfterRelay] {
+        after_departure(recovery).await?;
+    }
+    Ok(())
+}
+
+async fn assert_locked(member: &Device) -> Result<(), Failure> {
+    let read = member
+        .database
+        .query("SELECT title FROM items", Vec::new())
+        .await
+        .err()
+        .ok_or("read with an ended credential")?;
+    assert_eq!(read.code(), "issuer_removed", "{read}");
+    let write = member
+        .database
+        .write(async |tx| tx.execute("DELETE FROM items", Vec::new()).await)
+        .await
+        .expect_err("write with an ended credential");
+    assert_eq!(write.kind(), read.kind(), "{write}");
+    let signing = rocky_sdk::extension::sign(&member.database, "rocky.ext.test", b"test")
+        .await
+        .err()
+        .ok_or("signed with an ended credential")?;
+    assert_eq!(signing.kind(), read.kind());
+    assert!(member.database.observe(&["items"]).await.is_err());
+    assert!(member.database.history_usage().await.is_err());
+    assert!(member.database.me().await.is_err());
+    let locked = member
+        .database
+        .status()
+        .await
+        .expect_err("full status would expose data");
+    assert_eq!(locked.kind(), read.kind(), "{locked}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_renews_through_a_peer_it_met_before_promotion() -> Result<(), Failure> {
+    after_departure(Recovery::PromotedPeer).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Sync,
+    Reopen,
+    Running,
+    ReopenAfterRelay,
+    PromotedPeer,
+}
+
+async fn after_departure(recovery: Recovery) -> Result<(), Failure> {
     let root = tempfile::tempdir()?;
     let root = root.path();
     let hub = Arc::new(Hub::default());
     let a = create(root, &hub, "a").await?;
     a.add(1, "Milk").await;
-    let invitation = a
-        .database
-        .invite(rocky_sdk::Invite::new(rocky_sdk::Access::Full))
-        .await?;
-    let b = join(root, &hub, "b", &invitation.code).await?;
+    let b = join(root, &hub, "b", &a.invite().await).await?;
+    let (a_node, b_node) = (a.node().await, b.node().await);
+    if recovery == Recovery::PromotedPeer {
+        let member = join(root, &hub, "member", &a.invite().await).await?;
+        common::introduce(&member, &b).await;
+        synced(&member).await?;
+        assert_issuers(root, "member", &[&a_node])?;
+        assert_eq!(member.peer(&b_node).await["is_issuer"], false);
+        member.close().await;
+    }
     a.database
         .make_admin(device_info(&b).await.principal, a.root_signer()?)
         .await?;
     b.database.renew().await?;
     a.database.add_peer(&b.contact().await).await?;
     synced(&b).await?;
-    let member = join(root, &hub, "member", &a.invite().await).await?;
-    let (a_node, b_node) = (a.node().await, b.node().await);
-    assert_issuers(root, "member", &[&a_node, &b_node])?;
-    synced(&member).await?;
-    member.close().await;
-    drop(member);
+    let via_relay = matches!(recovery, Recovery::Running | Recovery::ReopenAfterRelay);
+    let relay = if via_relay {
+        let relay = join(root, &hub, "relay", &b.invite().await).await?;
+        synced(&relay).await?;
+        Some(relay)
+    } else {
+        None
+    };
+    if recovery != Recovery::PromotedPeer {
+        let member = join(root, &hub, "member", &a.invite().await).await?;
+        assert_issuers(root, "member", &[&a_node, &b_node])?;
+        if let Some(relay) = &relay {
+            common::introduce(&member, relay).await;
+        }
+        synced(&member).await?;
+        member.close().await;
+    }
 
     let (a_identity, root_key) = (a.identity().await, a.root_signer()?);
-    destroy(root, "a", a).await?;
+    let removed = if via_relay {
+        a.database.detach().await?;
+        Some(a)
+    } else {
+        destroy(root, "a", a).await?;
+        None
+    };
     b.database
         .revoke_admin(
             rocky_sdk::PersonId::new(a_identity.parse()?),
@@ -130,8 +216,68 @@ async fn a_member_reopened_after_its_inviter_left_renews_by_syncing_alone() -> R
             root_key,
         )
         .await?;
-
-    let member = Device::new(open(&root.join("member"), &hub, "member").open().await?)?;
+    if let Some(relay) = &relay {
+        synced(relay).await?;
+        let authority = device_info(relay).await;
+        assert!(!authority.is_issuer);
+        assert_eq!(authority.revocations.statements, 1);
+        b.database.detach().await?;
+    }
+    let reopen = || async { Device::new(open(&root.join("member"), &hub, "member").open().await?) };
+    let mut member = reopen().await?;
+    if via_relay || recovery == Recovery::Reopen {
+        assert_eq!(member.titles().await, ["Milk"]);
+        let before = device_info(&member).await;
+        assert!(!before.expired);
+        assert!(before.verified_revocation.is_none());
+        let first = synced(&member).await;
+        if via_relay {
+            let saved = identity(root, "member")?;
+            let chain: rocky_credentials::CredentialChain =
+                serde_json::from_value(saved["credentials"].clone())?;
+            let removals: rocky_credentials::RevocationSet =
+                serde_json::from_value(saved["revocations"].clone())?;
+            assert!(removals.revokes(&a_identity.parse()?), "{first:?}");
+            assert!(removals.ends_chain(&chain)?);
+            assert!(removals.revoking_holder(&chain)?.is_none());
+        }
+        if recovery != Recovery::Running {
+            member.close().await;
+            drop(member);
+            member = reopen().await?;
+        }
+        if via_relay {
+            assert_locked(&member).await?;
+            let rpc =
+                |name| hub.protocol_dials("member", name, rocky_sdk::transport::Protocol::Rpc);
+            let ordinary = rpc("relay");
+            let sent = hub.link_messages("member");
+            assert!(
+                member.database.sync_now().await.is_err(),
+                "only a non-admin is reachable"
+            );
+            assert!(
+                rpc("relay") > ordinary,
+                "the fallback reached the ordinary member"
+            );
+            assert_eq!(hub.link_messages("member"), sent);
+            assert_locked(&member).await?;
+            let former = removed.as_ref().ok_or("missing former admin")?;
+            former
+                .database
+                .attach(Network::Owned(hub.connector("a")))
+                .await?;
+            assert!(former.database.status().await?.admin());
+            let earlier = rpc("a");
+            assert!(member.database.renew().await.is_err());
+            assert_eq!(rpc("a"), earlier, "a removed issuer cannot renew a member");
+            assert_locked(&member).await?;
+            former.close().await;
+            b.database
+                .attach(Network::Owned(hub.connector("b")))
+                .await?;
+        }
+    }
     let mut outcomes = Vec::new();
     for _ in 0..4 {
         let outcome = synced(&member).await;
@@ -145,11 +291,15 @@ async fn a_member_reopened_after_its_inviter_left_renews_by_syncing_alone() -> R
     }
     assert!(outcomes.len() < 4, "never renewed: {outcomes:?}");
     assert_issuers(root, "member", &[&b_node])?;
+    assert_eq!(member.titles().await, ["Milk"]);
     member.add(2, "Eggs").await;
     synced(&member).await?;
     assert_eq!(b.titles().await, ["Eggs", "Milk"]);
     for device in [&b, &member] {
         device.close().await;
+    }
+    if let Some(relay) = relay {
+        relay.close().await;
     }
     Ok(())
 }
@@ -303,21 +453,12 @@ async fn creator_revocation(mode: RevocationMode) -> Result<(), Failure> {
             device.close().await;
         }
         drop(early);
-        let early = Device::new(open(&root.join("early"), &hub, "early").open().await?)?;
-        let status = early.database.status().await?;
-        assert_eq!(
-            status
-                .authority()
-                .verified_revocation
-                .as_ref()
-                .map(|notice| &notice.reason),
-            Some(&rocky_sdk::status::RevocationReason::Cascade {
-                admin: rocky_sdk::PersonId::new(a_identity.parse()?)
-            }),
-            "{status:?}"
-        );
-        assert!(early.database.renew().await.is_err());
-        early.close().await;
+        let refusal = open(&root.join("early"), &hub, "early")
+            .open()
+            .await
+            .err()
+            .ok_or("cascaded member reopened")?;
+        assert_eq!(refusal.kind(), &rocky_sdk::ErrorKind::Removed);
         return Ok(());
     }
 

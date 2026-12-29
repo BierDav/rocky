@@ -984,3 +984,82 @@ fn an_unfinished_join_intent_written_before_join_stopped_minting_keys_is_refused
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_valid_renewal_reply_from_a_removed_admin_or_signing_device_is_refused()
+-> Result<(), Failure> {
+    use crate::{
+        Configuration, Network, SyncMode,
+        transport::{Connector, memory::Hub},
+    };
+    let directory = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = Schema::parse(TWO)?;
+    let root = Arc::new(crate::RootKey::generate());
+    let admin = Configuration::new(directory.path().join("admin"), &schema)?
+        .network(Network::Owned(hub.connector("admin")))
+        .sync(SyncMode::Manual)
+        .create_with_root(root.clone(), Arc::new(root.identity()))
+        .await?;
+    let issuer = admin.me().await?;
+    let invitation = admin.invite(crate::Invite::new(Access::Full)).await?;
+    let store: Arc<dyn crate::SecretStore> = Arc::new(MemoryKeys::default());
+    let member = directory.path().join("member");
+    let joined = Configuration::new(&member, &schema)?
+        .network(Network::Owned(hub.connector("member")))
+        .sync(SyncMode::Manual)
+        .secrets(store.clone())
+        .identity(Arc::new(crate::IdentityKey::generate()))
+        .join(&invitation.code)
+        .await?;
+    joined.close().await?;
+    let installed = Settings::load(&member.join(REPLICA_FILE))?;
+    let vault = installed.vault(&store);
+    let network = hub
+        .connector("member")
+        .start(false, Settings::route_secret(&vault)?)
+        .await?;
+    let node = issuer.device.key();
+    let addresses = ["memory:admin".to_owned()];
+    installed
+        .renew_with(&vault, &*network, node, &addresses)
+        .await?;
+    let database = installed.database_context()?;
+    for person in [true, false] {
+        let removal = SignedRevocation::sign_in(
+            Revocation {
+                app: database.scope.app,
+                issuer: installed.publisher,
+                time: now()?,
+                identities: person.then_some(issuer.person.key()).into_iter().collect(),
+                nodes: (!person)
+                    .then_some(rocky_credentials::PeerId::of(node))
+                    .into_iter()
+                    .collect(),
+                capabilities: Default::default(),
+                cut: Default::default(),
+                mode: rocky_credentials::RevocationMode::Lost,
+            },
+            &*root,
+            &CredentialChain::default(),
+            database,
+        )?;
+        let mut locked = installed.clone();
+        locked.learn_revocations(&RevocationSet::try_from(vec![removal])?)?;
+        let refused = locked
+            .renew_with(&vault, &*network, node, &addresses)
+            .await
+            .err()
+            .ok_or("renewed at a removed issuer")?;
+        assert!(
+            matches!(
+                refused.downcast_ref::<rocky_credentials::Error>(),
+                Some(rocky_credentials::Error::Denied(_))
+            ),
+            "{refused:?}"
+        );
+    }
+    network.close().await;
+    admin.close().await?;
+    Ok(())
+}

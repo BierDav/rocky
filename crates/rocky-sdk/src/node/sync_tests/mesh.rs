@@ -299,6 +299,45 @@ async fn an_admin_asks_a_covered_admin_for_rows_only() -> Result<(), Failure> {
         .await
 }
 #[tokio::test]
+async fn a_sync_that_moves_to_a_new_tip_still_asks_one_covered_peer() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (owner, key) =
+                listing::owned(&root.path().join("owner"), &hub, &Schema::parse(SCHEMA)?).await?;
+            let [reader, nearby] = members_beside(root.path(), &hub, &owner).await?;
+            let other = enrolled(
+                &root.path().join("other"),
+                &hub,
+                "other",
+                Some((&owner, writer())),
+            )
+            .await?;
+            contact(&reader, &other).await?;
+            listing::promote(&owner, &key, &nearby).await?;
+            for _ in 0..3 {
+                pass(&nearby).await?;
+                pass(&reader).await?;
+            }
+            for remote in ["owner", "other"] {
+                hub.set_down("reader", remote, true);
+            }
+            add(&nearby, 1).await?;
+            nearby.seal_followed(nearby.domain().scope).await?;
+            let dials = || hub.dials_to("owner") + hub.dials_to("other");
+            let (tip, before) = (reader.replica.followed_tip().await, dials());
+            pass(&reader).await?;
+            assert_ne!(reader.replica.followed_tip().await, tip);
+            assert_eq!(dials(), before + 1);
+            for node in [&owner, &reader, &nearby, &other] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+#[tokio::test]
 async fn only_a_requested_pass_asks_a_covered_peer() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {

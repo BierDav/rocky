@@ -19,6 +19,12 @@ impl PassKind {
     pub(super) fn retry_only(self) -> bool {
         self == Self::Retry
     }
+    pub(super) fn after_the_tip_moved(self) -> Self {
+        match self {
+            Self::Requested => Self::Internal,
+            repeated => repeated,
+        }
+    }
     fn asks_a_covered_peer(self) -> bool {
         self == Self::Requested
     }

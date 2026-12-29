@@ -74,6 +74,7 @@ impl<A: RowApplication> Inner<A> {
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
         let blob = encode(&scope)?;
         let id = self.find_scope_id(scope).await?;
+        self.remember_own_logs(scope).await?;
         if let Some(id) = id
             && self.log(id, self.config.node.public_key()).await?.is_some()
         {

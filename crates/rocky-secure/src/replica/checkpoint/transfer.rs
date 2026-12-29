@@ -980,6 +980,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
     ) -> Result<(), Error> {
         self.clear_seal_anchor(id).await?;
+        self.remember_own_logs(scope).await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(
@@ -2892,6 +2893,7 @@ impl<A: RowApplication> Inner<A> {
             identity::check_node_chain(&signed.credentials)?;
         }
         self.check_frontier(id, signed).await?;
+        self.remember_own_logs(scope).await?;
         if off_path {
             self.keep_uncovered_own_endpoint(scope, id, &statement.frontier)
                 .await?;

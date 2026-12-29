@@ -100,6 +100,18 @@ pub(crate) enum Request {
     ApproveCheckpoint(crate::CheckpointId, Reply<()>),
 }
 impl Request {
+    pub(crate) fn allowed_during_renewal(&self) -> bool {
+        match self {
+            Self::Sync(..)
+            | Self::SetSync(..)
+            | Self::Logout(..)
+            | Self::AddPeer(..)
+            | Self::RemovePeer(..) => true,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Renew(..) => true,
+            _ => false,
+        }
+    }
     pub(crate) fn allowed_after_logout(&self) -> bool {
         match self {
             Self::Status(..) | Self::StatusAfter(..) => true,

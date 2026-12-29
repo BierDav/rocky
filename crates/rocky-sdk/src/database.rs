@@ -1313,29 +1313,12 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         {
             bootstrap_intent.join(*inviter).await?;
         }
+        if opens_installed {
+            settings.check_installed(&file)?;
+        }
         let completed_interrupted_revocation = settings.rotate(&vault)?.is_some();
         if completed_interrupted_revocation {
             settings.save(&path).await?;
-        }
-        let credentials_expired = settings.expires() <= now()?;
-        if credentials_expired {
-            let transport = link.as_ref().map(|(transport, _)| &**transport);
-            if transport.is_none() && !settings.issuer() {
-                return Err(ServiceError::CredentialsExpired.into());
-            }
-            let renewed = settings
-                .request_renewal(&vault, transport, false, (None, &Default::default()))
-                .await?;
-            if Settings::exists_in(&file)? {
-                let revokes_new_authors = settings.revokes_new_authors(&renewed.revocations)?;
-                if revokes_new_authors {
-                    bootstrap_intent.request_checkpoint_import().await?;
-                }
-                settings.adopt(&path, &vault, &renewed).await?;
-            } else {
-                settings.learn_revocations(&renewed.revocations)?;
-                settings.credentials = renewed.chain;
-            }
         }
         adopt_committed_pending_schema(&mut settings, &vault, &file, &path).await?;
         let domain = settings.domain()?;
@@ -1356,27 +1339,26 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         let replica =
             EncryptedReplica::open_checked(file, domain.app.clone(), config, following).await?;
         incarnation.renew(&replica, &vault).await?;
-        if attach(&replica, &mut settings, &vault, &domain).await? {
+        let locked = !replica.device_credential_valid().await;
+        if locked {
+            if settings.absorb_revocations(&replica.revocations().await)? {
+                bootstrap_intent.request_checkpoint_import().await?;
+            }
+        } else {
+            attach(&replica, &mut settings, &vault, &domain).await?;
             replica
-                .put_authority_state(
-                    crate::enrollment::AUTHORITY_IDENTITY_KEY,
-                    &settings.to_bytes()?,
-                    now()?,
+                .record_current_schema(
+                    crate::tip_schemas::Record::new(
+                        &settings.schema,
+                        settings.generation,
+                        settings.engine,
+                    )
+                    .bytes()?,
                 )
                 .await?;
+            settings.bootstrap = None;
+            retain(&replica, &settings, &domain).await?;
         }
-        replica
-            .record_current_schema(
-                crate::tip_schemas::Record::new(
-                    &settings.schema,
-                    settings.generation,
-                    settings.engine,
-                )
-                .bytes()?,
-            )
-            .await?;
-        settings.bootstrap = None;
-        retain(&replica, &settings, &domain).await?;
         replica
             .put_authority_state(
                 crate::enrollment::AUTHORITY_IDENTITY_KEY,
@@ -1384,11 +1366,11 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 now()?,
             )
             .await?;
-        Ok::<_, Failure>((domain, replica))
+        Ok::<_, Failure>((domain, replica, locked))
     }
     .await;
     drop(wal_index);
-    let (domain, replica) = match opened {
+    let (domain, replica, locked) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             if let Some((transport, true)) = &link {
@@ -1430,6 +1412,9 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         let _ = expose.send(Arc::downgrade(&node));
     }
     let started = async {
+        if locked {
+            return Ok(());
+        }
         node.signed(async {
             node.purge_if_removed().await?;
             node.restore_line_signers().await?;
@@ -1487,7 +1472,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             abandoned
         });
     }
-    let bootstrapping = (node.bootstrap_intent.exists().await && networked)
+    let bootstrapping = (!locked && node.bootstrap_intent.exists().await && networked)
     .then(|| {
         let joining = node.clone();
         let held = directory.clone();
@@ -1644,10 +1629,11 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             Command::Observe(tables, reply) => {
                 let named: Vec<&str> = tables.iter().map(String::as_str).collect();
                 let tables = (!named.is_empty()).then_some(named);
-                let observed = node
-                    .replica
-                    .observe_tables(tables.as_deref())
-                    .map_err(Failure::from);
+                let observed = node.settings.require_current().and_then(|()| {
+                    node.replica
+                        .observe_tables(tables.as_deref())
+                        .map_err(Failure::from)
+                });
                 let _ = reply.send(observed);
             }
             Command::Flush(reply) => {
@@ -1657,6 +1643,10 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 });
             }
             Command::Outcome(token, reply) => {
+                if let Err(error) = node.settings.require_current() {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 crate::reactor::spawn_in(&mut tasks, "outcome", async move {
                     let outcome = node
                         .replica
@@ -1667,6 +1657,10 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
                 });
             }
             Command::AcknowledgeDrop(token, reply) => {
+                if let Err(error) = node.settings.require_current() {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 crate::reactor::spawn_in(&mut tasks, "acknowledge drop", async move {
                     let acknowledged = node
                         .replica

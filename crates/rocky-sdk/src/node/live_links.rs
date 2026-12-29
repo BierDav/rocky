@@ -743,7 +743,7 @@ impl Node {
         }
     }
     pub(super) async fn open_links(self: &Arc<Self>, service: &Arc<Link>) {
-        if self.sync_mode() != crate::SyncMode::Live {
+        if self.sync_mode() != crate::SyncMode::Live || self.settings.require_current().is_err() {
             return;
         }
         let settings = self.settings.lock().await.clone();
@@ -887,6 +887,7 @@ impl Node {
         if let Some(statement) = self.revocation_notice.revoked(&settings).await? {
             return Err(Box::new(crate::enrollment::Revoked(statement)));
         }
+        settings.require_current()?;
         let pass = self.passes_started.load(Ordering::SeqCst);
         let public_tips = self.replica.observe_public_tip_inserts().await;
         let mut authority = self.replica.observe_authority().await;

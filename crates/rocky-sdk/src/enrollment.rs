@@ -638,6 +638,32 @@ pub(crate) fn reads(grants: &[ResourceGrant], scope: rocky_core::ResourceScope) 
             && grant.rights.contains(&Right::Read)
     })
 }
+#[derive(Clone, Copy)]
+pub(crate) enum LocalAuthority {
+    Granted { not_before: u64, expires: u64 },
+    IssuerRemoved,
+    Changed,
+}
+
+impl LocalAuthority {
+    pub(crate) fn require_current(self) -> Result<(), Failure> {
+        let time = now()?;
+        let error = match self {
+            Self::IssuerRemoved => crate::Error::new(
+                crate::ErrorKind::IssuerRemoved,
+                "credential issuer removed, waiting for renewal from an admin device",
+            ),
+            Self::Granted { expires, .. } if expires <= time => crate::Error::new(
+                crate::ErrorKind::CredentialsExpired,
+                "credentials expired, waiting for renewal from an admin device",
+            ),
+            Self::Granted { not_before, .. } if not_before <= time => return Ok(()),
+            Self::Granted { .. } | Self::Changed => crate::Error::authority_changed(),
+        };
+        Err(Box::new(error))
+    }
+}
+
 impl Settings {
     pub(crate) fn database_context(&self) -> Result<rocky_credentials::DatabaseContext, Failure> {
         Ok(rocky_credentials::DatabaseContext {
@@ -1066,6 +1092,44 @@ impl Settings {
     pub(crate) fn peer_removed(&self, node: &PublicKey) -> bool {
         self.removed_peers
             .contains(&rocky_credentials::PeerId::of(*node))
+    }
+    pub(crate) fn local_authority(&self) -> LocalAuthority {
+        match self.credentials.ended_by_removals(&self.revocations) {
+            Ok(false) => LocalAuthority::Granted {
+                not_before: self
+                    .credentials
+                    .0
+                    .iter()
+                    .map(|link| {
+                        let signer = link
+                            .attestation()
+                            .certificate()
+                            .map_or(0, |certificate| certificate.capability.not_before);
+                        link.capability.not_before.max(signer)
+                    })
+                    .max()
+                    .unwrap_or(u64::MAX),
+                expires: self.expires(),
+            },
+            Ok(true) if matches!(self.credentials.holder_ended(&self.revocations), Ok(false)) => {
+                LocalAuthority::IssuerRemoved
+            }
+            _ => LocalAuthority::Changed,
+        }
+    }
+    pub(crate) fn require_current(&self) -> Result<(), Failure> {
+        self.local_authority().require_current()
+    }
+    pub(crate) fn check_installed(&self, file: &rocky_secure::ReplicaFile) -> Result<(), Failure> {
+        self.credentials.verify_database(self.database_context()?)?;
+        if self.credentials.principal() != Some(self.identity) {
+            return Err("credential belongs to another person".into());
+        }
+        if let Some((bytes, _)) = file.authority_entry(AUTHORITY_REVOKED_KEY)? {
+            Recorded::parse(self, &bytes)?;
+            return Err(Box::new(crate::Error::removed()));
+        }
+        Ok(())
     }
     pub fn expires(&self) -> u64 {
         self.credentials.expires()
@@ -1844,10 +1908,16 @@ impl Settings {
             let Ok(record) = ContactRecord::parse(uri) else {
                 continue;
             };
-            if record.issuer
-                && !self.peers.contains_key(&record.node)
-                && !self.revoked(&record.node)
-                && self.add_peer(vault, uri).is_ok()
+            if !record.issuer
+                || self.revoked(&record.node)
+                || self.peer_removed(&record.node)
+                || self.database_context().ok() != Some(record.database)
+            {
+                continue;
+            }
+            if self.peers.contains_key(&record.node) {
+                self.regard_as_issuers(&[record.node].into());
+            } else if self.add_peer(vault, uri).is_ok()
                 && let Some(meta) = self.contact_meta.get_mut(&record.node)
             {
                 meta.source = "enrollment".into();
@@ -2308,8 +2378,27 @@ impl Settings {
                 issuers.push(node);
             }
         }
-        issuers.sort_by_key(|issuer| (Some(*issuer) != first, deferred.contains(issuer)));
-        for issuer in &issuers {
+        let recovering = !self.issuer() && self.require_current().is_err();
+        let preferred: BTreeSet<_> = issuers.iter().copied().collect();
+        if recovering {
+            issuers.extend(
+                self.peers
+                    .keys()
+                    .filter(|node| !preferred.contains(*node))
+                    .copied(),
+            );
+        }
+        issuers.retain(|node| {
+            self.peers.contains_key(node) && !self.revoked(node) && !self.peer_removed(node)
+        });
+        issuers.sort_by_key(|issuer| {
+            (
+                deferred.contains(issuer),
+                !preferred.contains(issuer),
+                Some(*issuer) != first,
+            )
+        });
+        for issuer in issuers.iter().take(MAX_CONTACTS) {
             let Some(contact) = self.peers.get(issuer) else {
                 continue;
             };
@@ -2505,21 +2594,6 @@ impl Settings {
         }
         let changed = !draft.persisted_eq(self);
         Ok((draft, held, changed))
-    }
-    pub async fn adopt(
-        &mut self,
-        path: &Path,
-        vault: &Vault,
-        renewed: &Renewed,
-    ) -> Result<(Vec<NewKey>, bool), Failure> {
-        let (draft, held, changed) = self.adopt_into(vault, renewed)?;
-        let released = self.released_key_roles(&draft);
-        if changed {
-            draft.save(path).await?;
-        }
-        *self = draft;
-        vault.forget(released)?;
-        Ok((held, changed))
     }
     pub fn renew(
         &self,

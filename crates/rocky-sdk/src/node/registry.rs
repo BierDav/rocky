@@ -84,6 +84,27 @@ impl Node {
         }
         Membership::replicated(&known, settings.database_context()?)
     }
+    pub(super) async fn known_admin_contacts(
+        &self,
+        settings: &Settings,
+    ) -> Result<std::collections::BTreeSet<PublicKey>, Failure> {
+        let graph = self.replica.shared_tip_graph(self.domain().scope).await?;
+        let time = now()?;
+        let grants = graph.trusted_grants()?;
+        let membership =
+            Membership::replicated(&settings.revocations, settings.database_context()?)?;
+        Ok(membership
+            .all()
+            .filter(|(identity, device)| {
+                !device.line_signer
+                    && device.linked <= time
+                    && grants.get(identity).is_some_and(|since| *since <= time)
+                    && !settings.revocations.revokes_trusted(identity)
+            })
+            .map(|(_, device)| device.node)
+            .collect())
+    }
+
     pub(super) async fn regard_admins_as_issuers(&self) -> Result<(), Failure> {
         let known = self.settings_snapshot().await;
         let every_contact_issues = known.peers.keys().all(|peer| known.issuers.contains(peer));

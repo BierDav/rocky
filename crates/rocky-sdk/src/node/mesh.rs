@@ -203,8 +203,7 @@ impl Node {
         ) else {
             return Ok(None);
         };
-        if contact.addresses(transport).is_empty() || self.settings.lock().await.expires() <= now()?
-        {
+        if contact.addresses(transport).is_empty() || self.settings.require_current().is_err() {
             return Ok(None);
         }
         attempt.stage(crate::AttemptStage::Dial);
@@ -321,10 +320,9 @@ impl Node {
                 }
             }
         }
-        for (id, contact) in ready
-            .iter()
-            .filter(|(_, contact)| contact.routes.is_empty())
-        {
+        for (id, contact) in ready.iter().filter(|(_, contact)| {
+            contact.routes.is_empty() && self.settings.require_current().is_ok()
+        }) {
             let saved = self.settings.lock().await.clone();
             if guard
                 .check(self, live_links::DialTarget::Saved(*id, contact), &saved)

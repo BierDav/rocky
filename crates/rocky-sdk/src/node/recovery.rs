@@ -36,6 +36,9 @@ fn seen_before_pass<T>(watch: &mut watch::Receiver<T>) {
 
 impl Node {
     pub(crate) async fn recover_locally(&self) -> Result<Vec<Blocker>, Failure> {
+        if self.settings.require_current().is_err() {
+            return Ok(Vec::new());
+        }
         if let Some(installation) = &self.managed
             && self
                 .replica

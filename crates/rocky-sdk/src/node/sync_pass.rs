@@ -734,7 +734,8 @@ impl Node {
         }
         let settings = self.settings.lock().await.clone();
         let sources = settings.epoch_sources();
-        let owes_epochs = self.sync_mode() != crate::SyncMode::Off
+        let owes_epochs = !target.covered
+            && self.sync_mode() != crate::SyncMode::Off
             && settings.issuer()
             && sources.contains(&peer)
             && (result.is_ok() || fails_beyond_service(&result));

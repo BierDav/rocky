@@ -1346,16 +1346,6 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             }
         } else {
             attach(&replica, &mut settings, &vault, &domain).await?;
-            replica
-                .record_current_schema(
-                    crate::tip_schemas::Record::new(
-                        &settings.schema,
-                        settings.generation,
-                        settings.engine,
-                    )
-                    .bytes()?,
-                )
-                .await?;
             settings.bootstrap = None;
             retain(&replica, &settings, &domain).await?;
         }
@@ -1413,8 +1403,27 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     }
     let started = async {
         if locked {
-            return Ok(());
+            if opens_installed {
+                node.refuse_removed_declarations().await?;
+            }
+            if let Some((transport, _)) = &link {
+                node.signed(node.renew_while_opening(&**transport)).await?;
+            }
+            if node.settings.require_current().is_err() {
+                return Ok(true);
+            }
         }
+        let installed = node.settings_snapshot().await;
+        replica
+            .record_current_schema(
+                crate::tip_schemas::Record::new(
+                    &installed.schema,
+                    installed.generation,
+                    installed.engine,
+                )
+                .bytes()?,
+            )
+            .await?;
         node.signed(async {
             node.purge_if_removed().await?;
             node.restore_line_signers().await?;
@@ -1422,9 +1431,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             node.refresh_importing().await?;
             node.try_ensure_tip_node().await;
             if opens_installed {
-                if let Some(mismatch) = node.removed_what_the_application_declares().await? {
-                    return Err(mismatch.into());
-                }
+                node.refuse_removed_declarations().await?;
                 node.publish_schema_at_open(setup.confirmation.as_deref())
                     .await?;
             }
@@ -1440,19 +1447,22 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
         if matches!(setup.install, Install::Identity { .. }) {
             crate::enrollment::Intent::finish(&path)?;
         }
-        Ok::<_, Failure>(())
+        Ok::<_, Failure>(false)
     }
     .await;
-    if let Err(error) = started {
-        if let Some((transport, true)) = &link {
-            transport.close().await;
+    let locked = match started {
+        Ok(locked) => locked,
+        Err(error) => {
+            if let Some((transport, true)) = &link {
+                transport.close().await;
+            }
+            return Err(if fresh {
+                discard(node, replica, &directory, &setup.install, error).await
+            } else {
+                error
+            });
         }
-        return Err(if fresh {
-            discard(node, replica, &directory, &setup.install, error).await
-        } else {
-            error
-        });
-    }
+    };
     let networked = match link {
         Some((transport, owned)) => {
             node.link(transport, owned).await?;

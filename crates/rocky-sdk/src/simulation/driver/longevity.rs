@@ -540,6 +540,7 @@ impl Simulation {
             for device in [admin, member] {
                 self.step(0, &Action::Heal(0, device)).await?;
             }
+            self.step(0, &Action::Restart(admin)).await?;
         }
         Ok(())
     }

@@ -919,6 +919,7 @@ impl<A: RowApplication> Inner<A> {
         ] {
             self.conn.execute(sql, [id]).await?;
         }
+        self.restore_every_cleaned_cut(scope, id).await?;
         self.conn
             .execute(
                 "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",

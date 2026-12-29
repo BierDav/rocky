@@ -1404,6 +1404,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     let started = async {
         if locked {
             node.opens_locked();
+            node.purge_if_removed().await?;
             if opens_installed {
                 node.refuse_removed_declarations().await?;
             }

@@ -131,6 +131,36 @@ async fn an_expired_member_that_reaches_an_admin_reads_as_soon_as_it_is_open() -
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_opening_that_renewed_but_could_not_finish_fails_and_the_next_one_reads()
+-> Result<(), Failure> {
+    use crate::enrollment::fault::{STOP, Stage};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(121);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            b.write("before", 1).await?;
+            b.sync().await?;
+            b.close().await?;
+            simulation::pass(YEAR);
+            STOP.with(|stop| stop.set(Some((Stage::Renewed, 0))));
+            let opened = b.open(&hub).await;
+            assert!(STOP.with(std::cell::Cell::get).is_none());
+            assert!(opened.is_err(), "an unfinished renewal opened the database");
+            b.open_offline().await?;
+            assert_eq!(b.keys().await?, ["before-a", "before-b"]);
+            b.write("after", 2).await?;
+            b.close().await?;
+            a.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_expired_member_opens_locked_while_every_admin_stalls() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {

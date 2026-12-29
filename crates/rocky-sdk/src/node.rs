@@ -1436,13 +1436,21 @@ impl Node {
     pub(crate) fn opens_locked(&self) {
         self.attaches_after_renewal.store(true, Ordering::SeqCst);
     }
-    pub(crate) async fn renew_while_opening(&self, transport: &dyn Transport) {
+    pub(crate) async fn renew_while_opening(
+        &self,
+        transport: &dyn Transport,
+    ) -> Result<(), Failure> {
         let renewed = self
             .renew_answered_within(Some(OPENING_RENEWAL), Some(transport), (false, None, false))
             .await;
         if let Err(error) = renewed {
+            let renewed_but_unfinished = self.settings.require_current().is_ok();
+            if renewed_but_unfinished {
+                return Err(error);
+            }
             tracing::debug!(%error, "opening locked until a sync renews the credentials");
         }
+        Ok(())
     }
     async fn renew_answered_within(
         &self,
@@ -1584,6 +1592,9 @@ impl Node {
                     .record(crate::activity::ActivityKind::RoleChanged { partial });
             }
             let grants_widened = settings.granted(&self.domain()).len() > readable;
+            if recovering {
+                crate::enrollment::fault::check(crate::enrollment::fault::Stage::Renewed)?;
+            }
             if grants_widened || recovering {
                 let domain = self.domain();
                 let mut widened = (**settings).clone();
@@ -2615,9 +2626,7 @@ impl Node {
     }
 
     async fn answer_peer(&self, request: PeerRequest) -> Result<PeerReply, Failure> {
-        if !matches!(request, PeerRequest::Unlink(_)) {
-            self.settings.require_current()?;
-        }
+        self.settings.require_current()?;
         if matches!(
             request,
             PeerRequest::Renew(_) | PeerRequest::Epochs(_) | PeerRequest::Policy

@@ -869,7 +869,7 @@ changes it:
 | `SyncMode` | Serves peers | Reaches out |
 | --- | --- | --- |
 | `Live` (default) | Yes | Automatically sends commits and catches up with peers |
-| `Manual` | Yes | Only on `sync_now` |
+| `Manual` | Yes | On `sync_now`, and while opening to renew expired credentials or finish a first sync |
 | `Off` | No | Never |
 
 When a peer drops or closes its live link, for example because it restarts, a

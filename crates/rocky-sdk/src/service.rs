@@ -187,7 +187,8 @@ impl std::error::Error for ServiceError {
 pub enum SyncMode {
     /// Neither serves peers nor reaches out.
     Off,
-    /// Serves peers but reaches out only on `sync_now`.
+    /// Serves peers but reaches out only on `sync_now`, and while opening to renew expired
+    /// credentials or finish a first sync.
     Manual,
     /// The default: serves peers and syncs commits automatically.
     Live,

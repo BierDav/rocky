@@ -16,6 +16,7 @@ mod live_links;
 mod managed;
 mod membership;
 mod mesh;
+mod opening;
 mod partition;
 mod people;
 mod recovery;
@@ -70,7 +71,6 @@ const INBOUND: usize = 32;
 const MET: usize = 64;
 const DRAIN: Duration = Duration::from_secs(5);
 const IMPORT_SOURCE: Duration = Duration::from_secs(180);
-const OPENING_RENEWAL: Duration = Duration::from_secs(15);
 
 tokio::task_local! {
     static SYNC_PASS: SyncGuard;
@@ -1430,48 +1430,21 @@ impl Node {
         first: Option<PublicKey>,
         epochs_only: bool,
     ) -> Result<bool, Failure> {
-        self.renew_answered_within(None, transport, (learn, first, epochs_only))
+        self.renew_answered_before(None, transport, (learn, first, epochs_only))
             .await
     }
-    pub(crate) fn opens_locked(&self) {
-        self.attaches_after_renewal.store(true, Ordering::SeqCst);
-    }
-    pub(crate) async fn renew_while_opening(
+    async fn renew_answered_before(
         &self,
-        transport: &dyn Transport,
-    ) -> Result<(), Failure> {
-        let renewed = self
-            .renew_answered_within(Some(OPENING_RENEWAL), Some(transport), (false, None, false))
-            .await;
-        if let Err(error) = renewed {
-            let renewed_but_unfinished = self.settings.require_current().is_ok();
-            if renewed_but_unfinished {
-                return Err(error);
-            }
-            tracing::debug!(%error, "opening locked until a sync renews the credentials");
-        }
-        Ok(())
-    }
-    async fn renew_answered_within(
-        &self,
-        limit: Option<Duration>,
+        deadline: Option<rocky_platform::time::Instant>,
         transport: Option<&dyn Transport>,
         (learn, first, epochs_only): (bool, Option<PublicKey>, bool),
     ) -> Result<bool, Failure> {
         self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
-        let deadline = limit.map(|limit| rocky_platform::time::Instant::now() + limit);
-        if let Some(transport) = transport {
-            let resolving = Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request));
-            match deadline {
-                Some(deadline) => {
-                    let _ = rocky_platform::time::timeout_at(deadline, resolving).await;
-                }
-                None => {
-                    resolving.await;
-                }
-            }
+        let contacts_already_looked_up = deadline.is_some();
+        if !contacts_already_looked_up && let Some(transport) = transport {
+            Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
         }
         let mut current = self.settings.lock().await.clone();
         if !epochs_only && !current.issuer() && current.require_current().is_err() {
@@ -1558,9 +1531,6 @@ impl Node {
         }
         let (keys, adopted) = settings.adopt(&self.replica, &self.vault, &renewed).await?;
         self.learned.store(false, Ordering::SeqCst);
-        if !epochs_only {
-            self.renewal_retry().reset();
-        }
         if let Some(peer) = renewed.contacted {
             self.inbound_sync(peer);
         }
@@ -1639,6 +1609,9 @@ impl Node {
         if promoted {
             let _ = Box::pin(self.renew(None, true, None, true)).await;
             self.observations.touch();
+        }
+        if !epochs_only {
+            self.renewal_retry().reset();
         }
         self.wake_sync();
         Ok(true)

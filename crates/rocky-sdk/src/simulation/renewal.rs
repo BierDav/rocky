@@ -161,7 +161,40 @@ async fn an_opening_that_renewed_but_could_not_finish_fails_and_the_next_one_rea
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_expired_member_opens_locked_while_every_admin_stalls() -> Result<(), Failure> {
+async fn stalled_members_do_not_keep_an_expired_one_from_its_admin() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clock = simulation::seed(122);
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let mut a = Member::new(root.path(), "a", SCHEMA);
+            let mut b = Member::new(root.path(), "b", SCHEMA);
+            a.create(&hub).await?;
+            join(&mut b, &hub, &a).await?;
+            let mut others = Vec::new();
+            for name in ["c", "d", "e", "f"] {
+                let mut other = Member::new(root.path(), name, SCHEMA);
+                join(&mut other, &hub, &a).await?;
+                b.database()?.add_peer(&other.contact().await?).await?;
+                hub.stall_peer(name, true);
+                others.push(other);
+            }
+            b.close().await?;
+            simulation::pass(YEAR);
+            b.open(&hub).await?;
+            assert!(b.keys().await?.is_empty());
+            b.close().await?;
+            for other in &mut others {
+                other.close().await?;
+            }
+            a.close().await
+        })
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_member_opens_locked_after_fifteen_seconds_of_stalled_peers()
+-> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let _clock = simulation::seed(119);
@@ -183,12 +216,28 @@ async fn an_expired_member_opens_locked_while_every_admin_stalls() -> Result<(),
             }
             let dials = || hub.dials_to("a") + hub.dials_to("c");
             let before = dials();
-            b.open(&hub).await?;
-            assert_eq!(
-                dials(),
-                before + 1,
-                "opening gives up before it turns from one stalled peer to the next"
-            );
+            let (resume, held) = std::sync::mpsc::channel::<()>();
+            let holds_the_clock =
+                tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(60)));
+            let started = tokio::time::Instant::now();
+            {
+                let mut opening = std::pin::pin!(b.open(&hub));
+                let both_dialed = async {
+                    while dials() < before + 2 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut opening => return Err("opened before any peer stalled".into()),
+                    () = both_dialed => {}
+                }
+                tokio::time::advance(Duration::from_secs(15)).await;
+                opening.await?;
+            }
+            assert_eq!(started.elapsed(), Duration::from_secs(15));
+            drop(resume);
+            let _ = holds_the_clock.await?;
             assert_eq!(
                 b.database()?.status().await.unwrap_err().code(),
                 "credentials_expired"

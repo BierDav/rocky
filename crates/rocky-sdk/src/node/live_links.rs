@@ -1036,6 +1036,11 @@ impl Node {
             .map(|(scope, _)| *scope)
             .take(link::SIGNAL_SCOPES)
             .collect();
+        let differs = !initial.is_empty()
+            || !admission.comparison.agrees()
+            || admission.deliveries
+            || admission.held_changes
+            || greeting.discovery != theirs.discovery;
         if !initial.is_empty() {
             changed.send_replace(Some(ChangeHint {
                 scopes: initial,
@@ -1169,6 +1174,7 @@ impl Node {
             state.retry.wake();
             if persistent || dialed {
                 state.repair_all();
+                state.differs |= differs;
             }
             if state.pending.pending() && (persistent || dialed) {
                 self.link_events.send_replace(());
@@ -1584,19 +1590,17 @@ impl Node {
     }
     fn link_pending_scopes(&self, peer: PublicKey, scopes: &[ResourceScope]) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        retries
-            .entry(peer)
-            .or_insert_with(|| self.peer_retry(peer))
-            .repair_scopes(scopes);
+        let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
+        state.repair_scopes(scopes);
+        state.differs = true;
         drop(retries);
         self.link_events.send_replace(());
     }
     fn link_pending(&self, peer: PublicKey) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        retries
-            .entry(peer)
-            .or_insert_with(|| self.peer_retry(peer))
-            .repair_all();
+        let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
+        state.repair_all();
+        state.differs = true;
         drop(retries);
         self.link_events.send_replace(());
     }

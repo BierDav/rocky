@@ -62,6 +62,10 @@ pub struct Comparison {
     agreed: Option<Opening>,
 }
 impl Comparison {
+    pub fn agrees(&self) -> bool {
+        self.agreed.is_some()
+    }
+
     fn of(
         ours: &BTreeMap<ResourceScope, ScopeState>,
         theirs: &BTreeMap<ResourceScope, StateSummary>,

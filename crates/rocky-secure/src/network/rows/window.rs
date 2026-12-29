@@ -432,8 +432,10 @@ mod tests {
             pair.client.close().await.unwrap();
         };
         let served = tokio::time::timeout(REQUEST_LIMIT, async {
-            let ((), served) = tokio::join!(cancel, pair.server.serve_to_end(&pair.target));
-            served.unwrap();
+            let mailbox = crate::tests::delivery::Port::default();
+            let ((), served) =
+                tokio::join!(cancel, pair.server.serve_all(&pair.target, &mailbox, None));
+            served.expect("a caller that gave up is no failure of the link");
         })
         .await;
         assert!(served.is_ok(), "an ended upload kept waiting for a window");
@@ -584,6 +586,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_upload_observes_a_completed_receipt_without_window_credit() {
         let mut pair = transfer(true).await;
+        link::channels::tests::pace_fragments(&mut pair.server, TIMEOUT / 2);
         let SessionIo::Channel(io) = &pair.client.stream else {
             panic!("channel")
         };
@@ -601,13 +604,14 @@ mod tests {
             assert_eq!(pushed.unwrap().frames, 2);
             served.unwrap();
             assert_eq!(pair.server.sent_counts.credits, 0);
+            tokio::time::Instant::now()
         };
-        let (expired, ()) = tokio::join!(
+        let (expired, received) = tokio::join!(
             limit.run(std::future::pending::<Result<(), Error>>()),
             transfer
         );
         assert!(expired.is_err());
-        assert_eq!(start.elapsed(), REQUEST_LIMIT + REQUEST_LIMIT / 2);
+        assert_eq!(received.elapsed(), REQUEST_LIMIT);
     }
 
     #[cfg(not(target_family = "wasm"))]

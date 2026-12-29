@@ -4,7 +4,7 @@ use rocky_credentials::{DeliveryReceipt, SealedDelivery};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Port {
+pub(crate) struct Port {
     key: Option<PrivateKey>,
     direct: Vec<SealedDelivery>,
     deposits: Vec<SealedDelivery>,

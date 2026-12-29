@@ -1579,7 +1579,7 @@ pub(crate) mod blockers;
 mod bundles;
 mod chains;
 mod compaction;
-mod delivery;
+pub(crate) mod delivery;
 mod failed_commit;
 mod formats;
 mod generations;

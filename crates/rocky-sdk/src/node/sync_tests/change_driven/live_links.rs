@@ -735,6 +735,88 @@ async fn a_dial_only_device_redials_a_peer_that_closed_its_link_until_it_detache
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_row_only_one_peer_holds_arrives_although_another_peer_covers_the_pass()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let root = small_directory()?;
+            let hub = Arc::new(Hub::default());
+            let nearby = enrolled(&root.path().join("nearby"), &hub, "nearby", None).await?;
+            let mut members = Vec::new();
+            for name in ["remote", "device"] {
+                members.push(
+                    enrolled(
+                        &root.path().join(name),
+                        &hub,
+                        name,
+                        Some((&nearby, crate::Access::Full)),
+                    )
+                    .await?,
+                );
+            }
+            let (remote, device) = (&members[0], &members[1]);
+            add(&nearby, 1).await?;
+            relink(device, &hub, "device", true).await?;
+            targets(device, &[nearby.clone(), remote.clone()]).await?;
+            hub.set_down("remote", "nearby", true);
+            let key = |node: &Arc<Node>| -> Result<PublicKey, Failure> {
+                Ok(PrivateKey::from_bytes(&node.vault.get("node")?).public_key())
+            };
+            let (nearby_key, remote_key) = (key(&nearby)?, key(remote)?);
+            device
+                .configure(|settings| {
+                    settings
+                        .contact_meta
+                        .get_mut(&nearby_key)
+                        .ok_or("nearby contact")?
+                        .local = true;
+                    Ok(())
+                })
+                .await?;
+            for node in [&nearby, remote, device] {
+                start(node, true).await?;
+            }
+            let links = device.current().ok_or("service")?;
+            until(|| links.live.contains(nearby_key) && links.live.contains(remote_key)).await;
+            while rows(remote).await? != ["1"] {
+                tokio::task::yield_now().await;
+            }
+            for node in [&nearby, remote, device] {
+                settled(node).await;
+            }
+
+            hub.set_distance("device", "nearby", Duration::from_millis(200), None);
+            hub.sever_links("device");
+            until(|| links.live.len() == 0).await;
+            add(remote, 2).await?;
+            settled(remote).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            until(|| links.live.contains(remote_key)).await;
+            let_every_task_run().await;
+            assert!(!links.live.contains(nearby_key));
+            assert_eq!(
+                rows(device).await?,
+                ["1"],
+                "the pass that would fetch the row waits for the slower dial"
+            );
+
+            advance_seconds(10).await;
+            assert!(links.live.contains(nearby_key));
+            settled(device).await;
+            assert_eq!(
+                rows(device).await?,
+                ["1", "2"],
+                "a peer whose link reported a difference is asked even if another peer covers the pass"
+            );
+            for node in [device, remote, &nearby] {
+                node.detach().await;
+            }
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dial_only_device_redials_after_the_peers_authority_changes() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(frozen(async {

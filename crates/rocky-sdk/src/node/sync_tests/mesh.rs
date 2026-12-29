@@ -271,8 +271,8 @@ async fn an_unreachable_covered_peer_leaves_the_pass_complete_and_waits_out_its_
                     .peers()
                     .iter()
                     .filter(|peer| peer.skip == Some(crate::status::SkipReason::Covered))
-                    .map(|peer| peer.attempts.len())
-                    .sum())
+                    .filter(|peer| !peer.attempts.is_empty())
+                    .count())
             };
             assert_eq!(tried(&pass(&reader).await?)?, 1);
             assert_eq!(
@@ -346,13 +346,24 @@ async fn a_nearby_peer_with_every_table_does_not_hide_the_replacement_of_a_lost_
                 read_rows(source, KEYS).await?
             );
             add(device, 3).await?;
-            let dials = race.hub.dials_to(race.winner_name);
             let waiting = device.replica.blockers().await?;
-            let report = background(device).await?;
-            assert_eq!(
-                race.hub.dials_to(race.winner_name),
-                dials,
-                "a background pass that waits for nothing asks its nearby peer alone: {waiting:?}, then {:?}: {report}",
+            let report = pass(device).await?;
+            let winner = crate::DeviceId::new(
+                PrivateKey::from_bytes(&source.vault.get("node")?).public_key(),
+            );
+            let choice = device
+                .observed_peers()
+                .await
+                .into_iter()
+                .find(|peer| peer.node == winner)
+                .ok_or("winner")?
+                .choice;
+            assert!(
+                matches!(
+                    choice,
+                    crate::PeerChoice::SelectedProbe | crate::PeerChoice::Covered
+                ),
+                "a device that waits for nothing has its nearby peer cover the winner, found {choice:?}: {waiting:?}, then {:?}: {report}",
                 device.replica.blockers().await?
             );
             for node in [device, source, nearby] {

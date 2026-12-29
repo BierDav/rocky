@@ -485,33 +485,27 @@ async fn a_log_cleared_before_its_second_key_is_restored_does_not_retire_the_dev
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_second_key_with_a_later_write_signs_no_position_twice_while_its_log_is_rebuilt() {
-    let (rebuilt, losing) = RebuiltLog::pruned_on_a_losing_seal().await;
-    insert_tag(&rebuilt.device, "later").await.unwrap();
-    let tags = rebuilt.tags();
-    let (lineage, keys) = (&rebuilt.lineage, &rebuilt.keys);
-    sync_scope(lineage, &rebuilt.device, &rebuilt.peer, &keys[1], tags).await;
-    let used = rebuilt.held_by(&rebuilt.peer).await;
-    rebuilt.takes_the_winning_base(&losing).await;
-    if let Ok(early) = insert_tag(&rebuilt.device, "early").await {
-        for frame in early.committed.unwrap().frames {
-            let sequence = frame.operation_ref().unwrap().header.seq_num;
-            assert!(
-                sequence >= used,
-                "position {sequence} of {used} signed again"
-            );
+    for a_peer_reports in [false, true] {
+        let (rebuilt, losing) = RebuiltLog::pruned_on_a_losing_seal().await;
+        insert_tag(&rebuilt.device, "later").await.unwrap();
+        let (lineage, peer) = (&rebuilt.lineage, &rebuilt.keys[1]);
+        sync_scope(
+            lineage,
+            &rebuilt.device,
+            &rebuilt.peer,
+            peer,
+            rebuilt.tags(),
+        )
+        .await;
+        let used = rebuilt.held_by(&rebuilt.peer).await;
+        rebuilt.takes_the_winning_base(&losing).await;
+        if a_peer_reports {
+            rebuilt.hears_of(used).await;
         }
+        rebuilt.needs_its_log_to_write().await;
+        rebuilt.receives_its_writes_back().await;
+        rebuilt.writes_at_a_new_position().await;
     }
-    rebuilt.receives_its_writes_back().await;
-    let next = insert_tag(&rebuilt.device, "next").await.unwrap();
-    for frame in next.committed.unwrap().frames {
-        assert!(frame.operation_ref().unwrap().header.seq_num >= used);
-    }
-    sync_scope(lineage, &rebuilt.device, &rebuilt.peer, &keys[1], tags).await;
-    let labels = "SELECT key,label FROM tags ORDER BY key";
-    assert_eq!(
-        select(&rebuilt.device, labels).await,
-        select(&rebuilt.peer, labels).await
-    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

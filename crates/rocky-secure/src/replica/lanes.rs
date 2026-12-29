@@ -86,6 +86,13 @@ impl OwnLog {
     fn authored(&self) -> bool {
         self.known_to_have_held > 0
     }
+    fn certainly_held(&self) -> u64 {
+        const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
+        match self.known_to_have_held {
+            ONLY_MARKS_THE_FIRST_WRITE => 0,
+            held => held,
+        }
+    }
 }
 
 fn lane_blocker(scope: &ResourceScope, kind: BlockerKind, clears_by: ClearsBy) -> Blocker {
@@ -251,6 +258,38 @@ impl<A: RowApplication> Inner<A> {
                 .ok_or_else(|| Error::Corrupt("own log position".into())),
             None => Ok(0),
         }
+    }
+    async fn unusable_position(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+    ) -> Result<Option<Blocker>, Error> {
+        let next = match self.find_scope_id(scope).await? {
+            Some(id) => self
+                .author_tip(scope, id, author)
+                .await?
+                .map_or(Ok(0), |log| count(log.sequence).map(|last| last + 1))?,
+            None => 0,
+        };
+        let retained = match self.retained_own_sequence(scope, author).await? {
+            Some(last) => count(last)? + 1,
+            None => 0,
+        };
+        let remembered = self
+            .own_log(scope, author)
+            .await?
+            .map_or(0, |log| log.certainly_held());
+        let used = retained.max(remembered);
+        Ok((next < used).then(|| {
+            lane_blocker(
+                &scope,
+                BlockerKind::OwnLogBehind {
+                    held: next,
+                    reported: used,
+                },
+                ClearsBy::AnyPeer,
+            )
+        }))
     }
     async fn retained_own_sequence(
         &self,
@@ -436,7 +475,9 @@ impl<A: RowApplication> Inner<A> {
         if self.retired(author).await?.is_some() {
             return Ok(OwnRecords::Never);
         }
-        if self.own_pending(scope, author).await? {
+        if self.own_pending(scope, author).await?
+            || self.unusable_position(scope, author).await?.is_some()
+        {
             return Ok(OwnRecords::Later);
         }
         if let Some(guard) = self.restoration_guard(scope).await?
@@ -462,17 +503,22 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         author: PublicKey,
     ) -> Result<(), Error> {
-        if self.lanes().ready.contains(&author) {
-            return self.take_lane(scope, author).await;
+        if !self.lanes().ready.contains(&author) {
+            if let Some(superseded) = self.retired(author).await? {
+                return Err(Error::Application(Box::new(superseded)));
+            }
+            let blockers = self.lanes_blocking(scope, author).await?;
+            blockers::refuse(blockers)?;
+            if !self.unconfirmed().await? {
+                self.lanes().ready.insert(author);
+            }
         }
-        if let Some(superseded) = self.retired(author).await? {
-            return Err(Error::Application(Box::new(superseded)));
-        }
-        let blockers = self.lanes_blocking(scope, author).await?;
-        blockers::refuse(blockers)?;
-        if !self.unconfirmed().await? {
-            self.lanes().ready.insert(author);
-        }
+        blockers::refuse(
+            self.unusable_position(scope, author)
+                .await?
+                .into_iter()
+                .collect(),
+        )?;
         self.take_lane(scope, author).await
     }
     async fn take_lane(&self, scope: ResourceScope, author: PublicKey) -> Result<(), Error> {
@@ -552,6 +598,24 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
         }
+        Ok(())
+    }
+    pub(super) async fn forget_withdrawn_positions(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+        first: u64,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "UPDATE secure_own_logs SET authored=MIN(authored,MAX(1,?)) WHERE scope=? AND author=? AND authored>0",
+                bindings(vec![
+                    position(first),
+                    SqlValue::Blob(encode(&scope)?),
+                    SqlValue::Blob(author.as_bytes().to_vec()),
+                ]),
+            )
+            .await?;
         Ok(())
     }
     pub(super) async fn raise_author_sequence(

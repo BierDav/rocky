@@ -565,7 +565,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
     ) -> Result<BTreeMap<Commitment, (i64, rocky_core::SecureStamp)>, Error> {
         let corrupt = || Error::Corrupt("pruned position".into());
         let inner = self.inner.lock(Class::Background).await;
-        let path = inner.path_ids(domain)?;
+        let path = inner.followed_path(domain)?.indices;
         let mut positions: BTreeMap<Commitment, Order> = BTreeMap::new();
         for row in collect_rows(
             inner
@@ -589,11 +589,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 return Err(corrupt());
             };
             let seal = checkpoint::row_of(seal)?;
-            let Some(era) = path.iter().position(|known| *known == seal) else {
+            let Some(era) = path.get(&seal) else {
                 continue;
             };
             let order = (
-                era as i64,
+                *era as i64,
                 Stamp {
                     clock: stored_clock(*clock)?,
                     author: stored_writer(author)?,

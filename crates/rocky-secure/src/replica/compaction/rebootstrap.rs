@@ -895,6 +895,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         self.save_restoration_guard(scope).await?;
+        self.remember_own_logs(scope).await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(

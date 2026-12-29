@@ -73,7 +73,13 @@ pub(super) enum OwnRecords {
 
 struct OwnLog {
     reported: Option<u64>,
-    authored: bool,
+    known_to_have_held: u64,
+}
+
+impl OwnLog {
+    fn authored(&self) -> bool {
+        self.known_to_have_held > 0
+    }
 }
 
 fn lane_blocker(scope: &ResourceScope, kind: BlockerKind, clears_by: ClearsBy) -> Blocker {
@@ -209,7 +215,7 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Integer(reported) => Some(count(*reported)?),
                     _ => return Err(Error::Corrupt("own log report".into())),
                 },
-                authored: *authored != 0,
+                known_to_have_held: count(*authored)?,
             })),
             Some(_) => Err(Error::Corrupt("own log".into())),
         }
@@ -271,7 +277,10 @@ impl<A: RowApplication> Inner<A> {
         let held = self.local_next(scope, author).await?;
         Ok(if held >= reported {
             Lane::Ready
-        } else if log.authored && !self.restoring(scope).await? {
+        } else if log.authored()
+            && log.known_to_have_held < reported
+            && !self.restoring(scope).await?
+        {
             Lane::Superseded { held, reported }
         } else {
             Lane::Behind { held, reported }
@@ -467,7 +476,7 @@ impl<A: RowApplication> Inner<A> {
         if self
             .own_log(scope, author)
             .await?
-            .is_some_and(|log| log.authored)
+            .is_some_and(|log| log.authored())
         {
             self.lanes().taken.insert((scope, author));
             return Ok(());
@@ -491,6 +500,25 @@ impl<A: RowApplication> Inner<A> {
             Some(sequence) => self.raise_author_sequence(author, sequence).await,
             None => Ok(()),
         }
+    }
+    pub(super) async fn remember_own_logs(&self, scope: ResourceScope) -> Result<(), Error> {
+        for author in self.own_authors() {
+            let held = self.local_next(scope, author).await?;
+            self.conn
+                .execute(
+                    "UPDATE secure_own_logs SET authored=MAX(authored,?) WHERE scope=? AND author=? AND authored>0",
+                    bindings(vec![
+                        position(held),
+                        SqlValue::Blob(encode(&scope)?),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                    ]),
+                )
+                .await?;
+            let mut lanes = self.lanes();
+            lanes.settled.remove(&(scope, author));
+            lanes.ready.remove(&author);
+        }
+        Ok(())
     }
     pub(super) async fn raise_author_sequence(
         &self,

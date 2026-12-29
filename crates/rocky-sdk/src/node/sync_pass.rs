@@ -175,6 +175,17 @@ impl Node {
         let (automatic, retry_only) = (kind.automatic(), kind.retry_only());
         self.passes_started.fetch_add(1, Ordering::SeqCst);
         self.ensure_not_revoked().await?;
+        let before = self.settings.published();
+        if !before.issuer() && self.settings.require_current().is_err() {
+            if !automatic {
+                self.resolution_retries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
+            self.renew_when_due(transport, &before, automatic).await?;
+            self.settings.require_current()?;
+        }
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
             return Ok(outcome);
         }
@@ -192,7 +203,7 @@ impl Node {
         }
         self.regard_admins_as_issuers().await?;
         let settings = self.settings.lock().await.clone();
-        self.renew_when_due(transport, &settings).await?;
+        self.renew_when_due(transport, &settings, automatic).await?;
         self.renew_for_rotated_keys(transport, &settings).await?;
         self.reset_backoff_on_another_tip().await;
         if !automatic {
@@ -265,6 +276,13 @@ impl Node {
         Ok(ControlFlow::Continue(()))
     }
     pub(super) async fn no_retry_is_due(&self) -> bool {
+        if self
+            .renewal_retry()
+            .deadline()
+            .is_some_and(|deadline| deadline <= rocky_platform::time::Instant::now())
+        {
+            return false;
+        }
         let every_peer_waits = {
             let targets = self.dialed(&*self.settings.lock().await, true);
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -345,6 +363,7 @@ impl Node {
         &self,
         transport: &dyn Transport,
         settings: &Settings,
+        automatic: bool,
     ) -> Result<(), Failure> {
         let member = !settings.issuer();
         let renew_to_widen_grants = member
@@ -354,23 +373,28 @@ impl Node {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(HEXLOWER.encode(&settings.domain()?.manifest().hash()));
+        let retrying = self.renewal_retry().failing();
         let due = renew_to_widen_grants
+            || retrying
             || settings.expires() < now()?.saturating_add(settings.ttl / 2)
             || (member && self.replica.removals_end(&settings.credentials).await?);
         if !due {
             return Ok(());
         }
+        if automatic && !self.renewal_retry().ready() {
+            return settings.require_current();
+        }
         let renewed = self.renew(Some(transport), false, None, false).await;
         if let Err(error) = &renewed {
+            self.ensure_not_revoked().await?;
+            self.renewal_retry().failed();
             self.activity
-                .record(crate::activity::ActivityKind::RenewalFailed {
-                    error: (error.to_string()).to_owned(),
+                .record_changed(crate::activity::ActivityKind::RenewalFailed {
+                    error: error.to_string(),
                 });
-        }
-        if !member {
-            renewed?;
-        } else if renewed.is_err() && settings.expires() <= now()? {
-            return Err("credentials expired; an issuer must be reachable to renew".into());
+            if !member || settings.require_current().is_err() {
+                renewed?;
+            }
         }
         Ok(())
     }

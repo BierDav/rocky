@@ -194,6 +194,7 @@ impl Node {
         Ok(status)
     }
     pub(super) async fn observed_status(&self) -> Result<DatabaseStatus, Failure> {
+        self.settings.require_current()?;
         let collects = self.collects().await;
         self.refresh_admin_watch(collects).await?;
         let settings = self.settings.lock().await.clone();
@@ -552,7 +553,7 @@ impl Node {
         if !self.online.load(Ordering::SeqCst) {
             return Err(ServiceError::SyncOff.into());
         }
-        if transport.is_some() {
+        if transport.is_some() && self.settings.require_current().is_ok() {
             self.deliver_unlinks().await?;
         }
         let _syncing = self.syncing.lock().await;

@@ -23,6 +23,10 @@ pub enum ErrorKind {
     /// The person was removed or the device unlinked; it no longer reads, writes or syncs, even
     /// after reopening, and has deleted the rows it held.
     Removed,
+    /// Sync with an admin to renew expired credentials. Until then, the replica stays locked.
+    CredentialsExpired,
+    /// The issuer or its signing device was removed. Sync with another admin device to renew.
+    IssuerRemoved,
     /// The data has not arrived or cannot be decrypted yet; `blockers` say what clears it.
     Blocked {
         /// The table, when one read was refused.
@@ -252,6 +256,8 @@ impl ErrorKind {
         match self {
             Self::Denied { reason, .. } => reason.code(),
             Self::Removed => "removed",
+            Self::CredentialsExpired => "credentials_expired",
+            Self::IssuerRemoved => "issuer_removed",
             Self::Blocked { .. } => "blocked",
             Self::AuthorityChanged => "authority_changed",
             Self::Conflict => "conflict",

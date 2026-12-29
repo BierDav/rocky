@@ -417,6 +417,7 @@ pub(crate) struct Node {
     retry_seed: u64,
     retries: std::sync::Mutex<BTreeMap<PublicKey, PeerRetry>>,
     backoff_tip: std::sync::Mutex<Option<rocky_core::TipId>>,
+    renewal_retry: std::sync::Mutex<crate::scheduling::Retry>,
     resolution_retries:
         std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
     unlink_retries: std::sync::Mutex<BTreeMap<rocky_credentials::PeerId, crate::scheduling::Retry>>,
@@ -505,6 +506,7 @@ impl Node {
         bootstrap_intent.attach_replica(replica.clone());
         let revocation_notice = crate::enrollment::RevocationNotice::open(replica.clone());
         let observations = crate::status::Observations::default();
+        let retry_seed = rocky_platform::entropy::random_u64();
         Self {
             #[cfg(test)]
             status_clock: Default::default(),
@@ -562,9 +564,12 @@ impl Node {
             #[cfg(test)]
             registry_awaits_key: AtomicBool::new(false),
             bootstrap_intent,
-            retry_seed: rocky_platform::entropy::random_u64(),
+            retry_seed,
             retries: std::sync::Mutex::new(BTreeMap::new()),
             backoff_tip: std::sync::Mutex::new(None),
+            renewal_retry: std::sync::Mutex::new(crate::scheduling::Retry::seeded(
+                retry_seed, b"renewal",
+            )),
             resolution_retries: std::sync::Mutex::new(BTreeMap::new()),
             unlink_retries: std::sync::Mutex::new(BTreeMap::new()),
             unlink_delivery: Mutex::new(()),
@@ -748,6 +753,7 @@ impl Node {
         if self.own_revocation().await?.is_some() {
             return Err(Box::new(crate::Error::removed()));
         }
+        self.settings.require_current()?;
         self.refuse_sql_while_declared_ahead().await
     }
     pub(crate) async fn sql_session(
@@ -1068,6 +1074,16 @@ impl Node {
     ) -> Result<(), Failure> {
         if self.lifecycle.lock().await.is_logged_out() && !request.allowed_after_logout() {
             return Err(refused("this device logged out of the domain"));
+        }
+        if matches!(
+            request,
+            crate::request::Request::SignExtension(..)
+                | crate::request::Request::DeviceCredential(_)
+        ) {
+            self.ensure_not_revoked().await?;
+        }
+        if !request.allowed_during_renewal() {
+            self.settings.require_current()?;
         }
         Ok(())
     }
@@ -1400,12 +1416,22 @@ impl Node {
         first: Option<PublicKey>,
         epochs_only: bool,
     ) -> Result<bool, Failure> {
+        self.ensure_not_revoked().await?;
         let attached = self.current();
         let transport = transport.or_else(|| attached.as_ref().map(|link| &*link.transport));
         if let Some(transport) = transport {
             Box::pin(self.resolve_saved_contacts(transport, ResolveBy::Request)).await;
         }
-        let current = self.settings.lock().await.clone();
+        let mut current = self.settings.lock().await.clone();
+        if !epochs_only && !current.issuer() && current.require_current().is_err() {
+            current.absorb_revocations(&self.replica.revocations().await)?;
+            match self.known_admin_contacts(&current).await {
+                Ok(admins) => {
+                    current.regard_as_issuers(&admins);
+                }
+                Err(error) => tracing::debug!(%error, "using saved contacts for renewal"),
+            }
+        }
         let deferred: std::collections::BTreeSet<PublicKey> = self
             .retries
             .lock()
@@ -1445,12 +1471,9 @@ impl Node {
                 return Err(error);
             }
         };
-        if let Some(peer) = renewed.contacted {
-            self.inbound_sync(peer);
-        }
         let admin_grant = renewed.admin_grant.take();
-        self.learned.store(false, Ordering::SeqCst);
         let mut settings = self.settings.lock().await;
+        self.ensure_not_revoked().await?;
         if !epochs_only && settings.issuer() && !current.issuer() {
             return Ok(false);
         }
@@ -1462,7 +1485,27 @@ impl Node {
         if epochs_only {
             renewed.chain = settings.credentials.clone();
         }
+        let recovering = !epochs_only && settings.require_current().is_err();
+        if !epochs_only && renewed.contacted.is_some() {
+            let mut known = self.replica.revocations().await;
+            known.merge_in(&settings.revocations, settings.database_context()?, now()?)?;
+            known.merge_in(&renewed.revocations, settings.database_context()?, now()?)?;
+            renewed
+                .chain
+                .verify_database(settings.database_context()?)?;
+            let time = now()?;
+            self.domain()
+                .verified(&renewed.chain, settings.publisher, &known, time)?
+                .selectors(Settings::node_key(&self.vault)?.public_key(), &known, time)?;
+        }
         let (keys, adopted) = settings.adopt(&self.replica, &self.vault, &renewed).await?;
+        self.learned.store(false, Ordering::SeqCst);
+        if !epochs_only {
+            self.renewal_retry().reset();
+        }
+        if let Some(peer) = renewed.contacted {
+            self.inbound_sync(peer);
+        }
         let promoted = match admin_grant {
             Some(link) if settings.admin_links().is_none() => {
                 let mut draft = (**settings).clone();
@@ -1491,7 +1534,7 @@ impl Node {
                     .record(crate::activity::ActivityKind::RoleChanged { partial });
             }
             let grants_widened = settings.granted(&self.domain()).len() > readable;
-            if grants_widened {
+            if grants_widened || recovering {
                 let domain = self.domain();
                 let mut widened = (**settings).clone();
                 if crate::database::attach(&self.replica, &mut widened, &self.vault, &domain)
@@ -1500,6 +1543,9 @@ impl Node {
                     settings.commit(Shared::new(widened), &self.replica).await?;
                 }
             }
+        }
+        if recovering {
+            crate::database::retain(&self.replica, &settings, &self.domain()).await?;
         }
         if settings.issuer() && !promoted {
             drop(settings);
@@ -1512,6 +1558,9 @@ impl Node {
         *self.granted.lock().map_err(|_| "scope catalog poisoned")? =
             settings.granted(&self.domain());
         drop(settings);
+        if recovering {
+            self.restore_line_signers().await?;
+        }
         self.refresh_importing().await?;
         if self.settings.lock().await.issuer() && !promoted {
             Box::pin(self.complete_revocation()).await?;
@@ -1757,7 +1806,13 @@ impl Node {
             ..PeerRetry::default()
         }
     }
+    fn renewal_retry(&self) -> std::sync::MutexGuard<'_, crate::scheduling::Retry> {
+        self.renewal_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
     pub(super) fn reset_retry(&self, peer: Option<PublicKey>) {
+        self.renewal_retry().wake();
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
         for (node, state) in retries.iter_mut() {
             if peer.is_none_or(|peer| peer == *node) {
@@ -1812,6 +1867,10 @@ impl Node {
         }
     }
     fn retry_deadline(&self) -> Option<rocky_platform::time::Instant> {
+        let renewal = self.renewal_retry().deadline();
+        if renewal.is_some() && self.settings.require_current().is_err() {
+            return renewal;
+        }
         self.retries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1831,6 +1890,7 @@ impl Node {
                 ]
             })
             .flatten()
+            .chain(renewal)
             .chain(
                 self.resolution_retries
                     .lock()
@@ -1913,7 +1973,11 @@ impl Node {
                 self.synced(SyncStatus::new(SyncState::NetworkingDisabled));
             }
             retry_only = false;
-            let deadline = self.retry_deadline();
+            let deadline = if self.sync_status.borrow().state == SyncState::Revoked {
+                None
+            } else {
+                self.retry_deadline()
+            };
             tokio::select! {
                 _ = stage.wait_for(|stage| *stage != Stage::Open) => break,
                 _ = control.changed() => {},
@@ -2500,6 +2564,7 @@ impl Node {
     }
 
     async fn answer_peer(&self, request: PeerRequest) -> Result<PeerReply, Failure> {
+        self.settings.require_current()?;
         if matches!(
             request,
             PeerRequest::Renew(_) | PeerRequest::Epochs(_) | PeerRequest::Policy

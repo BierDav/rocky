@@ -154,7 +154,7 @@ impl std::fmt::Display for ServiceError {
             Self::Unreachable(cause) => write!(f, "peer unreachable: {cause}"),
             Self::TimedOut(cause) => write!(f, "dial timed out: {cause}"),
             Self::CredentialsExpired => {
-                f.write_str("credentials expired; open with a network that reaches an issuer")
+                f.write_str("credentials expired; sync with an admin device to renew")
             }
             Self::Closed(handle) => write!(f, "{handle} closed"),
             Self::SyncOff => f.write_str("sync is off; set the sync mode to Manual or Live"),
@@ -278,6 +278,7 @@ impl Database {
         self.send(|reply| Request::SetSync(mode, reply)).await
     }
     /// Who this device is, where its data stands and what the network does.
+    /// A locked member gets CredentialsExpired or IssuerRemoved until it syncs with an admin.
     pub async fn status(&self) -> Result<DatabaseStatus, crate::Error> {
         self.send(Request::Status).await
     }

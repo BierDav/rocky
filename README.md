@@ -307,9 +307,12 @@ or application; the joiner learns them from the issuing device's answer and
 fails with `JoinError::OtherApplication` when its schema is another
 application's. The issuing device has then admitted the device, so the join
 stays unfinished: repeating it in the same directory with the right schema
-resumes it. A device's credentials last 180 days and renew at every sync with
-an admin device; a device that meets none for 180 days holds expired
-credentials (`status().credentials_expired()`) until it does.
+resumes it. A member's credentials last 180 days by default. If they expire
+or the issuer or signing device leaves, the member can open its database
+offline. Reads, writes, signing and full status return
+`ErrorKind::CredentialsExpired` or `ErrorKind::IssuerRemoved` until a sync
+reaches an admin and renews the credentials. A write that no peer received
+before expiry can still be refused by peers after renewal.
 `Database::invitations` lists open and redeemed invitations, and
 `cancel_invitation` ends an unused one.
 
@@ -481,10 +484,10 @@ was heard from for 30 days (`Configuration::admin_stale_after`).
 A removed or unlinked device learns of it at its next sync. It then deletes
 every row it holds, in local-only tables too, along with its commits that never
 synced, and from then on refuses every read, commit and sync with
-`ErrorKind::Removed`, also after reopening. It keeps only what reports
-`Removed`: its credentials, the schema and its keys.
-`logout(Logout::PurgeOnClose)` deletes those at close, and the directory with
-them unless it holds files of the application's own. A device that is offline
+`ErrorKind::Removed`. Reopening also returns `Removed`. To delete the
+remaining credentials, schema and keys, call `logout(Logout::PurgeOnClose)`
+before closing. Rocky then deletes the directory too unless it holds files
+of the application's own. A device that is offline
 cannot know yet: it keeps reading and committing locally until it syncs, and
 those commits never reach anyone else.
 

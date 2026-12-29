@@ -1416,17 +1416,25 @@ impl<A: RowApplication> Inner<A> {
             for record in collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.hash,a.position IS NULL AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE (r.sealed=0 OR a.position IS NULL OR a.position>?) AND r.scope=?",
+                        "SELECT r.hash,a.position IS NULL AND NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=r.hash),r.sealed=1 AND a.position IS NULL AND EXISTS(SELECT 1 FROM secure_applied_before b WHERE b.hash=r.hash),r.deciding_seal FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash WHERE (r.sealed=0 OR a.position IS NULL OR a.position>?) AND r.scope=?",
                         [floor, *id],
                     )
                     .await?,
             )
             .await?
             {
-                let [SqlValue::Blob(bytes), SqlValue::Integer(pruned)] = record.as_slice()
+                let [
+                    SqlValue::Blob(bytes),
+                    SqlValue::Integer(pruned),
+                    SqlValue::Integer(returns),
+                    deciding_seal,
+                ] = record.as_slice()
                 else {
                     return Err(corrupt());
                 };
+                if *returns != 0 && self.decision_stands(deciding_seal)? {
+                    continue;
+                }
                 let hash = super::super::checkpoint::hash_of(bytes)?;
                 if !kept_members.contains(&hash) {
                     if *pruned != 0 {

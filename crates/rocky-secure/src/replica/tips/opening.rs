@@ -336,7 +336,10 @@ impl OpeningTips {
     }
 
     pub(super) fn check_store(&mut self, roots: &BTreeMap<Scope, Commitment>) -> Result<(), Error> {
-        for StoredTip { digest, statement } in &self.statements {
+        for StoredTip {
+            digest, statement, ..
+        } in &self.statements
+        {
             if !self.checked_ids && Some(statement.id()?) != *digest {
                 return Err(Error::Corrupt("tip statement digest".into()));
             }

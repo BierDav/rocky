@@ -1,4 +1,5 @@
 use super::*;
+use rocky_credentials::Signature;
 
 const IDS_PER_BLOCK: usize = 256;
 pub(crate) const CHECKED_AGAIN_PER_OPENING: usize = 64;

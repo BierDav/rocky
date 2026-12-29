@@ -1057,13 +1057,13 @@ impl Io {
     ) -> Result<OwnedSemaphorePermit, Error> {
         tokio::select! {
             biased;
-            message = self.receive.recv() => {
-                self.retire();
-                match message {
-                    Some(_) => Err(denied("upload data before window grant")),
-                    None => Err(Error::Io(super::closed_by_peer())),
+            message = self.receive.recv() => match message {
+                Some(_) => {
+                    self.retire();
+                    Err(denied("upload data before window grant"))
                 }
-            }
+                None => Err(Error::Io(super::closed_by_peer())),
+            },
             permit = available => permit,
         }
     }

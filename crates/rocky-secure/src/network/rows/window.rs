@@ -436,6 +436,7 @@ mod tests {
             let ((), served) =
                 tokio::join!(cancel, pair.server.serve_all(&pair.target, &mailbox, None));
             served.expect("a caller that gave up is no failure of the link");
+            pair.server.close().await.unwrap();
         })
         .await;
         assert!(served.is_ok(), "an ended upload kept waiting for a window");

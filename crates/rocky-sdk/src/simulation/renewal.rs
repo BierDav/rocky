@@ -224,13 +224,17 @@ async fn an_expired_member_opens_locked_after_fifteen_seconds_of_stalled_peers()
                 let mut opening = std::pin::pin!(b.open(&hub));
                 let both_dialed = async {
                     while dials() < before + 2 {
+                        if holds_the_clock.is_finished() {
+                            return Err("one stalled peer kept the other from being asked");
+                        }
                         tokio::task::yield_now().await;
                     }
+                    Ok(())
                 };
                 tokio::select! {
                     biased;
                     _ = &mut opening => return Err("opened before any peer stalled".into()),
-                    () = both_dialed => {}
+                    dialed = both_dialed => dialed?,
                 }
                 tokio::time::advance(Duration::from_secs(15)).await;
                 opening.await?;

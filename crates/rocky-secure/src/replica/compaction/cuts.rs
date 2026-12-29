@@ -66,15 +66,7 @@ impl<A: RowApplication> Inner<A> {
         if cuts.is_empty() {
             return Ok(());
         }
-        let (_, name) = self
-            .workspace
-            .followed
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("checkpoint bookmark".into()))?;
-        let target = self
-            .bookmark_target(scope.domain, name)?
-            .ok_or_else(|| Error::Corrupt("checkpoint path".into()))?;
-        let path = self.path_at(self.graph_for(scope.domain)?, target)?.ids;
+        let path = self.decided_path(scope.domain)?;
         let base = path
             .iter()
             .position(|known| *known == seal)
@@ -91,6 +83,62 @@ impl<A: RowApplication> Inner<A> {
             } else if covered.contains(&cut.seal) || !self.follows_decision(cut.seal)? {
                 self.remove_cut(id, cut.depth).await?;
             }
+        }
+        self.restore_cleaned_cuts(scope, id, &path[base + 1..])
+            .await
+    }
+
+    fn decided_path(&self, domain: Scope) -> Result<Arc<[Commitment]>, Error> {
+        let (_, name) = self
+            .workspace
+            .followed
+            .as_ref()
+            .ok_or_else(|| Error::Corrupt("checkpoint bookmark".into()))?;
+        let target = self
+            .bookmark_target(domain, name)?
+            .ok_or_else(|| Error::Corrupt("checkpoint path".into()))?;
+        Ok(self.path_at(self.graph_for(domain)?, target)?.ids)
+    }
+
+    pub(super) async fn restore_every_cleaned_cut(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<(), Error> {
+        if self.latest_cut(id).await?.is_none() {
+            return Ok(());
+        }
+        let path = self.decided_path(scope.domain)?;
+        self.restore_cleaned_cuts(scope, id, &path).await
+    }
+
+    async fn restore_cleaned_cuts(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        replayed: &[Commitment],
+    ) -> Result<(), Error> {
+        if !self.replayed_scope(scope) {
+            return Ok(());
+        }
+        let Some(newest) = self.latest_cut(id).await? else {
+            return Ok(());
+        };
+        let Some(end) = replayed.iter().position(|seal| *seal == newest.seal) else {
+            return Ok(());
+        };
+        for (depth, seal) in (1..newest.depth).rev().zip(replayed[..end].iter().rev()) {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_seal_bounds VALUES(?,?,0,?,?)",
+                    bindings(vec![
+                        SqlValue::Integer(id),
+                        SqlValue::Integer(depth),
+                        SqlValue::Blob(seal.to_vec()),
+                        SqlValue::Blob(encode(&scope.domain)?),
+                    ]),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -175,6 +223,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         id: i64,
     ) -> Result<(), Error> {
+        let mut first = self.first_cut_with_later_writes(scope, id).await?;
         let cuts_with_later_writes = collect_rows(self.conn.query(
             "SELECT DISTINCT b.position,r.deciding_seal FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope JOIN secure_seal_bounds b ON b.scope=r.scope AND b.seal=r.deciding_seal WHERE r.scope=? AND r.sealed=1 AND a.position>b.position ORDER BY b.position",
             [id],
@@ -184,10 +233,67 @@ impl<A: RowApplication> Inner<A> {
                 return Err(Error::Corrupt("returned write behind its cut".into()));
             };
             if self.follows_decision(checkpoint::row_of(seal)?)? {
-                return self.invalidate_cuts_from(scope, id, *position).await;
+                first = Some(first.map_or(*position, |first| first.min(*position)));
+                break;
             }
         }
-        Ok(())
+        match first {
+            Some(first) => self.invalidate_cuts_from(scope, id, first).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn first_cut_with_later_writes(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<Option<i64>, Error> {
+        let base = self.base_seal(id).await?;
+        let mut cuts = Vec::new();
+        for cut in self.seal_bounds(id).await? {
+            if Some(cut.seal) != base && self.follows_decision(cut.seal)? {
+                cuts.push(cut);
+            }
+        }
+        let Some(newest) = cuts.last() else {
+            return Ok(None);
+        };
+        let end = newest.position;
+        if self.covered_after(scope, id, end, newest).await?.through <= end {
+            return Ok(None);
+        }
+        for cut in &cuts {
+            if self.covered_after(scope, id, end, cut).await?.through > end {
+                return Ok(Some(cut.position));
+            }
+        }
+        Ok(Some(end))
+    }
+
+    async fn covered_after(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        bound: i64,
+        cut: &SealCut,
+    ) -> Result<SealChange, Error> {
+        let seal = self
+            .graph_for(scope.domain)?
+            .seal_by_id(cut.seal)
+            .map_err(credential)?;
+        let (through, excluded) = self.indexed_seal_cut(scope, id, bound, seal).await?;
+        let mut change = SealChange {
+            scope,
+            id,
+            bound,
+            through,
+            excluded,
+            changed: false,
+            replayed: self.replayed_scope(scope),
+        };
+        self.keep_transactions_whole(cut.depth, seal, std::slice::from_mut(&mut change))
+            .await?;
+        Ok(change)
     }
 
     pub(in crate::replica) async fn reposition_cuts(
@@ -205,7 +311,6 @@ impl<A: RowApplication> Inner<A> {
         mut bound: i64,
         first: i64,
     ) -> Result<(), Error> {
-        let graph = self.graph_for(scope.domain)?;
         let base = self.base_seal(id).await?;
         for cut in self.seal_bounds(id).await? {
             if Some(cut.seal) == base || !self.follows_decision(cut.seal)? {
@@ -215,19 +320,7 @@ impl<A: RowApplication> Inner<A> {
                 bound = bound.max(cut.position);
                 continue;
             }
-            let seal = graph.seal_by_id(cut.seal).map_err(credential)?;
-            let (through, excluded) = self.indexed_seal_cut(scope, id, bound, seal).await?;
-            let mut change = SealChange {
-                scope,
-                id,
-                bound,
-                through,
-                excluded,
-                changed: false,
-                replayed: self.replayed_scope(scope),
-            };
-            self.keep_transactions_whole(cut.depth, seal, std::slice::from_mut(&mut change))
-                .await?;
+            let change = self.covered_after(scope, id, bound, &cut).await?;
             if change
                 .excluded
                 .first_key_value()

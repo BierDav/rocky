@@ -399,6 +399,7 @@ pub(super) struct DecisionPath {
     bookmark: String,
     target: Option<TipId>,
     seals: Option<HashSet<Commitment>>,
+    covering: Option<(Commitment, tips::SealPaths)>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -421,6 +422,7 @@ impl<A: RowApplication> Inner<A> {
                 bookmark: name.into(),
                 target: graph.bookmark(name).map_err(credential)?,
                 seals: None,
+                covering: None,
             };
         }
         Ok(path)
@@ -450,6 +452,47 @@ impl<A: RowApplication> Inner<A> {
             .seals
             .insert(ids.iter().copied().collect())
             .contains(&seal))
+    }
+
+    async fn belongs_before_a_cut(
+        &self,
+        id: i64,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        if header.extensions.tip == self.workspace.tip {
+            return Ok(false);
+        }
+        let Some(newest) = self.latest_cut(id).await? else {
+            return Ok(false);
+        };
+        Ok(self.follows_decision(newest.seal)?
+            && self.seal_covers(newest.seal, header)?
+            && self.base_seal(id).await? != Some(newest.seal))
+    }
+
+    fn seal_covers(
+        &self,
+        seal: Commitment,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        let Some((domain, name)) = &self.workspace.followed else {
+            return Ok(false);
+        };
+        let graph = self.graph_for(*domain)?;
+        let mut path = self.resolve_decision_path(*domain, name)?;
+        let (_, paths) = match path.covering.take() {
+            Some(known) if known.0 == seal => path.covering.insert(known),
+            _ => {
+                let signed = graph.seal_by_id(seal).map_err(credential)?;
+                path.covering
+                    .insert((seal, tips::SealPaths::sealed(signed)))
+            }
+        };
+        let extension = &header.extensions;
+        let author = extension
+            .author(&header.public_key)
+            .ok_or_else(|| denied("node author missing"))?;
+        paths.admits::<A>(graph, extension.tip, author, extension.author_sequence)
     }
 
     pub(super) fn decision_stands(&self, deciding_seal: &SqlValue) -> Result<bool, Error> {
@@ -2096,7 +2139,11 @@ impl<A: RowApplication> Inner<A> {
                 Some(era) => era,
                 None => *era.insert(self.open_era(scope.domain).await?),
             };
-            starts.push((self.scope_id(scope).await?, (era, stamp(header))));
+            let id = self.scope_id(scope).await?;
+            if decision.is_none() && self.belongs_before_a_cut(id, header).await? {
+                self.mark_rederive(Some(id)).await?;
+            }
+            starts.push((id, (era, stamp(header))));
         }
         for (id, order) in &starts {
             if decision

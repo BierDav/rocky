@@ -49,6 +49,21 @@ fn statement_count(path: &Path) -> usize {
         .len()
 }
 
+fn statement_ids(path: &Path) -> Vec<Commitment> {
+    raw(path)
+        .rows(
+            "SELECT digest FROM secure_tip_statements ORDER BY digest",
+            (),
+        )
+        .unwrap()
+        .iter()
+        .map(|row| match row.as_slice() {
+            [sqlite::Value::Blob(id)] => Commitment::try_from(id.as_slice()).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
 fn store_statement(path: &Path, digest: Commitment, bytes: Vec<u8>) {
     raw(path)
         .rows(
@@ -308,18 +323,13 @@ async fn other_verification_rules_check_the_whole_history_again() {
 async fn a_forged_statement_with_forged_blocks_is_refused() {
     let device = Device::new(100).await;
     let genuine = blocks(&device.path);
-    let forged = device.forged();
+    let checked_again = statement_ids(&device.path)[..CHECKED_AGAIN_PER_OPENING].to_vec();
+    let forged = std::iter::repeat_with(|| device.forged())
+        .find(|forged| forged.id().unwrap() > *checked_again.last().unwrap())
+        .unwrap();
     let id = forged.id().unwrap();
     store_statement(&device.path, id, encode(&forged).unwrap());
-    let ids: Vec<Commitment> = raw(&device.path)
-        .rows("SELECT digest FROM secure_tip_statements", ())
-        .unwrap()
-        .iter()
-        .map(|row| match row.as_slice() {
-            [sqlite::Value::Blob(id)] => Commitment::try_from(id.as_slice()).unwrap(),
-            other => panic!("{other:?}"),
-        })
-        .collect();
+    let ids = statement_ids(&device.path);
     let thief = PrivateKey::new();
     let own_name = HistoryProver {
         device: thief.public_key(),
@@ -329,10 +339,59 @@ async fn a_forged_statement_with_forged_blocks_is_refused() {
         genuine,
         Vec::new(),
         blocks_signed_by(&thief, device.prover(), ids.clone()),
-        blocks_signed_by(&thief, own_name, ids),
+        blocks_signed_by(&thief, own_name, ids.clone()),
     ] {
         replace_blocks(&device.path, &blocks);
         assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
+    }
+    replace_blocks(
+        &device.path,
+        &blocks_signed_by(&device.key, device.prover(), ids),
+    );
+    assert!(
+        device.reopen().await.is_ok(),
+        "only the block's signature decides here, the check in turn has not reached the forgery"
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn own_blocks_made_for_another_database_are_not_trusted() {
+    let device = Device::new(100).await;
+    let ids = statement_ids(&device.path);
+    let prover = device.prover();
+    let another_scope = rocky_core::Scope {
+        domain: rocky_core::DomainId([77; 16]),
+        ..prover.database
+    };
+    for (another, checks) in [
+        (
+            HistoryProver {
+                publisher: PrivateKey::new().public_key(),
+                ..prover
+            },
+            101,
+        ),
+        (
+            HistoryProver {
+                database: another_scope,
+                ..prover
+            },
+            101,
+        ),
+        (
+            HistoryProver {
+                genesis: [77; 32],
+                ..prover
+            },
+            101,
+        ),
+        (prover, CHECKED_AGAIN_PER_OPENING),
+    ] {
+        replace_blocks(
+            &device.path,
+            &blocks_signed_by(&device.key, another, ids.clone()),
+        );
+        assert_eq!(device.reopen().await.unwrap().historic_checks, checks);
     }
 }
 

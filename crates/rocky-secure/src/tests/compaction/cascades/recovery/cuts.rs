@@ -360,6 +360,92 @@ async fn install_ancestor(replacing: bool) {
     a.audit(items).await.unwrap();
 }
 
+async fn retitle(replica: &Replica, title: &str) -> crate::SecureCommit {
+    session(replica)
+        .await
+        .run("UPDATE items SET title=? WHERE key='x'", vec![text(title)])
+        .await
+        .unwrap()
+        .committed
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sealed_write_waiting_while_an_older_base_installs_keeps_its_place() {
+    let lineage = Lineage::pinned(213);
+    let dir = Scratch::new().await;
+    let keys = [214, 215, 216].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    let items = lineage.scope("items");
+    for replica in [&a, &b, &c] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, "x", "first").await;
+    let base = seal(&lineage, &a).await.id().unwrap();
+    for (replica, key) in [(&b, &keys[1]), (&c, &keys[2])] {
+        sync(&lineage, &a, replica, key).await;
+    }
+    assert_eq!(
+        b.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(base)
+    );
+    list_checkpoints(&lineage, &b).await;
+    let checkpoint = b.checkpoint(items).await.unwrap().id().unwrap();
+
+    let unsealed = retitle(&c, "written first, sealed later").await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(1));
+    let sealed = retitle(&a, "written later, sealed first").await;
+    let token = a.transaction_of(sealed.handle);
+    let waits = sealed.frames[0].id().unwrap();
+    let deciding = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    for received in a.receive_all(unsealed.frames).await {
+        received.unwrap();
+    }
+    let title = "SELECT title FROM items WHERE key='x'";
+    let expected = [vec![text("written first, sealed later")]];
+    assert_eq!(select(&a, title).await, expected);
+    let era = sealed_eras(&a).await[&token];
+
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    assert_eq!(a.compact(lineage.domain, 0).await.unwrap().pruned, 0);
+    let (winner, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let import = import_checkpoint_report(&lineage, &b, &a, &keys[0], items);
+    let report = crate::replica::DEFER_FRAME.scope(waits, import).await;
+    assert_eq!(report.checkpoint, checkpoint);
+    assert!(report.pending.contains(&waits), "{report:?}");
+    a.settle().await.unwrap();
+    let a = reopen(&lineage, &dir, a, &keys[0]).await;
+    for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
+        a.replay_at_seals(need.scope, false).await.unwrap();
+    }
+    assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    assert_eq!(
+        select(&a, title).await,
+        expected,
+        "the rows are the same as before the older base"
+    );
+    decided_by(&a, token, deciding).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(winner.id().unwrap())
+    );
+    decided_by(&a, token, deciding).await;
+    assert_eq!(
+        sealed_eras(&a).await[&token],
+        era,
+        "a write stays in the era of the first seal that covers it"
+    );
+    assert_eq!(select(&a, title).await, expected);
+    a.audit(items).await.unwrap();
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
     let lineage = Lineage::pinned(211);

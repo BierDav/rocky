@@ -483,3 +483,58 @@ async fn history_cost_each_migration_opening_is_checked_once_on_reopen() -> Resu
         })
         .await
 }
+
+#[tokio::test]
+async fn history_cost_reopening_checks_as_much_after_3000_seals_as_after_300() -> Result<(), Failure>
+{
+    use crate::{Configuration, Database, SyncMode, database::Install};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir()?;
+            let root = Arc::new(crate::RootKey::generate());
+            let identity: Arc<dyn crate::IdentityProvider> = Arc::new(root.identity());
+            let configuration = Configuration::new(directory.path(), &Schema::parse(SCHEMA)?)?
+                .secrets(Arc::new(MemoryKeys::default()))
+                .identity(identity.clone())
+                .sync(SyncMode::Manual);
+            let mut hosted = Database::host(
+                &configuration,
+                Install::create(root, identity),
+                Arc::default(),
+            )
+            .await?;
+            let mut reopened = Vec::new();
+            for seals in [300, 3000] {
+                let node = hosted.node.upgrade().ok_or("created node")?;
+                let scope = node.domain().scope;
+                let existing = node.replica.shared_tip_graph(scope).await?.seals().len();
+                extend(&node, seals - existing).await?;
+                let bytes = node.replica.history_usage().await?.tip_statements;
+                drop(node);
+                hosted.database.close().await?;
+                rocky_secure::HistoryCost::take();
+                let started = std::time::Instant::now();
+                hosted = Database::host(&configuration, Install::Installed, Arc::default()).await?;
+                let elapsed = started.elapsed();
+                let work = rocky_secure::HistoryCost::take();
+                println!(
+                    "history-r11 seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} open_us={}",
+                    work.raw_scans,
+                    work.raw_read,
+                    work.stored_decodes,
+                    work.historic_checks,
+                    elapsed.as_micros()
+                );
+                reopened.push((bytes, work));
+            }
+            hosted.database.close().await?;
+            for (bytes, work) in &reopened {
+                assert_eq!(work.raw_scans, 1);
+                assert_eq!(work.raw_read as u64, *bytes);
+            }
+            assert_eq!(reopened[0].1.historic_checks, 64);
+            assert_eq!(reopened[1].1.historic_checks, 64);
+            Ok(())
+        })
+        .await
+}

@@ -446,6 +446,106 @@ async fn a_sealed_write_waiting_while_an_older_base_installs_keeps_its_place() {
     a.audit(items).await.unwrap();
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RestoresFrom {
+    AnOlderBase,
+    TheFirstWrite,
+}
+
+#[tokio::test]
+async fn a_pruned_write_returns_to_its_era_after_an_older_base_installs() {
+    pruned_write_returns(RestoresFrom::AnOlderBase).await;
+}
+
+#[tokio::test]
+async fn a_pruned_write_returns_to_its_era_after_a_replay_from_the_first_write() {
+    pruned_write_returns(RestoresFrom::TheFirstWrite).await;
+}
+
+async fn pruned_write_returns(from: RestoresFrom) {
+    let lineage = Lineage::pinned(217);
+    let dir = Scratch::new().await;
+    let keys = [218, 219, 220].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    let items = lineage.scope("items");
+    for replica in [&a, &b, &c] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, "x", "first").await;
+    let base = seal(&lineage, &a).await.id().unwrap();
+    for (replica, key) in [(&b, &keys[1]), (&c, &keys[2])] {
+        sync(&lineage, &a, replica, key).await;
+    }
+    assert_eq!(
+        b.compact(lineage.domain, 0).await.unwrap().compacted,
+        Some(base)
+    );
+    list_checkpoints(&lineage, &b).await;
+
+    let later_era = retitle(&c, "written first, sealed later").await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(1));
+    let earlier_era = retitle(&a, "written later, sealed first").await;
+    let token = a.transaction_of(earlier_era.handle);
+    let deciding = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    let era = sealed_eras(&a).await[&token];
+    sync(&lineage, &a, &b, &keys[1]).await;
+    copies(&a, items, 0).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(deciding));
+    assert!(report.pruned > 0, "{report:?}");
+    copies(&a, items, 64).await;
+    for replica in [&a, &b] {
+        for received in replica.receive_all(later_era.frames.clone()).await {
+            received.unwrap();
+        }
+    }
+    seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    let title = "SELECT title FROM items WHERE key='x'";
+    let expected = [vec![text("written first, sealed later")]];
+    assert_eq!(select(&a, title).await, expected);
+
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    assert_eq!(a.compact(lineage.domain, 0).await.unwrap().pruned, 0);
+    let (winner, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    if from == RestoresFrom::AnOlderBase {
+        import_checkpoint(&lineage, &b, &a, &keys[0], items).await;
+    }
+    for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
+        a.replay_at_seals(need.scope, need.replay == crate::FrameReplay::Peers)
+            .await
+            .unwrap();
+    }
+    sync(&lineage, &b, &a, &keys[0]).await;
+    a.settle().await.unwrap();
+    a.restored(items).await.unwrap();
+    assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
+    assert_eq!(
+        select(&a, title).await,
+        expected,
+        "the rows are the same as before the recovery"
+    );
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(
+        a.compaction_status(lineage.domain).await.unwrap().finalized,
+        Some(winner.id().unwrap())
+    );
+    decided_by(&a, token, deciding).await;
+    assert_eq!(
+        sealed_eras(&a).await[&token],
+        era,
+        "a write stays in the era of the first seal that covers it"
+    );
+    assert_eq!(select(&a, title).await, expected);
+    a.audit(items).await.unwrap();
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
     let lineage = Lineage::pinned(211);

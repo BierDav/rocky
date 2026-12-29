@@ -1163,6 +1163,7 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
     let sealed_applied = Some(rocky_core::replay::TransactionOutcome::Applied { sealed: true });
     let replayed = "SELECT count(*) FROM secure_replayed";
     let mut plateau = None;
+    let mut placed = std::collections::BTreeMap::new();
     for round in 1..=6 {
         churn(&a, 6, &format!("round{round}-")).await;
         insert(&a, &format!("live{round}"), "kept").await;
@@ -1176,9 +1177,18 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
         )
         .await
         .unwrap();
+        placed.extend(a.replayed_positions().await.unwrap());
         let report = a.compact(lineage.domain, 0).await.unwrap();
         assert_eq!(report.blocked, Vec::new());
         assert!(report.pruned > 0);
+        let pruned = a.pruned_sealed_positions(lineage.domain).await.unwrap();
+        for (transaction, position) in &pruned {
+            assert_eq!(
+                position, &placed[transaction].0,
+                "a pruned write reports the place its seal gave it"
+            );
+        }
+        assert!(pruned.contains_key(&first));
         a.audit(scope).await.unwrap();
         let remaining = (
             scalar(&a, replayed).await,

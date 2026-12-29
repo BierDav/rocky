@@ -1126,13 +1126,21 @@ impl Simulation {
                     _ => {}
                 }
             }
-            let positions = running
+            let retained = running
                 .replica
                 .replayed_positions()
                 .await
                 .map_err(|error| error.to_string())?;
+            let pruned = running
+                .replica
+                .pruned_sealed_positions(running.domain().scope)
+                .await
+                .map_err(|error| error.to_string())?;
             drop(running);
-            for (txn, (position, sealed)) in positions {
+            let pruned = pruned
+                .into_iter()
+                .map(|(txn, position)| (txn, (position, true)));
+            for (txn, (position, sealed)) in retained.into_iter().chain(pruned) {
                 let token = TransactionToken::new(txn);
                 match self.positions.get_mut(&token) {
                     Some((known, true)) if sealed && known.0 != position.0 => {

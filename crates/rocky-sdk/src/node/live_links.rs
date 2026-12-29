@@ -843,7 +843,7 @@ impl Node {
             let stream = tokio::select! {
                 biased;
                 _ = active.changed() => return Err(Box::new(guard.stop(id))),
-                result = transport.session(&addresses, self.domain().scope) => result.map_err(ServiceError::dial_failed)?,
+                result = guard.open_session(transport, &addresses, self.domain().scope) => result.map_err(ServiceError::dial_failed)?,
             };
             let settings = self.settings.lock().await.clone();
             if active.has_changed().unwrap_or(true) {

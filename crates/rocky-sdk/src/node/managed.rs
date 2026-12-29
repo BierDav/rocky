@@ -793,7 +793,7 @@ impl Node {
             return Err(refused("the token names no local replayed transaction"));
         }
         self.replica.flush().await?;
-        self.sync_once().await?;
+        self.sync_once_for(super::PassKind::Internal).await?;
         let bytes = self
             .installation_call(InstallationAction::Durable {
                 revision: session.revision,

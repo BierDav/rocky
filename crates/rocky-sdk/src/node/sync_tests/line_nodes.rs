@@ -1695,7 +1695,7 @@ fn stopped_at(node: &Node, stage: crate::database::fault::Stage) -> Result<bool,
 }
 async fn pass(node: &Node) -> Result<(), Failure> {
     let transport = node.current().ok_or("service")?.transport.clone();
-    node.reconciliation_pass(Some(&*transport), false, false)
+    node.reconciliation_pass(Some(&*transport), PassKind::Requested)
         .await?;
     Ok(())
 }
@@ -1950,7 +1950,7 @@ async fn retry_only_follow() -> Result<(), Failure> {
     assert!(race.loser.no_retry_is_due().await);
     let transport = race.loser.current().ok_or("service")?.transport.clone();
     race.loser
-        .reconciliation_pass(Some(&*transport), true, true)
+        .reconciliation_pass(Some(&*transport), PassKind::Retry)
         .await?;
     assert!(
         race.loser.replica.pending_schema().await?.is_none(),

@@ -550,7 +550,7 @@ async fn a_retry_wakeup_still_initializes_an_unattempted_peer() -> Result<(), Fa
                     .unwrap_or_else(PoisonError::into_inner)
                     .is_empty()
             );
-            let outcome = a.sync_pass(&*transport(&a).await?, true, true).await?;
+            let outcome = a.sync_pass(&*transport(&a).await?, PassKind::Retry).await?;
             assert_eq!(outcome.status.state, SyncState::Connected);
             assert!(!outcome.retry);
             assert_eq!(rows(&b).await?, ["1"]);

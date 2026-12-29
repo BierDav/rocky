@@ -25,7 +25,7 @@ async fn status_names_the_sync_mode_and_an_empty_pass_is_not_a_skip() -> Result<
             assert_ne!(disabled.token, live.token);
             a.detach().await;
             let off = a
-                .sync_optional(None)
+                .sync_optional(None, PassKind::Requested)
                 .await
                 .err()
                 .ok_or("an Off pass fails")?;

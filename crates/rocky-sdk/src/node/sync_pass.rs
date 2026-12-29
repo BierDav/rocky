@@ -3,6 +3,26 @@ use crate::{PeerReconciliation, SkipReason};
 use std::{collections::BTreeSet, ops::ControlFlow};
 
 const PEER_BATCH: usize = 4;
+const COVERED_PEER_DIAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PassKind {
+    Requested,
+    Internal,
+    Background,
+    Retry,
+}
+impl PassKind {
+    pub(super) fn automatic(self) -> bool {
+        matches!(self, Self::Background | Self::Retry)
+    }
+    pub(super) fn retry_only(self) -> bool {
+        self == Self::Retry
+    }
+    fn asks_a_covered_peer(self) -> bool {
+        self == Self::Requested
+    }
+}
 
 pub(super) struct PassOutcome {
     pub(super) status: SyncStatus,
@@ -24,7 +44,7 @@ impl PassOutcome {
 }
 
 struct Pass<'a> {
-    automatic: bool,
+    kind: PassKind,
     transport: &'a dyn Transport,
     settings: &'a Settings,
     needed: Vec<ResourceScope>,
@@ -49,6 +69,13 @@ struct Attempted {
     target: Target,
     result: Result<Exchanged, Failure>,
 }
+impl Attempted {
+    fn leaves_the_pass_complete(&self, state: Option<&PeerRetry>) -> bool {
+        self.target.covered
+            && self.result.is_err()
+            && !state.is_some_and(PeerRetry::holds_known_difference)
+    }
+}
 
 #[derive(Default)]
 struct PassProgress {
@@ -70,13 +97,17 @@ impl PassProgress {
         self.attempts.push(attempted);
     }
     fn renewal_peer(&self, settings: &Settings) -> Option<PublicKey> {
+        self.renewal_peer_among(&settings.issuers)
+    }
+    fn renewal_peer_among(&self, issuers: &[PublicKey]) -> Option<PublicKey> {
         self.attempts
             .iter()
             .filter(|attempted| {
-                fails_beyond_service(&attempted.result)
+                !attempted.target.covered
+                    && fails_beyond_service(&attempted.result)
                     && !attempted.result.as_ref().is_err_and(renewal_cannot_repair)
             })
-            .min_by_key(|attempted| !settings.issuers.contains(&attempted.target.peer))
+            .min_by_key(|attempted| !issuers.contains(&attempted.target.peer))
             .map(|attempted| attempted.target.peer)
     }
     fn take_reruns(
@@ -87,22 +118,23 @@ impl PassProgress {
         self.attempts
             .retain(|attempted| admitted.contains_key(&attempted.target.peer));
         self.covered.clear();
+        let asked_again =
+            |attempted: &Attempted| !attempted.target.covered && rerun.includes(&attempted.result);
         let targets = self
             .attempts
             .iter()
-            .filter(|attempted| rerun.includes(&attempted.result))
+            .filter(|attempted| asked_again(attempted))
             .filter_map(|attempted| {
                 let peer = attempted.target.peer;
                 Some(Target {
                     peer,
                     contact: admitted.get(&peer)?.clone(),
                     stamp: attempted.target.stamp,
-                    covered: attempted.target.covered,
+                    covered: false,
                 })
             })
             .collect();
-        self.attempts
-            .retain(|attempted| !rerun.includes(&attempted.result));
+        self.attempts.retain(|attempted| !asked_again(attempted));
         targets
     }
 }
@@ -136,11 +168,11 @@ impl Node {
     pub(super) async fn run_sync_pass(
         &self,
         transport: &dyn Transport,
-        automatic: bool,
-        retry_only: bool,
+        kind: PassKind,
         report: &std::sync::Mutex<Vec<PeerReconciliation>>,
         first_attempt_id: u64,
     ) -> Result<PassOutcome, Failure> {
+        let (automatic, retry_only) = (kind.automatic(), kind.retry_only());
         self.passes_started.fetch_add(1, Ordering::SeqCst);
         self.ensure_not_revoked().await?;
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
@@ -179,7 +211,7 @@ impl Node {
             return Ok(self.unchanged_outcome());
         }
         let pass = Pass {
-            automatic,
+            kind,
             transport,
             settings: &settings,
             needed: self.unpartitioned_scopes(),
@@ -564,9 +596,17 @@ impl Node {
             }
             let attempts = stream::iter(batch)
                 .map(|target| async move {
-                    let result = self
-                        .reconcile_and_deliver_epochs(pass.transport, &target, pass.automatic)
-                        .await;
+                    let asking = self.reconcile_and_deliver_epochs(
+                        pass.transport,
+                        &target,
+                        pass.kind.automatic(),
+                    );
+                    let result = if target.covered {
+                        let guard = self.sync_guard().await.dialing_within(COVERED_PEER_DIAL);
+                        SYNC_PASS.scope(guard, asking).await
+                    } else {
+                        asking.await
+                    };
                     Attempted { target, result }
                 })
                 .buffer_unordered(PEER_BATCH);
@@ -600,9 +640,9 @@ impl Node {
                         .is_some_and(PeerRetry::holds_known_difference)
             })
         };
-        let probe = match pass.automatic {
-            true => None,
-            false => self.longest_unasked(&covered)?,
+        let probe = match pass.kind.asks_a_covered_peer() {
+            true => self.longest_unasked(&covered)?,
+            false => None,
         };
         let mut choices = self.choices.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(probe) = probe {
@@ -698,7 +738,11 @@ impl Node {
     fn record_attempt(&self, pass: &Pass<'_>, attempted: &Attempted) -> Result<(), Failure> {
         let peer = attempted.target.peer;
         let mut report = self.peer_reconciliation(peer, &attempted.result, pass.first_attempt_id);
-        if attempted.target.covered && attempted.result.is_err() {
+        let optional = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            attempted.leaves_the_pass_complete(retries.get(&peer))
+        };
+        if optional {
             report.skip = Some(SkipReason::Covered);
             report.retry_pending = false;
         }
@@ -844,6 +888,53 @@ mod tests {
         assert!(progress.covers(&[scope]));
     }
 
+    fn attempted(covered: bool, result: Result<Exchanged, Failure>) -> Attempted {
+        Attempted {
+            target: Target {
+                peer: PrivateKey::new().public_key(),
+                contact: Contact::default(),
+                stamp: RetryStamp {
+                    generation: 0,
+                    work_generation: 0,
+                },
+                covered,
+            },
+            result,
+        }
+    }
+
+    #[test]
+    fn a_covered_peer_never_causes_a_renewal_or_a_second_round() {
+        for rerun in [Rerun::Renewed, Rerun::Learned] {
+            for covered in [false, true] {
+                let asked = attempted(covered, learned());
+                let peer = asked.target.peer;
+                let mut progress = PassProgress::default();
+                progress.record(asked);
+                let admitted = [(peer, Contact::default())].into();
+                assert_eq!(progress.renewal_peer_among(&[]), (!covered).then_some(peer));
+                let again = progress.take_reruns(rerun, &admitted);
+                assert_eq!(again.len(), usize::from(!covered));
+                assert_eq!(progress.attempts.len(), usize::from(covered));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_covered_peer_leaves_the_pass_complete_unless_it_showed_a_difference() {
+        let settled = PeerRetry::default();
+        let mut differing = PeerRetry {
+            differs: true,
+            ..PeerRetry::default()
+        };
+        differing.repair_all();
+        assert!(attempted(true, failed()).leaves_the_pass_complete(None));
+        assert!(attempted(true, failed()).leaves_the_pass_complete(Some(&settled)));
+        assert!(!attempted(true, failed()).leaves_the_pass_complete(Some(&differing)));
+        assert!(!attempted(true, exchanged()).leaves_the_pass_complete(Some(&settled)));
+        assert!(!attempted(false, failed()).leaves_the_pass_complete(Some(&settled)));
+    }
+
     fn test_scope() -> ResourceScope {
         ResourceScope {
             domain: rocky_core::Scope {
@@ -866,18 +957,7 @@ mod tests {
             if open {
                 result.transfer.open_imports.insert(scope);
             }
-            progress.record(Attempted {
-                target: Target {
-                    peer: PrivateKey::new().public_key(),
-                    contact: Contact::default(),
-                    stamp: RetryStamp {
-                        generation: 0,
-                        work_generation: 0,
-                    },
-                    covered: false,
-                },
-                result: Ok(result),
-            });
+            progress.record(attempted(false, Ok(result)));
             assert_eq!(progress.covers(&[scope]), !open);
         }
     }

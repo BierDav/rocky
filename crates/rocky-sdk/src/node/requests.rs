@@ -205,10 +205,16 @@ impl Node {
             .ok_or_else(|| ServiceError::Closed("database").into())
     }
     pub(super) async fn sync_once(&self) -> Result<crate::SyncReport, Failure> {
+        self.sync_once_for(super::PassKind::Requested).await
+    }
+    pub(super) async fn sync_once_for(
+        &self,
+        kind: super::PassKind,
+    ) -> Result<crate::SyncReport, Failure> {
         let attached = self.network.read().await;
         let transport = attached.as_ref().map(|link| &*link.transport);
         let work = async {
-            let (report, _) = self.sync_optional(transport).await?;
+            let (report, _) = self.sync_optional(transport, kind).await?;
             if report.reconciled() == 0 {
                 return Err(ServiceError::NoPeerReached(Box::new(report)).into());
             }

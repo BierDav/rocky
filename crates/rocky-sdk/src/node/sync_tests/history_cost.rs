@@ -95,7 +95,7 @@ async fn written_seals(owner: &Node, device: &Node, count: usize) -> Result<(), 
     }
     device.replica.receive_tip_statements(&batch).await?;
     let transport = change_driven::transport(device).await?;
-    device.sync_pass(&*transport, false, false).await?;
+    device.sync_pass(&*transport, PassKind::Requested).await?;
     Ok(())
 }
 
@@ -116,7 +116,7 @@ async fn idle(
     }
     measure_history();
     rocky_secure::HistoryCost::take();
-    let outcome = device.sync_pass(&*transport, false, false).await?;
+    let outcome = device.sync_pass(&*transport, PassKind::Requested).await?;
     let cost = rocky_secure::HistoryCost::take();
     let work = take_history_work();
     assert_eq!(outcome.status.state, SyncState::Connected);

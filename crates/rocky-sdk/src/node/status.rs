@@ -547,8 +547,7 @@ impl Node {
     pub(super) async fn reconciliation_pass(
         &self,
         transport: Option<&dyn Transport>,
-        automatic: bool,
-        retry_only: bool,
+        kind: super::PassKind,
     ) -> Result<(SyncReport, super::PassOutcome), Failure> {
         if !self.online.load(Ordering::SeqCst) {
             return Err(ServiceError::SyncOff.into());
@@ -571,8 +570,8 @@ impl Node {
             let transport = transport.ok_or(ServiceError::NetworkRequired("sync"))?;
             let span = tracing::info_span!(
                 "sync_pass",
-                automatic,
-                retry_only,
+                automatic = kind.automatic(),
+                retry_only = kind.retry_only(),
                 peers = tracing::field::Empty,
                 outcome = tracing::field::Empty
             );
@@ -581,19 +580,13 @@ impl Node {
                 SYNC_PASS.scope(guard, async {
                     let before = self.replica.followed_tip().await;
                     let result = self
-                        .run_sync_pass(transport, automatic, retry_only, &peers, first_attempt_id)
+                        .run_sync_pass(transport, kind, &peers, first_attempt_id)
                         .await;
                     let switched_followed_tip =
                         result.is_ok() && self.replica.followed_tip().await != before;
                     if switched_followed_tip {
-                        self.run_sync_pass(
-                            transport,
-                            automatic,
-                            retry_only,
-                            &peers,
-                            first_attempt_id,
-                        )
-                        .await
+                        self.run_sync_pass(transport, kind, &peers, first_attempt_id)
+                            .await
                     } else {
                         result
                     }
@@ -607,7 +600,7 @@ impl Node {
             );
             span.record("outcome", if result.is_ok() { "ok" } else { "error" });
 
-            self.replace_keys_still_exposed(retry_only).await;
+            self.replace_keys_still_exposed(kind.retry_only()).await;
             result
         };
         self.try_ensure_tip_node().await;
@@ -631,7 +624,11 @@ impl Node {
                 .last_syncs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for peer in report.peers.iter().filter(|peer| peer.skip.is_none()) {
+            for peer in report
+                .peers
+                .iter()
+                .filter(|peer| peer.skip.is_none() || !peer.attempts.is_empty())
+            {
                 last.insert(peer.node.key(), peer.clone());
             }
         }

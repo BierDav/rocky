@@ -25,7 +25,7 @@ mod schemas;
 mod shared;
 mod status;
 mod sync_pass;
-use sync_pass::PassOutcome;
+use sync_pass::{PassKind, PassOutcome};
 mod tip_nodes;
 #[cfg(any(test, feature = "test-support"))]
 mod tip_probes;
@@ -83,9 +83,28 @@ struct SyncGuard {
     mode: crate::SyncMode,
     authority: watch::Receiver<u64>,
     targets: Arc<std::sync::Mutex<PassRoutes>>,
+    dial_limit: Option<Duration>,
 }
 
 impl SyncGuard {
+    fn dialing_within(self, limit: Duration) -> Self {
+        Self {
+            dial_limit: Some(limit),
+            ..self
+        }
+    }
+    async fn open_session(
+        &self,
+        transport: &dyn Transport,
+        addresses: &[String],
+        scope: rocky_core::Scope,
+    ) -> Result<Stream, Failure> {
+        let session = transport.session(addresses, scope);
+        match self.dial_limit {
+            Some(limit) => rocky_platform::time::timeout(limit, session).await?,
+            None => session.await,
+        }
+    }
     fn current(&self, node: &Node) -> bool {
         self.mode != crate::SyncMode::Off
             && node.sync_mode() == self.mode
@@ -1602,7 +1621,7 @@ impl Node {
             .ok_or(ServiceError::NetworkRequired("bootstrap"))?;
         let mut stage = link.stage.subscribe();
         tokio::select! {
-            result = self.sync_optional(Some(&*link.transport)) => result.map(|_| ()),
+            result = self.sync_optional(Some(&*link.transport), PassKind::Internal) => result.map(|_| ()),
             _ = stage.wait_for(|stage| *stage == Stage::Cancelled) => Err(ServiceError::Closed("network service").into()),
         }
     }
@@ -1867,7 +1886,11 @@ impl Node {
                         if attached.as_ref().is_none_or(|current| current.id != link.id) {
                             return Ok(PassOutcome::idle());
                         }
-                        let result = self.sync_pass(&*link.transport, true, retry_only).await;
+                        let kind = match retry_only {
+                            true => PassKind::Retry,
+                            false => PassKind::Background,
+                        };
+                        let result = self.sync_pass(&*link.transport, kind).await;
                         self.open_links(&link).await;
                         result
                     } => result,
@@ -1917,24 +1940,26 @@ impl Node {
     async fn sync_optional(
         &self,
         transport: Option<&dyn Transport>,
+        kind: PassKind,
     ) -> Result<(crate::SyncReport, bool), Failure> {
-        let result = self.reconciliation_pass(transport, false, false).await;
+        let result = self.reconciliation_pass(transport, kind).await;
         self.topics_changed();
         let (report, outcome) = result?;
         Ok((report, outcome.retry))
     }
     #[cfg(test)]
     async fn sync(&self, transport: &dyn Transport) -> Result<(serde_json::Value, bool), Failure> {
-        let (report, retry) = self.sync_optional(Some(transport)).await?;
+        let (report, retry) = self
+            .sync_optional(Some(transport), PassKind::Requested)
+            .await?;
         Ok((crate::test_snapshot::Snapshot::snapshot(report), retry))
     }
     async fn sync_pass(
         &self,
         transport: &dyn Transport,
-        automatic: bool,
-        retry_only: bool,
+        kind: PassKind,
     ) -> Result<PassOutcome, Failure> {
-        self.reconciliation_pass(Some(transport), automatic, retry_only)
+        self.reconciliation_pass(Some(transport), kind)
             .await
             .map(|(_, outcome)| outcome)
     }
@@ -2222,6 +2247,7 @@ impl Node {
             mode: self.sync_mode(),
             authority: self.replica.observe_authority().await,
             targets: Default::default(),
+            dial_limit: None,
         }
     }
     async fn revalidate_retry(

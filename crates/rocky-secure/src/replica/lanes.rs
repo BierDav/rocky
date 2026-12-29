@@ -71,6 +71,12 @@ pub(super) enum OwnRecords {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WritesOfClearedLog {
+    Kept,
+    Deleted,
+}
+
 struct OwnLog {
     reported: Option<u64>,
     known_to_have_held: u64,
@@ -501,22 +507,50 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(()),
         }
     }
-    pub(super) async fn remember_own_logs(&self, scope: ResourceScope) -> Result<(), Error> {
-        for author in self.own_authors() {
+    pub(super) async fn remember_own_logs(
+        &self,
+        scope: ResourceScope,
+        writes: WritesOfClearedLog,
+    ) -> Result<(), Error> {
+        let blob = encode(&scope)?;
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT author,COALESCE(reported,0) FROM secure_own_logs WHERE scope=? AND authored>0",
+                    [blob.clone()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(key), SqlValue::Integer(reported)] = record.as_slice() else {
+                return Err(Error::Corrupt("own log".into()));
+            };
+            let author = key
+                .as_slice()
+                .try_into()
+                .ok()
+                .and_then(|bytes| PublicKey::from_bytes(bytes).ok())
+                .ok_or_else(|| Error::Corrupt("own log signer".into()))?;
+            {
+                let mut lanes = self.lanes();
+                lanes.settled.remove(&(scope, author));
+                lanes.ready.remove(&author);
+            }
             let held = self.local_next(scope, author).await?;
+            if writes == WritesOfClearedLog::Deleted && count(*reported)? < held {
+                continue;
+            }
             self.conn
                 .execute(
-                    "UPDATE secure_own_logs SET authored=MAX(authored,?) WHERE scope=? AND author=? AND authored>0",
+                    "UPDATE secure_own_logs SET authored=MAX(authored,?) WHERE scope=? AND author=?",
                     bindings(vec![
                         position(held),
-                        SqlValue::Blob(encode(&scope)?),
-                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        SqlValue::Blob(blob.clone()),
+                        SqlValue::Blob(key.clone()),
                     ]),
                 )
                 .await?;
-            let mut lanes = self.lanes();
-            lanes.settled.remove(&(scope, author));
-            lanes.ready.remove(&author);
         }
         Ok(())
     }

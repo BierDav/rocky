@@ -88,6 +88,12 @@ impl OwnLog {
     }
 }
 
+struct OwnPositions {
+    retained: u64,
+    authored: u64,
+    applied: u64,
+}
+
 fn certainly_held(authored: u64) -> u64 {
     const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
     match authored {
@@ -260,11 +266,11 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(0),
         }
     }
-    async fn unusable_position(
+    async fn own_positions(
         &self,
         scope: ResourceScope,
         author: PublicKey,
-    ) -> Result<Option<Blocker>, Error> {
+    ) -> Result<OwnPositions, Error> {
         let records = collect_rows(
             self.conn
                 .query(
@@ -284,8 +290,20 @@ impl<A: RowApplication> Inner<A> {
         else {
             return Err(Error::Corrupt("own log positions".into()));
         };
-        let used = count(*retained)?.max(certainly_held(count(*authored)?));
-        if count(*applied)? >= used {
+        Ok(OwnPositions {
+            retained: count(*retained)?,
+            authored: count(*authored)?,
+            applied: count(*applied)?,
+        })
+    }
+    async fn unusable_position(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+        positions: &OwnPositions,
+    ) -> Result<Option<Blocker>, Error> {
+        let used = positions.retained.max(certainly_held(positions.authored));
+        if positions.applied >= used {
             return Ok(None);
         }
         let next = match self.find_scope_id(scope).await? {
@@ -490,8 +508,14 @@ impl<A: RowApplication> Inner<A> {
         if self.retired(author).await?.is_some() {
             return Ok(OwnRecords::Never);
         }
-        if self.own_pending(scope, author).await?
-            || self.unusable_position(scope, author).await?.is_some()
+        if self.own_pending(scope, author).await? {
+            return Ok(OwnRecords::Later);
+        }
+        let positions = self.own_positions(scope, author).await?;
+        if self
+            .unusable_position(scope, author, &positions)
+            .await?
+            .is_some()
         {
             return Ok(OwnRecords::Later);
         }
@@ -528,23 +552,25 @@ impl<A: RowApplication> Inner<A> {
                 self.lanes().ready.insert(author);
             }
         }
+        let positions = self.own_positions(scope, author).await?;
         blockers::refuse(
-            self.unusable_position(scope, author)
+            self.unusable_position(scope, author, &positions)
                 .await?
                 .into_iter()
                 .collect(),
         )?;
-        self.take_lane(scope, author).await
+        self.take_lane(scope, author, &positions).await
     }
-    async fn take_lane(&self, scope: ResourceScope, author: PublicKey) -> Result<(), Error> {
+    async fn take_lane(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+        positions: &OwnPositions,
+    ) -> Result<(), Error> {
         if self.lanes().taken.contains(&(scope, author)) {
             return Ok(());
         }
-        if self
-            .own_log(scope, author)
-            .await?
-            .is_some_and(|log| log.authored())
-        {
+        if positions.authored > 0 {
             self.lanes().taken.insert((scope, author));
             return Ok(());
         }

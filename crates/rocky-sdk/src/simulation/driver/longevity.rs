@@ -12,6 +12,8 @@ const LATE: usize = 8;
 const YEAR: usize = 365_000;
 const BATCH: usize = 128;
 const SMOKE: usize = 10;
+const ADMINS: [usize; 3] = [0, 1, 2];
+const ISLANDS: [(usize, usize); 2] = [(1, 4), (2, 5)];
 
 impl Simulation {
     async fn enroll(&mut self, device: usize) -> Result<(), Failure> {
@@ -494,6 +496,130 @@ impl Simulation {
         Ok(())
     }
 
+    async fn admins_seal_and_prune_in_isolation(&mut self, new_cap: u8) -> Result<(), Failure> {
+        for (admin, member) in ISLANDS {
+            for device in [admin, member] {
+                self.step(0, &Action::Sever(0, device)).await?;
+            }
+            self.hub
+                .set_down(&node_name(admin), &node_name(member), false);
+        }
+        for seal in 0..2 {
+            for admin in ADMINS {
+                for (list, name) in LISTS.iter().enumerate() {
+                    for write in 0..3 {
+                        let change = Change::Upsert {
+                            list: (*name).to_owned(),
+                            code: (100 + admin * 20 + seal * 6 + list * 3 + write) as u8,
+                            cap: new_cap,
+                        };
+                        self.commit(admin, change).await?;
+                    }
+                }
+            }
+            for device in self.live() {
+                if !ADMINS.contains(&device) {
+                    self.sync(device).await?;
+                }
+            }
+            for admin in ADMINS {
+                assert!(self.database(admin)?.seal().await?);
+            }
+            for device in self.live() {
+                if !ADMINS.contains(&device) {
+                    self.sync(device).await?;
+                }
+            }
+            for admin in ADMINS {
+                self.database(admin)?.compact(0).await?;
+            }
+        }
+        for (admin, member) in ISLANDS {
+            self.hub
+                .set_down(&node_name(admin), &node_name(member), true);
+            for device in [admin, member] {
+                self.step(0, &Action::Heal(0, device)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn everyone_writes(&mut self, new_cap: u8) -> Result<(), Failure> {
+        for device in self.live() {
+            for list in LISTS.iter() {
+                let change = Change::Upsert {
+                    list: (*list).to_owned(),
+                    code: 200 + device as u8,
+                    cap: new_cap,
+                };
+                self.commit(device, change).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn most_signing_keys(&mut self) -> Result<i64, Failure> {
+        let mut most = 0;
+        for admin in ADMINS {
+            self.members[admin].close().await?;
+            let connection = rusqlite::Connection::open_with_flags(
+                self.members[admin]
+                    .directory
+                    .join(crate::enrollment::REPLICA_FILE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let keys: i64 = connection.query_row(
+                "SELECT count(DISTINCT author) FROM secure_own_logs WHERE authored>0",
+                [],
+                |row| row.get(0),
+            )?;
+            println!("islands {} wrote with {keys} keys", node_name(admin));
+            most = most.max(keys);
+        }
+        Ok(most)
+    }
+
+    async fn repeated_islands(&mut self, rounds: usize) -> Result<(), Failure> {
+        self.owner_routes_only(true);
+        self.members[0].create(&self.hub).await?;
+        self.step(0, &Action::Partition(LISTS[0].into())).await?;
+        for device in 1..LATE {
+            self.enroll(device).await?;
+            if ADMINS.contains(&device) {
+                self.promote(device).await?;
+            }
+        }
+        self.race(ADMINS, true).await?;
+        self.settled().await?;
+        for round in 0..rounds {
+            let new_cap = 1 + (round % 12) as u8;
+            self.admins_seal_and_prune_in_isolation(new_cap)
+                .await
+                .map_err(|error| format!("round {round}, apart: {error}"))?;
+            self.settled()
+                .await
+                .map_err(|error| format!("round {round}, reunited: {error}"))?;
+            self.everyone_writes(new_cap)
+                .await
+                .map_err(|error| format!("round {round}, writing again: {error}"))?;
+            self.exchange_with_owner().await?;
+            assert!(self.database(0)?.seal().await?);
+            self.settled()
+                .await
+                .map_err(|error| format!("round {round}, sealed: {error}"))?;
+            self.harvest().await?;
+            self.invariants(&self.live())
+                .await
+                .map_err(|error| format!("round {round}: {error}"))?;
+            println!("islands round {round} settled");
+        }
+        assert!(
+            self.most_signing_keys().await? > 1,
+            "an admin that lost its line twice signs with a second key"
+        );
+        Ok(())
+    }
+
     async fn exercise(
         &mut self,
         seed: u64,
@@ -583,6 +709,38 @@ async fn run(seed: u64, transactions: usize, next: usize) -> Result<(), Failure>
 async fn eight_devices_recover_and_agree_after_rival_seals() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(run(SEED, SMOKE, LATE))
+        .await
+}
+
+async fn islands(seed: u64, rounds: usize) -> Result<(), Failure> {
+    println!("islands seed={seed} rounds={rounds}");
+    let _seeded = simulation::seed(seed);
+    let root = tempfile::tempdir()?;
+    let mut fleet = Simulation::new(root.path(), seed, Fixture::Relational, LATE + 1);
+    let result = fleet.repeated_islands(rounds).await;
+    fleet.stop().await;
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn admins_that_pruned_on_a_losing_line_write_again_after_every_reunion() -> Result<(), Failure>
+{
+    tokio::task::LocalSet::new()
+        .run_until(islands(SEED, 2))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "nightly, ROCKY_SIM_SEED and ROCKY_ISLAND_ROUNDS select the replay"]
+async fn long_islands() -> Result<(), Failure> {
+    let read = |name: &str, default: u64| match std::env::var(name) {
+        Ok(value) => value.parse(),
+        Err(_) => Ok(default),
+    };
+    let seed = read("ROCKY_SIM_SEED", SEED)?;
+    let rounds = read("ROCKY_ISLAND_ROUNDS", 24)? as usize;
+    tokio::task::LocalSet::new()
+        .run_until(islands(seed, rounds))
         .await
 }
 

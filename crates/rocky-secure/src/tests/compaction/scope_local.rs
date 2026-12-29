@@ -273,36 +273,106 @@ async fn own_frames_pruned_on_a_losing_seal_still_let_an_older_base_finalize_the
     admin.audit(tags).await.unwrap();
 }
 
-struct RebuiltLog {
-    lineage: Lineage,
-    _dir: Scratch,
-    keys: [PrivateKey; 2],
-    second_key: PublicKey,
-    device: Replica,
-    peer: Replica,
+fn waits_for_its_log(kind: &crate::BlockerKind) -> bool {
+    matches!(kind, crate::BlockerKind::OwnLogBehind { .. })
 }
 
-impl RebuiltLog {
-    async fn before_its_writes_return() -> Self {
+struct SecondKey {
+    lineage: Lineage,
+    dir: Scratch,
+    keys: [PrivateKey; 2],
+    node: crate::LineNode,
+    device: Replica,
+}
+
+impl SecondKey {
+    async fn new() -> Self {
         let lineage = Lineage::new();
         let dir = Scratch::new().await;
         let keys = [PrivateKey::new(), PrivateKey::new()];
         let device = open(&lineage, &dir, "device", &keys[0]).await;
-        let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
         follow_main(&lineage, &device).await;
         let node = lineage.next_line_node(3, &keys[0]);
-        let second_key = node.key.public_key();
-        device.register_line_node(node).await.unwrap();
-        insert(&device, "a", "first").await;
-        insert_tag(&device, "t").await.unwrap();
-        let first = seal(&lineage, &device).await;
+        device.register_line_node(node.clone()).await.unwrap();
+        Self {
+            lineage,
+            dir,
+            keys,
+            node,
+            device,
+        }
+    }
+    fn tags(&self) -> ResourceScope {
+        self.lineage.scope("tags")
+    }
+    async fn held_by(&self, replica: &Replica) -> u64 {
+        let frontier = replica.frontier(self.tags()).await.unwrap();
+        frontier
+            .log(self.node.key.public_key())
+            .map_or(0, |log| log.held)
+    }
+    async fn hears_of(&self, positions: u64) {
+        let author = self.node.key.public_key();
+        let peer = &self.keys[1];
+        let report = crate::ScopeFrontier {
+            scope: self.tags(),
+            logs: vec![(author, positions, positions).into()],
+        };
+        self.device
+            .acknowledge_frontier(
+                peer.public_key(),
+                &self.lineage.credentials(3, peer),
+                &report,
+            )
+            .await
+            .unwrap();
+    }
+    async fn retired(&self) -> Vec<(u64, u64)> {
+        let alerts = self.device.lane_alerts().await.unwrap();
+        let positions = alerts
+            .superseded
+            .iter()
+            .map(|store| (store.held, store.reported));
+        positions.collect()
+    }
+    async fn needs_its_log_to_write(&self) {
+        let refusal = refused(insert_tag(&self.device, "early").await);
+        assert_named(
+            &refusal,
+            &crate::scope_label(&self.tags()),
+            waits_for_its_log,
+            crate::ClearsBy::AnyPeer,
+        );
+    }
+}
+
+struct RebuiltLog {
+    second: SecondKey,
+    peer: Replica,
+}
+
+impl std::ops::Deref for RebuiltLog {
+    type Target = SecondKey;
+    fn deref(&self) -> &SecondKey {
+        &self.second
+    }
+}
+
+impl RebuiltLog {
+    async fn pruned_on_a_losing_seal() -> (Self, SignedSeal) {
+        let second = SecondKey::new().await;
+        let (lineage, device) = (&second.lineage, &second.device);
+        let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+        insert(device, "a", "first").await;
+        insert_tag(device, "t").await.unwrap();
+        let first = seal(lineage, device).await;
         device.compact(lineage.domain, 0).await.unwrap();
-        let losing = tags_seal_rivalled_above(&lineage, &device, own_mark(&first)).await;
-        let peer = open(&lineage, &dir, "peer", &keys[1]).await;
-        crate::tests::exchange_graphs(&device, &peer, lineage.domain).await;
+        let losing = tags_seal_rivalled_above(lineage, device, own_mark(&first)).await;
+        let peer = open(lineage, &second.dir, "peer", &second.keys[1]).await;
+        crate::tests::exchange_graphs(device, &peer, lineage.domain).await;
         peer.follow_bookmark(lineage.domain, "main").await.unwrap();
         for scope in [items, tags] {
-            sync_scope(&lineage, &device, &peer, &keys[1], scope).await;
+            sync_scope(lineage, device, &peer, &second.keys[1], scope).await;
         }
         device
             .set_retention_policy(
@@ -317,53 +387,28 @@ impl RebuiltLog {
         let report = device.compact(lineage.domain, 0).await.unwrap();
         assert_eq!(report.compacted, Some(losing.id().unwrap()));
         assert!(report.pruned > 0, "{report:?}");
-        let (_, statements) = rival(&lineage, &losing);
-        for replica in [&device, &peer] {
+        (Self { second, peer }, losing)
+    }
+    async fn takes_the_winning_base(&self, losing: &SignedSeal) {
+        let (lineage, device, peer) = (&self.lineage, &self.device, &self.peer);
+        let (_, statements) = rival(lineage, losing);
+        for replica in [device, peer] {
             replica.receive_tip_statements(&statements).await.unwrap();
         }
         peer.compact(lineage.domain, 0).await.unwrap();
-        let listed = list_checkpoints(&lineage, &peer).await;
+        let listed = list_checkpoints(lineage, peer).await;
         device.receive_tip_statements(&listed).await.unwrap();
-        import_checkpoint(&lineage, &peer, &device, &keys[0], tags).await;
-        let rebuilt = Self {
-            lineage,
-            _dir: dir,
-            keys,
-            second_key,
-            device,
-            peer,
-        };
+        import_checkpoint(lineage, peer, device, &self.keys[0], self.tags()).await;
+    }
+    async fn before_its_writes_return() -> Self {
+        let (rebuilt, losing) = Self::pruned_on_a_losing_seal().await;
+        rebuilt.takes_the_winning_base(&losing).await;
         assert!(rebuilt.held_by(&rebuilt.device).await < rebuilt.held_by(&rebuilt.peer).await);
         rebuilt
     }
-    async fn held_by(&self, replica: &Replica) -> u64 {
-        let frontier = replica.frontier(self.lineage.scope("tags")).await.unwrap();
-        frontier.log(self.second_key).map_or(0, |log| log.held)
-    }
-    async fn hears_of(&self, positions: u64) {
-        let peer = &self.keys[1];
-        let mut frontier = self
-            .peer
-            .frontier(self.lineage.scope("tags"))
-            .await
-            .unwrap();
-        for log in &mut frontier.logs {
-            if log.author == self.second_key {
-                log.held = positions;
-            }
-        }
-        self.device
-            .acknowledge_frontier(
-                peer.public_key(),
-                &self.lineage.credentials(3, peer),
-                &frontier,
-            )
-            .await
-            .unwrap();
-    }
     async fn receives_its_writes_back(&self) {
         let domain = self.lineage.domain;
-        for scope in [self.lineage.scope("items"), self.lineage.scope("tags")] {
+        for scope in [self.lineage.scope("items"), self.tags()] {
             sync_scope(
                 &self.lineage,
                 &self.peer,
@@ -376,36 +421,29 @@ impl RebuiltLog {
         self.device.finish_seal_rebootstrap(domain).await.unwrap();
         self.device.finalize_path(domain).await.unwrap();
     }
+    async fn writes_at_a_new_position(&self) {
+        let written = self.held_by(&self.peer).await;
+        assert_eq!(self.retired().await, Vec::new());
+        assert_eq!(self.held_by(&self.device).await, written);
+        insert_tag(&self.device, "after").await.unwrap();
+        assert_eq!(self.held_by(&self.device).await, written + 1);
+        let tags = self.tags();
+        sync_scope(&self.lineage, &self.device, &self.peer, &self.keys[1], tags).await;
+        let labels = "SELECT key,label FROM tags ORDER BY key";
+        let read = select(&self.device, labels).await;
+        assert!(read.iter().any(|row| row[0] == text("after")));
+        assert_eq!(read, select(&self.peer, labels).await);
+        self.device.audit(tags).await.unwrap();
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_report_while_the_log_of_a_second_key_is_rebuilt_does_not_retire_the_device() {
     let rebuilt = RebuiltLog::before_its_writes_return().await;
-    let written = rebuilt.held_by(&rebuilt.peer).await;
-    rebuilt.hears_of(written).await;
-    let early = insert_tag(&rebuilt.device, "early").await;
-    assert!(early.is_err(), "its next position is not known yet");
+    rebuilt.hears_of(rebuilt.held_by(&rebuilt.peer).await).await;
+    rebuilt.needs_its_log_to_write().await;
     rebuilt.receives_its_writes_back().await;
-    let alerts = rebuilt.device.lane_alerts().await.unwrap();
-    assert_eq!(alerts.superseded, Vec::new());
-    assert_eq!(rebuilt.held_by(&rebuilt.device).await, written);
-    insert_tag(&rebuilt.device, "after").await.unwrap();
-    assert_eq!(rebuilt.held_by(&rebuilt.device).await, written + 1);
-    let tags = rebuilt.lineage.scope("tags");
-    sync_scope(
-        &rebuilt.lineage,
-        &rebuilt.device,
-        &rebuilt.peer,
-        &rebuilt.keys[1],
-        tags,
-    )
-    .await;
-    let labels = "SELECT key,label FROM tags ORDER BY key";
-    assert_eq!(
-        select(&rebuilt.device, labels).await,
-        select(&rebuilt.peer, labels).await
-    );
-    rebuilt.device.audit(tags).await.unwrap();
+    rebuilt.writes_at_a_new_position().await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -413,8 +451,74 @@ async fn a_report_of_more_than_the_device_ever_wrote_still_retires_it_while_its_
     let rebuilt = RebuiltLog::before_its_writes_return().await;
     let written = rebuilt.held_by(&rebuilt.peer).await;
     rebuilt.hears_of(written + 1).await;
-    let alerts = rebuilt.device.lane_alerts().await.unwrap();
-    assert_eq!(alerts.superseded.len(), 1);
-    assert_eq!(alerts.superseded[0].reported, written + 1);
-    assert!(insert_tag(&rebuilt.device, "after").await.is_err());
+    let retired = rebuilt.retired().await;
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].1, written + 1);
+    insert_tag(&rebuilt.device, "after").await.unwrap_err();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_log_cleared_before_its_second_key_is_restored_does_not_retire_the_device() {
+    let (RebuiltLog { second, peer }, _) = RebuiltLog::pruned_on_a_losing_seal().await;
+    second.device.close().await;
+    let device = open(&second.lineage, &second.dir, "device", &second.keys[0]).await;
+    let rebuilt = RebuiltLog {
+        second: SecondKey { device, ..second },
+        peer,
+    };
+    let written = rebuilt.held_by(&rebuilt.peer).await;
+    let tags = rebuilt.tags();
+    rebuilt.device.replay_from_peers_for_test(tags).await;
+    assert_eq!(rebuilt.held_by(&rebuilt.device).await, 0);
+    let node = rebuilt.node.clone();
+    rebuilt.device.restore_line_node(node).await.unwrap();
+    rebuilt.hears_of(written).await;
+    assert_eq!(rebuilt.retired().await, Vec::new());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_second_key_with_a_later_write_signs_no_position_twice_while_its_log_is_rebuilt() {
+    let (rebuilt, losing) = RebuiltLog::pruned_on_a_losing_seal().await;
+    insert_tag(&rebuilt.device, "later").await.unwrap();
+    let tags = rebuilt.tags();
+    let (lineage, keys) = (&rebuilt.lineage, &rebuilt.keys);
+    sync_scope(lineage, &rebuilt.device, &rebuilt.peer, &keys[1], tags).await;
+    let used = rebuilt.held_by(&rebuilt.peer).await;
+    rebuilt.takes_the_winning_base(&losing).await;
+    if let Ok(early) = insert_tag(&rebuilt.device, "early").await {
+        for frame in early.committed.unwrap().frames {
+            let sequence = frame.operation_ref().unwrap().header.seq_num;
+            assert!(
+                sequence >= used,
+                "position {sequence} of {used} signed again"
+            );
+        }
+    }
+    rebuilt.receives_its_writes_back().await;
+    let next = insert_tag(&rebuilt.device, "next").await.unwrap();
+    for frame in next.committed.unwrap().frames {
+        assert!(frame.operation_ref().unwrap().header.seq_num >= used);
+    }
+    sync_scope(lineage, &rebuilt.device, &rebuilt.peer, &keys[1], tags).await;
+    let labels = "SELECT key,label FROM tags ORDER BY key";
+    assert_eq!(
+        select(&rebuilt.device, labels).await,
+        select(&rebuilt.peer, labels).await
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_forgotten_log_waits_for_its_writes_only_if_a_peer_reported_all_of_them() {
+    for (reported, retired) in [(3, vec![]), (2, vec![(0, 2)])] {
+        let second = SecondKey::new().await;
+        for key in ["one", "two", "three"] {
+            insert_tag(&second.device, key).await.unwrap();
+        }
+        assert_eq!(second.held_by(&second.device).await, 3);
+        second.hears_of(reported).await;
+        second.device.forget_scope_for_test(second.tags()).await;
+        assert_eq!(second.held_by(&second.device).await, 0);
+        second.hears_of(reported).await;
+        assert_eq!(second.retired().await, retired, "{reported} of 3 reported");
+    }
 }

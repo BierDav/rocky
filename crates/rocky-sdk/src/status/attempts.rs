@@ -167,7 +167,6 @@ pub(crate) fn failure(error: &Failure, stage: &AttemptStage) -> AttemptFailure {
         kind = match service {
             ServiceError::Unreachable(_) => FailureKind::Transport,
             ServiceError::TimedOut(_) => FailureKind::Timeout,
-            ServiceError::CredentialsExpired => FailureKind::LocalAuthorization,
             _ => FailureKind::Other,
         };
     }

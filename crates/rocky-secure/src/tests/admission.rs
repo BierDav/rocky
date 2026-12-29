@@ -905,12 +905,17 @@ async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
     let expired = f.chain(&node, f.full(), &f.publisher, (time - 5 * DAY, time - DAY));
     let person = identity_of(&node).public_key();
     let app = f.app().definition().app;
-    for (name, policy) in [
-        ("person.db", revoking(&f.publisher, app, &[person], &[])),
-        ("device.db", statements(&f, 1, &[node.public_key()])),
+    for (name, policy, opens_locked) in [
+        (
+            "person.db",
+            revoking(&f.publisher, app, &[person], &[]),
+            false,
+        ),
+        ("device.db", statements(&f, 1, &[node.public_key()]), false),
         (
             "capability.db",
             revoking(&f.publisher, app, &[], &[expired.0[0].id().unwrap()]),
+            true,
         ),
     ] {
         let replica = open(&f, &dir, name, &node).await;
@@ -919,11 +924,10 @@ async fn reopening_checks_stored_holder_removals_even_for_expired_chains() {
         let mut config = f.config(&node, f.full(), &[f.public]);
         config.credentials = expired.clone();
         let file = ReplicaFile::check(&dir.path().join(name)).await.unwrap();
-        assert!(
-            EncryptedReplica::open_checked(file, f.app(), config, None)
-                .await
-                .is_err(),
-            "{name}"
-        );
+        let opened = EncryptedReplica::open_checked(file, f.app(), config, None).await;
+        assert_eq!(opened.is_ok(), opens_locked, "{name}");
+        if let Ok(locked) = opened {
+            assert!(!locked.device_credential_valid().await, "{name}");
+        }
     }
 }

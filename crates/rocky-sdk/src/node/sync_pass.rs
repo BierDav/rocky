@@ -190,7 +190,10 @@ impl Node {
                     .clear();
             }
             self.renew_when_due(transport, &before, automatic).await?;
-            self.settings.require_current()?;
+            if let Err(locked) = self.settings.require_current() {
+                self.renewal_retry().failed();
+                return Err(locked);
+            }
         }
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
             return Ok(outcome);
@@ -382,6 +385,7 @@ impl Node {
         let retrying = self.renewal_retry().failing();
         let due = renew_to_widen_grants
             || retrying
+            || self.attaches_after_renewal.load(Ordering::SeqCst)
             || settings.expires() < now()?.saturating_add(settings.ttl / 2)
             || (member && self.replica.removals_end(&settings.credentials).await?);
         if !due {

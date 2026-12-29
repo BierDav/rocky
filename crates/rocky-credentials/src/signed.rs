@@ -1002,7 +1002,7 @@ impl CredentialChain {
             .identity_index()
             .ok_or_else(|| denied("missing node holder"))?;
         for (index, link) in self.0.iter().enumerate().skip(start) {
-            if revocations.ends_at(link, self.protected(index)?)? {
+            if revocations.ends_subject_at(link, self.protected(index)?)? {
                 return Ok(true);
             }
         }

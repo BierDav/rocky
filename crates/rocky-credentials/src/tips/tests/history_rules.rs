@@ -20,7 +20,7 @@ const LIMITS: [&str; 4] = [
 ];
 const RECORDED: [(u32, &str); 1] = [(
     1,
-    "c5dc62917562f56295696fa89c76a2910651f04d9ac2a3dc462d80527e7e6ba7",
+    "68904d4b92723ca25e61b8259ec9796e5cc021bd2812292a22cbc654c544d0a4",
 )];
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

@@ -39,6 +39,19 @@ fn body_after(source: &str) -> Option<&str> {
     None
 }
 
+fn value_after(source: &str) -> Option<&str> {
+    let mut nested = 0_usize;
+    for (at, character) in source.char_indices() {
+        match character {
+            '(' | '[' | '{' => nested += 1,
+            ')' | ']' | '}' => nested = nested.saturating_sub(1),
+            ';' if nested == 0 => return Some(&source[..at]),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn production(source: &'static str) -> &'static str {
     source
         .find("#[cfg(test)]\nmod tests")
@@ -75,9 +88,7 @@ fn names(body: &'static str) -> BTreeSet<&'static str> {
 impl SourceRules<'_> {
     pub fn fingerprint(&self) -> String {
         let functions = definitions(self.functions, "fn ", body_after);
-        let constants = definitions(self.constants, "const ", |definition| {
-            definition.split(';').next()
-        });
+        let constants = definitions(self.constants, "const ", value_after);
         let texts = |name: &str| {
             [&functions, &constants]
                 .into_iter()
@@ -151,5 +162,16 @@ mod tests {
                 "const DAY: u64 = 1;\nconst LIMIT: u64 = 2 * DAY;\nconst OTHER: u64 = 4;\nfn check() { LIMIT }"
             )
         );
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_changed_list_behind_a_check_changes_the_fingerprint() {
+        let before = fingerprint("const LIMIT: [u8; 2] = [1, 2]; fn check() { LIMIT }");
+        for changed in [
+            "const LIMIT: [u8; 2] = [1, 3]; fn check() { LIMIT }",
+            "const LIMIT: [u8; 3] = [1, 2, 3]; fn check() { LIMIT }",
+        ] {
+            assert_ne!(fingerprint(changed), before);
+        }
     }
 }

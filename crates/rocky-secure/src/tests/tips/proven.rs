@@ -464,6 +464,117 @@ fn changed_checks_of_a_stored_history_need_a_new_number() {
     .check_recorded(&RECORDED_RULES);
 }
 
+const RECORDED_FORMAT: [(u32, &str); 1] = [(
+    1,
+    "fb1c995c8c2708f04eaa3ad90acbd31d8a222f96df1497367f3062078b14dd1e",
+)];
+
+fn fixed_blocks() -> Blocks {
+    let [owner, member, device] = [1, 2, 3].map(|byte| PrivateKey::from_bytes(&[byte; 32]));
+    let scope = rocky_core::Scope {
+        mesh: rocky_core::MeshId([4; 16]),
+        app: rocky_core::AppId([5; 16]),
+        domain: rocky_core::DomainId([6; 16]),
+    };
+    let database = rocky_credentials::DatabaseContext {
+        publisher: owner.public_key(),
+        scope,
+    };
+    let chain = CredentialChain(vec![
+        Authority::owner_in(&owner, database)
+            .unwrap()
+            .issue_trusted(member.public_key(), scope, 1_800_000_000)
+            .unwrap(),
+    ]);
+    let node = chain.clone().certify(&member, &member).unwrap();
+    let genesis = rocky_credentials::genesis_tip([7; 32]);
+    let seal = SignedSeal::sign(
+        SealStatement {
+            format: SEAL_FORMAT,
+            scope,
+            tip: genesis,
+            advances: vec![AuthorMark {
+                author: rocky_core::WriterId::from_bytes([8; 32]),
+                sequence: 9,
+            }],
+            abandoned: Vec::new(),
+            action: SealAction::Close,
+        },
+        &owner,
+    )
+    .unwrap();
+    let opening = SignedTipOpening::sign(
+        TipOpeningStatement {
+            format: TIP_OPENING_FORMAT,
+            scope,
+            schema: [10; 32],
+            seal: seal.id().unwrap(),
+        },
+        &owner,
+    )
+    .unwrap();
+    let record = rocky_credentials::SignedCheckpointRecord::sign(
+        rocky_credentials::CheckpointRecordStatement {
+            format: rocky_credentials::CHECKPOINT_RECORD_FORMAT,
+            scope,
+            seal: seal.id().unwrap(),
+            table: rocky_core::ResourceScope {
+                domain: scope,
+                encryption: [11; 32],
+                table: [14; 32],
+            },
+            checkpoint: [12; 32],
+            signer: owner.public_key(),
+            rows: 13,
+        },
+        &owner,
+    )
+    .unwrap();
+    let movement = SignedBookmarkMove::endorse_linked(
+        BookmarkMoveStatement {
+            format: BOOKMARK_MOVE_FORMAT,
+            scope,
+            name: "main".into(),
+            from: None,
+            to: Some(genesis),
+        },
+        rocky_credentials::Signer::node(&member, &node).unwrap(),
+        &chain,
+        Some(rocky_credentials::ChainLink::first(member.public_key())),
+    )
+    .unwrap();
+    blocks_signed_by(
+        &device,
+        HistoryProver {
+            device: device.public_key(),
+            publisher: owner.public_key(),
+            database: scope,
+            genesis: [7; 32],
+        },
+        &[
+            TipStatement::Seal(seal),
+            TipStatement::Opening(opening),
+            TipStatement::Checkpoint(Box::new(record)),
+            TipStatement::Bookmark(movement),
+        ],
+    )
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn a_changed_block_format_needs_a_new_number() {
+    let blocks = fixed_blocks();
+    assert_eq!(blocks, fixed_blocks());
+    let current: String = rocky_core::commitment("rocky.history-format", &encode(&blocks).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        RECORDED_FORMAT.last(),
+        Some(&(rocky_credentials::HISTORY_RULES, current.as_str())),
+        "the bytes of a signed block changed: raise HISTORY_RULES, so that no device reads its earlier blocks as proof, and record the new number with {current}"
+    );
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn other_verification_rules_check_the_whole_history_again() {
     let device = Device::new(100).await;

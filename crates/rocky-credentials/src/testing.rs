@@ -3,6 +3,9 @@ use crate::{
     SignedCapability, Signer,
 };
 
+mod source_rules;
+pub use source_rules::SourceRules;
+
 pub trait UntrustedIssuer {
     fn issue_untrusted_issuer(
         &self,

@@ -394,6 +394,28 @@ async fn blocks_of_another_device_or_database_are_not_trusted() {
     }
 }
 
+const RECORDED_RULES: [(u32, &str); 1] = [(1, "unrecorded")];
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn changed_checks_of_a_stored_history_need_a_new_number() {
+    let sources = [
+        include_str!("../../replica/tips.rs"),
+        include_str!("../../replica/tips/opening.rs"),
+    ];
+    rocky_credentials::testing::SourceRules {
+        functions: &sources,
+        constants: &[
+            sources[0],
+            sources[1],
+            include_str!("../../replica.rs"),
+            include_str!("../../lib.rs"),
+        ],
+        entry_points: &["verify_history", "check_store", "read_row"],
+        needed: &["verify", "record"],
+    }
+    .check_recorded(&RECORDED_RULES);
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn other_verification_rules_check_the_whole_history_again() {
     let device = Device::new(100).await;

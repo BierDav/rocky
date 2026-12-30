@@ -946,7 +946,16 @@ impl Node {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(state) = retries.get_mut(&target.peer).filter(|state| match result {
             Ok(exchanged) => exchanged.stamp.current(self, target.peer, state),
-            Err(_) => state.generation == target.stamp.generation,
+            Err(_) => {
+                state.generation == target.stamp.generation
+                    || (imported_since_start
+                        && state.generation == target.stamp.generation.wrapping_add(1)
+                        && state.link
+                        && state.link_retry.deadline().is_some()
+                        && self
+                            .current()
+                            .is_some_and(|service| !service.live.registered(target.peer)))
+            }
         }) else {
             return;
         };

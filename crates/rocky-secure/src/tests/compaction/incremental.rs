@@ -514,7 +514,7 @@ async fn an_ordered_tail_waits_for_its_missing_key_and_retries_the_same_cut() {
     let sealed = publish_seal(&lineage, &replica, sign_seal(&lineage, tip, frontier)).await;
     replica.logout().await;
     replica
-        .install_key(crate::KeyMaterial::new(items, 2, [60; 32]))
+        .install_key_epoch(crate::KeyMaterial::new(items, 2, [60; 32]))
         .await
         .unwrap();
     replica

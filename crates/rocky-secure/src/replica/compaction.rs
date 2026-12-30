@@ -26,6 +26,8 @@ pub(super) use readiness::TableIntroductions;
 pub(super) mod rebootstrap;
 mod relief;
 mod settled;
+#[cfg(test)]
+mod settled_tests;
 mod unlisted;
 mod verdicts;
 #[cfg(test)]

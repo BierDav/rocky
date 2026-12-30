@@ -24,7 +24,9 @@ async fn restart(
     seal: Commitment,
 ) -> Replica {
     decided_by(&replica, token, seal).await;
+    replica.compare_remembered_lookups().await;
     let replica = reopen(lineage, dir, replica, key).await;
+    replica.compare_remembered_lookups().await;
     decided_by(&replica, token, seal).await;
     replica
 }
@@ -606,6 +608,7 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         let a = reopen(&lineage, &dir, a, &keys[0]).await;
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
+        assert!(a.compare_remembered_lookups().await.unproven > 0);
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
         receive(&a, &earlier_era).await;
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
@@ -644,6 +647,7 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         expected,
         "the rows are the same as before the recovery"
     );
+    a.compare_remembered_lookups().await;
     a.finalize_path(lineage.domain).await.unwrap();
     assert_eq!(
         a.compaction_status(lineage.domain).await.unwrap().finalized,
@@ -822,6 +826,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
             receive(&a, returned).await;
         }
         a.finalize_path(lineage.domain).await.unwrap();
+        assert!(a.compare_remembered_lookups().await.unproven > 0);
         let status = a.compaction_status(lineage.domain).await.unwrap();
         assert_ne!(status.finalized, Some(winner));
         assert!(status.waiting.is_some(), "{status:?}");
@@ -911,6 +916,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
     let status = a.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, Some(winner));
     assert_eq!(scalar(&a, UNPROVEN_CUTS).await, 0);
+    assert_eq!(a.compare_remembered_lookups().await.unproven, 0);
     assert_eq!(select(&a, labels).await, expected);
     for scope in [items, tags] {
         a.audit(scope).await.unwrap();
@@ -1357,4 +1363,36 @@ async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
     assert_eq!(base.statement.seal, Some(shared));
     assert_eq!(base.statement.rows.count, 1);
     a.audit(lineage.scope("items")).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn remembered_lookups_answer_like_full_reads_while_cuts_move_vanish_and_return() {
+    let lineage = Lineage::pinned(241);
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::from_bytes(&[242; 32])).await;
+    follow_main(&lineage, &a).await;
+    for key in ["first", "second", "third", "fourth", "fifth"] {
+        insert(&a, key, "sealed").await;
+        label(&a, key).await;
+        seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+    }
+    insert(&a, "open", "unsealed").await;
+    let settled = a.compare_lookups_while_cuts_change().await;
+    assert!(settled.cuts >= 10, "{settled:?}");
+    assert!(settled.unproven > 1, "{settled:?}");
+    assert!(settled.skipped > 0, "{settled:?}");
+    assert!(settled.released > 0, "{settled:?}");
+    a.compact(lineage.domain, 0).await.unwrap();
+    for key in ["sixth", "seventh"] {
+        insert(&a, key, "sealed after compaction").await;
+        label(&a, key).await;
+        seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+    }
+    let compacted = a.compare_lookups_while_cuts_change().await;
+    assert!(compacted.unproven > 0, "{compacted:?}");
+    for scope in ["items", "tags"] {
+        a.audit(lineage.scope(scope)).await.unwrap();
+    }
 }

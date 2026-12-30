@@ -333,6 +333,56 @@ async fn a_failed_admission_restores_the_shared_graph_uncopied() {
     );
 }
 
+#[tokio::test]
+async fn a_plain_table_finalizes_again_after_a_reset_behind_its_cut() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let source = open(&f, &dir.path().join("reset-source.db"), &PrivateKey::new()).await;
+    let target = open(&f, &dir.path().join("reset-target.db"), &PrivateKey::new()).await;
+    for replica in [&source, &target] {
+        main(&f, replica).await;
+    }
+    let first = insert(&f, &source, 1, "First").await;
+    target.receive(first.clone()).await.unwrap();
+    let records = advance(&f, &source).await;
+    target.receive_tip_statements(&records).await.unwrap();
+    target.finalize_path(f.public.domain).await.unwrap();
+    target
+        .set_role(crate::RoleConfig {
+            role: crate::ReplicaRole::Partial,
+        })
+        .await
+        .unwrap();
+    let second = insert(&f, &source, 2, "Second").await;
+    let records = advance(&f, &source).await;
+    target.receive_tip_statements(&records).await.unwrap();
+    target.finalize_path(f.public.domain).await.unwrap();
+    target.subscribe(f.public).await.unwrap();
+    let needs = target.seal_rebootstraps(f.public.domain).await.unwrap();
+    assert!(needs.iter().any(|need| need.scope == f.public), "{needs:?}");
+    target.replay_at_seals(f.public, true).await.unwrap();
+    for frame in [first, second] {
+        target.receive(frame).await.unwrap();
+    }
+    assert!(
+        target
+            .finish_seal_rebootstrap(f.public.domain)
+            .await
+            .unwrap()
+    );
+    let third = insert(&f, &source, 3, "Third").await;
+    let records = advance(&f, &source).await;
+    target.receive_tip_statements(&records).await.unwrap();
+    target.receive(third).await.unwrap();
+    target.finalize_path(f.public.domain).await.unwrap();
+    source.finalize_path(f.public.domain).await.unwrap();
+    let status = target.compaction_status(f.public.domain).await.unwrap();
+    let expected = source.compaction_status(f.public.domain).await.unwrap();
+    assert!(expected.finalized.is_some());
+    assert_eq!(status.finalized, expected.finalized, "{status:?}");
+    assert_eq!(status.waiting, None);
+}
+
 async fn open(f: &Fixture, path: &Path, node: &PrivateKey) -> Replica {
     EncryptedReplica::open(path, f.app(), f.config(node, f.full(), &[f.public]))
         .await

@@ -501,6 +501,7 @@ impl Simulation {
         round: usize,
         new_cap: u8,
     ) -> Result<(), Failure> {
+        const FIRST_REWRITTEN_CODE: usize = 100;
         for (admin, member) in ISLANDS {
             for device in [admin, member] {
                 self.step(0, &Action::Sever(0, device)).await?;
@@ -514,13 +515,18 @@ impl Simulation {
                     for write in 0..3 {
                         let change = Change::Upsert {
                             list: (*name).to_owned(),
-                            code: (100 + admin * 20 + seal * 6 + list * 3 + write) as u8,
+                            code: (FIRST_REWRITTEN_CODE + admin * 20 + seal * 6 + list * 3 + write)
+                                as u8,
                             cap: new_cap,
                         };
                         self.commit(admin, change).await?;
                     }
                 }
-                let unused = (round / LISTS.len() * 6 + admin * 2 + seal) as u8;
+                let unused = round / LISTS.len() * 6 + admin * 2 + seal;
+                if unused >= FIRST_REWRITTEN_CODE {
+                    return Err("the islands have no unused board left for this round".into());
+                }
+                let unused = unused as u8;
                 let board_with_card = Change::Pair {
                     list: LISTS[round % LISTS.len()].to_owned(),
                     code: unused,

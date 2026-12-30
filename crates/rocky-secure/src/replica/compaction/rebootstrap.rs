@@ -921,12 +921,7 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(sql, [id]).await?;
         }
         self.restore_every_cleaned_cut(scope, id, reached).await?;
-        self.conn
-            .execute(
-                "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",
-                [id],
-            )
-            .await?;
+        self.doubt_cuts_after(id, None).await?;
         self.store_scope_state(id, 0, 0, &checkpoint::LtHash16::new(), 0)
             .await?;
         if self.replayed_scope(scope) {
@@ -986,7 +981,7 @@ impl<A: RowApplication> Inner<A> {
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
-        let mut reopened = self.reposition_reset_cuts(domain).await?;
+        let mut reopened = self.place_proven_cuts(domain, now()?).await?.replay;
         if self.compaction_lost(domain).await?.is_none() {
             if reopened {
                 self.replay_from_frames(now()?)

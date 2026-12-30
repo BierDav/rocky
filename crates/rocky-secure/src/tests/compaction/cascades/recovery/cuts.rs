@@ -480,7 +480,7 @@ async fn a_pruned_transaction_returns_to_its_era_after_a_replay_from_the_first_w
 }
 
 #[tokio::test]
-async fn a_returned_write_keeps_its_era_when_its_rebuild_waits_across_a_restart() {
+async fn a_returned_write_keeps_its_era_when_its_cuts_wait_across_a_restart() {
     pruned_write_returns(RestoresFrom::OneOlderBaseBeforeARestart, Writes::OneTable).await;
 }
 
@@ -519,10 +519,7 @@ async fn retitle_and_label(replica: &Replica, title: &str) -> crate::SecureCommi
 }
 
 async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
-    let mut lineage = Lineage::pinned(217);
-    let rebuild_needs_both_tables =
-        from == RestoresFrom::OneOlderBaseBeforeARestart && writes == Writes::OneTable;
-    lineage.linked = rebuild_needs_both_tables;
+    let lineage = Lineage::pinned(217);
     let dir = Scratch::new().await;
     let keys = [218, 219, 220].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &keys[0]).await;
@@ -607,9 +604,9 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         }
         import_checkpoint(&lineage, &b, &a, &keys[0], scopes[0]).await;
         sync_scope(&lineage, &b, &a, &keys[0], scopes[0]).await;
-        assert_eq!(marked_for_rederive(&a).await, rebuild_needs_both_tables);
+        assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         let a = reopen(&lineage, &dir, a, &keys[0]).await;
-        assert_eq!(marked_for_rederive(&a).await, rebuild_needs_both_tables);
+        assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         a
     } else {
         a

@@ -38,6 +38,13 @@ impl Cost {
         let [a, b] = &self.traffic;
         let edits = usize::from(writer.is_some());
         assert!(self.bytes <= 73_000 + 9_000 * edits, "{self:?}");
+        if writer.is_none() {
+            assert_eq!(
+                self.frames.iter().sum::<usize>(),
+                23,
+                "an empty reconciliation needs no channel"
+            );
+        }
         assert!(
             self.frames.iter().sum::<usize>() <= 30 + 12 * edits,
             "{self:?}"

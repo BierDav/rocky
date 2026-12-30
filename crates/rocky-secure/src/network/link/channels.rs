@@ -1987,6 +1987,65 @@ pub(crate) mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_skips_both_frames_for_an_unused_channel() {
+        let mut channels = channels();
+        let session = channels.handle.open().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        session.close().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+        let next = channels.handle.open().await.unwrap();
+        drop(next);
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_orders_two_channels_by_first_request() {
+        let mut channels = channels();
+        let mut first = channels.handle.open().await.unwrap();
+        let mut second = channels.handle.open().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        for (session, channel, expected) in [(&mut second, 3, 1), (&mut first, 2, 0)] {
+            session
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .unwrap();
+            session
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .unwrap();
+            let frames = drain(&mut channels);
+            assert_eq!(frames.len(), 3);
+            assert!(frames.iter().all(|frame| frame.channel == channel));
+            assert!(
+                matches!(frames[0].message, Message::Channel(Packet::Open {generation}) if generation == expected)
+            );
+            assert!(frames[1..].iter().all(|frame| matches!(frame.message, Message::Channel(Packet::Data {generation,..}) if generation == expected)));
+        }
+        drop((first, second));
+        assert_eq!(ends(&drain(&mut channels)), [(false, 2, 0), (false, 3, 1)]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_detects_link_loss_before_the_first_request() {
+        let mut channels = channels();
+        let mut request = channels.handle.open().await.unwrap();
+        let unused = channels.handle.open().await.unwrap();
+        channels.handle.close();
+        assert!(
+            request
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .is_err()
+        );
+        assert!(unused.close().await.is_err());
+        drop(request);
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn only_a_publication_waits_for_the_peer_to_end_its_side_too() {
         for publication in [false, true] {
             let mut channels = channels();

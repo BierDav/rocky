@@ -422,7 +422,10 @@ async fn blocks_of_another_device_or_database_are_not_trusted() {
     }
 }
 
-const RECORDED_RULES: [(u32, &str); 1] = [(1, "unrecorded")];
+const RECORDED_RULES: [(u32, &str); 1] = [(
+    1,
+    "e133fc91cca118d2c393b9ac23cc3f9519d0cb46d1658daa4056f1756b81482d",
+)];
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn changed_checks_of_a_stored_history_need_a_new_number() {

@@ -18,7 +18,10 @@ const LIMITS: [&str; 4] = [
     include_str!("../../../../rocky-core/src/roles.rs"),
     include_str!("../../../../rocky-core/src/manifest.rs"),
 ];
-const RECORDED: [(u32, &str); 1] = [(1, "unrecorded")];
+const RECORDED: [(u32, &str); 1] = [(
+    1,
+    "c5dc62917562f56295696fa89c76a2910651f04d9ac2a3dc462d80527e7e6ba7",
+)];
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
 fn changed_verification_rules_need_a_new_number() {

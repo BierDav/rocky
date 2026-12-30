@@ -1330,7 +1330,9 @@ impl<A: RowApplication> Inner<A> {
         self.clear_applied_cache();
         let cuts = found?;
         if self.conn.is_autocommit()? {
-            self.remember_alignment(stamp, cuts.clone(), self.replay_work().wrapping_sub(work));
+            let after_undoing = self.alignment_stamp(domain)?;
+            let cost = self.replay_work().wrapping_sub(work);
+            self.remember_alignment(after_undoing, cuts.clone(), cost);
         }
         Ok(cuts)
     }

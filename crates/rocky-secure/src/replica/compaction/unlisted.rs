@@ -277,7 +277,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(at) = self.path_index(domain, seal)? else {
             return Ok(false);
         };
-        if let Some(last) = self.finalized(domain).await?.last()
+        if let Some(last) = self.newest_finalized(domain).await?
             && self
                 .path_index(domain, last.seal)?
                 .is_some_and(|last| at < last)

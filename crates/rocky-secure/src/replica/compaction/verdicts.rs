@@ -117,9 +117,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let already_finalized = self
-            .finalized(seal.statement.scope)
+            .newest_finalized(seal.statement.scope)
             .await?
-            .last()
             .is_some_and(|last| depth <= last.depth);
         let mut decided = BTreeSet::new();
         'scopes: for change in changes.iter().filter(|change| placed.contains(&change.id)) {
@@ -371,7 +370,9 @@ impl<A: RowApplication> Inner<A> {
         let operation = frame.operation_ref()?;
         let publisher = operation.header.public_key;
         let known = self.statements_at(record.seal).await?;
-        let sealed_here = self.outcomes_sealed_at(record).await?;
+        let sealed_here = self
+            .outcomes_sealed_at(operation.header.extensions.scope.domain, record)
+            .await?;
         for (transaction, verdict) in &record.verdicts {
             self.conn
                 .execute(
@@ -402,20 +403,12 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn outcomes_sealed_at(
         &self,
+        domain: Scope,
         record: &SealVerdicts,
     ) -> Result<BTreeMap<Commitment, SealVerdict>, Error> {
         let corrupt = || Error::Corrupt("sealed outcome".into());
         let mut sealed = BTreeMap::new();
-        let finalized = collect_rows(
-            self.conn
-                .query(
-                    "SELECT depth FROM secure_finalized WHERE seal=?",
-                    [record.seal.to_vec()],
-                )
-                .await?,
-        )
-        .await?;
-        let Some([SqlValue::Integer(depth)]) = finalized.first().map(Vec::as_slice) else {
+        let Some(depth) = self.finalized_depth(domain, record.seal).await? else {
             return Ok(sealed);
         };
         for transaction in record.verdicts.keys() {
@@ -749,9 +742,8 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let still_final = self.follows_decision(seal)?
             && self
-                .finalized(domain)
+                .newest_finalized(domain)
                 .await?
-                .last()
                 .is_some_and(|last| last.depth >= depth);
         let owed = if still_final {
             let signed = self

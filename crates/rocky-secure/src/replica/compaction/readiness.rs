@@ -198,7 +198,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(at) = self.path_index(domain, base)? else {
             return Ok(true);
         };
-        let finalized = match self.finalized(domain).await?.last() {
+        let finalized = match self.newest_finalized(domain).await? {
             Some(last) => self
                 .path_index(domain, last.seal)?
                 .is_some_and(|last| at <= last),
@@ -224,7 +224,7 @@ impl<A: RowApplication> Inner<A> {
         credential_time: u64,
     ) -> Result<Vec<(ResourceScope, Option<i64>)>, Error> {
         let scopes = self.readiness_scopes_at(domain, credential_time).await?;
-        let last = self.finalized(domain).await?.last().cloned();
+        let last = self.newest_finalized(domain).await?;
         let last_at = match &last {
             Some(last) => self.path_index(domain, last.seal)?,
             None => None,

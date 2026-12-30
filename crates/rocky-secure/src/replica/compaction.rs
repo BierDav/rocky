@@ -25,6 +25,7 @@ mod readiness;
 pub(super) use readiness::TableIntroductions;
 pub(super) mod rebootstrap;
 mod relief;
+mod settled;
 mod unlisted;
 mod verdicts;
 #[cfg(test)]
@@ -322,34 +323,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(None)
     }
-    async fn finalized(&self, domain: Scope) -> Result<Vec<Finalized>, Error> {
-        let records = collect_rows(
-            self.conn
-                .query(
-                    "SELECT depth,seal,compacted FROM secure_finalized WHERE domain=? ORDER BY depth",
-                    [encode(&domain)?],
-                )
-                .await?,
-        )
-        .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        crate::HistoryCost::count(|cost| cost.settled_visits += records.len());
-        records
-            .into_iter()
-            .map(|record| match record.as_slice() {
-                [
-                    SqlValue::Integer(depth),
-                    SqlValue::Blob(seal),
-                    SqlValue::Integer(compacted),
-                ] => Ok(Finalized {
-                    depth: *depth,
-                    seal: checkpoint::row_of(seal)?,
-                    compacted: *compacted != 0,
-                }),
-                _ => Err(Error::Corrupt("finalized seal".into())),
-            })
-            .collect()
-    }
     pub(in crate::replica) async fn finalized_through(
         &self,
         domain: Scope,
@@ -371,18 +344,6 @@ impl<A: RowApplication> Inner<A> {
             && self.compaction_lost(domain).await?.is_none())
     }
 
-    pub(super) async fn finalized_depth(
-        &self,
-        domain: Scope,
-        seal: Commitment,
-    ) -> Result<Option<i64>, Error> {
-        Ok(self
-            .finalized(domain)
-            .await?
-            .into_iter()
-            .find(|known| known.seal == seal)
-            .map(|known| known.depth))
-    }
     async fn finalized_row(
         &self,
         sql: &str,
@@ -399,32 +360,6 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
             _ => Err(Error::Corrupt("finalized seal".into())),
         }
-    }
-    pub(super) async fn finalized_seals(
-        &self,
-        domain: Scope,
-    ) -> Result<Vec<(i64, Commitment)>, Error> {
-        let finalized = self.finalized(domain).await?;
-        let mut seals = Vec::with_capacity(finalized.len());
-        if let Some(oldest) = finalized.first()
-            && let Some(at) = self.path_index(domain, oldest.seal)?
-        {
-            #[cfg(any(test, feature = "test-support"))]
-            crate::HistoryCost::count(|cost| cost.path_visits += at);
-            for (index, seal) in self.path_ids(domain)?[..at].iter().enumerate() {
-                let behind = i64::try_from(at - index)
-                    .map_err(|_| Error::Corrupt("seal path depth".into()))?;
-                let depth = oldest.depth - behind;
-                if depth >= 1 {
-                    seals.push((depth, *seal));
-                }
-            }
-        }
-        seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
-        #[cfg(test)]
-        self.finalized_expansions
-            .fetch_add(seals.len() as u64, Ordering::Relaxed);
-        Ok(seals)
     }
     pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
         self.read_cuts(
@@ -1104,35 +1039,6 @@ fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> O
 }
 
 impl<A: RowApplication> Inner<A> {
-    async fn seal_depth(&self, domain: Scope, seal: &SignedSeal) -> Result<i64, Error> {
-        let id = seal.id().map_err(credential)?;
-        if let Some(depth) = self.finalized_depth(domain, id).await? {
-            return Ok(depth);
-        }
-        if let Some((depth, _)) = self
-            .finalized_seals(domain)
-            .await?
-            .into_iter()
-            .find(|(_, known)| *known == id)
-        {
-            return Ok(depth);
-        }
-        match collect_rows(
-            self.conn
-                .query(
-                    "SELECT COALESCE(MAX(depth),0)+1 FROM secure_finalized WHERE domain=?",
-                    [encode(&domain)?],
-                )
-                .await?,
-        )
-        .await?
-        .first()
-        .map(Vec::as_slice)
-        {
-            Some([SqlValue::Integer(depth)]) => Ok(*depth),
-            _ => Err(Error::Corrupt("finalized depth".into())),
-        }
-    }
     async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
         for (position, hash) in &change.excluded {
             let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
@@ -1304,9 +1210,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let before_known_seals = self
-            .finalized(domain)
+            .oldest_finalized(domain)
             .await?
-            .first()
             .is_some_and(|oldest| depth < oldest.depth);
         if !before_known_seals {
             self.conn
@@ -1515,11 +1420,9 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             let path = self.path_seals(domain)?;
-            let finalized = self.finalized(domain).await?;
-            let Some(start) = offset(&path, &finalized) else {
+            let Some(next) = self.next_unsettled(domain).await? else {
                 return Ok(progress.waits("the finalized seals left the path"));
             };
-            let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
                 let proof = self
                     .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
@@ -1621,8 +1524,8 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Proof, Error> {
         let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
         unverified.retain(|(scope, _)| !held_back.contains(scope));
-        let finalized = self.finalized(domain).await?;
-        let (false, Some(last)) = (unverified.is_empty(), finalized.last()) else {
+        let newest = self.newest_finalized(domain).await?;
+        let (false, Some(last)) = (unverified.is_empty(), newest) else {
             return Ok(Proof::Unchanged);
         };
         let seal = self
@@ -1705,22 +1608,26 @@ impl<A: RowApplication> Inner<A> {
         if behind.is_empty() {
             return Ok(None);
         }
-        let seals = self.finalized_seals(domain).await?;
-        let graph = self.graph_for(domain)?;
-        let mut first: Option<(i64, SkippedCut)> = None;
+        let mut open = Vec::new();
         for (scope, id) in behind {
             let uncovered = self.uncovered_marks(id).await?;
             if uncovered.is_empty() {
                 continue;
             }
-            let base = self.base_seal(id).await?;
-            let covered = seals
-                .iter()
-                .filter(|(_, seal)| Some(*seal) == base)
-                .map(|(depth, _)| *depth)
-                .chain(self.latest_cut(id).await?.map(|cut| cut.depth))
-                .max()
-                .unwrap_or(0);
+            let based = match self.base_seal(id).await? {
+                Some(base) => self.known_seal_depth(domain, base).await?,
+                None => None,
+            };
+            let cut = self.latest_cut(id).await?.map(|cut| cut.depth);
+            open.push((scope, id, uncovered, based.max(cut).unwrap_or(0)));
+        }
+        let Some(covered_everywhere) = open.iter().map(|(.., covered)| *covered).min() else {
+            return Ok(None);
+        };
+        let seals = self.settled_seals_after(domain, covered_everywhere).await?;
+        let graph = self.graph_for(domain)?;
+        let mut first: Option<(i64, SkippedCut)> = None;
+        for (scope, id, uncovered, covered) in open {
             for (depth, seal) in seals.iter().filter(|(depth, _)| *depth > covered) {
                 if first.as_ref().is_some_and(|(first, _)| first < depth) {
                     break;
@@ -1813,9 +1720,8 @@ impl<A: RowApplication> Inner<A> {
                 .finalization_wait(domain, &seal, None, &behind, now()?)
                 .await;
         }
-        let finalized = self.finalized(domain).await?;
         let path = self.path_seals(domain)?;
-        let next = offset(&path, &finalized).map(|start| start + finalized.len());
+        let next = self.next_unsettled(domain).await?;
         Ok(match next.and_then(|next| path.get(next)) {
             Some(seal) => {
                 let previous = next
@@ -1828,7 +1734,7 @@ impl<A: RowApplication> Inner<A> {
             }
             None => {
                 let unverified = self.unverified_scopes(domain).await?;
-                match (unverified.first(), finalized.last()) {
+                match (unverified.first(), self.newest_finalized(domain).await?) {
                     (Some(_), Some(last)) => {
                         let seal = self
                             .graph_for(domain)?
@@ -2806,11 +2712,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 undisturbed &= inner.changes_while_unlocked()? == before;
                 if inner.authority != authority
                     || inner.path_index(domain, target.seal)? != at
-                    || !inner
-                        .finalized(domain)
-                        .await?
-                        .iter()
-                        .any(|known| known.seal == target.seal)
+                    || inner.finalized_depth(domain, target.seal).await?.is_none()
                 {
                     return Err(Error::Conflict);
                 }
@@ -2837,11 +2739,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     undisturbed &= inner.changes_while_unlocked()? == before;
                     if inner.authority != authority
                         || inner.path_index(domain, target.seal)? != at
-                        || !inner
-                            .finalized(domain)
-                            .await?
-                            .iter()
-                            .any(|known| known.seal == target.seal)
+                        || inner.finalized_depth(domain, target.seal).await?.is_none()
                     {
                         return Err(Error::Conflict);
                     }

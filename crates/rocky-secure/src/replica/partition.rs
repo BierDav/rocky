@@ -108,6 +108,16 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
         }
     }
+    pub(crate) fn partition_templates(&self) -> impl Iterator<Item = ResourceScope> + '_ {
+        self.workspace.typed.iter().flat_map(|typed| {
+            typed
+                .declarations
+                .iter()
+                .filter(|table| typed.partitioned(table))
+                .map(|table| table.scope)
+        })
+    }
+
     pub(super) fn partitioned(&self, scope: ResourceScope) -> bool {
         self.workspace.typed.as_ref().is_some_and(|typed| {
             typed.rows.table(&scope.table).is_some_and(|table| {

@@ -618,6 +618,8 @@ impl NativeSession {
                 scopes.push(grant.scope);
             }
         }
+        let templates: BTreeSet<_> = inner.partition_templates().collect();
+        scopes.retain(|scope| !templates.contains(scope));
         scopes.sort();
         scopes.dedup();
         Ok(scopes)

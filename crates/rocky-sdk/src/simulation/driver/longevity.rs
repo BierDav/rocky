@@ -13,10 +13,20 @@ const RETURNING: usize = 7;
 const LATE: usize = 8;
 const YEAR: usize = 365_000;
 const BATCH: usize = 128;
+const ROUTINE: Pace = Pace {
+    batch: BATCH,
+    seals_each_batch: false,
+};
 const FIRST_SIZE_REPORT: usize = 128;
 const SMOKE: usize = 10;
 const ADMINS: [usize; 3] = [0, 1, 2];
 const ISLANDS: [(usize, usize); 2] = [(1, 4), (2, 5)];
+
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    batch: usize,
+    seals_each_batch: bool,
+}
 
 impl Simulation {
     async fn enroll(&mut self, device: usize) -> Result<(), Failure> {
@@ -686,7 +696,7 @@ impl Simulation {
         &mut self,
         seed: u64,
         transactions: usize,
-        batch_size: usize,
+        pace: Pace,
         next: usize,
     ) -> Result<(), Failure> {
         let mut draws = Draws::new(seed);
@@ -727,7 +737,7 @@ impl Simulation {
                 } else {
                     (transactions / 2).min(YEAR / 2)
                 };
-                let batch = (self.authored.len() + batch_size).min(stop);
+                let batch = (self.authored.len() + pace.batch).min(stop);
                 let offline = draws.chance(200).then(|| 4 + draws.below(3) as usize);
                 if let Some(device) = offline {
                     self.members[device].close().await?;
@@ -737,6 +747,10 @@ impl Simulation {
                 self.exchange_with_owner().await?;
                 self.trace_bases("after exchange").await?;
                 self.sync(0).await?;
+                if pace.seals_each_batch {
+                    self.database(0)?.seal().await?;
+                    self.exchange_with_owner().await?;
+                }
                 self.trace_bases("after own sync").await?;
                 if let Some(device) = offline {
                     self.reopen(device).await?;
@@ -762,19 +776,14 @@ impl Simulation {
     }
 }
 
-async fn run(
-    seed: u64,
-    transactions: usize,
-    batch_size: usize,
-    next: usize,
-) -> Result<(), Failure> {
+async fn run(seed: u64, transactions: usize, pace: Pace, next: usize) -> Result<(), Failure> {
     assert!(transactions == SMOKE || (32..=5 * YEAR).contains(&transactions));
-    assert!(batch_size > 0);
-    println!("fleet seed={seed} transactions={transactions} batch={batch_size}");
+    assert!(pace.batch > 0);
+    println!("fleet seed={seed} transactions={transactions} {pace:?}");
     let _seeded = simulation::seed(seed);
     let root = tempfile::tempdir()?;
     let mut fleet = Simulation::new(root.path(), seed, Fixture::Relational, LATE + 1);
-    let result = fleet.exercise(seed, transactions, batch_size, next).await;
+    let result = fleet.exercise(seed, transactions, pace, next).await;
     fleet.stop().await;
     result
 }
@@ -782,7 +791,7 @@ async fn run(
 #[tokio::test(start_paused = true)]
 async fn eight_devices_recover_and_agree_after_rival_seals() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
-        .run_until(run(SEED, SMOKE, BATCH, LATE))
+        .run_until(run(SEED, SMOKE, ROUTINE, LATE))
         .await
 }
 
@@ -819,7 +828,7 @@ async fn long_islands() -> Result<(), Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "nightly, ROCKY_SIM_SEED, ROCKY_LONG_TRANSACTIONS and ROCKY_LONG_BATCH select the replay"]
+#[ignore = "nightly, ROCKY_SIM_SEED, ROCKY_LONG_TRANSACTIONS, ROCKY_LONG_BATCH and ROCKY_LONG_SEALS select the replay"]
 async fn long_run() -> Result<(), Failure> {
     let seed = std::env::var("ROCKY_SIM_SEED")
         .ok()
@@ -831,13 +840,16 @@ async fn long_run() -> Result<(), Failure> {
         .map(|count| count.parse())
         .transpose()?
         .unwrap_or(5 * YEAR);
-    let batch_size = std::env::var("ROCKY_LONG_BATCH")
-        .ok()
-        .map(|size| size.parse())
-        .transpose()?
-        .unwrap_or(BATCH);
+    let pace = Pace {
+        batch: std::env::var("ROCKY_LONG_BATCH")
+            .ok()
+            .map(|size| size.parse())
+            .transpose()?
+            .unwrap_or(BATCH),
+        seals_each_batch: std::env::var_os("ROCKY_LONG_SEALS").is_some(),
+    };
     tokio::task::LocalSet::new()
-        .run_until(run(seed, count, batch_size, LATE))
+        .run_until(run(seed, count, pace, LATE))
         .await
 }
 
@@ -928,7 +940,7 @@ async fn rival_pairs() -> Result<(), Failure> {
 #[ignore = "diagnose an unsealed write by the incoming admin"]
 async fn earlier_author_promoted() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
-        .run_until(run(SEED, 32, BATCH, 3))
+        .run_until(run(SEED, 32, ROUTINE, 3))
         .await
 }
 

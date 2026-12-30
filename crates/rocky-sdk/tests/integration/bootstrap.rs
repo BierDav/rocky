@@ -393,17 +393,15 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
     assert_eq!(ready["data"]["bootstrap_pending"], false);
     gate.allowed.send_replace(false);
     let previous = *attempts.borrow_and_update();
-    let sync = member.sync();
-    let observe = async {
-        attempts.wait_for(|count| *count > previous).await?;
-        let status = snap::ok(member.database.status()).await;
-        assert_eq!(status["network"]["reconciling"], true);
-        gate.allowed.send_replace(true);
-        Ok::<_, Failure>(())
-    };
-    let (synced, observed) = tokio::join!(sync, observe);
-    synced.expect("ordinary sync");
-    observed?;
+    let mut sync = Box::pin(member.sync());
+    tokio::select! {
+        result = &mut sync => panic!("ordinary sync finished before the status gate: {result:?}"),
+        changed = attempts.wait_for(|count| *count > previous) => { changed?; }
+    }
+    let status = snap::ok(member.database.status()).await;
+    assert_eq!(status["network"]["reconciling"], true);
+    gate.allowed.send_replace(true);
+    sync.await.expect("ordinary sync");
     member.close().await;
     gate.close().await;
 

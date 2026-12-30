@@ -508,7 +508,7 @@ impl<A: RowApplication> Inner<A> {
             .as_ref()
             .map(|author| author.key.public_key());
         let graph = self.graph_for(domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let seal_id = seal.id().map_err(credential)?;
         for (scope, id) in self.domain_scopes_at(domain, time).await? {
             if !self.replayed_scope(scope) {
@@ -874,7 +874,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<Commitment>, Error> {
         let corrupt = || Error::Corrupt("left out transaction".into());
         let graph = self.graph_for(change.scope.domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut left_out = Vec::new();
         for hash in change.excluded.values() {
             for row in collect_rows(

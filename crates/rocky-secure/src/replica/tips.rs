@@ -321,7 +321,14 @@ pub(super) struct FollowedPath {
     pub(super) seals: Arc<[SignedSeal]>,
     pub(super) ids: Arc<[Commitment]>,
     pub(super) indices: Arc<HashMap<Commitment, usize>>,
-    pub(super) continuations: Arc<HashMap<TipId, (usize, usize)>>,
+    pub(super) places: Arc<HashMap<TipId, PathPlace>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PathPlace {
+    pub(super) index: usize,
+    pub(super) continued_from: usize,
+    pub(super) winning_from: usize,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -722,15 +729,15 @@ impl<A: RowApplication> Inner<A> {
         let domain = seal.statement.scope;
         let graph = self.graph_for(domain)?;
         let path = self.followed_path(domain)?;
-        if let Some(&(from, source_start)) = path.continuations.get(&source)
-            && let Some(&(to, target_start)) = path.continuations.get(&seal.statement.tip)
-            && source_start == target_start
-            && path.ids.get(to) == Some(&seal.id().map_err(credential)?)
+        if let Some(from) = path.places.get(&source)
+            && let Some(to) = path.places.get(&seal.statement.tip)
+            && from.continued_from == to.continued_from
+            && path.ids.get(to.index) == Some(&seal.id().map_err(credential)?)
             && graph.schema(source).is_ok()
         {
             #[cfg(test)]
             VISITED_TIPS.with(|tips| tips.set(tips.get() + 1));
-            if from > to {
+            if from.index > to.index {
                 return Ok(false);
             }
             return TargetFramePath {
@@ -741,6 +748,16 @@ impl<A: RowApplication> Inner<A> {
             .admits(author, sequence);
         }
         Self::covers_exact(graph, source, author, sequence, seal)
+    }
+    pub(super) fn sealed_paths(&self, seal: &SignedSeal) -> Result<SealPaths, Error> {
+        let mut paths = SealPaths::sealed(seal);
+        let followed = self.followed_path(seal.statement.scope)?;
+        if let Some(place) = followed.places.get(&seal.statement.tip)
+            && followed.ids.get(place.index) == Some(&seal.id().map_err(credential)?)
+        {
+            paths.places = followed.places;
+        }
+        Ok(paths)
     }
     pub(super) fn covers_exact(
         graph: &TipGraph,
@@ -2471,6 +2488,7 @@ pub(super) struct SealPaths {
     settled: HashMap<TipId, Option<Vec<SealFrontier>>>,
     cursor: TipId,
     seal: Option<SignedSeal>,
+    places: Arc<HashMap<TipId, PathPlace>>,
     positions: HashMap<TipId, usize>,
     bounds: Vec<SealFrontier>,
     end: Option<PathEnd>,
@@ -2485,6 +2503,7 @@ impl SealPaths {
             settled: HashMap::new(),
             cursor: target,
             seal: None,
+            places: Arc::default(),
             positions: HashMap::new(),
             bounds: Vec::new(),
             end: None,
@@ -2541,6 +2560,15 @@ impl SealPaths {
             self.positions.insert(self.cursor, self.bounds.len());
         }
         let anchor = graph.late_anchor(source).map_err(credential)?;
+        if let Some(end) = self.placed_end(graph, source) {
+            #[cfg(test)]
+            self.check_placed_end::<A>(graph, source, end)?;
+            return Ok(TargetFramePath {
+                bounds: self.bounds.get(..1).unwrap_or_default(),
+                end,
+                settled: None,
+            });
+        }
         loop {
             let len = self
                 .positions
@@ -2577,6 +2605,43 @@ impl SealPaths {
                 std::collections::hash_map::Entry::Occupied(_) => self.end = Some(PathEnd::Cyclic),
             }
         }
+    }
+
+    fn placed_end(&self, graph: &TipGraph, source: TipId) -> Option<PathEnd> {
+        let source_place = self.places.get(&source)?;
+        let target = self.places.get(&self.target)?;
+        if (target.winning_from..=target.index).contains(&source_place.index) {
+            return Some(PathEnd::Visible);
+        }
+        (source_place.index > target.index && graph.schema(source).is_ok())
+            .then_some(PathEnd::Hidden)
+    }
+
+    #[cfg(test)]
+    fn check_placed_end<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        end: PathEnd,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), VISITED_TIPS.get());
+        let walked = Inner::<A>::walk_frame_path(
+            graph,
+            source,
+            self.target,
+            self.seal.as_ref(),
+            self.canonical,
+        )?;
+        HistoryCost::count(|counted| *counted = cost);
+        VISITED_TIPS.set(visited);
+        let same_bounds =
+            end == PathEnd::Hidden || self.bounds.get(..1) == Some(walked.walk.bounds.as_slice());
+        if walked.walk.end != end || walked.settled.is_some() || !same_bounds {
+            return Err(Error::Corrupt(
+                "a remembered place differs from the walked path".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn settle<A: RowApplication>(&mut self, graph: &TipGraph, source: TipId) -> Result<(), Error> {

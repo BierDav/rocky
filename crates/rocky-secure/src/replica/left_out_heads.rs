@@ -50,7 +50,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<HashSet<Hash>, Error> {
         let corrupt = || Error::Corrupt("left out head".into());
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut naming = HashSet::new();
         for row in collect_rows(self.conn.query(HEADS_AFTER_A_CUT, [id, bound]).await?).await? {
             let [

@@ -70,7 +70,7 @@ impl<A: RowApplication> Inner<A> {
         let blob = encode(&scope)?;
         let runs = collect_rows(self.conn.query("SELECT tip,domain_author,min(start+delta),max(end+delta) FROM secure_log_ranges WHERE scope=? AND applied=1 GROUP BY tip,domain_author", [blob.clone()]).await?).await?;
         let mut excluded = BTreeMap::new();
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         for run in runs {
             let [
                 SqlValue::Blob(tip),

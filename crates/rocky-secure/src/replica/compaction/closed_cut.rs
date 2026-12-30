@@ -58,7 +58,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<Vec<u8>>, Error> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut held = BTreeSet::new();
         let mut moved = self.left_out_by_statement(seal, depth, changes).await?;
         for change in changes.iter().filter(|change| change.replayed) {
@@ -185,7 +185,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<HashMap<Hash, SuffixFrame>, Error> {
         let corrupt = || Error::Corrupt("left out position".into());
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let scope = self.scope_of_id(id).await?;
         let mut left_out = HashMap::new();
@@ -255,7 +255,7 @@ impl<A: RowApplication> Inner<A> {
         (heads, naming): (HashMap<Hash, SuffixFrame>, &HashSet<Hash>),
     ) -> Result<Suffix, Error> {
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let mut suffix = Suffix {
             order: Vec::new(),

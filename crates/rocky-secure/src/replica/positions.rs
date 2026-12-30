@@ -852,7 +852,7 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("pending log range".into());
         let graph = self.graph_for(scope.domain)?;
         let blob = encode(&scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
             let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
             let (first, end) = interval(*start, *end)?;

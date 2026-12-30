@@ -262,8 +262,9 @@ impl<A: RowApplication> Inner<A> {
             .iter()
             .map(|seal| seal.id().map_err(credential))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut continuations = HashMap::new();
-        let mut start = 0;
+        let mut places = HashMap::new();
+        let mut continued_from = 0;
+        let mut winning_from = 0;
         let open = seals
             .last()
             .is_none_or(|last| last.statement.tip != tip)
@@ -275,19 +276,31 @@ impl<A: RowApplication> Inner<A> {
             .enumerate()
         {
             if index > 0 {
-                let prior = &seals[index - 1].statement;
+                let prior = &seals[index - 1];
                 if current != TipId(ids[index - 1])
-                    || !matches!(prior.action,rocky_credentials::SealAction::Continue { schema }
-                        if graph.schema_any(prior.tip).ok() == Some(schema))
+                    || !matches!(prior.statement.action,rocky_credentials::SealAction::Continue { schema }
+                        if graph.schema_any(prior.statement.tip).ok() == Some(schema))
                 {
-                    start = index;
+                    continued_from = index;
+                }
+                if continued_from == index
+                    || graph.seal(prior.statement.tip).map_err(credential)? != Some(prior)
+                {
+                    winning_from = index;
                 }
             }
-            continuations.insert(current, (index, start));
+            places.insert(
+                current,
+                super::tips::PathPlace {
+                    index,
+                    continued_from,
+                    winning_from,
+                },
+            );
         }
         let path = super::tips::FollowedPath {
             seals: seals.into(),
-            continuations: Arc::new(continuations),
+            places: Arc::new(places),
             indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
             ids: ids.into(),
         };
@@ -841,7 +854,7 @@ impl<A: RowApplication> Inner<A> {
         indexed: bool,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut changes = Vec::new();
         for (scope, id) in scopes {
             let bound = self.last_bound(*id).await?;

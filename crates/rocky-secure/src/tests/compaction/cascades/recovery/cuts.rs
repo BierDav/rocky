@@ -449,6 +449,7 @@ async fn a_sealed_write_waiting_while_an_older_base_installs_keeps_its_place() {
 #[derive(Clone, Copy, PartialEq)]
 enum RestoresFrom {
     AnOlderBase,
+    OneOlderBaseBeforeARestart,
     TheFirstWrite,
 }
 
@@ -476,6 +477,16 @@ async fn a_pruned_transaction_returns_to_its_era_after_older_bases_install() {
 #[tokio::test]
 async fn a_pruned_transaction_returns_to_its_era_after_a_replay_from_the_first_write() {
     pruned_write_returns(RestoresFrom::TheFirstWrite, Writes::TwoTables).await;
+}
+
+#[tokio::test]
+async fn a_returned_write_keeps_its_era_when_its_rebuild_waits_across_a_restart() {
+    pruned_write_returns(RestoresFrom::OneOlderBaseBeforeARestart, Writes::OneTable).await;
+}
+
+#[tokio::test]
+async fn a_returned_transaction_keeps_its_era_when_half_of_it_waits_across_a_restart() {
+    pruned_write_returns(RestoresFrom::OneOlderBaseBeforeARestart, Writes::TwoTables).await;
 }
 
 async fn label(replica: &Replica, key: &str) {
@@ -506,7 +517,10 @@ async fn retitle_and_label(replica: &Replica, title: &str) -> crate::SecureCommi
 }
 
 async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
-    let lineage = Lineage::pinned(217);
+    let mut lineage = Lineage::pinned(217);
+    let rebuild_needs_both_tables =
+        from == RestoresFrom::OneOlderBaseBeforeARestart && writes == Writes::OneTable;
+    lineage.linked = rebuild_needs_both_tables;
     let dir = Scratch::new().await;
     let keys = [218, 219, 220].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &keys[0]).await;
@@ -579,8 +593,27 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
     let (winner, statements) = rival(&lineage, &lost);
     a.receive_tip_statements(&statements).await.unwrap();
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    let a = if from == RestoresFrom::OneOlderBaseBeforeARestart {
+        let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
+        for scope in scopes {
+            assert!(
+                needs
+                    .iter()
+                    .any(|need| need.scope == scope && !need.listed.is_empty()),
+                "{needs:?}"
+            );
+        }
+        import_checkpoint(&lineage, &b, &a, &keys[0], scopes[0]).await;
+        sync_scope(&lineage, &b, &a, &keys[0], scopes[0]).await;
+        assert_eq!(marked_for_rederive(&a).await, rebuild_needs_both_tables);
+        let a = reopen(&lineage, &dir, a, &keys[0]).await;
+        assert_eq!(marked_for_rederive(&a).await, rebuild_needs_both_tables);
+        a
+    } else {
+        a
+    };
     for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
-        if from == RestoresFrom::AnOlderBase && !need.listed.is_empty() {
+        if from != RestoresFrom::TheFirstWrite && !need.listed.is_empty() {
             import_checkpoint(&lineage, &b, &a, &keys[0], need.scope).await;
         }
     }

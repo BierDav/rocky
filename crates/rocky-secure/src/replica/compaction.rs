@@ -3111,6 +3111,7 @@ impl super::tips::FollowedPath {
             .map(|seal| seal.id().map_err(credential))
             .collect::<Result<Vec<_>, _>>()?;
         let mut places = HashMap::new();
+        let mut opened = Vec::new();
         let mut continued_from = 0;
         let mut winning_from = 0;
         let open = seals
@@ -3125,7 +3126,11 @@ impl super::tips::FollowedPath {
         {
             if index > 0 {
                 let prior = &seals[index - 1];
-                if current != TipId(ids[index - 1])
+                let opening = current != TipId(ids[index - 1]);
+                if opening {
+                    opened.push((index, current));
+                }
+                if opening
                     || !matches!(prior.statement.action,rocky_credentials::SealAction::Continue { schema }
                         if graph.schema_any(prior.statement.tip).ok() == Some(schema))
                 {
@@ -3149,6 +3154,7 @@ impl super::tips::FollowedPath {
         Ok(Self {
             seals: seals.into(),
             places: Arc::new(places),
+            opened: opened.into(),
             indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
             ids: ids.into(),
         })

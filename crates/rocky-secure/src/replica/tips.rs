@@ -333,6 +333,7 @@ pub(super) struct FollowedPath {
     pub(super) ids: Arc<[Commitment]>,
     pub(super) indices: Arc<HashMap<Commitment, usize>>,
     pub(super) places: Arc<HashMap<TipId, PathPlace>>,
+    pub(super) opened: Arc<[(usize, TipId)]>,
 }
 
 #[derive(Clone, Copy)]
@@ -661,7 +662,7 @@ impl<A: RowApplication> Inner<A> {
         context: &mut Option<&mut refresh::RefreshGraphContext<'_>>,
     ) -> Result<bool, Error> {
         match context.as_mut() {
-            Some(context) => context.visible::<A>(scope, source, author, sequence),
+            Some(context) => context.visible(Some(self), scope, source, author, sequence),
             None => self.visible_frame(graph, source, author, sequence, self.workspace.tip),
         }
     }
@@ -675,10 +676,10 @@ impl<A: RowApplication> Inner<A> {
         context: &mut Option<&mut refresh::RefreshGraphContext<'_>>,
     ) -> Result<bool, Error> {
         match context.as_mut() {
-            Some(context) => context.settled::<A>(scope, source, author, sequence),
-            None => {
-                Ok(Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence))
-            }
+            Some(context) => context.settled(Some(self), scope, source, author, sequence),
+            None => Ok(self
+                .path_to(graph, source, self.workspace.tip)?
+                .settles(author, sequence)),
         }
     }
     fn abandoned_bounds(
@@ -730,7 +731,30 @@ impl<A: RowApplication> Inner<A> {
         sequence: u64,
         target: TipId,
     ) -> Result<bool, Error> {
-        Self::frame_path(graph, source, target)?.admits(author, sequence)
+        self.path_to(graph, source, target)?
+            .admits(author, sequence)
+    }
+    pub(super) fn path_to(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<FramePath, Error> {
+        let followed = target == self.workspace.tip
+            && self
+                .graphs
+                .get(&graph.scope)
+                .is_some_and(|own| std::ptr::eq(own.as_ref(), graph));
+        if followed
+            && let Some(path) = self
+                .followed_path(graph.scope)?
+                .frame_path::<A>(graph, source, target)?
+        {
+            #[cfg(test)]
+            path.compare_with_walk::<A>(graph, source, target)?;
+            return Ok(path);
+        }
+        Self::frame_path(graph, source, target)
     }
     pub(super) fn frame_path(
         graph: &TipGraph,
@@ -2759,6 +2783,7 @@ impl SealPaths {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct FramePath {
     walk: Walk,
     settled: Option<Vec<SealFrontier>>,
@@ -2789,7 +2814,78 @@ fn reach_of(bounds: &[SealFrontier], author: WriterId) -> Option<u64> {
         Some(reach.min(frontier[at].sequence))
     })
 }
+impl FollowedPath {
+    fn frame_path<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<Option<FramePath>, Error> {
+        let Some(end) = self.places.get(&target) else {
+            return Ok(None);
+        };
+        if self.places.len() != end.index + 1 {
+            return Ok(None);
+        }
+        let closing = Inner::<A>::closing_seal(graph, target)?;
+        let bounds_back_to = |index: usize| {
+            let mut bounds = Inner::<A>::bound_of(graph, closing)?;
+            for (_, tip) in self.opened.iter().rev().take_while(|(at, _)| *at > index) {
+                Inner::<A>::frame_parent(graph, *tip, &mut bounds, false)?;
+            }
+            Ok::<_, Error>(bounds)
+        };
+        let place = |tip: TipId| self.places.get(&tip).map(|place| place.index);
+        let anchor = graph.late_anchor(source).map_err(credential)?;
+        if let Some(reached) = place(source).max(place(anchor)) {
+            return Ok(Some(FramePath {
+                walk: Walk {
+                    bounds: bounds_back_to(reached)?,
+                    end: PathEnd::Visible,
+                },
+                settled: None,
+            }));
+        }
+        let anchor = graph
+            .late_anchor_before_removals(source)
+            .map_err(credential)?;
+        let settled = match place(anchor).filter(|_| anchor != source) {
+            Some(reached) => Some(Inner::<A>::covered_by_a_seal(
+                graph,
+                (anchor, target),
+                &bounds_back_to(reached)?,
+                closing.is_some(),
+            )?),
+            None => None,
+        };
+        Ok(Some(FramePath {
+            walk: Walk {
+                bounds: bounds_back_to(0)?,
+                end: PathEnd::Hidden,
+            },
+            settled,
+        }))
+    }
+}
 impl FramePath {
+    #[cfg(test)]
+    fn compare_with_walk<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), VISITED_TIPS.get());
+        let walked = Inner::<A>::frame_path(graph, source, target)?;
+        HistoryCost::count(|counted| *counted = cost);
+        VISITED_TIPS.set(visited);
+        match *self == walked {
+            true => Ok(()),
+            false => Err(Error::Corrupt(
+                "a remembered path differs from the walked one".into(),
+            )),
+        }
+    }
     fn view(&self) -> TargetFramePath<'_> {
         TargetFramePath {
             bounds: &self.walk.bounds,

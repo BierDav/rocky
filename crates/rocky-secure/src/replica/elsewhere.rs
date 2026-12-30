@@ -166,7 +166,7 @@ impl<A: RowApplication> Inner<A> {
         if end < first {
             return Err(corrupt());
         }
-        let path = Self::frame_path(
+        let path = self.path_to(
             self.graph_for(domain)?,
             TipId(checkpoint::row_of(tip)?),
             self.workspace.tip,

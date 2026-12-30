@@ -101,6 +101,14 @@ fn check_places(graph: &TipGraph, tips: &[TipId]) {
     let mut placed = [0; 2];
     for &tip in tips {
         let followed = FollowedPath::of(graph, tip).unwrap();
+        for &source in tips {
+            let walked = Inner::<Employees>::frame_path(graph, source, tip).unwrap();
+            let remembered = followed
+                .frame_path::<Employees>(graph, source, tip)
+                .unwrap()
+                .unwrap();
+            assert!(walked == remembered);
+        }
         for seal in followed.seals.iter() {
             for &source in tips {
                 let single = Inner::<Employees>::sealed_frame_path(graph, source, seal).unwrap();

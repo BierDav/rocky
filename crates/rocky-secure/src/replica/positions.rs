@@ -673,7 +673,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let (start, end) = interval(*start, *end)?;
             let (start, end) = (start.max(range.start), end.min(range.end));
-            let path = Self::frame_path(
+            let path = self.path_to(
                 graph,
                 TipId(checkpoint::row_of(tip)?),
                 self.workspace.tip,

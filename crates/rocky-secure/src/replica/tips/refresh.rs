@@ -122,24 +122,29 @@ impl<'a> RefreshGraphContext<'a> {
     }
     pub(super) fn visible<A: RowApplication>(
         &mut self,
+        inner: Option<&Inner<A>>,
         scope: Scope,
         source: TipId,
         author: WriterId,
         sequence: u64,
     ) -> Result<bool, Error> {
-        self.on_path::<A, _>(scope, source, |path| path.admits(author, sequence))
+        self.on_path(inner, scope, source, |path| path.admits(author, sequence))
     }
     pub(super) fn settled<A: RowApplication>(
         &mut self,
+        inner: Option<&Inner<A>>,
         scope: Scope,
         source: TipId,
         author: WriterId,
         sequence: u64,
     ) -> Result<bool, Error> {
-        self.on_path::<A, _>(scope, source, |path| Ok(path.settles(author, sequence)))
+        self.on_path(inner, scope, source, |path| {
+            Ok(path.settles(author, sequence))
+        })
     }
     fn on_path<A: RowApplication, R>(
         &mut self,
+        inner: Option<&Inner<A>>,
         scope: Scope,
         source: TipId,
         read: impl FnOnce(&FramePath) -> Result<R, Error>,
@@ -156,7 +161,11 @@ impl<'a> RefreshGraphContext<'a> {
         {
             self.misses += 1;
         }
-        let path = Inner::<A>::frame_path(self.graph(scope)?, source, self.target)?;
+        let graph = self.graph(scope)?;
+        let path = match inner {
+            Some(inner) => inner.path_to(graph, source, self.target)?,
+            None => Inner::<A>::frame_path(graph, source, self.target)?,
+        };
         let result = read(&path);
         let bytes = std::mem::size_of::<((Scope, TipId, TipId), FramePath)>()
             + 48
@@ -293,6 +302,7 @@ mod tests {
         assert!(
             !context
                 .visible::<crate::tests::employees_app::Employees>(
+                    None,
                     scope,
                     tip,
                     WriterId::from_bytes([1; 32]),
@@ -301,7 +311,7 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            matches!(context.visible::<crate::tests::employees_app::Employees>(scope, tip, WriterId::from_bytes([1; 32]), 5), Err(Error::Rejected(message)) if message == "cyclic tip graph")
+            matches!(context.visible::<crate::tests::employees_app::Employees>(None, scope, tip, WriterId::from_bytes([1; 32]), 5), Err(Error::Rejected(message)) if message == "cyclic tip graph")
         );
         assert_eq!(context.hits, 2);
         assert_eq!(context.misses, 0);

@@ -20,7 +20,7 @@ impl<A: RowApplication> Inner<A> {
         let operation = frame.operation_ref()?;
         let extension = &operation.header.extensions;
         let graph = self.graph_for(extension.scope.domain)?;
-        let path = Self::frame_path(graph, extension.tip, self.workspace.tip)?;
+        let path = self.path_to(graph, extension.tip, self.workspace.tip)?;
         for head in heads {
             if path.admits(head.author, head.sequence)? {
                 continue;

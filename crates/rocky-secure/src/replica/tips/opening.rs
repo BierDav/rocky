@@ -9,6 +9,7 @@ pub(in crate::replica) struct OpeningTips {
     checked_ids: bool,
     verified: BTreeMap<Scope, VerifiedGraph>,
     proven: Option<ProvenHistory>,
+    restored: Vec<Commitment>,
     read_at: Option<ReadPoint>,
 }
 
@@ -259,14 +260,16 @@ impl OpeningTips {
     ) -> Result<ProvenHistory, Error> {
         let listed = Listed::read(conn)?;
         let mut proven = ProvenHistory::read(conn, prover)?.covered_by(&listed.public());
+        self.restored.clear();
         if proven.is_empty() {
-            self.scan(conn, limit)?;
+            self.scan(conn, limit, &proven)?;
+            proven.forget_statements();
             return Ok(proven);
         }
         for (position, (id, _)) in listed.0.iter().enumerate() {
             match proven.take_spared(*id) {
                 Some(statement) => self.keep_proven(position, *id, statement),
-                None => self.read_stored(conn, position, *id, limit)?,
+                None => self.read_stored(conn, position, *id, limit, &proven)?,
             }
         }
         if listed.0.len() < self.statements.len() {
@@ -297,6 +300,7 @@ impl OpeningTips {
         position: usize,
         id: Commitment,
         limit: usize,
+        proven: &ProvenHistory,
     ) -> Result<(), Error> {
         let sql = conn.sql(
             "SELECT digest,
@@ -315,7 +319,7 @@ impl OpeningTips {
             )?
             .pop()
             .ok_or_else(|| Error::Corrupt("missing tip statement".into()))?;
-        self.read_row(position, &row, limit)
+        self.read_row(position, &row, limit, proven)
     }
 
     fn public(&self) -> impl Iterator<Item = &StoredTip> {
@@ -336,10 +340,25 @@ impl OpeningTips {
             .filter(|record| record.digest.is_some_and(|id| !proven.contains(id)))
             .map(|record| &record.statement)
             .collect();
+        let restored = self
+            .public()
+            .filter(|record| {
+                record
+                    .digest
+                    .is_some_and(|id| self.restored.binary_search(&id).is_ok())
+            })
+            .map(|record| &record.statement)
+            .collect();
+        inner.write_genuine_statements(restored).await?;
         inner.record_opened_history(proven, unproven).await
     }
 
-    fn scan(&mut self, conn: &ScopedConnection, limit: usize) -> Result<(), Error> {
+    fn scan(
+        &mut self,
+        conn: &ScopedConnection,
+        limit: usize,
+        proven: &ProvenHistory,
+    ) -> Result<(), Error> {
         let sql = conn.sql(
             "SELECT CASE WHEN typeof(digest)='blob' AND length(digest)=32 THEN digest END,
                     CASE WHEN typeof(statement)!='blob' THEN 0 WHEN length(statement)<=? THEN statement END,
@@ -354,7 +373,7 @@ impl OpeningTips {
         let scanned =
             conn.connection()
                 .scan(&sql, vec![sqlite::Value::Integer(limit as i64)], |row| {
-                    if let Err(error) = history.read_row(position, row, limit) {
+                    if let Err(error) = history.read_row(position, row, limit, proven) {
                         failure = Some(error);
                         return Err(sqlite::Error::Type("tip statement".into()));
                     }
@@ -383,37 +402,35 @@ impl OpeningTips {
         position: usize,
         row: &[sqlite::Value],
         limit: usize,
+        proven: &ProvenHistory,
     ) -> Result<(), Error> {
-        let (digest, bytes, staged) = match row {
-            [
-                digest,
-                sqlite::Value::Blob(bytes),
-                sqlite::Value::Integer(staged),
-            ] => (digest, bytes, *staged != 0),
-            [_, sqlite::Value::Null, _] => return Err(denied("secure frame quota")),
-            _ => return Err(Error::Corrupt("tip statement".into())),
+        let [digest, stored, sqlite::Value::Integer(staged)] = row else {
+            return Err(Error::Corrupt("tip statement".into()));
         };
+        let staged = *staged != 0;
         let digest = match digest {
             sqlite::Value::Blob(id) => Commitment::try_from(id.as_slice()).ok(),
             _ => None,
         };
-        #[cfg(any(test, feature = "test-support"))]
-        let payload = bytes.len() + digest.map_or(0, |id| id.len());
-        #[cfg(any(test, feature = "test-support"))]
-        HistoryCost::count(|c| {
-            c.raw_read += payload;
-            c.peak_raw = c.peak_raw.max(payload + bytes.len());
-        });
-        if let Some(saved) = self.statements.get_mut(position)
-            && digest.is_some()
-            && saved.digest == digest
-        {
-            let canonical = encode(&saved.statement)?;
+        if let sqlite::Value::Blob(bytes) = stored {
             #[cfg(any(test, feature = "test-support"))]
-            HistoryCost::count(|c| c.peak_raw = c.peak_raw.max(payload + canonical.len()));
-            if canonical == *bytes {
-                saved.staged = staged;
-                return Ok(());
+            let payload = bytes.len() + digest.map_or(0, |id| id.len());
+            #[cfg(any(test, feature = "test-support"))]
+            HistoryCost::count(|c| {
+                c.raw_read += payload;
+                c.peak_raw = c.peak_raw.max(payload + bytes.len());
+            });
+            if let Some(saved) = self.statements.get_mut(position)
+                && digest.is_some()
+                && saved.digest == digest
+            {
+                let canonical = encode(&saved.statement)?;
+                #[cfg(any(test, feature = "test-support"))]
+                HistoryCost::count(|c| c.peak_raw = c.peak_raw.max(payload + canonical.len()));
+                if canonical == *bytes {
+                    saved.staged = staged;
+                    return Ok(());
+                }
             }
         }
         self.truncate(position);
@@ -421,10 +438,27 @@ impl OpeningTips {
         STORED_DECODES.update(|n| n + 1);
         #[cfg(any(test, feature = "test-support"))]
         HistoryCost::count(|c| c.stored_decodes += 1);
+        let decoded = match stored {
+            sqlite::Value::Blob(bytes) => decode_bounded(bytes, limit),
+            sqlite::Value::Null => Err(denied("secure frame quota")),
+            _ => Err(Error::Corrupt("tip statement".into())),
+        };
+        let intact =
+            digest.is_none_or(|id| decoded.as_ref().is_ok_and(|held| is_genuine(id, held)));
+        let copy = digest
+            .filter(|_| !intact && !staged)
+            .and_then(|id| Some((id, proven.genuine_copy(id)?)));
+        let statement = match copy {
+            Some((id, copy)) => {
+                self.restored.push(id);
+                copy
+            }
+            None => decoded?,
+        };
         self.statements.push(StoredTip {
             digest,
             staged,
-            statement: decode_bounded(bytes, limit)?,
+            statement,
         });
         Ok(())
     }

@@ -55,17 +55,28 @@ pub(crate) fn ids_digest(ids: &[Commitment]) -> Result<Commitment, Error> {
     Ok(rocky_core::commitment("rocky.tip-graph.v1", &encode(&ids)?))
 }
 
-pub(crate) struct StatementPage(Vec<Vec<SqlValue>>);
+fn is_genuine(id: Commitment, statement: &TipStatement) -> bool {
+    statement.record().id().is_ok_and(|own| own == id)
+}
+
+fn genuine(id: Commitment, bytes: &[u8]) -> Option<TipStatement> {
+    decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)
+        .ok()
+        .filter(|statement| is_genuine(id, statement))
+}
+
+pub(crate) struct StatementPage(Vec<(Commitment, SqlValue)>);
 
 impl StatementPage {
-    pub(crate) fn decode(self) -> Result<Vec<TipStatement>, Error> {
-        self.0
+    fn from_rows(records: Vec<Vec<SqlValue>>) -> Result<Self, Error> {
+        records
             .into_iter()
-            .map(|record| match record.as_slice() {
-                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
-                _ => Err(Error::Corrupt("tip statement".into())),
+            .map(|record| match <[SqlValue; 2]>::try_from(record) {
+                Ok([SqlValue::Blob(id), stored]) => Ok((super::checkpoint::row_of(&id)?, stored)),
+                _ => Err(Error::Corrupt("tip statement id".into())),
             })
-            .collect()
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 }
 
@@ -407,7 +418,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let parameters = vec!["?"; ids.len()].join(",");
         let query = format!(
-            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters}) ORDER BY digest"
+            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters}) ORDER BY digest"
         );
         let keys = ids.iter().map(|id| SqlValue::Blob(id.to_vec())).collect();
         let records = collect_rows(self.conn.query(query, bindings(keys)).await?).await?;
@@ -416,11 +427,45 @@ impl<A: RowApplication> Inner<A> {
         }
         #[cfg(test)]
         for record in &records {
-            if let [SqlValue::Blob(bytes)] = record.as_slice() {
+            if let [_, SqlValue::Blob(bytes)] = record.as_slice() {
                 LISTED_BYTES.update(|total| total + bytes.len());
             }
         }
-        Ok(StatementPage(records))
+        StatementPage::from_rows(records)
+    }
+    fn genuine_copies(
+        &self,
+        damaged: &[Commitment],
+    ) -> Result<BTreeMap<Commitment, TipStatement>, Error> {
+        let mut copies = BTreeMap::new();
+        for record in self.graphs.values().flat_map(|graph| TipRecord::all(graph)) {
+            let id = record.id()?;
+            if damaged.contains(&id)
+                && let Some(copy) = genuine(id, &encode(&record.statement())?)
+            {
+                copies.insert(id, copy);
+            }
+        }
+        Ok(copies)
+    }
+    async fn write_genuine_statements(&self, genuine: Vec<&TipStatement>) -> Result<(), Error> {
+        for statement in genuine {
+            let id = statement.id()?;
+            let replaced = self
+                .conn
+                .execute(
+                    "UPDATE secure_tip_statements SET statement=? WHERE digest=? AND staged=0",
+                    [encode(statement)?, id.to_vec()],
+                )
+                .await?;
+            if replaced != 0 {
+                tracing::warn!(
+                    id = %super::blockers::hex(&id),
+                    "a damaged stored statement is replaced by its genuine copy"
+                );
+            }
+        }
+        Ok(())
     }
     pub(super) fn resolved_frontier(&self, seal: &SignedSeal) -> Result<SealFrontier, Error> {
         self.graph_for(seal.statement.scope)?
@@ -1954,11 +1999,61 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner = flush_guard(inner, &self.inner).await?;
         let cursor = after.map(|id| id.to_vec()).unwrap_or_default();
         let records = collect_rows(inner.conn.query(
-            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",
+            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",
             bindings(vec![SqlValue::Blob(cursor), SqlValue::Integer(limit as i64)]),
         ).await?).await?;
         drop(inner);
-        StatementPage(records).decode()
+        self.genuine_statements(StatementPage::from_rows(records)?)
+            .await
+    }
+    pub(crate) async fn genuine_statements(
+        &self,
+        page: StatementPage,
+    ) -> Result<Vec<TipStatement>, Error> {
+        let read: Vec<_> = page
+            .0
+            .into_iter()
+            .map(|(id, stored)| match stored {
+                SqlValue::Blob(bytes) => (id, genuine(id, &bytes)),
+                _ => (id, None),
+            })
+            .collect();
+        let damaged: Vec<_> = read
+            .iter()
+            .filter(|(_, statement)| statement.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let copies = match damaged.is_empty() {
+            true => BTreeMap::new(),
+            false => self.restore_statements(&damaged).await?,
+        };
+        read.into_iter()
+            .map(|(id, statement)| {
+                statement
+                    .or_else(|| copies.get(&id).cloned())
+                    .ok_or_else(|| Error::Corrupt("tip statement".into()))
+            })
+            .collect()
+    }
+    async fn restore_statements(
+        &self,
+        damaged: &[Commitment],
+    ) -> Result<BTreeMap<Commitment, TipStatement>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut inner = flushed(inner, &self.inner).await?;
+        let copies = inner.genuine_copies(damaged)?;
+        if copies.is_empty() {
+            return Ok(copies);
+        }
+        let written = transaction!(inner, |inner| {
+            inner
+                .write_genuine_statements(copies.values().collect())
+                .await
+        });
+        if let Err(error) = written {
+            tracing::warn!(%error, "a damaged stored statement stays damaged");
+        }
+        Ok(copies)
     }
     pub(crate) async fn listed_tip_ids(
         &self,
@@ -2004,7 +2099,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .listed_tip_page(ids)
             .await?;
-        page.decode()
+        self.genuine_statements(page).await
     }
     pub(crate) async fn allowed_followed_tip(
         &self,
@@ -2038,28 +2133,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("schema publication is private"));
         }
         inner = flush_guard(inner, &self.inner).await?;
-        let mut statements = Vec::new();
+        let mut records = Vec::new();
         for id in ids {
-            let records = collect_rows(
-                inner
-                    .conn
-                    .query(
-                        "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest=?",
-                        bindings(vec![SqlValue::Blob(id.to_vec())]),
-                    )
-                    .await?,
-            )
-            .await?;
-            for record in records {
-                match record.as_slice() {
-                    [SqlValue::Blob(bytes)] => {
-                        statements.push(decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)?)
-                    }
-                    _ => return Err(Error::Corrupt("tip statement".into())),
-                }
-            }
+            records.extend(
+                collect_rows(
+                    inner
+                        .conn
+                        .query(
+                            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest=?",
+                            bindings(vec![SqlValue::Blob(id.to_vec())]),
+                        )
+                        .await?,
+                )
+                .await?,
+            );
         }
-        Ok(statements)
+        drop(inner);
+        self.genuine_statements(StatementPage::from_rows(records)?)
+            .await
     }
     pub async fn missing_bookmark_start(
         &self,

@@ -160,8 +160,11 @@ impl Block {
     }
 
     fn follows(&self, number: u64, previous: Option<Commitment>, prover: &HistoryProver) -> bool {
-        self.rules == rules()
-            && self.prover == *prover
+        self.rules == rules() && self.continues(number, previous, prover)
+    }
+
+    fn continues(&self, number: u64, previous: Option<Commitment>, prover: &HistoryProver) -> bool {
+        self.prover == *prover
             && self.number == number
             && self.previous == previous
             && (1..=STATEMENTS_PER_BLOCK).contains(&self.statements.len())
@@ -198,6 +201,7 @@ pub(super) struct ProvenHistory {
     prover: HistoryProver,
     ids: Vec<Commitment>,
     statements: Vec<Option<TipStatement>>,
+    set_aside: Vec<(Commitment, TipStatement)>,
     intact: bool,
     turn: usize,
 }
@@ -208,8 +212,16 @@ impl ProvenHistory {
             prover,
             ids: Vec::new(),
             statements: Vec::new(),
+            set_aside: Vec::new(),
             intact,
             turn: 0,
+        }
+    }
+
+    fn only_copies(prover: HistoryProver, set_aside: Vec<(Commitment, TipStatement)>) -> Self {
+        Self {
+            set_aside,
+            ..Self::nothing(prover, false)
         }
     }
 
@@ -219,6 +231,7 @@ impl ProvenHistory {
         let mut last = None;
         let mut number = 0;
         let mut intact = true;
+        let mut same_rules = true;
         conn.connection().scan(
             &conn.sql(
                 "SELECT key,CASE WHEN typeof(value)='blob' AND length(value)<=? THEN value END
@@ -240,13 +253,14 @@ impl ProvenHistory {
                             c.block_bytes += stored.len();
                         });
                         SignedBlock::read(stored)
-                            .filter(|(_, block)| block.follows(number, previous, &prover))
+                            .filter(|(_, block)| block.continues(number, previous, &prover))
                             .map(|(signed, block)| (signed, block, hash(stored)))
                     }
                     _ => None,
                 };
                 match block {
                     Some((signed, block, hash)) => {
+                        same_rules &= block.rules == rules();
                         statements.push((block.signatories, block.statements));
                         previous = Some(hash);
                         last = Some(signed);
@@ -267,13 +281,16 @@ impl ProvenHistory {
             return Ok(Self::nothing(prover, false));
         };
         statements.sort_unstable_by_key(|(id, _)| *id);
+        if statements.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Ok(Self::nothing(prover, false));
+        }
+        if !same_rules {
+            return Ok(Self::only_copies(prover, statements));
+        }
         let (ids, statements): (Vec<_>, Vec<_>) = statements
             .into_iter()
             .map(|(id, statement)| (id, Some(statement)))
             .unzip();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Ok(Self::nothing(prover, false));
-        }
         let turn = match authority::read_entry_now(conn.connection(), TURN_KEY) {
             Ok(Some((bytes, _))) => ids.partition_point(|id| id.as_slice() <= bytes.as_slice()),
             _ => 0,
@@ -283,6 +300,7 @@ impl ProvenHistory {
             turn: turn % ids.len(),
             ids,
             statements,
+            set_aside: Vec::new(),
             intact,
         })
     }
@@ -296,7 +314,26 @@ impl ProvenHistory {
         if self.ids.iter().all(|id| public.any(|held| held == id)) {
             return self;
         }
-        Self::nothing(self.prover, false)
+        let copies = self
+            .ids
+            .into_iter()
+            .zip(self.statements)
+            .filter_map(|(id, statement)| Some((id, statement?)))
+            .collect();
+        Self::only_copies(self.prover, copies)
+    }
+
+    pub(super) fn genuine_copy(&self, id: Commitment) -> Option<TipStatement> {
+        let held = match self.ids.binary_search(&id) {
+            Ok(position) => self.statements.get(position)?.as_ref(),
+            Err(_) => self
+                .set_aside
+                .binary_search_by_key(&id, |(held, _)| *held)
+                .ok()
+                .and_then(|position| self.set_aside.get(position))
+                .map(|(_, statement)| statement),
+        };
+        genuine(id, &encode(held?).ok()?)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -314,6 +351,7 @@ impl ProvenHistory {
 
     pub(super) fn forget_statements(&mut self) {
         self.statements = Vec::new();
+        self.set_aside = Vec::new();
     }
 
     pub(super) fn contains(&self, id: Commitment) -> bool {

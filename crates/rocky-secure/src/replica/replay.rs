@@ -1619,6 +1619,35 @@ impl<A: RowApplication> Inner<A> {
         Ok(true)
     }
 
+    async fn revoked_open_author(&self) -> Result<bool, Error> {
+        if !self.config.revocations.has_revocations() {
+            return Ok(false);
+        }
+        let mut chains = self.conn.query(
+            "SELECT DISTINCT COALESCE(o.chain,x'') FROM secure_replayed r LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=0",
+            (),
+        ).await?;
+        while let Some(row) = chains.next().await? {
+            let digest = row.get::<Vec<u8>>(0)?;
+            if digest.is_empty() {
+                return Ok(true);
+            }
+            let chain = self.stored_chain(checkpoint::row_of(&digest)?).await?;
+            if self.revoked_chain(&chain)?
+                || self.chain_revoked_for_good(&chain)?
+                || self
+                    .config
+                    .revocations
+                    .revoking(chain.credentials())
+                    .map_err(credential)?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn advance_ordered_era(
         &self,
         seal: &rocky_credentials::SignedSeal,
@@ -1629,16 +1658,15 @@ impl<A: RowApplication> Inner<A> {
         let domain = seal.statement.scope;
         if cuts.is_empty()
             || !stated.is_empty()
-            || self.config.revocations.has_revocations()
             || self.open_era(domain).await? != era - 1
-            || !self
-                .graph_for(domain)?
-                .abandoned_writes(seal)
-                .map_err(credential)?
-                .is_empty()
+            || self.revoked_open_author().await?
         {
             return Ok(false);
         }
+        let abandoned = self
+            .graph_for(domain)?
+            .abandoned_writes(seal)
+            .map_err(credential)?;
         let bounds: BTreeMap<_, _> = cuts.iter().copied().collect();
         let mut last = None;
         let mut first = None;
@@ -1672,6 +1700,19 @@ impl<A: RowApplication> Inner<A> {
                 row.get::<Vec<u8>>(2)?,
                 row.get::<i64>(3)?,
             );
+            if !covered
+                && !abandoned.is_empty()
+                && compaction::names(
+                    &abandoned,
+                    rocky_credentials::AuthorMark {
+                        author: stored_writer(&stamp.1)?,
+                        sequence: u64::try_from(stamp.2)
+                            .map_err(|_| Error::Corrupt("replayed sequence".into()))?,
+                    },
+                )
+            {
+                return Ok(false);
+            }
             if covered {
                 last = last.max(Some(stamp));
             } else if first.as_ref().is_none_or(|old| stamp < *old) {
@@ -1686,7 +1727,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         if first.is_some() {
-            if !self.holds_all_recorded_keys().await? {
+            if !self.holds_replay_keys(Some(&bounds)).await? {
                 return Ok(false);
             }
             for (scope, through) in cuts {
@@ -1760,7 +1801,7 @@ impl<A: RowApplication> Inner<A> {
         era: i64,
         stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
-        if self.holds_all_recorded_keys().await? {
+        if self.holds_replay_keys(None).await? {
             return Ok(false);
         }
         let order = self.seal_order(cuts, left_out, era, stated).await?;

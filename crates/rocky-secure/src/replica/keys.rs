@@ -30,17 +30,45 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn opening_keys(&self) -> impl Iterator<Item = &KeyMaterial> {
         self.config.keys.iter().chain(&self.history)
     }
-    pub(super) async fn holds_all_recorded_keys(&self) -> Result<bool, Error> {
+    pub(super) async fn holds_replay_keys(
+        &self,
+        behind: Option<&BTreeMap<i64, i64>>,
+    ) -> Result<bool, Error> {
         let held: BTreeSet<_> = self
             .opening_keys()
             .map(|key| (key.scope, key.generation))
             .collect();
+        let mut missing = BTreeSet::new();
         for row in rows(&self.conn, "SELECT scope,generation FROM secure_keys UNION ALL SELECT scope,generation FROM secure_key_epochs").await? {
             let [SqlValue::Blob(scope), SqlValue::Blob(generation)] = row.as_slice() else {
                 return Err(Error::Corrupt("recorded key epoch".into()));
             };
-            if !held.contains(&(decode(scope)?, decode(generation)?)) {
-                return Ok(false);
+            let scope: ResourceScope = decode(scope)?;
+            if !held.contains(&(scope, decode(generation)?)) {
+                missing.insert(scope);
+            }
+        }
+        for scope in missing {
+            let Some(id) = self.find_scope_id(scope).await? else {
+                continue;
+            };
+            let through = behind
+                .and_then(|bounds| bounds.get(&id))
+                .copied()
+                .unwrap_or(0);
+            let mut open = self.conn.query(
+                "SELECT COALESCE(o.header,x'') FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND (a.position IS NULL OR a.position>?)",
+                [id,through],
+            ).await?;
+            while let Some(row) = open.next().await? {
+                let bytes = row.get::<Vec<u8>>(0)?;
+                if bytes.is_empty() {
+                    return Ok(false);
+                }
+                let header: p2panda_core::Header<Extensions> = decode(&bytes)?;
+                if !held.contains(&(header.extensions.scope, header.extensions.generation)) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)

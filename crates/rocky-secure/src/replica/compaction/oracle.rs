@@ -92,7 +92,15 @@ impl<A: RowApplication> Inner<A> {
         for (name, query) in [
             (
                 "sealed answers",
-                "SELECT hash,txn,era,sealed,deciding_seal,dropped,violated FROM secure_replayed ORDER BY hash",
+                "SELECT hash,txn,era,sealed,deciding_seal,dropped,violated,undo FROM secure_replayed ORDER BY hash",
+            ),
+            (
+                "rederive marks",
+                "SELECT scope FROM secure_replayed_rederive ORDER BY scope",
+            ),
+            (
+                "kept outcomes",
+                "SELECT * FROM secure_kept_outcomes ORDER BY hash",
             ),
             (
                 "finalized",

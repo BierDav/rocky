@@ -276,7 +276,15 @@ async fn an_expired_delegated_revocation_compacts_the_seal_again() {
     );
 }
 
-async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum History {
+    Ordinary,
+    RemovedDevice,
+    AbandonedLog,
+    LostTableKey,
+}
+
+async fn count_seal_replays(seals: usize, offline: usize, history: History) -> (u64, u64) {
     use std::sync::atomic::Ordering;
     let lineage = Lineage::pinned(207);
     let dir = Scratch::new().await;
@@ -291,6 +299,29 @@ async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
     let reader = open(&lineage, &dir, "reader", &key).await;
     follow_main(&lineage, &writer).await;
     crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
+    let former = PrivateKey::from_bytes(&[216; 32]);
+    if history == History::RemovedDevice {
+        let removed = super::revoked_signers::node_revocation(
+            &lineage,
+            &former,
+            rocky_credentials::RevocationMode::Lost,
+            Vec::new(),
+        );
+        reader.learn_revocations(&removed).await.unwrap();
+    }
+    if history == History::LostTableKey {
+        let mut inner = reader.inner.lock(crate::replica::Class::Background).await;
+        let tags = lineage.scope("tags");
+        let key = inner
+            .config
+            .keys
+            .iter()
+            .find(|key| key.scope == tags)
+            .unwrap()
+            .clone();
+        inner.record_key(&key).await.unwrap();
+        inner.config.keys.retain(|key| key.scope != tags);
+    }
     for n in 0..offline {
         insert(&reader, &format!("offline{n}"), "offline").await;
     }
@@ -299,7 +330,25 @@ async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
         for row in 0..30 {
             insert(&writer, &format!("at{n}_{row}"), "online").await;
         }
-        last = seal(&lineage, &writer).await.id().ok();
+        last = if n == 0 && history == History::AbandonedLog {
+            let tip = writer.followed_tip().await;
+            let advances = writer.seal_frontier(lineage.domain, false).await.unwrap();
+            let abandoned = vec![AuthorMark {
+                author: crate::writer::writer(&former.public_key()),
+                sequence: 0,
+            }];
+            let signed = sign_contents(
+                &lineage,
+                tip,
+                crate::SealContents {
+                    advances,
+                    abandoned,
+                },
+            );
+            publish_seal(&lineage, &writer, signed).await.id().ok()
+        } else {
+            seal(&lineage, &writer).await.id().ok()
+        };
         writer.finalize_path(lineage.domain).await.unwrap();
     }
     crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
@@ -344,7 +393,7 @@ async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
     );
     reader.audit(lineage.scope("items")).await.unwrap();
     println!(
-        "seal replays seals={seals} offline={offline} reference={} actual={}",
+        "seal replays seals={seals} offline={offline} history={history:?} reference={} actual={}",
         counts.0, counts.1
     );
     counts
@@ -353,7 +402,7 @@ async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn seals_over_an_ordered_open_suffix_only_change_eras() {
     for count in [2, 4] {
-        let (reference, actual) = count_seal_replays(count, 0).await;
+        let (reference, actual) = count_seal_replays(count, 0, History::Ordinary).await;
         assert!(reference > 0);
         assert_eq!(actual, 0);
     }
@@ -361,9 +410,134 @@ async fn seals_over_an_ordered_open_suffix_only_change_eras() {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn seals_crossing_offline_writes_keep_each_prefix_of_the_reference() {
-    let (reference, actual) = count_seal_replays(3, 5).await;
+    let (reference, actual) = count_seal_replays(3, 5, History::Ordinary).await;
     assert!(reference > 0);
     assert_eq!(actual, reference);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn old_removals_abandonments_and_lost_keys_leave_ordered_seals_cheap() {
+    for history in [
+        History::RemovedDevice,
+        History::AbandonedLog,
+        History::LostTableKey,
+    ] {
+        let (reference, actual) = count_seal_replays(3, 0, history).await;
+        assert!(reference > 0, "{history:?}");
+        assert_eq!(actual, 0, "{history:?}");
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_ordered_tail_still_loses_an_abandoned_or_revoked_write() {
+    for removed in [false, true] {
+        let lineage = Lineage::pinned(217);
+        let dir = Scratch::new().await;
+        let keys = [218, 219].map(|n| PrivateKey::from_bytes(&[n; 32]));
+        let reader = open(&lineage, &dir, "reader", &keys[0]).await;
+        let peer = open(&lineage, &dir, "peer", &keys[1]).await;
+        follow_main(&lineage, &reader).await;
+        crate::tests::exchange_graphs(&reader, &peer, lineage.domain).await;
+        insert(&reader, "first", "covered").await;
+        let advances = reader.seal_frontier(lineage.domain, false).await.unwrap();
+        sync(&lineage, &reader, &peer, &keys[1]).await;
+        insert(&peer, "later", "left out").await;
+        sync(&lineage, &peer, &reader, &keys[0]).await;
+        assert_eq!(titles(&reader).await.len(), 2);
+        let abandoned = if removed {
+            let revoked = super::revoked_signers::node_revocation(
+                &lineage,
+                &keys[1],
+                rocky_credentials::RevocationMode::Lost,
+                Vec::new(),
+            );
+            reader.learn_revocations(&revoked).await.unwrap();
+            Vec::new()
+        } else {
+            vec![AuthorMark {
+                author: crate::writer::writer(&keys[1].public_key()),
+                sequence: 0,
+            }]
+        };
+        let tip = reader.followed_tip().await;
+        let signed = sign_contents(
+            &lineage,
+            tip,
+            crate::SealContents {
+                advances,
+                abandoned,
+            },
+        );
+        let next = signed.successor().unwrap().unwrap();
+        let id = signed.id().unwrap();
+        reader
+            .receive_tip_statements(&[
+                TipStatement::Seal(signed),
+                bookmark(&lineage, Some(tip), next),
+            ])
+            .await
+            .unwrap();
+        reader.finalize_path(lineage.domain).await.unwrap();
+        assert!(reader.finalized_through(lineage.domain, id).await.unwrap());
+        assert_eq!(
+            titles(&reader).await,
+            [vec![text("first"), text("covered")]]
+        );
+        assert_eq!(
+            scalar(
+                &reader,
+                "SELECT count(*) FROM secure_replayed WHERE sealed=0 AND dropped='admission'"
+            )
+            .await,
+            1
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_ordered_tail_waits_for_its_missing_key_and_retries_the_same_cut() {
+    let lineage = Lineage::pinned(220);
+    let dir = Scratch::new().await;
+    let replica = open(
+        &lineage,
+        &dir,
+        "missing",
+        &PrivateKey::from_bytes(&[221; 32]),
+    )
+    .await;
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "covered", "covered").await;
+    let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
+    insert(&replica, "later", "later").await;
+    let items = lineage.scope("items");
+    let tip = replica.followed_tip().await;
+    let sealed = publish_seal(&lineage, &replica, sign_seal(&lineage, tip, frontier)).await;
+    replica.logout().await;
+    replica
+        .install_key(crate::KeyMaterial::new(items, 2, [60; 32]))
+        .await
+        .unwrap();
+    replica
+        .install_key(crate::KeyMaterial::new(lineage.scope("tags"), 1, [41; 32]))
+        .await
+        .unwrap();
+    replica.finalize_path(lineage.domain).await.unwrap();
+    let status = replica.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(status.waiting.as_deref(), Some(crate::replica::KEY_WAITS));
+    assert_eq!(status.finalized, None);
+    replica
+        .install_key_epoch(crate::KeyMaterial::new(items, 1, [40; 32]))
+        .await
+        .unwrap();
+    replica.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        replica
+            .finalized_through(lineage.domain, sealed.id().unwrap())
+            .await
+            .unwrap()
+    );
+    assert_eq!(replica.unsealed_replayed_transactions().await.unwrap(), 1);
+    assert_eq!(titles(&replica).await.len(), 2);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

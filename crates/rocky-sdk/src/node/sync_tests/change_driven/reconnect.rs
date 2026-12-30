@@ -411,7 +411,18 @@ async fn admission_race(between: Between) -> Result<(), Failure> {
             failed();
             let retries = receiver.retries.lock().unwrap();
             let state = &retries[&peer];
-            assert!(state.retry.deadline() < state.link_retry.deadline());
+            let retry = state
+                .retry
+                .deadline()
+                .ok_or("missing retry after import progress")?;
+            let backoff = state
+                .link_retry
+                .deadline()
+                .ok_or("missing backoff for the interrupted link")?;
+            assert!(
+                retry < backoff,
+                "import progress must shorten the reconciliation retry"
+            );
             assert!(matches!(state.pending, RepairWork::All));
         }
         Between::Write => add(&receiver, 2).await?,
@@ -470,7 +481,23 @@ async fn admission_race(between: Between) -> Result<(), Failure> {
     }
     {
         let retries = receiver.retries.lock().unwrap();
-        assert!(retries[&other].pending.selected().unwrap().contains(&scope));
+        let independent = &retries
+            .get(&other)
+            .ok_or("lost independent repair")?
+            .pending;
+        if between == Between::During {
+            assert!(
+                matches!(independent, RepairWork::All),
+                "the global comparison includes the other peer's repair"
+            );
+        } else {
+            assert!(
+                independent
+                    .selected()
+                    .is_some_and(|scopes| scopes.contains(&scope)),
+                "independent scoped repair changed during {between:?}"
+            );
+        }
         if between == Between::Nothing {
             assert!(!retries[&peer].pending.pending());
         }

@@ -840,10 +840,7 @@ impl Node {
         }
     }
     #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) async fn delayed_success(
-        &self,
-        peer: PublicKey,
-    ) -> Result<impl FnOnce() + '_, Failure> {
+    async fn pending_target(&self, peer: PublicKey) -> Result<Target, Failure> {
         let contact = self
             .settings
             .lock()
@@ -858,12 +855,19 @@ impl Node {
             generation: state.generation,
             work_generation: state.work_generation,
         };
-        let target = Target {
+        Ok(Target {
             peer,
             contact,
             stamp,
             covered: false,
-        };
+        })
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn delayed_success(
+        &self,
+        peer: PublicKey,
+    ) -> Result<impl FnOnce() + '_, Failure> {
+        let target = self.pending_target(peer).await?;
         let service = self.current().ok_or("service")?;
         let winner = service.live.id(peer).ok_or("winner")?;
         Ok(move || {
@@ -871,7 +875,7 @@ impl Node {
                 &target,
                 &Ok(Exchanged {
                     stamp: exchange::ExchangeStamp {
-                        generation: stamp.generation,
+                        generation: target.stamp.generation,
                         persistent: Some((service.id, winner)),
                     },
                     work: PeerWork::Done,
@@ -912,7 +916,12 @@ impl Node {
             result: Ok(exchanged),
         };
         self.record_attempt(&pass, &attempted)?;
-        assert!(!self.reached()?[&peer].held.is_empty());
+        assert!(
+            self.reached()?
+                .get(&peer)
+                .is_some_and(|result| !result.held.is_empty()),
+            "the successful due redial must record the peer's held scopes"
+        );
         self.settle_retry(&attempted.target, &attempted.result, false);
         let retries = self.retries.lock().unwrap();
         assert!(!retries[&peer].link_retry.failing());
@@ -924,17 +933,7 @@ impl Node {
         &self,
         peer: PublicKey,
     ) -> Result<impl FnOnce() + '_, Failure> {
-        let contact = self.settings.lock().await.peers[&peer].clone();
-        let target = self
-            .select_targets(
-                vec![(peer, contact)],
-                &RepairWork::Empty,
-                true,
-                true,
-                &Default::default(),
-            )
-            .pop()
-            .ok_or("peer skipped")?;
+        let target = self.pending_target(peer).await?;
         Ok(move || self.settle_retry(&target, &Err("interrupted".into()), true))
     }
     fn settle_retry(

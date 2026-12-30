@@ -1,6 +1,7 @@
 use super::super::generations::identity_insert;
 use super::*;
-use rocky_core::RowApplication;
+use crate::storage::rows;
+use rocky_core::{RowApplication, SqlValue};
 use rocky_credentials::{SignedTipOpening, TipOpeningStatement};
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -173,7 +174,7 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .await
         .unwrap();
     source.inner.lock(crate::replica::Class::Background).await.conn.execute(
-        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'; UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
         (),
     ).await.unwrap();
     assert!(matches!(
@@ -198,8 +199,35 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .execute("DROP TRIGGER damage_release", ())
         .await
         .unwrap();
+    source.inner.lock(crate::replica::Class::Background).await.conn.execute(
+        "CREATE TEMP TRIGGER repairable_damage AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        (),
+    ).await.unwrap();
     let proven = source.proven_statements().await;
     source.release_committed_schema(publication).await.unwrap();
+    {
+        let inner = source.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DROP TRIGGER repairable_damage", ())
+            .await
+            .unwrap();
+        let stored = rows(
+            &inner.conn,
+            "SELECT digest,statement FROM secure_tip_statements",
+        )
+        .await
+        .unwrap();
+        assert!(!stored.is_empty());
+        for row in stored {
+            let [SqlValue::Blob(id), SqlValue::Blob(bytes)] = row.as_slice() else {
+                panic!("{row:?}")
+            };
+            let statement: TipStatement =
+                rocky_credentials::decode_bounded(bytes, 256 * 1024).unwrap();
+            assert_eq!(statement.id().unwrap().as_slice(), id);
+        }
+    }
     assert!(source.proven_statements().await > proven);
     assert_eq!(
         source.proven_statements().await,

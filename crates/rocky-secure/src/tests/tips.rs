@@ -2012,40 +2012,81 @@ async fn open_history_matches_a_full_load_after_random_branch_openings() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn open_history_refuses_damage_before_and_between_reads() {
+async fn open_history_restores_or_refuses_damage_before_and_between_reads() {
     let f = Fixture::new();
     let dir = Scratch::new().await;
     let key = PrivateKey::new();
-    for at in 0..4 {
-        let path = dir.path().join(format!("damaged-{at}.db"));
+    let scope = f.public.domain;
+    const FORGET_COPIES: &str =
+        "DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'";
+    const DAMAGE: &str = "UPDATE secure_tip_statements SET statement=zeroblob(length(statement))";
+    let raw = |path: &Path, statements: &[&str]| {
+        let conn = crate::sqlite::Connection::open(path).unwrap();
+        for sql in statements {
+            conn.run_now(sql).unwrap();
+        }
+    };
+    for (at, copies) in (0..4).flat_map(|at| [(at, false), (at, true)]) {
+        let path = dir.path().join(format!("damaged-{at}-{copies}.db"));
         let replica = open(&f, &path, &key).await;
         main(&f, &replica).await;
         let genesis = replica.followed_tip().await;
         advance(&f, &replica).await;
         replica.close().await;
+        let replica = open(&f, &path, &key).await;
+        let intact = replica.tip_graph(scope).await.unwrap();
+        replica.close().await;
         let file = ReplicaFile::check(&path).await.unwrap();
-        let damage = "UPDATE secure_tip_statements SET statement=zeroblob(length(statement))";
+        let damage: &[&str] = match copies {
+            true => &[DAMAGE],
+            false => &[FORGET_COPIES, DAMAGE],
+        };
         let result = async {
             for (index, from) in [None, Some(genesis)].into_iter().enumerate() {
                 if index == at {
-                    crate::sqlite::Connection::open(&path).unwrap().execute(damage, ()).await.unwrap();
+                    raw(&path, damage);
                 }
-                file.installed_tip_schema(f.public.domain, f.publisher.public_key(), key.public_key(), from).await?;
+                file.installed_tip_schema(
+                    scope,
+                    f.publisher.public_key(),
+                    key.public_key(),
+                    from,
+                )
+                .await?;
             }
-            if at >= 2 {
-                let sql = if at == 2 {
-                    damage.to_owned()
-                } else {
-                    format!("CREATE TRIGGER damage AFTER UPDATE OF identity ON secure_metadata BEGIN {damage}; END")
-                };
-                crate::sqlite::Connection::open(&path).unwrap().execute(sql, ()).await.unwrap();
+            match at {
+                2 => raw(&path, damage),
+                3 => raw(
+                    &path,
+                    &[&format!("CREATE TRIGGER damage AFTER UPDATE OF identity ON secure_metadata BEGIN {}; END", damage.join("; "))],
+                ),
+                _ => {}
             }
             EncryptedReplica::open_checked(file, f.app(), f.config(&key, f.full(), &[f.public]), None).await
-        }.await;
-        assert!(
-            matches!(result, Err(Error::Rejected(_) | Error::Corrupt(_))),
-            "read {at}"
+        }
+        .await;
+        if !copies {
+            assert!(
+                matches!(result, Err(Error::Rejected(_) | Error::Corrupt(_))),
+                "read {at}"
+            );
+            continue;
+        }
+        let opened = result.unwrap();
+        assert_eq!(opened.tip_graph(scope).await.unwrap(), intact, "read {at}");
+        opened.close().await;
+        raw(&path, &["DROP TRIGGER IF EXISTS damage"]);
+        let opened = open(&f, &path, &key).await;
+        assert_eq!(opened.tip_graph(scope).await.unwrap(), intact);
+        opened.close().await;
+        raw(&path, &[FORGET_COPIES]);
+        let opened = open(&f, &path, &key).await;
+        assert_eq!(
+            opened.tip_graph(scope).await.unwrap(),
+            intact,
+            "the stored rows alone hold the whole history again"
         );
+        opened.close().await;
     }
 }
 
@@ -2124,7 +2165,7 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
     let dir = Scratch::new().await;
     let key = PrivateKey::new();
     let scope = f.public.domain;
-    for change in ["insert", "remove", "replace"] {
+    for change in ["insert", "remove", "replace", "replace without a copy"] {
         let path = dir.path().join(format!("changed-{change}.db"));
         let replica = open(&f, &path, &key).await;
         let genesis = replica.followed_tip().await;
@@ -2158,7 +2199,7 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
             .await
             .unwrap();
         HistoryCost::take();
-        assert!(inspect().await.is_err());
+        inspect().await.unwrap().unwrap();
         assert!(HistoryCost::take().peak_raw < 300000);
         writer
             .execute(
@@ -2188,6 +2229,15 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
                 .await
                 .unwrap(),
         };
+        if change == "replace without a copy" {
+            writer
+                .execute(
+                    "DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'",
+                    (),
+                )
+                .await
+                .unwrap();
+        }
         drop(writer);
         let opened = EncryptedReplica::open_checked(
             file,
@@ -2196,16 +2246,16 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
             None,
         )
         .await;
-        if change == "replace" {
+        if change == "replace without a copy" {
             assert!(matches!(opened, Err(Error::Corrupt(_))));
         } else {
             let opened = opened.unwrap();
             let graph = opened.tip_graph(scope).await.unwrap();
-            for name in [first_name, other_name] {
-                assert_eq!(
-                    graph.bookmark(name).unwrap(),
-                    (change == "insert").then_some(genesis)
-                );
+            for (name, held) in [
+                (first_name, change != "remove"),
+                (other_name, change == "insert"),
+            ] {
+                assert_eq!(graph.bookmark(name).unwrap(), held.then_some(genesis));
             }
             opened.close().await;
         }

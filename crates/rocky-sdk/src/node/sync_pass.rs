@@ -872,6 +872,62 @@ impl Node {
             )
         })
     }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn check_due_redial(&self, peer: PublicKey) -> Result<(), Failure> {
+        let service = self.current().ok_or("service")?;
+        let settings = self.settings.lock().await.clone();
+        let report = Default::default();
+        let pass = Pass {
+            kind: PassKind::Retry,
+            transport: &*service.transport,
+            settings: &settings,
+            needed: self.unpartitioned_scopes(),
+            report: &report,
+            first_attempt_id: self.observations.next_id(),
+        };
+        let target = self
+            .select_targets(
+                vec![(peer, settings.peers[&peer].clone())],
+                &RepairWork::Empty,
+                true,
+                true,
+                &report,
+            )
+            .pop()
+            .ok_or("due retry skipped")?;
+        let exchanged = self
+            .reconcile(pass.transport, peer, &target.contact, true)
+            .await?;
+        let attempted = Attempted {
+            target,
+            result: Ok(exchanged),
+        };
+        self.record_attempt(&pass, &attempted)?;
+        assert!(!self.reached()?[&peer].held.is_empty());
+        self.settle_retry(&attempted.target, &attempted.result, false);
+        let retries = self.retries.lock().unwrap();
+        assert!(!retries[&peer].link_retry.failing());
+        assert!(!retries[&peer].pending.pending());
+        Ok(())
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn interrupted_import(
+        &self,
+        peer: PublicKey,
+    ) -> Result<impl FnOnce() + '_, Failure> {
+        let contact = self.settings.lock().await.peers[&peer].clone();
+        let target = self
+            .select_targets(
+                vec![(peer, contact)],
+                &RepairWork::Empty,
+                true,
+                true,
+                &Default::default(),
+            )
+            .pop()
+            .ok_or("peer skipped")?;
+        Ok(move || self.settle_retry(&target, &Err("interrupted".into()), true))
+    }
     fn settle_retry(
         &self,
         target: &Target,

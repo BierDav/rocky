@@ -250,6 +250,11 @@ enum Between {
     Control,
     Retry,
     Disconnect,
+    Due,
+    Progress,
+    During,
+    DialFailed,
+    Broken,
 }
 
 async fn dial_again(caller: &Arc<Node>, peer: PublicKey) -> Result<(), Failure> {
@@ -307,24 +312,101 @@ async fn admission_race(between: Between) -> Result<(), Failure> {
         if between == Between::PendingRepair {
             state.repair_scopes(&[scope]);
         }
+        if matches!(between, Between::Due | Between::DialFailed) {
+            state.request_comparison();
+            state.retry.failed();
+            state.link_retry.failed();
+        }
         retries.insert(peer, state);
         retries.entry(other).or_default().repair_scopes(&[scope]);
     }
     let mut wake = receiver.link_events.subscribe();
     let before = receiver.passes_started.load(Ordering::SeqCst);
-    dial_again(&caller, receiver.replica.node_key()).await?;
+    if between == Between::Due {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        receiver.reached()?.clear();
+        receiver.check_due_redial(peer).await?;
+        caller.start_in(crate::SyncMode::Manual);
+        receiver.start_in(crate::SyncMode::Manual);
+        drop(blocking);
+        caller.detach().await;
+        receiver.detach().await;
+        return Ok(());
+    }
+    let global = receiver.sync_events.subscribe();
+    let gate = (between == Between::During).then(|| {
+        crate::node::live_links::ScopeReadGate::arm(
+            &service.live,
+            crate::node::live_links::ScopeReadSite::LinkOpen,
+            scope,
+        )
+    });
+    let dialing = dial_again(&caller, receiver.replica.node_key());
+    let request = async {
+        if let Some(gate) = gate {
+            gate.entered.acquire().await.unwrap().forget();
+            receiver.pending_sync();
+            gate.resume.add_permits(1);
+        }
+    };
+    let (result, ()) = tokio::join!(dialing, request);
+    result?;
     wake.changed().await?;
+    if between == Between::Broken {
+        hub.sever_links("a");
+        until(|| {
+            !service.live.registered(peer)
+                && !caller
+                    .current()
+                    .unwrap()
+                    .live
+                    .registered(receiver.replica.node_key())
+        })
+        .await;
+        wake.borrow_and_update();
+        dial_again(&caller, receiver.replica.node_key()).await?;
+        wake.changed().await?;
+    }
+    if matches!(between, Between::DialFailed | Between::Broken) {
+        assert!(
+            !global.has_changed()?,
+            "a returning peer must not wake unrelated peers"
+        );
+    }
     let id = service.live.id(peer).ok_or("link id")?;
     let handle = service.live.handle(peer).ok_or("handle")?;
     assert_eq!(receiver.passes_started.load(Ordering::SeqCst), before);
     assert_eq!(
         service.live.scheduled_comparison(peer),
-        between != Between::PendingRepair,
+        !matches!(between, Between::PendingRepair | Between::During),
         "{between:?}"
     );
     let settle = receiver.delayed_success(peer).await?;
     match between {
-        Between::Nothing | Between::PendingRepair => {}
+        Between::Nothing
+        | Between::PendingRepair
+        | Between::During
+        | Between::DialFailed
+        | Between::Broken => {}
+        Between::Due => unreachable!(),
+        Between::Progress => {
+            {
+                let mut retries = receiver.retries.lock().unwrap();
+                let state = retries.get_mut(&peer).unwrap();
+                for _ in 0..4 {
+                    state.link_retry.failed();
+                }
+                state.link_retry.wake();
+            }
+            let failed = receiver.interrupted_import(peer).await?;
+            hub.sever_links("a");
+            until(|| !service.live.registered(peer)).await;
+            failed();
+            let retries = receiver.retries.lock().unwrap();
+            let state = &retries[&peer];
+            assert!(state.retry.deadline() < state.link_retry.deadline());
+            assert!(matches!(state.pending, RepairWork::All));
+        }
         Between::Write => add(&receiver, 2).await?,
         Between::Authority => {
             let chain = receiver.settings.lock().await.credentials.clone();
@@ -356,7 +438,10 @@ async fn admission_race(between: Between) -> Result<(), Failure> {
     let take = || receiver.take_admission(&service.live, peer, Some(id), &handle, true);
     assert_eq!(
         take().await?.is_some(),
-        between == Between::Nothing,
+        matches!(
+            between,
+            Between::Nothing | Between::Broken | Between::DialFailed
+        ),
         "{between:?}"
     );
     assert!(take().await?.is_none());
@@ -420,4 +505,103 @@ async fn live_reconnect_requires_the_same_link_pass_and_work() -> Result<(), Fai
             Ok(())
         }))
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_a_due_redial_records_the_winning_exchange() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(admission_race(Between::Due)))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_an_interrupted_import_retries_before_the_link_backoff() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(admission_race(Between::Progress)))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_new_work_during_the_greeting_requires_a_new_comparison() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(admission_race(Between::During)))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_a_failed_dial_does_not_invalidate_the_next_comparison() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(admission_race(Between::DialFailed)))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_a_broken_connection_can_reuse_the_next_comparison() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(admission_race(Between::Broken)))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new().run_until(async {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let schema = Schema::parse(r#"{"application":"late_delivery","version":1,"format":10,"tables":[{"name":"notes","class":"replayed","columns":[{"name":"id","type":"text","not_null":true}],"primary_key":["id"]},{"name":"items","class":"replayed","columns":[{"name":"list","type":"text","not_null":true},{"name":"key","type":"text","not_null":true}],"primary_key":["list","key"],"partition_by":["list"]}]}"#)?;
+        let sender = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
+        let mailbox = enrolled_schema(&root.path().join("m"), &hub, "m", Some((&sender,crate::Access::Store)), &schema).await?;
+        let recipient = enrolled_schema(&root.path().join("r"), &hub, "r", Some((&sender,crate::Access::Full)), &schema).await?;
+        targets(&mailbox, std::slice::from_ref(&recipient)).await?;
+        targets(&sender, std::slice::from_ref(&mailbox)).await?;
+        let paused = (mailbox.syncing.lock().await, recipient.syncing.lock().await);
+        mailbox.start_in(crate::SyncMode::Live);
+        recipient.start_in(crate::SyncMode::Live);
+        let peer = recipient.replica.node_key();
+        let service = mailbox.current().ok_or("mailbox service")?;
+        let target = |name: &str| crate::PartitionTarget::Table { table:"items".into(), values:vec![SqlValue::Text(name.into())] };
+        let deposit = async |name: &str| {
+            sender.create_partition(&target(name)).await?;
+            let custodian = mailbox.replica.node_key();
+            let contact = sender.settings.lock().await.peers[&custodian].clone();
+            let network = sender.current().ok_or("sender service")?;
+            let handle = sender.request_link(&*network.transport,custodian,&contact,false).await?;
+            let _lease = network.live.short(custodian);
+            let mut session = handle.open().await?;
+            let sent = session.deliver(&crate::node::delivery::Port { node:&sender, serving:false },false).await?;
+            assert!(sent.deposited > 0);
+            session.close().await?;
+            Ok::<_, Failure>(())
+        };
+        let gate = crate::node::live_links::ScopeReadGate::arm(&service.live, crate::node::live_links::ScopeReadSite::LinkOpen, recipient.app_scopes()[0]);
+        let mut opening = Box::pin(dial_again(&mailbox, peer));
+        tokio::select! {
+            result = &mut opening => { result?; return Err("missed greeting gate".into()); }
+            permit = gate.entered.acquire() => {
+                permit?.forget();
+                deposit("during").await?;
+                gate.resume.add_permits(1);
+                opening.await?;
+            }
+        }
+        for name in ["during","quiet"] {
+            if name == "quiet" {deposit(name).await?;}
+            let mut changed = recipient.sync_events.subscribe();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if !recipient.partition_status(&target(name)).await?.epochs.is_empty() {
+                        return Ok::<_, Failure>(());
+                    }
+                    changed.changed().await?;
+                }
+            }).await??;
+        }
+        recipient.start_in(crate::SyncMode::Manual);
+        mailbox.start_in(crate::SyncMode::Manual);
+        drop(paused);
+        sender.detach().await;
+        mailbox.detach().await;
+        recipient.detach().await;
+        Ok(())
+    }).await
 }

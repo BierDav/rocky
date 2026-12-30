@@ -2249,6 +2249,27 @@ pub(crate) mod tests {
             outgoing,
         }
     }
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_a_missing_first_trade_falls_back_before_the_session_timeout() {
+        let channels = channels();
+        channels
+            .handle
+            .watch_first_trade(crate::tests::Fixture::new().public);
+        let mut waiting = Box::pin(channels.handle.first_peer_report());
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a trade may still arrive"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::select! {
+            biased;
+            report = &mut waiting => assert!(report.is_none()),
+            () = tokio::task::yield_now() => panic!("still waiting for an optional report"),
+        }
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn only_channels_opened_in_the_first_reconcile_can_supply_its_report() {
         let frontier = ScopeFrontier {

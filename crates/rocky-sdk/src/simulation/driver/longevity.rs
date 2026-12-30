@@ -749,7 +749,7 @@ impl Simulation {
                 self.sync(0).await?;
                 if pace.seals_each_batch {
                     self.database(0)?.seal().await?;
-                    self.exchange_with_owner().await?;
+                    self.settled().await?;
                 }
                 self.trace_bases("after own sync").await?;
                 if let Some(device) = offline {

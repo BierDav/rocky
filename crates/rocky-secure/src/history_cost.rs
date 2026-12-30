@@ -18,6 +18,8 @@ pub struct HistoryCost {
     pub cut_headers: usize,
     pub cut_hops: usize,
     pub frame_hops: usize,
+    pub settled_visits: usize,
+    pub path_visits: usize,
 }
 
 thread_local! {

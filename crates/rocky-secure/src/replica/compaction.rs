@@ -255,6 +255,8 @@ impl<A: RowApplication> Inner<A> {
             return Ok(path.clone());
         }
         let seals = tip_path_seals(graph, tip)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::HistoryCost::count(|cost| cost.path_visits += seals.len());
         let ids = seals
             .iter()
             .map(|seal| seal.id().map_err(credential))
@@ -330,6 +332,8 @@ impl<A: RowApplication> Inner<A> {
                 .await?,
         )
         .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::HistoryCost::count(|cost| cost.settled_visits += records.len());
         records
             .into_iter()
             .map(|record| match record.as_slice() {
@@ -405,6 +409,8 @@ impl<A: RowApplication> Inner<A> {
         if let Some(oldest) = finalized.first()
             && let Some(at) = self.path_index(domain, oldest.seal)?
         {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::HistoryCost::count(|cost| cost.path_visits += at);
             for (index, seal) in self.path_ids(domain)?[..at].iter().enumerate() {
                 let behind = i64::try_from(at - index)
                     .map_err(|_| Error::Corrupt("seal path depth".into()))?;
@@ -994,9 +1000,14 @@ struct SealChange {
 fn offset(path: &[SignedSeal], finalized: &[Finalized]) -> Option<usize> {
     match finalized.first() {
         None => Some(0),
-        Some(first) => path
-            .iter()
-            .position(|seal| seal.id().is_ok_and(|id| id == first.seal)),
+        Some(first) => {
+            let at = path
+                .iter()
+                .position(|seal| seal.id().is_ok_and(|id| id == first.seal));
+            #[cfg(any(test, feature = "test-support"))]
+            crate::HistoryCost::count(|cost| cost.path_visits += at.unwrap_or(path.len()));
+            at
+        }
     }
 }
 

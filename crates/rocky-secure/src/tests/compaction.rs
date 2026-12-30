@@ -1441,6 +1441,7 @@ mod receipts;
 mod relief;
 pub(super) mod revoked_signers;
 mod scope_local;
+mod settled_visits;
 mod staged_batches;
 mod staged_switches;
 mod wanted;

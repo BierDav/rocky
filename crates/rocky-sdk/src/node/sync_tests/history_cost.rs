@@ -497,16 +497,26 @@ async fn history_cost_each_migration_opening_is_checked_once_on_reopen() -> Resu
 #[tokio::test]
 async fn history_cost_reopening_checks_as_much_after_3000_seals_as_after_300() -> Result<(), Failure>
 {
-    reopen_after_seals("side", 1).await
+    reopen_after_seals("side", 1, [300, 3000]).await
+}
+
+#[tokio::test]
+async fn history_cost_an_opening_settles_each_missed_seal_with_the_same_work() -> Result<(), Failure>
+{
+    reopen_after_seals("main", 2, [50, 500]).await
 }
 
 #[tokio::test]
 #[ignore = "minutes: the first opening settles thousands of unsettled seals one by one"]
 async fn history_cost_reopening_after_3000_followed_seals() -> Result<(), Failure> {
-    reopen_after_seals("main", 2).await
+    reopen_after_seals("main", 2, [300, 3000]).await
 }
 
-async fn reopen_after_seals(bookmark: &str, openings: usize) -> Result<(), Failure> {
+async fn reopen_after_seals(
+    bookmark: &str,
+    openings: usize,
+    sizes: [usize; 2],
+) -> Result<(), Failure> {
     use crate::{Configuration, Database, SyncMode, database::Install};
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -524,7 +534,7 @@ async fn reopen_after_seals(bookmark: &str, openings: usize) -> Result<(), Failu
             )
             .await?;
             let mut reopened = Vec::new();
-            for seals in [300, 3000] {
+            for seals in sizes {
                 let node = hosted.node.upgrade().ok_or("created node")?;
                 let scope = node.domain().scope;
                 let existing = node.replica.shared_tip_graph(scope).await?.seals().len();
@@ -542,20 +552,26 @@ async fn reopen_after_seals(bookmark: &str, openings: usize) -> Result<(), Failu
                     let elapsed = started.elapsed();
                     let work = rocky_secure::HistoryCost::take();
                     println!(
-                        "history-r11 bookmark={bookmark} opening={opening} seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} blocks={} block_bytes={} open_us={}",
+                        "history-r11 bookmark={bookmark} opening={opening} seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} blocks={} block_bytes={} settled_visits={} path_visits={} open_us={}",
                         work.raw_scans,
                         work.raw_read,
                         work.stored_decodes,
                         work.historic_checks,
                         work.blocks_read,
                         work.block_bytes,
+                        work.settled_visits,
+                        work.path_visits,
                         elapsed.as_micros()
                     );
-                    reopened.push((bytes, work));
+                    reopened.push((seals, bytes, work));
                 }
             }
             hosted.database.close().await?;
-            for (bytes, work) in &reopened {
+            for (seals, bytes, work) in &reopened {
+                assert!(
+                    work.settled_visits + work.path_visits <= 60 * seals,
+                    "{seals} seals: {work:?}"
+                );
                 assert_eq!(work.raw_scans, 1);
                 assert_eq!(work.raw_read as u64, *bytes);
                 assert_eq!(work.blocks_read, work.stored_decodes.div_ceil(256));
@@ -565,7 +581,7 @@ async fn reopen_after_seals(bookmark: &str, openings: usize) -> Result<(), Failu
             assert!(
                 reopened
                     .iter()
-                    .all(|(_, work)| work.historic_checks == 64)
+                    .all(|(_, _, work)| work.historic_checks == 64)
             );
             Ok(())
         })

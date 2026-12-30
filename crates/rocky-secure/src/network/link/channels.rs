@@ -749,7 +749,7 @@ impl Handle {
     }
     pub(super) async fn first_peer_report(&self) -> Option<ScopeFrontier> {
         let mut events = self.events.subscribe();
-        timeout(TIMEOUT, async {
+        timeout(Duration::from_secs(1), async {
             loop {
                 events.borrow_and_update();
                 {

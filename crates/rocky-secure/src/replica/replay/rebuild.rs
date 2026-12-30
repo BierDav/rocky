@@ -12,6 +12,8 @@ use rocky_credentials::SignedSeal;
 pub(in crate::replica) const NO_COMMON_SEAL: &str =
     "linked tables need a peer checkpoint at a common seal or later";
 
+const LACKS_WRITES_BEFORE_A_SEAL: &str = "a table lacks writes that a final seal covers";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Rederived {
     Unmarked,
@@ -742,6 +744,9 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Rederived::NotTried("a direct import fills a scope"));
             }
+            if self.unproven_cuts_wait(domain, time).await?.is_some() {
+                return Ok(Rederived::NotTried(LACKS_WRITES_BEFORE_A_SEAL));
+            }
             let inputs = self.rederive_inputs().await?;
             if let Some([SqlValue::Blob(stuck), SqlValue::Text(violation)]) = rows(
                 &self.conn,
@@ -761,6 +766,7 @@ impl<A: RowApplication> Inner<A> {
                         .execute("DELETE FROM secure_replayed_rederive WHERE scope=?", [*id])
                         .await?;
                 }
+                self.place_proven_cuts(domain, time).await?;
                 Box::pin(self.replay_checked(time, true)).await
             }
             .await;
@@ -1115,11 +1121,11 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<(), Error> {
         match id {
             Some(id) => self.conn.execute(
-                "DELETE FROM secure_kept_outcomes WHERE scope=?1 AND hash IN(SELECT hash FROM secure_replayed WHERE scope=?1)",
+                "DELETE FROM secure_kept_outcomes AS k WHERE scope=?1 AND EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash AND r.scope=?1 AND (r.sealed=1 OR k.sealed=0))",
                 [id],
             ).await?,
             None => self.conn.execute(
-                "DELETE FROM secure_kept_outcomes WHERE hash IN(SELECT hash FROM secure_replayed)",
+                "DELETE FROM secure_kept_outcomes AS k WHERE EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash AND (r.sealed=1 OR k.sealed=0))",
                 (),
             ).await?,
         };

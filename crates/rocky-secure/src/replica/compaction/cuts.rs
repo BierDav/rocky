@@ -220,8 +220,12 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) async fn scopes_with_unproven_cuts(&self, domain: Scope) -> Result<Vec<i64>, Error> {
-        collect_rows(
+    async fn followed_scopes_with_unproven_cuts(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Vec<(i64, ResourceScope)>, Error> {
+        let unproven = collect_rows(
             self.conn
                 .query(
                     "SELECT DISTINCT scope FROM secure_seal_bounds WHERE domain=? AND position IS NULL",
@@ -229,29 +233,67 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?,
         )
-        .await?
-        .iter()
-        .map(|row| match row.as_slice() {
-            [SqlValue::Integer(id)] => Ok(*id),
-            _ => Err(Error::Corrupt("unproven seal cut".into())),
-        })
-        .collect()
+        .await?;
+        if unproven.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .readiness_scopes_at(domain, time)
+            .await?
+            .into_iter()
+            .filter_map(|(scope, id)| Some((id?, scope)))
+            .filter(|(id, _)| unproven.contains(&vec![SqlValue::Integer(*id)]))
+            .collect())
     }
 
-    pub(super) async fn place_proven_cuts(
+    pub(in crate::replica) async fn mark_unproven_cuts(
         &self,
         domain: Scope,
         time: u64,
-    ) -> Result<PlacedCuts, Error> {
-        let mut placed = PlacedCuts::default();
-        for id in self.scopes_with_unproven_cuts(domain).await? {
-            let scope = self.scope_of_id(id).await?;
-            match self.place_cuts_if_proven(scope, id, time).await? {
-                None => placed.replay |= self.replayed_scope(scope),
-                Some(wait) => placed.wait = placed.wait.or(Some(wait)),
+    ) -> Result<(), Error> {
+        for (id, scope) in self
+            .followed_scopes_with_unproven_cuts(domain, time)
+            .await?
+        {
+            if self.replayed_scope(scope) {
+                self.mark_rederive(Some(id)).await?;
             }
         }
-        Ok(placed)
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn place_proven_cuts(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<bool, Error> {
+        let mut replay = false;
+        for (id, scope) in self
+            .followed_scopes_with_unproven_cuts(domain, time)
+            .await?
+        {
+            if self.unproven_cut_wait(scope, id, time).await?.is_none() {
+                self.place_cuts(scope, id).await?;
+                replay |= self.replayed_scope(scope);
+            }
+        }
+        Ok(replay)
+    }
+
+    pub(in crate::replica) async fn unproven_cuts_wait(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        for (id, scope) in self
+            .followed_scopes_with_unproven_cuts(domain, time)
+            .await?
+        {
+            if let Some(wait) = self.unproven_cut_wait(scope, id, time).await? {
+                return Ok(Some(wait));
+            }
+        }
+        Ok(None)
     }
 
     pub(in crate::replica) async fn doubt_cuts_after(
@@ -268,31 +310,33 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        if self.newest_unproven_seal(id).await?.is_some() {
+            self.mark_rederive(Some(id)).await?;
+        }
         Ok(())
     }
 
-    pub(in crate::replica) async fn place_cuts_if_proven(
+    async fn unproven_cut_wait(
         &self,
         scope: ResourceScope,
         id: i64,
         time: u64,
     ) -> Result<Option<FinalizationWait>, Error> {
-        if let Some(newest) = self.newest_unproven_seal(id).await? {
-            let seal = self.known_seal(scope, newest)?;
-            let wait = self
-                .seal_coverage_waits_with_unverified(
-                    scope.domain,
-                    seal,
-                    None,
-                    &[(scope, Some(id))],
-                    Some(&BTreeSet::from([scope])),
-                    time,
-                )
-                .await?;
-            if wait.is_some() {
-                return Ok(wait);
-            }
-        }
+        let Some(newest) = self.newest_unproven_seal(id).await? else {
+            return Ok(None);
+        };
+        self.seal_coverage_waits_with_unverified(
+            scope.domain,
+            self.known_seal(scope, newest)?,
+            None,
+            &[(scope, Some(id))],
+            Some(&BTreeSet::from([scope])),
+            time,
+        )
+        .await
+    }
+
+    async fn place_cuts(&self, scope: ResourceScope, id: i64) -> Result<(), Error> {
         self.conn
             .execute(
                 "UPDATE secure_seal_bounds SET position=0 WHERE scope=? AND position IS NULL",
@@ -303,8 +347,7 @@ impl<A: RowApplication> Inner<A> {
             .checkpoint_record(id, true)
             .await?
             .map_or(0, |record| record.position);
-        self.reposition_cuts(scope, id, floor).await?;
-        Ok(None)
+        self.reposition_cuts(scope, id, floor).await
     }
 
     async fn newest_unproven_seal(&self, id: i64) -> Result<Option<Commitment>, Error> {
@@ -564,12 +607,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
-}
-
-#[derive(Default)]
-pub(super) struct PlacedCuts {
-    pub(super) replay: bool,
-    pub(super) wait: Option<FinalizationWait>,
 }
 
 struct Returned {

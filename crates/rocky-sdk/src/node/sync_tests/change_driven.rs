@@ -527,6 +527,7 @@ async fn going_online_does_not_republish_offline() -> Result<(), Failure> {
 }
 
 mod live_links;
+mod reconnect;
 
 #[tokio::test(start_paused = true)]
 async fn a_retry_wakeup_still_initializes_an_unattempted_peer() -> Result<(), Failure> {

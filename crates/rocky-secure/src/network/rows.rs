@@ -248,6 +248,10 @@ impl NativeSession {
         quota: usize,
     ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
+        #[cfg(any(test, feature = "qualification"))]
+        if let SessionIo::Channel(io) = &self.stream {
+            io.record_trade();
+        }
         let lacked = match replica.recorded_frontier(self.peer, scope).await? {
             Some(recorded) => Some(
                 replica

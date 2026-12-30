@@ -663,7 +663,7 @@ impl NativeSession {
                 Message::Publication(PublicationMessage::Receipt(receipt)) => Some(receipt),
                 _ => None,
             };
-            io.record_sent(family, part, length, receipt);
+            io.record_sent(&message, family, part, length, receipt);
         }
         self.sent = self
             .sent

@@ -17,6 +17,13 @@ type Queued = (Vec<u8>, OwnedSemaphorePermit);
 #[cfg(any(test, feature = "qualification"))]
 #[derive(Clone, Debug, Default)]
 pub struct Traffic {
+    pub reconciliations: u64,
+    pub admitted_scopes: usize,
+    pub queried_scopes: usize,
+    pub trades: usize,
+    pub ranges: usize,
+    pub row_frames: usize,
+    pub published_frames: usize,
     pub sessions: usize,
     pub signed_bytes: usize,
     pub data_frames: usize,
@@ -520,11 +527,16 @@ impl Handle {
     }
     #[cfg(any(test, feature = "qualification"))]
     pub fn traffic(&self) -> Traffic {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .traffic
-            .clone()
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Traffic {
+            reconciliations: state.next_reconcile,
+            admitted_scopes: self
+                .admission
+                .proved
+                .intersection(&self.admission.offered)
+                .count(),
+            ..state.traffic.clone()
+        }
     }
     fn queue_locked(&self, state: &mut State, frame: Frame) {
         if state.closed || self.send.is_closed() {
@@ -1073,8 +1085,18 @@ impl Io {
         self.handle.readmit.notify_one();
     }
     #[cfg(any(test, feature = "qualification"))]
-    pub(crate) fn record_sent(
+    pub(crate) fn record_trade(&self) {
+        let mut state = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.traffic.trades += 1;
+    }
+    #[cfg(any(test, feature = "qualification"))]
+    pub(in crate::network) fn record_sent(
         &self,
+        message: &crate::network::Message,
         family: &'static str,
         part: Option<&'static str>,
         bytes: usize,
@@ -1085,7 +1107,21 @@ impl Io {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        use crate::network::{FrontierMessage, Message as Request, PublicationMessage, RowMessage};
         let traffic = &mut state.traffic;
+        match message {
+            Request::Frontiers(FrontierMessage::FrontiersQuery { frontiers, .. }) => {
+                traffic.queried_scopes += frontiers.len()
+            }
+            Request::Rows(RowMessage::Range { .. }) => traffic.ranges += 1,
+            Request::Rows(
+                RowMessage::RangeFrames { frames, .. } | RowMessage::Push { frames, .. },
+            ) => traffic.row_frames += frames.len(),
+            Request::Publication(PublicationMessage::Page { frames, .. }) => {
+                traffic.published_frames += frames.len()
+            }
+            _ => {}
+        }
         traffic.signed_bytes = traffic.signed_bytes.saturating_add(bytes);
         *traffic.families.entry(family).or_default() += 1;
         if let Some(part) = part {

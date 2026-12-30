@@ -202,6 +202,55 @@ async fn another_connection_sees_writes_made_after_a_checked_opening() {
     assert_eq!(statement_count(&device.path), 16);
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn log_length(path: &Path) -> Option<u64> {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    std::fs::metadata(log).ok().map(|log| log.len())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn a_reader_that_never_owned_the_file_leaves_the_log_of_the_running_database() {
+    for loses_the_opening in [true, false] {
+        let device = Device::new(10).await;
+        let config = || {
+            device
+                .f
+                .config(&device.key, device.f.full(), &[device.f.public])
+        };
+        assert_eq!(log_length(&device.path), None);
+        let reader = ReplicaFile::check(&device.path).await.unwrap();
+        let owner = EncryptedReplica::open(&device.path, device.f.app(), config())
+            .await
+            .unwrap();
+        raw(&device.path)
+            .rows("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .unwrap();
+        assert_eq!(log_length(&device.path), Some(0));
+        if loses_the_opening {
+            let refused = EncryptedReplica::open_checked(reader, device.f.app(), config(), None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(refused.contains("already open"), "{refused}");
+        } else {
+            drop(reader);
+        }
+        assert_eq!(log_length(&device.path), Some(0));
+        owner
+            .receive_tip_statements(&device.moves("second", 5))
+            .await
+            .unwrap();
+        owner.flush().await.unwrap();
+        assert_eq!(statement_count(&device.path), 16);
+        owner.close().await;
+        assert_eq!(statement_count(&device.path), 16);
+        assert_eq!(log_length(&device.path), None);
+    }
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
     let device = Device::new(600).await;

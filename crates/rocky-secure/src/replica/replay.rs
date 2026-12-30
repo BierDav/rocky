@@ -835,7 +835,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .author_tip(scope, id, inner.config.node.public_key())
                 .await?;
             inner
-                .author_record_frame((scope, tip), now()?, record)
+                .author_record_frame((scope, tip), now()?, record.clone())
                 .await?;
             Ok(())
         })

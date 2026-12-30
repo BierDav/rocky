@@ -489,6 +489,8 @@ async fn a_returned_transaction_keeps_its_era_when_half_of_it_waits_across_a_res
     pruned_write_returns(RestoresFrom::OneOlderBaseBeforeARestart, Writes::TwoTables).await;
 }
 
+const UNPROVEN_CUTS: &str = "SELECT COUNT(*) FROM secure_seal_bounds WHERE position IS NULL";
+
 async fn label(replica: &Replica, key: &str) {
     identity_insert(
         &session(replica).await,
@@ -648,6 +650,90 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
     );
     assert_eq!(select(&a, title).await, expected);
     for scope in scopes {
+        a.audit(scope).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn no_seal_is_final_while_a_table_on_an_older_base_lacks_its_pruned_writes() {
+    let lineage = Lineage::pinned(221);
+    let dir = Scratch::new().await;
+    let keys = [222, 223].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
+    for replica in [&a, &b] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, "x", "first").await;
+    label(&a, "first").await;
+    seal(&lineage, &a).await;
+    for scope in [items, tags] {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    b.compact(lineage.domain, 0).await.unwrap();
+    list_checkpoints(&lineage, &b).await;
+
+    label(&a, "pruned").await;
+    insert(&a, "with the pruned label", "sealed").await;
+    seal(&lineage, &a).await;
+    insert(&a, "after the pruned label", "sealed").await;
+    let shared = seal(&lineage, &a).await.id().unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    for scope in [items, tags] {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    }
+    copies(&a, items, 64).await;
+    copies(&a, tags, 0).await;
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(lost.id().unwrap()));
+    assert!(report.pruned > 0, "{report:?}");
+    let shared_cuts = format!(
+        "SELECT COUNT(*) FROM secure_seal_bounds WHERE seal=X'{}'",
+        hex(&shared)
+    );
+    assert_eq!(
+        scalar(&a, &shared_cuts).await,
+        1,
+        "only the table that kept its writes"
+    );
+
+    let (winner, statements) = rival(&lineage, &lost);
+    let winner = winner.id().unwrap();
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in [items, tags] {
+        import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
+    }
+    a.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    let finalized = async |replica: &Replica| {
+        let status = replica.compaction_status(lineage.domain).await.unwrap();
+        status.finalized
+    };
+    assert_ne!(finalized(&a).await, Some(winner));
+    let compacted = a.compact(lineage.domain, 0).await.unwrap().compacted;
+    assert_ne!(compacted, Some(winner));
+    let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
+    assert!(needs.iter().any(|need| need.scope == tags), "{needs:?}");
+
+    for scope in [items, tags] {
+        sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+    }
+    a.settle().await.unwrap();
+    for scope in [items, tags] {
+        a.restored(scope).await.unwrap();
+    }
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert_eq!(finalized(&a).await, Some(winner));
+    assert_eq!(scalar(&a, UNPROVEN_CUTS).await, 0);
+    assert_eq!(
+        select(&a, "SELECT key FROM tags ORDER BY key").await,
+        [vec![text("first")], vec![text("pruned")]]
+    );
+    for scope in [items, tags] {
         a.audit(scope).await.unwrap();
     }
 }

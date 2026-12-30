@@ -485,7 +485,7 @@ impl<A: RowApplication> Inner<A> {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => {
                 let signed = graph.seal_by_id(seal).map_err(credential)?;
-                unknown.insert(tips::SealPaths::sealed(signed))
+                unknown.insert(self.sealed_paths(signed)?)
             }
         };
         let extension = &header.extensions;

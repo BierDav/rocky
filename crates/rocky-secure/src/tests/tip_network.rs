@@ -647,6 +647,172 @@ async fn missing_tip_ancestry_refuses_the_handshake_instead_of_silently_truncati
     assert!(ids(&b).await.is_empty());
 }
 
+async fn damage(replica: &EncryptedReplica<Employees>, id: Commitment, bytes: Vec<u8>) {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let changed = inner
+        .conn
+        .execute(
+            "UPDATE secure_tip_statements SET statement=? WHERE digest=?",
+            [bytes, id.to_vec()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+async fn stored_bytes(replica: &EncryptedReplica<Employees>, id: Commitment) -> Vec<u8> {
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let rows = inner
+        .conn
+        .connection()
+        .rows(
+            "SELECT statement FROM secure_tip_statements WHERE digest=?",
+            [id.to_vec()],
+        )
+        .unwrap();
+    match rows.first().map(Vec::as_slice) {
+        Some([crate::sqlite::Value::Blob(bytes)]) => bytes.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn damaged_forms(genuine: &TipStatement, another: &TipStatement) -> [Vec<u8>; 4] {
+    let mut signature = encode(genuine).unwrap();
+    *signature.last_mut().unwrap() ^= 1;
+    let decoded: TipStatement = rocky_credentials::decode_bounded(&signature, 64 * 1024).unwrap();
+    assert_ne!(decoded.id().unwrap(), genuine.id().unwrap());
+    [vec![0; 9], Vec::new(), encode(another).unwrap(), signature]
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_damaged_statement_reaches_a_peer_intact_and_is_restored() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let (alice, bob) = (PrivateKey::new(), PrivateKey::new());
+    let a = super::revocations::open(&f, &dir, "source.db", &alice).await;
+    let b = super::revocations::open(&f, &dir, "target.db", &bob).await;
+    let genesis = a.followed_tip().await;
+    let statements: Vec<_> = (0..5)
+        .map(|i| movement(&f, &format!("new-{i}"), None, genesis))
+        .collect();
+    a.receive_tip_statements(&statements).await.unwrap();
+    for (statement, bytes) in statements
+        .iter()
+        .zip(damaged_forms(&statements[3], &statements[4]))
+    {
+        damage(&a, statement.id().unwrap(), bytes).await;
+    }
+    let (left, right) = super::revocations::hello((&alice, &a), (&bob, &b), &f).await;
+    assert_eq!(left.unwrap().statements_sent, statements.len());
+    assert_eq!(right.unwrap().statements_sent, 0);
+    assert_eq!(ids(&b).await, ids(&a).await);
+    for statement in &statements {
+        let id = statement.id().unwrap();
+        for replica in [&a, &b] {
+            assert_eq!(stored_bytes(replica, id).await, encode(statement).unwrap());
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn every_page_of_stored_statements_replaces_damaged_ones() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let a = super::revocations::open(&f, &dir, "source.db", &PrivateKey::new()).await;
+    let genesis = a.followed_tip().await;
+    let mut statements = vec![
+        movement(&f, "first", None, genesis),
+        movement(&f, "second", None, genesis),
+        movement(&f, "third", None, genesis),
+    ];
+    statements.sort_by_key(|statement| statement.id().unwrap());
+    a.receive_tip_statements(&statements).await.unwrap();
+    let wanted: Vec<_> = statements.iter().map(|s| s.id().unwrap()).collect();
+    let reversed: Vec<_> = wanted.iter().rev().copied().collect();
+    let encoded =
+        |page: &[TipStatement]| page.iter().map(|s| encode(s).unwrap()).collect::<Vec<_>>();
+    for bytes in damaged_forms(&statements[1], &statements[2]) {
+        damage(&a, wanted[1], bytes.clone()).await;
+        let listed = a.listed_tip_statements(&wanted).await.unwrap();
+        assert_eq!(encoded(&listed), encoded(&statements));
+        assert_eq!(stored_bytes(&a, wanted[1]).await, encoded(&statements)[1]);
+
+        damage(&a, wanted[1], bytes.clone()).await;
+        let mut requested = a.tip_statements_by_id(&reversed).await.unwrap();
+        requested.reverse();
+        assert_eq!(encoded(&requested), encoded(&statements));
+        assert_eq!(stored_bytes(&a, wanted[1]).await, encoded(&statements)[1]);
+
+        damage(&a, wanted[1], bytes).await;
+        let page = a.tip_statements(None, 32).await.unwrap();
+        assert_eq!(encoded(&page), encoded(&statements));
+        assert_eq!(stored_bytes(&a, wanted[1]).await, encoded(&statements)[1]);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_damaged_statement_is_sent_intact_even_if_it_cannot_be_written_back() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let a = super::revocations::open(&f, &dir, "source.db", &PrivateKey::new()).await;
+    let statement = movement(&f, "first", None, a.followed_tip().await);
+    let id = statement.id().unwrap();
+    a.receive_tip_statements(std::slice::from_ref(&statement))
+        .await
+        .unwrap();
+    damage(&a, id, vec![0; 9]).await;
+    let run = async |sql: &'static str| {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner.conn.connection().run_now(sql).unwrap();
+    };
+    run("CREATE TRIGGER refuse BEFORE UPDATE ON secure_tip_statements BEGIN SELECT RAISE(ABORT,'refused'); END").await;
+    let sent = a.listed_tip_statements(&[id]).await.unwrap();
+    assert_eq!(encode(&sent[0]).unwrap(), encode(&statement).unwrap());
+    assert_eq!(stored_bytes(&a, id).await, vec![0; 9]);
+    run("DROP TRIGGER refuse").await;
+    a.listed_tip_statements(&[id]).await.unwrap();
+    assert_eq!(stored_bytes(&a, id).await, encode(&statement).unwrap());
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_damaged_statement_without_a_genuine_copy_never_leaves_the_device() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let a = super::revocations::open(&f, &dir, "source.db", &PrivateKey::new()).await;
+    let genesis = a.followed_tip().await;
+    let (held, unknown) = (
+        movement(&f, "held", None, genesis),
+        movement(&f, "unknown", None, genesis),
+    );
+    a.receive_tip_statements(std::slice::from_ref(&held))
+        .await
+        .unwrap();
+    let (held_id, unknown_id) = (held.id().unwrap(), unknown.id().unwrap());
+    {
+        let inner = a.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute(
+                "INSERT INTO secure_tip_statements(digest,statement) VALUES(?,x'00')",
+                [unknown_id.to_vec()],
+            )
+            .await
+            .unwrap();
+    }
+    for bytes in damaged_forms(&unknown, &held) {
+        damage(&a, unknown_id, bytes.clone()).await;
+        for refused in [
+            a.listed_tip_statements(&[unknown_id]).await,
+            a.tip_statements_by_id(&[held_id, unknown_id]).await,
+            a.tip_statements(None, 32).await,
+        ] {
+            assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
+        }
+        assert_eq!(stored_bytes(&a, unknown_id).await, bytes);
+        assert_eq!(a.tip_statements_by_id(&[held_id]).await.unwrap().len(), 1);
+    }
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_handshake_reads_only_the_statements_the_peer_lacks() {
     let f = Fixture::new();

@@ -542,25 +542,21 @@ async fn own_blocks_made_for_another_database_are_not_trusted() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_statement_accepted_by_mistake_is_found_within_one_round_of_openings() {
     let device = Device::new(300).await;
-    let forged = device.forged();
-    let id = forged.id().unwrap();
-    store_statement(&device.path, id, encode(&forged).unwrap());
-    let (replica, _) = {
-        let mut statements = vec![forged];
-        statements.extend(device.moves("first", 300));
-        replace_blocks(
-            &device.path,
-            &blocks_signed_by(&device.key, device.prover(), &statements),
-        );
-        match device.try_open().await {
-            Ok(opened) => opened,
-            Err(error) => {
-                assert!(matches!(error, Error::Rejected(_)));
-                return;
-            }
-        }
-    };
-    replica.close().await;
+    let last_of_the_first_turn = statement_ids(&device.path)[CHECKED_AGAIN_PER_OPENING];
+    let forged = std::iter::repeat_with(|| device.forged())
+        .find(|forged| forged.id().unwrap() > last_of_the_first_turn)
+        .unwrap();
+    store_statement(&device.path, forged.id().unwrap(), encode(&forged).unwrap());
+    let mut statements = vec![forged];
+    statements.extend(device.moves("first", 300));
+    replace_blocks(
+        &device.path,
+        &blocks_signed_by(&device.key, device.prover(), &statements),
+    );
+    raw(&device.path)
+        .run_now("DELETE FROM secure_authority_state WHERE key='proven-history-turn'")
+        .unwrap();
+    device.reopen().await.unwrap();
     let round = statement_count(&device.path).div_ceil(CHECKED_AGAIN_PER_OPENING);
     for _ in 1..round {
         if let Err(error) = device.reopen().await {

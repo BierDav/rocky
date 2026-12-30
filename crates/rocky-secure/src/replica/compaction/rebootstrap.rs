@@ -236,7 +236,10 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let listed = Arc::new(listed);
-        cache().listed = HashMap::from([(context, Arc::clone(&listed))]);
+        let mut cache = cache();
+        cache.listed.retain(|known, _| known.domain != domain);
+        cache.listed.insert(context, Arc::clone(&listed));
+        drop(cache);
         Ok(listed)
     }
     async fn first_seal_past_base(&self, domain: Scope, id: i64) -> Result<usize, Error> {

@@ -32,14 +32,14 @@ mod crypto;
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use compaction::LEFT_OUT_OF_BASE;
-#[cfg(test)]
-pub(crate) use compaction::LISTING_SCANS;
 pub(crate) use compaction::UnlistedRepair;
 #[cfg(test)]
 pub(crate) use compaction::VERDICT_WAITS;
 pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
+#[cfg(test)]
+pub(crate) use compaction::{LISTING_SCANS, TABLES_WITH_UNPROVEN_CUTS};
 #[cfg(test)]
 pub(crate) use replay::KEY_WAITS;
 #[cfg(any(test, feature = "qualification"))]

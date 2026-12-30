@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const TABLES_WITH_UNPROVEN_CUTS: &str = "SELECT s.id FROM secure_scope_state s WHERE EXISTS(SELECT 1 FROM secure_seal_bounds b WHERE b.scope=s.id AND b.position IS NULL)";
+
 impl<A: RowApplication> Inner<A> {
     pub(super) async fn newest_cut(
         &self,
@@ -225,15 +227,7 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         time: u64,
     ) -> Result<Vec<(i64, ResourceScope)>, Error> {
-        let unproven = collect_rows(
-            self.conn
-                .query(
-                    "SELECT DISTINCT scope FROM secure_seal_bounds WHERE domain=? AND position IS NULL",
-                    [encode(&domain)?],
-                )
-                .await?,
-        )
-        .await?;
+        let unproven = rows(&self.conn, TABLES_WITH_UNPROVEN_CUTS).await?;
         if unproven.is_empty() {
             return Ok(Vec::new());
         }
@@ -244,6 +238,26 @@ impl<A: RowApplication> Inner<A> {
             .filter_map(|(scope, id)| Some((id?, scope)))
             .filter(|(id, _)| unproven.contains(&vec![SqlValue::Integer(*id)]))
             .collect())
+    }
+
+    pub(in crate::replica) async fn unfollowed_tables_with_unproven_cuts(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<BTreeSet<i64>, Error> {
+        let mut unfollowed = BTreeSet::new();
+        for row in rows(&self.conn, TABLES_WITH_UNPROVEN_CUTS).await? {
+            let [SqlValue::Integer(id)] = row.as_slice() else {
+                return Err(Error::Corrupt("table with an unproven cut".into()));
+            };
+            unfollowed.insert(*id);
+        }
+        if !unfollowed.is_empty() {
+            for (_, id) in self.readiness_scopes_at(domain, time).await? {
+                unfollowed.retain(|known| Some(*known) != id);
+            }
+        }
+        Ok(unfollowed)
     }
 
     pub(in crate::replica) async fn tables_with_unproven_cuts(
@@ -281,6 +295,31 @@ impl<A: RowApplication> Inner<A> {
             tables.lack_with(id, self.linked_scopes_of(scope).await?);
         }
         Ok(tables)
+    }
+
+    pub(in crate::replica) async fn tables_left_out_of_a_rebuild(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<BTreeSet<i64>, Error> {
+        let mut left_out = self.tables_with_unproven_cuts(domain, time).await?.lacking;
+        left_out.extend(
+            self.unfollowed_tables_with_unproven_cuts(domain, time)
+                .await?,
+        );
+        if self.compaction_lost(domain).await?.is_none() {
+            return Ok(left_out);
+        }
+        for (scope, id) in self.domain_scopes(domain).await? {
+            let Some(base) = self.base_seal(id).await? else {
+                continue;
+            };
+            if self.path_index(domain, base)?.is_none() {
+                left_out.insert(id);
+                left_out.extend(self.linked_scopes_of(scope).await?);
+            }
+        }
+        Ok(left_out)
     }
 
     async fn shares_open_transactions_with(&self, id: i64) -> Result<BTreeSet<i64>, Error> {
@@ -378,26 +417,47 @@ impl<A: RowApplication> Inner<A> {
         self.reposition_cuts(scope, id, floor).await
     }
 
+    pub(in crate::replica) async fn lacks_only_later_writes(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<bool, Error> {
+        if self.base_off_path(scope, id).await? || self.newest_unproven_seal(id).await?.is_some() {
+            return Ok(false);
+        }
+        match self.latest_cut(id).await? {
+            Some(cut) => self.follows_decision(cut.seal),
+            None => Ok(false),
+        }
+    }
+
     async fn newest_unproven_seal(&self, id: i64) -> Result<Option<Commitment>, Error> {
-        for cut in collect_rows(
-            self.conn
-                .query(
-                    "SELECT seal FROM secure_seal_bounds WHERE scope=? AND position IS NULL ORDER BY depth DESC",
-                    [id],
-                )
-                .await?,
-        )
-        .await?
-        {
-            let [SqlValue::Blob(seal)] = cut.as_slice() else {
-                return Err(Error::Corrupt("unproven seal cut".into()));
-            };
-            let seal = checkpoint::row_of(seal)?;
-            if self.follows_decision(seal)? {
-                return Ok(Some(seal));
+        const CUTS_PER_READ: usize = 16;
+        let mut before = i64::MAX;
+        loop {
+            let cuts = collect_rows(
+                self.conn
+                    .query(
+                        "SELECT depth,seal FROM secure_seal_bounds WHERE scope=? AND depth<? AND position IS NULL ORDER BY depth DESC LIMIT ?",
+                        [id, before, CUTS_PER_READ as i64],
+                    )
+                    .await?,
+            )
+            .await?;
+            for cut in &cuts {
+                let [SqlValue::Integer(depth), SqlValue::Blob(seal)] = cut.as_slice() else {
+                    return Err(Error::Corrupt("unproven seal cut".into()));
+                };
+                before = *depth;
+                let seal = checkpoint::row_of(seal)?;
+                if self.follows_decision(seal)? {
+                    return Ok(Some(seal));
+                }
+            }
+            if cuts.len() < CUTS_PER_READ {
+                return Ok(None);
             }
         }
-        Ok(None)
     }
 
     pub(in crate::replica) async fn invalidate_cuts_from(

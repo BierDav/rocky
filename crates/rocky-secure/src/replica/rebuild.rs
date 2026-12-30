@@ -24,8 +24,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
         if !inner.pending_heads_on_the_path(scope).await?.is_empty() {
             return Err(denied("projection rebuild has unresolved inputs"));
         }
-        let unaligned = transaction!(inner, |inner| {
-            let unaligned = inner
+        let not_rebuilt = transaction!(inner, |inner| {
+            let not_rebuilt = inner
                 .rebuild_rows(scope)
                 .await?
                 .map_err(|broken| broken.refuses(Rebuilding::Projection))?;
@@ -34,10 +34,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.fail_before_commit -= 1;
                 return Err(Error::InjectedFailure);
             }
-            Ok(unaligned)
+            Ok(not_rebuilt)
         })?;
         inner.publish_revision().await?;
-        blockers::refuse(inner.unaligned_blockers(&unaligned).await?)
+        let mut blocked = inner.unaligned_blockers(&not_rebuilt.unaligned).await?;
+        blocked.extend(
+            inner
+                .left_out_blockers(scope, &not_rebuilt.left_out)
+                .await?,
+        );
+        blockers::refuse(blocked)
     }
 }
 
@@ -45,24 +51,29 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn rebuild_rows(
         &self,
         scope: ResourceScope,
-    ) -> Result<Result<BTreeSet<i64>, replay::BrokenReference>, Error> {
-        let unaligned = if self.replayed_scope(scope) {
+    ) -> Result<Result<replay::NotRebuilt, replay::BrokenReference>, Error> {
+        let not_rebuilt = if self.replayed_scope(scope) {
             match self.replay_deferring_unaligned(now()?).await? {
-                Ok(unaligned) => unaligned,
+                Ok(not_rebuilt) => not_rebuilt,
                 Err(broken) => return Ok(Err(broken)),
             }
         } else {
             self.restore_rows(scope, i64::MAX).await?;
             self.reproject(scope).await?;
-            BTreeSet::new()
+            replay::NotRebuilt::default()
         };
+        if let Some(id) = self.find_scope_id(scope).await?
+            && not_rebuilt.left_out.contains(&id)
+        {
+            self.mark_rederive(Some(id)).await?;
+        }
         self.conn
             .execute(
                 "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
                 (),
             )
             .await?;
-        Ok(Ok(unaligned))
+        Ok(Ok(not_rebuilt))
     }
     pub(super) async fn restore_rows(
         &self,

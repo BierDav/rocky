@@ -16,6 +16,9 @@ pub(in crate::replica) const NOT_TRIED_YET: &str = "not tried yet";
 
 const LACKS_WRITES_BEFORE_A_SEAL: &str = "a table lacks writes that a final seal covers";
 
+pub(in crate::replica) const LEFT_OUT_OF_THE_REBUILD: &str =
+    "the table waits for writes or a checkpoint from a peer";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Rederived {
     Unmarked,
@@ -85,9 +88,22 @@ pub(in crate::replica) struct WaitingToRederive {
     pub(in crate::replica) tables: BTreeSet<String>,
 }
 
+struct RecordedDecision {
+    transaction: Commitment,
+    dropped: Option<Dropped>,
+    stands: bool,
+}
+
 struct Replayed {
     withheld: Vec<i64>,
     unaligned: BTreeSet<i64>,
+    left_out: BTreeSet<i64>,
+}
+
+#[derive(Default)]
+pub(in crate::replica) struct NotRebuilt {
+    pub(in crate::replica) unaligned: BTreeSet<i64>,
+    pub(in crate::replica) left_out: BTreeSet<i64>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -632,6 +648,7 @@ impl<A: RowApplication> Inner<A> {
         }
     }
     async fn keep_outcomes(&self, id: i64) -> Result<(), Error> {
+        self.release_displaced_decisions().await?;
         self.keep_outcomes_where(
             "scope=? AND (author IN (SELECT node FROM secure_author_sequences) OR NOT EXISTS(SELECT 1 FROM secure_operations o WHERE o.hash=secure_replayed.hash))",
             vec![SqlValue::Integer(id)],
@@ -644,7 +661,6 @@ impl<A: RowApplication> Inner<A> {
         condition: &'static str,
         values: Vec<SqlValue>,
     ) -> Result<(), Error> {
-        self.release_displaced_decisions().await?;
         self.conn
             .execute(
                 format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {condition} ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0 AND secure_kept_outcomes.sealed<=excluded.sealed"),
@@ -653,7 +669,7 @@ impl<A: RowApplication> Inner<A> {
             .await?;
         Ok(())
     }
-    async fn release_displaced_decisions(&self) -> Result<(), Error> {
+    pub(in crate::replica) async fn release_displaced_decisions(&self) -> Result<(), Error> {
         for row in rows(
             &self.conn,
             "SELECT DISTINCT k.deciding_seal FROM secure_kept_outcomes k JOIN secure_replayed r ON r.hash=k.hash WHERE k.sealed=1 AND k.based=0 AND r.sealed=0",
@@ -733,13 +749,20 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(Rederived::NotTried("the replayed tables are not installed"));
             };
             let domain = typed.domain;
-            let waiting: BTreeSet<ResourceScope> = self
+            let waiting: BTreeMap<ResourceScope, bool> = self
                 .seal_rebootstraps_at(domain, time)
                 .await?
                 .into_iter()
-                .map(|need| need.scope)
+                .map(|need| {
+                    let writes_would_do =
+                        need.replay == FrameReplay::Peers && need.alignment.is_none();
+                    (need.scope, writes_would_do)
+                })
                 .collect();
-            let lacking = self.tables_with_unproven_cuts(domain, time).await?.lacking;
+            let lacking = self.tables_left_out_of_a_rebuild(domain, time).await?;
+            let unfollowed = self
+                .unfollowed_tables_with_unproven_cuts(domain, time)
+                .await?;
             let mut lacks_writes = false;
             let mut cleared = Vec::new();
             for record in &marked {
@@ -755,12 +778,18 @@ impl<A: RowApplication> Inner<A> {
                 if scope.domain != domain {
                     continue;
                 }
+                if unfollowed.contains(&id) {
+                    cleared.push(id);
+                    continue;
+                }
                 if lacking.contains(&id) {
                     lacks_writes = true;
                     continue;
                 }
                 cleared.push(id);
-                if waiting.contains(&scope) {
+                if let Some(writes_would_do) = waiting.get(&scope)
+                    && !(*writes_would_do && self.lacks_only_later_writes(scope, id).await?)
+                {
                     return Ok(Rederived::NotTried("a scope needs a seal rebootstrap"));
                 }
                 if self.has_unexamined_frames(scope).await? {
@@ -820,14 +849,17 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Ok(Replayed {
                     withheld,
                     unaligned,
+                    ..
                 })) if !marked_again
-                    && withheld
-                        .iter()
-                        .chain(&unaligned)
-                        .all(|id| lacking.contains(id)) =>
+                    && unaligned.is_empty()
+                    && withheld.iter().all(|id| lacking.contains(id)) =>
                 {
                     self.conn.execute("RELEASE rederive", ()).await?;
-                    for id in withheld.iter().chain(&unaligned) {
+                    let mut owed: BTreeSet<_> = withheld.into_iter().collect();
+                    if cleared.iter().any(|id| unfollowed.contains(id)) {
+                        owed.extend(lacking.difference(&unfollowed));
+                    }
+                    for id in &owed {
                         self.mark_rederive(Some(*id)).await?;
                     }
                     self.conn
@@ -839,6 +871,7 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Ok(Replayed {
                     withheld,
                     unaligned,
+                    ..
                 })) => {
                     undo().await?;
                     for id in &unaligned {
@@ -945,9 +978,15 @@ impl<A: RowApplication> Inner<A> {
         })?;
         match result {
             Rederived::Unmarked | Rederived::Done => {
-                let remaining = !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive UNION ALL SELECT 1 FROM secure_seal_bounds WHERE position IS NULL LIMIT 1")
-                    .await?
-                    .is_empty();
+                let remaining = !rows(
+                    &self.conn,
+                    &format!(
+                        "SELECT scope FROM secure_replayed_rederive UNION ALL {} LIMIT 1",
+                        super::super::compaction::TABLES_WITH_UNPROVEN_CUTS
+                    ),
+                )
+                .await?
+                .is_empty();
                 self.rederive_marked
                     .store(remaining, std::sync::atomic::Ordering::Relaxed);
                 if result == Rederived::Done {
@@ -1216,16 +1255,20 @@ impl<A: RowApplication> Inner<A> {
     pub(in crate::replica) async fn replay_deferring_unaligned(
         &self,
         time: u64,
-    ) -> Result<Result<BTreeSet<i64>, BrokenReference>, Error> {
+    ) -> Result<Result<NotRebuilt, BrokenReference>, Error> {
         match Box::pin(self.replay_checked(time, true)).await? {
             Ok(Replayed {
                 withheld,
                 unaligned,
+                left_out,
             }) => {
                 for id in withheld.iter().chain(&unaligned) {
                     self.mark_rederive(Some(*id)).await?;
                 }
-                Ok(Ok(unaligned))
+                Ok(Ok(NotRebuilt {
+                    unaligned,
+                    left_out,
+                }))
             }
             Err(broken) => Ok(Err(broken)),
         }
@@ -1233,13 +1276,17 @@ impl<A: RowApplication> Inner<A> {
 
     pub(in crate::replica) async fn replay_for_audit(
         &self,
+        scope: ResourceScope,
         time: u64,
     ) -> Result<Result<(), BrokenReference>, Error> {
         match Box::pin(self.replay_checked(time, false)).await? {
             Ok(Replayed { unaligned, .. }) if !unaligned.is_empty() => {
                 Err(Error::Blocked(self.unaligned_blockers(&unaligned).await?))
             }
-            Ok(_) => Ok(Ok(())),
+            Ok(Replayed { left_out, .. }) => {
+                super::super::blockers::refuse(self.left_out_blockers(scope, &left_out).await?)?;
+                Ok(Ok(()))
+            }
             Err(broken) => Ok(Err(broken)),
         }
     }
@@ -1293,6 +1340,25 @@ impl<A: RowApplication> Inner<A> {
         .await
     }
 
+    pub(in crate::replica) async fn left_out_blockers(
+        &self,
+        scope: ResourceScope,
+        left_out: &BTreeSet<i64>,
+    ) -> Result<Vec<rocky_core::Blocker>, Error> {
+        let mut left = BTreeSet::new();
+        left.extend(
+            self.find_scope_id(scope)
+                .await?
+                .filter(|id| left_out.contains(id)),
+        );
+        self.rederiving_blockers(
+            &left,
+            Some(LEFT_OUT_OF_THE_REBUILD),
+            rocky_core::ClearsBy::AnyPeer,
+        )
+        .await
+    }
+
     pub(in crate::replica) async fn rederiving_blockers(
         &self,
         ids: &BTreeSet<i64>,
@@ -1319,11 +1385,20 @@ impl<A: RowApplication> Inner<A> {
             self.deferring_foreign_keys_or_rollback(async || {
                 let replay_checked_point = self.savepoint("replay_checked").await?;
                 let result = async {
-                    let unaligned = Box::pin(self.replay_unchecked(time, publish_outcomes)).await?;
+                    let lacking = match self.workspace.typed.as_ref() {
+                        Some(typed) => {
+                            self.tables_left_out_of_a_rebuild(typed.domain, time)
+                                .await?
+                        }
+                        None => BTreeSet::new(),
+                    };
+                    let unaligned =
+                        Box::pin(self.replay_unchecked(time, publish_outcomes, &lacking)).await?;
                     if !unaligned.is_empty() {
                         return Ok(Ok(Replayed {
                             withheld: Vec::new(),
                             unaligned,
+                            left_out: lacking,
                         }));
                     }
                     if let Some(broken) = self.broken_reference(None).await? {
@@ -1331,11 +1406,12 @@ impl<A: RowApplication> Inner<A> {
                     }
                     let withheld = self.withhold_all_orphans().await?;
                     if publish_outcomes && withheld.is_empty() {
-                        self.snapshot_rebuilt_cuts().await?;
+                        self.snapshot_rebuilt_cuts(&lacking).await?;
                     }
                     Ok(Ok(Replayed {
                         withheld,
                         unaligned,
+                        left_out: lacking,
                     }))
                 }
                 .await;
@@ -1460,13 +1536,15 @@ impl<A: RowApplication> Inner<A> {
         &self,
         time: u64,
         publish_outcomes: bool,
+        lacking: &BTreeSet<i64>,
     ) -> Result<BTreeSet<i64>, Error> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let Some(typed) = self.workspace.typed.as_ref() else {
             return Ok(BTreeSet::new());
         };
         let domain = typed.domain;
-        let scopes = self.replay_scopes(domain).await?;
+        let mut scopes = self.replay_scopes(domain).await?;
+        scopes.retain(|(id, _)| !lacking.contains(id));
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
         self.take_returned_writes_into_their_cuts(&scopes).await?;
@@ -1506,14 +1584,36 @@ impl<A: RowApplication> Inner<A> {
             logical.class == TableClass::Replayed && typed.by_name(&logical.sql_name).is_some()
         })) {
             self.touch(&table.sql_name);
-            self.conn
-                .execute(
-                    format!("DELETE FROM {}", typed::quoted(&table.sql_name)),
-                    (),
-                )
-                .await?;
+            if lacking.is_empty() {
+                self.conn
+                    .execute(
+                        format!("DELETE FROM {}", typed::quoted(&table.sql_name)),
+                        (),
+                    )
+                    .await?;
+                continue;
+            }
+            for (_, scope) in &scopes {
+                if let Some((name, condition, values)) = self.scope_rows(*scope)?
+                    && name == table.sql_name
+                {
+                    self.conn
+                        .execute(
+                            format!("DELETE FROM {} WHERE {condition}", typed::quoted(&name)),
+                            bindings(values),
+                        )
+                        .await?;
+                }
+            }
         }
-        let stated = self.sealed_without_deciding(&scopes).await?;
+        let mut taking_part = BTreeMap::new();
+        for (_, _, transaction, _) in &members {
+            *taking_part.entry(*transaction).or_insert(0) += 1;
+        }
+        let mut stated = self.sealed_without_deciding(&scopes, &taking_part).await?;
+        self.state_decisions_shared_with(lacking, &mut stated)
+            .await?;
+        self.release_displaced_decisions().await?;
         let mut kept_pruned = false;
         for (id, _) in &scopes {
             let (floor, kept_members) = covered_members.remove(id).unwrap_or_default();
@@ -1616,8 +1716,10 @@ impl<A: RowApplication> Inner<A> {
     async fn sealed_without_deciding(
         &self,
         scopes: &[(i64, ResourceScope)],
+        taking_part: &BTreeMap<Commitment, i64>,
     ) -> Result<StatedOutcomes, Error> {
         let mut stated = StatedOutcomes::new();
+        let mut partly = BTreeSet::new();
         for (id, scope) in scopes {
             let mut holds_every_linked_table = false;
             if let Some(linked) = self.linked_tables_held(*scope)? {
@@ -1629,34 +1731,100 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT txn,dropped,violated,deciding_seal FROM secure_replayed r WHERE scope=?1 AND sealed=1 AND (?2=0 OR members>(SELECT COUNT(*) FROM secure_replayed held WHERE held.txn=r.txn))",
+                        "SELECT txn,dropped,violated,deciding_seal,sealed,members FROM secure_replayed WHERE scope=?1 AND (members>1 OR (?2=0 AND sealed=1))",
                         [*id, i64::from(holds_every_linked_table)],
                     )
                     .await?,
             )
             .await?
             {
-                let [SqlValue::Blob(transaction), reason, violated, deciding_seal] = row.as_slice() else {
+                let Some((SqlValue::Integer(members), decision)) = row.split_last() else {
                     return Err(Error::Corrupt("sealed outcome".into()));
                 };
-                if !self.decision_stands(deciding_seal)? {
+                let recorded = self.recorded_decision(decision)?;
+                let Some(taking_part) = taking_part.get(&recorded.transaction) else {
+                    continue;
+                };
+                let whole = taking_part >= members;
+                if whole && holds_every_linked_table {
                     continue;
                 }
-                let dropped = match reason {
-                    SqlValue::Null => None,
-                    SqlValue::Text(reason) => Some(Dropped {
-                        reason: reason_named(reason)?,
-                        violated: match violated {
-                            SqlValue::Text(violated) => Some(violated.clone()),
-                            _ => None,
-                        },
-                    }),
-                    _ => return Err(Error::Corrupt("sealed outcome".into())),
-                };
-                stated.insert(super::super::checkpoint::row_of(transaction)?, dropped);
+                if recorded.stands {
+                    stated.insert(recorded.transaction, recorded.dropped);
+                } else if !whole {
+                    partly.insert(recorded.transaction);
+                }
+            }
+        }
+        partly.retain(|transaction| !stated.contains_key(transaction));
+        if !partly.is_empty() {
+            for row in rows(
+                &self.conn,
+                "SELECT txn,dropped,violated,deciding_seal,sealed FROM secure_kept_outcomes WHERE sealed=1 AND deciding_seal IS NOT NULL",
+            )
+            .await?
+            {
+                let kept = self.recorded_decision(&row)?;
+                if kept.stands && partly.contains(&kept.transaction) {
+                    stated.insert(kept.transaction, kept.dropped);
+                }
             }
         }
         Ok(stated)
+    }
+
+    async fn state_decisions_shared_with(
+        &self,
+        lacking: &BTreeSet<i64>,
+        stated: &mut StatedOutcomes,
+    ) -> Result<(), Error> {
+        for id in lacking {
+            for row in rows(
+                &self.conn,
+                &format!("SELECT DISTINCT m.txn,m.dropped,m.violated,m.deciding_seal,m.sealed FROM secure_replayed r JOIN secure_replayed m ON m.txn=r.txn WHERE r.scope={id} AND r.members>1"),
+            )
+            .await?
+            {
+                let recorded = self.recorded_decision(&row)?;
+                if recorded.stands {
+                    stated.insert(recorded.transaction, recorded.dropped);
+                } else if recorded.dropped.is_some() {
+                    stated
+                        .entry(recorded.transaction)
+                        .or_insert(recorded.dropped);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recorded_decision(&self, row: &[SqlValue]) -> Result<RecordedDecision, Error> {
+        let corrupt = || Error::Corrupt("sealed outcome".into());
+        let [
+            SqlValue::Blob(transaction),
+            reason,
+            violated,
+            deciding_seal,
+            SqlValue::Integer(sealed),
+        ] = row
+        else {
+            return Err(corrupt());
+        };
+        Ok(RecordedDecision {
+            transaction: super::super::checkpoint::row_of(transaction)?,
+            dropped: match reason {
+                SqlValue::Null => None,
+                SqlValue::Text(reason) => Some(Dropped {
+                    reason: reason_named(reason)?,
+                    violated: match violated {
+                        SqlValue::Text(violated) => Some(violated.clone()),
+                        _ => None,
+                    },
+                }),
+                _ => return Err(corrupt()),
+            },
+            stands: *sealed != 0 && self.decision_stands(deciding_seal)?,
+        })
     }
 
     async fn linked_components(

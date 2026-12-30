@@ -829,6 +829,9 @@ impl Node {
                                 node.retries.lock().unwrap_or_else(PoisonError::into_inner);
                             let state =
                                 retries.entry(peer).or_insert_with(|| node.peer_retry(peer));
+                            if service.live.registered(peer) {
+                                return;
+                            }
                             state.link = true;
                             state.link_retry.failed();
                         }
@@ -1165,7 +1168,9 @@ impl Node {
                             && self.passes_started.load(Ordering::SeqCst) == pass
                     })
                     .and_then(|next| next.schedule(state));
-                let resume = state.retry.deadline().is_some();
+                let resume = state.retry.deadline().is_some()
+                    && (state.retry.needs_exchange()
+                        || !matches!(state.pending, RepairWork::Compare));
                 if resume || (!persistent && !dialed) {
                     state.generation = state.generation.wrapping_add(1);
                 }
@@ -1310,13 +1315,17 @@ impl Node {
                         }
                         state.link = persistent;
                         if persistent {
-                            state.link_retry.failed();
+                            state
+                                .link_retry
+                                .failed_for(crate::scheduling::RetryCause::LinkEnded);
                             if state.pending.pending() {
                                 state.retry.wait_at_least_as_long_as(&state.link_retry);
                             }
                         } else {
                             state.repair_all();
-                            state.retry.failed();
+                            state
+                                .retry
+                                .failed_for(crate::scheduling::RetryCause::Repair);
                         }
                     }
                     if let Err(error) = &result

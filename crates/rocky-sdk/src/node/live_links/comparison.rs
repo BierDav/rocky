@@ -37,10 +37,8 @@ impl NextPass {
 
     fn only_comparison(state: &PeerRetry) -> bool {
         matches!(state.pending, RepairWork::Compare)
-            && !state.retry.failing()
-            && !state.link_retry.failing()
-            && state.retry.deadline().is_none()
-            && state.link_retry.deadline().is_none()
+            && !state.retry.needs_exchange()
+            && !state.link_retry.needs_exchange()
     }
 
     pub(super) fn schedule(mut self, state: &PeerRetry) -> Option<Self> {

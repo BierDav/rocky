@@ -30,7 +30,8 @@ impl PeerRetry {
             .last_immediate_authority_redial
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
         {
-            self.link_retry.failed();
+            self.link_retry
+                .failed_for(crate::scheduling::RetryCause::LinkEnded);
             self.retry.wait_at_least_as_long_as(&self.link_retry);
         } else {
             self.last_immediate_authority_redial = Some(now);

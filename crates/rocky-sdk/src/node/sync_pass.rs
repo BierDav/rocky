@@ -980,7 +980,9 @@ impl Node {
                 if !state.pending.pending() {
                     state.repair_all();
                 }
-                state.retry.failed();
+                state
+                    .retry
+                    .failed_for(crate::scheduling::RetryCause::Repair);
             }
             Ok(Exchanged {
                 work: PeerWork::Continues,
@@ -995,7 +997,18 @@ impl Node {
                 state.repair_all();
                 state.retry.soon();
             }
-            Err(_) => state.retry.failed(),
+            Err(_) => {
+                if self
+                    .current()
+                    .is_some_and(|service| service.live.contains(target.peer))
+                {
+                    state
+                        .retry
+                        .failed_for(crate::scheduling::RetryCause::Exchange);
+                } else {
+                    state.retry.failed();
+                }
+            }
         }
     }
 }

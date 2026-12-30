@@ -576,75 +576,132 @@ async fn reconnect_a_broken_connection_can_reuse_the_next_comparison() -> Result
         .await
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused()
 -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            late_deposit("during").await?;
+            late_deposit("quiet").await
+        })
+        .await
+}
+
+async fn late_deposit(name: &str) -> Result<(), Failure> {
+    use crate::node::delivery::Port;
+    use rocky_secure::network::Deliveries;
     const LATE_DELIVERY: &str = r#"{"application":"late_delivery","version":1,"format":10,"tables":[
         {"name":"notes","class":"replayed","columns":[{"name":"key","type":"text","not_null":true}],"primary_key":["key"]},
         {"name":"items","class":"replayed","columns":[{"name":"list","type":"text","not_null":true},{"name":"key","type":"text","not_null":true}],"primary_key":["list","key"],"partition_by":["list"]}]}"#;
-    tokio::task::LocalSet::new().run_until(async {
-        let root = tempfile::tempdir()?;
-        let hub = Arc::new(Hub::default());
-        let schema = Schema::parse(LATE_DELIVERY)?;
-        let sender = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
-        let mailbox = enrolled_schema(&root.path().join("m"), &hub, "m", Some((&sender,crate::Access::Store)), &schema).await?;
-        let recipient = enrolled_schema(&root.path().join("r"), &hub, "r", Some((&sender,crate::Access::Full)), &schema).await?;
-        targets(&mailbox, std::slice::from_ref(&recipient)).await?;
-        targets(&sender, std::slice::from_ref(&mailbox)).await?;
-        let paused = (mailbox.syncing.lock().await, recipient.syncing.lock().await);
-        mailbox.start_in(crate::SyncMode::Live);
-        recipient.start_in(crate::SyncMode::Live);
-        let peer = recipient.replica.node_key();
-        let service = mailbox.current().ok_or("mailbox service")?;
-        let target = |name: &str| crate::PartitionTarget::Table { table:"items".into(), values:vec![SqlValue::Text(name.into())] };
-        let deposit = async |name: &str| {
-            sender.create_partition(&target(name)).await?;
-            let custodian = mailbox.replica.node_key();
-            let contact = sender.settings.lock().await.peers[&custodian].clone();
-            let network = sender.current().ok_or("sender service")?;
-            let handle = sender.request_link(&*network.transport,custodian,&contact,false).await?;
-            let _lease = network.live.short(custodian);
-            let mut session = handle.open().await?;
-            let sent = session.deliver(&crate::node::delivery::Port { node:&sender, serving:false },false).await?;
-            assert!(sent.deposited > 0);
-            session.close().await?;
-            Ok::<_, Failure>(())
-        };
-        let notes = recipient.domain().scope_of("notes").ok_or("missing notes scope")?;
-        let chain = recipient.settings.lock().await.credentials.clone();
-        let gate = crate::node::live_links::ScopeReadGate::arm(&service.live, crate::node::live_links::ScopeReadSite::LinkOpen, notes);
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::default());
+    let schema = Schema::parse(LATE_DELIVERY)?;
+    let sender = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
+    let mailbox = enrolled_schema(
+        &root.path().join("m"),
+        &hub,
+        "m",
+        Some((&sender, crate::Access::Store)),
+        &schema,
+    )
+    .await?;
+    let recipient = enrolled_schema(
+        &root.path().join("r"),
+        &hub,
+        "r",
+        Some((&sender, crate::Access::Full)),
+        &schema,
+    )
+    .await?;
+    targets(&mailbox, std::slice::from_ref(&recipient)).await?;
+    let target = crate::PartitionTarget::Table {
+        table: "items".into(),
+        values: vec![SqlValue::Text(name.into())],
+    };
+    sender.create_partition(&target).await?;
+    let peer = recipient.replica.node_key();
+    let chain = recipient.settings.lock().await.credentials.clone();
+    let custodian = mailbox.replica.node_key();
+    let custodian_chain = mailbox.settings.lock().await.credentials.clone();
+    let sender_chain = sender.settings.lock().await.credentials.clone();
+    let outbox = Port {
+        node: &sender,
+        serving: false,
+    }
+    .outgoing(custodian, &custodian_chain)
+    .await?;
+    assert!(
+        outbox
+            .deposits
+            .iter()
+            .any(|letter| letter.recipient() == peer)
+    );
+    let deposit = async {
+        let refused = Port {
+            node: &mailbox,
+            serving: true,
+        }
+        .deposit(sender.replica.node_key(), &sender_chain, outbox.deposits)
+        .await?;
+        assert!(refused.iter().all(Option::is_none), "{refused:?}");
+        Ok::<_, Failure>(())
+    };
+    let paused = (mailbox.syncing.lock().await, recipient.syncing.lock().await);
+    mailbox.start_in(crate::SyncMode::Live);
+    recipient.start_in(crate::SyncMode::Live);
+    let service = mailbox.current().ok_or("mailbox service")?;
+    assert!(!mailbox.keeps_deliveries_for(peer, &chain).await?);
+    if name == "during" {
+        let notes = recipient
+            .domain()
+            .scope_of("notes")
+            .ok_or("missing notes scope")?;
+        let gate = crate::node::live_links::ScopeReadGate::arm(
+            &service.live,
+            crate::node::live_links::ScopeReadSite::LinkOpen,
+            notes,
+        );
         let mut opening = Box::pin(dial_again(&mailbox, peer));
         tokio::select! {
             result = &mut opening => { result?; return Err("missed greeting gate".into()); }
             permit = gate.entered.acquire() => {
                 permit?.forget();
-                assert!(!mailbox.keeps_deliveries_for(peer, &chain).await?);
-                deposit("during").await?;
+                let authority = mailbox.replica.observe_authority().await;
+                deposit.await?;
                 assert!(mailbox.keeps_deliveries_for(peer, &chain).await?, "no saved deposit for this recipient");
+                assert!(!authority.has_changed()?);
                 gate.resume.add_permits(1);
                 opening.await?;
             }
         }
-        for name in ["during","quiet"] {
-            if name == "quiet" {deposit(name).await?;}
-            let mut changed = recipient.sync_events.subscribe();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if !recipient.partition_status(&target(name)).await?.epochs.is_empty() {
-                        return Ok::<_, Failure>(());
-                    }
-                    changed.changed().await?;
-                }
-            }).await.map_err(|_|format!("the live link did not hand over the saved deposit for {name}"))??;
+    } else {
+        dial_again(&mailbox, peer).await?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            until(|| service.live.published_once(peer) && !service.live.publishing_or_receiving()),
+        )
+        .await
+        .map_err(|_| "mailbox never finished the initial empty scan")?;
+        deposit.await?;
+    }
+    let mut changed = recipient.sync_events.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !recipient.partition_status(&target).await?.epochs.is_empty() {
+                return Ok::<_, Failure>(());
+            }
+            changed.changed().await?;
         }
-        recipient.start_in(crate::SyncMode::Manual);
-        mailbox.start_in(crate::SyncMode::Manual);
-        drop(paused);
-        sender.detach().await;
-        mailbox.detach().await;
-        recipient.detach().await;
-        Ok(())
-    }).await
+    })
+    .await
+    .map_err(|_| format!("the live link did not hand over the saved deposit for {name}"))??;
+    recipient.start_in(crate::SyncMode::Manual);
+    mailbox.start_in(crate::SyncMode::Manual);
+    drop(paused);
+    sender.detach().await;
+    mailbox.detach().await;
+    recipient.detach().await;
+    Ok(())
 }
 
 #[tokio::test]

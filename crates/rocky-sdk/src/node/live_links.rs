@@ -668,6 +668,14 @@ impl Registry {
             .map(|entry| entry.id)
     }
     #[cfg(test)]
+    pub(super) fn published_once(&self, peer: PublicKey) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|entry| entry.cursor_generation != 0)
+    }
+    #[cfg(test)]
     pub(super) fn examined_publication(
         &self,
         peer: PublicKey,

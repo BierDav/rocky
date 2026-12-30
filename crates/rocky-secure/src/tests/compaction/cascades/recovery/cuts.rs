@@ -1384,6 +1384,7 @@ async fn remembered_lookups_answer_like_full_reads_while_cuts_move_vanish_and_re
     assert!(settled.unproven > 1, "{settled:?}");
     assert!(settled.skipped > 0, "{settled:?}");
     assert!(settled.released > 0, "{settled:?}");
+    assert_eq!(a.path_visits_of_a_write_on_the_followed_tip().await, 0);
     a.compact(lineage.domain, 0).await.unwrap();
     for key in ["sixth", "seventh"] {
         insert(&a, key, "sealed after compaction").await;

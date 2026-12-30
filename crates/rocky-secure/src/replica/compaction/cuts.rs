@@ -220,34 +220,113 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) async fn reposition_reset_cuts(&self, domain: Scope) -> Result<bool, Error> {
-        let mut replay = false;
-        let resetting = collect_rows(
+    pub(super) async fn scopes_with_unproven_cuts(&self, domain: Scope) -> Result<Vec<i64>, Error> {
+        collect_rows(
             self.conn
                 .query(
                     "SELECT DISTINCT scope FROM secure_seal_bounds WHERE domain=? AND position IS NULL",
                     [encode(&domain)?],
                 )
                 .await?,
-        ).await?;
-        for row in resetting {
-            let [SqlValue::Integer(id)] = row.as_slice() else {
-                return Err(Error::Corrupt("reset seal cut".into()));
-            };
-            let scope = self.scope_of_id(*id).await?;
-            if !self.pending_heads_on_the_path(scope).await?.is_empty() {
-                continue;
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Integer(id)] => Ok(*id),
+            _ => Err(Error::Corrupt("unproven seal cut".into())),
+        })
+        .collect()
+    }
+
+    pub(super) async fn place_proven_cuts(
+        &self,
+        domain: Scope,
+        time: u64,
+    ) -> Result<PlacedCuts, Error> {
+        let mut placed = PlacedCuts::default();
+        for id in self.scopes_with_unproven_cuts(domain).await? {
+            let scope = self.scope_of_id(id).await?;
+            match self.place_cuts_if_proven(scope, id, time).await? {
+                None => placed.replay |= self.replayed_scope(scope),
+                Some(wait) => placed.wait = placed.wait.or(Some(wait)),
             }
-            self.conn
-                .execute(
-                    "UPDATE secure_seal_bounds SET position=0 WHERE scope=? AND position IS NULL",
-                    [*id],
+        }
+        Ok(placed)
+    }
+
+    pub(in crate::replica) async fn doubt_cuts_after(
+        &self,
+        id: i64,
+        base: Option<Commitment>,
+    ) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "UPDATE secure_seal_bounds SET position=NULL WHERE scope=? AND seal IS NOT ?",
+                bindings(vec![
+                    SqlValue::Integer(id),
+                    base.map_or(SqlValue::Null, |base| SqlValue::Blob(base.to_vec())),
+                ]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn place_cuts_if_proven(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        time: u64,
+    ) -> Result<Option<FinalizationWait>, Error> {
+        if let Some(newest) = self.newest_unproven_seal(id).await? {
+            let seal = self.known_seal(scope, newest)?;
+            let wait = self
+                .seal_coverage_waits_with_unverified(
+                    scope.domain,
+                    seal,
+                    None,
+                    &[(scope, Some(id))],
+                    Some(&BTreeSet::from([scope])),
+                    time,
                 )
                 .await?;
-            self.reposition_cuts(scope, *id, 0).await?;
-            replay |= self.replayed_scope(scope);
+            if wait.is_some() {
+                return Ok(wait);
+            }
         }
-        Ok(replay)
+        self.conn
+            .execute(
+                "UPDATE secure_seal_bounds SET position=0 WHERE scope=? AND position IS NULL",
+                [id],
+            )
+            .await?;
+        let floor = self
+            .checkpoint_record(id, true)
+            .await?
+            .map_or(0, |record| record.position);
+        self.reposition_cuts(scope, id, floor).await?;
+        Ok(None)
+    }
+
+    async fn newest_unproven_seal(&self, id: i64) -> Result<Option<Commitment>, Error> {
+        for cut in collect_rows(
+            self.conn
+                .query(
+                    "SELECT seal FROM secure_seal_bounds WHERE scope=? AND position IS NULL ORDER BY depth DESC",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(seal)] = cut.as_slice() else {
+                return Err(Error::Corrupt("unproven seal cut".into()));
+            };
+            let seal = checkpoint::row_of(seal)?;
+            if self.follows_decision(seal)? {
+                return Ok(Some(seal));
+            }
+        }
+        Ok(None)
     }
 
     pub(in crate::replica) async fn invalidate_cuts_from(
@@ -485,6 +564,12 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+pub(super) struct PlacedCuts {
+    pub(super) replay: bool,
+    pub(super) wait: Option<FinalizationWait>,
 }
 
 struct Returned {

@@ -3135,16 +3135,20 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .is_some_and(|cut| Some(cut.seal) != statement.seal)
         {
-            let floor = self
-                .checkpoint_record(id, true)
-                .await?
-                .ok_or_else(|| Error::Corrupt("installed base".into()))?
-                .position;
-            self.reposition_cuts(scope, id, floor).await?;
             if replayed {
-                self.replay_deferring_unaligned(time)
+                self.doubt_cuts_after(id, statement.seal).await?;
+                if self.place_cuts_if_proven(scope, id, time).await?.is_none() {
+                    self.replay_deferring_unaligned(time)
+                        .await?
+                        .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+                }
+            } else {
+                let floor = self
+                    .checkpoint_record(id, true)
                     .await?
-                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+                    .ok_or_else(|| Error::Corrupt("installed base".into()))?
+                    .position;
+                self.reposition_cuts(scope, id, floor).await?;
             }
         }
         self.reseed_ledger(scope, id).await?;

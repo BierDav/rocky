@@ -120,7 +120,7 @@ async fn seal_paths_span_pages_and_restart_when_a_graph_of_the_same_size_replace
         cost.cut_headers, cost.cut_hops
     );
     assert_eq!(cost.cut_headers, 9);
-    assert_eq!(cost.cut_hops, 8);
+    assert_eq!(cost.cut_hops, 0);
     let (reached, waiting) = tokio::sync::oneshot::channel();
     let (resume, paused) = tokio::sync::oneshot::channel();
     replica.pause_header_scan_for_test(reached, paused).await;

@@ -225,7 +225,7 @@ async fn history_cost_whole_idle_pass_with_equal_peers() -> Result<(), Failure> 
 }
 
 #[tokio::test]
-async fn history_cost_real_writes_share_one_target_walk_per_seal() -> Result<(), Failure> {
+async fn history_cost_real_writes_are_sealed_without_walking_the_path() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir()?;
@@ -254,7 +254,7 @@ async fn history_cost_real_writes_share_one_target_walk_per_seal() -> Result<(),
             }
             owner.detach().await;
             for (writes, cost) in measurements {
-                assert_eq!(cost.cut_hops, writes - 1);
+                assert_eq!(cost.cut_hops, 0);
                 assert!(cost.frame_hops <= 16 * writes, "{cost:?}");
             }
             Ok(())

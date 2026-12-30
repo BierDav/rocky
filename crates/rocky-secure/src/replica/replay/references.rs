@@ -95,14 +95,22 @@ impl<A: RowApplication> Inner<A> {
         if let Some(settled) = settled.known.get(&scope) {
             return Ok(*settled);
         }
-        let held_and_settled = self.has_scope_key(scope)
-            && self.holds(scope).await?
-            && !self.restoring(scope).await?
-            && (settled.a_seal_covers_every_table
-                || Box::pin(self.readable_blockers(scope)).await?.is_empty());
+        let held_and_settled = self
+            .reference_is_settled(scope, settled.a_seal_covers_every_table)
+            .await?;
         settled.leaves_a_link_open |= !held_and_settled && self.settles_later(scope).await?;
         settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
+    }
+
+    pub(super) async fn reference_is_settled(
+        &self,
+        scope: ResourceScope,
+        covered: bool,
+    ) -> Result<bool, Error> {
+        Ok(self.holds_rows(scope).await?
+            && !self.restoring(scope).await?
+            && (covered || Box::pin(self.readable_blockers(scope)).await?.is_empty()))
     }
 
     async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {

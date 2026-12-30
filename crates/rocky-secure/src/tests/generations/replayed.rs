@@ -12,6 +12,15 @@ async fn outcomes(replica: &EncryptedReplica<TypedRows>) -> Vec<Vec<SqlValue>> {
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_late_write_of_a_removed_column_drops_as_schema_in_the_successor() {
+    removed_column_after_switch(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn removing_a_column_undoes_the_whole_open_statement_including_kept_columns() {
+    removed_column_after_switch(true).await;
+}
+
+async fn removed_column_after_switch(mixed: bool) {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
     let (alice_key, carol_key) = (PrivateKey::new(), PrivateKey::new());
@@ -42,10 +51,16 @@ async fn a_late_write_of_a_removed_column_drops_as_schema_in_the_successor() {
     .await
     .unwrap();
     super::sync(&alice, &carol, &carol_key, &lineage, 3, items).await;
-    let column_the_successor_removes = "UPDATE items SET note='late' WHERE key='0001'";
-    let column_it_keeps = "UPDATE items SET title='kept' WHERE key='0001'";
-    write(&carol, column_the_successor_removes).await;
-    write(&carol, column_it_keeps).await;
+    if mixed {
+        write(
+            &carol,
+            "UPDATE items SET note='late',title='also undone' WHERE key='0001'",
+        )
+        .await;
+    } else {
+        write(&carol, "UPDATE items SET note='late' WHERE key='0001'").await;
+        write(&carol, "UPDATE items SET title='kept' WHERE key='0001'").await;
+    }
 
     let statements = lineage.publish(&alice, 4).await.unwrap();
     for (replica, key) in [(&alice, &alice_key), (&carol, &carol_key)] {
@@ -62,18 +77,23 @@ async fn a_late_write_of_a_removed_column_drops_as_schema_in_the_successor() {
     super::sync(&carol, &alice, &alice_key, &lineage, 4, items).await;
     for replica in [&alice, &carol] {
         assert!(replica.held_changes().await.unwrap().is_empty());
+        let title = if mixed { "one" } else { "kept" };
         assert_eq!(
             select(replica, "SELECT key,title FROM items").await,
-            vec![vec![text("0001"), text("kept")]]
+            vec![vec![text("0001"), text(title)]]
         );
-        assert_eq!(
-            outcomes(replica).await,
-            vec![
-                vec![SqlValue::Integer(0), SqlValue::Null, SqlValue::Integer(1)],
-                vec![SqlValue::Integer(1), text("schema"), SqlValue::Integer(0)],
-                vec![SqlValue::Integer(1), SqlValue::Null, SqlValue::Integer(0)],
-            ]
-        );
+        let mut expected = vec![
+            vec![SqlValue::Integer(0), SqlValue::Null, SqlValue::Integer(1)],
+            vec![SqlValue::Integer(1), text("schema"), SqlValue::Integer(0)],
+        ];
+        if !mixed {
+            expected.push(vec![
+                SqlValue::Integer(1),
+                SqlValue::Null,
+                SqlValue::Integer(0),
+            ]);
+        }
+        assert_eq!(outcomes(replica).await, expected);
     }
 }
 

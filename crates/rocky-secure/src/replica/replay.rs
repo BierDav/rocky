@@ -1680,6 +1680,57 @@ impl<A: RowApplication> Inner<A> {
         Ok(false)
     }
 
+    async fn open_answers_settled(
+        &self,
+        domain: rocky_core::Scope,
+        suffix: &BTreeSet<i64>,
+    ) -> Result<bool, Error> {
+        if self.rederive_marked.load(Ordering::Relaxed)
+            && !self
+                .waiting_to_rederive(domain)
+                .await?
+                .scopes
+                .is_disjoint(suffix)
+        {
+            return Ok(false);
+        }
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return Ok(false);
+        };
+        let schema = typed.rows.schema();
+        if !typed.has_linked_tables()
+            && !schema
+                .tables
+                .iter()
+                .any(|table| !table.foreign_keys.is_empty())
+        {
+            return Ok(true);
+        }
+        let mut dependencies = BTreeSet::new();
+        for &id in suffix {
+            let scope = self.scope_of_id(id).await?;
+            let Some(table) = typed.by_scope(scope) else {
+                return Ok(false);
+            };
+            let Some(logical) = schema.table(&table.table.sql_name) else {
+                return Ok(false);
+            };
+            let Some(linked) = self.linked_tables_held(scope)? else {
+                return Ok(false);
+            };
+            if !linked.is_empty() || !logical.foreign_keys.is_empty() {
+                dependencies.insert(scope);
+                dependencies.extend(linked);
+            }
+        }
+        for scope in dependencies {
+            if !self.reference_is_settled(scope, false).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn advance_ordered_era(
         &self,
         seal: &rocky_credentials::SignedSeal,
@@ -1703,8 +1754,11 @@ impl<A: RowApplication> Inner<A> {
         let mut last = None;
         let mut first = None;
         let mut shared = HashMap::new();
+        let mut suffix = BTreeSet::new();
+        let path = self.followed_path(domain)?;
+        let installed = path.continuations.get(&self.workspace.tip);
         let mut open = self.conn.query(
-            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope WHERE r.sealed=0",
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x'') FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
             (),
         ).await?;
         while let Some(row) = open.next().await? {
@@ -1747,8 +1801,23 @@ impl<A: RowApplication> Inner<A> {
             }
             if covered {
                 last = last.max(Some(stamp));
-            } else if first.as_ref().is_none_or(|old| stamp < *old) {
-                first = Some(stamp);
+            } else {
+                let source = row.get::<Vec<u8>>(9)?;
+                let Some((_, segment)) = installed else {
+                    return Ok(false);
+                };
+                if source.is_empty()
+                    || path
+                        .continuations
+                        .get(&TipId(checkpoint::row_of(&source)?))
+                        .is_none_or(|(_, start)| start != segment)
+                {
+                    return Ok(false);
+                }
+                suffix.insert(scope);
+                if first.as_ref().is_none_or(|old| stamp < *old) {
+                    first = Some(stamp);
+                }
             }
             if first.is_some() && last >= first {
                 return Ok(false);
@@ -1759,7 +1828,9 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         if first.is_some() {
-            if !self.holds_replay_keys(Some(&bounds)).await? {
+            if !self.holds_replay_keys(Some(&bounds)).await?
+                || !self.open_answers_settled(domain, &suffix).await?
+            {
                 return Ok(false);
             }
             for (scope, through) in cuts {

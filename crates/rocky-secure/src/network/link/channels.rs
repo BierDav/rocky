@@ -892,6 +892,14 @@ impl Handle {
     pub async fn open(&self) -> Result<NativeSession, Error> {
         self.open_mode(None).await
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_announced(&self) -> Result<NativeSession, Error> {
+        let mut session = self.open().await?;
+        if let SessionIo::Channel(io) = &mut session.stream {
+            io.announce().await?;
+        }
+        Ok(session)
+    }
     pub(crate) async fn open_publication(&self, bytes: usize) -> Result<NativeSession, Error> {
         self.open_mode(Some(bytes)).await
     }
@@ -950,12 +958,11 @@ impl Handle {
         .await
         .map_err(|_| timed_out("link channel quota timeout"))??;
         let mut session = self.session(key, generation, receive, incoming)?;
-        let packet = match publication {
-            Some(bytes) => Packet::Publication { generation, bytes },
-            None => Packet::Open { generation },
-        };
-        self.send_frame(key, packet, false).await?;
-        if let SessionIo::Channel(io) = &mut session.stream {
+        if let Some(bytes) = publication
+            && let SessionIo::Channel(io) = &mut session.stream
+        {
+            self.send_frame(key, Packet::Publication { generation, bytes }, false)
+                .await?;
             io.lifecycle = Lifecycle::Open;
         }
         #[cfg(any(test, feature = "qualification"))]
@@ -1272,18 +1279,32 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
+    async fn announce(&mut self) -> Result<(), Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.handle
+                .send_frame(
+                    self.key,
+                    Packet::Open {
+                        generation: self.generation,
+                    },
+                    false,
+                )
+                .await?;
+            self.lifecycle = Lifecycle::Open;
+        }
+        self.require_open()
+    }
+
     pub(in crate::network) async fn send(
         &mut self,
         bytes: Vec<u8>,
         class: QueueClass,
         transfer: &deadline::Transfer,
     ) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
-            return Err(Error::Io(super::closed_by_peer()));
-        }
         if bytes.is_empty() || bytes.len() > MAX_SECURE_FRAME {
             return Err(denied("link channel message quota"));
         }
+        self.announce().await?;
         let count = bytes.len().div_ceil(FRAGMENT);
         for (index, bytes) in bytes.chunks(FRAGMENT).enumerate() {
             #[cfg(all(test, not(target_family = "wasm")))]
@@ -1334,6 +1355,9 @@ impl Io {
         idle: bool,
         transfer: &deadline::Transfer,
     ) -> Result<Vec<u8>, Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.announce().await?;
+        }
         let mut events = self.handle.events.subscribe();
         let received = || {
             self.handle
@@ -1385,6 +1409,14 @@ impl Io {
         }
     }
     pub async fn close(&mut self) -> Result<(), Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.retire();
+            return if self.handle.is_closed() {
+                Err(ended(LinkEnded::Link))
+            } else {
+                Ok(())
+            };
+        }
         if self.lifecycle == Lifecycle::Open {
             if self.handle.is_closed() {
                 let ended_by_peer = self
@@ -2051,7 +2083,7 @@ pub(crate) mod tests {
             let mut channels = channels();
             let mut session = match publication {
                 true => channels.handle.open_publication(8).await.unwrap(),
-                false => channels.handle.open().await.unwrap(),
+                false => channels.handle.open_announced().await.unwrap(),
             };
             let SessionIo::Channel(io) = &mut session.stream else {
                 panic!("channel");
@@ -2123,7 +2155,13 @@ pub(crate) mod tests {
                 let mut channels = channels();
                 let handle = channels.handle.clone();
                 fill(&channels);
-                let mut opening = Box::pin(handle.open_mode(publication));
+                let open = || async {
+                    match publication {
+                        Some(bytes) => handle.open_publication(bytes).await,
+                        None => handle.open_announced().await,
+                    }
+                };
+                let mut opening = Box::pin(open());
                 assert!(futures_now(&mut opening).is_none());
                 assert!(!handle.is_idle());
                 if cancel {
@@ -2136,7 +2174,7 @@ pub(crate) mod tests {
                 let written = drain(&mut channels);
                 assert!(ends(&written).is_empty());
                 assert!(handle.is_idle());
-                let session = handle.open_mode(publication).await.unwrap();
+                let session = open().await.unwrap();
                 assert_eq!(session.channel(), 2);
                 drop(session);
                 assert_eq!(ends(&drain(&mut channels)), [(false, 2, 1)]);

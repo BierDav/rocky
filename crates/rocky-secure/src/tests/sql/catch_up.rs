@@ -568,8 +568,8 @@ async fn row_streams_fill_both_directions_on_one_stream_and_on_lanes() {
         let from_right = ba.channels.handle.clone();
         let driving_left = rocky_platform::task::spawn(ab.drive(tx_left));
         let driving_right = rocky_platform::task::spawn(ba.drive(tx_right));
-        let take_left = from_left.open().await.unwrap();
-        let take_right = from_right.open().await.unwrap();
+        let take_left = from_left.open_announced().await.unwrap();
+        let take_right = from_right.open_announced().await.unwrap();
         let mut give_left = on_left.recv().await.unwrap();
         let mut give_right = on_right.recv().await.unwrap();
         let (left_page, release_left) = left.gate_next_receive().await;

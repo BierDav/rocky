@@ -871,7 +871,7 @@ pub(crate) mod testing {
         let (served, mut incoming) = tokio::sync::mpsc::channel(4);
         rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));
         rocky_platform::task::spawn(accepted.drive(served));
-        let session = handle.open().await?;
+        let session = handle.open_announced().await?;
         let answering = incoming
             .recv()
             .await

@@ -113,7 +113,7 @@ impl<A: RowApplication> Inner<A> {
             typed
                 .declarations
                 .iter()
-                .filter(|table| typed.partitioned(table))
+                .filter(move |table| typed.partitioned(table))
                 .map(|table| table.scope)
         })
     }

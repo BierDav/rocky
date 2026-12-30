@@ -3116,7 +3116,7 @@ impl<A: RowApplication> Inner<A> {
             if self.receipt_of(hash).await?.is_none() && !self.birth_marks(&frame)?.is_empty() {
                 return Err(Error::Corrupt(UNJOURNALED_BIRTH.into()));
             }
-            match self.apply_frame(&frame, time).await? {
+            match self.apply_frame(&frame, time, None).await? {
                 incoming::Outcome::Applied => match self.consumed(hash).await? {
                     Some(reason) => report.rejected.push((hash, reason)),
                     None if self.stored_status(hash).await?.as_deref() == Some("applied") => {

@@ -392,6 +392,7 @@ impl NativeSession {
         let mut hash = [0; 32];
         let mut count = 0;
         let mut received = Vec::new();
+        let mut arrivals = Vec::new();
         let mut identities = BTreeSet::new();
         let mut positions = BTreeSet::new();
         let mut repair = BTreeSet::new();
@@ -525,7 +526,26 @@ impl NativeSession {
                     for frame in &frames {
                         received.push((frame.scope()?, frame.id()?));
                     }
-                    for status in replica.receive_migration_all(frames).await {
+                    let buffered = !arrivals.is_empty();
+                    arrivals.extend(frames);
+                    if count < items {
+                        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+                        if upper.iter().all(|fence| inner.replayed_scope(fence.scope)) {
+                            continue;
+                        }
+                    }
+                    if buffered {
+                        for fence in &upper {
+                            self.require_holding(replica, fence.scope).await?;
+                            replica
+                                .authorize_scope_peer(self.peer, &self.credentials, fence.scope)
+                                .await?;
+                        }
+                    }
+                    for status in replica
+                        .receive_migration_all(std::mem::take(&mut arrivals))
+                        .await
+                    {
                         status?;
                     }
                 }

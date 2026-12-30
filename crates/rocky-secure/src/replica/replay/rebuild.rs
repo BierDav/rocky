@@ -175,7 +175,7 @@ impl<A: RowApplication> Inner<A> {
         })
         .await
     }
-    pub(super) async fn withhold_and_mark_rederive(&self) -> Result<(), Error> {
+    pub(in crate::replica) async fn withhold_and_mark_rederive(&self) -> Result<(), Error> {
         for scope_id in self.withhold_all_orphans().await? {
             self.mark_rederive(Some(scope_id)).await?;
         }

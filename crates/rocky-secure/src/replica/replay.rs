@@ -139,6 +139,118 @@ struct Redo {
     order: Order,
 }
 
+#[derive(Default)]
+pub(super) struct ArrivalTail {
+    pub(super) cost: std::time::Duration,
+    later: BTreeMap<(Order, Commitment), Redo>,
+    transactions: BTreeSet<Commitment>,
+}
+
+impl ArrivalTail {
+    pub(super) fn extend(&mut self, added: Self) {
+        self.cost += added.cost;
+        self.later.extend(added.later);
+        self.transactions.extend(added.transactions);
+    }
+}
+
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn advance_arrivals(
+        &self,
+        tail: &mut ArrivalTail,
+        next: Option<&EncryptedFrame>,
+        time: u64,
+    ) -> Result<(), Error> {
+        if tail.later.is_empty() {
+            return Ok(());
+        }
+        let before = match next {
+            Some(frame) if !self.applied_before(frame.id()?).await? => {
+                let header = &frame.operation_ref()?.header;
+                let Ok(payload) = self.row_payload(frame) else {
+                    return Ok(());
+                };
+                if let Some(record) = payload.outcome()
+                    && !tail.transactions.contains(&record.transaction)
+                {
+                    return Ok(());
+                }
+                match payload.membership() {
+                    Some(membership) if !tail.transactions.contains(&membership.transaction) => {
+                        Some((
+                            self.open_era(header.extensions.scope.domain).await?,
+                            stamp(header),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut due = Vec::new();
+        while let Some(entry) = tail.later.first_entry() {
+            if before
+                .as_ref()
+                .is_some_and(|stop| entry.get().order >= *stop)
+            {
+                break;
+            }
+            let redo = entry.remove();
+            tail.transactions.remove(&redo.transaction);
+            due.push(redo);
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if matches!(self.group_fault, Some(group::GroupFault::RefuseTail)) {
+            return Err(denied("merged redo refused"));
+        }
+        Box::pin(self.redo(due, time)).await
+    }
+
+    async fn finish_arrival(
+        &self,
+        redo: Vec<Redo>,
+        time: u64,
+        tail: Option<&mut ArrivalTail>,
+    ) -> Result<(), Error> {
+        if let Some(tail) = tail {
+            let started = web_time::Instant::now();
+            for transaction in &redo {
+                for member in &transaction.members {
+                    let frame = self
+                        .frame(member.hash)
+                        .await?
+                        .ok_or_else(|| Error::Corrupt("rewound frame is missing".into()))?;
+                    let extension = &frame.operation_ref()?.header.extensions;
+                    if self
+                        .opening_key(extension.scope, extension.generation)
+                        .is_none()
+                    {
+                        return Err(Error::Rejected(KEY_WAITS.into()));
+                    }
+                }
+            }
+            if !redo.is_empty() {
+                tail.cost += started.elapsed();
+                tail.cost = tail.cost.saturating_mul(2);
+            }
+            for transaction in redo {
+                tail.transactions.insert(transaction.transaction);
+                tail.later.insert(
+                    (transaction.order.clone(), transaction.transaction),
+                    transaction,
+                );
+            }
+            Ok(())
+        } else {
+            Box::pin(self.redo(redo, time)).await?;
+            self.withhold_and_mark_rederive().await
+        }
+    }
+}
+
 pub(super) type Replaying<'a> = (
     &'a EncryptedFrame,
     &'a Intent,
@@ -849,29 +961,31 @@ impl<A: RowApplication> Inner<A> {
 
     async fn rewinding(&self, starts: Vec<(i64, Order)>) -> Result<Rewinding, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
-        let mut work = starts;
+        let mut work: BTreeSet<_> = starts
+            .into_iter()
+            .map(|(scope, from)| (from, scope))
+            .collect();
         let mut rewound = Rewinding::new();
-        let mut visited = BTreeSet::new();
+        let mut visited = BTreeMap::<i64, Order>::new();
+        let mut companions = BTreeSet::new();
         let mut links: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-        while let Some((scope, from)) = work.pop() {
-            if !visited.insert((scope, from.clone())) {
+        while let Some((from, scope)) = work.pop_first() {
+            if visited.get(&scope).is_some_and(|seen| *seen <= from) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = links.entry(scope) {
                 entry.insert(self.linked_scopes(scope).await?);
             }
             for linked in links.get(&scope).into_iter().flatten() {
-                work.push((*linked, from.clone()));
+                work.insert((from.clone(), *linked));
             }
-            let later = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
-                        bindings(order_bindings(scope, &from)?),
-                    )
-                    .await?,
-            )
-            .await?;
+            let mut query = "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)".to_owned();
+            let mut params = order_bindings(scope, &from)?;
+            if let Some(before) = visited.insert(scope, from) {
+                query.push_str(" AND (era,clock,author,sequence)<(?,?,?,?)");
+                params.extend(order_bindings(scope, &before)?.into_iter().skip(1));
+            }
+            let later = collect_rows(self.conn.query(query, bindings(params)).await?).await?;
             for row in later {
                 let order = order_of(&row)?;
                 let [
@@ -892,21 +1006,19 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(undo) => undo_of(undo)?,
                     _ => return Err(corrupt()),
                 };
-                if rewound
-                    .insert(
-                        (order, scope),
-                        Rewound {
-                            transaction,
-                            member: RedoMember {
-                                hash,
-                                member: *member as u16,
-                                admitted: admitted_before(dropped),
-                            },
-                            undo,
+                rewound.insert(
+                    (order, scope),
+                    Rewound {
+                        transaction,
+                        member: RedoMember {
+                            hash,
+                            member: *member as u16,
+                            admitted: admitted_before(dropped),
                         },
-                    )
-                    .is_some()
-                {
+                        undo,
+                    },
+                );
+                if !companions.insert(transaction) {
                     continue;
                 }
                 for other in collect_rows(
@@ -924,7 +1036,7 @@ impl<A: RowApplication> Inner<A> {
                     };
                     let order = order_of(&other)?;
                     if !rewound.contains_key(&(order.clone(), *other_scope)) {
-                        work.push((*other_scope, order));
+                        work.insert((order, *other_scope));
                     }
                 }
             }
@@ -984,6 +1096,7 @@ impl<A: RowApplication> Inner<A> {
             self.reset_replay_ledger(id, &based).await?;
         }
         let mut redo: Vec<Redo> = Vec::new();
+        let mut indices = HashMap::new();
         for (
             (order, _),
             Rewound {
@@ -993,17 +1106,14 @@ impl<A: RowApplication> Inner<A> {
             },
         ) in rewound
         {
-            let index = match redo.iter().position(|redo| redo.transaction == transaction) {
-                Some(index) => index,
-                None => {
-                    redo.push(Redo {
-                        transaction,
-                        members: Vec::new(),
-                        order,
-                    });
-                    redo.len() - 1
-                }
-            };
+            let index = *indices.entry(transaction).or_insert_with(|| {
+                redo.push(Redo {
+                    transaction,
+                    members: Vec::new(),
+                    order,
+                });
+                redo.len() - 1
+            });
             redo[index].members.push(member);
         }
         Ok(redo)
@@ -1444,7 +1554,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) fn replayed_scope(&self, scope: ResourceScope) -> bool {
+    pub(crate) fn replayed_scope(&self, scope: ResourceScope) -> bool {
         self.workspace.typed.as_ref().is_some_and(|typed| {
             typed.by_scope(scope).is_some_and(|projected| {
                 typed
@@ -1888,6 +1998,8 @@ impl<A: RowApplication> Inner<A> {
         rules: Rules<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            self.replayed_transactions.fetch_add(1, Ordering::Relaxed);
             let deciding_seal = rules.returning.map(|prior| prior.seal);
             let stated = rules
                 .returning
@@ -2128,6 +2240,7 @@ impl<A: RowApplication> Inner<A> {
         intents: &[Replaying<'_>],
         time: u64,
         returning: Option<Hash>,
+        mut tail: Option<&mut ArrivalTail>,
     ) -> Result<(), Error> {
         let decision = match returning {
             Some(hash) => self.take_replay_decision(hash).await?,
@@ -2181,7 +2294,13 @@ impl<A: RowApplication> Inner<A> {
             .min()
             .ok_or_else(|| Error::Corrupt("an arriving transaction has no member".into()))?;
         self.deferring_foreign_keys_without_schema_changes(async || {
+            let started = web_time::Instant::now();
             let mut redo = self.rewind(starts).await?;
+            if !redo.is_empty()
+                && let Some(tail) = tail.as_deref_mut()
+            {
+                tail.cost += started.elapsed();
+            }
             let own = redo
                 .iter()
                 .position(|redo| redo.transaction == transaction.0)
@@ -2244,8 +2363,7 @@ impl<A: RowApplication> Inner<A> {
                     )
                     .await?;
                 }
-                Box::pin(self.redo(redo, time)).await?;
-                return self.withhold_and_mark_rederive().await;
+                return self.finish_arrival(redo, time, tail).await;
             }
             joined.sort_by_key(|(frame, ..)| {
                 frame
@@ -2259,8 +2377,7 @@ impl<A: RowApplication> Inner<A> {
                 ..Rules::ARRIVAL
             };
             Box::pin(self.replay_transaction(transaction, &joined, era, time, rules)).await?;
-            Box::pin(self.redo(redo, time)).await?;
-            self.withhold_and_mark_rederive().await
+            self.finish_arrival(redo, time, tail).await
         })
         .await
     }

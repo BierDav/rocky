@@ -466,6 +466,8 @@ pub(super) struct Inner<A> {
     frontier_headers: std::sync::Mutex<tips::StoredHeaders>,
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
     #[cfg(test)]
+    pub(crate) replayed_transactions: AtomicU64,
+    #[cfg(test)]
     pub(crate) alignment_visits: AtomicU64,
     pub(crate) alignment_rows: AtomicU64,
     #[cfg(test)]
@@ -1261,6 +1263,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             #[cfg(test)]
             frontier_headers: Default::default(),
             migration_syntax: Default::default(),
+            #[cfg(test)]
+            replayed_transactions: AtomicU64::new(0),
             #[cfg(test)]
             alignment_visits: AtomicU64::new(0),
             alignment_rows: AtomicU64::new(0),

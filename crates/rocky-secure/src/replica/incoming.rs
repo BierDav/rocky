@@ -486,7 +486,7 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .ok_or_else(|| denied("missing pending operation"))?;
         pass.examined.insert(id);
-        match self.pending_frame(pass, &frame, time).await {
+        match self.pending_frame(pass, &frame, time, None).await {
             Ok(false) if !self.left_out_by_the_followed_path(&frame.operation_ref()?.header)? => {
                 return Ok(());
             }
@@ -509,6 +509,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         frame: &EncryptedFrame,
         time: u64,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<(), Error> {
         let id = frame.operation_ref()?.hash;
         if self.stored_status(id).await?.as_deref() != Some("pending") {
@@ -518,7 +519,7 @@ impl<A: RowApplication> Inner<A> {
             context: self.quarantine_context(),
             ..PendingPass::default()
         };
-        self.pending_frame(&mut pass, frame, time).await?;
+        self.pending_frame(&mut pass, frame, time, tail).await?;
         Ok(())
     }
     async fn pending_frame(
@@ -526,6 +527,7 @@ impl<A: RowApplication> Inner<A> {
         pass: &mut PendingPass,
         frame: &EncryptedFrame,
         time: u64,
+        mut tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<bool, Error> {
         let id = frame.operation_ref()?.hash;
         #[cfg(test)]
@@ -539,7 +541,12 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         let quarantine_point = self.savepoint("quarantine").await?;
-        let outcome = Box::pin(self.apply_frame(frame, time)).await;
+        let outcome = Box::pin(self.apply_frame(frame, time, tail.as_deref_mut())).await;
+        if !matches!(outcome, Ok(Outcome::Applied))
+            && let Some(tail) = tail
+        {
+            *tail = replay::ArrivalTail::default();
+        }
         let ahead = match &outcome {
             Ok(Outcome::Ahead(stamp)) => Some((frame.operation_ref()?.header.public_key, *stamp)),
             _ => None,
@@ -605,6 +612,7 @@ impl<A: RowApplication> Inner<A> {
         &'a self,
         frame: &'a EncryptedFrame,
         time: u64,
+        tail: Option<&'a mut replay::ArrivalTail>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome, Error>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -716,7 +724,7 @@ impl<A: RowApplication> Inner<A> {
             if let Ok(payload) = &payload
                 && let Some(membership) = payload.membership()
             {
-                return Box::pin(self.apply_bundle(operation, membership, time)).await;
+                return Box::pin(self.apply_bundle(operation, membership, time, tail)).await;
             }
             let pending_point = self.savepoint("pending").await?;
             let materialized = match &payload {

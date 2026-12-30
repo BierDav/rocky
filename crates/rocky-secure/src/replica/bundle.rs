@@ -507,6 +507,7 @@ impl<A: RowApplication> Inner<A> {
         trigger: &p2panda_core::Operation<Extensions>,
         membership: &Membership,
         time: u64,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<Outcome, Error> {
         let author = trigger.header.public_key;
         let scope = trigger.header.extensions.scope;
@@ -606,6 +607,7 @@ impl<A: RowApplication> Inner<A> {
                 membership,
                 time,
                 once_applied.then_some(trigger.hash),
+                tail,
             ))
             .await?;
             #[cfg(test)]
@@ -670,6 +672,7 @@ impl<A: RowApplication> Inner<A> {
         membership: &Membership,
         time: u64,
         returning: Option<Hash>,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<(), Error> {
         let mut intents = Vec::new();
         for (frame, payload, grants) in members {
@@ -685,7 +688,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         let transaction = (membership.transaction, membership.members.len() as u16);
-        Box::pin(self.replay_arrival(transaction, &intents, time, returning)).await?;
+        Box::pin(self.replay_arrival(transaction, &intents, time, returning, tail)).await?;
         for (frame, payload, _) in members
             .iter()
             .filter(|(_, payload, _)| payload.intent().is_some())

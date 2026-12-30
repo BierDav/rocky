@@ -74,6 +74,7 @@ struct Entry {
     receiving: usize,
     publishing: bool,
     republish: bool,
+    mailbox_pending: bool,
     cursor_generation: u64,
     publication_view: Arc<link::PublicationView>,
     examined: Option<link::PublicationStamp>,
@@ -348,6 +349,23 @@ impl Registry {
             .values()
             .any(|entry| entry.receiving != 0)
     }
+    pub(super) fn mail_arrived(&self, peer: PublicKey) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&peer).filter(|entry| entry.persistent) {
+            entry.mailbox_pending = true;
+            drop(entries);
+            self.events.send_replace(());
+        }
+    }
+
+    fn mailbox_link(&self, peer: PublicKey, id: u64) -> Option<link::channels::Handle> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries
+            .get_mut(&peer)
+            .filter(|entry| entry.id == id && entry.usable())?;
+        std::mem::take(&mut entry.mailbox_pending).then(|| entry.handle.clone())
+    }
+
     fn claim_publications(&self) -> Vec<(PublicKey, u64)> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries
@@ -729,6 +747,18 @@ impl Node {
             held: true,
         };
         loop {
+            if let Some(handle) = service.live.mailbox_link(peer, id)
+                && let Err(error) = self.forward_mail(peer, &handle).await
+            {
+                self.activity
+                    .record_changed(crate::activity::ActivityKind::LinkSignalFailed {
+                        peer,
+                        error: error.to_string(),
+                    });
+                if service.live.is_winner(peer, id) {
+                    self.link_pending(peer);
+                }
+            }
             if let Err(error) = self.signal_link(service, peer, id).await {
                 self.activity
                     .record_changed(crate::activity::ActivityKind::LinkSignalFailed {
@@ -1157,6 +1187,7 @@ impl Node {
                         receiving: 0,
                         publishing: false,
                         republish: false,
+                        mailbox_pending: persistent,
                         cursor_generation: 0,
                         publication_view: opened.publication_view.clone(),
                         examined: None,

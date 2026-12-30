@@ -160,14 +160,13 @@ impl NativeSession {
                 .await?;
         }
     }
-    pub async fn deliver(
+    pub async fn hand(
         &mut self,
         port: &dyn Deliveries,
-        peer_holds_some: bool,
-    ) -> Result<Delivered, Error> {
-        let mut report = Delivered::default();
-        let outgoing = port.outgoing(self.peer, &self.credentials).await?;
-        for page in pages(outgoing.direct)? {
+        direct: Vec<SealedDelivery>,
+    ) -> Result<usize, Error> {
+        let mut handed = 0;
+        for page in pages(direct)? {
             if !port.admits(self.peer).await? {
                 break;
             }
@@ -190,9 +189,20 @@ impl NativeSession {
             {
                 return Err(denied("receipts outside the exchange"));
             }
-            report.handed += answer.len();
+            handed += answer.len();
             port.acknowledged(self.peer, answer).await?;
         }
+        Ok(handed)
+    }
+
+    pub async fn deliver(
+        &mut self,
+        port: &dyn Deliveries,
+        peer_holds_some: bool,
+    ) -> Result<Delivered, Error> {
+        let mut report = Delivered::default();
+        let outgoing = port.outgoing(self.peer, &self.credentials).await?;
+        report.handed = self.hand(port, outgoing.direct).await?;
         for page in pages(outgoing.deposits)? {
             self.send(DeliveryMessage::Deposit {
                 deliveries: blobs(&page, SealedDelivery::to_bytes)?,

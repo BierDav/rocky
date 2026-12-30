@@ -209,6 +209,49 @@ impl Node {
                 });
         }
     }
+    async fn kept_letters(&self, peer: PublicKey) -> Result<(Vec<SealedDelivery>, bool), Failure> {
+        let revocations = self.settings.lock().await.revocations.clone();
+        self.with_mailbox(&revocations, |mailbox| {
+            Ok((
+                mailbox.held_for(peer, rocky_secure::network::DELIVERY_PAGE)?,
+                false,
+            ))
+        })
+        .await
+    }
+
+    pub(super) async fn forward_mail(
+        &self,
+        peer: PublicKey,
+        handle: &rocky_secure::network::link::channels::Handle,
+    ) -> Result<(), Failure> {
+        let port = Port {
+            node: self,
+            serving: false,
+        };
+        for _ in 0..crate::delivery::RECIPIENT_DEPOSITS {
+            let (letters, more) = self.kept_letters(peer).await?;
+            if letters.is_empty() || self.sync_mode() != crate::SyncMode::Live {
+                break;
+            }
+            let mut session = handle.open().await?;
+            session.refresh_revocations(&self.replica).await?;
+            let handed = session.hand(&port, letters).await?;
+            session.close().await?;
+            self.record_delivery(
+                peer,
+                Delivered {
+                    handed,
+                    ..Default::default()
+                },
+            );
+            if !more || handed == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn outgoing(
         &self,
         peer: PublicKey,
@@ -255,6 +298,10 @@ impl Node {
         }
         if reserved {
             settings.commit(draft, &self.replica).await?;
+        }
+        drop(settings);
+        if self.sync_mode() == crate::SyncMode::Live {
+            outgoing.direct.extend(self.kept_letters(peer).await?.0);
         }
         Ok(outgoing)
     }
@@ -424,6 +471,13 @@ impl Node {
             })
             .await?;
         fault::check(own, Stage::Stored)?;
+        if let Some(service) = self.current() {
+            for (deposit, refusal) in deposits.iter().zip(&refusals) {
+                if refusal.is_none() {
+                    service.live.mail_arrived(deposit.recipient());
+                }
+            }
+        }
         Ok(refusals)
     }
     async fn deposited(

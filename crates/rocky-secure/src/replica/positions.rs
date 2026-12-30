@@ -903,7 +903,8 @@ impl<A: RowApplication> Inner<A> {
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
         let mut positions = BTreeMap::<[u8; 32], LogRuns>::new();
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?;
+        let mut paths =
+            tips::SealPaths::followed(self.followed_path(scope.domain)?, self.workspace.tip);
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(author),SqlValue::Blob(tip),SqlValue::Integer(applied),SqlValue::Blob(domain_author),SqlValue::Integer(delta),SqlValue::Integer(start),SqlValue::Integer(end)] = row.as_slice() else { return Err(Error::Corrupt("log range".into())); };
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;

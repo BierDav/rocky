@@ -96,6 +96,23 @@ fn store_statement(path: &Path, digest: Commitment, bytes: Vec<u8>) {
         .unwrap();
 }
 
+fn stored_bytes(path: &Path, digest: Commitment) -> Vec<u8> {
+    match raw(path)
+        .rows(
+            "SELECT statement FROM secure_tip_statements WHERE digest=?",
+            [digest.to_vec()],
+        )
+        .unwrap()
+        .as_slice()
+    {
+        [row] => match row.as_slice() {
+            [sqlite::Value::Blob(bytes)] => bytes.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
 struct Device {
     f: Fixture,
     dir: Scratch,
@@ -583,31 +600,20 @@ async fn a_proven_id_never_vouches_for_other_bytes() {
         encode(&moves[8]).unwrap(),
         another_signature.clone(),
         vec![0; genuine.len()],
+        Vec::new(),
+        vec![0; 1024 * 1024],
     ] {
         store_statement(&device.path, id, bytes);
-        let mut found = false;
         for _ in 0..round {
-            match device.try_open().await {
-                Ok((replica, _)) => {
-                    let graph = replica.tip_graph(device.f.public.domain).await.unwrap();
-                    assert!(graph.moves().iter().any(|held| held.id().unwrap() == id
-                        && encode(&TipStatement::Bookmark(held.clone())).unwrap() == genuine));
-                    replica.close().await;
-                }
-                Err(error) => {
-                    assert!(matches!(error, Error::Corrupt(_) | Error::Rejected(_)));
-                    found = true;
-                    break;
-                }
-            }
+            let (replica, cost) = device.try_open().await.unwrap();
+            assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING);
+            let graph = replica.tip_graph(device.f.public.domain).await.unwrap();
+            assert!(graph.moves().iter().any(|held| held.id().unwrap() == id
+                && encode(&TipStatement::Bookmark(held.clone())).unwrap() == genuine));
+            replica.close().await;
         }
-        assert!(found, "{round} openings read every stored statement again");
+        assert_eq!(stored_bytes(&device.path, id), genuine);
     }
-    store_statement(&device.path, id, genuine);
-    assert_eq!(
-        device.reopen().await.unwrap().historic_checks,
-        CHECKED_AGAIN_PER_OPENING
-    );
     raw(&device.path)
         .rows(
             "DELETE FROM secure_tip_statements WHERE digest=?",
@@ -616,6 +622,59 @@ async fn a_proven_id_never_vouches_for_other_bytes() {
         .unwrap();
     store_statement(&device.path, changed.id().unwrap(), another_signature);
     assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_damaged_statement_is_restored_from_blocks_with_older_rules() {
+    let device = Device::new(100).await;
+    let moves = device.moves("first", 100);
+    let id = moves[7].id().unwrap();
+    store_statement(&device.path, id, vec![0; 9]);
+    RULES.set(rocky_credentials::HISTORY_RULES + 1);
+    assert_eq!(device.reopen().await.unwrap().historic_checks, 101);
+    assert_eq!(stored_bytes(&device.path, id), encode(&moves[7]).unwrap());
+    assert_eq!(
+        device.reopen().await.unwrap().historic_checks,
+        CHECKED_AGAIN_PER_OPENING
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_damaged_statement_without_a_genuine_copy_is_refused() {
+    let device = Device::new(100).await;
+    let moves = device.moves("first", 100);
+    let id = moves[7].id().unwrap();
+    let mut flipped = blocks(&device.path);
+    *flipped[0].1.last_mut().unwrap() ^= 1;
+    for (bytes, unusable) in [
+        (vec![0; 9], Vec::new()),
+        (encode(&moves[8]).unwrap(), Vec::new()),
+        (encode(&moves[8]).unwrap(), flipped),
+    ] {
+        store_statement(&device.path, id, bytes.clone());
+        replace_blocks(&device.path, &unusable);
+        for _ in 0..2 {
+            assert!(device.reopen().await.is_err());
+        }
+        assert_eq!(stored_bytes(&device.path, id), bytes);
+        assert_eq!(blocks(&device.path), unusable);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_failed_opening_keeps_the_damaged_statement_for_the_next_one() {
+    let device = Device::new(10).await;
+    let moves = device.moves("first", 10);
+    let id = moves[7].id().unwrap();
+    store_statement(&device.path, id, vec![0; 9]);
+    raw(&device.path)
+        .run_now("CREATE TRIGGER refuse BEFORE UPDATE ON secure_tip_statements BEGIN SELECT RAISE(ABORT,'refused'); END")
+        .unwrap();
+    assert!(device.reopen().await.is_err());
+    assert_eq!(stored_bytes(&device.path, id), vec![0; 9]);
+    raw(&device.path).run_now("DROP TRIGGER refuse").unwrap();
+    device.reopen().await.unwrap();
+    assert_eq!(stored_bytes(&device.path, id), encode(&moves[7]).unwrap());
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

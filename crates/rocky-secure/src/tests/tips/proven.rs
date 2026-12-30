@@ -251,6 +251,48 @@ async fn a_reader_that_never_owned_the_file_leaves_the_log_of_the_running_databa
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_replaced_during_the_opening_is_read_again() {
+    let device = Device::new(10).await;
+    let older = device.dir.path().join("older.db");
+    std::fs::copy(&device.path, &older).unwrap();
+    let (replica, _) = device.try_open().await.unwrap();
+    replica
+        .receive_tip_statements(&device.moves("second", 5))
+        .await
+        .unwrap();
+    replica.close().await;
+    let file = ReplicaFile::check(&device.path).await.unwrap();
+    file.installed_tip_schema(
+        device.f.public.domain,
+        device.f.publisher.public_key(),
+        device.key.public_key(),
+        None,
+    )
+    .await
+    .unwrap();
+    std::fs::rename(&older, &device.path).unwrap();
+    let config = device
+        .f
+        .config(&device.key, device.f.full(), &[device.f.public]);
+    let replica = EncryptedReplica::open_checked(file, device.f.app(), config, None)
+        .await
+        .unwrap();
+    assert_eq!(statement_count(&device.path), 11);
+    assert_eq!(
+        replica
+            .tip_graph(device.f.public.domain)
+            .await
+            .unwrap()
+            .moves()
+            .len(),
+        11,
+        "the graph comes from the file that is open"
+    );
+    replica.close().await;
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
     let device = Device::new(600).await;

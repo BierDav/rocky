@@ -856,7 +856,14 @@ impl<A: RowApplication> Inner<A> {
                 {
                     self.conn.execute("RELEASE rederive", ()).await?;
                     let mut owed: BTreeSet<_> = withheld.into_iter().collect();
-                    if cleared.iter().any(|id| unfollowed.contains(id)) {
+                    let replayed: BTreeSet<_> = self
+                        .replay_scopes(domain)
+                        .await?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| !unfollowed.contains(id))
+                        .collect();
+                    if cleared.iter().any(|id| !replayed.contains(id)) {
                         owed.extend(lacking.difference(&unfollowed));
                     }
                     for id in &owed {

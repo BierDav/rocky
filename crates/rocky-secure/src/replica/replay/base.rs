@@ -694,21 +694,37 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         depth: i64,
     ) -> Result<(), Error> {
-        for table in [
-            "secure_replayed_seals",
-            "secure_replayed_snapshots",
-            "secure_replayed_seal_rows",
-        ] {
-            self.conn
-                .execute(
-                    format!("DELETE FROM {table} WHERE scope=?1 AND seal IN(SELECT seal FROM secure_finalized WHERE domain=?2 AND compacted=0 AND depth<=?3) AND seal NOT IN(SELECT seal FROM secure_replayed_base_source WHERE scope=?1) AND seal NOT IN(SELECT seal FROM secure_base_transition WHERE scope=?1)"),
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(encode(&domain)?),
-                        SqlValue::Integer(depth - super::SEAL_SNAPSHOTS),
-                    ]),
+        let kept = collect_rows(self.conn.query(
+            "SELECT DISTINCT seal FROM secure_replayed_snapshots WHERE scope=?1 AND seal NOT IN(SELECT seal FROM secure_replayed_base_source WHERE scope=?1) AND seal NOT IN(SELECT seal FROM secure_base_transition WHERE scope=?1)",
+            [id],
+        ).await?)
+        .await?;
+        for row in kept {
+            let [SqlValue::Blob(seal)] = row.as_slice() else {
+                return Err(Error::Corrupt("replayed snapshot seal".into()));
+            };
+            if !self
+                .settled_without_a_base(
+                    domain,
+                    checkpoint::row_of(seal)?,
+                    depth - super::SEAL_SNAPSHOTS,
                 )
-                .await?;
+                .await?
+            {
+                continue;
+            }
+            for table in [
+                "secure_replayed_seals",
+                "secure_replayed_snapshots",
+                "secure_replayed_seal_rows",
+            ] {
+                self.conn
+                    .execute(
+                        format!("DELETE FROM {table} WHERE scope=? AND seal=?"),
+                        bindings(vec![SqlValue::Integer(id), SqlValue::Blob(seal.clone())]),
+                    )
+                    .await?;
+            }
         }
         Ok(())
     }

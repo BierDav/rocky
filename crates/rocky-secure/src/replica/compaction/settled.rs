@@ -127,6 +127,35 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(depth)
     }
+    pub(in crate::replica) async fn settled_without_a_base(
+        &self,
+        domain: Scope,
+        seal: Commitment,
+        through: i64,
+    ) -> Result<bool, Error> {
+        let Some(depth) = self
+            .finalized_depth(domain, seal)
+            .await?
+            .filter(|depth| *depth <= through)
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .settled_at(domain, depth)
+            .await?
+            .is_some_and(|known| known.seal == seal && !known.compacted))
+    }
+    async fn settled_at(&self, domain: Scope, depth: i64) -> Result<Option<Finalized>, Error> {
+        let mut stored = self
+            .read_finalized(
+                "AND depth=?",
+                vec![SqlValue::Blob(encode(&domain)?), SqlValue::Integer(depth)],
+            )
+            .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::HistoryCost::count(|cost| cost.settled_visits += stored.len());
+        Ok(stored.pop())
+    }
     async fn depth_on_the_run(
         &self,
         domain: Scope,
@@ -142,16 +171,9 @@ impl<A: RowApplication> Inner<A> {
             return Ok(Some(None));
         }
         let depth = run.first.depth + behind(at, run.starts_at)?;
-        let stored = self
-            .read_finalized(
-                "AND depth=?",
-                vec![SqlValue::Blob(encode(&domain)?), SqlValue::Integer(depth)],
-            )
-            .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        crate::HistoryCost::count(|cost| cost.settled_visits += stored.len());
-        Ok(stored
-            .first()
+        Ok(self
+            .settled_at(domain, depth)
+            .await?
             .is_some_and(|known| known.seal == seal)
             .then_some(Some(depth)))
     }

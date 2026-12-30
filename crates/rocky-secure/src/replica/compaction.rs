@@ -11,6 +11,7 @@ pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION
 mod closed_cut;
 mod cuts;
 pub(super) use closed_cut::{author_mark, names, names_its_transaction, waits_for_a_later_seal};
+pub(crate) use cuts::TABLES_WITH_UNPROVEN_CUTS;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;

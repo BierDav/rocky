@@ -373,6 +373,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(0);
         };
         let mut after: Option<Order> = None;
+        self.release_displaced_decisions().await?;
         let mut forgotten = 0;
         loop {
             let mut params = vec![

@@ -561,7 +561,7 @@ impl<A: RowApplication> Inner<A> {
         let mut followed = None;
         for record in rows(
             &self.conn,
-            "SELECT s.scope,MAX(r.marked) FROM (SELECT scope,1 AS marked FROM secure_replayed_rederive UNION ALL SELECT DISTINCT scope,0 FROM secure_seal_bounds WHERE position IS NULL) r CROSS JOIN secure_scope_state s ON s.id=r.scope GROUP BY s.id",
+            &format!("SELECT s.scope,MAX(r.marked) FROM (SELECT scope AS id,1 AS marked FROM secure_replayed_rederive UNION ALL SELECT id,0 FROM ({})) r CROSS JOIN secure_scope_state s ON s.id=r.id GROUP BY s.id", super::compaction::TABLES_WITH_UNPROVEN_CUTS),
         )
         .await?
         {

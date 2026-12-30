@@ -240,7 +240,7 @@ impl<A: RowApplication> Inner<A> {
         let state = self.take_oracle_state();
         let actual = async {
             if self.replayed_scope(scope) {
-                self.replay_for_audit(now()?)
+                self.replay_for_audit(scope, now()?)
                     .await?
                     .map_err(|broken| broken.refuses(Rebuilding::FullRebuild))?;
             } else {

@@ -14,7 +14,7 @@ pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
 pub(super) mod owed;
 mod rebuild;
-pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, Rederived, partition_rows};
+pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, NotRebuilt, Rederived, partition_rows};
 mod references;
 mod restrictions;
 mod sealed;

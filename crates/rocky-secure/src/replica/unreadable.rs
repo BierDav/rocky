@@ -68,6 +68,7 @@ impl<A: RowApplication> Inner<A> {
             .collect())
     }
     pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
+        self.release_displaced_decisions().await?;
         self.keep_outcomes_where("scope=?1", vec![SqlValue::Integer(id)])
             .await
     }

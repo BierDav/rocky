@@ -559,6 +559,7 @@ async fn return_after_seals(sizes: [usize; 2], steps_per_seal: usize) -> Result<
                 let elapsed = started.elapsed();
                 let steps = (rocky_storage::sqlite::steps() - steps) as usize;
                 let work = rocky_secure::HistoryCost::take();
+                device.replica.finalize_path(owner.domain().scope).await?;
                 let after_its_seal = seal_writes(&owner, 1).await?;
                 device
                     .replica

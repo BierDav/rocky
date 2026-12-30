@@ -783,17 +783,20 @@ impl Node {
         }
         Self::add_peer_report(pass.report, report);
         let mut reached = self.reached()?;
-        if attempted.result.is_ok()
-            && self
-                .retries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+        let current = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            retries
                 .get(&peer)
-                .is_some_and(|state| {
-                    state.generation != attempted.target.stamp.generation
-                        && state.link_retry.failing()
+                .is_some_and(|state| match &attempted.result {
+                    Ok(exchanged) => exchanged.stamp.current(self, peer, state),
+                    Err(_) => state.generation == attempted.target.stamp.generation,
                 })
-        {
+        };
+        if !current {
+            drop(reached);
+            if let Ok(exchanged) = &attempted.result {
+                self.record_transfers(peer, &exchanged.transfer);
+            }
             return Ok(());
         }
         let before = reached.insert(peer, Reached::after(&attempted.result, now()?));
@@ -861,10 +864,16 @@ impl Node {
             stamp,
             covered: false,
         };
+        let service = self.current().ok_or("service")?;
+        let winner = service.live.id(peer).ok_or("winner")?;
         Ok(move || {
             self.settle_retry(
                 &target,
                 &Ok(Exchanged {
+                    stamp: exchange::ExchangeStamp {
+                        generation: stamp.generation,
+                        persistent: Some((service.id, winner)),
+                    },
                     work: PeerWork::Done,
                     transfer: sync::Transfer::default(),
                 }),
@@ -935,16 +944,17 @@ impl Node {
         imported_since_start: bool,
     ) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(state) = retries
-            .get_mut(&target.peer)
-            .filter(|state| state.generation == target.stamp.generation)
-        else {
+        let Some(state) = retries.get_mut(&target.peer).filter(|state| match result {
+            Ok(exchanged) => exchanged.stamp.current(self, target.peer, state),
+            Err(_) => state.generation == target.stamp.generation,
+        }) else {
             return;
         };
         match result {
             Ok(Exchanged {
                 work: PeerWork::Done,
                 transfer,
+                ..
             }) => {
                 state.retry.reset();
                 state.link_retry.reset();
@@ -987,6 +997,7 @@ mod tests {
 
     fn exchanged() -> Result<Exchanged, Failure> {
         Ok(Exchanged {
+            stamp: Default::default(),
             work: PeerWork::Done,
             transfer: sync::Transfer::default(),
         })

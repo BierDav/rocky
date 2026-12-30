@@ -376,20 +376,30 @@ impl Registry {
             id,
         }
     }
+    pub(super) fn is_winner(&self, peer: PublicKey, id: u64) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .is_some_and(|entry| entry.id == id && entry.usable())
+    }
     pub(super) fn begin_control(
         &self,
         peer: PublicKey,
+        handle: &link::channels::Handle,
         generation: u64,
         scoped: bool,
-    ) -> (Option<u64>, bool) {
+    ) -> Option<(u64, bool, bool)> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        match entries.get_mut(&peer) {
-            Some(entry) => {
-                let previous = entry.control_generation.take();
-                (Some(entry.id), !scoped || previous != Some(generation))
-            }
-            None => (None, true),
-        }
+        let entry = entries
+            .get_mut(&peer)
+            .filter(|entry| handle.same_link(&entry.handle))?;
+        let previous = entry.control_generation.take();
+        Some((
+            entry.id,
+            entry.persistent,
+            !scoped || previous != Some(generation),
+        ))
     }
     pub(super) fn finish_control(&self, peer: PublicKey, id: Option<u64>, generation: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);

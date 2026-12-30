@@ -1764,44 +1764,47 @@ impl Node {
                             scopes,
                         });
                 }
-                if transfer.scopes.is_empty() {
-                    return;
-                }
-                let scopes = transfer
-                    .scopes
-                    .iter()
-                    .map(|(scope, moved)| crate::activity::ActivityTransfer {
+                self.record_transfers(peer, transfer);
+            }
+        }
+    }
+    fn record_transfers(&self, peer: PublicKey, transfer: &sync::Transfer) {
+        if transfer.scopes.is_empty() {
+            return;
+        }
+        let scopes = transfer
+            .scopes
+            .iter()
+            .map(|(scope, moved)| crate::activity::ActivityTransfer {
+                scope: self.scope_label(scope),
+                pulled: moved.pulled as u64,
+                pushed: moved.pushed as u64,
+                bytes: moved.bytes as u64,
+            })
+            .collect();
+        let (pulled, pushed) = transfer
+            .scopes
+            .iter()
+            .fold((0, 0), |(pulled, pushed), (_, moved)| {
+                (pulled + moved.pulled, pushed + moved.pushed)
+            });
+        if pulled + pushed > 0 {
+            self.activity.record(crate::activity::ActivityKind::Synced {
+                peer: (peer).to_owned(),
+                pulled: (pulled) as u64,
+                pushed: (pushed) as u64,
+                scopes,
+            });
+        }
+        for (scope, moved) in &transfer.scopes {
+            if let Some((checkpoint, superseded)) = moved.checkpoint {
+                self.activity
+                    .record(crate::activity::ActivityKind::CheckpointImported {
                         scope: self.scope_label(scope),
-                        pulled: moved.pulled as u64,
-                        pushed: moved.pushed as u64,
-                        bytes: moved.bytes as u64,
-                    })
-                    .collect();
-                let (pulled, pushed) = transfer
-                    .scopes
-                    .iter()
-                    .fold((0, 0), |(pulled, pushed), (_, moved)| {
-                        (pulled + moved.pulled, pushed + moved.pushed)
+                        peer,
+                        checkpoint,
+                        superseded,
                     });
-                if pulled + pushed > 0 {
-                    self.activity.record(crate::activity::ActivityKind::Synced {
-                        peer: (peer).to_owned(),
-                        pulled: (pulled) as u64,
-                        pushed: (pushed) as u64,
-                        scopes,
-                    });
-                }
-                for (scope, moved) in &transfer.scopes {
-                    if let Some((checkpoint, superseded)) = moved.checkpoint {
-                        self.activity
-                            .record(crate::activity::ActivityKind::CheckpointImported {
-                                scope: self.scope_label(scope),
-                                peer,
-                                checkpoint,
-                                superseded,
-                            });
-                    }
-                }
             }
         }
     }

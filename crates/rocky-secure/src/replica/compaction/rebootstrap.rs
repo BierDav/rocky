@@ -885,6 +885,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         reset: bool,
     ) -> Result<(), Error> {
+        let reached = self.newest_reached_seal(scope, id).await?;
         if reset {
             self.clear_seal_anchor(id).await?;
         } else {
@@ -919,7 +920,7 @@ impl<A: RowApplication> Inner<A> {
         ] {
             self.conn.execute(sql, [id]).await?;
         }
-        self.restore_every_cleaned_cut(scope, id).await?;
+        self.restore_every_cleaned_cut(scope, id, reached).await?;
         self.conn
             .execute(
                 "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",

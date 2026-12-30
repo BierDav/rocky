@@ -1299,7 +1299,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
     ) -> Result<BTreeMap<ResourceScope, usize>, Error> {
-        let mut cuts = BTreeMap::new();
+        let cuts = BTreeMap::new();
         if !self.rederive_marked.load(Ordering::Relaxed)
             || self
                 .workspace
@@ -1323,7 +1323,27 @@ impl<A: RowApplication> Inner<A> {
         let scopes = self.replay_scopes(domain).await?;
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
-        for component in self.linked_components(&scopes).await? {
+        let only_asking = self.savepoint("alignment").await?;
+        let found = self.misaligned(&scopes, &path, (domain, open)).await;
+        self.rollback_to(&only_asking).await?;
+        self.conn.execute("RELEASE alignment", ()).await?;
+        self.clear_applied_cache();
+        let cuts = found?;
+        if self.conn.is_autocommit()? {
+            self.remember_alignment(stamp, cuts.clone(), self.replay_work().wrapping_sub(work));
+        }
+        Ok(cuts)
+    }
+
+    async fn misaligned(
+        &self,
+        scopes: &[(i64, ResourceScope)],
+        path: &[SignedSeal],
+        (domain, open): (rocky_core::Scope, i64),
+    ) -> Result<BTreeMap<ResourceScope, usize>, Error> {
+        let mut cuts = BTreeMap::new();
+        self.take_returned_writes_into_their_cuts(scopes).await?;
+        for component in self.linked_components(scopes).await? {
             if component.len() < 2
                 || component
                     .iter()
@@ -1338,7 +1358,7 @@ impl<A: RowApplication> Inner<A> {
             if bases.len() < 2 {
                 continue;
             }
-            match self.aligned_starts(&component, &path, open).await {
+            match self.aligned_starts(&component, path, open).await {
                 Ok(Alignment::Behind { scope, cut }) => {
                     cuts.insert(scope, cut);
                 }
@@ -1346,9 +1366,6 @@ impl<A: RowApplication> Inner<A> {
                 Err(Error::Rejected(reason)) if reason == KEY_WAITS => {}
                 Err(error) => return Err(error),
             }
-        }
-        if self.conn.is_autocommit()? {
-            self.remember_alignment(stamp, cuts.clone(), self.replay_work().wrapping_sub(work));
         }
         Ok(cuts)
     }
@@ -1366,6 +1383,7 @@ impl<A: RowApplication> Inner<A> {
         let scopes = self.replay_scopes(domain).await?;
         let open = self.open_era(domain).await?;
         let path = self.path_seals(domain)?;
+        self.take_returned_writes_into_their_cuts(&scopes).await?;
         let mut planned = BTreeMap::new();
         let mut unaligned = BTreeSet::new();
         for component in self.linked_components(&scopes).await? {
@@ -1592,8 +1610,6 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("replayed history".into());
         let mut plans = BTreeMap::new();
         for (id, scope) in component {
-            self.take_returned_writes_into_their_cuts(*scope, *id)
-                .await?;
             let covered = self.seal_bounds(*id).await?;
             let recorded: BTreeSet<Hash> = collect_rows(
                 self.conn

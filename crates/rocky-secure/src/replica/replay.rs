@@ -3,6 +3,7 @@ use super::*;
 use rocky_core::TableClass;
 use rocky_core::replay::{DropReason, Intent, TransactionOutcome};
 use rocky_storage::partition_sql::{TablePartitions, split_intent};
+use std::collections::hash_map::Entry;
 
 mod base;
 mod bystanders;
@@ -399,7 +400,7 @@ pub(super) struct DecisionPath {
     bookmark: String,
     target: Option<TipId>,
     seals: Option<HashSet<Commitment>>,
-    covering: Option<(Commitment, tips::SealPaths)>,
+    covering: HashMap<Commitment, tips::SealPaths>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -422,7 +423,7 @@ impl<A: RowApplication> Inner<A> {
                 bookmark: name.into(),
                 target: graph.bookmark(name).map_err(credential)?,
                 seals: None,
-                covering: None,
+                covering: HashMap::new(),
             };
         }
         Ok(path)
@@ -480,12 +481,11 @@ impl<A: RowApplication> Inner<A> {
         };
         let graph = self.graph_for(*domain)?;
         let mut path = self.resolve_decision_path(*domain, name)?;
-        let (_, paths) = match path.covering.take() {
-            Some(known) if known.0 == seal => path.covering.insert(known),
-            _ => {
+        let paths = match path.covering.entry(seal) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
                 let signed = graph.seal_by_id(seal).map_err(credential)?;
-                path.covering
-                    .insert((seal, tips::SealPaths::sealed(signed)))
+                unknown.insert(tips::SealPaths::sealed(signed))
             }
         };
         let extension = &header.extensions;

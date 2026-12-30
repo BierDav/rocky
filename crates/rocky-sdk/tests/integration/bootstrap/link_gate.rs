@@ -13,7 +13,7 @@ pub(super) struct LinkGate {
     pub attempts: tokio::sync::watch::Sender<u64>,
     pub refuse: Arc<AtomicBool>,
     pub max_attempts: Arc<AtomicU64>,
-    pub pause_on_attempt: Arc<AtomicU64>,
+    observe_reconcile: bool,
     buffer: Vec<u8>,
     sent: usize,
     waiting: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -35,7 +35,7 @@ impl LinkGate {
             attempts: gate.attempts.clone(),
             refuse: gate.refuse.clone(),
             max_attempts: gate.max_attempts.clone(),
-            pause_on_attempt: gate.pause_on_attempt.clone(),
+            observe_reconcile: gate.observe_reconcile,
             buffer: Vec::new(),
             sent: 0,
             waiting: None,
@@ -45,7 +45,7 @@ impl LinkGate {
     }
     fn observe(&mut self) {
         use rocky_secure::network::link::{Frame, Message, channels::Packet};
-        let opened = rocky_credentials::decode_bounded::<Signed>(
+        let observed = rocky_credentials::decode_bounded::<Signed>(
             &self.buffer[4..],
             rocky_secure::MAX_SECURE_FRAME,
         )
@@ -57,17 +57,17 @@ impl LinkGate {
             )
             .ok()
         })
-        .is_some_and(|frame| matches!(frame.message, Message::Channel(Packet::Open { .. })));
-        if !opened {
+        .is_some_and(|frame| match self.observe_reconcile {
+            true => matches!(frame.message, Message::Reconcile { started: true, .. }),
+            false => matches!(frame.message, Message::Channel(Packet::Open { .. })),
+        });
+        if !observed {
             return;
         }
         self.attempts.send_modify(|count| *count += 1);
         let count = *self.attempts.borrow();
         self.denied =
             self.refuse.load(Ordering::SeqCst) || count > self.max_attempts.load(Ordering::SeqCst);
-        if count == self.pause_on_attempt.load(Ordering::SeqCst) {
-            self.allowed.send_replace(false);
-        }
         if !*self.allowed.borrow() {
             let mut allowed = self.allowed.subscribe();
             self.waiting = Some(Box::pin(async move {

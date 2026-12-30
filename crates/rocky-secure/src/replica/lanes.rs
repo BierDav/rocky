@@ -633,7 +633,7 @@ impl<A: RowApplication> Inner<A> {
             let held = self.local_next(scope, author).await?;
             let known = match writes {
                 WritesOfClearedLog::Deleted if count(*reported)? < held => {
-                    ONLY_MARKS_THE_FIRST_WRITE
+                    count(*reported)?.max(ONLY_MARKS_THE_FIRST_WRITE)
                 }
                 _ => held.max(count(*authored)?),
             };

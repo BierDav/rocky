@@ -509,8 +509,8 @@ async fn a_second_key_with_a_later_write_signs_no_position_twice_while_its_log_i
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_forgotten_log_waits_for_its_writes_only_if_a_peer_reported_all_of_them() {
-    for (reported, retired) in [(3, vec![]), (2, vec![(0, 2)])] {
+async fn a_forgotten_log_waits_for_every_write_a_peer_reported() {
+    for (reported, later, retired) in [(3, 3, vec![]), (2, 2, vec![]), (3, 4, vec![(0, 4)])] {
         let second = SecondKey::new().await;
         for key in ["one", "two", "three"] {
             insert_tag(&second.device, key).await.unwrap();
@@ -519,8 +519,12 @@ async fn a_forgotten_log_waits_for_its_writes_only_if_a_peer_reported_all_of_the
         second.hears_of(reported).await;
         second.device.forget_scope_for_test(second.tags()).await;
         assert_eq!(second.held_by(&second.device).await, 0);
-        second.hears_of(reported).await;
-        assert_eq!(second.retired().await, retired, "{reported} of 3 reported");
+        second.hears_of(later).await;
+        let named = format!("{reported} of 3 reported, then {later}");
+        assert_eq!(second.retired().await, retired, "{named}");
+        if retired.is_empty() {
+            second.needs_its_log_to_write().await;
+        }
     }
 }
 

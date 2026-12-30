@@ -255,55 +255,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(path) = cache.paths.get(&key) {
             return Ok(path.clone());
         }
-        let seals = tip_path_seals(graph, tip)?;
-        #[cfg(any(test, feature = "test-support"))]
-        crate::HistoryCost::count(|cost| cost.path_visits += seals.len());
-        let ids = seals
-            .iter()
-            .map(|seal| seal.id().map_err(credential))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut places = HashMap::new();
-        let mut continued_from = 0;
-        let mut winning_from = 0;
-        let open = seals
-            .last()
-            .is_none_or(|last| last.statement.tip != tip)
-            .then_some(tip);
-        for (index, current) in seals
-            .iter()
-            .map(|seal| seal.statement.tip)
-            .chain(open)
-            .enumerate()
-        {
-            if index > 0 {
-                let prior = &seals[index - 1];
-                if current != TipId(ids[index - 1])
-                    || !matches!(prior.statement.action,rocky_credentials::SealAction::Continue { schema }
-                        if graph.schema_any(prior.statement.tip).ok() == Some(schema))
-                {
-                    continued_from = index;
-                }
-                if continued_from == index
-                    || graph.seal(prior.statement.tip).map_err(credential)? != Some(prior)
-                {
-                    winning_from = index;
-                }
-            }
-            places.insert(
-                current,
-                super::tips::PathPlace {
-                    index,
-                    continued_from,
-                    winning_from,
-                },
-            );
-        }
-        let path = super::tips::FollowedPath {
-            seals: seals.into(),
-            places: Arc::new(places),
-            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
-            ids: ids.into(),
-        };
+        let path = super::tips::FollowedPath::of(graph, tip)?;
         cache.paths.insert(key, path.clone());
         Ok(path)
     }
@@ -3146,6 +3098,60 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn walk_path_seals(&self, domain: Scope) -> Vec<SignedSeal> {
         let inner = self.inner.lock(Class::Background).await;
         tip_path_seals(inner.graph_for(domain).unwrap(), inner.workspace.tip).unwrap()
+    }
+}
+
+impl super::tips::FollowedPath {
+    pub(super) fn of(graph: &rocky_credentials::TipGraph, tip: TipId) -> Result<Self, Error> {
+        let seals = tip_path_seals(graph, tip)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::HistoryCost::count(|cost| cost.path_visits += seals.len());
+        let ids = seals
+            .iter()
+            .map(|seal| seal.id().map_err(credential))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut places = HashMap::new();
+        let mut continued_from = 0;
+        let mut winning_from = 0;
+        let open = seals
+            .last()
+            .is_none_or(|last| last.statement.tip != tip)
+            .then_some(tip);
+        for (index, current) in seals
+            .iter()
+            .map(|seal| seal.statement.tip)
+            .chain(open)
+            .enumerate()
+        {
+            if index > 0 {
+                let prior = &seals[index - 1];
+                if current != TipId(ids[index - 1])
+                    || !matches!(prior.statement.action,rocky_credentials::SealAction::Continue { schema }
+                        if graph.schema_any(prior.statement.tip).ok() == Some(schema))
+                {
+                    continued_from = index;
+                }
+                if continued_from == index
+                    || graph.seal(prior.statement.tip).map_err(credential)? != Some(prior)
+                {
+                    winning_from = index;
+                }
+            }
+            places.insert(
+                current,
+                super::tips::PathPlace {
+                    index,
+                    continued_from,
+                    winning_from,
+                },
+            );
+        }
+        Ok(Self {
+            seals: seals.into(),
+            places: Arc::new(places),
+            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
+            ids: ids.into(),
+        })
     }
 }
 

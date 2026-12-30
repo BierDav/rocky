@@ -67,6 +67,7 @@ fn shared_seal_paths_match_single_walks_across_openings_closures_and_losing_sour
         graph.revoked_mut().clear();
         graph.revoked_mut().extend(removed.map(|tip| tip.0));
         check_walks(&graph, &tips);
+        check_places(&graph, &tips);
     }
 }
 
@@ -94,4 +95,29 @@ fn check_walks(graph: &TipGraph, tips: &[TipId]) {
             assert_eq!(single.settled.as_deref(), shared.settled);
         }
     }
+}
+
+fn check_places(graph: &TipGraph, tips: &[TipId]) {
+    let mut placed = [0; 2];
+    for &tip in tips {
+        let followed = FollowedPath::of(graph, tip).unwrap();
+        for seal in followed.seals.iter() {
+            for &source in tips {
+                let single = Inner::<Employees>::sealed_frame_path(graph, source, seal).unwrap();
+                let mut paths = SealPaths::sealed_on(followed.clone(), seal).unwrap();
+                match paths.placed_end(graph, source) {
+                    Some(PathEnd::Visible) => placed[0] += 1,
+                    Some(_) => placed[1] += 1,
+                    None => {}
+                }
+                let shared = paths.path::<Employees>(graph, source).unwrap();
+                assert!(single.walk.end == shared.end);
+                assert_eq!(single.settled.as_deref(), shared.settled);
+                if shared.end == PathEnd::Visible {
+                    assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
+                }
+            }
+        }
+    }
+    assert!(placed.iter().all(|count| *count > 0), "{placed:?}");
 }

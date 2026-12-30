@@ -557,7 +557,13 @@ async fn history_cost_a_returning_device_settles_each_written_seal_with_the_same
                 device.detach().await;
                 owner.detach().await;
             }
-            println!("history-r12 {measured:?}");
+            for (seals, work, steps) in &measured {
+                assert!(
+                    work.settled_visits + work.path_visits <= 60 * seals,
+                    "{seals} seals: {work:?}"
+                );
+                assert!(*steps <= 16_000 * seals, "{seals} seals: {steps} steps");
+            }
             Ok(())
         })
         .await

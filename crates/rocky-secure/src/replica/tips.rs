@@ -750,14 +750,7 @@ impl<A: RowApplication> Inner<A> {
         Self::covers_exact(graph, source, author, sequence, seal)
     }
     pub(super) fn sealed_paths(&self, seal: &SignedSeal) -> Result<SealPaths, Error> {
-        let mut paths = SealPaths::sealed(seal);
-        let followed = self.followed_path(seal.statement.scope)?;
-        if let Some(place) = followed.places.get(&seal.statement.tip)
-            && followed.ids.get(place.index) == Some(&seal.id().map_err(credential)?)
-        {
-            paths.places = followed.places;
-        }
-        Ok(paths)
+        SealPaths::sealed_on(self.followed_path(seal.statement.scope)?, seal)
     }
     pub(super) fn covers_exact(
         graph: &TipGraph,
@@ -2524,6 +2517,16 @@ impl SealPaths {
         })?;
         paths.bounds = walk.bounds;
         paths.end = Some(walk.end);
+        Ok(paths)
+    }
+
+    pub(super) fn sealed_on(followed: FollowedPath, seal: &SignedSeal) -> Result<Self, Error> {
+        let mut paths = Self::sealed(seal);
+        if let Some(place) = followed.places.get(&seal.statement.tip)
+            && followed.ids.get(place.index) == Some(&seal.id().map_err(credential)?)
+        {
+            paths.places = followed.places;
+        }
         Ok(paths)
     }
 

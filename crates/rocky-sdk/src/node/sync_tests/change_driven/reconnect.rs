@@ -605,3 +605,27 @@ async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused(
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn admission_omits_the_partition_template_from_both_offers() -> Result<(), Failure> {
+    tokio::task::LocalSet::new().run_until(async {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let schema = Schema::parse(r#"{"application":"offers","version":1,"format":10,"tables":[{"name":"items","class":"replayed","columns":[{"name":"key","type":"text","not_null":true}],"primary_key":["key"]},{"name":"parts","class":"replayed","columns":[{"name":"list","type":"text","not_null":true},{"name":"key","type":"text","not_null":true}],"primary_key":["list","key"],"partition_by":["list"]}]}"#)?;
+        let a = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
+        let b = enrolled_schema(&root.path().join("b"), &hub, "b", Some((&a,crate::Access::Full)), &schema).await?;
+        targets(&b, std::slice::from_ref(&a)).await?;
+        let domain = a.domain();
+        let items = domain.scope_of("items").ok_or("items")?;
+        let template = domain.scope_of("parts").ok_or("parts")?;
+        hub.record("b");
+        dial_again(&b, a.replica.node_key()).await?;
+        let transcript = hub.transcript("b");
+        let offered = |scope: ResourceScope| transcript.windows(scope.encryption.len()).any(|bytes| bytes == scope.encryption);
+        assert!(offered(items));
+        assert!(!offered(template), "the template has no registered tuple");
+        b.detach().await;
+        a.detach().await;
+        Ok(())
+    }).await
+}

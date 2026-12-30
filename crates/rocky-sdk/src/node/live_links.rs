@@ -890,7 +890,7 @@ impl Node {
         settings.require_current()?;
         let pass = self.passes_started.load(Ordering::SeqCst);
         let public_tips = self.replica.observe_public_tip_inserts().await;
-        let next_pass = if expected.is_none() && self.sync_mode() == crate::SyncMode::Live {
+        let mut next_pass = if expected.is_none() && self.sync_mode() == crate::SyncMode::Live {
             Some(NextPass::observe(self, &public_tips).await)
         } else {
             None
@@ -1000,6 +1000,9 @@ impl Node {
         } else {
             None
         };
+        if let Some(next) = &mut next_pass {
+            next.before_greeting(self, admitted.peer);
+        }
         let greeting = self.greeting(&admitted).await?;
         let (mut opened, theirs) = match admitted.ready(&self.replica, &greeting).await {
             Err(_) if already_linked() => return Ok(()),

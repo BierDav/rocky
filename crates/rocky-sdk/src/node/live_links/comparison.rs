@@ -6,6 +6,7 @@ pub(super) struct NextPass {
     public_tips: watch::Receiver<()>,
     imports: watch::Receiver<u64>,
     control: watch::Receiver<u64>,
+    requests: watch::Receiver<u64>,
     generation: u64,
     work: u64,
 }
@@ -20,8 +21,17 @@ impl NextPass {
             public_tips: public_tips.clone(),
             imports: node.replica.observe_imports().await,
             control: node.sync_control.subscribe(),
+            requests: node.sync_events.subscribe(),
             generation: 0,
             work: 0,
+        }
+    }
+
+    pub(super) fn before_greeting(&mut self, node: &Node, peer: PublicKey) {
+        let retries = node.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = retries.get(&peer) {
+            self.generation = state.generation;
+            self.work = state.work_generation;
         }
     }
 
@@ -34,16 +44,16 @@ impl NextPass {
     }
 
     pub(super) fn schedule(mut self, state: &PeerRetry) -> Option<Self> {
-        if !Self::only_comparison(state) {
-            return None;
-        }
-        self.generation = state.generation;
-        self.work = state.work_generation;
-        Some(self)
+        self.work = self.work.wrapping_add(1);
+        (Self::only_comparison(state)
+            && self.generation == state.generation
+            && self.work == state.work_generation)
+            .then_some(self)
     }
 
     fn current(&self, node: &Node, peer: PublicKey) -> bool {
-        !self.control.has_changed().unwrap_or(true)
+        !self.requests.has_changed().unwrap_or(true)
+            && !self.control.has_changed().unwrap_or(true)
             && !self.public_tips.has_changed().unwrap_or(true)
             && !self.imports.has_changed().unwrap_or(true)
             && node.sync_mode() == crate::SyncMode::Live

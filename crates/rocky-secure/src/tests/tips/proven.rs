@@ -441,7 +441,7 @@ async fn blocks_of_another_device_or_database_are_not_trusted() {
 
 const RECORDED_RULES: [(u32, &str); 1] = [(
     1,
-    "2973169256bc83310d63bd3e8fd261fc76498658af6444d2933249c12b2a34f8",
+    "cd2fddd406c60e75d0bb3297ebfaf18017becde0f13751db79b73823e21d09e0",
 )];
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]

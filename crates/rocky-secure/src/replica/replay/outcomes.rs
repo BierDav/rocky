@@ -368,7 +368,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(writes && self.holds(scope).await?)
     }
 
-    pub(super) async fn rederives_later(&self) -> Result<bool, Error> {
+    pub(in crate::replica) async fn rederives_later(&self) -> Result<bool, Error> {
         Ok(self.rederive_marked.load(Ordering::Relaxed)
             && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
                 .await?

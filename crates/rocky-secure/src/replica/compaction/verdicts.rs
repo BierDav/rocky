@@ -723,6 +723,9 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         time: u64,
     ) -> Result<bool, Error> {
+        if self.rederives_later().await? {
+            return Ok(false);
+        }
         let mut stated = false;
         for (depth, seal) in self.unstated_seals(domain).await? {
             let result = transaction!(self, |inner| {

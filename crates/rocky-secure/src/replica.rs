@@ -1561,10 +1561,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         return Err(denied("enrollment schema mismatch"));
                     }
                     let mut verified = Vec::with_capacity(statements.len());
-                    for statement in statements {
+                    for statement in &statements {
                         let id = statement.id()?;
-                        if inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [id.to_vec(), encode(&statement)?]).await? != 0 {
-                            verified.push(id);
+                        if inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [id.to_vec(), encode(statement)?]).await? != 0 {
+                            verified.push(statement);
                         }
                     }
                     inner.record_verified_history(verified).await?;

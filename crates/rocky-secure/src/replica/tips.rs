@@ -3,11 +3,13 @@ mod candidate;
 pub(super) use candidate::PreparedCandidate;
 pub use candidate::TipCandidate;
 mod opening;
+#[cfg(test)]
+pub(crate) use opening::STORED_IDS;
 pub(super) use opening::{OpeningTips, verify_history};
 mod proven;
 pub(crate) use proven::HistoryProver;
 #[cfg(test)]
-pub(crate) use proven::{CHECKED_AGAIN_PER_OPENING, RULES, blocks_signed_by};
+pub(crate) use proven::{CHECKED_AGAIN_PER_OPENING, RULES, STATEMENTS_PER_BLOCK, blocks_signed_by};
 pub(super) mod refresh;
 #[cfg(test)]
 mod seal_paths_tests;
@@ -1870,7 +1872,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             match stage {
                 Some(stage) => inner.record_schema_stage(stage).await?,
                 None => {
-                    let verified = new.iter().map(|(id, _)| *id).collect();
+                    let verified = new.iter().map(|(_, statement)| *statement).collect();
                     inner.record_verified_history(verified).await?;
                 }
             }

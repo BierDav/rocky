@@ -163,6 +163,9 @@ impl Attestation {
     pub fn certificate(&self) -> Option<&Certificate> {
         self.certificate.as_ref()
     }
+    pub(crate) fn signature(&self) -> Signature {
+        self.signature
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +174,19 @@ pub struct Endorsement {
     attestation: Attestation,
 }
 impl Endorsement {
+    pub(crate) fn attested_by(
+        chain: CredentialChain,
+        certificate: Option<Certificate>,
+        signature: Signature,
+    ) -> Self {
+        Self {
+            chain,
+            attestation: Attestation {
+                certificate,
+                signature,
+            },
+        }
+    }
     pub fn sign<'s, T: Serialize>(
         signer: impl Into<Signer<'s>>,
         chain: &CredentialChain,

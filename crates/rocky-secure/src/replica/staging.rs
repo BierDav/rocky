@@ -233,7 +233,7 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
             if changed != 0 {
-                released.push(id);
+                released.push(statement);
             }
         }
         self.public_tips_on_commit |= !released.is_empty();

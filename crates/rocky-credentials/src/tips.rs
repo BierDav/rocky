@@ -14,7 +14,9 @@ use std::{
 
 mod advances;
 mod frontier;
+mod packed;
 mod schema;
+pub use packed::{Packed, Signatory};
 use schema::Schemas;
 
 pub const HISTORY_RULES: u32 = 1;
@@ -348,6 +350,30 @@ macro_rules! signed_statement {
             }
             pub fn endorsement(&self) -> &Endorsement {
                 &self.endorsement
+            }
+            pub fn pack(
+                &self,
+                signatories: &mut Vec<$crate::tips::Signatory>,
+            ) -> Result<$crate::tips::Packed<$statement>, Error> {
+                $crate::tips::Packed::of(
+                    self.id()?,
+                    self.statement.clone(),
+                    self.link,
+                    &self.endorsement,
+                    signatories,
+                )
+            }
+            pub fn unpack(
+                packed: $crate::tips::Packed<$statement>,
+                signatories: &[$crate::tips::Signatory],
+            ) -> Result<Self, Error> {
+                let (id, statement, link, endorsement) = packed.open(signatories)?;
+                Ok(Self(std::sync::Arc::new($crate::tips::SignedBody {
+                    statement,
+                    link,
+                    endorsement,
+                    cached_id: id.into(),
+                })))
             }
             pub fn id(&self) -> Result<Commitment, Error> {
                 if let Some(id) = self.cached_id.get() {

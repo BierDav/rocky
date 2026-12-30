@@ -1,6 +1,8 @@
 use super::proven::{HistoryProver, ProvenHistory};
 use super::*;
 
+pub(crate) const STORED_IDS: &str = "SELECT digest,staged FROM secure_tip_statements";
+
 #[derive(Default)]
 pub(in crate::replica) struct OpeningTips {
     statements: Vec<StoredTip>,
@@ -55,6 +57,32 @@ impl ReadPoint {
         Ok(Arc::ptr_eq(&writes, &self.writes)
             && writes.table_count(&self.table) == self.written
             && Self::commits_elsewhere(conn)? == self.committed_elsewhere)
+    }
+}
+
+struct Listed(Vec<(Commitment, bool)>);
+
+impl Listed {
+    fn read(conn: &ScopedConnection) -> Result<Self, Error> {
+        let mut listed = Vec::new();
+        for row in conn.connection().rows(&conn.sql(STORED_IDS), ())? {
+            let [sqlite::Value::Blob(id), sqlite::Value::Integer(staged)] = row.as_slice() else {
+                return Err(Error::Corrupt("tip statement digest".into()));
+            };
+            let id = Commitment::try_from(id.as_slice())
+                .map_err(|_| Error::Corrupt("tip statement digest".into()))?;
+            listed.push((id, *staged != 0));
+        }
+        listed.sort_unstable();
+        Ok(Self(listed))
+    }
+
+    fn public(&self) -> Vec<Commitment> {
+        self.0
+            .iter()
+            .filter(|(_, staged)| !staged)
+            .map(|(id, _)| *id)
+            .collect()
     }
 }
 
@@ -204,7 +232,7 @@ impl OpeningTips {
             .as_ref()
             .is_some_and(|proven| *proven.prover() != prover);
         if another_prover {
-            self.verified.clear();
+            self.truncate(0);
         }
         let unchanged = match &self.read_at {
             Some(read_at) => read_at.unchanged(conn)?,
@@ -213,15 +241,81 @@ impl OpeningTips {
         if unchanged && self.proven.is_some() && !another_prover {
             return Ok(());
         }
-        if !unchanged {
-            self.read_at = None;
-            let read_at = ReadPoint::now(conn)?;
-            self.scan(conn, limit)?;
-            self.read_at = Some(read_at);
-        }
-        let public: Vec<_> = self.public().filter_map(|record| record.digest).collect();
-        self.proven = Some(ProvenHistory::read(conn, prover)?.covered_by(&public));
+        self.read_at = None;
+        let read_at = ReadPoint::now(conn)?;
+        conn.connection().run_now("SAVEPOINT stored_history")?;
+        let read = self.read_together(conn, limit, prover);
+        conn.connection().run_now("RELEASE stored_history")?;
+        self.proven = Some(read?);
+        self.read_at = Some(read_at);
         Ok(())
+    }
+
+    fn read_together(
+        &mut self,
+        conn: &ScopedConnection,
+        limit: usize,
+        prover: HistoryProver,
+    ) -> Result<ProvenHistory, Error> {
+        let listed = Listed::read(conn)?;
+        let mut proven = ProvenHistory::read(conn, prover)?.covered_by(&listed.public());
+        if proven.is_empty() {
+            self.scan(conn, limit)?;
+            return Ok(proven);
+        }
+        for (position, (id, _)) in listed.0.iter().enumerate() {
+            match proven.take_spared(*id) {
+                Some(statement) => self.keep_proven(position, *id, statement),
+                None => self.read_stored(conn, position, *id, limit)?,
+            }
+        }
+        if listed.0.len() < self.statements.len() {
+            self.truncate(listed.0.len());
+        }
+        proven.forget_statements();
+        Ok(proven)
+    }
+
+    fn keep_proven(&mut self, position: usize, id: Commitment, statement: TipStatement) {
+        if let Some(saved) = self.statements.get_mut(position)
+            && saved.digest == Some(id)
+        {
+            saved.staged = false;
+            return;
+        }
+        self.truncate(position);
+        self.statements.push(StoredTip {
+            digest: Some(id),
+            staged: false,
+            statement,
+        });
+    }
+
+    fn read_stored(
+        &mut self,
+        conn: &ScopedConnection,
+        position: usize,
+        id: Commitment,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let sql = conn.sql(
+            "SELECT digest,
+                    CASE WHEN typeof(statement)!='blob' THEN 0 WHEN length(statement)<=? THEN statement END,
+                    staged
+             FROM secure_tip_statements WHERE digest=?",
+        );
+        let row = conn
+            .connection()
+            .rows(
+                &sql,
+                vec![
+                    sqlite::Value::Integer(limit as i64),
+                    sqlite::Value::Blob(id.to_vec()),
+                ],
+            )?
+            .pop()
+            .ok_or_else(|| Error::Corrupt("missing tip statement".into()))?;
+        self.read_row(position, &row, limit)
     }
 
     fn public(&self) -> impl Iterator<Item = &StoredTip> {
@@ -239,8 +333,8 @@ impl OpeningTips {
             .ok_or_else(|| Error::Corrupt("unread tip statements".into()))?;
         let unproven = self
             .public()
-            .filter_map(|record| record.digest)
-            .filter(|id| !proven.contains(*id))
+            .filter(|record| record.digest.is_some_and(|id| !proven.contains(id)))
+            .map(|record| &record.statement)
             .collect();
         inner.record_opened_history(proven, unproven).await
     }

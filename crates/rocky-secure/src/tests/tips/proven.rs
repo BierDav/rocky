@@ -1,6 +1,9 @@
 use super::missing_cut::{Lane, after};
 use super::*;
-use crate::replica::tips::{CHECKED_AGAIN_PER_OPENING, HistoryProver, RULES, blocks_signed_by};
+use crate::replica::tips::{
+    CHECKED_AGAIN_PER_OPENING, HistoryProver, RULES, STATEMENTS_PER_BLOCK, STORED_IDS,
+    blocks_signed_by,
+};
 use crate::sqlite;
 use rocky_core::Commitment;
 use std::path::PathBuf;
@@ -59,6 +62,23 @@ fn statement_ids(path: &Path) -> Vec<Commitment> {
         .iter()
         .map(|row| match row.as_slice() {
             [sqlite::Value::Blob(id)] => Commitment::try_from(id.as_slice()).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn stored_statements(path: &Path) -> Vec<TipStatement> {
+    raw(path)
+        .rows(
+            "SELECT statement FROM secure_tip_statements ORDER BY digest",
+            (),
+        )
+        .unwrap()
+        .iter()
+        .map(|row| match row.as_slice() {
+            [sqlite::Value::Blob(bytes)] => {
+                rocky_credentials::decode_bounded(bytes, 256 * 1024).unwrap()
+            }
             other => panic!("{other:?}"),
         })
         .collect()
@@ -153,17 +173,21 @@ impl Device {
 async fn a_verified_history_is_read_once_and_partly_checked_at_each_opening() {
     let device = Device::new(600).await;
     let stored = blocks(&device.path);
-    assert_eq!(stored.len(), 3);
+    assert_eq!(stored.len(), 601_usize.div_ceil(STATEMENTS_PER_BLOCK));
+    let bytes: usize = stored_statements(&device.path)
+        .iter()
+        .map(|statement| encode(statement).unwrap().len())
+        .sum();
     for _ in 0..2 {
         let cost = device.reopen().await.unwrap();
-        assert_eq!(cost.raw_scans, 1);
-        assert_eq!(cost.stored_decodes, 601);
+        assert_eq!(cost.raw_scans, 0);
+        assert_eq!(cost.stored_decodes, CHECKED_AGAIN_PER_OPENING);
         assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING);
-        assert_eq!(cost.blocks_read, 3);
+        assert_eq!(cost.blocks_read, stored.len());
         assert_eq!(cost.block_signatures, 1);
         assert!(
-            cost.block_bytes < 601 * 36 + 3 * 1024,
-            "{} bytes",
+            cost.block_bytes < 2 * bytes,
+            "{} bytes for {bytes}",
             cost.block_bytes
         );
         assert_eq!(blocks(&device.path), stored);
@@ -297,6 +321,7 @@ async fn a_file_replaced_during_the_opening_is_read_again() {
 async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
     let device = Device::new(600).await;
     let intact = blocks(&device.path);
+    let last = intact.len() - 1;
     let flipped = |block: usize, at: fn(usize) -> usize| {
         let mut changed = intact.clone();
         let value = &mut changed[block].1;
@@ -309,28 +334,31 @@ async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
         ("first missing", intact[1..].to_vec(), 601),
         (
             "middle missing",
-            vec![intact[0].clone(), intact[2].clone()],
+            [intact[..1].to_vec(), intact[2..].to_vec()].concat(),
             601,
         ),
         (
             "last missing",
-            intact[..2].to_vec(),
-            601 - 512 + CHECKED_AGAIN_PER_OPENING,
+            intact[..last].to_vec(),
+            601 - last * STATEMENTS_PER_BLOCK + CHECKED_AGAIN_PER_OPENING,
         ),
         (
             "swapped",
-            vec![
-                (intact[0].0.clone(), intact[1].1.clone()),
-                (intact[1].0.clone(), intact[0].1.clone()),
-                intact[2].clone(),
-            ],
+            [
+                vec![
+                    (intact[0].0.clone(), intact[1].1.clone()),
+                    (intact[1].0.clone(), intact[0].1.clone()),
+                ],
+                intact[2..].to_vec(),
+            ]
+            .concat(),
             601,
         ),
         (
             "another key",
             [
                 intact.clone(),
-                vec![("proven-history/zz".into(), intact[2].1.clone())],
+                vec![("proven-history/zz".into(), intact[last].1.clone())],
             ]
             .concat(),
             601,
@@ -338,8 +366,8 @@ async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
         (
             "too large",
             [
-                intact[..2].to_vec(),
-                vec![(intact[2].0.clone(), vec![0; 1024 * 1024])],
+                intact[..last].to_vec(),
+                vec![(intact[last].0.clone(), vec![0; 1024 * 1024])],
             ]
             .concat(),
             601,
@@ -347,14 +375,14 @@ async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
         (
             "cut short",
             [
-                intact[..2].to_vec(),
-                vec![(intact[2].0.clone(), intact[2].1[..100].to_vec())],
+                intact[..last].to_vec(),
+                vec![(intact[last].0.clone(), intact[last].1[..100].to_vec())],
             ]
             .concat(),
             601,
         ),
     ];
-    for block in 0..3 {
+    for block in [0, last / 2, last] {
         cases.push(("changed start", flipped(block, |_| 0), 601));
         cases.push(("changed id", flipped(block, |len| len / 2), 601));
         cases.push(("changed signature", flipped(block, |len| len - 1), 601));
@@ -363,10 +391,10 @@ async fn unusable_blocks_lead_to_a_full_check_and_new_blocks() {
         replace_blocks(&device.path, &damaged);
         let cost = device.reopen().await.unwrap();
         assert_eq!(cost.historic_checks, checks, "{name}");
-        assert_eq!(cost.raw_scans, 1, "{name}");
+        assert_eq!(cost.raw_scans, usize::from(checks == 601), "{name}");
         let cost = device.reopen().await.unwrap();
         assert_eq!(cost.historic_checks, CHECKED_AGAIN_PER_OPENING, "{name}");
-        assert_eq!(blocks(&device.path).len(), 3, "{name}");
+        assert_eq!(blocks(&device.path).len(), intact.len(), "{name}");
     }
     raw(&device.path)
         .run_now("UPDATE secure_authority_state SET value='text' WHERE key LIKE 'proven-history/%'")
@@ -442,7 +470,7 @@ async fn a_forged_statement_with_forged_blocks_is_refused() {
         .unwrap();
     let id = forged.id().unwrap();
     store_statement(&device.path, id, encode(&forged).unwrap());
-    let ids = statement_ids(&device.path);
+    let statements = stored_statements(&device.path);
     let thief = PrivateKey::new();
     let own_name = HistoryProver {
         device: thief.public_key(),
@@ -451,15 +479,15 @@ async fn a_forged_statement_with_forged_blocks_is_refused() {
     for blocks in [
         genuine,
         Vec::new(),
-        blocks_signed_by(&thief, device.prover(), ids.clone()),
-        blocks_signed_by(&thief, own_name, ids.clone()),
+        blocks_signed_by(&thief, device.prover(), &statements),
+        blocks_signed_by(&thief, own_name, &statements),
     ] {
         replace_blocks(&device.path, &blocks);
         assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
     }
     replace_blocks(
         &device.path,
-        &blocks_signed_by(&device.key, device.prover(), ids),
+        &blocks_signed_by(&device.key, device.prover(), &statements),
     );
     assert!(
         device.reopen().await.is_ok(),
@@ -470,7 +498,7 @@ async fn a_forged_statement_with_forged_blocks_is_refused() {
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn own_blocks_made_for_another_database_are_not_trusted() {
     let device = Device::new(100).await;
-    let ids = statement_ids(&device.path);
+    let statements = stored_statements(&device.path);
     let prover = device.prover();
     let another_scope = rocky_core::Scope {
         domain: rocky_core::DomainId([77; 16]),
@@ -502,7 +530,7 @@ async fn own_blocks_made_for_another_database_are_not_trusted() {
     ] {
         replace_blocks(
             &device.path,
-            &blocks_signed_by(&device.key, another, ids.clone()),
+            &blocks_signed_by(&device.key, another, &statements),
         );
         assert_eq!(device.reopen().await.unwrap().historic_checks, checks);
     }
@@ -515,11 +543,11 @@ async fn a_statement_accepted_by_mistake_is_found_within_one_round_of_openings()
     let id = forged.id().unwrap();
     store_statement(&device.path, id, encode(&forged).unwrap());
     let (replica, _) = {
-        let mut ids = vec![id];
-        ids.extend(device.moves("first", 300).iter().map(|m| m.id().unwrap()));
+        let mut statements = vec![forged];
+        statements.extend(device.moves("first", 300));
         replace_blocks(
             &device.path,
-            &blocks_signed_by(&device.key, device.prover(), ids),
+            &blocks_signed_by(&device.key, device.prover(), &statements),
         );
         match device.try_open().await {
             Ok(opened) => opened,
@@ -551,16 +579,30 @@ async fn a_proven_id_never_vouches_for_other_bytes() {
     let changed: TipStatement =
         rocky_credentials::decode_bounded(&another_signature, 64 * 1024).unwrap();
     assert_ne!(changed.id().unwrap(), id);
+    let round = 101_usize.div_ceil(CHECKED_AGAIN_PER_OPENING);
     for bytes in [
         encode(&moves[8]).unwrap(),
         another_signature.clone(),
         vec![0; genuine.len()],
     ] {
         store_statement(&device.path, id, bytes);
-        assert!(matches!(
-            device.reopen().await,
-            Err(Error::Corrupt(_) | Error::Rejected(_))
-        ));
+        let mut found = false;
+        for _ in 0..round {
+            match device.try_open().await {
+                Ok((replica, _)) => {
+                    let graph = replica.tip_graph(device.f.public.domain).await.unwrap();
+                    assert!(graph.moves().iter().any(|held| held.id().unwrap() == id
+                        && encode(&TipStatement::Bookmark(held.clone())).unwrap() == genuine));
+                    replica.close().await;
+                }
+                Err(error) => {
+                    assert!(matches!(error, Error::Corrupt(_) | Error::Rejected(_)));
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert!(found, "{round} openings read every stored statement again");
     }
     store_statement(&device.path, id, genuine);
     assert_eq!(
@@ -575,6 +617,81 @@ async fn a_proven_id_never_vouches_for_other_bytes() {
         .unwrap();
     store_statement(&device.path, changed.id().unwrap(), another_signature);
     assert!(matches!(device.reopen().await, Err(Error::Rejected(_))));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_history_read_from_blocks_keeps_every_signed_byte() {
+    use crate::replica::tips::TipRecord;
+    let device = Device::new(300).await;
+    let f = &device.f;
+    let admin = Lane::new(f);
+    let (replica, _) = device.try_open().await.unwrap();
+    replica
+        .receive_tip_statements(&admin.moves_after(f, "lane", device.genesis, 70, admin.first()))
+        .await
+        .unwrap();
+    let sealed = advance(f, &replica).await;
+    let TipStatement::Seal(seal) = &sealed[0] else {
+        panic!("{sealed:?}")
+    };
+    replica
+        .receive_tip_statements(&branch(f, seal).1)
+        .await
+        .unwrap();
+    let listing = rocky_credentials::SignedCheckpointRecord::sign(
+        rocky_credentials::CheckpointRecordStatement {
+            format: rocky_credentials::CHECKPOINT_RECORD_FORMAT,
+            scope: f.public.domain,
+            seal: seal.id().unwrap(),
+            table: f.public,
+            checkpoint: [7; 32],
+            signer: f.publisher.public_key(),
+            rows: 3,
+        },
+        &f.publisher,
+    )
+    .unwrap();
+    replica
+        .receive_tip_statements(&[TipStatement::Checkpoint(Box::new(listing))])
+        .await
+        .unwrap();
+    replica.close().await;
+    let stored = stored_statements(&device.path);
+    let bytes = |statements: &[TipStatement]| {
+        statements
+            .iter()
+            .map(|statement| {
+                let bytes = encode(statement).unwrap();
+                let fresh: TipStatement =
+                    rocky_credentials::decode_bounded(&bytes, 256 * 1024).unwrap();
+                assert_eq!(fresh.id().unwrap(), statement.id().unwrap());
+                bytes
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        let (replica, cost) = device.try_open().await.unwrap();
+        assert_eq!(cost.stored_decodes, CHECKED_AGAIN_PER_OPENING);
+        let graph = replica.tip_graph(f.public.domain).await.unwrap();
+        assert_eq!(graph.openings().len(), 1);
+        assert_eq!(graph.checkpoints().len(), 1);
+        let mut held: Vec<_> = TipRecord::all(&graph).map(TipRecord::statement).collect();
+        held.sort_by_key(|statement| statement.id().unwrap());
+        assert_eq!(bytes(&held), bytes(&stored));
+        replica.close().await;
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn listing_the_stored_ids_reads_no_statement() {
+    let device = Device::new(10).await;
+    let plan = raw(&device.path)
+        .rows(&format!("EXPLAIN QUERY PLAN {STORED_IDS}"), ())
+        .unwrap();
+    assert!(
+        format!("{plan:?}").contains("COVERING INDEX secure_listed_tips"),
+        "{plan:?}"
+    );
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -620,7 +737,7 @@ async fn a_failure_at_any_block_keeps_neither_statements_nor_blocks() {
     let device = Device::new(100).await;
     let before = blocks(&device.path);
     let batch = device.moves("second", 600);
-    for block in 0..3 {
+    for block in [1, 5, 10] {
         let (replica, _) = device.try_open().await.unwrap();
         replica
             .inner
@@ -643,7 +760,10 @@ async fn a_failure_at_any_block_keeps_neither_statements_nor_blocks() {
     assert!(replica.receive_tip_statements(&batch).await.is_err());
     assert_eq!(replica.receive_tip_statements(&batch).await.unwrap(), 600);
     replica.close().await;
-    assert_eq!(blocks(&device.path).len(), 3);
+    assert_eq!(
+        blocks(&device.path).len(),
+        701_usize.div_ceil(STATEMENTS_PER_BLOCK)
+    );
     assert_eq!(
         device.reopen().await.unwrap().historic_checks,
         CHECKED_AGAIN_PER_OPENING
@@ -654,7 +774,7 @@ async fn a_failure_at_any_block_keeps_neither_statements_nor_blocks() {
 async fn a_first_opening_stopped_at_any_block_starts_over() {
     let device = Device::new(600).await;
     replace_blocks(&device.path, &Vec::new());
-    for block in 0..3 {
+    for block in [0, 4, 9] {
         raw(&device.path)
             .run_now(&format!("CREATE TRIGGER stop BEFORE INSERT ON secure_authority_state WHEN NEW.key='proven-history/{block:016x}' BEGIN SELECT RAISE(ABORT,'stopped'); END"))
             .unwrap();

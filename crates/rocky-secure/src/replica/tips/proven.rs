@@ -1,9 +1,13 @@
 use super::*;
-use rocky_credentials::Signature;
+use rocky_credentials::{
+    BookmarkMoveStatement, CheckpointRecordStatement, Packed, SealStatement, Signatory, Signature,
+    TipOpeningStatement,
+};
 
-const IDS_PER_BLOCK: usize = 256;
+pub(crate) const STATEMENTS_PER_BLOCK: usize = 64;
 pub(crate) const CHECKED_AGAIN_PER_OPENING: usize = 64;
-const LARGEST_BLOCK: usize = 16 * 1024;
+const FULL_BLOCK: usize = 64 * 1024;
+const LARGEST_BLOCK: usize = FULL_BLOCK + 2 * MAX_TIP_STATEMENT_BYTES;
 const LABEL: &str = "rocky.proven-history.v1";
 const FIRST_KEY: &str = "proven-history/";
 const PAST_LAST_KEY: &str = "proven-history0";
@@ -38,8 +42,43 @@ struct Block {
     number: u64,
     #[serde(with = "rocky_core::byte_arrays::one")]
     previous: Option<Commitment>,
-    #[serde(with = "rocky_core::byte_arrays::each")]
-    ids: Vec<Commitment>,
+    signatories: Vec<Signatory>,
+    statements: Vec<PackedTip>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum PackedTip {
+    Seal(Packed<SealStatement>),
+    Opening(Packed<TipOpeningStatement>),
+    Bookmark(Packed<BookmarkMoveStatement>),
+    Checkpoint(Box<Packed<CheckpointRecordStatement>>),
+}
+
+impl PackedTip {
+    fn of(statement: &TipStatement, signatories: &mut Vec<Signatory>) -> Result<Self, Error> {
+        match statement {
+            TipStatement::Seal(s) => s.pack(signatories).map(Self::Seal),
+            TipStatement::Opening(s) => s.pack(signatories).map(Self::Opening),
+            TipStatement::Bookmark(s) => s.pack(signatories).map(Self::Bookmark),
+            TipStatement::Checkpoint(s) => s
+                .pack(signatories)
+                .map(|record| Self::Checkpoint(Box::new(record))),
+        }
+        .map_err(credential)
+    }
+
+    fn open(self, signatories: &[Signatory]) -> Result<TipStatement, Error> {
+        match self {
+            Self::Seal(s) => SignedSeal::unpack(s, signatories).map(TipStatement::Seal),
+            Self::Opening(s) => SignedTipOpening::unpack(s, signatories).map(TipStatement::Opening),
+            Self::Bookmark(s) => {
+                SignedBookmarkMove::unpack(s, signatories).map(TipStatement::Bookmark)
+            }
+            Self::Checkpoint(s) => SignedCheckpointRecord::unpack(*s, signatories)
+                .map(|record| TipStatement::Checkpoint(Box::new(record))),
+        }
+        .map_err(credential)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,26 +107,50 @@ impl Block {
             prover,
             number: 0,
             previous: None,
-            ids: Vec::new(),
+            signatories: Vec::new(),
+            statements: Vec::new(),
         }
     }
 
-    fn extended_by(
+    fn extended_by<'a>(
         mut self,
-        verified: Vec<Commitment>,
+        verified: impl IntoIterator<Item = &'a TipStatement>,
         device: &PrivateKey,
     ) -> Result<Vec<(String, Vec<u8>)>, Error> {
         let mut changed = Vec::new();
-        let mut verified = verified.into_iter().peekable();
-        while verified.peek().is_some() {
-            let room = IDS_PER_BLOCK - self.ids.len();
-            self.ids.extend(verified.by_ref().take(room));
-            let stored = self.sign(device)?;
-            let hash = hash(&stored);
-            changed.push((key(self.number), stored));
-            self = self.next(hash);
+        let mut bytes = encode(&self)?.len();
+        for statement in verified {
+            if self.is_full(bytes) {
+                let stored = self.store(device, &mut changed)?;
+                self = self.next(stored);
+                bytes = 0;
+            }
+            let known = self.signatories.len();
+            let packed = PackedTip::of(statement, &mut self.signatories)?;
+            bytes += encode(&packed)?.len();
+            if let Some(added) = self.signatories.get(known) {
+                bytes += encode(added)?.len();
+            }
+            self.statements.push(packed);
         }
+        self.store(device, &mut changed)?;
         Ok(changed)
+    }
+
+    fn is_full(&self, bytes: usize) -> bool {
+        self.statements.len() >= STATEMENTS_PER_BLOCK
+            || (bytes >= FULL_BLOCK && !self.statements.is_empty())
+    }
+
+    fn store(
+        &self,
+        device: &PrivateKey,
+        changed: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Commitment, Error> {
+        let stored = self.sign(device)?;
+        let hash = hash(&stored);
+        changed.push((key(self.number), stored));
+        Ok(hash)
     }
 
     fn sign(&self, device: &PrivateKey) -> Result<Vec<u8>, Error> {
@@ -101,14 +164,15 @@ impl Block {
             && self.prover == *prover
             && self.number == number
             && self.previous == previous
-            && (1..=IDS_PER_BLOCK).contains(&self.ids.len())
+            && (1..=STATEMENTS_PER_BLOCK).contains(&self.statements.len())
     }
 
     fn next(self, previous: Commitment) -> Self {
         Self {
             number: self.number + 1,
             previous: Some(previous),
-            ids: Vec::new(),
+            signatories: Vec::new(),
+            statements: Vec::new(),
             ..self
         }
     }
@@ -116,8 +180,8 @@ impl Block {
 
 impl SignedBlock {
     fn read(stored: &[u8]) -> Option<(Self, Block)> {
-        let signed: Self = decode_bounded(stored, LARGEST_BLOCK).ok()?;
-        let block = decode_bounded(&signed.block, LARGEST_BLOCK).ok()?;
+        let signed: Self = p2panda_core::cbor::decode_cbor(stored).ok()?;
+        let block = p2panda_core::cbor::decode_cbor(signed.block.as_slice()).ok()?;
         Some((signed, block))
     }
 
@@ -133,19 +197,24 @@ impl SignedBlock {
 pub(super) struct ProvenHistory {
     prover: HistoryProver,
     ids: Vec<Commitment>,
+    statements: Vec<Option<TipStatement>>,
     intact: bool,
     turn: usize,
 }
 
 impl ProvenHistory {
-    pub(super) fn read(conn: &ScopedConnection, prover: HistoryProver) -> Result<Self, Error> {
-        let unproven = |intact| Self {
+    fn nothing(prover: HistoryProver, intact: bool) -> Self {
+        Self {
             prover,
             ids: Vec::new(),
+            statements: Vec::new(),
             intact,
             turn: 0,
-        };
-        let mut ids = Vec::new();
+        }
+    }
+
+    pub(super) fn read(conn: &ScopedConnection, prover: HistoryProver) -> Result<Self, Error> {
+        let mut statements = Vec::new();
         let mut previous = None;
         let mut last = None;
         let mut number = 0;
@@ -178,7 +247,7 @@ impl ProvenHistory {
                 };
                 match block {
                     Some((signed, block, hash)) => {
-                        ids.extend(block.ids);
+                        statements.push((block.signatories, block.statements));
                         previous = Some(hash);
                         last = Some(signed);
                         number += 1;
@@ -189,11 +258,21 @@ impl ProvenHistory {
             },
         )?;
         let Some(last) = last.filter(|_| intact) else {
-            return Ok(unproven(intact));
+            return Ok(Self::nothing(prover, intact));
         };
-        ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) || !last.signed_by(&prover)? {
-            return Ok(unproven(false));
+        if !last.signed_by(&prover)? {
+            return Ok(Self::nothing(prover, false));
+        }
+        let Ok(mut statements) = unpacked(statements) else {
+            return Ok(Self::nothing(prover, false));
+        };
+        statements.sort_unstable_by_key(|(id, _)| *id);
+        let (ids, statements): (Vec<_>, Vec<_>) = statements
+            .into_iter()
+            .map(|(id, statement)| (id, Some(statement)))
+            .unzip();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Ok(Self::nothing(prover, false));
         }
         let turn = match authority::read_entry_now(conn.connection(), TURN_KEY) {
             Ok(Some((bytes, _))) => ids.partition_point(|id| id.as_slice() <= bytes.as_slice()),
@@ -203,6 +282,7 @@ impl ProvenHistory {
             prover,
             turn: turn % ids.len(),
             ids,
+            statements,
             intact,
         })
     }
@@ -216,12 +296,24 @@ impl ProvenHistory {
         if self.ids.iter().all(|id| public.any(|held| held == id)) {
             return self;
         }
-        Self {
-            prover: self.prover,
-            ids: Vec::new(),
-            intact: false,
-            turn: 0,
-        }
+        Self::nothing(self.prover, false)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(super) fn take_spared(&mut self, id: Commitment) -> Option<TipStatement> {
+        let position = self
+            .ids
+            .binary_search(&id)
+            .ok()
+            .filter(|_| self.spares(id))?;
+        self.statements.get_mut(position)?.take()
+    }
+
+    pub(super) fn forget_statements(&mut self) {
+        self.statements = Vec::new();
     }
 
     pub(super) fn contains(&self, id: Commitment) -> bool {
@@ -240,6 +332,19 @@ impl ProvenHistory {
         let last = (self.turn + checked.checked_sub(1)?) % self.ids.len();
         self.ids.get(last).copied()
     }
+}
+
+fn unpacked(
+    blocks: Vec<(Vec<Signatory>, Vec<PackedTip>)>,
+) -> Result<Vec<(Commitment, TipStatement)>, Error> {
+    let mut statements = Vec::new();
+    for (signatories, packed) in blocks {
+        for statement in packed {
+            let statement = statement.open(&signatories)?;
+            statements.push((statement.record().id()?, statement));
+        }
+    }
+    Ok(statements)
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -265,7 +370,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn record_opened_history(
         &self,
         proven: &ProvenHistory,
-        unproven: Vec<Commitment>,
+        unproven: Vec<&TipStatement>,
     ) -> Result<(), Error> {
         if !proven.intact {
             self.conn
@@ -284,7 +389,7 @@ impl<A: RowApplication> Inner<A> {
 
     pub(in crate::replica) async fn record_verified_history(
         &self,
-        verified: Vec<Commitment>,
+        verified: Vec<&TipStatement>,
     ) -> Result<(), Error> {
         if verified.is_empty() {
             return Ok(());
@@ -306,10 +411,10 @@ impl<A: RowApplication> Inner<A> {
                     if block.follows(block.number, block.previous, &prover)
                         && signed.signed_by(&prover)? =>
                 {
-                    if block.ids.len() < IDS_PER_BLOCK {
-                        block
-                    } else {
+                    if block.is_full(signed.block.len()) {
                         block.next(hash(bytes))
+                    } else {
+                        block
                     }
                 }
                 _ => return Ok(()),
@@ -330,9 +435,11 @@ impl<A: RowApplication> Inner<A> {
 pub(crate) fn blocks_signed_by(
     signer: &PrivateKey,
     prover: HistoryProver,
-    ids: Vec<Commitment>,
+    statements: &[TipStatement],
 ) -> Vec<(String, Vec<u8>)> {
-    Block::first(prover).extended_by(ids, signer).unwrap()
+    Block::first(prover)
+        .extended_by(statements, signer)
+        .unwrap()
 }
 
 #[cfg(test)]

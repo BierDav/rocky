@@ -409,6 +409,7 @@ impl NativeSession {
         (side, expected): (Side, Option<rocky_credentials::PeerId>),
         byte_budget: usize,
         version: u32,
+        phase: &mut link::AdmissionPhase,
     ) -> Result<(Self, i64), Error> {
         if replica.private_schema().await? {
             return Err(denied("schema publication is private"));
@@ -442,6 +443,7 @@ impl NativeSession {
         if peer.version != version {
             return Err(denied(AUTHENTICATION_FAILED));
         }
+        *phase = link::AdmissionPhase::Full;
         if peer.node == own
             || expected.is_some_and(|expected| expected != rocky_credentials::PeerId::of(peer.node))
         {

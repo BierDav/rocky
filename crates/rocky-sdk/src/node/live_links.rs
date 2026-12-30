@@ -908,10 +908,30 @@ impl Node {
     pub(super) async fn admit_link(
         self: &Arc<Self>,
         service: Arc<Link>,
+        stream: Stream,
+        expected: Option<PeerId>,
+        settings: Shared<Settings>,
+        handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<(), Failure> {
+        self.admit_stream(
+            service,
+            stream,
+            expected,
+            settings,
+            handshake_permit,
+            &mut link::AdmissionPhase::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn admit_stream(
+        self: &Arc<Self>,
+        service: Arc<Link>,
         mut stream: Stream,
         expected: Option<PeerId>,
         settings: Shared<Settings>,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        phase: &mut link::AdmissionPhase,
     ) -> Result<(), Failure> {
         let active = service.live.admissions.subscribe().await;
         if !self.online.load(Ordering::SeqCst) || *service.stage.borrow() != Stage::Open {
@@ -954,25 +974,38 @@ impl Node {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or(rocky_secure::MAX_SECURE_BYTES);
-        #[cfg(test)]
-        let opened = Box::pin(link::Link::open_with_budget(
-            stream,
-            &self.replica,
-            local,
-            settings.credentials.clone(),
-            expected,
-            budget,
-        ))
-        .await;
         #[cfg(not(test))]
-        let opened = Box::pin(link::Link::open(
-            stream,
-            &self.replica,
-            local,
-            settings.credentials.clone(),
-            expected,
-        ))
-        .await;
+        let budget = rocky_secure::MAX_SECURE_BYTES;
+        let opened = if expected.is_none() {
+            Box::pin(link::Link::accept(
+                stream,
+                &self.replica,
+                local,
+                settings.credentials.clone(),
+                budget,
+                phase,
+            ))
+            .await
+        } else {
+            #[cfg(test)]
+            let opening = link::Link::open_with_budget(
+                stream,
+                &self.replica,
+                local,
+                settings.credentials.clone(),
+                expected,
+                budget,
+            );
+            #[cfg(not(test))]
+            let opening = link::Link::open(
+                stream,
+                &self.replica,
+                local,
+                settings.credentials.clone(),
+                expected,
+            );
+            Box::pin(opening).await
+        };
         let already_linked = || expected.is_some_and(|peer| service.live.peer(peer).is_some());
         let admitted = match opened {
             Err(rocky_secure::Error::Application(cause)) if cause.is::<link::HistoryAdvanced>() => {

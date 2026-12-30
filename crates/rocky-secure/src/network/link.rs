@@ -206,7 +206,33 @@ pub(super) fn refusal(reason: CloseReason) -> Error {
 pub(super) fn timed_out(message: &'static str) -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
 }
+#[derive(Default, PartialEq, Eq)]
+pub enum AdmissionPhase {
+    #[default]
+    Provisional,
+    Full,
+}
+
 impl Link {
+    pub async fn accept<A: RowApplication>(
+        stream: impl SessionStream + 'static,
+        replica: &EncryptedReplica<A>,
+        local: PrivateKey,
+        credentials: CredentialChain,
+        budget: usize,
+        phase: &mut AdmissionPhase,
+    ) -> Result<Admitted, Error> {
+        Box::pin(Self::open_as(
+            stream,
+            replica,
+            (local, credentials),
+            None,
+            HANDSHAKE_VERSION,
+            budget,
+            phase,
+        ))
+        .await
+    }
     pub async fn open<A: RowApplication>(
         stream: impl SessionStream + 'static,
         replica: &EncryptedReplica<A>,
@@ -221,6 +247,7 @@ impl Link {
             expected,
             HANDSHAKE_VERSION,
             MAX_SECURE_BYTES,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -240,6 +267,7 @@ impl Link {
             expected,
             HANDSHAKE_VERSION,
             budget,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -258,6 +286,7 @@ impl Link {
             expected,
             version,
             MAX_SECURE_BYTES,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -268,6 +297,7 @@ impl Link {
         expected: Option<PeerId>,
         version: u32,
         budget: usize,
+        phase: &mut AdmissionPhase,
     ) -> Result<Admitted, Error> {
         let span = tracing::debug_span!(
             "admission",
@@ -281,7 +311,7 @@ impl Link {
             async {
                 timeout(
                     ADMISSION_LIMIT,
-                    Self::admit(stream, replica, local, expected, version, budget),
+                    Self::admit(stream, replica, local, expected, version, budget, phase),
                 )
                 .await
                 .map_err(|_| timed_out("link admission timeout"))?
@@ -799,7 +829,8 @@ pub(crate) mod testing {
                 (client_key, client_chain),
                 Some(expected),
                 HANDSHAKE_VERSION,
-                budget
+                budget,
+                &mut AdmissionPhase::default()
             ),
             Link::admit(
                 far,
@@ -807,7 +838,8 @@ pub(crate) mod testing {
                 (server_key, server_chain),
                 None,
                 HANDSHAKE_VERSION,
-                budget
+                budget,
+                &mut AdmissionPhase::default()
             ),
         )
     }

@@ -936,16 +936,31 @@ impl Node {
                 }
                 continue;
             };
-            link.served.fetch_add(1, Ordering::Relaxed);
+            if protocol != Protocol::Link {
+                link.served.fetch_add(1, Ordering::Relaxed);
+            }
             let node = self.clone();
             let service = link.clone();
             crate::reactor::spawn_in(&mut tasks, "inbound", async move {
                 if let rocky_core::net::Incoming::Stream(Protocol::Link, stream) = incoming {
                     let settings = node.settings.lock().await.clone();
-                    if let Err(error) = node
-                        .admit_link(service, stream, None, settings, Some(permit))
-                        .await
-                    {
+                    use rocky_secure::network::link::AdmissionPhase;
+                    let mut phase = AdmissionPhase::default();
+                    let result = node
+                        .admit_stream(
+                            service.clone(),
+                            stream,
+                            None,
+                            settings,
+                            Some(permit),
+                            &mut phase,
+                        )
+                        .await;
+                    if phase == AdmissionPhase::Provisional {
+                        return;
+                    }
+                    service.served.fetch_add(1, Ordering::Relaxed);
+                    if let Err(error) = result {
                         let _ = node.absorb_revocations(Some(&error)).await;
                         node.activity.record_changed(
                             crate::activity::ActivityKind::LinkAdmissionFailed {

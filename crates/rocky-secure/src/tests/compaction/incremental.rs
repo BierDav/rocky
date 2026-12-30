@@ -365,3 +365,55 @@ async fn seals_crossing_offline_writes_keep_each_prefix_of_the_reference() {
     assert!(reference > 0);
     assert_eq!(actual, reference);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn each_committed_cut_preserves_the_order_of_the_remaining_writes() {
+    let lineage = Lineage::pinned(210);
+    let dir = Scratch::new().await;
+    let writer = open(
+        &lineage,
+        &dir,
+        "writer",
+        &PrivateKey::from_bytes(&[211; 32]),
+    )
+    .await;
+    let reader = open(
+        &lineage,
+        &dir,
+        "reader",
+        &PrivateKey::from_bytes(&[212; 32]),
+    )
+    .await;
+    follow_main(&lineage, &writer).await;
+    crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
+    insert(&reader, "a", "offline").await;
+    for key in ["b", "c"] {
+        insert(&writer, key, key).await;
+        seal(&lineage, &writer).await;
+        writer.finalize_path(lineage.domain).await.unwrap();
+    }
+    crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
+    let frames = crate::tests::stored_frames(&writer,
+        "SELECT o.header,o.body FROM secure_operations o JOIN secure_applied a ON a.hash=o.hash ORDER BY a.position").await;
+    reader
+        .stage_bundle_before_apply_for_test(&frames)
+        .await
+        .unwrap();
+    reader.settle().await.unwrap();
+
+    let order = async || {
+        let inner = reader.inner.lock(crate::replica::Class::Background).await;
+        crate::storage::rows(&inner.conn, "SELECT a.hash FROM secure_applied a JOIN secure_replayed r ON r.hash=a.hash ORDER BY a.position").await.unwrap()
+    };
+    let initial = order().await;
+    let [a, b, c] = initial.as_slice() else {
+        panic!("expected one offline and two received writes")
+    };
+    reader.finalize_one_cut_for_test(lineage.domain).await;
+    assert_eq!(order().await, [b.clone(), a.clone(), c.clone()]);
+    assert_eq!(reader.unsealed_replayed_transactions().await.unwrap(), 2);
+    reader.finalize_one_cut_for_test(lineage.domain).await;
+    assert_eq!(order().await, [b.clone(), c.clone(), a.clone()]);
+    assert_eq!(reader.unsealed_replayed_transactions().await.unwrap(), 1);
+    reader.audit(lineage.scope("items")).await.unwrap();
+}

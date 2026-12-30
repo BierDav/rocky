@@ -3226,6 +3226,14 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn finalize_one_cut_for_test(&self, domain: Scope) {
+        let mut inner = self.inner.lock(Class::Background).await;
+        let progress = inner
+            .finalize_at_most(domain, 1, now().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(progress.finalized, 1, "{:?}", progress.waiting);
+    }
     pub(crate) async fn path_position(&self, domain: Scope, seal: Commitment) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;
         inner.path_index(domain, seal).unwrap()

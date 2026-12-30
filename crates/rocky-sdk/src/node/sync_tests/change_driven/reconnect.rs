@@ -579,10 +579,13 @@ async fn reconnect_a_broken_connection_can_reuse_the_next_comparison() -> Result
 #[tokio::test(start_paused = true)]
 async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused()
 -> Result<(), Failure> {
+    const LATE_DELIVERY: &str = r#"{"application":"late_delivery","version":1,"format":10,"tables":[
+        {"name":"notes","class":"replayed","columns":[{"name":"key","type":"text","not_null":true}],"primary_key":["key"]},
+        {"name":"items","class":"replayed","columns":[{"name":"list","type":"text","not_null":true},{"name":"key","type":"text","not_null":true}],"primary_key":["list","key"],"partition_by":["list"]}]}"#;
     tokio::task::LocalSet::new().run_until(async {
         let root = tempfile::tempdir()?;
         let hub = Arc::new(Hub::default());
-        let schema = Schema::parse(r#"{"application":"late_delivery","version":1,"format":10,"tables":[{"name":"notes","class":"replayed","columns":[{"name":"id","type":"text","not_null":true}],"primary_key":["id"]},{"name":"items","class":"replayed","columns":[{"name":"list","type":"text","not_null":true},{"name":"key","type":"text","not_null":true}],"primary_key":["list","key"],"partition_by":["list"]}]}"#)?;
+        let schema = Schema::parse(LATE_DELIVERY)?;
         let sender = enrolled_schema(&root.path().join("a"), &hub, "a", None, &schema).await?;
         let mailbox = enrolled_schema(&root.path().join("m"), &hub, "m", Some((&sender,crate::Access::Store)), &schema).await?;
         let recipient = enrolled_schema(&root.path().join("r"), &hub, "r", Some((&sender,crate::Access::Full)), &schema).await?;
@@ -607,13 +610,17 @@ async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused(
             session.close().await?;
             Ok::<_, Failure>(())
         };
-        let gate = crate::node::live_links::ScopeReadGate::arm(&service.live, crate::node::live_links::ScopeReadSite::LinkOpen, recipient.app_scopes()[0]);
+        let notes = recipient.domain().scope_of("notes").ok_or("missing notes scope")?;
+        let chain = recipient.settings.lock().await.credentials.clone();
+        let gate = crate::node::live_links::ScopeReadGate::arm(&service.live, crate::node::live_links::ScopeReadSite::LinkOpen, notes);
         let mut opening = Box::pin(dial_again(&mailbox, peer));
         tokio::select! {
             result = &mut opening => { result?; return Err("missed greeting gate".into()); }
             permit = gate.entered.acquire() => {
                 permit?.forget();
+                assert!(!mailbox.keeps_deliveries_for(peer, &chain).await?);
                 deposit("during").await?;
+                assert!(mailbox.keeps_deliveries_for(peer, &chain).await?, "no saved deposit for this recipient");
                 gate.resume.add_permits(1);
                 opening.await?;
             }
@@ -628,7 +635,7 @@ async fn reconnect_a_late_deposit_reaches_the_link_even_with_both_passes_paused(
                     }
                     changed.changed().await?;
                 }
-            }).await??;
+            }).await.map_err(|_|format!("the live link did not hand over the saved deposit for {name}"))??;
         }
         recipient.start_in(crate::SyncMode::Manual);
         mailbox.start_in(crate::SyncMode::Manual);

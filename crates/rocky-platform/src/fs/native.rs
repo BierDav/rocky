@@ -109,24 +109,19 @@ pub fn len(path: impl AsRef<Path>) -> io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
+#[cfg(unix)]
 pub fn identity(path: impl AsRef<Path>) -> io::Result<FileIdentity> {
-    let metadata = std::fs::metadata(path)?;
-    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    #[cfg(not(unix))]
-    let _ = metadata;
+    let metadata = std::fs::metadata(path)?;
     Ok(FileIdentity {
-        #[cfg(unix)]
         device: metadata.dev(),
-        #[cfg(unix)]
         inode: metadata.ino(),
     })
 }

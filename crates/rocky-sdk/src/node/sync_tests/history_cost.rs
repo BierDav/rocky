@@ -520,10 +520,20 @@ async fn history_cost_reopening_after_3000_followed_seals() -> Result<(), Failur
 #[tokio::test]
 async fn history_cost_a_returning_device_settles_each_written_seal_with_the_same_work()
 -> Result<(), Failure> {
+    return_after_seals([20, 160], 16_000).await
+}
+
+#[tokio::test]
+#[ignore = "minutes: the owner writes and seals thousands of times"]
+async fn history_cost_a_device_returning_after_3000_written_seals() -> Result<(), Failure> {
+    return_after_seals([300, 3000], 70_000).await
+}
+
+async fn return_after_seals(sizes: [usize; 2], steps_per_seal: usize) -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut measured = Vec::new();
-            for seals in [20, 160] {
+            for seals in sizes {
                 let root = tempfile::tempdir()?;
                 let hub = Arc::new(Hub::default());
                 let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
@@ -536,33 +546,39 @@ async fn history_cost_a_returning_device_settles_each_written_seal_with_the_same
                 )
                 .await?;
                 listing::joined(&device, &owner).await?;
-                let batch = seal_writes(&owner, seals).await?;
-                let transport = change_driven::transport(&device).await?;
+                let mut batch = seal_writes(&owner, seals - 1).await?;
                 rocky_secure::HistoryCost::take();
+                batch.extend(seal_writes(&owner, 1).await?);
+                let sealed = rocky_secure::HistoryCost::take();
+                let transport = change_driven::transport(&device).await?;
                 let steps = rocky_storage::sqlite::steps();
                 let started = std::time::Instant::now();
                 device.replica.receive_tip_statements(&batch).await?;
+                let learned = rocky_secure::HistoryCost::take();
                 device.sync_pass(&*transport, PassKind::Requested).await?;
                 let elapsed = started.elapsed();
                 let steps = (rocky_storage::sqlite::steps() - steps) as usize;
                 let work = rocky_secure::HistoryCost::take();
+                let visits =
+                    [learned, work].map(|cost| cost.settled_visits + cost.path_visits);
                 println!(
-                    "history-r12 seals={seals} settled_visits={} path_visits={} hops={} steps={steps} sync_us={}",
-                    work.settled_visits,
-                    work.path_visits,
-                    work.frame_hops,
+                    "history-r12 seals={seals} visits={visits:?} hops={:?} last_seal_hops={} last_seal_cut_hops={} steps={steps} sync_us={}",
+                    [learned.frame_hops, work.frame_hops],
+                    sealed.frame_hops,
+                    sealed.cut_hops,
                     elapsed.as_micros()
                 );
-                measured.push((seals, work, steps));
+                measured.push((seals, visits, learned.frame_hops + work.frame_hops, steps));
                 device.detach().await;
                 owner.detach().await;
             }
-            for (seals, work, steps) in &measured {
+            for (seals, visits, hops, steps) in measured {
                 assert!(
-                    work.settled_visits + work.path_visits <= 60 * seals,
-                    "{seals} seals: {work:?}"
+                    visits.iter().sum::<usize>() <= 60 * seals,
+                    "{seals} seals: {visits:?} visits"
                 );
-                assert!(*steps <= 16_000 * seals, "{seals} seals: {steps} steps");
+                assert!(hops <= 16 * seals, "{seals} seals: {hops} hops");
+                assert!(steps <= steps_per_seal * seals, "{seals} seals: {steps} steps");
             }
             Ok(())
         })

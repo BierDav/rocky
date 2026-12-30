@@ -52,6 +52,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let cuts = inner.cuts_after_the_base(id).await.unwrap();
         assert!(cuts.len() >= 4);
         let mut totals = [0; 4];
+        let mut open_elsewhere = 0;
+        let mut stated = 0;
+        let mut abandoned = 0;
         for seed in (cuts.len() as u64 * seeds)..(cuts.len() as u64 + 1) * seeds {
             let mut rng = StdRng::seed_from_u64(seed);
             inner
@@ -78,12 +81,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             if rng.random_bool(0.5) {
                 inner.conn.execute("UPDATE secure_replayed SET sealed=0,deciding_seal=NULL WHERE scope=? AND members>1", [id]).await.unwrap();
-                if rng.random_bool(0.5) {
+                if rng.random_ratio(1, 4) {
+                    let linked=inner.conn.execute(
+                        "UPDATE secure_replayed SET era=?1,sealed=0,deciding_seal=NULL WHERE scope<>?2 AND txn IN(SELECT txn FROM secure_replayed WHERE scope=?2 AND members>1)",
+                        [cuts.last().unwrap().depth+1,id],
+                    ).await.unwrap();
+                    open_elsewhere += usize::from(linked > 0);
+                } else if rng.random_bool(0.5) {
+                    inner.conn.execute("DELETE FROM secure_seal_verdicts WHERE txn IN (SELECT txn FROM secure_replayed WHERE scope=? AND members>1)",[id]).await.unwrap();
                     let verdict = rocky_core::replay::SealVerdict::LeftOut;
-                    inner.conn.execute(
+                    let added=inner.conn.execute(
                         "INSERT OR REPLACE INTO secure_seal_verdicts SELECT b.seal,r.txn,r.hash,o.scope,o.author,?1,'test' FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash JOIN secure_seal_bounds b ON b.scope=r.scope WHERE r.scope=?2 AND r.members>1",
                         bindings(vec![SqlValue::Blob(encode(&verdict).unwrap()),SqlValue::Integer(id)]),
                     ).await.unwrap();
+                    stated += usize::from(added > 0);
                 }
             }
             if rng.random_ratio(1, 4) {
@@ -101,6 +112,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 .await
                 .unwrap();
             let selected = inner.cuts_after_the_base(id).await.unwrap();
+            abandoned += usize::from(
+                selected.first().is_some_and(|cut| cut.seal == cuts[0].seal)
+                    && !inner
+                        .known_seal(scope, cuts[0].seal)
+                        .unwrap()
+                        .statement
+                        .abandoned
+                        .is_empty(),
+            );
             crate::HistoryCost::take();
             let expected = inner.reference_cuts(scope, id, 0, &selected).await.unwrap();
             let old = crate::HistoryCost::take();
@@ -136,7 +156,182 @@ impl<A: RowApplication> EncryptedReplica<A> {
             totals[2],
             totals[3]
         );
+        println!(
+            "reset coverage open_elsewhere={open_elsewhere} left_out={stated} abandoned={abandoned}"
+        );
+        assert!(open_elsewhere > 0 && stated > 0 && abandoned > 0);
         assert!(totals[0] > totals[1]);
         assert!(totals[2] > totals[3]);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn compare_reset_segments(
+        &self,
+        scope: ResourceScope,
+        own: WriterId,
+        remote: Hash,
+    ) {
+        use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+        let inner = self.inner.lock(Class::Background).await;
+        let id = inner.find_scope_id(scope).await.unwrap().unwrap();
+        let path = inner.followed_path(scope.domain).unwrap();
+        let graph = inner.graph_for(scope.domain).unwrap();
+        let cuts = inner.cuts_after_the_base(id).await.unwrap();
+        assert_eq!(cuts.len(), 4);
+        let seals: Vec<_> = cuts
+            .iter()
+            .map(|cut| inner.known_seal(scope, cut.seal).unwrap())
+            .collect();
+        let segments: BTreeSet<_> = seals
+            .iter()
+            .map(|seal| path.continuations[&seal.statement.tip].1)
+            .collect();
+        let schemas: BTreeSet<_> = seals
+            .iter()
+            .map(|seal| graph.schema(seal.statement.tip).unwrap())
+            .collect();
+        let log=collect_rows(inner.conn.query(
+            "SELECT o.header FROM secure_operations o JOIN secure_applied a ON a.hash=o.hash WHERE a.scope=? AND o.author=? ORDER BY o.sequence",
+            bindings(vec![SqlValue::Integer(id),writer_value(own)])
+        ).await.unwrap()).await.unwrap();
+        let headers: Vec<p2panda_core::Header<Extensions>> = log
+            .iter()
+            .map(|row| {
+                let [SqlValue::Blob(header)] = row.as_slice() else {
+                    panic!("test header")
+                };
+                decode(header).unwrap()
+            })
+            .collect();
+        let hashes: Vec<_> = headers
+            .iter()
+            .map(|h| h.hash().as_bytes().to_vec())
+            .collect();
+        assert!(headers[0].previous.is_empty() && headers[0].backlink.is_none());
+        assert_eq!(headers[2].backlink, Some(headers[1].hash()));
+        assert_eq!(headers[3].backlink, Some(headers[2].hash()));
+        assert!(headers[4].previous.contains(&remote));
+        let mut coverage = BTreeMap::<&str, usize>::new();
+        for seed in 0..128 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            inner
+                .conn
+                .execute("SAVEPOINT segmented_reset", ())
+                .await
+                .unwrap();
+            let case = seed % 4;
+            if case == 0 {
+                let changed=inner.conn.execute(
+                    "UPDATE secure_replayed SET txn=?1,member=sequence,members=2,sealed=0,deciding_seal=NULL WHERE hash IN (?1,?2)",
+                    [hashes[0].clone(),hashes[1].clone()],
+                ).await.unwrap();
+                assert_eq!(changed, 2);
+                let mut first = tips::SealPaths::sealed(seals[0]);
+                let route = first.path::<A>(graph, headers[0].extensions.tip).unwrap();
+                assert!(route.admits(own, 0).unwrap() && !route.admits(own, 1).unwrap());
+            } else {
+                let omitted = if case == 1 {
+                    hashes[2].clone()
+                } else {
+                    remote.as_bytes().to_vec()
+                };
+                let changed=match case {
+                    1=>{
+                        inner.conn.execute(
+                            "INSERT INTO secure_left_out_heads SELECT hash,author,sequence+1000 FROM secure_position_sources WHERE hash=? AND kind=0",
+                            [hashes[1].clone()],
+                        ).await.unwrap();
+                        inner.conn.execute("INSERT INTO secure_voids SELECT scope,author,sequence,hash,header,NULL FROM secure_operations WHERE hash=?",[omitted.clone()]).await.unwrap()
+                    }
+                    2=>inner.conn.execute("INSERT INTO secure_revoked_heads SELECT o.hash,o.scope,o.header,c.chain FROM secure_operations o JOIN secure_chains c ON c.digest=o.chain WHERE o.hash=?",[omitted.clone()]).await.unwrap(),
+                    _=>inner.conn.execute("UPDATE secure_operations SET status='pending' WHERE hash=?",[omitted.clone()]).await.unwrap(),
+                };
+                assert_eq!(changed, 1);
+                for table in ["secure_replayed", "secure_applied"] {
+                    inner
+                        .conn
+                        .execute(
+                            format!("DELETE FROM {table} WHERE hash=?"),
+                            [omitted.clone()],
+                        )
+                        .await
+                        .unwrap();
+                }
+                if case != 3 {
+                    inner
+                        .conn
+                        .execute("DELETE FROM secure_operations WHERE hash=?", [omitted])
+                        .await
+                        .unwrap();
+                }
+            }
+            let mut writes: Vec<_> = inner
+                .applied_after(id, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+            writes.shuffle(&mut rng);
+            for (position, hash) in &writes {
+                inner.append_position(id, *position, hash).await.unwrap();
+            }
+            inner
+                .conn
+                .execute(
+                    "UPDATE secure_seal_bounds SET position=0 WHERE scope=?",
+                    [id],
+                )
+                .await
+                .unwrap();
+            let expected = inner.reference_cuts(scope, id, 0, &cuts).await.unwrap();
+            inner.plan_reset(scope, id, 0, &cuts).await.unwrap();
+            assert_eq!(
+                inner.cut_membership(id).await.unwrap(),
+                expected,
+                "segmented seed {seed}"
+            );
+            let (name, index, cut) = match case {
+                0 => ("split", 0, 0),
+                1 => ("void", 3, 1),
+                2 => ("kept revoked head", 4, 1),
+                _ => ("pending", 4, 1),
+            };
+            let blocked=collect_rows(inner.conn.query(
+                "SELECT 1 FROM secure_applied a JOIN secure_seal_bounds b ON b.scope=a.scope WHERE a.hash=? AND b.depth=? AND a.position>b.position",
+                bindings(vec![SqlValue::Blob(hashes[index].clone()),SqlValue::Integer(cuts[cut].depth)])
+            ).await.unwrap()).await.unwrap();
+            assert_eq!(blocked.len(), 1, "{name} seed {seed}");
+            *coverage.entry(name).or_default() += 1;
+            *coverage.entry("independent writers").or_default() += 1;
+            *coverage.entry("schema change").or_default() += usize::from(schemas.len() > 1);
+            *coverage.entry("second segment").or_default() += usize::from(segments.len() > 1);
+            inner
+                .conn
+                .execute("ROLLBACK TO segmented_reset", ())
+                .await
+                .unwrap();
+            inner
+                .conn
+                .execute("RELEASE segmented_reset", ())
+                .await
+                .unwrap();
+        }
+        println!("reset coverage {coverage:?}");
+        for name in [
+            "split",
+            "independent writers",
+            "void",
+            "kept revoked head",
+            "pending",
+            "schema change",
+            "second segment",
+        ] {
+            assert!(
+                coverage.get(name).is_some_and(|count| *count > 0),
+                "missing {name}"
+            );
+        }
     }
 }

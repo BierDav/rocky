@@ -595,6 +595,7 @@ async fn each_committed_cut_preserves_the_order_of_the_remaining_writes() {
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]
 async fn reset_plans_match_one_cut_at_a_time_on_two_thousand_histories() {
+    compare_resets_across_schemas().await;
     let lineage = Lineage::pinned(213);
     let dir = Scratch::new().await;
     let keys = [214, 215].map(|n| PrivateKey::from_bytes(&[n; 32]));
@@ -654,4 +655,86 @@ async fn reset_plans_match_one_cut_at_a_time_on_two_thousand_histories() {
                 .await;
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn compare_resets_across_schemas() {
+    let lineage = Lineage::pinned(222);
+    let dir = Scratch::new().await;
+    let keys = [223, 224].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let local = lineage
+        .open(&dir.path().join("local.db"), &keys[0], 1, None)
+        .await
+        .unwrap();
+    let peer = lineage
+        .open(&dir.path().join("peer.db"), &keys[1], 1, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &local).await;
+    crate::tests::exchange_graphs(&local, &peer, lineage.domain).await;
+
+    insert(&local, "first", "first").await;
+    let first = local.seal_frontier(lineage.domain, false).await.unwrap();
+    for key in ["second", "void", "after"] {
+        insert(&local, key, key).await;
+    }
+    insert(&peer, "peer", "independent").await;
+    let frames = crate::tests::stored_frames(
+        &peer,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    let remote = frames[0].operation_ref().unwrap();
+    assert!(remote.header.previous.is_empty() && remote.header.backlink.is_none());
+    let remote_hash = remote.hash;
+    for status in local.receive_all(frames).await {
+        status.unwrap();
+    }
+    insert(&local, "dependent", "both").await;
+    let own = crate::writer::writer(&keys[0].public_key());
+    let second = local
+        .seal_frontier(lineage.domain, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|mark| mark.author == own)
+        .collect();
+    for advances in [first, second] {
+        let tip = local.followed_tip().await;
+        let signed = SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope: lineage.domain,
+                tip,
+                advances,
+                abandoned: Vec::new(),
+                action: SealAction::Continue {
+                    schema: lineage.definition(1).hash(),
+                },
+            },
+            lineage.publisher(),
+        )
+        .unwrap();
+        let next = signed.successor().unwrap().unwrap();
+        local
+            .receive_tip_statements(&[
+                TipStatement::Seal(signed),
+                bookmark(&lineage, Some(tip), next),
+            ])
+            .await
+            .unwrap();
+    }
+    local.finalize_path(lineage.domain).await.unwrap();
+    assert!(
+        lineage
+            .advance(&local, lineage.config(3, &keys[0]), 3)
+            .await
+            .unwrap()
+    );
+    insert(&local, "new", "after schema switch").await;
+    seal(&lineage, &local).await;
+    local.finalize_path(lineage.domain).await.unwrap();
+    local
+        .compare_reset_segments(lineage.scope("items"), own, remote_hash)
+        .await;
 }

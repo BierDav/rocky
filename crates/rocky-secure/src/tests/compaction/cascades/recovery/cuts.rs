@@ -875,6 +875,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         a.finalize_path(lineage.domain).await.unwrap();
         let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert!(status.finalized.is_some(), "{status:?}");
         assert_ne!(status.finalized, before, "{status:?}");
         assert!(status.waiting.is_none(), "{status:?}");
         assert_eq!(scalar(&a, marks).await, 0);
@@ -1006,6 +1007,66 @@ async fn a_skipped_table_keeps_the_rebuild_that_another_left_behind() {
     for scope in scopes {
         a.audit(scope).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_skipped_table_keeps_the_rebuild_that_a_removed_one_left_behind() {
+    let lineage = Lineage::pinned(229);
+    let dir = Scratch::new().await;
+    let keys = [230, 231, 232].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    let scopes = ["items", "tags"].map(|name| lineage.scope(name));
+    let [items, tags] = scopes;
+    for replica in [&a, &b, &c] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, "x", "first").await;
+    label(&a, "first").await;
+    share_a_base(&lineage, &a, [(&b, &keys[1]), (&c, &keys[2])], &scopes).await;
+    let retitled = retitle(&b, "pruned").await;
+    let relabelled = relabel_first(&b, "kept").await;
+    for write in [&retitled, &relabelled] {
+        receive(&a, write).await;
+    }
+    seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+        copies(&a, scope, if scope == items { 0 } else { 64 }).await;
+    }
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(lost.id().unwrap()));
+    let (_, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in scopes {
+        import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
+    }
+    a.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    let lacks = |scope| {
+        format!(
+            "SELECT COUNT(*) FROM secure_seal_bounds b JOIN secure_scope_state s ON s.id=b.scope WHERE b.position IS NULL AND s.scope=X'{}'",
+            hex(&encode(&scope).unwrap())
+        )
+    };
+    assert!(scalar(&a, &lacks(items)).await > 0, "its write is missing");
+    assert_eq!(scalar(&a, &lacks(tags)).await, 0, "this table is complete");
+    assert!(!owes_a_rebuild(&a, items).await);
+    assert!(!owes_a_rebuild(&a, tags).await);
+
+    let statements = lineage.publish(&b, 5).await.unwrap();
+    let config = lineage.config(5, &keys[0]);
+    assert!(lineage.follow(&a, config, 5, &statements).await.unwrap());
+    assert!(!owes_a_rebuild(&a, items).await);
+    a.mark_rederive_for_test(tags).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(!owes_a_rebuild(&a, tags).await, "the table is gone");
+    assert!(owes_a_rebuild(&a, items).await, "it was left out");
 }
 
 async fn commit(replica: &Replica, sql: &str, values: Vec<SqlValue>) -> crate::SecureCommit {

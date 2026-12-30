@@ -88,7 +88,7 @@ async fn history_cost_one_candidate_and_constant_signed_bytes_per_seal() -> Resu
         .await
 }
 
-async fn written_seals(owner: &Node, device: &Node, count: usize) -> Result<(), Failure> {
+async fn seal_writes(owner: &Node, count: usize) -> Result<Vec<TipStatement>, Failure> {
     let scope = owner.domain().scope;
     let mut batch = Vec::new();
     for _ in 0..count {
@@ -103,6 +103,11 @@ async fn written_seals(owner: &Node, device: &Node, count: usize) -> Result<(), 
             graph.moves().last().ok_or("move")?.clone(),
         ));
     }
+    Ok(batch)
+}
+
+async fn written_seals(owner: &Node, device: &Node, count: usize) -> Result<(), Failure> {
+    let batch = seal_writes(owner, count).await?;
     device.replica.receive_tip_statements(&batch).await?;
     let transport = change_driven::transport(device).await?;
     device.sync_pass(&*transport, PassKind::Requested).await?;
@@ -512,6 +517,52 @@ async fn history_cost_reopening_after_3000_followed_seals() -> Result<(), Failur
     reopen_after_seals("main", 2, [300, 3000]).await
 }
 
+#[tokio::test]
+async fn history_cost_a_returning_device_settles_each_written_seal_with_the_same_work()
+-> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut measured = Vec::new();
+            for seals in [20, 160] {
+                let root = tempfile::tempdir()?;
+                let hub = Arc::new(Hub::default());
+                let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
+                owner.follow_main().await?;
+                let device = enrolled(
+                    &root.path().join("device"),
+                    &hub,
+                    "device",
+                    Some((&owner, crate::Access::Full)),
+                )
+                .await?;
+                listing::joined(&device, &owner).await?;
+                let batch = seal_writes(&owner, seals).await?;
+                let transport = change_driven::transport(&device).await?;
+                rocky_secure::HistoryCost::take();
+                let steps = rocky_storage::sqlite::steps();
+                let started = std::time::Instant::now();
+                device.replica.receive_tip_statements(&batch).await?;
+                device.sync_pass(&*transport, PassKind::Requested).await?;
+                let elapsed = started.elapsed();
+                let steps = (rocky_storage::sqlite::steps() - steps) as usize;
+                let work = rocky_secure::HistoryCost::take();
+                println!(
+                    "history-r12 seals={seals} settled_visits={} path_visits={} hops={} steps={steps} sync_us={}",
+                    work.settled_visits,
+                    work.path_visits,
+                    work.frame_hops,
+                    elapsed.as_micros()
+                );
+                measured.push((seals, work, steps));
+                device.detach().await;
+                owner.detach().await;
+            }
+            println!("history-r12 {measured:?}");
+            Ok(())
+        })
+        .await
+}
+
 async fn reopen_after_seals(
     bookmark: &str,
     openings: usize,
@@ -547,12 +598,14 @@ async fn reopen_after_seals(
                         hosted.database.close().await?;
                     }
                     rocky_secure::HistoryCost::take();
+                    let steps = rocky_storage::sqlite::steps();
                     let started = std::time::Instant::now();
                     hosted = Database::host(&configuration, Install::Installed, Arc::default()).await?;
                     let elapsed = started.elapsed();
                     let work = rocky_secure::HistoryCost::take();
+                    let steps = (rocky_storage::sqlite::steps() - steps) as usize;
                     println!(
-                        "history-r11 bookmark={bookmark} opening={opening} seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} blocks={} block_bytes={} settled_visits={} path_visits={} open_us={}",
+                        "history-r11 bookmark={bookmark} opening={opening} seals={seals} bytes={bytes} scans={} read={} decodes={} historic={} blocks={} block_bytes={} settled_visits={} path_visits={} hops={} steps={steps} open_us={}",
                         work.raw_scans,
                         work.raw_read,
                         work.stored_decodes,
@@ -561,17 +614,20 @@ async fn reopen_after_seals(
                         work.block_bytes,
                         work.settled_visits,
                         work.path_visits,
+                        work.frame_hops,
                         elapsed.as_micros()
                     );
-                    reopened.push((seals, bytes, work));
+                    reopened.push((seals, bytes, work, steps));
                 }
             }
             hosted.database.close().await?;
-            for (seals, bytes, work) in &reopened {
+            for (seals, bytes, work, steps) in &reopened {
                 assert!(
                     work.settled_visits + work.path_visits <= 60 * seals,
                     "{seals} seals: {work:?}"
                 );
+                assert!(work.frame_hops <= 8 * seals, "{seals} seals: {work:?}");
+                assert!(*steps <= 20_000 * seals, "{seals} seals: {steps} steps");
                 assert_eq!(work.raw_scans, 0);
                 assert_eq!(work.stored_decodes, 64);
                 assert!(work.raw_read < 64 * 4096);
@@ -582,7 +638,7 @@ async fn reopen_after_seals(
             assert!(
                 reopened
                     .iter()
-                    .all(|(_, _, work)| work.historic_checks == 64)
+                    .all(|(_, _, work, _)| work.historic_checks == 64)
             );
             Ok(())
         })

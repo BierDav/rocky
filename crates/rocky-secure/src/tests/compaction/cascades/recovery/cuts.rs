@@ -603,10 +603,12 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
             );
         }
         import_checkpoint(&lineage, &b, &a, &keys[0], scopes[0]).await;
-        sync_scope(&lineage, &b, &a, &keys[0], scopes[0]).await;
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         let a = reopen(&lineage, &dir, a, &keys[0]).await;
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
+        assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
+        sync_scope(&lineage, &b, &a, &keys[0], scopes[0]).await;
+        assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
         a
     } else {
         a
@@ -651,32 +653,77 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
     }
 }
 
+async fn relabel_first(replica: &Replica, label: &str) -> crate::SecureCommit {
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run(
+        "UPDATE tags SET label=? WHERE key='first'",
+        vec![text(label)],
+    )
+    .await
+    .unwrap();
+    let committed = sql.run("COMMIT", vec![]).await.unwrap().committed;
+    committed.unwrap()
+}
+
+async fn receive(replica: &Replica, commit: &crate::SecureCommit) {
+    for received in replica.receive_all(commit.frames.clone()).await {
+        received.unwrap();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Follows {
+    BothTables,
+    TheOtherTableForAWhile,
+}
+
 #[tokio::test]
 async fn no_seal_is_final_while_a_table_on_an_older_base_lacks_its_pruned_writes() {
+    older_base_lacks_pruned_writes(Follows::BothTables).await;
+}
+
+#[tokio::test]
+async fn a_table_the_device_stops_following_holds_no_seal_up() {
+    older_base_lacks_pruned_writes(Follows::TheOtherTableForAWhile).await;
+}
+
+async fn older_base_lacks_pruned_writes(follows: Follows) {
     let lineage = Lineage::pinned(221);
     let dir = Scratch::new().await;
-    let keys = [222, 223].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let keys = [222, 223, 224].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &keys[0]).await;
     let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
     let (items, tags) = (lineage.scope("items"), lineage.scope("tags"));
-    for replica in [&a, &b] {
+    for replica in [&a, &b, &c] {
         follow_main(&lineage, replica).await;
     }
     insert(&a, "x", "first").await;
     label(&a, "first").await;
     seal(&lineage, &a).await;
-    for scope in [items, tags] {
-        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+    for (replica, key) in [(&b, &keys[1]), (&c, &keys[2])] {
+        for scope in [items, tags] {
+            sync_scope(&lineage, &a, replica, key, scope).await;
+        }
     }
     b.compact(lineage.domain, 0).await.unwrap();
     list_checkpoints(&lineage, &b).await;
 
-    label(&a, "pruned").await;
-    insert(&a, "with the pruned label", "sealed").await;
+    let sealed_last = relabel_first(&c, "written first, sealed last").await;
+    crate::CLOCK_SKEW.with(|skew| skew.set(1));
+    let sealed_first = relabel_first(&b, "written last, sealed first").await;
+    receive(&a, &sealed_first).await;
+    insert(&a, "with the first label", "sealed").await;
     seal(&lineage, &a).await;
-    insert(&a, "after the pruned label", "sealed").await;
+    receive(&a, &sealed_last).await;
+    receive(&b, &sealed_last).await;
+    insert(&a, "with the last label", "sealed").await;
     let shared = seal(&lineage, &a).await.id().unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
+    let labels = "SELECT key,label FROM tags";
+    let expected = [vec![text("first"), text("written first, sealed last")]];
+    assert_eq!(select(&a, labels).await, expected);
     for scope in [items, tags] {
         sync_scope(&lineage, &a, &b, &keys[1], scope).await;
     }
@@ -705,31 +752,45 @@ async fn no_seal_is_final_while_a_table_on_an_older_base_lacks_its_pruned_writes
         import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
     }
     a.finish_seal_rebootstrap(lineage.domain).await.unwrap();
-    a.finalize_path(lineage.domain).await.unwrap();
-    let finalized = async |replica: &Replica| {
-        let status = replica.compaction_status(lineage.domain).await.unwrap();
-        status.finalized
-    };
-    assert_ne!(finalized(&a).await, Some(winner));
-    let compacted = a.compact(lineage.domain, 0).await.unwrap().compacted;
-    assert_ne!(compacted, Some(winner));
-    let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
-    assert!(needs.iter().any(|need| need.scope == tags), "{needs:?}");
+    for returned in [None, Some(&sealed_first)] {
+        if let Some(returned) = returned {
+            receive(&a, returned).await;
+        }
+        a.finalize_path(lineage.domain).await.unwrap();
+        let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert_ne!(status.finalized, Some(winner));
+        assert!(status.waiting.is_some(), "{status:?}");
+        let compacted = a.compact(lineage.domain, 0).await.unwrap().compacted;
+        assert_ne!(compacted, Some(winner));
+        let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
+        let need = needs.iter().find(|need| need.scope == tags).unwrap();
+        assert!(need.listed.is_empty(), "no base newer than its own");
+        session(&a).await.run(labels, vec![]).await.unwrap_err();
+    }
 
-    for scope in [items, tags] {
-        sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+    if follows == Follows::TheOtherTableForAWhile {
+        let partial = crate::RoleConfig {
+            role: crate::ReplicaRole::Partial,
+        };
+        a.set_role(partial).await.unwrap();
+        a.subscribe(items).await.unwrap();
+        a.finalize_path(lineage.domain).await.unwrap();
+        let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert_eq!(status.finalized, Some(winner), "{status:?}");
+        a.subscribe(tags).await.unwrap();
+        session(&a).await.run(labels, vec![]).await.unwrap_err();
     }
-    a.settle().await.unwrap();
-    for scope in [items, tags] {
-        a.restored(scope).await.unwrap();
-    }
-    a.finalize_path(lineage.domain).await.unwrap();
-    assert_eq!(finalized(&a).await, Some(winner));
-    assert_eq!(scalar(&a, UNPROVEN_CUTS).await, 0);
+    receive(&a, &sealed_last).await;
     assert_eq!(
-        select(&a, "SELECT key FROM tags ORDER BY key").await,
-        [vec![text("first")], vec![text("pruned")]]
+        select(&a, labels).await,
+        expected,
+        "the first read after the last write returned"
     );
+    a.finalize_path(lineage.domain).await.unwrap();
+    let status = a.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(status.finalized, Some(winner));
+    assert_eq!(scalar(&a, UNPROVEN_CUTS).await, 0);
+    assert_eq!(select(&a, labels).await, expected);
     for scope in [items, tags] {
         a.audit(scope).await.unwrap();
     }

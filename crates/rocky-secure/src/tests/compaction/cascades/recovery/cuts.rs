@@ -607,6 +607,14 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         let a = reopen(&lineage, &dir, a, &keys[0]).await;
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
+        receive(&a, &earlier_era).await;
+        assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
+        import_checkpoint(&lineage, &b, &a, &keys[0], scopes[0]).await;
+        assert_eq!(
+            a.transaction_outcome(token).await.unwrap(),
+            FINAL,
+            "taking the same base again does not take the answer back"
+        );
         sync_scope(&lineage, &b, &a, &keys[0], scopes[0]).await;
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
         a
@@ -673,22 +681,34 @@ async fn receive(replica: &Replica, commit: &crate::SecureCommit) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Follows {
-    BothTables,
-    TheOtherTableForAWhile,
+enum Meanwhile {
+    Nothing,
+    TheIncompleteTableInstallsFirst,
+    TheDeviceStopsFollowingTheTable,
+    ANewerSealArrivesWithoutItsWrite,
 }
 
 #[tokio::test]
 async fn no_seal_is_final_while_a_table_on_an_older_base_lacks_its_pruned_writes() {
-    older_base_lacks_pruned_writes(Follows::BothTables).await;
+    older_base_lacks_pruned_writes(Meanwhile::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_complete_table_does_not_wait_for_the_pruned_writes_of_another() {
+    older_base_lacks_pruned_writes(Meanwhile::TheIncompleteTableInstallsFirst).await;
+}
+
+#[tokio::test]
+async fn a_newer_seal_without_its_write_holds_no_earlier_seal_up() {
+    older_base_lacks_pruned_writes(Meanwhile::ANewerSealArrivesWithoutItsWrite).await;
 }
 
 #[tokio::test]
 async fn a_table_the_device_stops_following_holds_no_seal_up() {
-    older_base_lacks_pruned_writes(Follows::TheOtherTableForAWhile).await;
+    older_base_lacks_pruned_writes(Meanwhile::TheDeviceStopsFollowingTheTable).await;
 }
 
-async fn older_base_lacks_pruned_writes(follows: Follows) {
+async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
     let lineage = Lineage::pinned(221);
     let dir = Scratch::new().await;
     let keys = [222, 223, 224].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
@@ -730,6 +750,9 @@ async fn older_base_lacks_pruned_writes(follows: Follows) {
     copies(&a, items, 64).await;
     copies(&a, tags, 0).await;
     churn(&a, RIVAL_CHURN, "lost").await;
+    if meanwhile == Meanwhile::ANewerSealArrivesWithoutItsWrite {
+        sync_scope(&lineage, &a, &b, &keys[1], items).await;
+    }
     let lost = rivalled_seal(&lineage, &a).await;
     let report = a.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(report.compacted, Some(lost.id().unwrap()));
@@ -748,10 +771,17 @@ async fn older_base_lacks_pruned_writes(follows: Follows) {
     let winner = winner.id().unwrap();
     a.receive_tip_statements(&statements).await.unwrap();
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
-    for scope in [items, tags] {
+    let mut bases = [items, tags];
+    if meanwhile == Meanwhile::TheIncompleteTableInstallsFirst {
+        bases.reverse();
+    }
+    for scope in bases {
         import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
     }
     a.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    let titles = "SELECT COUNT(*) FROM items WHERE title='sealed'";
+    let both = [vec![SqlValue::Integer(2)]];
+    assert_eq!(select(&a, titles).await, both, "this table is complete");
     for returned in [None, Some(&sealed_first)] {
         if let Some(returned) = returned {
             receive(&a, returned).await;
@@ -766,9 +796,34 @@ async fn older_base_lacks_pruned_writes(follows: Follows) {
         let need = needs.iter().find(|need| need.scope == tags).unwrap();
         assert!(need.listed.is_empty(), "no base newer than its own");
         session(&a).await.run(labels, vec![]).await.unwrap_err();
+        assert_eq!(select(&a, titles).await, both);
     }
 
-    if follows == Follows::TheOtherTableForAWhile {
+    if meanwhile == Meanwhile::ANewerSealArrivesWithoutItsWrite {
+        b.finalize_path(lineage.domain).await.unwrap();
+        let newest = relabel_first(&b, "newest").await;
+        let newer = seal(&lineage, &b).await.id().unwrap();
+        crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+        receive(&a, &sealed_last).await;
+        assert_eq!(select(&a, labels).await, expected);
+        a.finalize_path(lineage.domain).await.unwrap();
+        let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert_eq!(status.finalized, Some(winner), "{status:?}");
+        assert!(status.waiting.is_some(), "{status:?}");
+        receive(&a, &newest).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+        let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert_eq!(status.finalized, Some(newer), "{status:?}");
+        assert_eq!(
+            select(&a, labels).await,
+            [vec![text("first"), text("newest")]]
+        );
+        for scope in [items, tags] {
+            a.audit(scope).await.unwrap();
+        }
+        return;
+    }
+    if meanwhile == Meanwhile::TheDeviceStopsFollowingTheTable {
         let partial = crate::RoleConfig {
             role: crate::ReplicaRole::Partial,
         };

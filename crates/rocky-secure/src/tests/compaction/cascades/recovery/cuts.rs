@@ -185,6 +185,7 @@ async fn resetting_a_pruned_table_preserves_another_tables_cut_at_every_restart(
     b.receive_tip_statements(&statements).await.unwrap();
     b.finalize_path(lineage.domain).await.unwrap();
     a.receive_tip_statements(&statements).await.unwrap();
+    assert!(a.compare_remembered_lookups().await.off_path > 0);
     let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
     let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
     for (scope, replay) in [

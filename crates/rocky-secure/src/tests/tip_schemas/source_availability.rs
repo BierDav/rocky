@@ -1,7 +1,6 @@
 use super::super::generations::identity_insert;
 use super::*;
-use crate::storage::rows;
-use rocky_core::{RowApplication, SqlValue};
+use rocky_core::RowApplication;
 use rocky_credentials::{SignedTipOpening, TipOpeningStatement};
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -212,22 +211,8 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
             .execute("DROP TRIGGER repairable_damage", ())
             .await
             .unwrap();
-        let stored = rows(
-            &inner.conn,
-            "SELECT digest,statement FROM secure_tip_statements",
-        )
-        .await
-        .unwrap();
-        assert!(!stored.is_empty());
-        for row in stored {
-            let [SqlValue::Blob(id), SqlValue::Blob(bytes)] = row.as_slice() else {
-                panic!("{row:?}")
-            };
-            let statement: TipStatement =
-                rocky_credentials::decode_bounded(bytes, 256 * 1024).unwrap();
-            assert_eq!(statement.id().unwrap().as_slice(), id);
-        }
     }
+    every_stored_statement_is_genuine(&source).await;
     assert!(source.proven_statements().await > proven);
     assert_eq!(
         source.proven_statements().await,

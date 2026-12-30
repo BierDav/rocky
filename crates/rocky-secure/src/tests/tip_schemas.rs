@@ -16,6 +16,27 @@ pub(in crate::tests) mod source_validation;
 mod staging;
 mod withdrawal;
 
+async fn every_stored_statement_is_genuine<A: rocky_core::RowApplication>(
+    replica: &EncryptedReplica<A>,
+) {
+    use rocky_core::SqlValue;
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let stored = crate::storage::rows(
+        &inner.conn,
+        "SELECT digest,statement FROM secure_tip_statements",
+    )
+    .await
+    .unwrap();
+    assert!(!stored.is_empty());
+    for row in stored {
+        let [SqlValue::Blob(id), SqlValue::Blob(bytes)] = row.as_slice() else {
+            panic!("{row:?}")
+        };
+        let statement: TipStatement = rocky_credentials::decode_bounded(bytes, 256 * 1024).unwrap();
+        assert_eq!(statement.id().unwrap().as_slice(), id);
+    }
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers() {
     let lineage = Lineage::new();
@@ -119,6 +140,17 @@ async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers(
             .is_empty()
     );
     replica
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .conn
+        .execute(
+            "UPDATE secure_tip_statements SET statement=zeroblob(length(statement)) WHERE staged=0",
+            (),
+        )
+        .await
+        .unwrap();
+    replica
         .withdraw_staged_schema(
             publication,
             lineage.app(2),
@@ -129,6 +161,7 @@ async fn withdrawing_a_private_stage_discards_cached_schema_paths_and_frontiers(
         )
         .await
         .unwrap();
+    every_stored_statement_is_genuine(&replica).await;
     assert_eq!(replica.followed_tip().await, source);
     assert!(replica.staged_schema().await.unwrap().is_none());
     assert!(

@@ -13,6 +13,7 @@ pub(crate) struct Compared {
     pub(crate) unproven: usize,
     pub(crate) skipped: usize,
     pub(crate) released: usize,
+    pub(crate) off_path: usize,
 }
 
 type Listed = Vec<(i64, Commitment)>;
@@ -228,7 +229,8 @@ impl<A: RowApplication> Inner<A> {
         assert_eq!(skipped, expected);
         compared.skipped = usize::from(skipped.is_some());
         let newest = every.last().map_or(0, |(depth, _)| *depth);
-        for (_, id) in self.domain_scopes(domain).await.unwrap() {
+        for (scope, id) in self.domain_scopes(domain).await.unwrap() {
+            compared.off_path += usize::from(self.base_off_path(scope, id).await.unwrap());
             for depth in 0..=newest + super::super::replay::SEAL_SNAPSHOTS + 1 {
                 compared.released +=
                     usize::from(self.compare_released_snapshots(domain, id, depth).await);
@@ -237,17 +239,30 @@ impl<A: RowApplication> Inner<A> {
         compared
     }
 
-    async fn compare_after_changing_a_cut(&self, change: &str, id: i64, depth: i64) -> Compared {
+    async fn compare_after(&self, change: &str, params: Vec<Value>) -> Compared {
         let connection = self.conn.connection();
-        connection.run_now("SAVEPOINT changed_cut").unwrap();
-        self.read_now(change, vec![Value::Integer(id), Value::Integer(depth)]);
+        connection.run_now("SAVEPOINT changed").unwrap();
+        self.read_now(change, params);
         let compared = self.compare_remembered_lookups().await;
-        self.undo_to("changed_cut");
+        self.undo_to("changed");
         compared
     }
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn path_visits_of_a_write_on_the_followed_tip(&self) -> usize {
+        let inner = self.inner.lock(Class::Background).await;
+        let (domain, _) = inner.workspace.followed.clone().unwrap();
+        let tip = inner.workspace.tip;
+        inner.invalidate_context();
+        crate::HistoryCost::take();
+        let path = inner
+            .path_to(inner.graph_for(domain).unwrap(), tip, tip)
+            .unwrap();
+        assert!(path.reaches_source());
+        crate::HistoryCost::take().path_visits
+    }
+
     pub(crate) async fn compare_remembered_lookups(&self) -> Compared {
         self.inner
             .lock(Class::Background)
@@ -283,9 +298,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ] {
                 note(
                     inner
-                        .compare_after_changing_a_cut(change, *id, *depth)
+                        .compare_after(change, vec![Value::Integer(*id), Value::Integer(*depth)])
                         .await,
                 );
+            }
+        }
+        for (depth, _) in inner.every_settled_seal(domain).await {
+            for change in [
+                "DELETE FROM secure_finalized WHERE domain=? AND depth>=?",
+                "DELETE FROM secure_finalized WHERE domain=? AND depth<?",
+            ] {
+                let params = vec![Value::Blob(encode(&domain).unwrap()), Value::Integer(depth)];
+                note(inner.compare_after(change, params).await);
             }
         }
         let connection = inner.conn.connection();

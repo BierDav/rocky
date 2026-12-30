@@ -523,3 +523,20 @@ async fn a_forgotten_log_waits_for_its_writes_only_if_a_peer_reported_all_of_the
         assert_eq!(second.retired().await, retired, "{reported} of 3 reported");
     }
 }
+
+#[tokio::test]
+async fn a_key_writes_again_after_its_unsent_writes_were_cleared_and_then_deleted() {
+    let second = SecondKey::new().await;
+    for key in ["one", "two", "three"] {
+        insert_tag(&second.device, key).await.unwrap();
+    }
+    second
+        .device
+        .replay_from_peers_for_test(second.tags())
+        .await;
+    assert_eq!(second.held_by(&second.device).await, 3);
+    second.device.forget_scope_for_test(second.tags()).await;
+    assert_eq!(second.held_by(&second.device).await, 0);
+    insert_tag(&second.device, "four").await.unwrap();
+    assert_eq!(second.held_by(&second.device).await, 1);
+}

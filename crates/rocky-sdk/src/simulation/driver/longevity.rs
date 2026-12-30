@@ -496,7 +496,11 @@ impl Simulation {
         Ok(())
     }
 
-    async fn admins_seal_and_prune_in_isolation(&mut self, new_cap: u8) -> Result<(), Failure> {
+    async fn admins_seal_and_prune_in_isolation(
+        &mut self,
+        round: usize,
+        new_cap: u8,
+    ) -> Result<(), Failure> {
         for (admin, member) in ISLANDS {
             for device in [admin, member] {
                 self.step(0, &Action::Sever(0, device)).await?;
@@ -516,6 +520,14 @@ impl Simulation {
                         self.commit(admin, change).await?;
                     }
                 }
+                let unused = (round / LISTS.len() * 6 + admin * 2 + seal) as u8;
+                let board_with_card = Change::Pair {
+                    list: LISTS[round % LISTS.len()].to_owned(),
+                    code: unused,
+                    name: unused,
+                    points: 1,
+                };
+                self.commit(admin, board_with_card).await?;
             }
             for device in self.live() {
                 if !ADMINS.contains(&device) {
@@ -594,7 +606,7 @@ impl Simulation {
         self.settled().await?;
         for round in 0..rounds {
             let new_cap = 1 + (round % 12) as u8;
-            self.admins_seal_and_prune_in_isolation(new_cap)
+            self.admins_seal_and_prune_in_isolation(round, new_cap)
                 .await
                 .map_err(|error| format!("round {round}, apart: {error}"))?;
             self.settled()

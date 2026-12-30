@@ -37,7 +37,17 @@ impl Cost {
     fn assert_single_exchange(&self, writer: Option<Side>) {
         let [a, b] = &self.traffic;
         let edits = usize::from(writer.is_some());
+        assert!(self.bytes <= 73_000 + 9_000 * edits, "{self:?}");
+        assert!(
+            self.frames.iter().sum::<usize>() <= 30 + 12 * edits,
+            "{self:?}"
+        );
+        assert!(
+            self.passes.iter().all(|count| (1..=4).contains(count)),
+            "{self:?}"
+        );
         assert_eq!([a.admitted_scopes, b.admitted_scopes], [55, 55]);
+        assert_eq!([a.reconciliations, b.reconciliations], [1, 1]);
         assert_eq!(
             a.queried_scopes + b.queried_scopes,
             0,
@@ -158,6 +168,9 @@ async fn measure(dialer: Side, writer: Option<Side>) -> Result<Cost, Failure> {
         Side::Creator => (&creator, &member),
         Side::Member => (&member, &creator),
     };
+    for node in nodes {
+        node.reached()?.clear();
+    }
     answering.start_in(crate::SyncMode::Live);
     start(calling, true).await?;
     quiescent_pair(nodes, &hub).await?;
@@ -222,5 +235,189 @@ async fn live_reconnect_uses_one_comparison_and_transfers_each_row_once() -> Res
             }
             Ok(())
         })
+        .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Between {
+    Nothing,
+    Write,
+    Authority,
+    Replacement,
+    LaterPass,
+    PendingRepair,
+    Hint,
+    Control,
+    Retry,
+    Disconnect,
+}
+
+async fn dial_again(caller: &Arc<Node>, peer: PublicKey) -> Result<(), Failure> {
+    let service = caller.current().ok_or("service")?;
+    let contact = caller.settings.lock().await.peers[&peer].clone();
+    let mut attempt = caller.observations.begin(
+        peer.to_hex(),
+        crate::AttemptOperation::OpenLink,
+        crate::AttemptStage::Dial,
+    );
+    caller
+        .dial_link(
+            &service,
+            &*service.transport,
+            crate::node::live_links::DialTarget::Known(peer, &contact),
+            &caller.sync_guard().await,
+            &mut attempt,
+        )
+        .await?;
+    attempt.finish(None);
+    Ok(())
+}
+
+async fn admission_race(between: Between) -> Result<(), Failure> {
+    let _random = rocky_platform::entropy::simulation::seed(42);
+    let root = tempfile::tempdir()?;
+    let hub = Arc::new(Hub::seeded(42));
+    let caller = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+    let receiver = enrolled(
+        &root.path().join("b"),
+        &hub,
+        "b",
+        Some((&caller, crate::Access::Full)),
+    )
+    .await?;
+    targets(&caller, std::slice::from_ref(&receiver)).await?;
+    targets(&receiver, std::slice::from_ref(&caller)).await?;
+    add(&caller, 1).await?;
+    start(&caller, true).await?;
+    start(&receiver, true).await?;
+    quiescent_pair([&caller, &receiver], &hub).await?;
+    let (a, b) = tokio::join!(start(&caller, false), start(&receiver, false));
+    a?;
+    b?;
+    let peer = caller.replica.node_key();
+    let other = PrivateKey::new().public_key();
+    let scope = receiver.app_scopes()[0];
+    let service = receiver.current().ok_or("service")?;
+    let blocking = (caller.syncing.lock().await, receiver.syncing.lock().await);
+    caller.start_in(crate::SyncMode::Live);
+    receiver.start_in(crate::SyncMode::Live);
+    {
+        let mut retries = receiver.retries.lock().unwrap();
+        let mut state = receiver.peer_retry(peer);
+        if between == Between::PendingRepair {
+            state.repair_scopes(&[scope]);
+        }
+        retries.insert(peer, state);
+        retries.entry(other).or_default().repair_scopes(&[scope]);
+    }
+    let mut wake = receiver.link_events.subscribe();
+    let before = receiver.passes_started.load(Ordering::SeqCst);
+    dial_again(&caller, receiver.replica.node_key()).await?;
+    wake.changed().await?;
+    let id = service.live.id(peer).ok_or("link id")?;
+    let handle = service.live.handle(peer).ok_or("handle")?;
+    assert_eq!(receiver.passes_started.load(Ordering::SeqCst), before);
+    assert_eq!(
+        service.live.scheduled_comparison(peer),
+        between != Between::PendingRepair,
+        "{between:?}"
+    );
+    let settle = receiver.delayed_success(peer).await?;
+    match between {
+        Between::Nothing | Between::PendingRepair => {}
+        Between::Write => add(&receiver, 2).await?,
+        Between::Authority => {
+            let chain = receiver.settings.lock().await.credentials.clone();
+            receiver.replica.renew_credentials(chain).await?;
+            assert!(!service.live.contains(peer));
+        }
+        Between::Replacement => {
+            dial_again(&caller, receiver.replica.node_key()).await?;
+            until(|| service.live.id(peer).is_some_and(|new| new != id)).await;
+        }
+        Between::LaterPass => {
+            receiver.passes_started.fetch_add(1, Ordering::SeqCst);
+        }
+        Between::Hint => {
+            let mut changed = receiver.signal_token(&[scope]).await?;
+            changed[0] ^= 1;
+            receiver
+                .changed_signal(peer, &[scope], changed, false)
+                .await?;
+        }
+        Between::Control => receiver.control_sync(),
+        Between::Retry => receiver.reset_retry(Some(peer)),
+        Between::Disconnect => {
+            hub.sever_links("a");
+            until(|| !service.live.registered(peer)).await;
+        }
+    }
+    receiver.passes_started.fetch_add(1, Ordering::SeqCst);
+    let take = || receiver.take_admission(&service.live, peer, Some(id), &handle, true);
+    assert_eq!(
+        take().await?.is_some(),
+        between == Between::Nothing,
+        "{between:?}"
+    );
+    assert!(take().await?.is_none());
+    if between == Between::Replacement {
+        let new = service.live.id(peer);
+        assert!(
+            receiver
+                .take_admission(&service.live, peer, new, &handle, true)
+                .await?
+                .is_none()
+        );
+        assert!(service.live.has_admission(peer));
+    }
+    if matches!(
+        between,
+        Between::Nothing | Between::Hint | Between::Disconnect
+    ) {
+        settle();
+    }
+    {
+        let retries = receiver.retries.lock().unwrap();
+        assert!(retries[&other].pending.selected().unwrap().contains(&scope));
+        if between == Between::Nothing {
+            assert!(!retries[&peer].pending.pending());
+        }
+        if matches!(between, Between::Hint | Between::PendingRepair) {
+            assert!(matches!(retries[&peer].pending, RepairWork::All));
+        }
+        if between == Between::Disconnect {
+            let state = &retries[&peer];
+            assert!(state.link_retry.deadline().is_some());
+            assert!(!state.retry.ready());
+        }
+    }
+    caller.start_in(crate::SyncMode::Manual);
+    receiver.start_in(crate::SyncMode::Manual);
+    drop(blocking);
+    caller.detach().await;
+    receiver.detach().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_reconnect_requires_the_same_link_pass_and_work() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            for between in [
+                Between::Nothing,
+                Between::Write,
+                Between::Authority,
+                Between::Replacement,
+                Between::LaterPass,
+                Between::PendingRepair,
+                Between::Hint,
+                Between::Control,
+                Between::Retry,
+                Between::Disconnect,
+            ] {
+                admission_race(between).await?;
+            }
+            Ok(())
+        }))
         .await
 }

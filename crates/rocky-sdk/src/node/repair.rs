@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum RepairWork {
     #[default]
     Empty,
+    Compare,
     Scopes(std::collections::BTreeSet<ResourceScope>),
     All,
 }
@@ -49,6 +50,14 @@ impl PeerRetry {
         self.differs && self.pending.pending()
     }
 
+    pub(super) fn request_comparison(&mut self) {
+        self.pending = match self.pending {
+            RepairWork::Empty | RepairWork::Compare => RepairWork::Compare,
+            _ => RepairWork::All,
+        };
+        self.work_generation = self.work_generation.wrapping_add(1);
+    }
+
     pub(super) fn repair_all(&mut self) {
         self.pending = RepairWork::All;
         self.work_generation = self.work_generation.wrapping_add(1);
@@ -57,8 +66,10 @@ impl PeerRetry {
         if scopes.is_empty() {
             return;
         }
-        if matches!(self.pending, RepairWork::Empty) {
-            self.pending = RepairWork::Scopes(Default::default());
+        match self.pending {
+            RepairWork::Empty => self.pending = RepairWork::Scopes(Default::default()),
+            RepairWork::Compare => self.pending = RepairWork::All,
+            _ => {}
         }
         if let RepairWork::Scopes(pending) = &mut self.pending {
             pending.extend(scopes);

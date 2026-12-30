@@ -110,6 +110,10 @@ pub struct ScopeState {
     importing: bool,
 }
 impl ScopeState {
+    pub fn settled(&self) -> bool {
+        !self.importing && self.applied_all()
+    }
+
     fn applied_all(&self) -> bool {
         self.frontier.logs.iter().all(|log| log.held == log.applied)
     }
@@ -345,17 +349,25 @@ impl Link {
         }
     }
 }
+pub async fn scope_state<A: RowApplication>(
+    replica: &EncryptedReplica<A>,
+    scope: ResourceScope,
+) -> Result<ScopeState, Error> {
+    scope_states(replica, &[scope])
+        .await?
+        .pop()
+        .map(|(_, state)| state)
+        .ok_or_else(|| Error::Corrupt("missing scope state".into()))
+}
+
 pub async fn scope_token<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scope: ResourceScope,
 ) -> Result<Commitment, Error> {
-    let mut tokens = scope_tokens(replica, &[scope]).await?;
-    tokens
-        .pop()
-        .map(|(_, token)| token)
-        .ok_or_else(|| Error::Corrupt("missing scope token".into()))
+    Ok(scope_state(replica, scope).await?.token)
 }
 
+#[cfg(test)]
 pub(crate) async fn scope_tokens<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scopes: &[ResourceScope],

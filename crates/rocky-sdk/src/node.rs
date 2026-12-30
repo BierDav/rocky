@@ -1858,7 +1858,7 @@ impl Node {
             }
         }
     }
-    fn inbound_sync(&self, peer: PublicKey) {
+    fn mark_met(&self, peer: PublicKey) {
         if let Ok(at) = now() {
             let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
             met.insert(peer, at);
@@ -1868,6 +1868,9 @@ impl Node {
                 met.remove(&oldest);
             }
         }
+    }
+    fn inbound_sync(&self, peer: PublicKey) {
+        self.mark_met(peer);
         let backed_off = self
             .retries
             .lock()
@@ -1886,7 +1889,7 @@ impl Node {
             .unwrap_or_else(PoisonError::into_inner)
             .values_mut()
         {
-            state.repair_all();
+            state.request_comparison();
         }
     }
     fn pending_without_links(&self, service: &Link) {
@@ -1897,7 +1900,7 @@ impl Node {
             .iter_mut()
         {
             if !service.live.contains(*peer) {
-                state.repair_all();
+                state.request_comparison();
             }
         }
     }

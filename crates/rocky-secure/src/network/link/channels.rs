@@ -94,6 +94,7 @@ struct Admission {
 }
 struct Slot {
     generation: u64,
+    first_trade: bool,
     publication: Option<(usize, rocky_platform::time::Instant)>,
     receive: Option<mpsc::Sender<Queued>>,
     queued: Arc<Semaphore>,
@@ -114,6 +115,7 @@ impl Slot {
     ) -> Self {
         Self {
             generation,
+            first_trade: false,
             publication,
             receive: Some(receive),
             queued: Arc::new(Semaphore::new(QUEUE_BYTES)),
@@ -128,6 +130,11 @@ impl Slot {
         }
     }
 }
+struct FirstTrade {
+    scope: ResourceScope,
+    report: Option<ScopeFrontier>,
+}
+
 #[derive(Default)]
 struct State {
     #[cfg(any(test, feature = "qualification"))]
@@ -139,6 +146,7 @@ struct State {
     reconciling: BTreeMap<bool, u64>,
     next_reconcile: u64,
     remote_reconcile: u64,
+    first_trade: Option<FirstTrade>,
     flushed_reconcile: Option<u64>,
     slots: BTreeMap<(bool, u16), Slot>,
     ended_before_the_link: BTreeMap<(bool, u16), u64>,
@@ -261,6 +269,9 @@ impl Channels {
             return Err(ended(LinkEnded::Link));
         }
         if started {
+            if generation != 0 {
+                state.first_trade = None;
+            }
             if state.reconciling.contains_key(&direction) || generation < state.remote_reconcile {
                 return Err(denied("link reconcile lifecycle"));
             }
@@ -320,9 +331,11 @@ impl Channels {
                     .ok_or_else(|| denied("link channel generation exhausted"))?,
             );
             let (send, receive) = mpsc::channel(QUEUE);
-            state
-                .slots
-                .insert(key, Slot::new(generation, publication, send));
+            let mut slot = Slot::new(generation, publication, send);
+            slot.first_trade = state.first_trade.is_some()
+                && publication.is_none()
+                && state.reconciling.get(&frame.direction) == Some(&0);
+            state.slots.insert(key, slot);
             #[cfg(any(test, feature = "qualification"))]
             {
                 state.traffic.sessions = state.traffic.sessions.saturating_add(1);
@@ -724,6 +737,43 @@ impl Handle {
     pub async fn readmission_requested(&self) {
         self.readmit.notified().await;
     }
+    pub fn same_link(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+    pub(super) fn watch_first_trade(&self, scope: ResourceScope) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.first_trade = Some(FirstTrade {
+            scope,
+            report: None,
+        });
+    }
+    pub(super) async fn first_peer_report(&self) -> Option<ScopeFrontier> {
+        let mut events = self.events.subscribe();
+        timeout(TIMEOUT, async {
+            loop {
+                events.borrow_and_update();
+                {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed || state.remote_reconcile > 1 || state.first_trade.is_none() {
+                        return None;
+                    }
+                    if state.remote_reconcile == 1
+                        && !state.reconciling.contains_key(&!self.direction)
+                        && state
+                            .slots
+                            .values()
+                            .all(|slot| !slot.first_trade || slot.closed)
+                    {
+                        return state.first_trade.take()?.report;
+                    }
+                }
+                events.changed().await.ok()?;
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
     pub fn is_closed(&self) -> bool {
         self.send.is_closed()
             || self
@@ -1077,6 +1127,27 @@ impl Io {
                 None => Err(Error::Io(super::closed_by_peer())),
             },
             permit = available => permit,
+        }
+    }
+
+    pub(in crate::network) fn note_peer_report(&self, frontier: &ScopeFrontier) {
+        if self.key.0 == self.handle.direction {
+            return;
+        }
+        let mut state = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.remote_reconcile == 1
+            && !state.closed
+            && state.slots.get(&self.key).is_some_and(|slot| {
+                slot.first_trade && !slot.closed && slot.generation == self.generation
+            })
+            && let Some(trade) = &mut state.first_trade
+            && trade.scope == frontier.scope
+        {
+            trade.report = Some(frontier.clone());
         }
     }
 
@@ -2178,6 +2249,40 @@ pub(crate) mod tests {
             outgoing,
         }
     }
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn only_channels_opened_in_the_first_reconcile_can_supply_its_report() {
+        let frontier = ScopeFrontier {
+            scope: crate::tests::Fixture::new().public,
+            logs: Vec::new(),
+        };
+        for during in [true, false] {
+            let channels = channels();
+            channels.handle.watch_first_trade(frontier.scope);
+            channels.reconcile(true, 0, true).unwrap();
+            if !during {
+                channels.reconcile(true, 0, false).unwrap();
+            }
+            let session = channels
+                .accept(frame(2, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap();
+            if during {
+                channels.reconcile(true, 0, false).unwrap();
+            }
+            let SessionIo::Channel(io) = &session.stream else {
+                panic!("channel");
+            };
+            io.note_peer_report(&frontier);
+            drop(session);
+            assert_eq!(
+                channels.handle.first_peer_report().await.as_ref(),
+                during.then_some(&frontier),
+                "a later channel cannot complete an earlier comparison"
+            );
+            assert!(channels.handle.first_peer_report().await.is_none());
+        }
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn row_data_leaves_room_for_a_short_answer_on_another_channel() {
         let mut channels = channels();

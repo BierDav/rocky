@@ -6,6 +6,8 @@ use rocky_secure::{
 };
 use std::collections::BTreeSet;
 mod admission;
+mod comparison;
+use comparison::NextPass;
 pub(super) mod io;
 mod liveness;
 mod scope_reading;
@@ -77,6 +79,8 @@ struct Entry {
     examined: Option<link::PublicationStamp>,
     control_generation: Option<u64>,
     admission: Option<sync::Admission>,
+    next_pass: Option<NextPass>,
+    peer_at_open: Option<(ResourceScope, ScopeToken)>,
     handle: link::channels::Handle,
     authority: watch::Receiver<u64>,
     close: watch::Sender<Option<CloseReason>>,
@@ -386,20 +390,6 @@ impl Registry {
             }
             None => (None, true),
         }
-    }
-    pub(super) fn take_admission(
-        &self,
-        peer: PublicKey,
-        id: Option<u64>,
-        pass: u64,
-    ) -> Option<sync::Admission> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&peer)
-            .filter(|entry| Some(entry.id) == id)
-            .and_then(|entry| entry.admission.take())
-            .filter(|compared| compared.pass == pass)
     }
     pub(super) fn finish_control(&self, peer: PublicKey, id: Option<u64>, generation: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -890,6 +880,11 @@ impl Node {
         settings.require_current()?;
         let pass = self.passes_started.load(Ordering::SeqCst);
         let public_tips = self.replica.observe_public_tip_inserts().await;
+        let next_pass = if expected.is_none() && self.sync_mode() == crate::SyncMode::Live {
+            Some(NextPass::observe(self, &public_tips).await)
+        } else {
+            None
+        };
         let mut authority = self.replica.observe_authority().await;
         let revocations_before = match expected {
             Some(peer)
@@ -1042,7 +1037,17 @@ impl Node {
             || admission.deliveries
             || admission.held_changes
             || greeting.discovery != theirs.discovery;
-        if !initial.is_empty() {
+        let covered = persistent
+            && admission.comparison.complete()
+            && initial.len() <= 1
+            && !admission.deliveries
+            && !admission.held_changes
+            && !admission.discovery_differs;
+        let peer_at_open = match initial.as_slice() {
+            [scope] if covered => peer_tokens.get(scope).map(|token| (*scope, *token)),
+            _ => None,
+        };
+        if !initial.is_empty() && !covered {
             changed.send_replace(Some(ChangeHint {
                 scopes: initial,
                 control: false,
@@ -1073,6 +1078,8 @@ impl Node {
             if dialed {
                 admission_excludes_revocation_receipt.bind_saved_contact(peer);
             }
+            let mut reached = self.reached()?;
+            let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
             let mut entries = service
                 .live
                 .entries
@@ -1102,10 +1109,34 @@ impl Node {
             } else if existing_link_wins {
                 Some(CloseReason::Duplicate)
             } else {
+                let opened_at = now()?;
+                let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
+                if persistent || dialed {
+                    state.request_comparison();
+                    state.differs |= differs;
+                }
+                let next_pass = next_pass
+                    .filter(|_| {
+                        covered
+                            && !entries.contains_key(&peer)
+                            && self.passes_started.load(Ordering::SeqCst) == pass
+                    })
+                    .and_then(|next| next.schedule(state));
+                let resume = state.retry.deadline().is_some();
+                if resume || (!persistent && !dialed) {
+                    state.generation = state.generation.wrapping_add(1);
+                }
+                state.link = false;
+                state.short = !persistent;
+                state.link_retry.wake();
+                state.retry.wake();
+                if let Some(last) = reached.get_mut(&peer) {
+                    last.error = None;
+                }
                 if let Some(old) = entries.insert(
                     peer,
                     Entry {
-                        opened_at: now()?,
+                        opened_at,
                         id,
                         dialed,
                         persistent,
@@ -1118,6 +1149,8 @@ impl Node {
                         examined: None,
                         control_generation: None,
                         admission: Some(admission),
+                        next_pass,
+                        peer_at_open,
                         handle: opened.channels.handle.clone(),
                         authority: authority.clone(),
                         close: close.clone(),
@@ -1135,6 +1168,12 @@ impl Node {
                             reason: ("duplicate").to_owned(),
                             error: None,
                         });
+                }
+                if persistent || dialed {
+                    self.link_events.send_replace(());
+                    if resume {
+                        self.wake_sync();
+                    }
                 }
                 None
             }
@@ -1154,38 +1193,7 @@ impl Node {
                 _ => Ok(()),
             };
         }
-        if persistent || dialed {
-            self.inbound_sync(peer);
-        } else {
-            self.reset_retry(Some(peer));
-        }
-        {
-            let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
-            met.insert(peer, now()?);
-            if met.len() > MET
-                && let Some(oldest) = met.iter().min_by_key(|(_, at)| **at).map(|(peer, _)| *peer)
-            {
-                met.remove(&oldest);
-            }
-            let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = retries.entry(peer).or_insert_with(|| self.peer_retry(peer));
-            state.link = false;
-            state.short = !persistent;
-            state.link_retry.wake();
-            state.retry.wake();
-            if persistent || dialed {
-                state.repair_all();
-                state.differs |= differs;
-            }
-            if state.pending.pending() && (persistent || dialed) {
-                self.link_events.send_replace(());
-            }
-        }
-        if let Ok(mut reached) = self.reached()
-            && let Some(last) = reached.get_mut(&peer)
-        {
-            last.error = None;
-        }
+        self.mark_met(peer);
         service.live.events.send_replace(());
         self.activity
             .record(crate::activity::ActivityKind::LinkOpened {
@@ -1229,18 +1237,56 @@ impl Node {
                 && still_open
                 && (persistent || dialed)
                 && node.sync_mode() == crate::SyncMode::Live;
+            let redial_closed = still_open
+                && result.is_ok()
+                && !authority_close
+                && persistent
+                && dialed
+                && node.sync_mode() == crate::SyncMode::Live;
+            let failed = still_open && result.is_err();
             let removed = {
-                let mut redial = redial_authority
-                    .then(|| node.retries.lock().unwrap_or_else(PoisonError::into_inner));
+                let mut reached = node.reached();
+                let mut retries = node.retries.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut entries = service
                     .live
                     .entries
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if entries.get(&peer).is_some_and(|entry| entry.id == id) {
-                    if let Some(state) = redial.as_mut().and_then(|retries| retries.get_mut(&peer))
+                    if redial_authority {
+                        if let Some(state) = retries.get_mut(&peer) {
+                            state.redial_after_authority_change(started.elapsed());
+                        }
+                    } else if redial_closed || failed {
+                        let state = retries.entry(peer).or_insert_with(|| node.peer_retry(peer));
+                        state.generation = state.generation.wrapping_add(1);
+                        state.link_retry.survived(started.elapsed());
+                        if failed {
+                            state.retry.survived(started.elapsed());
+                        }
+                        state.link = persistent;
+                        if persistent {
+                            state.link_retry.failed();
+                            if state.pending.pending() {
+                                state.retry.wait_at_least_as_long_as(&state.link_retry);
+                            }
+                        } else {
+                            state.repair_all();
+                            state.retry.failed();
+                        }
+                    }
+                    if let Err(error) = &result
+                        && still_open
+                        && let Ok(reached) = &mut reached
                     {
-                        state.redial_after_authority_change(started.elapsed());
+                        let last = reached.entry(peer).or_insert_with(|| Reached {
+                            at: now().unwrap_or_default(),
+                            error: None,
+                            refused: vec![],
+                            waiting: vec![],
+                            held: vec![],
+                        });
+                        last.error = Some(error.to_string());
                     }
                     entries.remove(&peer);
                     true
@@ -1264,36 +1310,7 @@ impl Node {
                 {
                     node.link_pending(peer);
                 }
-                if redial_authority {
-                    node.link_events.send_replace(());
-                } else if still_open && result.is_ok() && !authority_close && persistent && dialed {
-                    node.redial_closed_link(peer, started.elapsed());
-                }
-                if let Err(error) = &result
-                    && still_open
-                {
-                    if let Ok(mut reached) = node.reached() {
-                        let last = reached.entry(peer).or_insert_with(|| Reached {
-                            at: now().unwrap_or_default(),
-                            error: None,
-                            refused: vec![],
-                            waiting: vec![],
-                            held: vec![],
-                        });
-                        last.error = Some(error.to_string());
-                    }
-                    let mut retries = node.retries.lock().unwrap_or_else(PoisonError::into_inner);
-                    let state = retries.entry(peer).or_insert_with(|| node.peer_retry(peer));
-                    state.link_retry.survived(started.elapsed());
-                    state.retry.survived(started.elapsed());
-                    state.link = persistent;
-                    if persistent {
-                        state.link_retry.failed();
-                    } else {
-                        state.repair_all();
-                        state.retry.failed();
-                    }
-                    drop(retries);
+                if redial_authority || redial_closed || failed {
                     node.link_events.send_replace(());
                 }
             }
@@ -1379,7 +1396,7 @@ impl Node {
                 return Ok(());
             }
         }
-        let Some((cursor_generation, handle, old, cursors)) = service
+        let Some((cursor_generation, handle, old, cursors, peer_at_open)) = service
             .live
             .entries
             .lock()
@@ -1392,6 +1409,7 @@ impl Node {
                     entry.handle.clone(),
                     entry.tokens.clone(),
                     entry.cursors.clone(),
+                    entry.peer_at_open,
                 )
             })
         else {
@@ -1405,14 +1423,26 @@ impl Node {
         for scope in cursors.keys() {
             #[cfg(test)]
             SIGNAL_READS.update(|count| count + 1);
-            let token = ScopeToken::read(self, *scope).await?;
+            let token =
+                if let Some((_, remote)) = peer_at_open.filter(|(target, _)| target == scope) {
+                    let state = link::scope_state(&self.replica, *scope).await?;
+                    let current = ScopeToken::from_handshake(state.token);
+                    if current == remote && state.settled() {
+                        next.insert(*scope, state.frontier);
+                        tokens.insert(*scope, current);
+                        continue;
+                    }
+                    current
+                } else {
+                    ScopeToken::read(self, *scope).await?
+                };
             if old.get(scope) != Some(&token) {
                 changed.push(*scope);
                 tokens.insert(*scope, token);
             }
         }
         if !changed.is_empty() {
-            let selected: Vec<_> = cursors
+            let selected: Vec<_> = next
                 .values()
                 .filter(|cursor| {
                     cursors.len() <= link::SIGNAL_SCOPES || changed.contains(&cursor.scope)
@@ -1496,6 +1526,11 @@ impl Node {
         }) else {
             return Ok::<_, Failure>(());
         };
+        if let Some((scope, _)) = entry.peer_at_open
+            && old.get(&scope) != tokens.get(&scope)
+        {
+            entry.peer_at_open = None;
+        }
         entry.examined = examined;
         entry.tokens = tokens;
         entry.cursors = next;
@@ -1554,6 +1589,7 @@ impl Node {
             };
             acknowledge(cursor, shared);
             entry.examined = None;
+            entry.peer_at_open = None;
             entry.cursor_generation = entry.cursor_generation.wrapping_add(1);
             if cursor == reading.frontier() {
                 entry.tokens.insert(scope, reading.token());
@@ -1574,20 +1610,6 @@ impl Node {
             "rocky.link-batch.v1",
             &serde_json::to_vec(&state)?,
         ))
-    }
-    fn redial_closed_link(&self, peer: PublicKey, lived: Duration) {
-        if self.sync_mode() != crate::SyncMode::Live {
-            return;
-        }
-        let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(kept_peer) = retries.get_mut(&peer) else {
-            return;
-        };
-        kept_peer.link_retry.survived(lived);
-        kept_peer.link_retry.failed();
-        kept_peer.link = true;
-        drop(retries);
-        self.link_events.send_replace(());
     }
     fn link_pending_scopes(&self, peer: PublicKey, scopes: &[ResourceScope]) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);

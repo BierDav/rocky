@@ -122,11 +122,9 @@ impl Node {
             control_generation,
             self.selected_repair(peer).is_some(),
         );
-        let just_admitted = service.live.take_admission(
-            peer,
-            control_link,
-            self.passes_started.load(Ordering::SeqCst),
-        );
+        let just_admitted = self
+            .take_admission(&service.live, peer, control_link, &link, automatic)
+            .await?;
         let renew_from = renew_from.map(|digest| {
             just_admitted
                 .as_ref()

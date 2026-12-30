@@ -441,7 +441,7 @@ impl Node {
             dialed.iter().any(|(peer, _)| !retries.contains_key(peer))
         };
         if meets_a_new_peer && self.holds_frames(settings).await? {
-            Ok(RepairWork::All)
+            Ok(RepairWork::Compare)
         } else {
             Ok(RepairWork::Empty)
         }
@@ -783,6 +783,19 @@ impl Node {
         }
         Self::add_peer_report(pass.report, report);
         let mut reached = self.reached()?;
+        if attempted.result.is_ok()
+            && self
+                .retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&peer)
+                .is_some_and(|state| {
+                    state.generation != attempted.target.stamp.generation
+                        && state.link_retry.failing()
+                })
+        {
+            return Ok(());
+        }
         let before = reached.insert(peer, Reached::after(&attempted.result, now()?));
         drop(reached);
         self.record_reach(peer, before, &attempted.result);
@@ -822,6 +835,42 @@ impl Node {
                 retry || first_error.is_some(),
             ),
         }
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn delayed_success(
+        &self,
+        peer: PublicKey,
+    ) -> Result<impl FnOnce() + '_, Failure> {
+        let contact = self
+            .settings
+            .lock()
+            .await
+            .peers
+            .get(&peer)
+            .ok_or("contact")?
+            .clone();
+        let retries = self.retries.lock().unwrap();
+        let state = retries.get(&peer).ok_or("retry state")?;
+        let stamp = RetryStamp {
+            generation: state.generation,
+            work_generation: state.work_generation,
+        };
+        let target = Target {
+            peer,
+            contact,
+            stamp,
+            covered: false,
+        };
+        Ok(move || {
+            self.settle_retry(
+                &target,
+                &Ok(Exchanged {
+                    work: PeerWork::Done,
+                    transfer: sync::Transfer::default(),
+                }),
+                false,
+            )
+        })
     }
     fn settle_retry(
         &self,

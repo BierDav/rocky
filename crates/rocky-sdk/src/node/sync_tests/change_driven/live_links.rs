@@ -547,6 +547,7 @@ async fn a_transport_ended_link_closes_and_reconnects_with_backoff() -> Result<(
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             let dials = hub.protocol_dials("a", "b", Protocol::Link);
             let reverse_dials = hub.protocol_dials("b", "a", Protocol::Link);
+            let settle = a.delayed_success(peer).await?;
             hub.sever_links("b");
             until(|| service.live.len() == 0).await;
             assert!(
@@ -572,6 +573,14 @@ async fn a_transport_ended_link_closes_and_reconnects_with_backoff() -> Result<(
                 .link_retry
                 .deadline()
                 .ok_or("link retry deadline")?;
+            settle();
+            assert_eq!(
+                a.retries.lock().unwrap()[&peer].link_retry.deadline(),
+                Some(deadline),
+                "a late success must not erase a newer disconnect deadline"
+            );
+            a.open_links(&service).await;
+            assert_eq!(hub.protocol_dials("a", "b", Protocol::Link), dials);
             tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now()))
                 .await;
             until(|| service.live.len() == 1).await;

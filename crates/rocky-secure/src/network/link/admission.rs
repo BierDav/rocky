@@ -60,10 +60,45 @@ pub struct Comparison {
     pub level: BTreeMap<ResourceScope, ScopeFrontier>,
     pub differing: BTreeSet<ResourceScope>,
     agreed: Option<Opening>,
+    complete: bool,
+    trade_tokens: Option<[Commitment; 2]>,
 }
 impl Comparison {
     pub fn agrees(&self) -> bool {
         self.agreed.is_some()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.complete
+    }
+
+    pub async fn after_peer_trade<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        handle: &channels::Handle,
+    ) -> Result<bool, Error> {
+        if !self.complete || self.differing.len() != 1 {
+            return Ok(false);
+        }
+        let Some(report) = handle.first_peer_report().await else {
+            return Ok(false);
+        };
+        let scope = report.scope;
+        if !self.differing.contains(&scope) || handle.is_closed() {
+            return Ok(false);
+        }
+        let state = scope_state(replica, scope).await?;
+        if !state.settled()
+            || state.frontier != report
+            || !self
+                .trade_tokens
+                .is_some_and(|tokens| tokens.contains(&state.token))
+        {
+            return Ok(false);
+        }
+        self.differing.remove(&scope);
+        self.level.insert(scope, report);
+        Ok(true)
     }
 
     fn of(
@@ -72,6 +107,13 @@ impl Comparison {
         agreed: Option<Opening>,
     ) -> Self {
         let mut comparison = Self {
+            complete: agreed.is_some()
+                && ours.len() <= SIGNAL_SCOPES
+                && ours.keys().eq(theirs.keys())
+                && ours.values().all(ScopeState::settled)
+                && theirs
+                    .values()
+                    .all(|state| !state.importing && state.applied),
             agreed,
             ..Self::default()
         };
@@ -87,6 +129,12 @@ impl Comparison {
             } else if ours.applied_all() && theirs.applied {
                 comparison.level.insert(*scope, ours.frontier.clone());
             }
+        }
+        if comparison.complete
+            && comparison.differing.len() == 1
+            && let Some(scope) = comparison.differing.first()
+        {
+            comparison.trade_tokens = Some([ours[scope].token, theirs[scope].token]);
         }
         comparison
     }
@@ -201,6 +249,13 @@ impl Admitted {
         sent?;
         let comparison = Comparison::of(&local_states, &states, agreed);
         let channels = channels::Channels::new(&session, direction);
+        if direction
+            && greeting.persistent
+            && comparison.trade_tokens.is_some()
+            && let Some(scope) = comparison.differing.first()
+        {
+            channels.handle.watch_first_trade(*scope);
+        }
         let SessionIo::Native(stream) = session.stream else {
             return Err(denied("link handshake requires a transport"));
         };

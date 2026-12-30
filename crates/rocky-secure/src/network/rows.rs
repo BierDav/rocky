@@ -495,6 +495,9 @@ impl NativeSession {
         replica
             .acknowledge_frontier(self.peer, &self.credentials, &lower)
             .await?;
+        if let SessionIo::Channel(io) = &self.stream {
+            io.note_peer_report(&lower);
+        }
         let mut offered = Offered::new(&lower);
         let mut export = RangeExport::start(replica, lower).await?;
         let mut grant = Grant::new(self, budget);
@@ -594,6 +597,7 @@ impl NativeSession {
             .acknowledge_frontier(self.peer, &self.credentials, &frontier)
             .await?;
         if let SessionIo::Channel(io) = &self.stream {
+            io.note_peer_report(&frontier);
             io.record_peer_window_progress();
         }
         Ok(())

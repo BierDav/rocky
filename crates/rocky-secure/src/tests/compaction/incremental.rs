@@ -275,3 +275,93 @@ async fn an_expired_delegated_revocation_compacts_the_seal_again() {
         "the base names the revocations in effect after the expiry"
     );
 }
+
+async fn count_seal_replays(seals: usize, offline: usize) -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    let lineage = Lineage::pinned(207);
+    let dir = Scratch::new().await;
+    let key = PrivateKey::from_bytes(&[208; 32]);
+    let writer = open(
+        &lineage,
+        &dir,
+        "writer",
+        &PrivateKey::from_bytes(&[209; 32]),
+    )
+    .await;
+    let reader = open(&lineage, &dir, "reader", &key).await;
+    follow_main(&lineage, &writer).await;
+    crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
+    for n in 0..offline {
+        insert(&reader, &format!("offline{n}"), "offline").await;
+    }
+    let mut last = None;
+    for n in 0..seals {
+        for row in 0..30 {
+            insert(&writer, &format!("at{n}_{row}"), "online").await;
+        }
+        last = seal(&lineage, &writer).await.id().ok();
+        writer.finalize_path(lineage.domain).await.unwrap();
+    }
+    crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
+    let frames = crate::tests::stored_frames(&writer,
+        "SELECT o.header,o.body FROM secure_operations o JOIN secure_applied a ON a.hash=o.hash ORDER BY a.position").await;
+    reader
+        .stage_bundle_before_apply_for_test(&frames)
+        .await
+        .unwrap();
+    reader.settle().await.unwrap();
+    let work = async || {
+        let inner = reader.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner.reference_seal_replays,
+            inner.replayed_transactions.load(Ordering::Relaxed),
+        )
+    };
+    let (reference, actual) = work().await;
+    reader.finalize_path(lineage.domain).await.unwrap();
+    let (reference_after, actual_after) = work().await;
+    let counts = (reference_after - reference, actual_after - actual);
+    assert_eq!(
+        reader
+            .compaction_status(lineage.domain)
+            .await
+            .unwrap()
+            .finalized,
+        last
+    );
+    assert_eq!(titles(&reader).await.len(), seals * 30 + offline);
+    assert_eq!(
+        reader.unsealed_replayed_transactions().await.unwrap(),
+        offline as u64
+    );
+    assert_eq!(
+        scalar(
+            &reader,
+            "SELECT count(DISTINCT seal) FROM secure_replayed_seals"
+        )
+        .await,
+        2
+    );
+    reader.audit(lineage.scope("items")).await.unwrap();
+    println!(
+        "seal replays seals={seals} offline={offline} reference={} actual={}",
+        counts.0, counts.1
+    );
+    counts
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn seals_over_an_ordered_open_suffix_only_change_eras() {
+    for count in [2, 4] {
+        let (reference, actual) = count_seal_replays(count, 0).await;
+        assert!(reference > 0);
+        assert_eq!(actual, 0);
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn seals_crossing_offline_writes_keep_each_prefix_of_the_reference() {
+    let (reference, actual) = count_seal_replays(3, 5).await;
+    assert!(reference > 0);
+    assert_eq!(actual, reference);
+}

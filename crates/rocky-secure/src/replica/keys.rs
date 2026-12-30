@@ -30,6 +30,22 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn opening_keys(&self) -> impl Iterator<Item = &KeyMaterial> {
         self.config.keys.iter().chain(&self.history)
     }
+    pub(super) async fn holds_all_recorded_keys(&self) -> Result<bool, Error> {
+        let held: BTreeSet<_> = self
+            .opening_keys()
+            .map(|key| (key.scope, key.generation))
+            .collect();
+        for row in rows(&self.conn, "SELECT scope,generation FROM secure_keys UNION ALL SELECT scope,generation FROM secure_key_epochs").await? {
+            let [SqlValue::Blob(scope), SqlValue::Blob(generation)] = row.as_slice() else {
+                return Err(Error::Corrupt("recorded key epoch".into()));
+            };
+            if !held.contains(&(decode(scope)?, decode(generation)?)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn record_key(&self, key: &KeyMaterial) -> Result<(), Error> {
         let current = self
             .config

@@ -1619,6 +1619,86 @@ impl<A: RowApplication> Inner<A> {
         Ok(true)
     }
 
+    pub(super) async fn advance_ordered_era(
+        &self,
+        seal: &rocky_credentials::SignedSeal,
+        cuts: &[(i64, i64)],
+        era: i64,
+        stated: &StatedOutcomes,
+    ) -> Result<bool, Error> {
+        let domain = seal.statement.scope;
+        if cuts.is_empty()
+            || !stated.is_empty()
+            || self.config.revocations.has_revocations()
+            || self.open_era(domain).await? != era - 1
+            || !self
+                .graph_for(domain)?
+                .abandoned_writes(seal)
+                .map_err(credential)?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+        let bounds: BTreeMap<_, _> = cuts.iter().copied().collect();
+        let mut last = None;
+        let mut first = None;
+        let mut shared = HashMap::new();
+        let mut open = self.conn.query(
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0) FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope WHERE r.sealed=0",
+            (),
+        ).await?;
+        while let Some(row) = open.next().await? {
+            let scope = row.get::<i64>(4)?;
+            let Some(bound) = bounds.get(&scope) else {
+                return Ok(false);
+            };
+            let position = row.get::<i64>(8)?;
+            if position == 0 || row.get::<i64>(0)? != era - 1 || row.get::<i64>(5)? != 0 {
+                return Ok(false);
+            }
+            let covered = position <= *bound;
+            let members = row.get::<i64>(7)?;
+            if members > 1 {
+                let (side, remaining) = shared
+                    .entry(row.get::<Vec<u8>>(6)?)
+                    .or_insert((covered, members));
+                if *side != covered {
+                    return Ok(false);
+                }
+                *remaining -= 1;
+            }
+            let stamp = (
+                row.get::<i64>(1)?,
+                row.get::<Vec<u8>>(2)?,
+                row.get::<i64>(3)?,
+            );
+            if covered {
+                last = last.max(Some(stamp));
+            } else if first.as_ref().is_none_or(|old| stamp < *old) {
+                first = Some(stamp);
+            }
+            if first.is_some() && last >= first {
+                return Ok(false);
+            }
+        }
+        drop(open);
+        if shared.values().any(|(_, remaining)| *remaining != 0) {
+            return Ok(false);
+        }
+        if first.is_some() {
+            if !self.holds_all_recorded_keys().await? {
+                return Ok(false);
+            }
+            for (scope, through) in cuts {
+                self.conn.execute(
+                    "UPDATE secure_replayed SET era=?1 WHERE scope=?2 AND era=?1-1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?2 AND position>?3)",
+                    [era,*scope,*through],
+                ).await?;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn order_behind_seal(
         &self,
         cuts: &[(i64, i64)],
@@ -1680,6 +1760,9 @@ impl<A: RowApplication> Inner<A> {
         era: i64,
         stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
+        if self.holds_all_recorded_keys().await? {
+            return Ok(false);
+        }
         let order = self.seal_order(cuts, left_out, era, stated).await?;
         self.lacks_a_key(&self.rewinding(order.starts).await?).await
     }

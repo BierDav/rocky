@@ -15,6 +15,7 @@ impl<A: RowApplication> Inner<A> {
                 .execute("SAVEPOINT finalization_oracle", ())
                 .await?;
             let state = self.take_oracle_state();
+            let before = self.replayed_transactions.load(Ordering::Relaxed);
             let result = async {
                 self.finalize_seal_impl(
                     domain,
@@ -24,9 +25,11 @@ impl<A: RowApplication> Inner<A> {
                     credential_time,
                 )
                 .await?;
-                self.finalization_snapshot().await
+                self.seal_snapshot().await
             }
             .await;
+            self.reference_seal_replays +=
+                self.replayed_transactions.swap(before, Ordering::Relaxed) - before;
             self.restore_oracle_state(state);
             self.conn
                 .execute("ROLLBACK TO finalization_oracle", ())
@@ -59,7 +62,7 @@ impl<A: RowApplication> Inner<A> {
             self.finalization_time += started.elapsed();
             if let Some(expected) = expected {
                 let started = web_time::Instant::now();
-                let actual = self.finalization_snapshot().await?;
+                let actual = self.seal_snapshot().await?;
                 self.finalization_oracle_time += started.elapsed();
                 if actual != expected {
                     return Err(Error::Corrupt(format!(
@@ -83,6 +86,44 @@ fn differing<'a>(expected: &'a Snapshot, actual: &'a Snapshot) -> impl Iterator<
 }
 
 impl<A: RowApplication> Inner<A> {
+    #[cfg(test)]
+    async fn seal_snapshot(&self) -> Result<Snapshot, Error> {
+        let mut snapshot = self.finalization_snapshot().await?;
+        for (name, query) in [
+            (
+                "sealed answers",
+                "SELECT hash,txn,era,sealed,deciding_seal,dropped,violated FROM secure_replayed ORDER BY hash",
+            ),
+            (
+                "finalized",
+                "SELECT * FROM secure_finalized ORDER BY domain,depth",
+            ),
+            (
+                "seal bounds",
+                "SELECT * FROM secure_seal_bounds ORDER BY scope,depth",
+            ),
+            (
+                "owed verdicts",
+                "SELECT * FROM secure_unstated_seals ORDER BY domain,depth",
+            ),
+            (
+                "seal outcomes",
+                "SELECT * FROM secure_replayed_seals ORDER BY scope,seal",
+            ),
+            (
+                "retained seal images",
+                "SELECT * FROM secure_replayed_seal_rows ORDER BY scope,seal,version,row",
+            ),
+            (
+                "base sources",
+                "SELECT * FROM secure_replayed_base_source ORDER BY scope",
+            ),
+        ] {
+            snapshot.insert(name.into(), rows(&self.conn, query).await?);
+        }
+        Ok(snapshot)
+    }
+
     async fn finalization_snapshot(&self) -> Result<Snapshot, Error> {
         let mut snapshot = BTreeMap::new();
         let records = rows(

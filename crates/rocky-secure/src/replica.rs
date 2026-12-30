@@ -485,6 +485,8 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     pub(crate) compare_finalization: bool,
     #[cfg(test)]
+    pub(crate) reference_seal_replays: u64,
+    #[cfg(test)]
     pub(crate) finalization_oracle_time: std::time::Duration,
     #[cfg(test)]
     pub(crate) finalization_time: std::time::Duration,
@@ -1282,6 +1284,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             position_oracles: Default::default(),
             #[cfg(test)]
             compare_finalization: true,
+            #[cfg(test)]
+            reference_seal_replays: 0,
             #[cfg(test)]
             finalization_oracle_time: Default::default(),
             #[cfg(test)]

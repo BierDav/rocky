@@ -142,6 +142,7 @@ pub(super) struct FinalizationProgress {
     pub(super) finalized: usize,
     pub(super) stated: bool,
     pub(super) waiting: Option<String>,
+    yielded: bool,
 }
 impl FinalizationProgress {
     fn waits(self, reason: impl Into<String>) -> Self {
@@ -1315,8 +1316,15 @@ impl<A: RowApplication> Inner<A> {
             .map(|change| (change.id, change.through))
             .collect();
         let seal_id = seal.id().map_err(credential)?;
-        self.order_behind_seal(&cuts, depth, &settlement.stated, credential_time)
-            .await?;
+        if !incremental
+            || finalizing == Finalizing::Rehearsal
+            || !self
+                .advance_ordered_era(seal, &cuts, depth, &settlement.stated)
+                .await?
+        {
+            self.order_behind_seal(&cuts, depth, &settlement.stated, credential_time)
+                .await?;
+        }
         for change in &changes {
             self.conn
                 .execute(
@@ -1440,6 +1448,7 @@ impl<A: RowApplication> Inner<A> {
         limit: usize,
         credential_time: u64,
     ) -> Result<FinalizationProgress, Error> {
+        let started = web_time::Instant::now();
         let mut progress = FinalizationProgress::default();
         if self.schema_switching().await? {
             return Ok(progress.waits("the schema switch is unfinished"));
@@ -1465,6 +1474,11 @@ impl<A: RowApplication> Inner<A> {
         }
         loop {
             if progress.finalized >= limit {
+                return Ok(progress);
+            }
+            if progress.finalized > 0 && started.elapsed() >= std::time::Duration::from_millis(150)
+            {
+                progress.yielded = true;
                 return Ok(progress);
             }
             if let Some(reason) = self
@@ -2901,6 +2915,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ..CompactReport::default()
         })
     }
+    async fn finalize_in_slices<'a>(
+        &'a self,
+        mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, Option<String>), Error> {
+        loop {
+            let progress = inner.finalize_ready(domain, credential_time).await?;
+            if !progress.yielded {
+                return Ok((inner, progress.waiting));
+            }
+            inner.publish_revision().await?;
+            drop(inner);
+            rocky_platform::task::yield_now().await;
+            inner = self.inner.lock(Class::Background).await;
+            inner.graph_for(domain)?;
+            inner.require_device_credential(credential_time)?;
+        }
+    }
+
     async fn compact_inner(
         &self,
         domain: Scope,
@@ -2912,7 +2946,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.graph_for(domain)?;
         let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
-        let waiting = inner.finalize_ready(domain, credential_time).await?.waiting;
+        let waiting;
+        (inner, waiting) = self
+            .finalize_in_slices(inner, domain, credential_time)
+            .await?;
         if !inner.device_credential_valid(now()?) {
             return self
                 .deferred_compaction(inner, domain, DEVICE_CREDENTIAL_EXPIRED.into())
@@ -3022,7 +3059,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         inner.require_device_credential(credential_time)?;
-        inner.finalize_ready(domain, credential_time).await?;
+        (inner, _) = self
+            .finalize_in_slices(inner, domain, credential_time)
+            .await?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await?;
         drop(inner);

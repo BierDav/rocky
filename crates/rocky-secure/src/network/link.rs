@@ -822,6 +822,8 @@ pub(crate) mod testing {
     ) -> (Result<Admitted, Error>, Result<Admitted, Error>) {
         let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
         let expected = PeerId::of(server_key.public_key());
+        let mut dialed = AdmissionPhase::default();
+        let mut accepted = AdmissionPhase::default();
         tokio::join!(
             Link::admit(
                 near,
@@ -830,7 +832,7 @@ pub(crate) mod testing {
                 Some(expected),
                 HANDSHAKE_VERSION,
                 budget,
-                &mut AdmissionPhase::default()
+                &mut dialed
             ),
             Link::admit(
                 far,
@@ -839,7 +841,7 @@ pub(crate) mod testing {
                 None,
                 HANDSHAKE_VERSION,
                 budget,
-                &mut AdmissionPhase::default()
+                &mut accepted
             ),
         )
     }

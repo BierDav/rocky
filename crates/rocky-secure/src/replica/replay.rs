@@ -149,7 +149,9 @@ pub(super) struct ArrivalTail {
 
 impl ArrivalTail {
     pub(super) fn extend(&mut self, added: Self) {
-        self.cost += added.cost;
+        if !added.later.is_empty() {
+            self.cost += added.cost;
+        }
         self.projected |= added.projected;
         self.later.extend(added.later);
         self.transactions.extend(added.transactions);
@@ -166,16 +168,21 @@ impl<A: RowApplication> Inner<A> {
         if tail.later.is_empty() {
             return Ok(());
         }
+        let mut through = None;
         let before = match next {
             Some(frame) if !self.applied_before(frame.id()?).await? => {
                 let header = &frame.operation_ref()?.header;
                 let Ok(payload) = self.row_payload(frame) else {
                     return Ok(());
                 };
-                if let Some(record) = payload.outcome()
-                    && !tail.transactions.contains(&record.transaction)
-                {
+                if payload.verdicts().is_some() {
                     return Ok(());
+                }
+                if let Some(record) = payload.outcome() {
+                    if !tail.transactions.contains(&record.transaction) {
+                        return Ok(());
+                    }
+                    through = Some(record.transaction);
                 }
                 match payload.membership() {
                     Some(membership) if !tail.transactions.contains(&membership.transaction) => {
@@ -199,7 +206,14 @@ impl<A: RowApplication> Inner<A> {
             }
             let redo = entry.remove();
             tail.transactions.remove(&redo.transaction);
+            let stop = through == Some(redo.transaction);
             due.push(redo);
+            if stop {
+                break;
+            }
+        }
+        if tail.later.is_empty() {
+            tail.cost = std::time::Duration::ZERO;
         }
         if due.is_empty() {
             return Ok(());
@@ -809,6 +823,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn append_record_for_test(
+        &self,
+        scope: ResourceScope,
+        record: Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock(Class::Background).await;
+        transaction!(inner, |inner| {
+            let id = inner.scope_id(scope).await?;
+            let tip = inner
+                .author_tip(scope, id, inner.config.node.public_key())
+                .await?;
+            inner
+                .author_record_frame((scope, tip), now()?, record)
+                .await?;
+            Ok(())
+        })
+    }
+
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;

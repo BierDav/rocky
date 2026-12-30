@@ -608,7 +608,13 @@ async fn row_streams_fill_both_directions_on_one_stream_and_on_lanes() {
     }
 }
 
-async fn replay_work(count: usize, two_tables: bool) -> u64 {
+#[derive(Clone, Copy, Debug)]
+enum InterleavedRecord {
+    Verdict,
+    Outcome,
+}
+
+async fn replay_work(count: usize, two_tables: bool, record: Option<InterleavedRecord>) -> u64 {
     let t = Typed::new();
     let dir = Scratch::new().await;
     let both = [t.items, t.salaries];
@@ -639,13 +645,44 @@ async fn replay_work(count: usize, two_tables: bool) -> u64 {
         }
         writer.run("COMMIT", vec![]).await.unwrap();
         crate::CLOCK_SKEW.with(|skew| skew.set(2 * key as u64 + 1));
-        insert(
+        let row = if record.is_some() {
+            text(&format!("other{key}"))
+        } else {
+            value
+        };
+        let inserted = insert(
             &competing,
             "INSERT INTO items VALUES(?,'later',0)",
-            vec![value],
+            vec![row],
         )
         .await
         .unwrap();
+        if let Some(record) = record {
+            use crate::wire::RowPayload;
+            use rocky_core::replay::{OutcomeRecord, SealVerdict, SealVerdicts};
+            let transaction = later.transaction_of(inserted.committed.unwrap().handle);
+            let engine = "test".to_string();
+            let encoded = match record {
+                InterleavedRecord::Verdict => RowPayload::seal_verdicts(SealVerdicts {
+                    seal: [key as u8; 32],
+                    engine,
+                    verdicts: [(transaction, SealVerdict::Applied)].into(),
+                }),
+                InterleavedRecord::Outcome => RowPayload::outcome_record(OutcomeRecord {
+                    transaction,
+                    engine,
+                    after_seal: None,
+                    replayed: vec![(0, Vec::new())],
+                    linked: None,
+                    dropped: None,
+                }),
+            }
+            .unwrap();
+            earlier
+                .append_record_for_test(t.items, encoded)
+                .await
+                .unwrap();
+        }
         crate::CLOCK_SKEW.with(|skew| skew.set(saved));
     }
     let by_position = "SELECT o.header,o.body FROM secure_operations o JOIN secure_applied a ON a.hash=o.hash ORDER BY a.position";
@@ -695,15 +732,35 @@ async fn replay_work(count: usize, two_tables: bool) -> u64 {
         rows_of(&batched, "SELECT sum(done) FROM items").await,
         vec![vec![SqlValue::Integer(count as i64)]]
     );
+    if let Some(record) = record {
+        let table = match record {
+            InterleavedRecord::Verdict => "secure_seal_verdicts",
+            InterleavedRecord::Outcome => "secure_outcomes",
+        };
+        let records = format!("SELECT * FROM {table} ORDER BY 1,2");
+        let actual = rows_of(&batched, &records).await;
+        assert!(actual.len() >= count);
+        assert_eq!(actual, rows_of(&reference, &records).await);
+    }
     executed
 }
 
 #[tokio::test]
 async fn one_receive_call_replays_the_interleaved_tail_once() {
     for two_tables in [false, true] {
-        let small = replay_work(8, two_tables).await;
-        let large = replay_work(16, two_tables).await;
+        let small = replay_work(8, two_tables, None).await;
+        let large = replay_work(16, two_tables, None).await;
         assert_eq!((small, large), (16, 32), "two tables: {two_tables}");
+    }
+}
+
+#[tokio::test]
+async fn verdicts_and_outcomes_do_not_replay_the_rest_of_the_tail() {
+    for record in [InterleavedRecord::Verdict, InterleavedRecord::Outcome] {
+        let small = replay_work(8, false, Some(record)).await;
+        let large = replay_work(16, false, Some(record)).await;
+        println!("interleaved {record:?} replayed {small} and {large}");
+        assert_eq!((small, large), (16, 32), "{record:?}");
     }
 }
 

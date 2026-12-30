@@ -340,6 +340,14 @@ impl OpeningTips {
             .filter(|record| record.digest.is_some_and(|id| !proven.contains(id)))
             .map(|record| &record.statement)
             .collect();
+        self.write_restored(inner).await?;
+        inner.record_opened_history(proven, unproven).await
+    }
+
+    pub(in crate::replica) async fn write_restored<A: RowApplication>(
+        &self,
+        inner: &Inner<A>,
+    ) -> Result<(), Error> {
         let restored = self
             .public()
             .filter(|record| {
@@ -349,8 +357,7 @@ impl OpeningTips {
             })
             .map(|record| &record.statement)
             .collect();
-        inner.write_genuine_statements(restored).await?;
-        inner.record_opened_history(proven, unproven).await
+        inner.write_genuine_statements(restored).await
     }
 
     fn scan(

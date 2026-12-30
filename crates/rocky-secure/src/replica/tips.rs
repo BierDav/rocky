@@ -1113,7 +1113,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(ScopeFrontier { scope, logs })
     }
     pub(super) async fn load_tip_graphs(&mut self) -> Result<(), Error> {
-        self.load_opening_tips(&mut OpeningTips::default()).await
+        let mut opening = OpeningTips::default();
+        self.load_opening_tips(&mut opening).await?;
+        opening.write_restored(self).await
     }
     pub(super) async fn load_opening_tips(
         &mut self,

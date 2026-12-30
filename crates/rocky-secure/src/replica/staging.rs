@@ -263,6 +263,7 @@ impl<A: RowApplication> Inner<A> {
                 &inner.config.revocations,
             )?;
             inner.load_opening_tips(&mut opening).await?;
+            opening.write_restored(inner).await?;
             inner.reseed_domain_ledgers(stage.scope).await
         });
         if result.is_err() {

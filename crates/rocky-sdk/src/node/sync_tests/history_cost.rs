@@ -559,14 +559,32 @@ async fn return_after_seals(sizes: [usize; 2], steps_per_seal: usize) -> Result<
                 let elapsed = started.elapsed();
                 let steps = (rocky_storage::sqlite::steps() - steps) as usize;
                 let work = rocky_secure::HistoryCost::take();
+                let after_its_seal = seal_writes(&owner, 1).await?;
+                device
+                    .replica
+                    .receive_tip_statements(&after_its_seal)
+                    .await?;
+                rocky_secure::HistoryCost::take();
+                device.sync_pass(&*transport, PassKind::Requested).await?;
+                let late = rocky_secure::HistoryCost::take();
+                assert_eq!(
+                    listing::count(&device, "items").await?,
+                    vec![vec![SqlValue::Integer(seals as i64 + 1)]]
+                );
                 let visits =
                     [learned, work].map(|cost| cost.settled_visits + cost.path_visits);
                 println!(
-                    "history-r12 seals={seals} visits={visits:?} hops={:?} last_seal_hops={} last_seal_cut_hops={} steps={steps} sync_us={}",
+                    "history-r12 seals={seals} visits={visits:?} hops={:?} late_write_hops={} last_seal_hops={} last_seal_cut_hops={} steps={steps} sync_us={}",
                     [learned.frame_hops, work.frame_hops],
+                    late.frame_hops,
                     sealed.frame_hops,
                     sealed.cut_hops,
                     elapsed.as_micros()
+                );
+                assert!(
+                    late.frame_hops <= 32,
+                    "{seals} seals: {} hops for one write that arrived after its seal",
+                    late.frame_hops
                 );
                 measured.push((seals, visits, learned.frame_hops + work.frame_hops, steps));
                 device.detach().await;

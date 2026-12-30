@@ -9,7 +9,6 @@ struct Reader {
     conn: ScopedConnection,
     opening: tokio::sync::Mutex<tips::OpeningTips>,
     format_checked: bool,
-    found_sidecars: bool,
 }
 
 impl ReplicaFile {
@@ -70,11 +69,8 @@ impl ReplicaFile {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-    pub(super) fn hand_over(
-        mut self,
-        owner: &ScopedConnection,
-    ) -> Result<tips::OpeningTips, Error> {
-        let Some(reader) = self.reader.take() else {
+    pub(super) fn hand_over(self, owner: &ScopedConnection) -> Result<tips::OpeningTips, Error> {
+        let Some(reader) = self.reader.into_inner() else {
             return Ok(tips::OpeningTips::default());
         };
         let mut opening = reader.opening.into_inner();
@@ -93,8 +89,6 @@ impl ReplicaFile {
         if !rocky_platform::fs::len(&self.path).is_ok_and(|len| len > 0) {
             return Ok(None);
         }
-        let [wal, shm] = self.sidecars();
-        let found_sidecars = rocky_platform::fs::exists(&wal) || rocky_platform::fs::exists(&shm);
         Ok(Some(Reader {
             conn: ScopedConnection::new(
                 crate::sqlite::Connection::open_read_only(&self.path)?,
@@ -103,29 +97,6 @@ impl ReplicaFile {
             ),
             opening: Default::default(),
             format_checked: false,
-            found_sidecars,
         }))
-    }
-    fn sidecars(&self) -> [PathBuf; 2] {
-        ["-wal", "-shm"].map(|suffix| {
-            let mut path = self.path.as_os_str().to_os_string();
-            path.push(suffix);
-            PathBuf::from(path)
-        })
-    }
-}
-
-impl Drop for ReplicaFile {
-    fn drop(&mut self) {
-        let Some(reader) = self.reader.take() else {
-            return;
-        };
-        let created_sidecars = !reader.found_sidecars;
-        drop(reader);
-        let [wal, shm] = self.sidecars();
-        if created_sidecars && rocky_platform::fs::len(&wal).is_ok_and(|len| len == 0) {
-            let _ = rocky_platform::fs::remove_file(&wal);
-            let _ = rocky_platform::fs::remove_file(&shm);
-        }
     }
 }

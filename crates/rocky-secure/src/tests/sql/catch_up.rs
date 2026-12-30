@@ -950,3 +950,120 @@ async fn a_receive_yields_between_complete_slices() {
     assert_eq!(target.group_commits().await - before, 3);
     assert_eq!(target.unsealed_replayed_transactions().await.unwrap(), 7);
 }
+
+async fn connected_writers(count: usize, restart: bool) -> u64 {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let open = |name: &'static str| {
+        let (t, dir) = (&t, &dir);
+        async move {
+            t.open(
+                &dir.path().join(name),
+                &PrivateKey::new(),
+                t.full(),
+                &scopes,
+            )
+            .await
+        }
+    };
+    let (b, c, d) = (open("b.db").await, open("c.db").await, open("d.db").await);
+    let writers = [sql(&b, &scopes).await, sql(&c, &scopes).await];
+    let mut logs = [Vec::new(), Vec::new()];
+    for index in 0..count {
+        let author = index % 2;
+        let key = if index % 10 == 0 {
+            format!("k{}", index + 1)
+        } else {
+            format!("seen{index}")
+        };
+        let mut commit = insert(
+            &writers[author],
+            "INSERT INTO items VALUES(?,'seen',1)",
+            vec![text(&key)],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        let frame = commit.frames.remove(0);
+        let peer = [&c, &b][author];
+        assert_eq!(
+            peer.receive(frame.clone()).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+        logs[author].push(frame);
+    }
+    create(&d, &scopes, count).await;
+    let own = crate::tests::stored_frames(
+        &d,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    for frame in own {
+        assert_eq!(b.receive(frame).await.unwrap(), ReceiveStatus::Applied);
+    }
+    d.inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(
+        usize::MAX,
+    )))
+    .await;
+    let work = async || {
+        d.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .replayed_transactions
+            .load(Ordering::Relaxed)
+    };
+    let before = work().await;
+    if restart {
+        for log in logs {
+            d.stage_bundle_before_apply_for_test(&log).await.unwrap();
+        }
+        d.settle().await.unwrap();
+    } else {
+        for log in logs {
+            for page in log.chunks(32) {
+                for status in d.receive_all(page.to_vec()).await {
+                    assert_ne!(status.unwrap(), ReceiveStatus::Rejected);
+                }
+            }
+        }
+    }
+    let executed = work().await - before;
+    for query in [
+        "SELECT * FROM items ORDER BY key",
+        "SELECT hash,txn,era,dropped,sealed,violated,deciding_seal,undo FROM secure_replayed ORDER BY hash",
+        "SELECT scope,rows,tombstones,digest,applied FROM secure_scope_state ORDER BY scope",
+    ] {
+        assert_eq!(
+            rows_of(&d, query).await,
+            rows_of(&b, query).await,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        d.frontier(t.items).await.unwrap(),
+        b.frontier(t.items).await.unwrap()
+    );
+    assert!(d.blockers().await.unwrap().is_empty());
+    executed
+}
+
+#[tokio::test]
+async fn connected_authors_share_the_rewind_of_each_page() {
+    let small = connected_writers(300, false).await;
+    let large = connected_writers(600, false).await;
+    println!("connected authors at 300 and 600: {small} and {large}");
+    for (count, work) in [(300_u64, small), (600, large)] {
+        let pages = (count / 2).div_ceil(32);
+        assert!(
+            work <= count * (pages + 2),
+            "{count} arrivals replayed {work} transactions"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settling_stored_connected_authors_uses_a_single_rewind() {
+    assert_eq!(connected_writers(32, true).await, 64);
+}

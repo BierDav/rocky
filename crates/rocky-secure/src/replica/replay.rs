@@ -142,6 +142,7 @@ struct Redo {
 #[derive(Default)]
 pub(super) struct ArrivalTail {
     pub(super) cost: std::time::Duration,
+    pub(super) projected: bool,
     later: BTreeMap<(Order, Commitment), Redo>,
     transactions: BTreeSet<Commitment>,
 }
@@ -149,6 +150,7 @@ pub(super) struct ArrivalTail {
 impl ArrivalTail {
     pub(super) fn extend(&mut self, added: Self) {
         self.cost += added.cost;
+        self.projected |= added.projected;
         self.later.extend(added.later);
         self.transactions.extend(added.transactions);
     }
@@ -216,6 +218,7 @@ impl<A: RowApplication> Inner<A> {
         tail: Option<&mut ArrivalTail>,
     ) -> Result<(), Error> {
         if let Some(tail) = tail {
+            tail.projected = true;
             let started = web_time::Instant::now();
             for transaction in &redo {
                 for member in &transaction.members {

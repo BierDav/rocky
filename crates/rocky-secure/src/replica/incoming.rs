@@ -105,6 +105,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.settle_pass(true).await
     }
     async fn settle_pass(&self, incremental: bool) -> Result<(), Error> {
+        let mut first = true;
         loop {
             rocky_platform::task::yield_now().await;
             let mut inner = self.inner.lock(Class::Background).await;
@@ -114,6 +115,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.rows_written.load(Ordering::Relaxed),
                 inner.applied_frames,
             );
+            if first
+                && (!incremental
+                    || !inner.waits.is_empty()
+                    || !inner.pending_pass_current(inner.commit))
+                && inner.merge_pending(now()?).await?
+            {
+                continue;
+            }
+            first = false;
             let result = inner.apply_step(now()?, incremental).await;
             #[cfg(feature = "qualification")]
             {

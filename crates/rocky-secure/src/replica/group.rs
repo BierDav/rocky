@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::oneshot::{self, error::TryRecvError};
@@ -62,11 +63,20 @@ pub(super) struct Request {
 }
 pub(super) type Queue = std::sync::Mutex<VecDeque<Request>>;
 
+type OrderedFrames<'a> = BTreeMap<(Stamp, Hash), (Cow<'a, EncryptedFrame>, Option<incoming::Head>)>;
+
+#[derive(Default)]
+struct Arrivals<'a> {
+    ordered: OrderedFrames<'a>,
+    received: HashMap<Hash, &'a EncryptedFrame>,
+}
+
 #[derive(Default)]
 struct Outcome {
     results: Vec<Result<Staged, Error>>,
     more: bool,
     rediscover: bool,
+    rolled_back: bool,
     revision: u64,
     pass: Option<Error>,
 }
@@ -680,13 +690,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         if !arrivals.is_empty() {
-            arrivals.sort_by_cached_key(|frame| {
-                frame
-                    .operation_ref()
-                    .map(|operation| replay::stamp(&operation.header))
-                    .ok()
-            });
-            self.apply_arrival_slice(&arrivals, time, started, &mut outcome)
+            let mut queue = self.replay_heads(&arrivals).await?;
+            self.apply_arrival_slice(&mut queue, time, started, &mut outcome)
                 .await?;
         }
         outcome.more = unapplied;
@@ -712,9 +717,88 @@ impl<A: RowApplication> Inner<A> {
         started.elapsed() >= Duration::from_millis(100).max(tail)
     }
 
+    async fn replay_heads<'a>(
+        &self,
+        arrivals: &[&'a EncryptedFrame],
+    ) -> Result<Arrivals<'a>, Error> {
+        let mut queue = Arrivals::default();
+        for &frame in arrivals {
+            let operation = frame.operation_ref()?;
+            queue.ordered.insert(
+                (replay::stamp(&operation.header), operation.hash),
+                (Cow::Borrowed(frame), None),
+            );
+            queue.received.insert(operation.hash, frame);
+        }
+        let mut records = rows(&self.conn, incoming::FIRST_WAITING_AUTHOR).await?;
+        while let Some(row) = records.pop() {
+            let head = incoming::head(row)?;
+            let scope = decode(&head.2)?;
+            if self.replayed_scope(scope)
+                && let Some(item) = self.first_not_set_apart(head.clone()).await?
+            {
+                self.queue_head(&mut queue, item).await?;
+            }
+            records = collect_rows(
+                self.conn
+                    .query(incoming::NEXT_WAITING_AUTHOR, [head.2, head.3])
+                    .await?,
+            )
+            .await?;
+        }
+        Ok(queue)
+    }
+
+    async fn queue_head(
+        &self,
+        queue: &mut Arrivals<'_>,
+        head: incoming::Head,
+    ) -> Result<(), Error> {
+        let id = checkpoint::hash_of(&head.1)?;
+        let frame = match queue.received.get(&id) {
+            Some(&frame) => Cow::Borrowed(frame),
+            None => Cow::Owned(
+                self.frame(id)
+                    .await?
+                    .ok_or_else(|| denied("missing pending operation"))?,
+            ),
+        };
+        let stamp = replay::stamp(&frame.operation_ref()?.header);
+        queue.ordered.insert((stamp, id), (frame, Some(head)));
+        Ok(())
+    }
+
+    pub(super) async fn merge_pending(&mut self, time: u64) -> Result<bool, Error> {
+        if self.workspace.typed.is_none() {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let heads = self.replay_heads(&[]).await?;
+        if heads.ordered.is_empty() {
+            return Ok(false);
+        }
+        let mut queue = Some(heads);
+        let before = self.applied_frames;
+        let outcome = transaction!(@without_wal_checkpoint self, |inner| {
+            inner.cause(crate::observe::Cause::Sync);
+            let mut outcome = Outcome::default();
+            let mut heads = match queue.take() {
+                Some(queue) => queue,
+                None => inner.replay_heads(&[]).await?,
+            };
+            inner.apply_arrival_slice(&mut heads, time, started, &mut outcome).await?;
+            Ok(outcome)
+        })?;
+        self.publish_revision().await?;
+        if let Some(error) = outcome.pass {
+            return Err(error);
+        }
+        Ok(outcome.rediscover && !outcome.rolled_back && self.applied_frames > before)
+    }
+
     async fn apply_arrival_slice(
         &mut self,
-        arrivals: &[&EncryptedFrame],
+        arrivals: &mut Arrivals<'_>,
         time: u64,
         started: Instant,
         outcome: &mut Outcome,
@@ -746,6 +830,7 @@ impl<A: RowApplication> Inner<A> {
                 outcome.pass = Some(error);
             } else {
                 outcome.rediscover = true;
+                outcome.rolled_back = true;
             }
         }
         Ok(())
@@ -753,26 +838,39 @@ impl<A: RowApplication> Inner<A> {
 
     async fn apply_arrivals(
         &mut self,
-        arrivals: &[&EncryptedFrame],
+        arrivals: &mut Arrivals<'_>,
         time: u64,
         started: Instant,
         outcome: &mut Outcome,
     ) -> Result<(), Error> {
         let mut tail = replay::ArrivalTail::default();
-        for (index, &frame) in arrivals.iter().enumerate() {
+        let mut count = 0;
+        while let Some(((_, id), (frame, head))) = arrivals.ordered.pop_first() {
             if outcome.pass.is_some() {
                 break;
             }
-            if index > 0 && self.slice_due(started, tail.cost, index) {
+            if count > 0 && self.slice_due(started, tail.cost, count) {
                 outcome.rediscover = true;
                 break;
             }
-            self.advance_arrivals(&mut tail, Some(frame), time).await?;
-            self.apply_received_step(frame, time, Some(&mut tail), outcome)
+            count += 1;
+            self.advance_arrivals(&mut tail, Some(&frame), time).await?;
+            self.apply_received_step(&frame, time, Some(&mut tail), outcome)
                 .await?;
+            if let Some(head) = head
+                && (self.stored_status(id).await?.as_deref() != Some("pending")
+                    || self.left_out_by_the_followed_path(&frame.operation_ref()?.header)?)
+                && let Some(next) = self.pending_after(&head, head.0).await?
+                && let Some(next) = self.first_not_set_apart(next).await?
+            {
+                self.queue_head(arrivals, next).await?;
+            }
         }
         self.advance_arrivals(&mut tail, None, time).await?;
-        self.withhold_and_mark_rederive().await
+        if tail.projected {
+            self.withhold_and_mark_rederive().await?;
+        }
+        Ok(())
     }
     async fn apply_received_step(
         &mut self,

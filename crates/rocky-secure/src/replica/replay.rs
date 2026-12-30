@@ -55,7 +55,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND (k.sealed=1 OR NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash))";
 
 #[derive(Clone)]
 pub(super) struct Undo {

@@ -1472,13 +1472,6 @@ impl<A: RowApplication> Inner<A> {
             if self.compaction_lost(domain).await?.is_some() {
                 return Ok(progress.waits("the compacted seal lost a race"));
             }
-            if let Some(wait) = self
-                .place_cuts_before_a_seal(domain, &mut progress, credential_time)
-                .await?
-            {
-                self.record_wait(domain, Some(&wait), credential_time);
-                return Ok(progress.waits(wait.reason.message()));
-            }
             if let Some((seal, behind)) = self
                 .next_skipped_cut(domain, &held_back, credential_time)
                 .await?
@@ -1574,48 +1567,13 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<String>, Error> {
         let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
         progress.finalized += usize::from(rederived);
+        if waits.is_some()
+            && let Some(wait) = self.unproven_cuts_wait(domain, credential_time).await?
+        {
+            self.record_wait(domain, Some(&wait), credential_time);
+            return Ok(Some(wait.reason.message()));
+        }
         Ok(waits)
-    }
-    async fn place_cuts_before_a_seal(
-        &mut self,
-        domain: Scope,
-        progress: &mut FinalizationProgress,
-        credential_time: u64,
-    ) -> Result<Option<FinalizationWait>, Error> {
-        if self.scopes_with_unproven_cuts(domain).await?.is_empty() {
-            return Ok(None);
-        }
-        let placed = transaction!(self, |inner| {
-            let placed = inner.place_proven_cuts(domain, credential_time).await?;
-            if placed.replay {
-                inner
-                    .replay_from_frames(credential_time)
-                    .await?
-                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
-                inner.rederive_replayed(None, credential_time).await?;
-                inner
-                    .conn
-                    .execute(
-                        "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
-                        (),
-                    )
-                    .await?;
-            }
-            Ok(placed)
-        });
-        match placed {
-            Ok(placed) => {
-                if placed.replay {
-                    progress.finalized += 1;
-                    self.publish_revision().await?;
-                }
-                Ok(placed.wait)
-            }
-            Err(Error::Rejected(reason)) if reason == super::replay::KEY_WAITS => {
-                Ok(Some(FinalizationWait::peer(reason)))
-            }
-            Err(error) => Err(error),
-        }
     }
     async fn finalize_unless_a_key_is_missing(
         &mut self,
@@ -1810,6 +1768,10 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
     ) -> Result<Option<FinalizationWait>, Error> {
+        if let Some(wait) = self.unproven_cuts_wait(domain, now()?).await? {
+            self.record_wait(domain, Some(&wait), now()?);
+            return Ok(Some(wait));
+        }
         if let Some(reason) = self.rederive_waits(domain).await? {
             return Ok(Some(FinalizationWait::peer(reason)));
         }

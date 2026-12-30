@@ -3137,11 +3137,6 @@ impl<A: RowApplication> Inner<A> {
         {
             if replayed {
                 self.doubt_cuts_after(id, statement.seal).await?;
-                if self.place_cuts_if_proven(scope, id, time).await?.is_none() {
-                    self.replay_deferring_unaligned(time)
-                        .await?
-                        .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
-                }
             } else {
                 let floor = self
                     .checkpoint_record(id, true)

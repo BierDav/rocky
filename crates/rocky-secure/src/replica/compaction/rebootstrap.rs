@@ -532,10 +532,14 @@ impl<A: RowApplication> Inner<A> {
         if !needed {
             return Ok(None);
         }
-        let listed = self.listed_bases(graph, scope, path.iter().rev(), lost)?;
         if unknown && !missing && base_stands_in_for_pruned {
             return Ok(None);
         }
+        let newer_than_the_base = match id {
+            Some(id) => &path[self.first_seal_past_base(domain, id).await?..],
+            None => path,
+        };
+        let listed = self.listed_bases(graph, scope, newer_than_the_base.iter().rev(), lost)?;
         let replay = match pruned || missing {
             false => FrameReplay::Local,
             true => FrameReplay::Peers,
@@ -981,7 +985,15 @@ impl<A: RowApplication> Inner<A> {
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
-        let mut reopened = self.place_proven_cuts(domain, now()?).await?.replay;
+        let mut reopened = self.place_proven_cuts(domain, now()?).await?;
+        if reopened {
+            self.conn
+                .execute(
+                    "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
+                    (),
+                )
+                .await?;
+        }
         if self.compaction_lost(domain).await?.is_none() {
             if reopened {
                 self.replay_from_frames(now()?)

@@ -740,7 +740,8 @@ impl<A: RowApplication> Inner<A> {
         source: TipId,
         target: TipId,
     ) -> Result<FramePath, Error> {
-        let followed = target == self.workspace.tip
+        let followed = source != target
+            && target == self.workspace.tip
             && self
                 .graphs
                 .get(&graph.scope)

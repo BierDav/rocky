@@ -406,10 +406,10 @@ async fn measure_raw_history() -> Result<(), Failure> {
             work.stored_decodes,
             work.historic_checks
         );
-        assert_eq!(work.stored_decodes, sizes.len());
+        assert_eq!(work.stored_decodes, sizes.len().min(64));
         assert_eq!(work.historic_checks, sizes.len().min(64));
-        assert_eq!(work.raw_scans, 1);
-        assert_eq!(work.raw_read, bytes);
+        assert_eq!(work.raw_scans, 0);
+        assert!(work.raw_read <= bytes.min(64 * largest));
         measured.push((work.peak_raw, largest));
     }
     hosted.database.close().await?;
@@ -572,11 +572,12 @@ async fn reopen_after_seals(
                     work.settled_visits + work.path_visits <= 60 * seals,
                     "{seals} seals: {work:?}"
                 );
-                assert_eq!(work.raw_scans, 1);
-                assert_eq!(work.raw_read as u64, *bytes);
-                assert_eq!(work.blocks_read, work.stored_decodes.div_ceil(256));
+                assert_eq!(work.raw_scans, 0);
+                assert_eq!(work.stored_decodes, 64);
+                assert!(work.raw_read < 64 * 4096);
+                assert!((1..=1 + seals / 16).contains(&work.blocks_read));
                 assert_eq!(work.block_signatures, 1);
-                assert!(work.block_bytes <= 40 * work.stored_decodes);
+                assert!((work.block_bytes as u64) < *bytes / 2);
             }
             assert!(
                 reopened

@@ -2638,6 +2638,13 @@ impl SealPaths {
         Ok(paths)
     }
 
+    pub(super) fn followed(path: FollowedPath, tip: TipId) -> Self {
+        Self {
+            places: path.places,
+            ..Self::new(tip)
+        }
+    }
+
     pub(super) fn sealed_on(followed: FollowedPath, seal: &SignedSeal) -> Result<Self, Error> {
         let mut paths = Self::sealed(seal);
         if let Some(place) = followed.places.get(&seal.statement.tip)
@@ -2685,7 +2692,7 @@ impl SealPaths {
             #[cfg(test)]
             self.check_placed_end::<A>(graph, source, end)?;
             return Ok(TargetFramePath {
-                bounds: self.bounds.get(..1).unwrap_or_default(),
+                bounds: self.closing_bounds(),
                 end,
                 settled: None,
             });
@@ -2728,6 +2735,12 @@ impl SealPaths {
         }
     }
 
+    fn closing_bounds(&self) -> &[SealFrontier] {
+        self.bounds
+            .get(..usize::from(self.closed))
+            .unwrap_or_default()
+    }
+
     fn placed_end(&self, graph: &TipGraph, source: TipId) -> Option<PathEnd> {
         let source_place = self.places.get(&source)?;
         let target = self.places.get(&self.target)?;
@@ -2756,7 +2769,7 @@ impl SealPaths {
         HistoryCost::count(|counted| *counted = cost);
         VISITED_TIPS.set(visited);
         let same_bounds =
-            end == PathEnd::Hidden || self.bounds.get(..1) == Some(walked.walk.bounds.as_slice());
+            end == PathEnd::Hidden || self.closing_bounds() == walked.walk.bounds.as_slice();
         if walked.walk.end != end || walked.settled.is_some() || !same_bounds {
             return Err(Error::Corrupt(
                 "a remembered place differs from the walked path".into(),

@@ -109,6 +109,14 @@ fn check_places(graph: &TipGraph, tips: &[TipId]) {
                 .unwrap();
             assert!(walked == remembered);
         }
+        let mut open = SealPaths::followed(followed.clone(), tip);
+        for &source in tips.iter().rev().chain(tips).chain(tips.iter().rev()) {
+            let single = Inner::<Employees>::frame_path(graph, source, tip).unwrap();
+            let shared = open.path::<Employees>(graph, source).unwrap();
+            assert!(single.walk.end == shared.end);
+            assert_eq!(single.settled.as_deref(), shared.settled);
+            assert_eq!(single.walk.bounds.as_slice(), shared.bounds);
+        }
         for seal in followed.seals.iter() {
             for &source in tips {
                 let single = Inner::<Employees>::sealed_frame_path(graph, source, seal).unwrap();

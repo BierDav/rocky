@@ -166,7 +166,7 @@ impl HeaderPaths {
     pub(super) fn new<A: RowApplication>(inner: &Inner<A>, scope: Scope) -> Result<Self, Error> {
         Ok(Self {
             graph: inner.scope_graph(scope)?,
-            paths: tips::SealPaths::new(inner.workspace.tip),
+            paths: tips::SealPaths::followed(inner.followed_path(scope)?, inner.workspace.tip),
         })
     }
 

@@ -452,31 +452,77 @@ enum RestoresFrom {
     TheFirstWrite,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    OneTable,
+    TwoTables,
+}
+
 #[tokio::test]
 async fn a_pruned_write_returns_to_its_era_after_an_older_base_installs() {
-    pruned_write_returns(RestoresFrom::AnOlderBase).await;
+    pruned_write_returns(RestoresFrom::AnOlderBase, Writes::OneTable).await;
 }
 
 #[tokio::test]
 async fn a_pruned_write_returns_to_its_era_after_a_replay_from_the_first_write() {
-    pruned_write_returns(RestoresFrom::TheFirstWrite).await;
+    pruned_write_returns(RestoresFrom::TheFirstWrite, Writes::OneTable).await;
 }
 
-async fn pruned_write_returns(from: RestoresFrom) {
+#[tokio::test]
+async fn a_pruned_transaction_returns_to_its_era_after_older_bases_install() {
+    pruned_write_returns(RestoresFrom::AnOlderBase, Writes::TwoTables).await;
+}
+
+#[tokio::test]
+async fn a_pruned_transaction_returns_to_its_era_after_a_replay_from_the_first_write() {
+    pruned_write_returns(RestoresFrom::TheFirstWrite, Writes::TwoTables).await;
+}
+
+async fn label(replica: &Replica, key: &str) {
+    identity_insert(
+        &session(replica).await,
+        "INSERT INTO tags(key,label) VALUES(?,'label')",
+        vec![text(key)],
+    )
+    .await
+    .unwrap();
+}
+
+async fn retitle_and_label(replica: &Replica, title: &str) -> crate::SecureCommit {
+    let sql = session(replica).await;
+    sql.run("BEGIN", vec![]).await.unwrap();
+    sql.run("UPDATE items SET title=? WHERE key='x'", vec![text(title)])
+        .await
+        .unwrap();
+    identity_insert(
+        &sql,
+        "INSERT INTO tags(key,label) VALUES('with the title','label')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let committed = sql.run("COMMIT", vec![]).await.unwrap().committed;
+    committed.unwrap()
+}
+
+async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
     let lineage = Lineage::pinned(217);
     let dir = Scratch::new().await;
     let keys = [218, 219, 220].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
     let a = open(&lineage, &dir, "a", &keys[0]).await;
     let b = open(&lineage, &dir, "b", &keys[1]).await;
     let c = open(&lineage, &dir, "c", &keys[2]).await;
-    let items = lineage.scope("items");
+    let scopes = [lineage.scope("items"), lineage.scope("tags")];
     for replica in [&a, &b, &c] {
         follow_main(&lineage, replica).await;
     }
     insert(&a, "x", "first").await;
+    label(&a, "first").await;
     let base = seal(&lineage, &a).await.id().unwrap();
     for (replica, key) in [(&b, &keys[1]), (&c, &keys[2])] {
-        sync(&lineage, &a, replica, key).await;
+        for scope in scopes {
+            sync_scope(&lineage, &a, replica, key, scope).await;
+        }
     }
     assert_eq!(
         b.compact(lineage.domain, 0).await.unwrap().compacted,
@@ -486,17 +532,35 @@ async fn pruned_write_returns(from: RestoresFrom) {
 
     let later_era = retitle(&c, "written first, sealed later").await;
     crate::CLOCK_SKEW.with(|skew| skew.set(1));
-    let earlier_era = retitle(&a, "written later, sealed first").await;
+    let later = "written later, sealed first";
+    let earlier_era = match writes {
+        Writes::OneTable => retitle(&a, later).await,
+        Writes::TwoTables => retitle_and_label(&a, later).await,
+    };
     let token = a.transaction_of(earlier_era.handle);
     let deciding = seal(&lineage, &a).await.id().unwrap();
     a.finalize_path(lineage.domain).await.unwrap();
     let era = sealed_eras(&a).await[&token];
-    sync(&lineage, &a, &b, &keys[1]).await;
-    copies(&a, items, 0).await;
+    for between in ["second cleaned cut", "third cleaned cut"] {
+        insert(&a, between, "sealed").await;
+        label(&a, between).await;
+        seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+    }
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+        copies(&a, scope, 0).await;
+    }
     let report = a.compact(lineage.domain, 0).await.unwrap();
-    assert_eq!(report.compacted, Some(deciding));
     assert!(report.pruned > 0, "{report:?}");
-    copies(&a, items, 64).await;
+    let deciding_cut = format!(
+        "SELECT COUNT(*) FROM secure_seal_bounds WHERE seal=X'{}'",
+        hex(&deciding)
+    );
+    assert_eq!(scalar(&a, &deciding_cut).await, 0, "the cut is cleaned up");
+    for scope in scopes {
+        copies(&a, scope, 64).await;
+    }
     for replica in [&a, &b] {
         for received in replica.receive_all(later_era.frames.clone()).await {
             received.unwrap();
@@ -508,23 +572,30 @@ async fn pruned_write_returns(from: RestoresFrom) {
     let expected = [vec![text("written first, sealed later")]];
     assert_eq!(select(&a, title).await, expected);
 
+    label(&a, "lost").await;
     churn(&a, RIVAL_CHURN, "lost").await;
     let lost = rivalled_seal(&lineage, &a).await;
     assert_eq!(a.compact(lineage.domain, 0).await.unwrap().pruned, 0);
     let (winner, statements) = rival(&lineage, &lost);
     a.receive_tip_statements(&statements).await.unwrap();
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
-    if from == RestoresFrom::AnOlderBase {
-        import_checkpoint(&lineage, &b, &a, &keys[0], items).await;
+    for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
+        if from == RestoresFrom::AnOlderBase && !need.listed.is_empty() {
+            import_checkpoint(&lineage, &b, &a, &keys[0], need.scope).await;
+        }
     }
     for need in a.seal_rebootstraps(lineage.domain).await.unwrap() {
         a.replay_at_seals(need.scope, need.replay == crate::FrameReplay::Peers)
             .await
             .unwrap();
     }
-    sync(&lineage, &b, &a, &keys[0]).await;
+    for scope in scopes {
+        sync_scope(&lineage, &b, &a, &keys[0], scope).await;
+    }
     a.settle().await.unwrap();
-    a.restored(items).await.unwrap();
+    for scope in scopes {
+        a.restored(scope).await.unwrap();
+    }
     assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     assert_eq!(
         select(&a, title).await,
@@ -536,14 +607,16 @@ async fn pruned_write_returns(from: RestoresFrom) {
         a.compaction_status(lineage.domain).await.unwrap().finalized,
         Some(winner.id().unwrap())
     );
-    decided_by(&a, token, deciding).await;
+    assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
     assert_eq!(
         sealed_eras(&a).await[&token],
         era,
         "a write stays in the era of the first seal that covers it"
     );
     assert_eq!(select(&a, title).await, expected);
-    a.audit(items).await.unwrap();
+    for scope in scopes {
+        a.audit(scope).await.unwrap();
+    }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

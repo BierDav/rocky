@@ -935,9 +935,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     [bytes.clone()],
                 )
                 .await?;
-            for domain in inner.graphs.keys() {
-                inner.mark_unproven_cuts(*domain, now()?).await?;
-            }
             Ok(())
         })
     }
@@ -972,7 +969,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     [encode(&scope)?],
                 )
                 .await?;
-            inner.mark_unproven_cuts(scope.domain, now()?).await?;
             Ok(())
         })
     }

@@ -91,7 +91,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             if !inner.relief_due(relieving).await? {
                 break;
             }
-            let rederiving = inner.rederive_marked.load(Ordering::Relaxed);
+            let rederiving = inner.rederives_later().await?;
             if !rederiving
                 && let Some(target) = inner
                     .compaction_target(domain, stage.seals_open_to_a_rival, credential_time)

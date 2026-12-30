@@ -14,7 +14,7 @@ pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
 pub(super) mod owed;
 mod rebuild;
-pub(super) use rebuild::{NO_COMMON_SEAL, Rederived, partition_rows};
+pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, Rederived, partition_rows};
 mod references;
 mod restrictions;
 mod sealed;
@@ -55,7 +55,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND (k.sealed=1 OR NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash))";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash) FROM secure_kept_outcomes k WHERE k.txn=?1";
 
 #[derive(Clone)]
 pub(super) struct Undo {
@@ -522,6 +522,7 @@ impl<A: RowApplication> Inner<A> {
                 violated,
                 SqlValue::Integer(based),
                 deciding_seal,
+                SqlValue::Integer(returned),
             ] = row.as_slice()
             else {
                 return Err(corrupt());
@@ -537,6 +538,9 @@ impl<A: RowApplication> Inner<A> {
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
             let on_path = self.decision_stands(deciding_seal)?;
+            if *returned != 0 && !(*sealed != 0 && on_path) {
+                continue;
+            }
             let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),

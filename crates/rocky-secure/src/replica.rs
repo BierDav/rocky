@@ -32,6 +32,8 @@ mod crypto;
 pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use compaction::LEFT_OUT_OF_BASE;
+#[cfg(test)]
+pub(crate) use compaction::LISTING_SCANS;
 pub(crate) use compaction::UnlistedRepair;
 #[cfg(test)]
 pub(crate) use compaction::VERDICT_WAITS;

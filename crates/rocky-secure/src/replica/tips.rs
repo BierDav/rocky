@@ -306,6 +306,8 @@ pub(super) struct GraphCache {
     pub(super) table_introductions:
         HashMap<(Scope, TipId), Arc<super::compaction::TableIntroductions>>,
     pub(super) removing: HashMap<RemovingContext, Option<usize>>,
+    pub(super) listed:
+        HashMap<super::compaction::ListingContext, Arc<super::compaction::ListedOnPath>>,
 }
 
 #[derive(Clone, Default)]

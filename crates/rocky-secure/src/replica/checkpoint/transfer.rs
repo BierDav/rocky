@@ -3137,6 +3137,7 @@ impl<A: RowApplication> Inner<A> {
         {
             if replayed {
                 self.doubt_cuts_after(id, statement.seal).await?;
+                self.place_proven_cuts(scope.domain, time).await?;
             } else {
                 let floor = self
                     .checkpoint_record(id, true)

@@ -94,8 +94,9 @@ struct OwnPositions {
     applied: u64,
 }
 
+const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
+
 fn certainly_held(authored: u64) -> u64 {
-    const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
     match authored {
         ONLY_MARKS_THE_FIRST_WRITE => 0,
         held => held,
@@ -603,14 +604,19 @@ impl<A: RowApplication> Inner<A> {
         for record in collect_rows(
             self.conn
                 .query(
-                    "SELECT author,COALESCE(reported,0) FROM secure_own_logs WHERE scope=? AND authored>0",
+                    "SELECT author,COALESCE(reported,0),authored FROM secure_own_logs WHERE scope=? AND authored>0",
                     [blob.clone()],
                 )
                 .await?,
         )
         .await?
         {
-            let [SqlValue::Blob(key), SqlValue::Integer(reported)] = record.as_slice() else {
+            let [
+                SqlValue::Blob(key),
+                SqlValue::Integer(reported),
+                SqlValue::Integer(authored),
+            ] = record.as_slice()
+            else {
                 return Err(Error::Corrupt("own log".into()));
             };
             let author = key
@@ -625,14 +631,17 @@ impl<A: RowApplication> Inner<A> {
                 lanes.ready.remove(&author);
             }
             let held = self.local_next(scope, author).await?;
-            if writes == WritesOfClearedLog::Deleted && count(*reported)? < held {
-                continue;
-            }
+            let known = match writes {
+                WritesOfClearedLog::Deleted if count(*reported)? < held => {
+                    ONLY_MARKS_THE_FIRST_WRITE
+                }
+                _ => held.max(count(*authored)?),
+            };
             self.conn
                 .execute(
-                    "UPDATE secure_own_logs SET authored=MAX(authored,?) WHERE scope=? AND author=?",
+                    "UPDATE secure_own_logs SET authored=? WHERE scope=? AND author=?",
                     bindings(vec![
-                        position(held),
+                        position(known),
                         SqlValue::Blob(blob.clone()),
                         SqlValue::Blob(key.clone()),
                     ]),

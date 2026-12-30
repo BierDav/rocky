@@ -182,12 +182,12 @@ impl OpeningTips {
 
     pub(in crate::replica) fn hand_over(
         &mut self,
-        reader: &ScopedConnection,
+        reader: Option<&ScopedConnection>,
         owner: &ScopedConnection,
     ) -> Result<(), Error> {
         let owned_from = ReadPoint::now(owner)?;
-        self.read_at = match self.read_at.take() {
-            Some(read_at) if read_at.unchanged(reader)? => Some(owned_from),
+        self.read_at = match (self.read_at.take(), reader) {
+            (Some(read_at), Some(reader)) if read_at.unchanged(reader)? => Some(owned_from),
             _ => None,
         };
         Ok(())

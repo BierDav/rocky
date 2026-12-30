@@ -9,6 +9,7 @@ struct Reader {
     conn: ScopedConnection,
     opening: tokio::sync::Mutex<tips::OpeningTips>,
     format_checked: bool,
+    opened: Option<rocky_platform::fs::FileIdentity>,
 }
 
 impl ReplicaFile {
@@ -74,7 +75,9 @@ impl ReplicaFile {
             return Ok(tips::OpeningTips::default());
         };
         let mut opening = reader.opening.into_inner();
-        opening.hand_over(&reader.conn, owner)?;
+        let same_file = reader.opened.is_some()
+            && rocky_platform::fs::identity(&self.path).ok() == reader.opened;
+        opening.hand_over(same_file.then_some(&reader.conn), owner)?;
         Ok(opening)
     }
     fn reader(&self) -> Result<Option<&Reader>, Error> {
@@ -89,12 +92,16 @@ impl ReplicaFile {
         if !rocky_platform::fs::len(&self.path).is_ok_and(|len| len > 0) {
             return Ok(None);
         }
+        let before = rocky_platform::fs::identity(&self.path).ok();
+        let conn = ScopedConnection::new(
+            crate::sqlite::Connection::open_read_only(&self.path)?,
+            None,
+            SCHEMA,
+        );
+        let after = rocky_platform::fs::identity(&self.path).ok();
         Ok(Some(Reader {
-            conn: ScopedConnection::new(
-                crate::sqlite::Connection::open_read_only(&self.path)?,
-                None,
-                SCHEMA,
-            ),
+            conn,
+            opened: before.filter(|_| before == after),
             opening: Default::default(),
             format_checked: false,
         }))

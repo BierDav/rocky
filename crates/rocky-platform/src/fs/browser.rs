@@ -298,6 +298,13 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
         .is_ok_and(|row| row.is_some())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity;
+
+pub fn identity(path: impl AsRef<Path>) -> io::Result<FileIdentity> {
+    len(path).map(|_| FileIdentity)
+}
+
 pub fn len(path: impl AsRef<Path>) -> io::Result<u64> {
     let path = path.as_ref();
     let key = key(path)?;

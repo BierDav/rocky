@@ -980,6 +980,8 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
     ) -> Result<(), Error> {
         self.clear_seal_anchor(id).await?;
+        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
+            .await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(
@@ -2892,6 +2894,8 @@ impl<A: RowApplication> Inner<A> {
             identity::check_node_chain(&signed.credentials)?;
         }
         self.check_frontier(id, signed).await?;
+        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
+            .await?;
         if off_path {
             self.keep_uncovered_own_endpoint(scope, id, &statement.frontier)
                 .await?;
@@ -3131,16 +3135,16 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .is_some_and(|cut| Some(cut.seal) != statement.seal)
         {
-            let floor = self
-                .checkpoint_record(id, true)
-                .await?
-                .ok_or_else(|| Error::Corrupt("installed base".into()))?
-                .position;
-            self.reposition_cuts(scope, id, floor).await?;
             if replayed {
-                self.replay_deferring_unaligned(time)
+                self.doubt_cuts_after(id, statement.seal).await?;
+                self.place_proven_cuts(scope.domain, time).await?;
+            } else {
+                let floor = self
+                    .checkpoint_record(id, true)
                     .await?
-                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
+                    .ok_or_else(|| Error::Corrupt("installed base".into()))?
+                    .position;
+                self.reposition_cuts(scope, id, floor).await?;
             }
         }
         self.reseed_ledger(scope, id).await?;

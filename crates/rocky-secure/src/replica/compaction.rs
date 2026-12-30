@@ -11,6 +11,7 @@ pub(super) use base_transition::{IncrementalBaseTransition, SCHEMA as TRANSITION
 mod closed_cut;
 mod cuts;
 pub(super) use closed_cut::{author_mark, names, names_its_transaction, waits_for_a_later_seal};
+pub(crate) use cuts::TABLES_WITH_UNPROVEN_CUTS;
 pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
@@ -26,8 +27,11 @@ pub(super) mod rebootstrap;
 mod relief;
 mod unlisted;
 mod verdicts;
+#[cfg(test)]
+pub(crate) use rebootstrap::LISTING_SCANS;
 pub(crate) use rebootstrap::TableShortOfASeal;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
+pub(super) use rebootstrap::{ListedOnPath, ListingContext};
 pub use unlisted::UnlistedCandidate;
 pub(crate) use unlisted::UnlistedRepair;
 pub(in crate::replica) use unlisted::{InstallGate, UnlistedGate};
@@ -1567,6 +1571,19 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<String>, Error> {
         let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
         progress.finalized += usize::from(rederived);
+        if !self
+            .rederive_marked
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(waits);
+        }
+        let unproven = self
+            .tables_with_unproven_cuts(domain, credential_time)
+            .await?;
+        if let Some(wait) = unproven.wait {
+            self.record_wait(domain, Some(&wait), credential_time);
+            return Ok(Some(wait.reason.message()));
+        }
         Ok(waits)
     }
     async fn finalize_unless_a_key_is_missing(
@@ -1762,6 +1779,18 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
     ) -> Result<Option<FinalizationWait>, Error> {
+        let unproven = self.tables_with_unproven_cuts(domain, now()?).await?;
+        if let Some(wait) = unproven.wait {
+            self.record_wait(domain, Some(&wait), now()?);
+            return Ok(Some(wait));
+        }
+        if !unproven.ready.is_empty() {
+            return Ok(
+                super::replay::Rederived::NotTried(super::replay::NOT_TRIED_YET)
+                    .waits()
+                    .map(FinalizationWait::peer),
+            );
+        }
         if let Some(reason) = self.rederive_waits(domain).await? {
             return Ok(Some(FinalizationWait::peer(reason)));
         }

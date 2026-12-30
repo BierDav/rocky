@@ -46,6 +46,8 @@ impl<A: RowApplication> Inner<A> {
         let logs = self.forget_written_frames(&written).await?;
         self.forget_outcomes(&transactions).await?;
         for ((scope, author), first) in logs {
+            self.forget_withdrawn_positions(scope, author, first.sequence)
+                .await?;
             if let Some(id) = self.find_scope_id(scope).await? {
                 self.rewind_log(id, author, first).await?;
             }

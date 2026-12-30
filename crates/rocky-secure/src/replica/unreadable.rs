@@ -68,12 +68,15 @@ impl<A: RowApplication> Inner<A> {
             .collect())
     }
     pub(super) async fn keep_scope_outcomes(&self, id: i64) -> Result<(), Error> {
+        self.release_displaced_decisions().await?;
         self.keep_outcomes_where("scope=?1", vec![SqlValue::Integer(id)])
             .await
     }
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
         let blob = encode(&scope)?;
         let id = self.find_scope_id(scope).await?;
+        self.remember_own_logs(scope, WritesOfClearedLog::Deleted)
+            .await?;
         if let Some(id) = id
             && self.log(id, self.config.node.public_key()).await?.is_some()
         {
@@ -382,6 +385,12 @@ impl<A: RowApplication> Inner<A> {
 const SCRUB_CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl<A: RowApplication> EncryptedReplica<A> {
+    #[cfg(test)]
+    pub(crate) async fn forget_scope_for_test(&self, scope: ResourceScope) {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        transaction!(inner, |inner| inner.forget_scope_data(scope).await).unwrap();
+        inner.publish_revision().await.unwrap();
+    }
     pub async fn forget_everything(&self) -> Result<(), Error> {
         self.forget_everything_and_record(&[], 0).await
     }

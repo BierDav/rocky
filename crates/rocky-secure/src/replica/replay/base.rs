@@ -330,7 +330,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(rows)
     }
 
-    pub(super) async fn snapshot_rebuilt_cuts(&self) -> Result<(), Error> {
+    pub(super) async fn snapshot_rebuilt_cuts(&self, lacking: &BTreeSet<i64>) -> Result<(), Error> {
         let Some(typed) = self.workspace.typed.as_ref() else {
             return Ok(());
         };
@@ -352,6 +352,9 @@ impl<A: RowApplication> Inner<A> {
             let [SqlValue::Integer(id)] = row.as_slice() else {
                 return Err(Error::Corrupt("rebuilt seal scope".into()));
             };
+            if lacking.contains(id) {
+                continue;
+            }
             scopes.push((self.scope_of_id(*id).await?, *id));
         }
         self.take_seal_rows(seal, &scopes).await

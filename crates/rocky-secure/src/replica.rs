@@ -39,6 +39,8 @@ pub use compaction::{
     CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
 #[cfg(test)]
+pub(crate) use compaction::{LISTING_SCANS, TABLES_WITH_UNPROVEN_CUTS};
+#[cfg(test)]
 pub(crate) use replay::KEY_WAITS;
 #[cfg(any(test, feature = "qualification"))]
 mod crash;
@@ -99,6 +101,7 @@ mod rebuild;
 mod recovery;
 mod removal;
 pub(crate) mod replay;
+use lanes::WritesOfClearedLog;
 pub use removal::{local_row_counts, local_table_digests};
 pub use replay::DependencyNode;
 use replay::Rebuilding;

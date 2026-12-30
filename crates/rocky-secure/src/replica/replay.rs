@@ -3,6 +3,7 @@ use super::*;
 use rocky_core::TableClass;
 use rocky_core::replay::{DropReason, Intent, TransactionOutcome};
 use rocky_storage::partition_sql::{TablePartitions, split_intent};
+use std::collections::hash_map::Entry;
 
 mod base;
 mod bystanders;
@@ -13,7 +14,7 @@ pub use import_order::DependencyNode;
 pub(crate) mod outcomes;
 pub(super) mod owed;
 mod rebuild;
-pub(super) use rebuild::{NO_COMMON_SEAL, Rederived, partition_rows};
+pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, NotRebuilt, Rederived, partition_rows};
 mod references;
 mod restrictions;
 mod sealed;
@@ -54,7 +55,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal FROM secure_kept_outcomes k WHERE k.txn=?1 AND NOT EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash)";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash) FROM secure_kept_outcomes k WHERE k.txn=?1";
 
 #[derive(Clone)]
 pub(super) struct Undo {
@@ -399,6 +400,7 @@ pub(super) struct DecisionPath {
     bookmark: String,
     target: Option<TipId>,
     seals: Option<HashSet<Commitment>>,
+    covering: HashMap<Commitment, tips::SealPaths>,
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -421,6 +423,7 @@ impl<A: RowApplication> Inner<A> {
                 bookmark: name.into(),
                 target: graph.bookmark(name).map_err(credential)?,
                 seals: None,
+                covering: HashMap::new(),
             };
         }
         Ok(path)
@@ -452,6 +455,46 @@ impl<A: RowApplication> Inner<A> {
             .contains(&seal))
     }
 
+    async fn belongs_before_a_cut(
+        &self,
+        id: i64,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        if header.extensions.tip == self.workspace.tip {
+            return Ok(false);
+        }
+        let Some(newest) = self.latest_cut(id).await? else {
+            return Ok(false);
+        };
+        Ok(self.follows_decision(newest.seal)?
+            && self.seal_covers(newest.seal, header)?
+            && self.base_seal(id).await? != Some(newest.seal))
+    }
+
+    fn seal_covers(
+        &self,
+        seal: Commitment,
+        header: &p2panda_core::Header<Extensions>,
+    ) -> Result<bool, Error> {
+        let Some((domain, name)) = &self.workspace.followed else {
+            return Ok(false);
+        };
+        let graph = self.graph_for(*domain)?;
+        let mut path = self.resolve_decision_path(*domain, name)?;
+        let paths = match path.covering.entry(seal) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                let signed = graph.seal_by_id(seal).map_err(credential)?;
+                unknown.insert(tips::SealPaths::sealed(signed))
+            }
+        };
+        let extension = &header.extensions;
+        let author = extension
+            .author(&header.public_key)
+            .ok_or_else(|| denied("node author missing"))?;
+        paths.admits::<A>(graph, extension.tip, author, extension.author_sequence)
+    }
+
     pub(super) fn decision_stands(&self, deciding_seal: &SqlValue) -> Result<bool, Error> {
         match deciding_seal {
             SqlValue::Blob(seal) => self.follows_decision(checkpoint::row_of(seal)?),
@@ -479,6 +522,7 @@ impl<A: RowApplication> Inner<A> {
                 violated,
                 SqlValue::Integer(based),
                 deciding_seal,
+                SqlValue::Integer(returned),
             ] = row.as_slice()
             else {
                 return Err(corrupt());
@@ -494,6 +538,9 @@ impl<A: RowApplication> Inner<A> {
             };
             let drop = |reason, sealed| Some(TransactionOutcome::Dropped { reason, sealed });
             let on_path = self.decision_stands(deciding_seal)?;
+            if *returned != 0 && !(*sealed != 0 && on_path) {
+                continue;
+            }
             let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),
@@ -2096,7 +2143,11 @@ impl<A: RowApplication> Inner<A> {
                 Some(era) => era,
                 None => *era.insert(self.open_era(scope.domain).await?),
             };
-            starts.push((self.scope_id(scope).await?, (era, stamp(header))));
+            let id = self.scope_id(scope).await?;
+            if decision.is_none() && self.belongs_before_a_cut(id, header).await? {
+                self.mark_rederive(Some(id)).await?;
+            }
+            starts.push((id, (era, stamp(header))));
         }
         for (id, order) in &starts {
             if decision

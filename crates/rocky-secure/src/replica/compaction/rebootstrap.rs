@@ -172,25 +172,74 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         seals: impl IntoIterator<Item = &'a Commitment>,
     ) -> Result<Vec<Commitment>, Error> {
-        self.listed_bases(graph, scope, seals, false)
-    }
-    fn listed_bases<'a>(
-        &self,
-        graph: &rocky_credentials::TipGraph,
-        scope: ResourceScope,
-        seals: impl IntoIterator<Item = &'a Commitment>,
-        own_too: bool,
-    ) -> Result<Vec<Commitment>, Error> {
         let mut listed = Vec::new();
         for seal in seals {
             for record in graph.checkpoints_at(*seal).map_err(credential)? {
-                if record.statement.table == scope
-                    && (own_too || !self.owns_key(record.statement.signer))
-                {
+                if record.statement.table == scope && !self.owns_key(record.statement.signer) {
                     listed.push(record.statement.checkpoint);
                 }
             }
         }
+        Ok(listed)
+    }
+    fn newest_listed_first(
+        &self,
+        domain: Scope,
+        scope: ResourceScope,
+        from: usize,
+        own_too: bool,
+    ) -> Result<Vec<Commitment>, Error> {
+        Ok(self
+            .listed_on_path(domain)?
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .take_while(|listed| listed.seal >= from)
+            .filter(|listed| own_too || !self.owns_key(listed.signer))
+            .map(|listed| listed.checkpoint)
+            .collect())
+    }
+    fn listed_on_path(&self, domain: Scope) -> Result<Arc<ListedOnPath>, Error> {
+        let graph = self.graph_for(domain)?;
+        let context = ListingContext {
+            domain,
+            tip: self.workspace.tip,
+            followed: self.workspace.followed.as_ref().map(|(scope, _)| *scope) == Some(domain),
+            graph: [
+                graph.seals().len(),
+                graph.checkpoints().len(),
+                graph.revoked().len(),
+            ],
+        };
+        let cache = || {
+            self.graph_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let cached = cache().listed.get(&context).map(Arc::clone);
+        if let Some(listed) = cached {
+            return Ok(listed);
+        }
+        #[cfg(test)]
+        LISTING_SCANS.update(|scans| scans + 1);
+        let mut listed = ListedOnPath::new();
+        for (seal, id) in self.path_ids(domain)?.iter().enumerate().rev() {
+            for record in graph.checkpoints_at(*id).map_err(credential)? {
+                listed
+                    .entry(record.statement.table)
+                    .or_default()
+                    .push(Listed {
+                        seal,
+                        checkpoint: record.statement.checkpoint,
+                        signer: record.statement.signer,
+                    });
+            }
+        }
+        let listed = Arc::new(listed);
+        let mut cache = cache();
+        cache.listed.retain(|known, _| known.domain != domain);
+        cache.listed.insert(context, Arc::clone(&listed));
+        drop(cache);
         Ok(listed)
     }
     async fn first_seal_past_base(&self, domain: Scope, id: i64) -> Result<usize, Error> {
@@ -452,12 +501,11 @@ impl<A: RowApplication> Inner<A> {
         id: Option<i64>,
     ) -> Result<Option<SealRebootstrap>, Error> {
         let (domain, path) = (plan.domain, &plan.path);
-        let graph = self.graph_for(domain)?;
         let lost = self.lost_its_base(scope).await?;
         if let Some(removing) = plan.removing
             && self.base_precedes(id, domain, removing).await?
         {
-            let listed = self.listed_bases(graph, scope, path[removing..].iter().rev(), lost)?;
+            let listed = self.newest_listed_first(domain, scope, removing, lost)?;
             if !listed.is_empty() {
                 return Ok(Some(SealRebootstrap {
                     scope,
@@ -472,7 +520,7 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(Some(SealRebootstrap {
                 scope,
-                listed: self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?,
+                listed: self.newest_listed_first(domain, scope, cut, lost)?,
                 replay: FrameReplay::Never,
                 alignment: Some(path[cut]),
             }));
@@ -480,7 +528,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(cut) = self.linked_cut(scope).await?
             && self.base_precedes(id, domain, cut).await?
         {
-            let listed = self.listed_bases(graph, scope, path[cut..].iter().rev(), lost)?;
+            let listed = self.newest_listed_first(domain, scope, cut, lost)?;
             if !listed.is_empty() {
                 return Ok(Some(SealRebootstrap {
                     scope,
@@ -532,10 +580,14 @@ impl<A: RowApplication> Inner<A> {
         if !needed {
             return Ok(None);
         }
-        let listed = self.listed_bases(graph, scope, path.iter().rev(), lost)?;
         if unknown && !missing && base_stands_in_for_pruned {
             return Ok(None);
         }
+        let past_the_base = match id {
+            Some(id) => self.first_seal_past_base(domain, id).await?,
+            None => 0,
+        };
+        let listed = self.newest_listed_first(domain, scope, past_the_base, lost)?;
         let replay = match pruned || missing {
             false => FrameReplay::Local,
             true => FrameReplay::Peers,
@@ -885,6 +937,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         reset: bool,
     ) -> Result<(), Error> {
+        let reached = self.newest_reached_seal(scope, id).await?;
         if reset {
             self.clear_seal_anchor(id).await?;
         } else {
@@ -895,6 +948,8 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         self.save_restoration_guard(scope).await?;
+        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
+            .await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(
@@ -917,12 +972,8 @@ impl<A: RowApplication> Inner<A> {
         ] {
             self.conn.execute(sql, [id]).await?;
         }
-        self.conn
-            .execute(
-                "UPDATE secure_seal_bounds SET position=NULL WHERE scope=?",
-                [id],
-            )
-            .await?;
+        self.restore_every_cleaned_cut(scope, id, reached).await?;
+        self.doubt_cuts_after(id, None).await?;
         self.store_scope_state(id, 0, 0, &checkpoint::LtHash16::new(), 0)
             .await?;
         if self.replayed_scope(scope) {
@@ -979,18 +1030,14 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         self.install_needed_pulled(domain).await?;
         self.fault(checkpoint::Stage::Settle)?;
+        self.place_proven_cuts(domain, now()?).await?;
         if !self.seal_rebootstraps(domain).await?.is_empty() {
             return Ok(false);
         }
-        let mut reopened = self.reposition_reset_cuts(domain).await?;
+        let mut reopened = false;
         if self.compaction_lost(domain).await?.is_none() {
-            if reopened {
-                self.replay_from_frames(now()?)
-                    .await?
-                    .map_err(|broken| broken.refuses(Rebuilding::Rebootstrap))?;
-            }
             let stamp = self.alignment_stamp(domain)?;
-            if reopened || self.known_rederive_wait(&stamp).is_none() {
+            if self.known_rederive_wait(&stamp).is_none() {
                 self.rederive_replayed(None, now()?).await?;
             }
             return Ok(true);
@@ -1041,6 +1088,27 @@ impl<A: RowApplication> Inner<A> {
         self.rederive_replayed(None, now()?).await?;
         Ok(true)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LISTING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(in crate::replica) struct Listed {
+    seal: usize,
+    checkpoint: Commitment,
+    signer: PublicKey,
+}
+
+pub(in crate::replica) type ListedOnPath = HashMap<ResourceScope, Vec<Listed>>;
+
+#[derive(PartialEq, Eq, Hash)]
+pub(in crate::replica) struct ListingContext {
+    domain: Scope,
+    tip: TipId,
+    followed: bool,
+    graph: [usize; 3],
 }
 
 pub(in crate::replica) struct RebootstrapPlan {

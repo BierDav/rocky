@@ -417,3 +417,67 @@ async fn each_committed_cut_preserves_the_order_of_the_remaining_writes() {
     assert_eq!(reader.unsealed_replayed_transactions().await.unwrap(), 1);
     reader.audit(lineage.scope("items")).await.unwrap();
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn reset_plans_match_one_cut_at_a_time_on_two_thousand_histories() {
+    let lineage = Lineage::pinned(213);
+    let dir = Scratch::new().await;
+    let keys = [214, 215].map(|n| PrivateKey::from_bytes(&[n; 32]));
+    let writer = open(&lineage, &dir, "writer", &keys[0]).await;
+    let peer = open(&lineage, &dir, "peer", &keys[1]).await;
+    follow_main(&lineage, &writer).await;
+    crate::tests::exchange_graphs(&writer, &peer, lineage.domain).await;
+    for n in 1..=8 {
+        insert(&peer, &format!("peer{n}"), "remote").await;
+        sync(&lineage, &peer, &writer, &keys[0]).await;
+        let sql = session(&writer).await;
+        sql.run("BEGIN", vec![]).await.unwrap();
+        for table in ["items", "tags"] {
+            let value = if table == "items" { "title" } else { "label" };
+            identity_insert(
+                &sql,
+                &format!("INSERT INTO {table}(key,{value}) VALUES(?,?)"),
+                vec![text(&format!("local{n}")), text("local")],
+            )
+            .await
+            .unwrap();
+        }
+        sql.run("COMMIT", vec![]).await.unwrap();
+        if n == 1 {
+            let tip = writer.followed_tip().await;
+            let mut advances = writer.seal_frontier(lineage.domain, false).await.unwrap();
+            let remote = crate::writer::writer(&keys[1].public_key());
+            let at = advances
+                .iter()
+                .position(|mark| mark.author == remote)
+                .unwrap();
+            let abandoned = vec![advances.remove(at)];
+            let signed = sign_contents(
+                &lineage,
+                tip,
+                crate::SealContents {
+                    advances,
+                    abandoned,
+                },
+            );
+            let next = signed.successor().unwrap().unwrap();
+            writer
+                .receive_tip_statements(&[
+                    TipStatement::Seal(signed),
+                    bookmark(&lineage, Some(tip), next),
+                ])
+                .await
+                .unwrap();
+        } else {
+            seal(&lineage, &writer).await;
+        }
+        writer.finalize_path(lineage.domain).await.unwrap();
+        crate::tests::exchange_graphs(&writer, &peer, lineage.domain).await;
+        if n == 4 || n == 8 {
+            writer
+                .compare_reset_histories(lineage.scope("items"), 1000)
+                .await;
+        }
+    }
+}

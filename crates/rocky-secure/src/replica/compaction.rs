@@ -1125,54 +1125,54 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
         for (position, hash) in &change.excluded {
-            let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
-            let touched = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT row FROM secure_row_positions WHERE position=?",
-                        [*position],
-                    )
-                    .await?,
-            )
-            .await?;
-            for row in &touched {
-                let [SqlValue::Blob(row)] = row.as_slice() else {
-                    return Err(Error::Corrupt("row position".into()));
-                };
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(change.id),
-                            SqlValue::Blob(row.clone()),
-                        ]),
-                    )
-                    .await?;
-            }
+            self.append_position(change.id, *position, hash).await?;
+        }
+        Ok(())
+    }
+    async fn append_position(&self, id: i64, position: i64, hash: &[u8]) -> Result<(), Error> {
+        #[cfg(test)]
+        crate::HistoryCost::count(|c| c.reset_moves += 1);
+        let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [id, position]).await?).await?;
+        let touched = collect_rows(
             self.conn
-                .execute("DELETE FROM secure_applied WHERE position=?", [*position])
-                .await?;
+                .query(
+                    "SELECT row FROM secure_row_positions WHERE position=?",
+                    [position],
+                )
+                .await?,
+        )
+        .await?;
+        for row in &touched {
+            let [SqlValue::Blob(row)] = row.as_slice() else {
+                return Err(Error::Corrupt("row position".into()));
+            };
             self.conn
                 .execute(
-                    "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(change.id),
-                        SqlValue::Blob(hash.clone()),
-                    ]),
+                    "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
+                    bindings(vec![SqlValue::Integer(id), SqlValue::Blob(row.clone())]),
                 )
                 .await?;
-            for birth in births {
-                let [author, signer, sequence] = birth.as_slice() else {
-                    return Err(Error::Corrupt("birth position".into()));
-                };
-                self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
-            }
-            for row in touched {
-                let [SqlValue::Blob(row)] = row.as_slice() else {
-                    return Err(Error::Corrupt("row position".into()));
-                };
-                self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
-            }
+        }
+        self.conn
+            .execute("DELETE FROM secure_applied WHERE position=?", [position])
+            .await?;
+        self.conn
+            .execute(
+                "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
+                bindings(vec![SqlValue::Integer(id), SqlValue::Blob(hash.to_vec())]),
+            )
+            .await?;
+        for birth in births {
+            let [author, signer, sequence] = birth.as_slice() else {
+                return Err(Error::Corrupt("birth position".into()));
+            };
+            self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.to_vec())])).await?;
+        }
+        for row in touched {
+            let [SqlValue::Blob(row)] = row.as_slice() else {
+                return Err(Error::Corrupt("row position".into()));
+            };
+            self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.to_vec())])).await?;
         }
         Ok(())
     }

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod comparison;
 
 pub(crate) const TABLES_WITH_UNPROVEN_CUTS: &str = "SELECT s.id FROM secure_scope_state s WHERE EXISTS(SELECT 1 FROM secure_seal_bounds b WHERE b.scope=s.id AND b.position IS NULL)";
 
@@ -623,7 +625,11 @@ impl<A: RowApplication> Inner<A> {
         Ok(cuts)
     }
 
-    fn known_seal(&self, scope: ResourceScope, seal: Commitment) -> Result<&SignedSeal, Error> {
+    pub(super) fn known_seal(
+        &self,
+        scope: ResourceScope,
+        seal: Commitment,
+    ) -> Result<&SignedSeal, Error> {
         self.graph_for(scope.domain)?
             .seal_by_id(seal)
             .map_err(credential)
@@ -681,17 +687,27 @@ impl<A: RowApplication> Inner<A> {
         mut bound: i64,
         first: i64,
     ) -> Result<(), Error> {
-        for cut in self.cuts_after_the_base(id).await? {
+        let mut cuts = self.cuts_after_the_base(id).await?;
+        cuts.retain(|cut| {
             if cut.position < first {
                 bound = bound.max(cut.position);
-                continue;
+                return false;
             }
-            let seal = self.known_seal(scope, cut.seal)?;
-            let mut change = self.covered_after(scope, id, bound, seal).await?;
-            self.keep_transactions_whole(cut.depth, seal, std::slice::from_mut(&mut change))
-                .await?;
-            self.place_cut(cut.depth, &change).await?;
-            bound = change.through;
+            true
+        });
+        if cuts.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let expected = if self.compare_finalization {
+            Some(self.reference_cuts(scope, id, bound, &cuts).await?)
+        } else {
+            None
+        };
+        self.plan_reset(scope, id, bound, &cuts).await?;
+        #[cfg(test)]
+        if let Some(expected) = expected {
+            assert_eq!(self.cut_membership(id).await?, expected);
         }
         Ok(())
     }

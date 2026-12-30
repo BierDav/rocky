@@ -13,6 +13,10 @@ pub struct HistoryCost {
     pub historic_checks: usize,
     pub current_checks: usize,
     pub cut_headers: usize,
+    #[cfg(test)]
+    pub(crate) reset_moves: usize,
+    #[cfg(test)]
+    pub(crate) reset_headers: usize,
     pub cut_hops: usize,
     pub frame_hops: usize,
 }

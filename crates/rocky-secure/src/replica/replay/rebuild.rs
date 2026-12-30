@@ -12,6 +12,8 @@ use rocky_credentials::SignedSeal;
 pub(in crate::replica) const NO_COMMON_SEAL: &str =
     "linked tables need a peer checkpoint at a common seal or later";
 
+pub(in crate::replica) const NOT_TRIED_YET: &str = "not tried yet";
+
 const LACKS_WRITES_BEFORE_A_SEAL: &str = "a table lacks writes that a final seal covers";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -642,12 +644,34 @@ impl<A: RowApplication> Inner<A> {
         condition: &'static str,
         values: Vec<SqlValue>,
     ) -> Result<(), Error> {
+        self.release_displaced_decisions().await?;
         self.conn
             .execute(
-                format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {condition} ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0"),
+                format!("INSERT INTO secure_kept_outcomes SELECT hash,txn,scope,author,clock,sequence,dropped,sealed,violated,0,deciding_seal FROM secure_replayed WHERE {condition} ON CONFLICT(hash) DO UPDATE SET dropped=excluded.dropped,sealed=excluded.sealed,violated=excluded.violated,deciding_seal=excluded.deciding_seal WHERE secure_kept_outcomes.based=0 AND secure_kept_outcomes.sealed<=excluded.sealed"),
                 bindings(values),
             )
             .await?;
+        Ok(())
+    }
+    async fn release_displaced_decisions(&self) -> Result<(), Error> {
+        for row in rows(
+            &self.conn,
+            "SELECT DISTINCT k.deciding_seal FROM secure_kept_outcomes k JOIN secure_replayed r ON r.hash=k.hash WHERE k.sealed=1 AND k.based=0 AND r.sealed=0",
+        )
+        .await?
+        {
+            let [seal] = row.as_slice() else {
+                return Err(Error::Corrupt("kept decision".into()));
+            };
+            if !self.decision_stands(seal)? {
+                self.conn
+                    .execute(
+                        "UPDATE secure_kept_outcomes SET sealed=0,deciding_seal=NULL WHERE sealed=1 AND based=0 AND deciding_seal IS ? AND EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=secure_kept_outcomes.hash)",
+                        bindings(vec![seal.clone()]),
+                    )
+                    .await?;
+            }
+        }
         Ok(())
     }
     pub(crate) async fn prune_kept_outcomes(&self, limit: i64) -> Result<(), Error> {
@@ -715,6 +739,8 @@ impl<A: RowApplication> Inner<A> {
                 .into_iter()
                 .map(|need| need.scope)
                 .collect();
+            let lacking = self.tables_with_unproven_cuts(domain, time).await?.lacking;
+            let mut lacks_writes = false;
             let mut cleared = Vec::new();
             for record in &marked {
                 let (id, blob) = match record.as_slice() {
@@ -727,6 +753,10 @@ impl<A: RowApplication> Inner<A> {
                 };
                 let scope: ResourceScope = decode(blob)?;
                 if scope.domain != domain {
+                    continue;
+                }
+                if lacking.contains(&id) {
+                    lacks_writes = true;
                     continue;
                 }
                 cleared.push(id);
@@ -744,7 +774,7 @@ impl<A: RowApplication> Inner<A> {
             {
                 return Ok(Rederived::NotTried("a direct import fills a scope"));
             }
-            if self.unproven_cuts_wait(domain, time).await?.is_some() {
+            if cleared.is_empty() && lacks_writes {
                 return Ok(Rederived::NotTried(LACKS_WRITES_BEFORE_A_SEAL));
             }
             let inputs = self.rederive_inputs().await?;
@@ -766,14 +796,20 @@ impl<A: RowApplication> Inner<A> {
                         .execute("DELETE FROM secure_replayed_rederive WHERE scope=?", [*id])
                         .await?;
                 }
-                self.place_proven_cuts(domain, time).await?;
                 Box::pin(self.replay_checked(time, true)).await
             }
             .await;
-            let marked_again = rows(&self.conn, "SELECT scope FROM secure_replayed_rederive")
-                .await?
-                .len()
-                > marked.len() - cleared.len();
+            let mut marked_again = false;
+            for record in rows(&self.conn, "SELECT scope FROM secure_replayed_rederive").await? {
+                let [SqlValue::Integer(id)] = record.as_slice() else {
+                    return Err(corrupt());
+                };
+                let stayed_marked = !cleared.contains(id)
+                    && marked
+                        .iter()
+                        .any(|before| before.first() == Some(&SqlValue::Integer(*id)));
+                marked_again |= !stayed_marked && !lacking.contains(id);
+            }
             let undo = async || -> Result<(), Error> {
                 self.rollback_to(&rederive_point).await?;
                 self.conn.execute("RELEASE rederive", ()).await?;
@@ -784,8 +820,16 @@ impl<A: RowApplication> Inner<A> {
                 Ok(Ok(Replayed {
                     withheld,
                     unaligned,
-                })) if withheld.is_empty() && unaligned.is_empty() && !marked_again => {
+                })) if !marked_again
+                    && withheld
+                        .iter()
+                        .chain(&unaligned)
+                        .all(|id| lacking.contains(id)) =>
+                {
                     self.conn.execute("RELEASE rederive", ()).await?;
+                    for id in withheld.iter().chain(&unaligned) {
+                        self.mark_rederive(Some(*id)).await?;
+                    }
                     self.conn
                         .execute("DELETE FROM secure_replayed_stuck", ())
                         .await?;
@@ -869,17 +913,21 @@ impl<A: RowApplication> Inner<A> {
         if !self
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
-            || self
-                .workspace
-                .typed
-                .as_ref()
-                .is_some_and(|typed| typed.domain != domain)
         {
             return Ok((false, None));
         }
+        let (placed, unproven) = self.place_cuts_once_proven(domain, time).await?;
+        if self
+            .workspace
+            .typed
+            .as_ref()
+            .is_some_and(|typed| typed.domain != domain)
+        {
+            return Ok((placed, unproven));
+        }
         let stamp = self.alignment_stamp(domain)?;
         if let Some(known) = self.known_rederive_wait(&stamp) {
-            return Ok((false, known.waits()));
+            return Ok((placed, known.waits()));
         }
         let work = self.replay_work();
         let result = transaction!(self, |inner| {
@@ -896,16 +944,15 @@ impl<A: RowApplication> Inner<A> {
             Ok(result)
         })?;
         match result {
-            Rederived::Unmarked => self
-                .rederive_marked
-                .store(false, std::sync::atomic::Ordering::Relaxed),
-            Rederived::Done => {
-                let remaining = !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+            Rederived::Unmarked | Rederived::Done => {
+                let remaining = !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive UNION ALL SELECT 1 FROM secure_seal_bounds WHERE position IS NULL LIMIT 1")
                     .await?
                     .is_empty();
                 self.rederive_marked
                     .store(remaining, std::sync::atomic::Ordering::Relaxed);
-                self.publish_revision().await?;
+                if result == Rederived::Done {
+                    self.publish_revision().await?;
+                }
             }
             Rederived::NotTried(_) => self.forget_rederive_wait(),
             Rederived::Waiting(_) | Rederived::Stuck(_) => self.remember_rederive_wait(
@@ -914,7 +961,34 @@ impl<A: RowApplication> Inner<A> {
                 self.replay_work().wrapping_sub(work),
             ),
         }
-        Ok((result == Rederived::Done, result.waits()))
+        Ok((
+            placed || result == Rederived::Done,
+            result.waits().or(unproven),
+        ))
+    }
+    async fn place_cuts_once_proven(
+        &mut self,
+        domain: rocky_core::Scope,
+        time: u64,
+    ) -> Result<(bool, Option<String>), Error> {
+        let unproven = self.tables_with_unproven_cuts(domain, time).await?;
+        let waits = match unproven.lacking.is_empty() {
+            true => None,
+            false => Rederived::NotTried(LACKS_WRITES_BEFORE_A_SEAL).waits(),
+        };
+        if unproven.ready.is_empty() {
+            return Ok((false, waits));
+        }
+        match transaction!(self, |inner| inner.place_proven_cuts(domain, time).await) {
+            Ok(placed) => {
+                self.publish_revision().await?;
+                Ok((placed, waits))
+            }
+            Err(Error::Rejected(reason)) if reason == KEY_WAITS => {
+                Ok((false, Rederived::Waiting(KEY_WAITS).waits()))
+            }
+            Err(error) => Err(error),
+        }
     }
     pub(in crate::replica) async fn rederive_waits(
         &self,
@@ -940,7 +1014,7 @@ impl<A: RowApplication> Inner<A> {
         let stuck = rows(&self.conn, "SELECT violation FROM secure_replayed_stuck").await?;
         Ok(match stuck.first().map(Vec::as_slice) {
             Some([SqlValue::Text(violation)]) => Rederived::Stuck(violation.clone()),
-            _ => Rederived::NotTried("not tried yet"),
+            _ => Rederived::NotTried(NOT_TRIED_YET),
         }
         .waits())
     }
@@ -1185,6 +1259,10 @@ impl<A: RowApplication> Inner<A> {
         let Some(typed) = self.workspace.typed.as_ref() else {
             return Ok(waiting);
         };
+        let unproven = self
+            .followed_scopes_with_unproven_cuts(domain, now()?)
+            .await?;
+        marked.extend(unproven.iter().map(|(id, _)| *id));
         let scopes = self.replay_scopes(domain).await?;
         for component in self.linked_components(&scopes).await? {
             if !component.iter().any(|(id, _)| marked.contains(id)) {

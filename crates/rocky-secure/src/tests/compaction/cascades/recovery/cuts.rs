@@ -782,6 +782,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
     let titles = "SELECT COUNT(*) FROM items WHERE title='sealed'";
     let both = [vec![SqlValue::Integer(2)]];
     assert_eq!(select(&a, titles).await, both, "this table is complete");
+    let scans = crate::replica::LISTING_SCANS.get();
     for returned in [None, Some(&sealed_first)] {
         if let Some(returned) = returned {
             receive(&a, returned).await;
@@ -798,6 +799,11 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
         session(&a).await.run(labels, vec![]).await.unwrap_err();
         assert_eq!(select(&a, titles).await, both);
     }
+    assert_eq!(
+        crate::replica::LISTING_SCANS.get(),
+        scans,
+        "writes alone do not search the whole path for bases again"
+    );
 
     if meanwhile == Meanwhile::ANewerSealArrivesWithoutItsWrite {
         b.finalize_path(lineage.domain).await.unwrap();

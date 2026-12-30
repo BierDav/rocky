@@ -499,7 +499,11 @@ impl<A: RowApplication> Inner<A> {
             ));
         }
         let mut unaligned = BTreeSet::new();
+        let mut need_a_peer = BTreeSet::new();
         for need in needs {
+            if need.replay == FrameReplay::Peers {
+                need_a_peer.insert(need.scope);
+            }
             if need.alignment.is_some() {
                 unaligned.insert(need.scope);
                 unaligned.extend(self.linked_resource_scopes(need.scope)?);
@@ -554,20 +558,33 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let mut rederiving = BTreeSet::new();
+        let mut followed = None;
         for record in rows(
             &self.conn,
-            "SELECT s.scope FROM secure_replayed_rederive r CROSS JOIN secure_scope_state s ON s.id=r.scope",
+            "SELECT s.scope,MAX(r.marked) FROM (SELECT scope,1 AS marked FROM secure_replayed_rederive UNION ALL SELECT DISTINCT scope,0 FROM secure_seal_bounds WHERE position IS NULL) r CROSS JOIN secure_scope_state s ON s.id=r.scope GROUP BY s.id",
         )
         .await?
         {
-            let [SqlValue::Blob(bytes)] = record.as_slice() else {
+            let [SqlValue::Blob(bytes), SqlValue::Integer(marked)] = record.as_slice() else {
                 return Err(Error::Corrupt("rederived scope".into()));
             };
             let scope: ResourceScope = decode(bytes)?;
-            if scope.domain != domain {
+            if scope.domain != domain || (*marked == 0 && !self.replayed_scope(scope)) {
                 continue;
             }
             rederiving.insert(scope);
+            if *marked == 0 {
+                if followed.is_none() {
+                    followed = Some(self.readiness_scopes_at(domain, now()?).await?);
+                }
+                let holds_linked_tables_up = followed
+                    .iter()
+                    .flatten()
+                    .any(|(followed, _)| *followed == scope);
+                if !holds_linked_tables_up {
+                    continue;
+                }
+            }
             for linked in self.linked_resource_scopes(scope)? {
                 rederiving.insert(linked);
             }
@@ -590,7 +607,7 @@ impl<A: RowApplication> Inner<A> {
                 } else {
                     reason.clone()
                 };
-                let clears_by = if reason.is_some() {
+                let clears_by = if reason.is_some() || need_a_peer.contains(&scope) {
                     ClearsBy::AnyPeer
                 } else {
                     ClearsBy::LocalWork

@@ -26,8 +26,11 @@ pub(super) mod rebootstrap;
 mod relief;
 mod unlisted;
 mod verdicts;
+#[cfg(test)]
+pub(crate) use rebootstrap::LISTING_SCANS;
 pub(crate) use rebootstrap::TableShortOfASeal;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
+pub(super) use rebootstrap::{ListedOnPath, ListingContext};
 pub use unlisted::UnlistedCandidate;
 pub(crate) use unlisted::UnlistedRepair;
 pub(in crate::replica) use unlisted::{InstallGate, UnlistedGate};
@@ -1567,9 +1570,16 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Option<String>, Error> {
         let (rederived, waits) = self.retry_rederive_at(domain, credential_time).await?;
         progress.finalized += usize::from(rederived);
-        if waits.is_some()
-            && let Some(wait) = self.unproven_cuts_wait(domain, credential_time).await?
+        if !self
+            .rederive_marked
+            .load(std::sync::atomic::Ordering::Relaxed)
         {
+            return Ok(waits);
+        }
+        let unproven = self
+            .tables_with_unproven_cuts(domain, credential_time)
+            .await?;
+        if let Some(wait) = unproven.wait {
             self.record_wait(domain, Some(&wait), credential_time);
             return Ok(Some(wait.reason.message()));
         }
@@ -1768,9 +1778,17 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         domain: Scope,
     ) -> Result<Option<FinalizationWait>, Error> {
-        if let Some(wait) = self.unproven_cuts_wait(domain, now()?).await? {
+        let unproven = self.tables_with_unproven_cuts(domain, now()?).await?;
+        if let Some(wait) = unproven.wait {
             self.record_wait(domain, Some(&wait), now()?);
             return Ok(Some(wait));
+        }
+        if !unproven.ready.is_empty() {
+            return Ok(
+                super::replay::Rederived::NotTried(super::replay::NOT_TRIED_YET)
+                    .waits()
+                    .map(FinalizationWait::peer),
+            );
         }
         if let Some(reason) = self.rederive_waits(domain).await? {
             return Ok(Some(FinalizationWait::peer(reason)));

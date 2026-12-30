@@ -220,7 +220,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    async fn followed_scopes_with_unproven_cuts(
+    pub(in crate::replica) async fn followed_scopes_with_unproven_cuts(
         &self,
         domain: Scope,
         time: u64,
@@ -246,20 +246,59 @@ impl<A: RowApplication> Inner<A> {
             .collect())
     }
 
-    pub(in crate::replica) async fn mark_unproven_cuts(
+    pub(in crate::replica) async fn tables_with_unproven_cuts(
         &self,
         domain: Scope,
         time: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<UnprovenTables, Error> {
+        let mut tables = UnprovenTables::default();
         for (id, scope) in self
             .followed_scopes_with_unproven_cuts(domain, time)
             .await?
         {
-            if self.replayed_scope(scope) {
-                self.mark_rederive(Some(id)).await?;
+            match self.unproven_cut_wait(scope, id, time).await? {
+                Some(wait) => {
+                    tables.lack_with(id, self.linked_scopes_of(scope).await?);
+                    tables.wait.get_or_insert(wait);
+                }
+                None => tables.ready.push((id, scope)),
             }
         }
-        Ok(())
+        if tables.lacking.is_empty() || tables.ready.is_empty() {
+            return Ok(tables);
+        }
+        let mut undecided = BTreeMap::new();
+        for (id, _) in &tables.ready {
+            undecided.insert(*id, self.shares_open_transactions_with(*id).await?);
+        }
+        while let Some(at) = tables.ready.iter().position(|(id, _)| {
+            tables.lacking.contains(id)
+                || undecided
+                    .get(id)
+                    .is_some_and(|others| !others.is_disjoint(&tables.lacking))
+        }) {
+            let (id, scope) = tables.ready.remove(at);
+            tables.lack_with(id, self.linked_scopes_of(scope).await?);
+        }
+        Ok(tables)
+    }
+
+    async fn shares_open_transactions_with(&self, id: i64) -> Result<BTreeSet<i64>, Error> {
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT o.scope FROM secure_replayed r JOIN secure_replayed o ON o.txn=r.txn AND o.scope<>r.scope WHERE r.scope=? AND r.sealed=0 AND r.members>1",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Integer(other)] => Ok(*other),
+            _ => Err(Error::Corrupt("open transaction member".into())),
+        })
+        .collect()
     }
 
     pub(in crate::replica) async fn place_proven_cuts(
@@ -267,33 +306,23 @@ impl<A: RowApplication> Inner<A> {
         domain: Scope,
         time: u64,
     ) -> Result<bool, Error> {
-        let mut replay = false;
-        for (id, scope) in self
-            .followed_scopes_with_unproven_cuts(domain, time)
-            .await?
-        {
-            if self.unproven_cut_wait(scope, id, time).await?.is_none() {
-                self.place_cuts(scope, id).await?;
-                replay |= self.replayed_scope(scope);
+        let ready = self.tables_with_unproven_cuts(domain, time).await?.ready;
+        for (id, scope) in &ready {
+            self.place_cuts(*scope, *id).await?;
+            if self.replayed_scope(*scope) {
+                self.mark_rederive(Some(*id)).await?;
             }
         }
-        Ok(replay)
-    }
-
-    pub(in crate::replica) async fn unproven_cuts_wait(
-        &self,
-        domain: Scope,
-        time: u64,
-    ) -> Result<Option<FinalizationWait>, Error> {
-        for (id, scope) in self
-            .followed_scopes_with_unproven_cuts(domain, time)
-            .await?
-        {
-            if let Some(wait) = self.unproven_cut_wait(scope, id, time).await? {
-                return Ok(Some(wait));
-            }
+        if ready.is_empty() {
+            return Ok(false);
         }
-        Ok(None)
+        self.conn
+            .execute(
+                "UPDATE secure_metadata SET revision=revision+1 WHERE id=1",
+                (),
+            )
+            .await?;
+        Ok(true)
     }
 
     pub(in crate::replica) async fn doubt_cuts_after(
@@ -310,9 +339,8 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
-        if self.newest_unproven_seal(id).await?.is_some() {
-            self.mark_rederive(Some(id)).await?;
-        }
+        self.rederive_marked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -606,6 +634,20 @@ impl<A: RowApplication> Inner<A> {
             bound = change.through;
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(in crate::replica) struct UnprovenTables {
+    pub(in crate::replica) ready: Vec<(i64, ResourceScope)>,
+    pub(in crate::replica) lacking: BTreeSet<i64>,
+    pub(in crate::replica) wait: Option<FinalizationWait>,
+}
+
+impl UnprovenTables {
+    fn lack_with(&mut self, id: i64, linked: Vec<i64>) {
+        self.lacking.insert(id);
+        self.lacking.extend(linked);
     }
 }
 

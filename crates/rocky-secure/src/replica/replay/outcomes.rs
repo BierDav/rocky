@@ -369,10 +369,22 @@ impl<A: RowApplication> Inner<A> {
     }
 
     pub(in crate::replica) async fn rederives_later(&self) -> Result<bool, Error> {
-        Ok(self.rederive_marked.load(Ordering::Relaxed)
-            && !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+        if !self.rederive_marked.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if !rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+            .await?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        Ok(match self.workspace.typed.as_ref() {
+            Some(typed) => !self
+                .followed_scopes_with_unproven_cuts(typed.domain, now()?)
                 .await?
-                .is_empty())
+                .is_empty(),
+            None => false,
+        })
     }
     pub(super) async fn outcome_log(
         &self,

@@ -3708,3 +3708,5 @@ async fn until_rows(node: &Node, count: u8) -> Result<(), Failure> {
     }
     Ok(())
 }
+
+mod moved_tip;

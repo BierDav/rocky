@@ -739,7 +739,18 @@ async fn compare_resets_across_schemas() {
         .await;
 }
 
-async fn count_replays_of_linked_seals(later_seals_known: bool, first_page: usize) -> [u64; 4] {
+#[derive(Debug, PartialEq, Eq)]
+struct LinkedPage {
+    replayed_on_receipt: u64,
+    finalized_on_receipt: i64,
+    replayed_at_seals: u64,
+    finalized: i64,
+}
+
+async fn count_replays_of_linked_seals(
+    later_seals_known: bool,
+    first_page: usize,
+) -> [LinkedPage; 2] {
     use std::sync::atomic::Ordering;
     let mut lineage = Lineage::pinned(220);
     lineage.linked = true;
@@ -764,44 +775,49 @@ async fn count_replays_of_linked_seals(later_seals_known: bool, first_page: usiz
     )
     .await;
     assert_eq!(frames.len(), 120);
-    let covered_by_the_first_page = match later_seals_known {
-        true => first_page / 30,
-        false => 2,
+    let state = async || {
+        let replayed = {
+            let inner = reader.inner.lock(crate::replica::Class::Background).await;
+            inner.replayed_transactions.load(Ordering::Relaxed)
+        };
+        let finalized = scalar(&reader, "SELECT count(*) FROM secure_finalized").await;
+        (replayed, finalized)
     };
-    let work = async || {
-        let inner = reader.inner.lock(crate::replica::Class::Background).await;
-        inner.replayed_transactions.load(Ordering::Relaxed)
-    };
-    let mut replays = [0; 4];
     let (first, rest) = frames.split_at(first_page);
-    for (page, seals) in [
-        (first, 0..covered_by_the_first_page),
-        (rest, covered_by_the_first_page..4),
-    ] {
-        if seals.end == 4 {
+    let mut pages = Vec::new();
+    for frames in [first, rest] {
+        if !pages.is_empty() {
             crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
         }
-        for status in reader.receive_all(page.to_vec()).await {
+        let before = state().await;
+        for status in reader.receive_all(frames.to_vec()).await {
             status.unwrap();
         }
-        for seal in seals {
-            let before = work().await;
-            reader.finalize_one_cut_for_test(lineage.domain).await;
-            replays[seal] = work().await - before;
-        }
+        let received = state().await;
+        reader.finalize_path(lineage.domain).await.unwrap();
+        let sealed = state().await;
+        pages.push(LinkedPage {
+            replayed_on_receipt: received.0 - before.0,
+            finalized_on_receipt: received.1,
+            replayed_at_seals: sealed.0 - received.0,
+            finalized: sealed.1,
+        });
     }
     let status = reader.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, last);
-    println!("linked seal replays known={later_seals_known} page={first_page}: {replays:?}");
-    replays
+    println!("linked seal replays known={later_seals_known} page={first_page}: {pages:?}");
+    pages.try_into().unwrap()
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_seals_replay_open_writes_only_while_a_later_known_seal_lacks_writes() {
-    assert_eq!(count_replays_of_linked_seals(true, 75).await, [0, 15, 0, 0]);
-    assert_eq!(
+    let counted = [
+        count_replays_of_linked_seals(true, 75).await,
         count_replays_of_linked_seals(true, 105).await,
-        [0, 45, 15, 0]
+        count_replays_of_linked_seals(false, 105).await,
+    ];
+    assert_eq!(
+        counted.map(|pages| pages.map(|page| page.replayed_at_seals)),
+        [[15, 0], [60, 0], [0, 0]]
     );
-    assert_eq!(count_replays_of_linked_seals(false, 105).await, [0; 4]);
 }

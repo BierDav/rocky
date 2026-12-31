@@ -432,6 +432,7 @@ async fn a_note_waits_for_a_lost_key_of_another_partition(sealed: bool) {
     let mut late = opened(all, case.clone(), WITHOUT_SEATS).await;
     let other = late.c.for_tenant(2);
     let replica = &late.device.replica;
+    install_key_of(&other, &late.device, "seats").await;
     let elsewhere = write(&other, &mut late.source, &[add(&other, "members", "one")]).await;
     late.device.receive(&elsewhere).await;
     let only_elsewhere = replica.seal_frontier(late.c.domain, false).await.unwrap();
@@ -540,11 +541,12 @@ async fn an_outcome_held_back_by_a_waiting_note_is_not_taken_at_every_pass() {
         assert_eq!(replica.takes_owed_outcomes().await, 0);
         assert!(replica.owed_outcomes().await.any());
     }
-    let stated = "SELECT COUNT(*) FROM secure_outcomes";
-    assert_eq!(stored(&late.device, stated).await, 0);
+    let node = late.device.node.public_key().to_hex();
+    let stated = format!("SELECT COUNT(*) FROM secure_outcomes WHERE publisher=x'{node}'");
+    assert_eq!(stored(&late.device, &stated).await, 0);
     install_key_of(&other, &late.device, "members").await;
     replica.finalize_path(late.c.domain).await.unwrap();
-    assert_eq!(stored(&late.device, stated).await, 1);
+    assert_eq!(stored(&late.device, &stated).await, 1);
     assert_eq!(
         outcome(&late.c, &late.device, &late.second).await,
         dropped(false)
@@ -593,6 +595,7 @@ async fn a_note_in_a_table_the_rebuild_leaves_out_waits_beside_one_it_judges() {
     let mut late = opened(all, "left out".into(), WITHOUT_SEATS).await;
     let other = late.c.for_tenant(2);
     let replica = &late.device.replica;
+    install_key_of(&other, &late.device, "seats").await;
     let lost = write(&other, &mut late.source, &[add(&other, "members", "one")]).await;
     late.device.receive(&lost).await;
     let covers_the_lost = replica.seal_frontier(late.c.domain, false).await.unwrap();
@@ -600,6 +603,7 @@ async fn a_note_in_a_table_the_rebuild_leaves_out_waits_beside_one_it_judges() {
     replica
         .drop_local_history_for_test(other.scope("members"))
         .await;
+    replica.forget_key(other.scope("seats")).await;
     let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
     late.second = write(&late.c, &mut late.apart, &[add(&late.c, "members", "two")]).await;
     let elsewhere = write(&other, &mut late.apart, &[add(&other, "members", "two")]).await;

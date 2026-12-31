@@ -47,6 +47,7 @@ async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Resu
             owner.seal_followed(owner.domain().scope).await?;
             compact_and_prune(&owner, scope).await?;
             targets(&device, std::slice::from_ref(&owner)).await?;
+            live_links::relink(&device, &hub, "device", true).await?;
             let peer = owner.replica.node_key();
             let written = hub.written();
             let mut imports = device.replica.observe_imports().await;
@@ -57,7 +58,7 @@ async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Resu
             for broken in 1..=BREAKS {
                 imports.borrow_and_update();
                 until(|| *written.borrow() >= before + BEFORE_EACH_BREAK).await;
-                hub.sever_links("device");
+                hub.set_down("device", "owner", true);
                 let service = device.current().ok_or("service")?;
                 until(|| !service.live.registered(peer)).await;
                 settled(&device).await;
@@ -84,6 +85,7 @@ async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Resu
                     "import progress keeps the retry after break {broken} short: {wait:?}"
                 );
                 before = *written.borrow();
+                hub.set_down("device", "owner", false);
                 tokio::time::advance(wait).await;
             }
             let every_row = vec![vec![SqlValue::Integer(ROWS.into())]];

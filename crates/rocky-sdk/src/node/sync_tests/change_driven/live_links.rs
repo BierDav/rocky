@@ -638,7 +638,7 @@ impl Transport for DialOnly {
     }
 }
 
-async fn relink(
+pub(super) async fn relink(
     node: &Arc<Node>,
     hub: &Arc<Hub>,
     name: &str,

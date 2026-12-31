@@ -118,7 +118,11 @@ async fn stage_with_peer(l: Lineage, n: usize, labels: usize, peer: Option<&Priv
     if labels == 0 {
         scopes.insert(l.scope("tags"));
     }
-    scopes.extend(hold_tags(&l, &replica, labels).await);
+    if l.partitioned {
+        scopes.extend(hold_tags(&l, &replica, labels).await);
+    } else if labels > 0 {
+        scopes.insert(l.scope("tags"));
+    }
     let sql = replica
         .session(scopes)
         .await
@@ -736,4 +740,51 @@ async fn a_publication_staged_without_a_key_is_checked_once_the_key_is_there() {
             vec![vec![SqlValue::Integer(0)]]
         );
     }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_finished_publication_states_the_drop_its_transaction_already_has() {
+    use rocky_core::replay::{DropReason, OutcomeRecord};
+    let s = stage_with_peer(Lineage::new(), 1, 1, None).await;
+    let step = async || {
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    };
+    assert!(step().await);
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    let transaction = s.replica.transaction_of(bundle);
+    {
+        let inner = s
+            .replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        let dropped = inner
+            .conn
+            .execute(
+                "UPDATE secure_replayed SET dropped='constraint' WHERE txn=?",
+                [transaction.to_vec()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dropped, 2);
+    }
+    assert!(!step().await);
+    let inner = s
+        .replica
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    let stated: Vec<_> = crate::storage::rows(&inner.conn, "SELECT record FROM secure_outcomes")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(record)] => crate::decode::<OutcomeRecord>(record).unwrap().dropped,
+            other => panic!("an outcome record: {other:?}"),
+        })
+        .collect();
+    assert_eq!(stated, [Some(DropReason::Constraint)]);
 }

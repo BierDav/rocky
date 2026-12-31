@@ -1,5 +1,5 @@
 use super::*;
-use rocky_core::replay::IntentStatement;
+use rocky_core::replay::{IntentStatement, TransactionOutcome};
 
 const PUBLICATION_INTENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_publication_intents(publication BLOB NOT NULL,position INTEGER NOT NULL,members BLOB NOT NULL,PRIMARY KEY(publication,position)) WITHOUT ROWID";
 const PUBLICATION_CURSORS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_publication_cursors(publication BLOB PRIMARY KEY,next INTEGER NOT NULL,total INTEGER NOT NULL) WITHOUT ROWID";
@@ -312,13 +312,14 @@ impl<A: RowApplication> Inner<A> {
                     .enumerate()
                     .map(|(index, frame)| (frame, index as u16))
                     .collect();
-                self.publish_outcome(
-                    super::bundle::transaction_id(self.config.node.public_key(), &handle),
-                    &held,
-                    None,
-                    time,
-                )
-                .await?;
+                let transaction =
+                    super::bundle::transaction_id(self.config.node.public_key(), &handle);
+                let dropped = match self.outcome_of(transaction).await? {
+                    Some((TransactionOutcome::Dropped { reason, .. }, _)) => Some(reason),
+                    _ => None,
+                };
+                self.publish_outcome(transaction, &held, dropped, time)
+                    .await?;
             }
         }
         for table in [

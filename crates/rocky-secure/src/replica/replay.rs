@@ -635,7 +635,7 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    async fn outcome_of(
+    pub(super) async fn outcome_of(
         &self,
         transaction: Commitment,
     ) -> Result<Option<(TransactionOutcome, Option<String>)>, Error> {

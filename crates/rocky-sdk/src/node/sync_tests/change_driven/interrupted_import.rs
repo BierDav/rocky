@@ -23,35 +23,72 @@ async fn add_long(node: &Node, handle: u8) -> Result<(), Failure> {
     Ok(())
 }
 
+struct Importing {
+    _root: tempfile::TempDir,
+    hub: Arc<Hub>,
+    owner: Arc<Node>,
+    device: Arc<Node>,
+    scope: ResourceScope,
+}
+impl Importing {
+    async fn ready(seed: u64) -> Result<Self, Failure> {
+        let root = small_directory()?;
+        let hub = Arc::new(Hub::seeded(seed));
+        let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
+        let scope = owner.app_scopes()[0];
+        owner.follow_main().await?;
+        let device = enrolled(
+            &root.path().join("device"),
+            &hub,
+            "device",
+            Some((&owner, crate::Access::Full)),
+        )
+        .await?;
+        for handle in 0..ROWS {
+            add_long(&owner, handle).await?;
+        }
+        owner.seal_followed(owner.domain().scope).await?;
+        compact_and_prune(&owner, scope).await?;
+        joined(&device, &owner).await?;
+        assert_eq!(
+            device.replica.followed_tip().await,
+            owner.replica.followed_tip().await,
+            "a tip learned during the import would clear every wait once"
+        );
+        targets(&device, std::slice::from_ref(&owner)).await?;
+        Ok(Self {
+            _root: root,
+            hub,
+            owner,
+            device,
+            scope,
+        })
+    }
+}
+
+fn wait_for(device: &Node, peer: PublicKey) -> Option<Duration> {
+    device
+        .retries
+        .lock()
+        .unwrap()
+        .get(&peer)?
+        .retry
+        .deadline()
+        .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(frozen(async {
             let _random = rocky_platform::entropy::simulation::seed(43);
-            let root = small_directory()?;
-            let hub = Arc::new(Hub::seeded(43));
-            let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
-            let scope = owner.app_scopes()[0];
-            owner.follow_main().await?;
-            let device = enrolled(
-                &root.path().join("device"),
-                &hub,
-                "device",
-                Some((&owner, crate::Access::Full)),
-            )
-            .await?;
-            for handle in 0..ROWS {
-                add_long(&owner, handle).await?;
-            }
-            owner.seal_followed(owner.domain().scope).await?;
-            compact_and_prune(&owner, scope).await?;
-            joined(&device, &owner).await?;
-            assert_eq!(
-                device.replica.followed_tip().await,
-                owner.replica.followed_tip().await,
-                "a tip learned during the import would clear every wait once"
-            );
-            targets(&device, std::slice::from_ref(&owner)).await?;
+            let Importing {
+                _root,
+                hub,
+                owner,
+                device,
+                scope,
+            } = Importing::ready(43).await?;
             live_links::relink(&device, &hub, "device", true).await?;
             let peer = owner.replica.node_key();
             let written = hub.written();
@@ -103,4 +140,142 @@ async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Resu
             Ok(())
         }))
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_breaks_in_one_requested_pass_keep_the_retry_short() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let _random = rocky_platform::entropy::simulation::seed(44);
+            let Importing {
+                _root,
+                hub,
+                owner,
+                device,
+                ..
+            } = Importing::ready(44).await?;
+            live_links::relink(&device, &hub, "device", true).await?;
+            start(&owner, true).await?;
+            hub.set_down("device", "owner", true);
+            start(&device, true).await?;
+            settled(&device).await;
+            hub.set_down("device", "owner", false);
+            let written = hub.written();
+            let imports = device.replica.observe_imports().await;
+            let transport = transport(&device).await?;
+            let breaks = async {
+                for broken in 1..=2 {
+                    let before = *written.borrow();
+                    until(|| *written.borrow() >= before + BEFORE_EACH_BREAK).await;
+                    if broken == 2 {
+                        hub.set_down("device", "owner", true);
+                    } else {
+                        hub.sever_links("device");
+                    }
+                }
+            };
+            let (_, ()) = tokio::join!(device.sync(&*transport), breaks);
+            settled(&device).await;
+            assert!(imports.has_changed()?);
+            let wait = wait_for(&device, owner.replica.node_key())
+                .ok_or("no retry after an interrupted import")?;
+            assert!(
+                wait <= Duration::from_secs(1),
+                "two breaks in one requested pass keep the retry short: {wait:?}"
+            );
+            for node in [&owner, &device] {
+                node.detach().await;
+            }
+            Ok(())
+        }))
+        .await
+}
+
+async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let _random = rocky_platform::entropy::simulation::seed(45);
+            let Importing {
+                _root: root,
+                hub,
+                owner,
+                device,
+                scope,
+            } = Importing::ready(45).await?;
+            let other = enrolled(
+                &root.path().join("other"),
+                &hub,
+                "other",
+                Some((&owner, crate::Access::Full)),
+            )
+            .await?;
+            joined(&other, &owner).await?;
+            targets(&device, std::slice::from_ref(&other)).await?;
+            targets(&other, std::slice::from_ref(&device)).await?;
+            let (peer, recipient) = (other.replica.node_key(), device.replica.node_key());
+            let _no_pass_of_its_own = other.syncing.lock().await;
+            hub.set_down("device", "other", true);
+            hub.set_down("device", "owner", true);
+            start(&owner, true).await?;
+            other.start_in(crate::SyncMode::Live);
+            start(&device, true).await?;
+            settled(&device).await;
+            {
+                let mut retries = device.retries.lock().unwrap();
+                let state = retries.get_mut(&peer).ok_or("retry state")?;
+                for _ in 0..3 {
+                    state.retry.failed();
+                }
+            }
+            hub.set_down("device", "owner", false);
+            let imports = device.replica.observe_imports().await;
+            let transport = transport(&device).await?;
+            let service = device.current().ok_or("service")?;
+            let newer_links = async {
+                until(|| imports.has_changed().unwrap_or(true)).await;
+                hub.set_down("device", "other", false);
+                for _ in 0..breaks {
+                    reconnect::dial_again(&other, recipient).await?;
+                    until(|| service.live.registered(peer)).await;
+                    hub.sever_links("other");
+                    until(|| {
+                        !service.live.registered(peer)
+                            && other
+                                .current()
+                                .is_some_and(|other| !other.live.registered(recipient))
+                    })
+                    .await;
+                }
+                hub.set_down("device", "other", true);
+                assert!(
+                    device.replica.rebootstrap_progress(scope).await?.is_some(),
+                    "the newer links broke before the import from the owner ended"
+                );
+                Ok::<_, Failure>(wait_for(&device, peer))
+            };
+            let (_, waiting) = tokio::join!(device.sync(&*transport), newer_links);
+            let waiting = waiting?;
+            settled(&device).await;
+            assert!(waiting > Some(Duration::from_secs(2)), "{waiting:?}");
+            assert_eq!(
+                wait_for(&device, peer),
+                waiting,
+                "an import from the owner shortens the wait for a peer that sent nothing"
+            );
+            for node in [&owner, &device, &other] {
+                node.detach().await;
+            }
+            Ok(())
+        }))
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_from_another_peer_leaves_the_wait_after_one_break() -> Result<(), Failure> {
+    an_import_from_another_peer_leaves_the_wait_after(1).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_from_another_peer_leaves_the_wait_after_three_breaks() -> Result<(), Failure> {
+    an_import_from_another_peer_leaves_the_wait_after(3).await
 }

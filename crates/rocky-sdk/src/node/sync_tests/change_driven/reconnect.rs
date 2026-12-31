@@ -264,7 +264,7 @@ enum Between {
     Broken,
 }
 
-async fn dial_again(caller: &Arc<Node>, peer: PublicKey) -> Result<(), Failure> {
+pub(super) async fn dial_again(caller: &Arc<Node>, peer: PublicKey) -> Result<(), Failure> {
     let service = caller.current().ok_or("service")?;
     let contact = caller.settings.lock().await.peers[&peer].clone();
     let mut attempt = caller.observations.begin(

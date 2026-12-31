@@ -420,6 +420,10 @@ async fn a_note_of_another_partition_waits_along_and_blocks_nothing() {
         dropped(false)
     );
     assert_eq!(noted(&late.device).await, 0);
+    let members = other.scope("members");
+    replica.mark_rederive_for_test(members).await.unwrap();
+    late.settle().await;
+    assert_eq!(elsewhere().await, only_the_first(false));
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -456,18 +460,13 @@ async fn a_note_asked_before_every_frame_was_examined_is_asked_again() {
     let c = only_linked_by_a_rule(None);
     let mut late = opened(c, "unexamined".into(), WITHOUT_SEATS).await;
     let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
-    let _withheld = write(
-        &late.c,
-        &mut late.source,
-        &[add(&late.c, "members", "three")],
-    )
-    .await;
-    let waits = write(
-        &late.c,
-        &mut late.source,
-        &[add(&late.c, "members", "four")],
-    )
-    .await;
+    let renamed = |from: &str, to: &str| {
+        [format!(
+            "UPDATE members SET name='{to}' WHERE name='{from}'"
+        )]
+    };
+    let _withheld = write(&late.c, &mut late.source, &renamed("one", "once")).await;
+    let waits = write(&late.c, &mut late.source, &renamed("once", "one")).await;
     late.second = write(&late.c, &mut late.apart, &[add(&late.c, "members", "two")]).await;
     for frames in [&first, &late.second, &waits] {
         late.device.receive(frames).await;

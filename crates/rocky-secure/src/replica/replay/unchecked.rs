@@ -41,7 +41,7 @@ pub(in crate::replica) struct UncheckedRules {
     rechecked_with: std::sync::Mutex<Option<Rechecked>>,
     #[cfg(test)]
     pub(crate) never_rechecked: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) rechecks: AtomicU64,
 }
 
@@ -166,7 +166,7 @@ impl<A: RowApplication> Inner<A> {
         if self.nothing_changed_since_the_recheck(&held, domain)? {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.unchecked_rules
             .rechecks
             .fetch_add(1, Ordering::Relaxed);
@@ -373,7 +373,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         assert!(changed > 0);
         *inner.unchecked_rules.scopes() = None;
     }
-    pub(crate) async fn rechecks_of_skipped_rules(&self) -> u64 {
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub async fn rechecks_of_skipped_rules(&self) -> u64 {
         let inner = self.inner.lock(Class::Background).await;
         inner.unchecked_rules.rechecks.load(Ordering::Relaxed)
     }

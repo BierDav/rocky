@@ -378,7 +378,7 @@ impl<A: RowApplication> Inner<A> {
             if let Check::Assertion {
                 tables, partition, ..
             } = check
-                && !self.holds_rows_of(tables, partition).await?
+                && !self.holds_rows_of(tables, partition, settled).await?
             {
                 continue;
             }
@@ -420,10 +420,12 @@ impl<A: RowApplication> Inner<A> {
         &self,
         tables: &[String],
         partition: &[SqlValue],
+        settled: &mut SettledScopes,
     ) -> Result<bool, Error> {
         let corrupt = || Error::Corrupt("assertion table".into());
         let typed = self.workspace.typed.as_ref().ok_or_else(corrupt)?;
         let schema = typed.rows.schema();
+        let mut waits_for_rows = false;
         for name in tables {
             let projected = typed.by_name(name).ok_or_else(corrupt)?;
             let logical = schema.table(name).ok_or_else(corrupt)?;
@@ -443,10 +445,14 @@ impl<A: RowApplication> Inner<A> {
             };
             match scope {
                 Some(scope) if self.holds_rows(scope).await? => {}
+                Some(scope) if self.settles_later(scope).await? => waits_for_rows = true,
                 _ => return Ok(false),
             }
         }
-        Ok(true)
+        if waits_for_rows {
+            settled.leave_a_check_open();
+        }
+        Ok(!waits_for_rows)
     }
 
     async fn before_the_transaction<T>(

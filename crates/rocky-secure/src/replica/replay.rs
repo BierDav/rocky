@@ -2135,7 +2135,7 @@ impl<A: RowApplication> Inner<A> {
                 reason: DropReason::Constraint,
                 violated: Some(violated),
             });
-        if dropped.is_none() && settled.leaves_a_link_open() {
+        if dropped.is_none() && settled.leaves_a_check_open() {
             for (frame, ..) in intents {
                 let id = self.scope_id(frame.scope()?).await?;
                 self.mark_rederive(Some(id)).await?;

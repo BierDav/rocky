@@ -4,7 +4,7 @@ use super::*;
 pub(in crate::replica) struct SettledScopes {
     known: BTreeMap<ResourceScope, bool>,
     a_seal_covers_every_table: bool,
-    leaves_a_link_open: bool,
+    leaves_a_check_open: bool,
 }
 
 impl SettledScopes {
@@ -14,8 +14,11 @@ impl SettledScopes {
             ..Self::default()
         }
     }
-    pub(in crate::replica) fn leaves_a_link_open(&self) -> bool {
-        self.leaves_a_link_open
+    pub(in crate::replica) fn leaves_a_check_open(&self) -> bool {
+        self.leaves_a_check_open
+    }
+    pub(super) fn leave_a_check_open(&mut self) {
+        self.leaves_a_check_open = true;
     }
 }
 
@@ -98,7 +101,7 @@ impl<A: RowApplication> Inner<A> {
         let held_and_settled = self
             .reference_is_settled(scope, settled.a_seal_covers_every_table)
             .await?;
-        settled.leaves_a_link_open |= !held_and_settled && self.settles_later(scope).await?;
+        settled.leaves_a_check_open |= !held_and_settled && self.settles_later(scope).await?;
         settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
     }
@@ -113,7 +116,7 @@ impl<A: RowApplication> Inner<A> {
             && (covered || Box::pin(self.readable_blockers(scope)).await?.is_empty()))
     }
 
-    async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {
+    pub(super) async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {
         let readable = self.proven_readable_scopes();
         Ok(readable.is_none_or(|readable| readable.contains(&scope)) && self.holds(scope).await?)
     }

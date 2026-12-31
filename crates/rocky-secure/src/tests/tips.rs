@@ -2263,8 +2263,7 @@ async fn open_history_rechecks_changes_and_never_uses_a_partial_scan() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn history_cost_observation_and_cut_share_walks_for_returning_and_covered_writes() {
-    let mut measurements = Vec::new();
+async fn history_cost_observation_and_cut_walk_no_path_for_returning_and_covered_writes() {
     for rotated in [false, true] {
         for depth in [8, 16] {
             let f = Fixture::new();
@@ -2316,10 +2315,7 @@ async fn history_cost_observation_and_cut_share_walks_for_returning_and_covered_
             );
             assert_eq!(cut.advances.is_empty(), rotated);
             assert_eq!(after.cut_headers, usize::from(depth));
-            measurements.push((depth, hops));
+            assert_eq!(hops, 0);
         }
-    }
-    for (depth, hops) in measurements {
-        assert_eq!(hops, 2 * usize::from(depth));
     }
 }

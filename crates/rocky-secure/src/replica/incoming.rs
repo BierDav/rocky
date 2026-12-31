@@ -115,6 +115,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.rows_written.load(Ordering::Relaxed),
                 inner.applied_frames,
             );
+            if first {
+                inner.recheck_rules_with_every_key().await?;
+            }
             if first
                 && (!incremental
                     || !inner.waits.is_empty()

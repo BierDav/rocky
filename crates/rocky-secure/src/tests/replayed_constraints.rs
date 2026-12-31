@@ -405,7 +405,11 @@ impl Constrained {
         ])
     }
     async fn open(&self, path: &Path) -> Device {
-        let node = PrivateKey::new();
+        self.open_holding(path, &PrivateKey::new(), &self.names())
+            .await
+    }
+    async fn open_holding(&self, path: &Path, node: &PrivateKey, keyed: &[&str]) -> Device {
+        let node = node.clone();
         let replica = EncryptedReplica::open(
             path,
             self.app(),
@@ -418,8 +422,8 @@ impl Constrained {
                 keys: if self.tenant.is_some() {
                     Vec::new()
                 } else {
-                    self.names()
-                        .into_iter()
+                    keyed
+                        .iter()
                         .map(|name| {
                             KeyMaterial::new(self.scope(name), 1, self.key(self.scope(name)))
                         })
@@ -451,10 +455,12 @@ impl Constrained {
                     )
                     .await
                     .unwrap();
-                replica
-                    .install_key(KeyMaterial::new(scope, 1, self.key(scope)))
-                    .await
-                    .unwrap();
+                if keyed.contains(&name) {
+                    replica
+                        .install_key(KeyMaterial::new(scope, 1, self.key(scope)))
+                        .await
+                        .unwrap();
+                }
             }
         }
         Device {

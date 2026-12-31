@@ -950,6 +950,7 @@ impl<A: RowApplication> Inner<A> {
         domain: rocky_core::Scope,
         time: u64,
     ) -> Result<(bool, Option<String>), Error> {
+        self.recheck_rules_with_every_key().await?;
         if !self
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)

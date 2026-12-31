@@ -16,12 +16,12 @@ pub(super) async fn staged(n: usize) -> Staged {
 }
 
 pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
-    stage_with_peer(n, labels, None).await
-}
-
-async fn stage_with_peer(n: usize, labels: usize, peer: Option<&PrivateKey>) -> Staged {
     let mut l = Lineage::new();
     l.partitioned = labels > 0;
+    stage_with_peer(l, n, labels, None).await
+}
+
+async fn stage_with_peer(l: Lineage, n: usize, labels: usize, peer: Option<&PrivateKey>) -> Staged {
     let dir = Scratch::new().await;
     let key = PrivateKey::new();
     let replica = l
@@ -111,6 +111,9 @@ async fn stage_with_peer(n: usize, labels: usize, peer: Option<&PrivateKey>) -> 
         })
         .await
         .unwrap();
+    if l.counted_by_tags {
+        replica.forget_key(l.scope("tags")).await;
+    }
     let mut scopes: std::collections::BTreeSet<_> = [l.scope("items")].into();
     if labels == 0 {
         scopes.insert(l.scope("tags"));
@@ -338,7 +341,9 @@ async fn link_withholds(
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_staged_publication_is_neither_offered_nor_served_before_its_record() {
     let member_key = PrivateKey::new();
-    let s = stage_with_peer(3, LABELS, Some(&member_key)).await;
+    let mut l = Lineage::new();
+    l.partitioned = true;
+    let s = stage_with_peer(l, 3, LABELS, Some(&member_key)).await;
     let member =
         s.l.open(&s.dir.path().join("member.db"), &member_key, 2, None)
             .await
@@ -693,4 +698,42 @@ async fn each_authoring_transaction_writes_at_most_one_chunk() {
         frames.len()
     );
     assert_eq!(s.replica.publications().await.unwrap()[0].bundles, 17);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_publication_staged_without_a_key_is_checked_once_the_key_is_there() {
+    use rocky_core::replay::{DropReason, TransactionOutcome};
+    for key_before_authoring in [true, false] {
+        let mut l = Lineage::new();
+        l.counted_by_tags = true;
+        let s = stage_with_peer(l, 2, 0, None).await;
+        let tags = KeyMaterial::new(s.l.scope("tags"), 1, [41; 32]);
+        if key_before_authoring {
+            s.replica.install_key_epoch(tags.clone()).await.unwrap();
+        }
+        s.replica
+            .author_staged_publication(s.publication)
+            .await
+            .unwrap();
+        if !key_before_authoring {
+            s.replica.install_key_epoch(tags).await.unwrap();
+        }
+        s.replica.settle().await.unwrap();
+        let bundle = crate::replica::publication::handle(&s.publication, 0);
+        assert_eq!(
+            s.replica
+                .transaction_outcome(s.replica.transaction_of(bundle))
+                .await
+                .unwrap(),
+            Some(TransactionOutcome::Dropped {
+                reason: DropReason::Constraint,
+                sealed: false,
+            }),
+            "key before authoring: {key_before_authoring}"
+        );
+        assert_eq!(
+            select(&s.replica, "SELECT count(*) FROM items").await,
+            vec![vec![SqlValue::Integer(0)]]
+        );
+    }
 }

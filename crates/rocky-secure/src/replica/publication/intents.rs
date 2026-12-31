@@ -22,6 +22,8 @@ const _: () = assert!(
     "a publication chunk must dirty under half the Android writer cache"
 );
 
+const A_RULE_IS_UNCHECKED: i64 = -1;
+
 type Member = (
     ResourceScope,
     Vec<IntentStatement>,
@@ -58,6 +60,7 @@ impl<A: RowApplication> Inner<A> {
         publication: Commitment,
         intents: super::bundle::Intents,
         births: &BTreeMap<ResourceScope, Vec<checkpoint::IdentityMark>>,
+        rule_unchecked: bool,
     ) -> Result<bool, Error> {
         if self.migration_stage(publication).await?.is_none() {
             return Err(denied("replayed writes commit only as a plain transaction"));
@@ -81,6 +84,17 @@ impl<A: RowApplication> Inner<A> {
                 .push((scope, statements, undo, born));
         }
         let total = partitions.len();
+        if rule_unchecked {
+            self.conn
+                .execute(
+                    "INSERT INTO secure_publication_intents VALUES(?,?,x'')",
+                    bindings(vec![
+                        SqlValue::Blob(publication.to_vec()),
+                        SqlValue::Integer(A_RULE_IS_UNCHECKED),
+                    ]),
+                )
+                .await?;
+        }
         for (position, members) in partitions.into_values().enumerate() {
             if members.len() > MAX_BUNDLE_FRAMES {
                 return Err(Error::Quota {
@@ -179,6 +193,19 @@ impl<A: RowApplication> Inner<A> {
         if self.stage_has_another_writer().await? {
             return Err(self.missing_line_node().await);
         }
+        let rule_unchecked = !collect_rows(
+            self.conn
+                .query(
+                    "SELECT 1 FROM secure_publication_intents WHERE publication=? AND position=?",
+                    bindings(vec![
+                        SqlValue::Blob(publication.to_vec()),
+                        SqlValue::Integer(A_RULE_IS_UNCHECKED),
+                    ]),
+                )
+                .await?,
+        )
+        .await?
+        .is_empty();
         for position in start..end {
             let records = collect_rows(
                 self.conn
@@ -228,7 +255,9 @@ impl<A: RowApplication> Inner<A> {
                         })
                         .collect::<Result<_, Error>>()?;
                     self.publishing = true;
-                    let authored = self.author_sql_bundle((handle, input), intents, time).await;
+                    let authored = self
+                        .author_sql_bundle((handle, input), (intents, rule_unchecked), time)
+                        .await;
                     self.publishing = false;
                     let frames = authored?;
                     for frame in &frames {

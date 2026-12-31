@@ -268,7 +268,7 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' ORDER BY r.txn,r.member",
+                    "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' AND (r.dropped IS NOT NULL OR r.violated IS NULL) ORDER BY r.txn,r.member",
                     [node.as_bytes().to_vec()],
                 )
                 .await?,
@@ -386,6 +386,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let time = crate::now().unwrap();
         inner.take_owed_outcomes(time).await.unwrap().len()
+    }
+    #[cfg(test)]
+    pub(crate) async fn state_owed_outcomes_for_test(&self, time: u64) {
+        self.state_owed_outcomes(time).await.unwrap();
     }
     pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
         let (owed, unfinished) = {

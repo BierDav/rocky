@@ -4,7 +4,8 @@ use super::*;
 pub(in crate::replica) struct SettledScopes {
     known: BTreeMap<ResourceScope, bool>,
     a_seal_covers_every_table: bool,
-    leaves_a_check_open: bool,
+    leaves_a_link_open: bool,
+    leaves_a_rule_unchecked: bool,
 }
 
 impl SettledScopes {
@@ -14,11 +15,14 @@ impl SettledScopes {
             ..Self::default()
         }
     }
-    pub(in crate::replica) fn leaves_a_check_open(&self) -> bool {
-        self.leaves_a_check_open
+    pub(in crate::replica) fn leaves_a_link_open(&self) -> bool {
+        self.leaves_a_link_open
     }
-    pub(super) fn leave_a_check_open(&mut self) {
-        self.leaves_a_check_open = true;
+    pub(in crate::replica) fn leaves_a_rule_unchecked(&self) -> bool {
+        self.leaves_a_rule_unchecked
+    }
+    pub(super) fn leave_a_rule_unchecked(&mut self) {
+        self.leaves_a_rule_unchecked = true;
     }
 }
 
@@ -101,7 +105,7 @@ impl<A: RowApplication> Inner<A> {
         let held_and_settled = self
             .reference_is_settled(scope, settled.a_seal_covers_every_table)
             .await?;
-        settled.leaves_a_check_open |= !held_and_settled && self.settles_later(scope).await?;
+        settled.leaves_a_link_open |= !held_and_settled && self.settles_later(scope).await?;
         settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
     }

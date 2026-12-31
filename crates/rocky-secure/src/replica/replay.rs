@@ -18,6 +18,7 @@ pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, NotRebuilt, Rederived, p
 mod references;
 mod restrictions;
 mod sealed;
+mod unchecked;
 pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of, remove_row};
 use bystanders::{Bystanders, plan_table};
 pub(super) use constraints::{
@@ -27,6 +28,7 @@ pub(super) use constraints::{
 pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
+pub(super) use unchecked::UncheckedRules;
 
 const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,CHECK(sealed=0 OR deciding_seal IS NOT NULL),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
@@ -68,6 +70,7 @@ pub(super) struct Replayed {
     undo: Vec<Undo>,
     births: Vec<checkpoint::IdentityMark>,
     written: Vec<Written>,
+    rule_unchecked: bool,
 }
 
 #[derive(Clone)]
@@ -1758,7 +1761,7 @@ impl<A: RowApplication> Inner<A> {
         let path = self.followed_path(domain)?;
         let installed = path.continuations.get(&self.workspace.tip);
         let mut open = self.conn.query(
-            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x'') FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x''),r.dropped IS NULL AND r.violated IS NOT NULL FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
             (),
         ).await?;
         while let Some(row) = open.next().await? {
@@ -1767,7 +1770,11 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(false);
             };
             let position = row.get::<i64>(8)?;
-            if position == 0 || row.get::<i64>(0)? != era - 1 || row.get::<i64>(5)? != 0 {
+            if position == 0
+                || row.get::<i64>(0)? != era - 1
+                || row.get::<i64>(5)? != 0
+                || row.get::<i64>(10)? != 0
+            {
                 return Ok(false);
             }
             let covered = position <= *bound;
@@ -2087,7 +2094,7 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute(
                 format!(
-                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4 WHERE {SEALING}"
+                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4,violated=CASE WHEN dropped IS NOT NULL THEN violated END WHERE {SEALING}"
                 ),
                 bindings(vec![
                     SqlValue::Integer(scope),
@@ -2135,7 +2142,10 @@ impl<A: RowApplication> Inner<A> {
                 reason: DropReason::Constraint,
                 violated: Some(violated),
             });
-        if dropped.is_none() && settled.leaves_a_check_open() {
+        for replayed in &mut replayed {
+            replayed.rule_unchecked = settled.leaves_a_rule_unchecked();
+        }
+        if dropped.is_none() && settled.leaves_a_link_open() {
             for (frame, ..) in intents {
                 let id = self.scope_id(frame.scope()?).await?;
                 self.mark_rederive(Some(id)).await?;
@@ -2345,6 +2355,12 @@ impl<A: RowApplication> Inner<A> {
                     deciding_seal,
                 )
                 .await?;
+                if replayed
+                    .get(index)
+                    .is_some_and(|replayed| replayed.rule_unchecked)
+                {
+                    self.note_unchecked_rule(frame).await?;
+                }
                 let scope = frame.scope()?;
                 self.record_births(frame, births).await?;
                 for birth in births {
@@ -3153,6 +3169,7 @@ impl<A: RowApplication> Inner<A> {
             undo,
             births,
             written,
+            rule_unchecked: false,
         }))
     }
 

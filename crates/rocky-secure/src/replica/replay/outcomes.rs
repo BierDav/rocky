@@ -284,7 +284,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(node) = self.signing_node() else {
             return Ok(WAITS);
         };
-        if self.rederives_later().await? {
+        if self.rederives_later().await? || self.has_an_unchecked_rule(transaction).await? {
             return Ok(WAITS);
         }
         let grants = self.local_grants(time)?;

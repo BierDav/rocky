@@ -1339,8 +1339,9 @@ impl<A: RowApplication> SecureSql<A> {
         }
         intents.retain(|scope, _| undo.contains_key(scope));
         let undone: Vec<&[super::replay::Undo]> = undo.values().map(Vec::as_slice).collect();
+        let mut settled = super::replay::SettledScopes::default();
         if let Some(violated) = inner
-            .replayed_violation(&written, &undone, false, &mut Default::default())
+            .replayed_violation(&written, &undone, false, &mut settled)
             .await?
         {
             return Err(Error::Sql(SqlError::Statement {
@@ -1348,6 +1349,7 @@ impl<A: RowApplication> SecureSql<A> {
                 message: violated,
             }));
         }
+        let rule_unchecked = settled.leaves_a_rule_unchecked();
         let handle = match target {
             Target::Publication(publication) if intents.is_empty() => {
                 let (frames, replayed) = inner.stage_publication(publication).await?;
@@ -1367,7 +1369,12 @@ impl<A: RowApplication> SecureSql<A> {
                     frames: Vec::new(),
                 };
                 let staged = inner
-                    .stage_intents(publication, with_undo(intents, undo), &births)
+                    .stage_intents(
+                        publication,
+                        with_undo(intents, undo),
+                        &births,
+                        rule_unchecked,
+                    )
                     .await?;
                 return Ok(if staged {
                     Sealed::Commit(committed)
@@ -1403,7 +1410,7 @@ impl<A: RowApplication> SecureSql<A> {
             None => {}
         }
         let frames = inner
-            .author_sql_bundle((handle, input), intents, now()?)
+            .author_sql_bundle((handle, input), (intents, rule_unchecked), now()?)
             .await?;
         for frame in &frames {
             if let Some(births) = births.get(&frame.scope()?) {

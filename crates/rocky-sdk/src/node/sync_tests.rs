@@ -1,6 +1,7 @@
 use rocky_credentials::testing::MemoryKeys;
 mod bootstrap_intent;
 mod history_cost;
+mod late_linked_table;
 mod line_nodes;
 mod linking;
 mod listing;

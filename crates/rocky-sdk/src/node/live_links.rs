@@ -92,6 +92,9 @@ struct Entry {
     cursors: BTreeMap<ResourceScope, rocky_secure::ScopeFrontier>,
 }
 impl Entry {
+    fn lacks_tables(&self) -> bool {
+        self.persistent && self.cursors.is_empty()
+    }
     fn usable(&self) -> bool {
         self.close.borrow().is_none()
             && !*self.released.borrow()
@@ -425,6 +428,13 @@ impl Registry {
             entry.control_generation = Some(generation);
         }
     }
+    pub(super) fn lacks_tables(&self, peer: PublicKey, link: &link::channels::Handle) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .is_some_and(|entry| entry.handle.same_link(link) && entry.lacks_tables())
+    }
     pub(super) fn readmit_without_tables(
         &self,
         peer: PublicKey,
@@ -433,8 +443,7 @@ impl Registry {
     ) {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get(&peer).filter(|entry| entry.id == id)
-            && entry.persistent
-            && entry.cursors.is_empty()
+            && entry.lacks_tables()
             && !exchanged.is_empty()
         {
             entry.close.send_replace(Some(CloseReason::Detached));

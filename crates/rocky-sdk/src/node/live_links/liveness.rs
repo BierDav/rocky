@@ -82,6 +82,7 @@ impl Node {
                     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Failure>>>>,
                 >::new();
                 let mut seen = VecDeque::new();
+                let link = &channels;
                 loop {
                     let frame = {
                         let receive = io.receive();
@@ -137,6 +138,8 @@ impl Node {
                                     drop(receiving);
                                     return Ok(());
                                 }
+                                let apart = service.live.lacks_tables(peer, link)
+                                    && !session.follows_same_tip(&self.replica).await;
                                 let result = session
                                     .serve_all(
                                         &self.replica,
@@ -151,6 +154,9 @@ impl Node {
                                 let absorbed = self.absorb_revocations(result.as_ref().err()).await;
                                 result?;
                                 absorbed?;
+                                if apart && session.follows_same_tip(&self.replica).await {
+                                    self.link_pending(peer);
+                                }
                                 self.topics_changed();
                                 session.close().await?;
                                 Ok(())

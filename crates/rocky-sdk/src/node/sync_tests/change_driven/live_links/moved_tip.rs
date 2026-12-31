@@ -11,6 +11,8 @@ use tokio::{
 const FRAMES_THROUGH_THE_OPENING: usize = 3;
 const STREAM_BYTES: usize = 1 << 20;
 const MINUTES: usize = 60;
+const EARLIER_FAILURES: usize = 6;
+const SECONDS_TO_RELINK: usize = 3;
 
 struct HeldAfterTheOpening {
     io: DuplexStream,
@@ -270,6 +272,18 @@ impl Pair {
         Ok(())
     }
 
+    fn fail_earlier_dials(&self) {
+        let peer = self.member.replica.node_key();
+        let mut retries = self.owner.retries.lock().unwrap();
+        let state = retries
+            .entry(peer)
+            .or_insert_with(|| self.owner.peer_retry(peer));
+        for _ in 0..EARLIER_FAILURES {
+            state.link_retry.failed();
+        }
+        state.link_retry.wake();
+    }
+
     async fn detach(&self) {
         self.owner.detach().await;
         self.member.detach().await;
@@ -302,4 +316,28 @@ async fn a_write_after_sealing_during_a_reconnect_reaches_the_linked_peer() -> R
 async fn a_write_after_the_acceptor_sealed_during_a_reconnect_reaches_the_linked_peer()
 -> Result<(), Failure> {
     a_later_write_arrives_after(DuringTheHandshake::AcceptorSeals).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_reopened_after_a_tip_move_does_not_wait_for_earlier_failures() -> Result<(), Failure>
+{
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let pair = Pair::linked(DuringTheHandshake::DialerSeals).await?;
+            pair.fail_earlier_dials();
+            pair.reconnect().await?;
+            for _ in 0..SECONDS_TO_RELINK {
+                let_every_task_run().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let_every_task_run().await;
+            assert!(
+                pair.owner_links_a_table(),
+                "the link is not back {SECONDS_TO_RELINK} s after the exchange that closed it"
+            );
+            pair.a_later_write_arrives().await?;
+            pair.detach().await;
+            Ok(())
+        }))
+        .await
 }

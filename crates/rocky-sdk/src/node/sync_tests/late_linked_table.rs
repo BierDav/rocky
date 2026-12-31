@@ -9,7 +9,7 @@ use crate::{
     transport::memory::Hub,
 };
 use serde_json::json;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 type Failure = crate::Failure;
 
@@ -91,9 +91,15 @@ impl Seating {
             self.hub.set_down(name, other, !reachable);
         }
     }
+    fn stops_at(&self, name: &str, stage: Stage) -> Result<(), Failure> {
+        let stop = (self.root.path().join(name), stage);
+        STOPS.lock().map_err(|_| "poisoned fault")?.push(stop);
+        Ok(())
+    }
     fn is_partial(&self, name: &str) -> Result<bool, Failure> {
         let settings = Settings::load(&self.root.path().join(name).join("rocky.sqlite"))?;
-        let role = replica_role(&settings, &settings.domain()?);
+        let domain = settings.domain()?;
+        let role = replica_role(&settings, &domain);
         Ok(role == rocky_secure::ReplicaRole::Partial)
     }
 }
@@ -137,7 +143,7 @@ async fn answers(database: &Database, writes: &[TransactionToken]) -> Result<Ans
     Ok((names(database).await?, outcomes))
 }
 
-async fn a_device_follows_a_schema_after_receiving_its_writes(
+async fn a_device_holds_a_new_linked_table_after_its_writers(
     holds: Holds,
     last_seal: LastSeal,
 ) -> Result<(), Failure> {
@@ -215,26 +221,44 @@ async fn a_device_follows_a_schema_after_receiving_its_writes(
     );
     assert_eq!(answers(&member, &writes).await?, expected);
 
-    STOPS
-        .lock()
-        .map_err(|_| "poisoned fault")?
-        .push((seating.root.path().join("late"), Stage::SchemaFollow));
+    seating.stops_at("late", Stage::SchemaFollow)?;
     seating.reaches("late", &["owner", "member"], true);
-    assert!(
-        late.sync_now().await.is_err(),
-        "the pass stops between receiving and following"
-    );
+    assert!(late.sync_now().await.is_err());
     assert_eq!(version(&late).await?, 1);
-    seating.reaches("late", &["owner", "member"], false);
-    let _nobody_is_reached = late.sync_now().await;
-    assert_eq!(version(&late).await?, 2);
-    assert!(
-        !names(&late).await?.is_empty(),
-        "the device held the writes before it followed their schema"
+    assert_eq!(
+        answers(&late, &writes).await?,
+        (vec![], vec![None, None]),
+        "peers withhold the rows of a schema until the device follows it"
     );
-    seating.reaches("late", &["owner", "member"], true);
     for _ in 0..3 {
         late.sync_now().await?;
+    }
+    assert_eq!(version(&late).await?, 2);
+    if holds == Holds::GrantedPartitions {
+        assert!(
+            late.query("SELECT amount FROM seats", Vec::new())
+                .await
+                .is_err()
+        );
+        if last_seal == LastSeal::LeavesTheDroppedWriteOut {
+            assert_eq!(
+                answers(&late, &writes).await?,
+                (
+                    vec!["one".into(), "two".into()],
+                    vec![
+                        Some(TransactionOutcome::Applied { sealed: true }),
+                        Some(TransactionOutcome::Applied { sealed: false }),
+                    ]
+                ),
+                "the device keeps the write while it lacks the table its rule reads"
+            );
+        }
+        owner
+            .grant_partition(late.me().await?.person, &home())
+            .await?;
+        for _ in 0..3 {
+            late.sync_now().await?;
+        }
     }
     assert_eq!(
         late.query("SELECT amount FROM seats", Vec::new())
@@ -259,9 +283,9 @@ async fn a_device_follows_a_schema_after_receiving_its_writes(
 }
 
 #[tokio::test]
-async fn a_write_received_before_its_schema_is_dropped_everywhere_behind_a_seal()
+async fn a_write_beside_a_new_linked_table_is_dropped_everywhere_behind_a_seal()
 -> Result<(), Failure> {
-    a_device_follows_a_schema_after_receiving_its_writes(
+    a_device_holds_a_new_linked_table_after_its_writers(
         Holds::EveryPartition,
         LastSeal::LeavesTheDroppedWriteOut,
     )
@@ -269,9 +293,9 @@ async fn a_write_received_before_its_schema_is_dropped_everywhere_behind_a_seal(
 }
 
 #[tokio::test]
-async fn a_write_received_before_its_schema_is_dropped_everywhere_before_its_seal()
+async fn a_write_beside_a_new_linked_table_is_dropped_everywhere_before_its_seal()
 -> Result<(), Failure> {
-    a_device_follows_a_schema_after_receiving_its_writes(
+    a_device_holds_a_new_linked_table_after_its_writers(
         Holds::EveryPartition,
         LastSeal::CoversTheDroppedWrite,
     )
@@ -279,9 +303,9 @@ async fn a_write_received_before_its_schema_is_dropped_everywhere_before_its_sea
 }
 
 #[tokio::test]
-async fn a_partial_device_drops_a_write_received_before_its_schema_behind_a_seal()
+async fn a_partial_device_granted_the_linked_table_late_drops_the_write_behind_a_seal()
 -> Result<(), Failure> {
-    a_device_follows_a_schema_after_receiving_its_writes(
+    a_device_holds_a_new_linked_table_after_its_writers(
         Holds::GrantedPartitions,
         LastSeal::LeavesTheDroppedWriteOut,
     )
@@ -289,9 +313,9 @@ async fn a_partial_device_drops_a_write_received_before_its_schema_behind_a_seal
 }
 
 #[tokio::test]
-async fn a_partial_device_drops_a_write_received_before_its_schema_before_its_seal()
+async fn a_partial_device_granted_the_linked_table_late_drops_the_write_before_its_seal()
 -> Result<(), Failure> {
-    a_device_follows_a_schema_after_receiving_its_writes(
+    a_device_holds_a_new_linked_table_after_its_writers(
         Holds::GrantedPartitions,
         LastSeal::CoversTheDroppedWrite,
     )

@@ -329,7 +329,7 @@ impl Pair {
     }
 }
 
-async fn second_schema(owner: &Node) -> Result<(crate::domain::Domain, Vec<u8>), Failure> {
+async fn second_schema(owner: &Node) -> Result<(Arc<crate::domain::Domain>, Vec<u8>), Failure> {
     let schema = Schema::parse(crate::node::sync_tests::line_nodes::SCHEMA_V2)?;
     let settings = owner.settings.lock().await.clone();
     let engine = rocky_core::EngineIdentity::current();

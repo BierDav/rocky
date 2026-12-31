@@ -213,7 +213,7 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
             targets(&device, std::slice::from_ref(&other)).await?;
             targets(&other, std::slice::from_ref(&device)).await?;
             let (peer, recipient) = (other.replica.node_key(), device.replica.node_key());
-            let _no_pass_of_its_own = other.syncing.lock().await;
+            let no_pass_of_its_own = other.syncing.lock().await;
             hub.set_down("device", "other", true);
             hub.set_down("device", "owner", true);
             start(&owner, true).await?;
@@ -262,6 +262,7 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
                 waiting,
                 "an import from the owner shortens the wait for a peer that sent nothing"
             );
+            drop(no_pass_of_its_own);
             for node in [&owner, &device, &other] {
                 node.detach().await;
             }

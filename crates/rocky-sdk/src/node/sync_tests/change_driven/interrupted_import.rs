@@ -24,7 +24,7 @@ async fn add_long(node: &Node, handle: u8) -> Result<(), Failure> {
 }
 
 struct Importing {
-    _root: tempfile::TempDir,
+    _root: crate::test_directory::Directory,
     hub: Arc<Hub>,
     owner: Arc<Node>,
     device: Arc<Node>,

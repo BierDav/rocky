@@ -256,7 +256,10 @@ impl Pair {
         }
         for _ in 0..MINUTES {
             let_every_task_run().await;
-            if self.both_linked() {
+            if self.both_linked()
+                && self.owner.replica.followed_tip().await
+                    == self.member.replica.followed_tip().await
+            {
                 break;
             }
             tokio::time::advance(Duration::from_secs(60)).await;
@@ -284,6 +287,30 @@ impl Pair {
         Ok(())
     }
 
+    async fn member_installs_the_schema_later(&self) -> Result<(), Failure> {
+        for _ in 0..MINUTES {
+            let_every_task_run().await;
+            if self.member.replica.pending_schema().await?.is_some() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        let pending = self
+            .member
+            .replica
+            .pending_schema()
+            .await?
+            .ok_or("the member never heard of the new schema")?;
+        assert!(!self.owner_links_a_table());
+        let (domain, body) = second_schema(&self.owner).await?;
+        self.member
+            .replica
+            .install_tip_schema(pending.tip, domain.manifest(), body)
+            .await?;
+        self.member.wake_sync();
+        Ok(())
+    }
+
     fn fail_earlier_dials(&self) {
         let peer = self.member.replica.node_key();
         let mut retries = self.owner.retries.lock().unwrap();
@@ -302,12 +329,9 @@ impl Pair {
     }
 }
 
-async fn switch_schema(node: &Node) -> Result<(), Failure> {
-    use rocky_credentials::{SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+async fn second_schema(owner: &Node) -> Result<(crate::domain::Domain, Vec<u8>), Failure> {
     let schema = Schema::parse(crate::node::sync_tests::line_nodes::SCHEMA_V2)?;
-    let scope = node.domain().scope;
-    let tip = node.replica.followed_tip().await;
-    let settings = node.settings.lock().await.clone();
+    let settings = owner.settings.lock().await.clone();
     let engine = rocky_core::EngineIdentity::current();
     let domain = crate::domain::Domain::at(
         &schema,
@@ -317,6 +341,15 @@ async fn switch_schema(node: &Node) -> Result<(), Failure> {
         2,
         engine,
     )?;
+    let body = crate::tip_schemas::Record::new(&schema, 2, engine).bytes()?;
+    Ok((domain, body))
+}
+
+async fn switch_schema(node: &Node) -> Result<(), Failure> {
+    use rocky_credentials::{SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+    let (domain, body) = second_schema(node).await?;
+    let scope = node.domain().scope;
+    let tip = node.replica.followed_tip().await;
     let signer = node
         .hold_chain(node.tip_signer(scope).await?, scope)
         .await?;
@@ -336,7 +369,6 @@ async fn switch_schema(node: &Node) -> Result<(), Failure> {
     node.replica
         .publish_tip_statements(&[rocky_secure::TipStatement::Seal(seal), movement])
         .await?;
-    let body = crate::tip_schemas::Record::new(&schema, 2, engine).bytes()?;
     node.replica
         .install_tip_schema(target, domain.manifest(), body)
         .await?;
@@ -399,5 +431,14 @@ async fn a_link_reopened_after_a_tip_move_does_not_wait_for_earlier_failures() -
 #[tokio::test(start_paused = true)]
 async fn a_write_after_a_schema_the_peer_installs_later_reaches_the_linked_peer()
 -> Result<(), Failure> {
-    a_later_write_arrives_after(DuringTheHandshake::DialerSwitchesSchema).await
+    tokio::task::LocalSet::new()
+        .run_until(frozen(async {
+            let pair = Pair::linked(DuringTheHandshake::DialerSwitchesSchema).await?;
+            pair.reconnect().await?;
+            pair.member_installs_the_schema_later().await?;
+            pair.a_later_write_arrives().await?;
+            pair.detach().await;
+            Ok(())
+        }))
+        .await
 }

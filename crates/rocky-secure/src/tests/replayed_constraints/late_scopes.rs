@@ -483,7 +483,7 @@ async fn a_seal_judges_again_what_was_judged_with_a_table_that_is_no_longer_held
     }
 }
 
-fn also_linked_to_bans(tenant: Option<i64>) -> Constrained {
+pub(super) fn also_linked_to_bans(tenant: Option<i64>) -> Constrained {
     let table = |name: &str, column: &str, kind: &str| {
         let mut columns = vec![serde_json::json!({"name": column, "type": kind, "not_null": true})];
         let mut rest = serde_json::json!({});

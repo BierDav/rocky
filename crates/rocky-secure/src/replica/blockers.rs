@@ -366,8 +366,9 @@ impl<A: RowApplication> Inner<A> {
         self.readiness.cache().rederived = None;
     }
     pub(super) fn postponed_repeat(&self) -> Result<Option<std::time::Duration>, Error> {
-        let marked = self.rederive_marked.load(Ordering::Relaxed);
-        let Some(typed) = self.workspace.typed.as_ref().filter(|_| marked) else {
+        let wanted = self.rederive_marked.load(Ordering::Relaxed)
+            || self.unchecked_rules.wait_for_a_rebuild();
+        let Some(typed) = self.workspace.typed.as_ref().filter(|_| wanted) else {
             return Ok(None);
         };
         let stamp = self.alignment_stamp(typed.domain)?;

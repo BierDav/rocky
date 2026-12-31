@@ -115,9 +115,6 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.rows_written.load(Ordering::Relaxed),
                 inner.applied_frames,
             );
-            if first {
-                inner.recheck_skipped_rules().await?;
-            }
             if first
                 && (!incremental
                     || !inner.waits.is_empty()
@@ -146,6 +143,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     continue;
                 }
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
+                    inner.recheck_skipped_rules(domain).await?;
                     inner.retry_rederive(domain).await?;
                 }
                 if !incremental {

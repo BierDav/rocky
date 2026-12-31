@@ -14,6 +14,7 @@ mod clock;
 mod convergence;
 mod cycles;
 mod import_order;
+mod late_bases;
 mod late_keys;
 mod late_scopes;
 mod orphans;

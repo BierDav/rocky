@@ -14,6 +14,8 @@ pub(in crate::replica) const NO_COMMON_SEAL: &str =
 
 pub(in crate::replica) const NOT_TRIED_YET: &str = "not tried yet";
 
+const UNEXAMINED_FRAMES: &str = "a scope holds unexamined frames";
+
 const LACKS_WRITES_BEFORE_A_SEAL: &str = "a table lacks writes that a final seal covers";
 
 pub(in crate::replica) const LEFT_OUT_OF_THE_REBUILD: &str =
@@ -27,6 +29,14 @@ pub(in crate::replica) enum Rederived {
     Waiting(&'static str),
     Stuck(String),
 }
+struct RebuildStart {
+    domain: rocky_core::Scope,
+    cleared: Vec<i64>,
+    lacking: BTreeSet<i64>,
+    unfollowed: BTreeSet<i64>,
+    inputs: Vec<u8>,
+}
+
 impl Rederived {
     pub(in crate::replica) fn waits(&self) -> Option<String> {
         match self {
@@ -729,6 +739,121 @@ impl<A: RowApplication> Inner<A> {
         let values = super::super::partition::partition_values(schema, logical, tuple)?;
         Ok(Some((logical.sql_name.clone(), condition, values)))
     }
+    async fn marked_to_rederive(&self) -> Result<Vec<(i64, Option<ResourceScope>)>, Error> {
+        rows(
+            &self.conn,
+            "SELECT r.scope,s.scope FROM secure_replayed_rederive r LEFT JOIN secure_scope_state s ON s.id=r.scope",
+        )
+        .await?
+        .iter()
+        .map(|record| match record.as_slice() {
+            [SqlValue::Integer(id), SqlValue::Blob(blob)] => Ok((*id, Some(decode(blob)?))),
+            [SqlValue::Integer(id), SqlValue::Null] => Ok((*id, None)),
+            _ => Err(Error::Corrupt("rederived scope".into())),
+        })
+        .collect()
+    }
+    async fn start_of_a_rebuild(
+        &self,
+        marked: &[(i64, Option<ResourceScope>)],
+        importing: Option<ResourceScope>,
+        time: u64,
+    ) -> Result<Result<RebuildStart, Rederived>, Error> {
+        let waits = |reason| Ok(Err(Rederived::NotTried(reason)));
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return waits("the replayed tables are not installed");
+        };
+        let domain = typed.domain;
+        let waiting: BTreeMap<ResourceScope, bool> = self
+            .seal_rebootstraps_at(domain, time)
+            .await?
+            .into_iter()
+            .map(|need| {
+                let writes_would_do = need.replay == FrameReplay::Peers && need.alignment.is_none();
+                (need.scope, writes_would_do)
+            })
+            .collect();
+        let lacking = self.tables_left_out_of_a_rebuild(domain, time).await?;
+        let unfollowed = self
+            .unfollowed_tables_with_unproven_cuts(domain, time)
+            .await?;
+        let mut lacks_writes = false;
+        let mut cleared = Vec::new();
+        for (id, scope) in marked {
+            let Some(scope) = *scope else {
+                cleared.push(*id);
+                continue;
+            };
+            if scope.domain != domain {
+                continue;
+            }
+            if unfollowed.contains(id) {
+                cleared.push(*id);
+                continue;
+            }
+            if lacking.contains(id) {
+                lacks_writes = true;
+                continue;
+            }
+            cleared.push(*id);
+            if let Some(writes_would_do) = waiting.get(&scope)
+                && !(*writes_would_do && self.lacks_only_later_writes(scope, *id).await?)
+            {
+                return waits("a scope needs a seal rebootstrap");
+            }
+            if self.has_unexamined_frames(scope).await? {
+                return waits(UNEXAMINED_FRAMES);
+            }
+        }
+        if self
+            .direct
+            .iter()
+            .any(|scope| scope.domain == domain && Some(*scope) != importing)
+        {
+            return waits("a direct import fills a scope");
+        }
+        if cleared.is_empty() && lacks_writes {
+            return waits(LACKS_WRITES_BEFORE_A_SEAL);
+        }
+        let inputs = self.rederive_inputs().await?;
+        if let Some([SqlValue::Blob(stuck), SqlValue::Text(violation)]) = rows(
+            &self.conn,
+            "SELECT inputs,violation FROM secure_replayed_stuck",
+        )
+        .await?
+        .first()
+        .map(Vec::as_slice)
+            && *stuck == inputs
+        {
+            return Ok(Err(Rederived::Stuck(violation.clone())));
+        }
+        Ok(Ok(RebuildStart {
+            domain,
+            cleared,
+            lacking,
+            unfollowed,
+            inputs,
+        }))
+    }
+    pub(super) async fn judged_by_a_rebuild_now(
+        &self,
+        domain: rocky_core::Scope,
+        noted: impl IntoIterator<Item = (i64, Option<ResourceScope>)>,
+    ) -> Result<Option<BTreeSet<i64>>, Error> {
+        let mut marked = self.marked_to_rederive().await?;
+        marked.extend(noted);
+        let start = match self.start_of_a_rebuild(&marked, None, now()?).await? {
+            Ok(start) => start,
+            Err(Rederived::NotTried(UNEXAMINED_FRAMES)) => return Ok(None),
+            Err(_) => return Ok(Some(BTreeSet::new())),
+        };
+        if !self.cuts_a_rebuild_waits_for(domain).await?.is_empty()
+            || !self.holds_replay_keys(None).await?
+        {
+            return Ok(Some(BTreeSet::new()));
+        }
+        Ok(Some(start.cleared.into_iter().collect()))
+    }
     pub(in crate::replica) fn rederive_replayed(
         &self,
         importing: Option<ResourceScope>,
@@ -737,87 +862,20 @@ impl<A: RowApplication> Inner<A> {
     {
         Box::pin(async move {
             let corrupt = || Error::Corrupt("rederived scope".into());
-            let marked = rows(
-            &self.conn,
-            "SELECT r.scope,s.scope FROM secure_replayed_rederive r LEFT JOIN secure_scope_state s ON s.id=r.scope",
-        )
-        .await?;
+            let marked = self.marked_to_rederive().await?;
             if marked.is_empty() {
                 return Ok(Rederived::Unmarked);
             }
-            let Some(typed) = self.workspace.typed.as_ref() else {
-                return Ok(Rederived::NotTried("the replayed tables are not installed"));
+            let RebuildStart {
+                domain,
+                cleared,
+                lacking,
+                unfollowed,
+                inputs,
+            } = match self.start_of_a_rebuild(&marked, importing, time).await? {
+                Ok(start) => start,
+                Err(waits) => return Ok(waits),
             };
-            let domain = typed.domain;
-            let waiting: BTreeMap<ResourceScope, bool> = self
-                .seal_rebootstraps_at(domain, time)
-                .await?
-                .into_iter()
-                .map(|need| {
-                    let writes_would_do =
-                        need.replay == FrameReplay::Peers && need.alignment.is_none();
-                    (need.scope, writes_would_do)
-                })
-                .collect();
-            let lacking = self.tables_left_out_of_a_rebuild(domain, time).await?;
-            let unfollowed = self
-                .unfollowed_tables_with_unproven_cuts(domain, time)
-                .await?;
-            let mut lacks_writes = false;
-            let mut cleared = Vec::new();
-            for record in &marked {
-                let (id, blob) = match record.as_slice() {
-                    [SqlValue::Integer(id), SqlValue::Blob(blob)] => (*id, blob),
-                    [SqlValue::Integer(id), SqlValue::Null] => {
-                        cleared.push(*id);
-                        continue;
-                    }
-                    _ => return Err(corrupt()),
-                };
-                let scope: ResourceScope = decode(blob)?;
-                if scope.domain != domain {
-                    continue;
-                }
-                if unfollowed.contains(&id) {
-                    cleared.push(id);
-                    continue;
-                }
-                if lacking.contains(&id) {
-                    lacks_writes = true;
-                    continue;
-                }
-                cleared.push(id);
-                if let Some(writes_would_do) = waiting.get(&scope)
-                    && !(*writes_would_do && self.lacks_only_later_writes(scope, id).await?)
-                {
-                    return Ok(Rederived::NotTried("a scope needs a seal rebootstrap"));
-                }
-                if self.has_unexamined_frames(scope).await? {
-                    return Ok(Rederived::NotTried("a scope holds unexamined frames"));
-                }
-            }
-            if self
-                .direct
-                .iter()
-                .any(|scope| scope.domain == domain && Some(*scope) != importing)
-            {
-                return Ok(Rederived::NotTried("a direct import fills a scope"));
-            }
-            if cleared.is_empty() && lacks_writes {
-                return Ok(Rederived::NotTried(LACKS_WRITES_BEFORE_A_SEAL));
-            }
-            let inputs = self.rederive_inputs().await?;
-            if let Some([SqlValue::Blob(stuck), SqlValue::Text(violation)]) = rows(
-                &self.conn,
-                "SELECT inputs,violation FROM secure_replayed_stuck",
-            )
-            .await?
-            .first()
-            .map(Vec::as_slice)
-                && *stuck == inputs
-            {
-                return Ok(Rederived::Stuck(violation.clone()));
-            }
             let rederive_point = self.savepoint("rederive").await?;
             let rebuilt = async {
                 for id in &cleared {
@@ -833,10 +891,8 @@ impl<A: RowApplication> Inner<A> {
                 let [SqlValue::Integer(id)] = record.as_slice() else {
                     return Err(corrupt());
                 };
-                let stayed_marked = !cleared.contains(id)
-                    && marked
-                        .iter()
-                        .any(|before| before.first() == Some(&SqlValue::Integer(*id)));
+                let stayed_marked =
+                    !cleared.contains(id) && marked.iter().any(|(before, _)| before == id);
                 marked_again |= !stayed_marked && !lacking.contains(id);
             }
             let undo = async || -> Result<(), Error> {
@@ -950,7 +1006,6 @@ impl<A: RowApplication> Inner<A> {
         domain: rocky_core::Scope,
         time: u64,
     ) -> Result<(bool, Option<String>), Error> {
-        self.recheck_skipped_rules().await?;
         if !self
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1467,25 +1522,28 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
     ) -> Result<BTreeMap<ResourceScope, usize>, Error> {
-        let cuts = BTreeMap::new();
         if !self.rederive_marked.load(Ordering::Relaxed)
             || self
                 .workspace
                 .typed
                 .as_ref()
                 .is_none_or(|typed| typed.domain != domain)
+            || rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
+                .await?
+                .is_empty()
         {
-            return Ok(cuts);
+            return Ok(BTreeMap::new());
         }
+        self.cuts_a_rebuild_waits_for(domain).await
+    }
+
+    async fn cuts_a_rebuild_waits_for(
+        &self,
+        domain: rocky_core::Scope,
+    ) -> Result<BTreeMap<ResourceScope, usize>, Error> {
         let stamp = self.alignment_stamp(domain)?;
         if let Some(cached) = self.cached_alignment(&stamp) {
             return Ok(cached);
-        }
-        if rows(&self.conn, "SELECT 1 FROM secure_replayed_rederive LIMIT 1")
-            .await?
-            .is_empty()
-        {
-            return Ok(cuts);
         }
         let work = self.replay_work();
         let scopes = self.replay_scopes(domain).await?;

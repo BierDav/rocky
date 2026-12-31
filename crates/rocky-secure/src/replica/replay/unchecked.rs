@@ -1,3 +1,4 @@
+use super::super::blockers::AlignmentStamp;
 use super::constraints::RowsOfARule;
 use super::*;
 
@@ -6,7 +7,7 @@ const NOT_HELD: &str = "a rule reads tables that are not held here: ";
 pub(super) const WAITING: &str =
     "sealed=0 AND dropped IS NULL AND violated LIKE 'a rule waits for the key of %'";
 const NOTES_OF_A_TRANSACTION: &str = "SELECT scope,violated FROM secure_replayed WHERE txn=? AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
-pub(crate) const SCOPES_WITH_NOTES: &str = "SELECT DISTINCT +scope FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+pub(crate) const SCOPES_WITH_NOTES: &str = "SELECT DISTINCT +scope,violated FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
 pub(crate) const CLEAR_OUTDATED_NOTES: &str = "UPDATE secure_replayed SET violated=NULL WHERE +scope=?1 AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL AND violated IS NOT ?2";
 
 pub(in crate::replica) type SkippedRules = Vec<(ResourceScope, String)>;
@@ -29,10 +30,15 @@ impl HeldTables {
     }
 }
 
+struct Rechecked {
+    held: HeldTables,
+    undecided_at: Option<AlignmentStamp>,
+}
+
 #[derive(Default)]
 pub(in crate::replica) struct UncheckedRules {
     may_be_noted_in: std::sync::Mutex<Option<BTreeSet<i64>>>,
-    rechecked_with: std::sync::Mutex<Option<HeldTables>>,
+    rechecked_with: std::sync::Mutex<Option<Rechecked>>,
     #[cfg(test)]
     pub(crate) never_rechecked: AtomicBool,
     #[cfg(test)]
@@ -45,10 +51,15 @@ impl UncheckedRules {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    fn rechecked_with(&self) -> std::sync::MutexGuard<'_, Option<HeldTables>> {
+    fn rechecked_with(&self) -> std::sync::MutexGuard<'_, Option<Rechecked>> {
         self.rechecked_with
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(in crate::replica) fn wait_for_a_rebuild(&self) -> bool {
+        self.rechecked_with()
+            .as_ref()
+            .is_some_and(|before| before.undecided_at.is_some())
     }
     fn surely_none(&self) -> bool {
         self.scopes().as_ref().is_some_and(BTreeSet::is_empty)
@@ -140,63 +151,93 @@ impl<A: RowApplication> Inner<A> {
         Ok(false)
     }
 
-    pub(in crate::replica) async fn recheck_skipped_rules(&mut self) -> Result<(), Error> {
+    pub(in crate::replica) async fn recheck_skipped_rules(
+        &mut self,
+        domain: rocky_core::Scope,
+    ) -> Result<(), Error> {
         #[cfg(test)]
         if self.unchecked_rules.never_rechecked.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let noted = self.scopes_with_unchecked_rules().await?;
-        if noted.is_empty() || self.workspace.typed.is_none() {
+        if self.workspace.typed.is_none() || self.scopes_with_unchecked_rules().await?.is_empty() {
             return Ok(());
         }
         let held = self.tables_held_now();
-        if self
-            .unchecked_rules
-            .rechecked_with()
-            .as_ref()
-            .is_some_and(|before| before.are_those_of(&held))
-        {
+        if self.nothing_changed_since_the_recheck(&held, domain)? {
             return Ok(());
         }
         #[cfg(test)]
         self.unchecked_rules
             .rechecks
             .fetch_add(1, Ordering::Relaxed);
-        let mut found = Vec::with_capacity(noted.len());
-        for id in noted {
-            let missing = match self.stored_scope(id).await? {
+        let (mut noted, mut outdated) = (BTreeSet::new(), BTreeMap::new());
+        for (id, notes) in self.notes_by_scope().await? {
+            let scope = self.stored_scope(id).await?;
+            let missing = match scope {
                 Some(scope) => self.tables_missing_for_a_rule(scope).await?,
                 None => None,
             };
-            found.push((id, missing));
+            if missing.is_some() {
+                noted.insert(id);
+            }
+            if notes.iter().any(|note| Some(note) != missing.as_ref()) {
+                outdated.insert(id, (scope, missing));
+            }
         }
-        transaction!(self, |inner| {
-            for (id, missing) in &found {
-                let outdated = inner
-                    .conn
-                    .execute(
-                        CLEAR_OUTDATED_NOTES,
-                        bindings(vec![
-                            SqlValue::Integer(*id),
-                            missing.clone().map_or(SqlValue::Null, SqlValue::Text),
-                        ]),
-                    )
-                    .await?;
-                if outdated > 0 {
+        if !outdated.is_empty() {
+            let asked = outdated.iter().map(|(id, (scope, _))| (*id, *scope));
+            let Some(judged) = self.judged_by_a_rebuild_now(domain, asked).await? else {
+                return Ok(());
+            };
+            transaction!(self, |inner| {
+                for (id, (_, missing)) in outdated.iter().filter(|(id, _)| judged.contains(id)) {
+                    inner
+                        .conn
+                        .execute(
+                            CLEAR_OUTDATED_NOTES,
+                            bindings(vec![
+                                SqlValue::Integer(*id),
+                                missing.clone().map_or(SqlValue::Null, SqlValue::Text),
+                            ]),
+                        )
+                        .await?;
                     inner.mark_rederive(Some(*id)).await?;
                 }
-            }
-            Ok(())
-        })?;
-        if let Some(scopes) = self.unchecked_rules.scopes().as_mut() {
-            for (id, missing) in found {
-                if missing.is_none() {
-                    scopes.remove(&id);
-                }
-            }
+                Ok(())
+            })?;
+            outdated.retain(|id, _| !judged.contains(id));
         }
-        *self.unchecked_rules.rechecked_with() = Some(held);
+        noted.extend(outdated.keys());
+        *self.unchecked_rules.scopes() = Some(noted);
+        *self.unchecked_rules.rechecked_with() = Some(Rechecked {
+            held,
+            undecided_at: match outdated.is_empty() {
+                true => None,
+                false => Some(self.alignment_stamp(domain)?),
+            },
+        });
         Ok(())
+    }
+
+    fn nothing_changed_since_the_recheck(
+        &self,
+        held: &HeldTables,
+        domain: rocky_core::Scope,
+    ) -> Result<bool, Error> {
+        if !self.unchecked_rules.wait_for_a_rebuild() {
+            let before = self.unchecked_rules.rechecked_with();
+            return Ok(before
+                .as_ref()
+                .is_some_and(|before| before.held.are_those_of(held)));
+        }
+        if self.postponed_repeat()?.is_some() {
+            return Ok(false);
+        }
+        let stamp = self.alignment_stamp(domain)?;
+        let before = self.unchecked_rules.rechecked_with();
+        Ok(before.as_ref().is_some_and(|before| {
+            before.held.are_those_of(held) && before.undecided_at.as_ref() == Some(&stamp)
+        }))
     }
 
     fn tables_held_now(&self) -> HeldTables {
@@ -212,16 +253,20 @@ impl<A: RowApplication> Inner<A> {
         if let Some(known) = known {
             return Ok(known);
         }
-        let found = rows(&self.conn, SCOPES_WITH_NOTES)
-            .await?
-            .iter()
-            .map(|row| match row.as_slice() {
-                [SqlValue::Integer(id)] => Ok(*id),
-                _ => Err(Error::Corrupt("replayed scope".into())),
-            })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+        let found: BTreeSet<_> = self.notes_by_scope().await?.into_keys().collect();
         *self.unchecked_rules.scopes() = Some(found.clone());
         Ok(found)
+    }
+
+    async fn notes_by_scope(&self) -> Result<BTreeMap<i64, BTreeSet<String>>, Error> {
+        let mut notes = BTreeMap::<_, BTreeSet<_>>::new();
+        for row in rows(&self.conn, SCOPES_WITH_NOTES).await? {
+            let [SqlValue::Integer(id), SqlValue::Text(note)] = row.as_slice() else {
+                return Err(Error::Corrupt("note of a skipped rule".into()));
+            };
+            notes.entry(*id).or_default().insert(note.clone());
+        }
+        Ok(notes)
     }
 
     async fn stored_scope(&self, id: i64) -> Result<Option<ResourceScope>, Error> {
@@ -297,11 +342,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .unchecked_rules
             .never_rechecked
             .store(false, Ordering::Relaxed);
-        inner.recheck_skipped_rules().await.unwrap();
+        let domain = inner.workspace.typed.as_ref().unwrap().domain;
+        inner.recheck_skipped_rules(domain).await.unwrap();
     }
     pub(crate) async fn another_write_was_checked_for_test(&self) {
         let inner = self.inner.lock(Class::Background).await;
-        *inner.unchecked_rules.rechecked_with() = Some(inner.tables_held_now());
+        *inner.unchecked_rules.rechecked_with() = Some(Rechecked {
+            held: inner.tables_held_now(),
+            undecided_at: None,
+        });
     }
     pub(crate) async fn change_rules_in_place_for_test(
         &self,

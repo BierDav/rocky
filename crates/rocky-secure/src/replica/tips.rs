@@ -2759,13 +2759,12 @@ impl SealPaths {
         end: PathEnd,
     ) -> Result<(), Error> {
         let (cost, visited) = (HistoryCost::take(), VISITED_TIPS.get());
-        let walked = Inner::<A>::walk_frame_path(
-            graph,
-            source,
-            self.target,
-            self.seal.as_ref(),
-            self.canonical,
-        )?;
+        let walked = match &self.seal {
+            Some(seal) => {
+                Inner::<A>::walk_frame_path(graph, source, self.target, Some(seal), self.canonical)?
+            }
+            None => Inner::<A>::frame_path(graph, source, self.target)?,
+        };
         HistoryCost::count(|counted| *counted = cost);
         VISITED_TIPS.set(visited);
         let same_bounds =

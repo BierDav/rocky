@@ -7,26 +7,26 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 enum Comes {
-    ByRegistration,
-    BySubscription,
-    ByRole,
-    ByGrant,
+    Registered,
+    Subscribed,
+    Promoted,
+    Granted,
 }
 
 async fn open_without(c: &Constrained, path: &Path, late: &str, comes: Comes) -> Device {
     let others: Vec<_> = c.names().into_iter().filter(|name| *name != late).collect();
     match comes {
-        Comes::ByRegistration => {
+        Comes::Registered => {
             c.open_registering(path, &c.enroll(), &others, &others)
                 .await
         }
-        Comes::ByGrant => {
+        Comes::Granted => {
             let device = c.open(path).await;
             let narrowed = credentials_without(c, &device, late);
             device.replica.renew_credentials(narrowed).await.unwrap();
             device
         }
-        Comes::BySubscription | Comes::ByRole => {
+        Comes::Subscribed | Comes::Promoted => {
             let device = c.open(path).await;
             device
                 .replica
@@ -45,7 +45,7 @@ async fn open_without(c: &Constrained, path: &Path, late: &str, comes: Comes) ->
 
 async fn hold(c: &Constrained, device: &Device, late: &str, comes: Comes) {
     match comes {
-        Comes::ByRegistration => {
+        Comes::Registered => {
             let tenant = c.tenant.unwrap();
             device
                 .replica
@@ -58,15 +58,15 @@ async fn hold(c: &Constrained, device: &Device, late: &str, comes: Comes) {
                 .unwrap();
             install_key_of(c, device, late).await;
         }
-        Comes::BySubscription => device.replica.subscribe(c.scope(late)).await.unwrap(),
-        Comes::ByRole => device
+        Comes::Subscribed => device.replica.subscribe(c.scope(late)).await.unwrap(),
+        Comes::Promoted => device
             .replica
             .set_role(crate::RoleConfig {
                 role: crate::ReplicaRole::Full,
             })
             .await
             .unwrap(),
-        Comes::ByGrant => {
+        Comes::Granted => {
             let granted = c.credentials(&device.node);
             device.replica.renew_credentials(granted).await.unwrap();
             let readers = c.names().into_iter();
@@ -110,56 +110,56 @@ async fn a_rule_judged_before_its_table_is_held(tenant: Option<i64>, comes: Come
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_partition_is_registered_is_judged_again_behind_a_seal() {
-    a_rule_judged_before_its_table_is_held(Some(1), Comes::ByRegistration, false).await;
+    a_rule_judged_before_its_table_is_held(Some(1), Comes::Registered, false).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_partition_is_registered_is_judged_again_before_its_seal() {
-    a_rule_judged_before_its_table_is_held(Some(1), Comes::ByRegistration, true).await;
+    a_rule_judged_before_its_table_is_held(Some(1), Comes::Registered, true).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_table_is_subscribed_is_judged_again_behind_a_seal() {
-    a_rule_judged_before_its_table_is_held(None, Comes::BySubscription, false).await;
+    a_rule_judged_before_its_table_is_held(None, Comes::Subscribed, false).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_table_is_subscribed_is_judged_again_before_its_seal() {
-    a_rule_judged_before_its_table_is_held(None, Comes::BySubscription, true).await;
+    a_rule_judged_before_its_table_is_held(None, Comes::Subscribed, true).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_partition_is_subscribed_is_judged_again_behind_a_seal() {
-    a_rule_judged_before_its_table_is_held(Some(1), Comes::BySubscription, false).await;
+    a_rule_judged_before_its_table_is_held(Some(1), Comes::Subscribed, false).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_partition_is_subscribed_is_judged_again_before_its_seal() {
-    a_rule_judged_before_its_table_is_held(Some(1), Comes::BySubscription, true).await;
+    a_rule_judged_before_its_table_is_held(Some(1), Comes::Subscribed, true).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_the_role_holds_every_table_is_judged_again_behind_a_seal() {
     for tenant in [None, Some(1)] {
-        a_rule_judged_before_its_table_is_held(tenant, Comes::ByRole, false).await;
+        a_rule_judged_before_its_table_is_held(tenant, Comes::Promoted, false).await;
     }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_the_role_holds_every_table_is_judged_again_before_its_seal() {
     for tenant in [None, Some(1)] {
-        a_rule_judged_before_its_table_is_held(tenant, Comes::ByRole, true).await;
+        a_rule_judged_before_its_table_is_held(tenant, Comes::Promoted, true).await;
     }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_table_is_granted_is_judged_again_behind_a_seal() {
-    a_rule_judged_before_its_table_is_held(None, Comes::ByGrant, false).await;
+    a_rule_judged_before_its_table_is_held(None, Comes::Granted, false).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_write_judged_before_a_linked_table_is_granted_is_judged_again_before_its_seal() {
-    a_rule_judged_before_its_table_is_held(None, Comes::ByGrant, true).await;
+    a_rule_judged_before_its_table_is_held(None, Comes::Granted, true).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -259,13 +259,13 @@ async fn a_device_that_may_never_hold_the_seats(tenant: Option<i64>, comes: Come
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_partial_device_without_a_linked_table_works_as_before_until_it_holds_it() {
     for tenant in [None, Some(1)] {
-        a_device_that_may_never_hold_the_seats(tenant, Comes::BySubscription).await;
+        a_device_that_may_never_hold_the_seats(tenant, Comes::Subscribed).await;
     }
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_device_without_a_linked_partition_works_as_before_until_it_is_registered() {
-    a_device_that_may_never_hold_the_seats(Some(1), Comes::ByRegistration).await;
+    a_device_that_may_never_hold_the_seats(Some(1), Comes::Registered).await;
 }
 
 fn parents_and_children(tenant: Option<i64>, deferred: bool) -> Constrained {
@@ -376,7 +376,7 @@ async fn a_child_judged_before_its_parent_partition_is_registered_follows_its_pa
         for deleted in [false, true] {
             a_child_judged_before_its_parents_are_held(
                 Some(1),
-                Comes::ByRegistration,
+                Comes::Registered,
                 deferred,
                 deleted,
             )
@@ -392,7 +392,7 @@ async fn a_child_judged_before_its_parent_table_is_subscribed_follows_its_parent
             for deleted in [false, true] {
                 a_child_judged_before_its_parents_are_held(
                     tenant,
-                    Comes::BySubscription,
+                    Comes::Subscribed,
                     deferred,
                     deleted,
                 )

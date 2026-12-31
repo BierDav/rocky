@@ -1,6 +1,6 @@
 use super::late_keys::{
     APPLIED, WITHOUT_SEATS, add, dropped, follow_the_same_path, install_key_of, noted,
-    only_linked_by_a_rule, outcome, replays, write,
+    only_linked_by_a_rule, outcome, replays, stored, write,
 };
 use super::late_scopes::also_linked_to_bans;
 use super::*;
@@ -481,4 +481,56 @@ async fn a_note_asked_before_every_frame_was_examined_is_asked_again() {
     replica.settle().await.unwrap();
     late.assert_shows(only_the_first(false), "every frame is examined")
         .await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_outcome_held_back_by_a_waiting_note_is_not_taken_at_every_pass() {
+    let all = only_linked_by_a_rule(Some(1)).with_extra_tenant(2);
+    let every_key = ["members", "notes", "seats"];
+    let mut late = opened(all, "an outcome waits".into(), &every_key).await;
+    let other = late.c.for_tenant(2);
+    let replica = &late.device.replica;
+    let role = crate::ReplicaRole::Partial;
+    replica.set_role(crate::RoleConfig { role }).await.unwrap();
+    for c in [&late.c, &other] {
+        for name in WITHOUT_SEATS {
+            replica.subscribe(c.scope(name)).await.unwrap();
+        }
+    }
+    let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
+    let elsewhere = write(&other, &mut late.source, &[add(&other, "members", "one")]).await;
+    let member_and_note = [
+        add(&late.c, "members", "two"),
+        add(&late.c, "notes", "both"),
+    ];
+    late.second = write(&late.c, &mut late.apart, &member_and_note).await;
+    replica.lose_node_author().await;
+    for frames in [&first, &elsewhere, &late.second] {
+        late.device.receive(frames).await;
+    }
+    assert_eq!(outcome(&late.c, &late.device, &late.second).await, APPLIED);
+    replica.forget_key(other.scope("members")).await;
+    replica.subscribe(late.c.scope("seats")).await.unwrap();
+    replica.settle().await.unwrap();
+    let signs_again = crate::LineNode {
+        key: late.device.node.clone(),
+        credentials: late.c.credentials(&late.device.node),
+    };
+    replica
+        .select_line_node_unchecked(signs_again)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(replica.takes_owed_outcomes().await, 0);
+        assert!(replica.owed_outcomes().await.any());
+    }
+    let stated = "SELECT COUNT(*) FROM secure_outcomes";
+    assert_eq!(stored(&late.device, stated).await, 0);
+    install_key_of(&other, &late.device, "members").await;
+    replica.finalize_path(late.c.domain).await.unwrap();
+    assert_eq!(stored(&late.device, stated).await, 1);
+    assert_eq!(
+        outcome(&late.c, &late.device, &late.second).await,
+        dropped(false)
+    );
 }

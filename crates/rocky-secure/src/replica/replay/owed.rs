@@ -157,15 +157,22 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let unproven = self.unproven_tables(&decided).await?;
+        let mut unchecked = BTreeSet::new();
+        for transaction in owed.keys() {
+            if self.has_a_rule_to_check_again(*transaction).await? {
+                unchecked.insert(*transaction);
+            }
+        }
         owed.retain(|transaction, stated_except_in| {
             let proven = decided
                 .get(transaction)
                 .is_none_or(|known| !known.after_a_seal || known.logs.is_disjoint(&unproven));
-            if !proven {
+            let settled = proven && !unchecked.contains(transaction);
+            if !settled {
                 ready.retain(|log| !stated_except_in.contains(log));
                 waits = true;
             }
-            proven
+            settled
         });
         self.owed_outcomes.stop_looking(ready, waits);
         Ok(owed

@@ -66,15 +66,26 @@ impl Importing {
     }
 }
 
-fn wait_for(device: &Node, peer: PublicKey) -> Option<Duration> {
-    device
-        .retries
-        .lock()
-        .unwrap()
-        .get(&peer)?
-        .retry
-        .deadline()
-        .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+fn retry_at(device: &Node, peer: PublicKey) -> Option<tokio::time::Instant> {
+    device.retries.lock().unwrap().get(&peer)?.retry.deadline()
+}
+
+async fn a_millisecond_passes() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+}
+
+async fn while_time_passes<F: Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut future => return result,
+            () = a_millisecond_passes() => {}
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -177,8 +188,9 @@ async fn two_breaks_in_one_requested_pass_keep_the_retry_short() -> Result<(), F
             let (_, ()) = tokio::join!(device.sync(&*transport), breaks);
             settled(&device).await;
             assert!(imports.has_changed()?);
-            let wait = wait_for(&device, owner.replica.node_key())
-                .ok_or("no retry after an interrupted import")?;
+            let wait = retry_at(&device, owner.replica.node_key())
+                .ok_or("no retry after an interrupted import")?
+                .saturating_duration_since(tokio::time::Instant::now());
             assert!(
                 wait <= Duration::from_secs(1),
                 "two breaks in one requested pass keep the retry short: {wait:?}"
@@ -213,26 +225,32 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
             targets(&device, std::slice::from_ref(&other)).await?;
             targets(&other, std::slice::from_ref(&device)).await?;
             let (peer, recipient) = (other.replica.node_key(), device.replica.node_key());
-            let no_pass_of_its_own = other.syncing.lock().await;
-            hub.set_down("device", "other", true);
-            hub.set_down("device", "owner", true);
-            start(&owner, true).await?;
-            other.start_in(crate::SyncMode::Live);
-            start(&device, true).await?;
-            settled(&device).await;
+            let blocking = other.syncing.lock().await;
+            for node in [&owner, &device, &other] {
+                node.start_in(crate::SyncMode::Live);
+            }
             {
-                let mut retries = device.retries.lock().unwrap();
-                let state = retries.get_mut(&peer).ok_or("retry state")?;
+                let mut state = device.peer_retry(peer);
+                state.repair_all();
                 for _ in 0..3 {
                     state.retry.failed();
                 }
+                device.retries.lock().unwrap().insert(peer, state);
             }
-            hub.set_down("device", "owner", false);
+            hub.set_down("device", "other", true);
+            hub.set_distance("device", "owner", Duration::from_millis(1), None);
             let imports = device.replica.observe_imports().await;
             let transport = transport(&device).await?;
             let service = device.current().ok_or("service")?;
+            let mut pass = Box::pin(device.sync(&*transport));
+            while !imports.has_changed()? {
+                tokio::select! {
+                    biased;
+                    _ = &mut pass => return Err("the pass ended before the import moved".into()),
+                    () = a_millisecond_passes() => {}
+                }
+            }
             let newer_links = async {
-                until(|| imports.has_changed().unwrap_or(true)).await;
                 hub.set_down("device", "other", false);
                 for _ in 0..breaks {
                     reconnect::dial_again(&other, recipient).await?;
@@ -247,24 +265,27 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
                     .await;
                 }
                 hub.set_down("device", "other", true);
-                assert!(
-                    device.replica.rebootstrap_progress(scope).await?.is_some(),
-                    "the newer links broke before the import from the owner ended"
-                );
-                Ok::<_, Failure>(wait_for(&device, peer))
+                assert!(device.replica.rebootstrap_progress(scope).await?.is_some());
+                Ok::<_, Failure>(retry_at(&device, peer))
             };
-            let (_, waiting) = tokio::join!(device.sync(&*transport), newer_links);
-            let waiting = waiting?;
-            settled(&device).await;
-            assert!(waiting > Some(Duration::from_secs(2)), "{waiting:?}");
+            let waiting = tokio::select! {
+                biased;
+                _ = &mut pass => return Err("the pass ended before the newer links broke".into()),
+                waiting = newer_links => waiting?,
+            };
+            assert!(waiting > Some(tokio::time::Instant::now() + Duration::from_secs(2)));
+            while_time_passes(pass).await?;
             assert_eq!(
-                wait_for(&device, peer),
+                retry_at(&device, peer),
                 waiting,
                 "an import from the owner shortens the wait for a peer that sent nothing"
             );
-            drop(no_pass_of_its_own);
             for node in [&owner, &device, &other] {
-                node.detach().await;
+                node.start_in(crate::SyncMode::Manual);
+            }
+            drop(blocking);
+            for node in [&owner, &device, &other] {
+                while_time_passes(node.detach()).await;
             }
             Ok(())
         }))

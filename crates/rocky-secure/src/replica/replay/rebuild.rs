@@ -848,11 +848,29 @@ impl<A: RowApplication> Inner<A> {
             Err(_) => return Ok(Some(BTreeSet::new())),
         };
         if !self.cuts_a_rebuild_waits_for(domain).await?.is_empty()
-            || !self.holds_replay_keys(None).await?
+            || !self.holds_the_keys_of_a_rebuild(&start).await?
         {
             return Ok(Some(BTreeSet::new()));
         }
         Ok(Some(start.cleared.into_iter().collect()))
+    }
+    async fn holds_the_keys_of_a_rebuild(&self, start: &RebuildStart) -> Result<bool, Error> {
+        for scope in self.scopes_lacking_a_key().await? {
+            if scope.domain != start.domain || !self.replayed_scope(scope) {
+                continue;
+            }
+            let id = self.find_scope_id(scope).await?;
+            let Some(id) = id.filter(|id| !start.lacking.contains(id)) else {
+                continue;
+            };
+            let base = self.path_base(id).await?;
+            let floor = base.map_or(0, |((_, position), _)| position);
+            let applied = super::super::keys::APPLIED_WRITES;
+            if !self.holds_the_keys_of(applied, id, floor).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub(in crate::replica) fn rederive_replayed(
         &self,

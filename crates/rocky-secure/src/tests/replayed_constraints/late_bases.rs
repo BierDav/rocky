@@ -1,6 +1,6 @@
 use super::late_keys::{
     APPLIED, WITHOUT_SEATS, add, dropped, follow_the_same_path, install_key_of, noted,
-    only_linked_by_a_rule, outcome, replays, stored, write,
+    only_linked_by_a_rule, outcome, replays, seal_through, stored, write,
 };
 use super::late_scopes::also_linked_to_bans;
 use super::*;
@@ -426,33 +426,49 @@ async fn a_note_of_another_partition_waits_along_and_blocks_nothing() {
     assert_eq!(elsewhere().await, only_the_first(false));
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_note_waits_while_the_rebuild_lacks_a_key_of_another_partition() {
+async fn a_note_waits_for_a_lost_key_of_another_partition(sealed: bool) {
     let all = only_linked_by_a_rule(Some(1)).with_extra_tenant(2);
-    let mut late = opened(all, "a lost key elsewhere".into(), WITHOUT_SEATS).await;
+    let case = format!("a lost key elsewhere, sealed: {sealed}");
+    let mut late = opened(all, case.clone(), WITHOUT_SEATS).await;
     let other = late.c.for_tenant(2);
-    let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
+    let replica = &late.device.replica;
     let elsewhere = write(&other, &mut late.source, &[add(&other, "members", "one")]).await;
+    late.device.receive(&elsewhere).await;
+    let only_elsewhere = replica.seal_frontier(late.c.domain, false).await.unwrap();
+    let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
     late.second = write(&late.c, &mut late.apart, &[add(&late.c, "members", "two")]).await;
-    for frames in [&first, &elsewhere, &late.second] {
+    for frames in [&first, &late.second] {
         late.device.receive(frames).await;
     }
-    late.device.replica.forget_key(other.scope("members")).await;
+    if sealed {
+        seal_through(&late.c, &late.device, only_elsewhere).await;
+    }
+    assert_eq!(
+        outcome(&other, &late.device, &elsewhere).await,
+        Some(TransactionOutcome::Applied { sealed })
+    );
+    replica.forget_key(other.scope("members")).await;
     install_key_of(&late.c, &late.device, "seats").await;
-    let one_of_two = "SELECT name FROM members WHERE tenant=1 ORDER BY name";
-    assert_eq!(
-        read(&late.device, &late.c, WITHOUT_SEATS, one_of_two).await,
-        both().0
-    );
+    let here = "SELECT name FROM members WHERE tenant=1 ORDER BY name";
+    let here = async || read(&late.device, &late.c, WITHOUT_SEATS, here).await;
+    assert_eq!(here().await, both().0, "{case}");
     install_key_of(&other, &late.device, "members").await;
-    assert_eq!(
-        read(&late.device, &late.c, WITHOUT_SEATS, one_of_two).await,
-        only_the_first(false).0
-    );
+    assert_eq!(here().await, only_the_first(false).0, "{case}");
     assert_eq!(
         outcome(&late.c, &late.device, &late.second).await,
-        dropped(false)
+        dropped(false),
+        "{case}"
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_note_waits_while_the_rebuild_lacks_a_key_of_another_partition() {
+    a_note_waits_for_a_lost_key_of_another_partition(false).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_note_waits_while_the_rebuild_lacks_a_key_of_sealed_writes() {
+    a_note_waits_for_a_lost_key_of_another_partition(true).await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

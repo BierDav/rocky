@@ -2,6 +2,8 @@ use super::*;
 
 const KEY_EPOCHS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_key_epochs(scope BLOB NOT NULL,generation BLOB NOT NULL,key_hash BLOB NOT NULL,PRIMARY KEY(scope,generation))";
 pub(super) const SCHEMA: &[&str] = &[KEY_EPOCHS_TABLE];
+const OPEN_WRITES: &str = "SELECT COALESCE(o.header,x'') FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND (a.position IS NULL OR a.position>?)";
+pub(super) const APPLIED_WRITES: &str = "SELECT COALESCE(o.header,x'') FROM secure_applied a LEFT JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>?";
 fn key_hash(key: &[u8; 32]) -> Vec<u8> {
     rocky_core::commitment("rocky.scope-key.v1", key).to_vec()
 }
@@ -30,14 +32,13 @@ impl<A: RowApplication> Inner<A> {
     pub(super) fn opening_keys(&self) -> impl Iterator<Item = &KeyMaterial> {
         self.config.keys.iter().chain(&self.history)
     }
-    pub(super) async fn holds_replay_keys(
-        &self,
-        behind: Option<&BTreeMap<i64, i64>>,
-    ) -> Result<bool, Error> {
-        let held: BTreeSet<_> = self
-            .opening_keys()
+    fn held_key_epochs(&self) -> BTreeSet<(ResourceScope, rocky_core::KeyEpoch)> {
+        self.opening_keys()
             .map(|key| (key.scope, key.generation))
-            .collect();
+            .collect()
+    }
+    pub(super) async fn scopes_lacking_a_key(&self) -> Result<BTreeSet<ResourceScope>, Error> {
+        let held = self.held_key_epochs();
         let mut missing = BTreeSet::new();
         for row in rows(&self.conn, "SELECT scope,generation FROM secure_keys UNION ALL SELECT scope,generation FROM secure_key_epochs").await? {
             let [SqlValue::Blob(scope), SqlValue::Blob(generation)] = row.as_slice() else {
@@ -48,7 +49,13 @@ impl<A: RowApplication> Inner<A> {
                 missing.insert(scope);
             }
         }
-        for scope in missing {
+        Ok(missing)
+    }
+    pub(super) async fn holds_replay_keys(
+        &self,
+        behind: Option<&BTreeMap<i64, i64>>,
+    ) -> Result<bool, Error> {
+        for scope in self.scopes_lacking_a_key().await? {
             let Some(id) = self.find_scope_id(scope).await? else {
                 continue;
             };
@@ -56,19 +63,28 @@ impl<A: RowApplication> Inner<A> {
                 .and_then(|bounds| bounds.get(&id))
                 .copied()
                 .unwrap_or(0);
-            let mut open = self.conn.query(
-                "SELECT COALESCE(o.header,x'') FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.sealed=0 AND (a.position IS NULL OR a.position>?)",
-                [id,through],
-            ).await?;
-            while let Some(row) = open.next().await? {
-                let bytes = row.get::<Vec<u8>>(0)?;
-                if bytes.is_empty() {
-                    return Ok(false);
-                }
-                let header: p2panda_core::Header<Extensions> = decode(&bytes)?;
-                if !held.contains(&(header.extensions.scope, header.extensions.generation)) {
-                    return Ok(false);
-                }
+            if !self.holds_the_keys_of(OPEN_WRITES, id, through).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub(super) async fn holds_the_keys_of(
+        &self,
+        headers: &str,
+        id: i64,
+        after: i64,
+    ) -> Result<bool, Error> {
+        let held = self.held_key_epochs();
+        let mut writes = self.conn.query(headers, [id, after]).await?;
+        while let Some(row) = writes.next().await? {
+            let bytes = row.get::<Vec<u8>>(0)?;
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            let header: p2panda_core::Header<Extensions> = decode(&bytes)?;
+            if !held.contains(&(header.extensions.scope, header.extensions.generation)) {
+                return Ok(false);
             }
         }
         Ok(true)

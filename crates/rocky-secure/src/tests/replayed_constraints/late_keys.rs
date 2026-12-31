@@ -14,26 +14,41 @@ pub(super) async fn install_key_of(c: &Constrained, device: &Device, table: &str
 }
 
 pub(super) async fn seal_through(c: &Constrained, device: &Device, advances: Vec<AuthorMark>) {
-    let tip = device.replica.followed_tip().await;
-    let seal = SignedSeal::sign(
-        SealStatement {
-            format: SEAL_FORMAT,
-            scope: c.domain,
-            tip,
-            advances,
-            abandoned: Vec::new(),
-            action: SealAction::Continue {
-                schema: c.app().manifest().hash(),
+    seal_through_the_first_of(c, device, vec![advances]).await;
+}
+
+pub(super) async fn seal_through_the_first_of(
+    c: &Constrained,
+    device: &Device,
+    seals: Vec<Vec<AuthorMark>>,
+) {
+    let mut tip = device.replica.followed_tip().await;
+    let (mut statements, mut ids) = (Vec::new(), Vec::new());
+    for advances in seals {
+        let seal = SignedSeal::sign(
+            SealStatement {
+                format: SEAL_FORMAT,
+                scope: c.domain,
+                tip,
+                advances,
+                abandoned: Vec::new(),
+                action: SealAction::Continue {
+                    schema: c.app().manifest().hash(),
+                },
             },
-        },
-        &c.publisher,
-    )
-    .unwrap();
-    let id = seal.id().unwrap();
-    let next = seal.successor().unwrap().unwrap();
+            &c.publisher,
+        )
+        .unwrap();
+        ids.push(seal.id().unwrap());
+        let next = seal.successor().unwrap().unwrap();
+        statements.push(TipStatement::Seal(seal));
+        statements.push(bookmark(c, Some(tip), next));
+        tip = next;
+    }
+    let id = ids[0];
     device
         .replica
-        .publish_tip_statements(&[TipStatement::Seal(seal), bookmark(c, Some(tip), next)])
+        .publish_tip_statements(&statements)
         .await
         .unwrap();
     device.replica.finalize_path(c.domain).await.unwrap();

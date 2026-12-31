@@ -743,6 +743,33 @@ async fn a_publication_staged_without_a_key_is_checked_once_the_key_is_there() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_publication_staged_without_a_key_is_checked_after_another_write_was() {
+    use rocky_core::replay::{DropReason, TransactionOutcome};
+    let mut l = Lineage::new();
+    l.counted_by_tags = true;
+    let s = stage_with_peer(l, 2, 0, None).await;
+    let tags = KeyMaterial::new(s.l.scope("tags"), 1, [41; 32]);
+    s.replica.install_key_epoch(tags).await.unwrap();
+    s.replica.another_write_was_checked_for_test().await;
+    s.replica
+        .author_staged_publication(s.publication)
+        .await
+        .unwrap();
+    s.replica.settle().await.unwrap();
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    assert_eq!(
+        s.replica
+            .transaction_outcome(s.replica.transaction_of(bundle))
+            .await
+            .unwrap(),
+        Some(TransactionOutcome::Dropped {
+            reason: DropReason::Constraint,
+            sealed: false,
+        })
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_finished_publication_states_nothing_while_its_note_names_a_table_held_since() {
     let s = stage_with_peer(Lineage::new(), 1, 1, None).await;
     let step = async || {

@@ -149,11 +149,7 @@ impl<A: RowApplication> Inner<A> {
         if noted.is_empty() || self.workspace.typed.is_none() {
             return Ok(());
         }
-        let held = HeldTables {
-            authority: self.authority,
-            role_and_subscription_writes: self.metadata.role_and_subscription_writes(),
-            projection: self.workspace.typed.clone(),
-        };
+        let held = self.tables_held_now();
         if self
             .unchecked_rules
             .rechecked_with()
@@ -201,6 +197,14 @@ impl<A: RowApplication> Inner<A> {
         }
         *self.unchecked_rules.rechecked_with() = Some(held);
         Ok(())
+    }
+
+    fn tables_held_now(&self) -> HeldTables {
+        HeldTables {
+            authority: self.authority,
+            role_and_subscription_writes: self.metadata.role_and_subscription_writes(),
+            projection: self.workspace.typed.clone(),
+        }
     }
 
     async fn scopes_with_unchecked_rules(&self) -> Result<BTreeSet<i64>, Error> {
@@ -294,6 +298,20 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .never_rechecked
             .store(false, Ordering::Relaxed);
         inner.recheck_skipped_rules().await.unwrap();
+    }
+    pub(crate) async fn another_write_was_checked_for_test(&self) {
+        let inner = self.inner.lock(Class::Background).await;
+        *inner.unchecked_rules.rechecked_with() = Some(inner.tables_held_now());
+    }
+    pub(crate) async fn change_rules_in_place_for_test(
+        &self,
+        schema: rocky_core::LogicalSchema,
+        domain: rocky_core::Scope,
+        readers: BTreeMap<String, Commitment>,
+    ) {
+        let mut inner = self.inner.lock(Class::Background).await;
+        let in_place = inner.switch_in_place(schema, domain, &readers).await;
+        assert!(in_place.unwrap());
     }
     pub(crate) async fn note_for_test(&self, transaction: Commitment, note: &str) {
         let inner = self.inner.lock(Class::Background).await;

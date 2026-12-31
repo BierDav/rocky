@@ -1,7 +1,7 @@
 use super::late_keys::{
     APPLIED, WITHOUT_SEATS, add, credentials_without, dropped, follow_the_same_path,
-    install_key_of, names, names_in, only_linked_by_a_rule, outcome, replays, seal_through, stored,
-    write,
+    install_key_of, names, names_in, only_linked_by_a_rule, outcome, replays, seal_through,
+    seal_through_the_first_of, stored, write,
 };
 use super::*;
 
@@ -402,6 +402,87 @@ async fn a_child_judged_before_its_parent_table_is_subscribed_follows_its_parent
     }
 }
 
+fn one_member_at_most() -> Constrained {
+    let name = serde_json::json!([{"name": "name", "type": "text", "not_null": true}]);
+    let definition = serde_json::json!({
+        "format": 10,
+        "application": "one-member",
+        "tables": [replayed("members", name, serde_json::json!({}))],
+        "assertions": [{"name": "one_member", "select_sql": "SELECT m.id FROM members m WHERE (SELECT COUNT(*) FROM members o) > 1"}],
+    });
+    Constrained::build(definition, None, |_| {})
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_noted_write_is_judged_again_when_its_rule_changes_in_place() {
+    let c = only_linked_by_a_rule(None);
+    let root = rocky_platform::fs::Scratch::new().await;
+    let mut keyed = c.open(&root.path().join("keyed.db")).await;
+    let mut apart = c.open(&root.path().join("apart.db")).await;
+    let path = root.path().join("device.db");
+    let device = open_without(&c, &path, "seats", Comes::Subscribed).await;
+    let first = write(&c, &mut keyed, &[add(&c, "members", "one")]).await;
+    let second = write(&c, &mut apart, &[add(&c, "members", "two")]).await;
+    device.receive(&first).await;
+    device.receive(&second).await;
+    device.replica.settle().await.unwrap();
+    assert_eq!(outcome(&c, &device, &second).await, APPLIED);
+    let mut changed = c.schema.clone();
+    changed.assertions = one_member_at_most().schema.assertions;
+    let readers = c.names().into_iter();
+    let readers = readers.map(|name| (name.to_string(), c.scope(name).encryption));
+    device
+        .replica
+        .change_rules_in_place_for_test(changed, c.domain, readers.collect())
+        .await;
+    device.replica.settle().await.unwrap();
+    assert_eq!(outcome(&c, &device, &second).await, dropped(false));
+    let session = device.session_over(&c, WITHOUT_SEATS).await;
+    assert_eq!(names_in(&session).await, ["one"]);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_judges_again_what_was_judged_with_a_table_that_is_no_longer_held() {
+    for tenant in [None, Some(1)] {
+        let c = only_linked_by_a_rule(tenant);
+        let root = rocky_platform::fs::Scratch::new().await;
+        let mut keyed = c.open(&root.path().join("keyed.db")).await;
+        let mut apart = c.open(&root.path().join("apart.db")).await;
+        let mut third = c.open(&root.path().join("third.db")).await;
+        let device = c.open(&root.path().join("device.db")).await;
+        follow_the_same_path(&c, &keyed, &[&apart, &third, &device]).await;
+        let note = write(&c, &mut keyed, &[add(&c, "notes", "first")]).await;
+        device.receive(&note).await;
+        let before_the_members = device.replica.seal_frontier(c.domain, false).await.unwrap();
+        let first = write(&c, &mut keyed, &[add(&c, "members", "one")]).await;
+        let second = write(&c, &mut apart, &[add(&c, "members", "two")]).await;
+        let last = write(&c, &mut third, &[add(&c, "members", "three")]).await;
+        device.receive(&first).await;
+        device.receive(&second).await;
+        assert_eq!(outcome(&c, &device, &second).await, dropped(false));
+        for name in WITHOUT_SEATS {
+            device.replica.subscribe(c.scope(name)).await.unwrap();
+        }
+        device
+            .replica
+            .set_role(crate::RoleConfig {
+                role: crate::ReplicaRole::Partial,
+            })
+            .await
+            .unwrap();
+        device.receive(&last).await;
+        assert_eq!(outcome(&c, &device, &last).await, APPLIED, "{tenant:?}");
+        let before = replays(&device).await;
+        seal_through(&c, &device, before_the_members).await;
+        assert!(
+            replays(&device).await > before,
+            "the seal replays what was judged with the seats: {tenant:?}"
+        );
+        let session = device.session_over(&c, WITHOUT_SEATS).await;
+        assert_eq!(names_in(&session).await, ["one", "three", "two"]);
+    }
+}
+
 fn also_linked_to_bans(tenant: Option<i64>) -> Constrained {
     let table = |name: &str, column: &str, kind: &str| {
         let mut columns = vec![serde_json::json!({"name": column, "type": kind, "not_null": true})];
@@ -438,6 +519,40 @@ fn also_linked_to_bans(tenant: Option<i64>) -> Constrained {
         ],
     });
     Constrained::build(definition, tenant, |_| {})
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_replays_a_noted_write_while_another_linked_table_lacks_a_write() {
+    for lacks_a_ban in [false, true] {
+        let c = also_linked_to_bans(None);
+        let root = rocky_platform::fs::Scratch::new().await;
+        let mut keyed = c.open(&root.path().join("keyed.db")).await;
+        let mut apart = c.open(&root.path().join("apart.db")).await;
+        let path = root.path().join("device.db");
+        let device = open_without(&c, &path, "seats", Comes::Subscribed).await;
+        follow_the_same_path(&c, &keyed, &[&apart, &device]).await;
+        let note = write(&c, &mut keyed, &[add(&c, "notes", "first")]).await;
+        device.receive(&note).await;
+        let before_the_members = device.replica.seal_frontier(c.domain, false).await.unwrap();
+        let first = write(&c, &mut keyed, &[add(&c, "members", "one")]).await;
+        device.receive(&first).await;
+        let mut seals = vec![before_the_members];
+        if lacks_a_ban {
+            let _never_received = write(&c, &mut keyed, &[add(&c, "bans", "x")]).await;
+            seals.push(keyed.replica.seal_frontier(c.domain, false).await.unwrap());
+        }
+        let second = write(&c, &mut apart, &[add(&c, "members", "two")]).await;
+        device.receive(&second).await;
+        assert_eq!(outcome(&c, &device, &second).await, APPLIED);
+        let before = replays(&device).await;
+        seal_through_the_first_of(&c, &device, seals).await;
+        assert_eq!(
+            replays(&device).await > before,
+            lacks_a_ban,
+            "lacks a ban: {lacks_a_ban}"
+        );
+        assert_eq!(outcome(&c, &device, &second).await, APPLIED);
+    }
 }
 
 struct SeveralTenants {

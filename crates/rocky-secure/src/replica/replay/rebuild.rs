@@ -80,6 +80,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
 
+    pub(crate) async fn make_the_alignment_costly_and_write_for_test(
+        &self,
+        domain: rocky_core::Scope,
+    ) {
+        let inner = self.inner.lock(Class::Background).await;
+        let stamp = inner.alignment_stamp(domain).unwrap();
+        let known = inner.cached_alignment(&stamp).unwrap();
+        inner.remember_alignment(stamp, known, 5_000);
+        inner
+            .conn
+            .execute("UPDATE secure_applied SET position=position", ())
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn forget_why_frames_wait(&self) {
         self.inner.lock(Class::Background).await.waits.clear();
     }

@@ -550,3 +550,89 @@ async fn an_outcome_held_back_by_a_waiting_note_is_not_taken_at_every_pass() {
         dropped(false)
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_waiting_note_is_asked_again_once_a_postponed_answer_is_paid_for() {
+    let late = a_note_beside_bans_without_a_base(None).await;
+    let (replica, domain) = (&late.device.replica, late.c.domain);
+    install_key_of(&late.c, &late.device, "seats").await;
+    late.settle().await;
+    assert_eq!(replica.clock_wait().await.unwrap(), None);
+    replica
+        .make_the_alignment_costly_and_write_for_test(domain)
+        .await;
+    assert!(
+        replica.clock_wait().await.unwrap().is_some(),
+        "a postponed answer wakes the device for the waiting note"
+    );
+    replica.settle().await.unwrap();
+    let (replayed, asked) = late.work().await;
+    replica.settle().await.unwrap();
+    assert_eq!(
+        late.work().await,
+        (replayed, asked + 1),
+        "nothing else changes, and the note is asked again"
+    );
+    for _ in 0..2 {
+        replica.rederive().await.unwrap();
+        replica.settle().await.unwrap();
+    }
+    assert_eq!(replica.clock_wait().await.unwrap(), None);
+    let before = late.work().await;
+    replica.settle().await.unwrap();
+    assert_eq!(late.work().await, before);
+    late.import("bans").await;
+    late.settle().await;
+    late.assert_shows(only_the_first(false), "the base of the bans")
+        .await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_note_in_a_table_the_rebuild_leaves_out_waits_beside_one_it_judges() {
+    let all = only_linked_by_a_rule(Some(1)).with_extra_tenant(2);
+    let mut late = opened(all, "left out".into(), WITHOUT_SEATS).await;
+    let other = late.c.for_tenant(2);
+    let replica = &late.device.replica;
+    let lost = write(&other, &mut late.source, &[add(&other, "members", "one")]).await;
+    late.device.receive(&lost).await;
+    let covers_the_lost = replica.seal_frontier(late.c.domain, false).await.unwrap();
+    seal_through(&late.c, &late.device, covers_the_lost).await;
+    replica
+        .drop_local_history_for_test(other.scope("members"))
+        .await;
+    let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;
+    late.second = write(&late.c, &mut late.apart, &[add(&late.c, "members", "two")]).await;
+    let elsewhere = write(&other, &mut late.apart, &[add(&other, "members", "two")]).await;
+    for frames in [&first, &late.second, &elsewhere] {
+        late.device.receive(frames).await;
+    }
+    assert_eq!(noted(&late.device).await, 3);
+    let marks = "SELECT COUNT(*) FROM secure_replayed_rederive";
+    let marked = stored(&late.device, marks).await;
+    let mut keys = Vec::new();
+    for c in [&late.c, &other] {
+        let scope = c.scope("seats");
+        keys.push(KeyMaterial::new(scope, 1, c.key(scope)));
+    }
+    replica.install_key_epochs(keys).await.unwrap();
+    assert_eq!(
+        outcome(&late.c, &late.device, &late.second).await,
+        dropped(false)
+    );
+    assert_eq!(
+        (
+            noted(&late.device).await,
+            stored(&late.device, marks).await,
+            outcome(&other, &late.device, &elsewhere).await
+        ),
+        (1, marked, APPLIED),
+        "the table that lacks a sealed write keeps its note and gets no mark"
+    );
+    late.device.receive(&lost).await;
+    late.settle().await;
+    assert_eq!(noted(&late.device).await, 0);
+    assert_eq!(
+        outcome(&other, &late.device, &elsewhere).await,
+        dropped(false)
+    );
+}

@@ -40,12 +40,17 @@ async fn an_import_that_keeps_moving_is_retried_soon_after_every_break() -> Resu
                 Some((&owner, crate::Access::Full)),
             )
             .await?;
-            joined(&device, &owner).await?;
             for handle in 0..ROWS {
                 add_long(&owner, handle).await?;
             }
             owner.seal_followed(owner.domain().scope).await?;
             compact_and_prune(&owner, scope).await?;
+            joined(&device, &owner).await?;
+            assert_eq!(
+                device.replica.followed_tip().await,
+                owner.replica.followed_tip().await,
+                "a tip learned during the import would clear every wait once"
+            );
             targets(&device, std::slice::from_ref(&owner)).await?;
             live_links::relink(&device, &hub, "device", true).await?;
             let peer = owner.replica.node_key();

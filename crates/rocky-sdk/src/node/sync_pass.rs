@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, ops::ControlFlow};
 
 const PEER_BATCH: usize = 4;
 const COVERED_PEER_DIAL: Duration = Duration::from_secs(15);
+const CHANGES_OF_A_BROKEN_LINK: std::ops::RangeInclusive<u64> = 1..=2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassKind {
@@ -948,7 +949,8 @@ impl Node {
             Err(_) => {
                 state.generation == target.stamp.generation
                     || (imported_since_start
-                        && state.generation == target.stamp.generation.wrapping_add(1)
+                        && CHANGES_OF_A_BROKEN_LINK
+                            .contains(&state.generation.wrapping_sub(target.stamp.generation))
                         && state.link
                         && state.link_retry.deadline().is_some()
                         && self

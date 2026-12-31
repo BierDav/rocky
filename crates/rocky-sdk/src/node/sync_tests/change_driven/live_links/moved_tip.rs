@@ -86,132 +86,203 @@ impl AsyncWrite for HeldAfterTheOpening {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DuringTheHandshake {
     Nothing,
-    OwnSeal,
+    DialerSeals,
+    AcceptorSeals,
 }
 
-async fn reconnect(a: &Arc<Node>, b: &Arc<Node>, event: DuringTheHandshake) -> Result<(), Failure> {
-    let (a_service, b_service) = (a.current().ok_or("service")?, b.current().ok_or("service")?);
-    let b_key = Settings::node_key(&b.vault)?.public_key();
-    let (a_settings, b_settings) = (
-        a.settings.lock().await.clone(),
-        b.settings.lock().await.clone(),
-    );
-    let (near, far) = tokio::io::duplex(STREAM_BYTES);
-    let (near, settled, release) = HeldAfterTheOpening::new(near);
-    let passes = (a.syncing.lock().await, b.syncing.lock().await);
-    let publications = (
-        a_service.live.publishing.lock().await,
-        b_service.live.publishing.lock().await,
-    );
-    let (dialed, accepted, moved) = tokio::join!(
-        a.admit_link(
-            a_service.clone(),
-            Stream::new(near),
-            Some(rocky_secure::PeerId::of(b_key)),
-            a_settings,
-            None,
-        ),
-        b.admit_link(b_service.clone(), Stream::new(far), None, b_settings, None),
-        async {
-            settled.await?;
-            if event == DuringTheHandshake::OwnSeal {
-                let before = a.replica.followed_tip().await;
-                a.seal_followed(a.domain().scope).await?;
-                assert_ne!(a.replica.followed_tip().await, before);
-            }
-            release.send(()).map_err(|()| "the handshake ended early")?;
-            Ok::<_, Failure>(())
+struct Pair {
+    _root: tempfile::TempDir,
+    owner: Arc<Node>,
+    member: Arc<Node>,
+    event: DuringTheHandshake,
+}
+
+impl Pair {
+    async fn linked(event: DuringTheHandshake) -> Result<Self, Failure> {
+        let root = tempfile::tempdir()?;
+        let hub = Arc::new(Hub::default());
+        let owner = enrolled(&root.path().join("owner"), &hub, "owner", None).await?;
+        owner.follow_main().await?;
+        let member = enrolled(
+            &root.path().join("member"),
+            &hub,
+            "member",
+            Some((&owner, crate::Access::Full)),
+        )
+        .await?;
+        let pair = Self {
+            _root: root,
+            owner,
+            member,
+            event,
+        };
+        let (dialer, acceptor) = pair.sides();
+        targets(dialer, std::slice::from_ref(acceptor)).await?;
+        let name = match event {
+            DuringTheHandshake::AcceptorSeals => "member",
+            _ => "owner",
+        };
+        relink(dialer, &hub, name, true).await?;
+        start(&pair.owner, true).await?;
+        start(&pair.member, true).await?;
+        pair.until_linked().await;
+        assert_eq!(
+            dialer
+                .current()
+                .ok_or("service")?
+                .live
+                .dialed(acceptor.replica.node_key()),
+            Some(true),
+            "the reconnect replaces a link of the same direction"
+        );
+        assert!(pair.member.replica.followed_bookmark().await.is_some());
+        pair.assert_one_tip("before the reconnect").await;
+        Ok(pair)
+    }
+
+    fn sides(&self) -> (&Arc<Node>, &Arc<Node>) {
+        match self.event {
+            DuringTheHandshake::AcceptorSeals => (&self.member, &self.owner),
+            _ => (&self.owner, &self.member),
         }
-    );
-    dialed?;
-    accepted?;
-    moved?;
-    assert_eq!(
-        a_service
-            .live
-            .linked_scope(b_key, a.app_scopes()[0])
-            .is_some(),
-        event == DuringTheHandshake::Nothing,
-        "only the seal makes the dialer refuse every table of this session"
-    );
-    drop((passes, publications));
-    Ok(())
+    }
+
+    async fn until_linked(&self) {
+        until(|| {
+            [&self.owner, &self.member]
+                .iter()
+                .all(|node| node.current().is_some_and(|link| link.live.len() == 1))
+        })
+        .await;
+        settled(&self.owner).await;
+        settled(&self.member).await;
+    }
+
+    async fn assert_one_tip(&self, when: &str) {
+        assert_eq!(
+            self.owner.replica.followed_tip().await,
+            self.member.replica.followed_tip().await,
+            "{when}"
+        );
+    }
+
+    fn owner_links_a_table(&self) -> bool {
+        self.owner.current().is_some_and(|service| {
+            service
+                .live
+                .linked_scope(self.member.replica.node_key(), self.owner.app_scopes()[0])
+                .is_some()
+        })
+    }
+
+    async fn reconnect(&self) -> Result<(), Failure> {
+        let (dialer, acceptor) = self.sides();
+        let services = (
+            dialer.current().ok_or("service")?,
+            acceptor.current().ok_or("service")?,
+        );
+        let settings = (
+            dialer.settings.lock().await.clone(),
+            acceptor.settings.lock().await.clone(),
+        );
+        let (near, far) = tokio::io::duplex(STREAM_BYTES);
+        let (near, far, settled, release) = match self.event {
+            DuringTheHandshake::AcceptorSeals => {
+                let (far, settled, release) = HeldAfterTheOpening::new(far);
+                (Stream::new(near), Stream::new(far), settled, release)
+            }
+            _ => {
+                let (near, settled, release) = HeldAfterTheOpening::new(near);
+                (Stream::new(near), Stream::new(far), settled, release)
+            }
+        };
+        let passes = (dialer.syncing.lock().await, acceptor.syncing.lock().await);
+        let publications = (
+            services.0.live.publishing.lock().await,
+            services.1.live.publishing.lock().await,
+        );
+        let (dialed, accepted, moved) = tokio::join!(
+            dialer.admit_link(
+                services.0.clone(),
+                near,
+                Some(rocky_secure::PeerId::of(acceptor.replica.node_key())),
+                settings.0,
+                None,
+            ),
+            acceptor.admit_link(services.1.clone(), far, None, settings.1, None),
+            async {
+                settled.await?;
+                self.happens().await?;
+                release.send(()).map_err(|()| "the handshake ended early")?;
+                Ok::<_, Failure>(())
+            }
+        );
+        dialed?;
+        accepted?;
+        moved?;
+        assert_eq!(
+            self.owner_links_a_table(),
+            self.event == DuringTheHandshake::Nothing,
+            "only a moved tip makes the owner refuse every table of this session"
+        );
+        drop((passes, publications));
+        Ok(())
+    }
+
+    async fn happens(&self) -> Result<(), Failure> {
+        let before = self.owner.replica.followed_tip().await;
+        match self.event {
+            DuringTheHandshake::Nothing => return Ok(()),
+            DuringTheHandshake::DialerSeals | DuringTheHandshake::AcceptorSeals => {
+                self.owner.seal_followed(self.owner.domain().scope).await?;
+            }
+        }
+        assert_ne!(self.owner.replica.followed_tip().await, before);
+        Ok(())
+    }
+
+    async fn a_later_write_arrives(&self) -> Result<(), Failure> {
+        for _ in 0..5 {
+            let_every_task_run().await;
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        let_every_task_run().await;
+        self.until_linked().await;
+        self.assert_one_tip("the exchange after the reconnect carries the moved tip")
+            .await;
+
+        add(&self.owner, 1).await?;
+        for _ in 0..MINUTES {
+            let_every_task_run().await;
+            if rows(&self.member).await? == ["1"] {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(
+            rows(&self.member).await?,
+            ["1"],
+            "the devices are linked and follow one tip, yet a write made after the reconnect waits for {MINUTES} minutes"
+        );
+        Ok(())
+    }
+
+    async fn detach(&self) {
+        self.owner.detach().await;
+        self.member.detach().await;
+    }
 }
 
 async fn a_later_write_arrives_after(event: DuringTheHandshake) -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(frozen(async {
-            let root = tempfile::tempdir()?;
-            let hub = Arc::new(Hub::default());
-            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
-            a.follow_main().await?;
-            let b = enrolled(
-                &root.path().join("b"),
-                &hub,
-                "b",
-                Some((&a, crate::Access::Full)),
-            )
-            .await?;
-            targets(&a, std::slice::from_ref(&b)).await?;
-            relink(&a, &hub, "a", true).await?;
-            start(&a, true).await?;
-            start(&b, true).await?;
-            let b_key = Settings::node_key(&b.vault)?.public_key();
-            until(|| {
-                a.current().is_some_and(|s| s.live.len() == 1)
-                    && b.current().is_some_and(|s| s.live.len() == 1)
-            })
-            .await;
-            assert_eq!(
-                a.current().ok_or("service")?.live.dialed(b_key),
-                Some(true),
-                "the reconnect replaces a link of the same direction"
-            );
-            settled(&a).await;
-            settled(&b).await;
-            assert!(b.replica.followed_bookmark().await.is_some());
-            assert_eq!(
-                a.replica.followed_tip().await,
-                b.replica.followed_tip().await
-            );
-
-            reconnect(&a, &b, event).await?;
-            for _ in 0..5 {
-                let_every_task_run().await;
-                tokio::time::advance(Duration::from_secs(60)).await;
-            }
-            let_every_task_run().await;
-            until(|| {
-                a.current().is_some_and(|s| s.live.len() == 1)
-                    && b.current().is_some_and(|s| s.live.len() == 1)
-            })
-            .await;
-            settled(&a).await;
-            settled(&b).await;
-            assert_eq!(
-                a.replica.followed_tip().await,
-                b.replica.followed_tip().await,
-                "the exchange after the reconnect carries the moved tip"
-            );
-
-            add(&a, 1).await?;
-            for _ in 0..MINUTES {
-                let_every_task_run().await;
-                if rows(&b).await? == ["1"] {
-                    break;
-                }
-                tokio::time::advance(Duration::from_secs(60)).await;
-            }
-            assert_eq!(
-                rows(&b).await?,
-                ["1"],
-                "the devices are linked and follow one tip, yet a write made after the reconnect waits for {MINUTES} minutes"
-            );
-            a.detach().await;
-            b.detach().await;
+            let pair = Pair::linked(event).await?;
+            pair.reconnect().await?;
+            pair.a_later_write_arrives().await?;
+            pair.detach().await;
             Ok(())
         }))
         .await
@@ -224,5 +295,11 @@ async fn a_write_after_a_plain_reconnect_reaches_the_linked_peer() -> Result<(),
 
 #[tokio::test(start_paused = true)]
 async fn a_write_after_sealing_during_a_reconnect_reaches_the_linked_peer() -> Result<(), Failure> {
-    a_later_write_arrives_after(DuringTheHandshake::OwnSeal).await
+    a_later_write_arrives_after(DuringTheHandshake::DialerSeals).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_after_the_acceptor_sealed_during_a_reconnect_reaches_the_linked_peer()
+-> Result<(), Failure> {
+    a_later_write_arrives_after(DuringTheHandshake::AcceptorSeals).await
 }

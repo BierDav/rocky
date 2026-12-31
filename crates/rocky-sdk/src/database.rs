@@ -1061,6 +1061,7 @@ async fn install_group_keys(
     domain: &crate::domain::Domain,
 ) -> Result<(), Failure> {
     let granted = settings.granted(domain);
+    let mut keys = Vec::new();
     for partition in settings.partitions(domain)? {
         for member in &partition.members {
             if granted.contains(&member.scope) {
@@ -1071,13 +1072,12 @@ async fn install_group_keys(
             if settings.reads_partition(domain, member) {
                 let newest_first = partition.record.epochs.iter().rev();
                 for epoch in newest_first {
-                    replica
-                        .install_key_epoch(partition.key(vault, member, *epoch)?)
-                        .await?;
+                    keys.push(partition.key(vault, member, *epoch)?);
                 }
             }
         }
     }
+    replica.install_key_epochs(keys).await?;
     Ok(())
 }
 

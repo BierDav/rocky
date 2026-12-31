@@ -229,12 +229,31 @@ impl<A: RowApplication> Inner<A> {
 
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn install_key_epoch(&self, key: KeyMaterial) -> Result<(), Error> {
+        self.install_key_epochs(vec![key]).await
+    }
+    pub async fn install_key_epochs(&self, keys: Vec<KeyMaterial>) -> Result<(), Error> {
+        let (mut added, mut refused) = (false, None);
+        for key in keys {
+            match self.add_key_epoch(key).await {
+                Ok(new) => added |= new,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        if added {
+            self.settle().await?;
+        }
+        refused.map_or(Ok(()), Err)
+    }
+    pub(crate) async fn add_key_epoch(&self, key: KeyMaterial) -> Result<bool, Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         let time = now()?;
         let scope = key.scope;
         if let Some(held) = inner.opening_key(key.scope, key.generation) {
             return if held.key == key.key {
-                Ok(())
+                Ok(false)
             } else {
                 Err(denied("key differs from retained crypto state"))
             };
@@ -281,9 +300,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
         }
         inner.bump_authority();
-        drop(inner);
-        self.settle().await?;
-        Ok(())
+        Ok(true)
     }
     pub async fn retire_key_epoch(
         &self,

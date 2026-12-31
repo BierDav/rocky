@@ -401,3 +401,175 @@ async fn a_child_judged_before_its_parent_table_is_subscribed_follows_its_parent
         }
     }
 }
+
+fn also_linked_to_bans(tenant: Option<i64>) -> Constrained {
+    let table = |name: &str, column: &str, kind: &str| {
+        let mut columns = vec![serde_json::json!({"name": column, "type": kind, "not_null": true})];
+        let mut rest = serde_json::json!({});
+        if tenant.is_some() {
+            columns
+                .push(serde_json::json!({"name": "tenant", "type": "integer", "not_null": true}));
+            rest = serde_json::json!({
+                "primary_key": ["tenant", "id"], "partition_by": ["tenant"], "partition_group": "tenants",
+            });
+        }
+        replayed(name, columns.into(), rest)
+    };
+    let [others, seats, bans] = match tenant {
+        Some(_) => [
+            " WHERE o.tenant = m.tenant",
+            " WHERE s.tenant = m.tenant",
+            " AND b.tenant = m.tenant",
+        ],
+        None => ["", "", ""],
+    };
+    let definition = serde_json::json!({
+        "format": 10,
+        "application": "seats-and-bans",
+        "tables": [
+            table("bans", "name", "text"),
+            table("members", "name", "text"),
+            table("notes", "body", "text"),
+            table("seats", "amount", "integer"),
+        ],
+        "assertions": [
+            {"name": "enough_seats", "select_sql": format!("SELECT m.id FROM members m WHERE (SELECT COUNT(*) FROM members o{others}) > (SELECT COALESCE(MIN(s.amount), 1) FROM seats s{seats})")},
+            {"name": "not_banned", "select_sql": format!("SELECT m.id FROM members m JOIN bans b ON b.name = m.name{bans}")},
+        ],
+    });
+    Constrained::build(definition, tenant, |_| {})
+}
+
+struct SeveralTenants {
+    all: Constrained,
+    each: Vec<Constrained>,
+    second: Vec<Vec<EncryptedFrame>>,
+}
+
+impl SeveralTenants {
+    async fn received_by(device: &Device, all: Constrained, root: &Path) -> Self {
+        let mut keyed = all.open(&root.join("keyed.db")).await;
+        let mut apart = all.open(&root.join("apart.db")).await;
+        let each: Vec<_> = [1, 2, 3].map(|tenant| all.for_tenant(tenant)).into();
+        let mut received = Vec::new();
+        for c in &each {
+            let first = write(c, &mut keyed, &[add(c, "members", "one")]).await;
+            let second = write(c, &mut apart, &[add(c, "members", "two")]).await;
+            device.receive(&first).await;
+            device.receive(&second).await;
+            assert_eq!(outcome(c, device, &second).await, APPLIED);
+            received.push(second);
+        }
+        Self {
+            all,
+            each,
+            second: received,
+        }
+    }
+    async fn register_the_seats(&self, device: &Device) -> Vec<KeyMaterial> {
+        let mut keys = Vec::new();
+        for (c, tenant) in self.each.iter().zip([1, 2, 3]) {
+            let scope = c.scope("seats");
+            device
+                .replica
+                .register_partition(
+                    scope,
+                    c.tuple("seats", tenant),
+                    Constrained::partition_name(tenant),
+                )
+                .await
+                .unwrap();
+            keys.push(KeyMaterial::new(scope, 1, self.all.key(scope)));
+        }
+        keys
+    }
+    async fn assert_one_member_each(&self, device: &Device) {
+        for (c, second) in self.each.iter().zip(&self.second) {
+            assert_eq!(outcome(c, device, second).await, dropped(false));
+            let session = device.session_over(c, &["members", "seats"]).await;
+            let sql = format!(
+                "SELECT name FROM members WHERE tenant={}",
+                c.tenant.unwrap()
+            );
+            let rows = session.run(&sql, vec![]).await.unwrap().rows;
+            assert_eq!(rows, [vec![SqlValue::Text("one".into())]]);
+        }
+    }
+}
+
+fn three_tenants() -> Constrained {
+    only_linked_by_a_rule(Some(1))
+        .with_extra_tenant(2)
+        .with_extra_tenant(3)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_keys_of_several_partitions_installed_together_cost_one_rebuild() {
+    let all = three_tenants();
+    let root = rocky_platform::fs::Scratch::new().await;
+    let (path, enrolled) = (root.path().join("device.db"), all.enroll());
+    let device = all
+        .open_registering(&path, &enrolled, WITHOUT_SEATS, WITHOUT_SEATS)
+        .await;
+    let tenants = SeveralTenants::received_by(&device, all, root.path()).await;
+    let work = async || {
+        (
+            replays(&device).await,
+            device.replica.rechecks_of_skipped_rules().await,
+        )
+    };
+    let before = work().await;
+    let keys = tenants.register_the_seats(&device).await;
+    device.replica.install_key_epochs(keys).await.unwrap();
+    let every_write_once = 6;
+    assert_eq!(
+        work().await,
+        (before.0 + every_write_once, before.1 + 1),
+        "one rebuild and one check for three partitions"
+    );
+    tenants.assert_one_member_each(&device).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_stop_between_the_keys_of_several_linked_tables_loses_no_check() {
+    for added_before_the_stop in 0..=2 {
+        let c = also_linked_to_bans(Some(1));
+        let root = rocky_platform::fs::Scratch::new().await;
+        let (path, enrolled) = (root.path().join("device.db"), c.enroll());
+        let mut keyed = c.open(&root.path().join("keyed.db")).await;
+        let mut apart = c.open(&root.path().join("apart.db")).await;
+        let device = c
+            .open_registering(&path, &enrolled, WITHOUT_SEATS, WITHOUT_SEATS)
+            .await;
+        let first = write(&c, &mut keyed, &[add(&c, "members", "one")]).await;
+        let second = write(&c, &mut apart, &[add(&c, "members", "two")]).await;
+        device.receive(&first).await;
+        device.receive(&second).await;
+        assert_eq!(outcome(&c, &device, &second).await, APPLIED);
+        let mut keys = Vec::new();
+        for name in ["seats", "bans"] {
+            let scope = c.scope(name);
+            let named = (c.tuple(name, 1), Constrained::partition_name(1));
+            device
+                .replica
+                .register_partition(scope, named.0, named.1)
+                .await
+                .unwrap();
+            keys.push(KeyMaterial::new(scope, 1, c.key(scope)));
+        }
+        for key in keys.iter().take(added_before_the_stop) {
+            assert!(device.replica.add_key_epoch(key.clone()).await.unwrap());
+        }
+        device.replica.close().await;
+        let device = c
+            .open_registering(&path, &enrolled, WITHOUT_SEATS, &c.names())
+            .await;
+        device.replica.install_key_epochs(keys).await.unwrap();
+        assert_eq!(
+            outcome(&c, &device, &second).await,
+            dropped(false),
+            "keys added before the stop: {added_before_the_stop}"
+        );
+        assert_eq!(names(&device, &c).await, ["one"]);
+    }
+}

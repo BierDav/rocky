@@ -323,27 +323,35 @@ async fn a_partial_device_granted_the_linked_table_late_drops_the_write_before_i
     .await
 }
 
-async fn checks_after_a_switch(partitions: &[&str]) -> Result<u64, Failure> {
+async fn checks_while_opening_with_a_note_in(partitions: &[&str]) -> Result<u64, Failure> {
     let seating = Seating {
         root: tempfile::tempdir()?,
         hub: Arc::new(Hub::default()),
     };
     let created = seating.configuration("owner", 1)?.create().await?;
     let (owner, identity) = (created.database, Arc::new(created.owner));
+    let late = seating
+        .joined("late", &owner, Access::Role(STEWARD))
+        .await?;
+    let person = late.me().await?.person;
     for name in partitions {
         let values = vec![SqlValue::Text((*name).into())];
-        owner
-            .create_partition(&Partition::new("tenants", values))
-            .await?;
+        let partition = Partition::new("tenants", values);
+        owner.create_partition(&partition).await?;
+        owner.grant_partition(person, &partition).await?;
     }
-    let late = seating.joined("late", &owner, Access::Full).await?;
-    late.close().await?;
-    let configuration = seating.configuration("late", 1)?.fixture_person();
-    let late = Database::host(&configuration, Install::Installed, Arc::default()).await?;
-    late.database.sync_now().await?;
+    for _ in 0..2 {
+        late.sync_now().await?;
+    }
     seating.reaches("late", &["owner"], false);
+    owner.close().await?;
+    let owner = seating
+        .configuration("owner", 2)?
+        .identity(identity)
+        .open()
+        .await?;
     for name in partitions {
-        late.database
+        owner
             .write(async |tx| {
                 let member = vec![SqlValue::Text((*name).into())];
                 tx.execute("INSERT INTO members(tenant,name) VALUES(?,'one')", member)
@@ -352,17 +360,16 @@ async fn checks_after_a_switch(partitions: &[&str]) -> Result<u64, Failure> {
             })
             .await?;
     }
-    owner.close().await?;
-    let owner = seating
-        .configuration("owner", 2)?
-        .identity(identity)
-        .open()
-        .await?;
     seating.reaches("late", &["owner"], true);
-    for _ in 0..3 {
-        let _ = late.database.sync_now().await;
+    for _ in 0..4 {
+        late.sync_now().await?;
     }
-    assert_eq!(version(&late.database).await?, 2);
+    assert_eq!(version(&late).await?, 2);
+    assert_eq!(names(&late).await?.len(), partitions.len());
+    seating.reaches("late", &["owner"], false);
+    late.close().await?;
+    let configuration = seating.configuration("late", 2)?.fixture_person();
+    let late = Database::host(&configuration, Install::Installed, Arc::default()).await?;
     assert_eq!(names(&late.database).await?.len(), partitions.len());
     let node = late.node.upgrade().ok_or("the hosted node stopped")?;
     let checks = node.replica.rechecks_of_skipped_rules().await;
@@ -373,12 +380,12 @@ async fn checks_after_a_switch(partitions: &[&str]) -> Result<u64, Failure> {
 }
 
 #[tokio::test]
-async fn a_schema_switch_checks_the_notes_of_several_partitions_together() -> Result<(), Failure> {
+async fn opening_with_notes_in_several_partitions_checks_them_together() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let one = checks_after_a_switch(&["home"]).await?;
-            let two = checks_after_a_switch(&["home", "away"]).await?;
-            assert!(one > 0, "the switch leaves a note to check");
+            let one = checks_while_opening_with_a_note_in(&["home"]).await?;
+            let two = checks_while_opening_with_a_note_in(&["home", "away"]).await?;
+            assert!(one > 0, "the device opens with a note");
             assert_eq!(
                 two, one,
                 "every partition key is installed before the check"

@@ -4,7 +4,7 @@ use crate::TipStatement;
 use rocky_core::RowApplication;
 use rocky_credentials::{AuthorMark, SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
 
-async fn install_key_of(c: &Constrained, device: &Device, table: &str) {
+pub(super) async fn install_key_of(c: &Constrained, device: &Device, table: &str) {
     let scope = c.scope(table);
     device
         .replica
@@ -13,7 +13,7 @@ async fn install_key_of(c: &Constrained, device: &Device, table: &str) {
         .unwrap();
 }
 
-async fn seal_through(c: &Constrained, device: &Device, advances: Vec<AuthorMark>) {
+pub(super) async fn seal_through(c: &Constrained, device: &Device, advances: Vec<AuthorMark>) {
     let tip = device.replica.followed_tip().await;
     let seal = SignedSeal::sign(
         SealStatement {
@@ -190,7 +190,7 @@ async fn a_seal_judges_a_noted_write_again_even_when_nothing_repaired_it_before(
 
 const UNPARTITIONED_AND_PARTITIONED: [Option<i64>; 2] = [None, Some(1)];
 
-fn only_linked_by_a_rule(tenant: Option<i64>) -> Constrained {
+pub(super) fn only_linked_by_a_rule(tenant: Option<i64>) -> Constrained {
     let table = |name: &str, column: serde_json::Value| {
         let mut columns = vec![column];
         let mut rest = serde_json::json!({});
@@ -226,7 +226,7 @@ fn only_linked_by_a_rule(tenant: Option<i64>) -> Constrained {
 
 const WITHOUT_SEATS: &[&str] = &["members", "notes"];
 
-fn add(c: &Constrained, table: &str, value: &str) -> String {
+pub(super) fn add(c: &Constrained, table: &str, value: &str) -> String {
     let column = if table == "notes" { "body" } else { "name" };
     match c.tenant {
         Some(tenant) => {
@@ -236,14 +236,18 @@ fn add(c: &Constrained, table: &str, value: &str) -> String {
     }
 }
 
-async fn write(c: &Constrained, device: &mut Device, statements: &[String]) -> Vec<EncryptedFrame> {
+pub(super) async fn write(
+    c: &Constrained,
+    device: &mut Device,
+    statements: &[String],
+) -> Vec<EncryptedFrame> {
     device.fresh().await;
     let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
     device.commit(c, &statements).await.unwrap();
     device.fresh().await
 }
 
-async fn names(device: &Device, c: &Constrained) -> Vec<String> {
+pub(super) async fn names(device: &Device, c: &Constrained) -> Vec<String> {
     names_in(&device.session(c).await).await
 }
 
@@ -261,7 +265,7 @@ async fn names_in(session: &crate::SecureSql<TypedRows>) -> Vec<String> {
         .collect()
 }
 
-async fn stored(device: &Device, sql: &str) -> i64 {
+pub(super) async fn stored(device: &Device, sql: &str) -> i64 {
     let inner = device
         .replica
         .inner
@@ -273,7 +277,7 @@ async fn stored(device: &Device, sql: &str) -> i64 {
     }
 }
 
-async fn noted(device: &Device) -> i64 {
+pub(super) async fn noted(device: &Device) -> i64 {
     stored(
         device,
         "SELECT COUNT(*) FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL",
@@ -281,7 +285,7 @@ async fn noted(device: &Device) -> i64 {
     .await
 }
 
-async fn replays(device: &Device) -> u64 {
+pub(super) async fn replays(device: &Device) -> u64 {
     let inner = device
         .replica
         .inner
@@ -292,18 +296,18 @@ async fn replays(device: &Device) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-async fn assert_nothing_blocks(device: &Device) {
+pub(super) async fn assert_nothing_blocks(device: &Device) {
     assert_eq!(device.replica.blockers().await.unwrap(), []);
 }
 
-async fn follow_the_same_path(c: &Constrained, first: &Device, others: &[&Device]) {
+pub(super) async fn follow_the_same_path(c: &Constrained, first: &Device, others: &[&Device]) {
     follow_main(c, &first.replica).await;
     for other in others {
         crate::tests::exchange_graphs(&first.replica, &other.replica, c.domain).await;
     }
 }
 
-async fn outcome(
+pub(super) async fn outcome(
     c: &Constrained,
     device: &Device,
     frames: &[EncryptedFrame],
@@ -315,9 +319,10 @@ async fn outcome(
         .unwrap()
 }
 
-const APPLIED: Option<TransactionOutcome> = Some(TransactionOutcome::Applied { sealed: false });
+pub(super) const APPLIED: Option<TransactionOutcome> =
+    Some(TransactionOutcome::Applied { sealed: false });
 
-fn dropped(sealed: bool) -> Option<TransactionOutcome> {
+pub(super) fn dropped(sealed: bool) -> Option<TransactionOutcome> {
     Some(TransactionOutcome::Dropped {
         reason: DropReason::Constraint,
         sealed,

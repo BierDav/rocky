@@ -15,6 +15,7 @@ mod convergence;
 mod cycles;
 mod import_order;
 mod late_keys;
+mod late_scopes;
 mod orphans;
 mod records;
 mod restrictions;
@@ -413,6 +414,16 @@ impl Constrained {
         Enrolled { node, credentials }
     }
     async fn open_holding(&self, path: &Path, enrolled: &Enrolled, keyed: &[&str]) -> Device {
+        self.open_registering(path, enrolled, keyed, &self.names())
+            .await
+    }
+    async fn open_registering(
+        &self,
+        path: &Path,
+        enrolled: &Enrolled,
+        keyed: &[&str],
+        registered: &[&str],
+    ) -> Device {
         let Enrolled { node, credentials } = enrolled.clone();
         let replica = EncryptedReplica::open(
             path,
@@ -449,7 +460,7 @@ impl Constrained {
             .await
             .unwrap();
         for tenant in self.all_tenants() {
-            for name in self.names() {
+            for name in registered.iter().copied() {
                 let scope = self.partition(name, tenant);
                 replica
                     .register_partition(

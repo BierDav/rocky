@@ -548,6 +548,7 @@ impl NativeSession {
         if let Some(agreed) = agreed
             && let Ok((graph, _)) = self.graph_state(replica).await
             && graph == *agreed
+            && self.follows_same_tip(replica).await
         {
             return Ok(());
         }

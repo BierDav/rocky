@@ -425,6 +425,21 @@ impl Registry {
             entry.control_generation = Some(generation);
         }
     }
+    pub(super) fn readmit_without_tables(
+        &self,
+        peer: PublicKey,
+        id: Option<u64>,
+        exchanged: &[ResourceScope],
+    ) {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get(&peer).filter(|entry| Some(entry.id) == id)
+            && entry.persistent
+            && entry.cursors.is_empty()
+            && !exchanged.is_empty()
+        {
+            entry.close.send_replace(Some(CloseReason::Detached));
+        }
+    }
     pub fn nodes(&self) -> Vec<PublicKey> {
         let mut nodes: Vec<_> = self
             .entries

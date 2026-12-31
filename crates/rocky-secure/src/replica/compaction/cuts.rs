@@ -734,3 +734,30 @@ struct Returned {
     bound: i64,
     changed: bool,
 }
+
+#[cfg(test)]
+impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn lose_writes_a_seal_covers_for_test(&self, scope: ResourceScope) {
+        let (id, cuts) = {
+            let inner = self.inner.lock(Class::Background).await;
+            let id = inner.find_scope_id(scope).await.unwrap().unwrap();
+            let cuts =
+                format!("SELECT scope,depth,seal,domain FROM secure_seal_bounds WHERE scope={id}");
+            (id, rows(&inner.conn, &cuts).await.unwrap())
+        };
+        assert!(!cuts.is_empty(), "a seal covers the table");
+        self.drop_local_history_for_test(scope).await;
+        let inner = self.inner.lock(Class::Background).await;
+        for cut in cuts {
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO secure_seal_bounds(scope,depth,seal,domain) VALUES(?,?,?,?)",
+                    bindings(cut),
+                )
+                .await
+                .unwrap();
+        }
+        inner.doubt_cuts_after(id, None).await.unwrap();
+    }
+}

@@ -601,7 +601,7 @@ async fn a_note_in_a_table_the_rebuild_leaves_out_waits_beside_one_it_judges() {
     let covers_the_lost = replica.seal_frontier(late.c.domain, false).await.unwrap();
     seal_through(&late.c, &late.device, covers_the_lost).await;
     replica
-        .drop_local_history_for_test(other.scope("members"))
+        .lose_writes_a_seal_covers_for_test(other.scope("members"))
         .await;
     replica.forget_key(other.scope("seats")).await;
     let first = write(&late.c, &mut late.source, &[add(&late.c, "members", "one")]).await;

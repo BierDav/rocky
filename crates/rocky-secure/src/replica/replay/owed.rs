@@ -270,7 +270,7 @@ impl<A: RowApplication> Inner<A> {
                 .query(
                     format!(
                         "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=r.txn AND {}) ORDER BY r.txn,r.member",
-                        super::unchecked::UNCHECKED
+                        super::unchecked::WAITING
                     ),
                     [node.as_bytes().to_vec()],
                 )

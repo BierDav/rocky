@@ -53,6 +53,9 @@ impl Metadata {
         cached.0 = versions;
         f(&mut cached.1)
     }
+    pub(super) fn role_and_subscription_writes(&self) -> [u64; 2] {
+        [&self.tables[0], &self.tables[1]].map(|table| self.writes.table_count(table))
+    }
     pub(super) fn clear(&self) {
         self.with(|cached| *cached = Cached::default());
     }

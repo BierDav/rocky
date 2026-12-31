@@ -1,21 +1,51 @@
 use super::constraints::RowsOfARule;
 use super::*;
 
-const WAITS_FOR_A_KEY: &str = "a rule waits for the key of a linked table";
-pub(super) const UNCHECKED: &str = "sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+const WAITS_FOR_A_KEY: &str = "a rule waits for the key of ";
+const NOT_HELD: &str = "a rule reads tables that are not held here: ";
+pub(super) const WAITING: &str =
+    "sealed=0 AND dropped IS NULL AND violated LIKE 'a rule waits for the key of %'";
 pub(crate) const SCOPES_WITH_NOTES: &str = "SELECT DISTINCT +scope FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
-pub(crate) const CLEAR_NOTES: &str = "UPDATE secure_replayed SET violated=NULL WHERE +scope=? AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+pub(crate) const CLEAR_OUTDATED_NOTES: &str = "UPDATE secure_replayed SET violated=NULL WHERE +scope=?1 AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL AND violated IS NOT ?2";
+
+pub(in crate::replica) type SkippedRules = Vec<(ResourceScope, String)>;
+
+struct HeldTables {
+    authority: u64,
+    role_and_subscription_writes: [u64; 2],
+    projection: Option<Arc<typed::Typed>>,
+}
+
+impl HeldTables {
+    fn are_those_of(&self, other: &Self) -> bool {
+        self.authority == other.authority
+            && self.role_and_subscription_writes == other.role_and_subscription_writes
+            && match (&self.projection, &other.projection) {
+                (Some(own), Some(other)) => Arc::ptr_eq(own, other),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::replica) struct UncheckedRules {
     may_be_noted_in: std::sync::Mutex<Option<BTreeSet<i64>>>,
+    rechecked_with: std::sync::Mutex<Option<HeldTables>>,
     #[cfg(test)]
     pub(crate) never_rechecked: AtomicBool,
+    #[cfg(test)]
+    pub(crate) rechecks: AtomicU64,
 }
 
 impl UncheckedRules {
     fn scopes(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<i64>>> {
         self.may_be_noted_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn rechecked_with(&self) -> std::sync::MutexGuard<'_, Option<HeldTables>> {
+        self.rechecked_with
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -25,21 +55,34 @@ impl UncheckedRules {
 }
 
 impl<A: RowApplication> Inner<A> {
-    pub(in crate::replica) async fn note_unchecked_rule(
+    pub(in crate::replica) async fn skipped_rules_of(
+        &self,
+        scopes: impl IntoIterator<Item = ResourceScope>,
+    ) -> Result<SkippedRules, Error> {
+        let mut skipped = Vec::new();
+        for scope in scopes {
+            if let Some(note) = self.tables_missing_for_a_rule(scope).await? {
+                skipped.push((scope, note));
+            }
+        }
+        Ok(skipped)
+    }
+
+    pub(in crate::replica) async fn note_skipped_rule(
         &self,
         frame: &EncryptedFrame,
+        skipped: &SkippedRules,
     ) -> Result<(), Error> {
         let scope = frame.scope()?;
-        let judged_when_staged = self.publishing;
-        if !judged_when_staged && !self.a_rule_waits_for_a_key(scope).await? {
+        let Some((_, note)) = skipped.iter().find(|(noted, _)| *noted == scope) else {
             return Ok(());
-        }
+        };
         let id = self.scope_id(scope).await?;
         self.conn
             .execute(
                 "UPDATE secure_replayed SET violated=? WHERE hash=? AND sealed=0 AND dropped IS NULL",
                 bindings(vec![
-                    SqlValue::Text(WAITS_FOR_A_KEY.into()),
+                    SqlValue::Text(note.clone()),
                     SqlValue::Blob(frame.id()?.as_bytes().to_vec()),
                 ]),
             )
@@ -47,10 +90,28 @@ impl<A: RowApplication> Inner<A> {
         if let Some(scopes) = self.unchecked_rules.scopes().as_mut() {
             scopes.insert(id);
         }
+        let judged_when_staged = self.publishing;
+        if judged_when_staged {
+            *self.unchecked_rules.rechecked_with() = None;
+        }
         Ok(())
     }
 
-    pub(super) async fn has_an_unchecked_rule(
+    pub(super) async fn were_judged_with_the_tables_held_now(
+        &self,
+        id: i64,
+        notes: &BTreeSet<String>,
+    ) -> Result<bool, Error> {
+        let missing = match self.stored_scope(id).await? {
+            Some(scope) => self.tables_missing_for_a_rule(scope).await?,
+            None => None,
+        };
+        Ok(missing.is_some_and(|missing| {
+            !missing.starts_with(WAITS_FOR_A_KEY) && notes.iter().all(|note| *note == missing)
+        }))
+    }
+
+    pub(super) async fn has_a_rule_waiting_for_a_key(
         &self,
         transaction: Commitment,
     ) -> Result<bool, Error> {
@@ -60,7 +121,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(!collect_rows(
             self.conn
                 .query(
-                    format!("SELECT 1 FROM secure_replayed WHERE txn=? AND {UNCHECKED} LIMIT 1"),
+                    format!("SELECT 1 FROM secure_replayed WHERE txn=? AND {WAITING} LIMIT 1"),
                     [transaction.to_vec()],
                 )
                 .await?,
@@ -69,36 +130,66 @@ impl<A: RowApplication> Inner<A> {
         .is_empty())
     }
 
-    pub(in crate::replica) async fn recheck_rules_with_every_key(&mut self) -> Result<(), Error> {
+    pub(in crate::replica) async fn recheck_skipped_rules(&mut self) -> Result<(), Error> {
         #[cfg(test)]
         if self.unchecked_rules.never_rechecked.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut ready = BTreeSet::new();
-        for id in self.scopes_with_unchecked_rules().await? {
-            let waits = match self.stored_scope(id).await? {
-                Some(scope) => self.a_rule_waits_for_a_key(scope).await?,
-                None => false,
-            };
-            if !waits {
-                ready.insert(id);
-            }
-        }
-        if ready.is_empty() {
+        let noted = self.scopes_with_unchecked_rules().await?;
+        if noted.is_empty() || self.workspace.typed.is_none() {
             return Ok(());
         }
+        let held = HeldTables {
+            authority: self.authority,
+            role_and_subscription_writes: self.metadata.role_and_subscription_writes(),
+            projection: self.workspace.typed.clone(),
+        };
+        if self
+            .unchecked_rules
+            .rechecked_with()
+            .as_ref()
+            .is_some_and(|before| before.are_those_of(&held))
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.unchecked_rules
+            .rechecks
+            .fetch_add(1, Ordering::Relaxed);
+        let mut found = Vec::with_capacity(noted.len());
+        for id in noted {
+            let missing = match self.stored_scope(id).await? {
+                Some(scope) => self.tables_missing_for_a_rule(scope).await?,
+                None => None,
+            };
+            found.push((id, missing));
+        }
         transaction!(self, |inner| {
-            for id in &ready {
-                let noted = inner.conn.execute(CLEAR_NOTES, [*id]).await?;
-                if noted > 0 {
+            for (id, missing) in &found {
+                let outdated = inner
+                    .conn
+                    .execute(
+                        CLEAR_OUTDATED_NOTES,
+                        bindings(vec![
+                            SqlValue::Integer(*id),
+                            missing.clone().map_or(SqlValue::Null, SqlValue::Text),
+                        ]),
+                    )
+                    .await?;
+                if outdated > 0 {
                     inner.mark_rederive(Some(*id)).await?;
                 }
             }
             Ok(())
         })?;
         if let Some(scopes) = self.unchecked_rules.scopes().as_mut() {
-            scopes.retain(|id| !ready.contains(id));
+            for (id, missing) in found {
+                if missing.is_none() {
+                    scopes.remove(&id);
+                }
+            }
         }
+        *self.unchecked_rules.rechecked_with() = Some(held);
         Ok(())
     }
 
@@ -132,34 +223,48 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    async fn a_rule_waits_for_a_key(&self, scope: ResourceScope) -> Result<bool, Error> {
+    async fn tables_missing_for_a_rule(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Option<String>, Error> {
         let Some(typed) = self.workspace.typed.as_ref() else {
-            return Ok(true);
+            return Ok(None);
         };
         let schema = typed.rows.schema();
-        let Some(logical) = typed
+        let Some((logical, linked)) = typed
             .by_scope(scope)
             .and_then(|projected| schema.table(&projected.table.sql_name))
+            .and_then(|logical| Some((logical, typed.linked_tables(&logical.sql_name)?)))
         else {
-            return Ok(false);
-        };
-        let Some(linked) = typed.linked_tables(&logical.sql_name) else {
-            return Ok(false);
+            return Ok(None);
         };
         let partition = match self.partitions.get(&scope) {
             Some(tuple) => super::super::partition::partition_values(schema, logical, tuple)?,
-            None if logical.partition_by.is_empty() => Vec::new(),
-            None => return Ok(true),
+            None => Vec::new(),
         };
+        let mut reason = None;
         for assertion in &schema.assertions {
-            if linked.iter().any(|name| assertion.reads_table(name))
-                && self.rows_of_a_rule(assertion.tables(), &partition).await?
-                    == RowsOfARule::WaitForAKey
-            {
-                return Ok(true);
+            if !linked.iter().any(|name| assertion.reads_table(name)) {
+                continue;
+            }
+            match self.rows_of_a_rule(assertion.tables(), &partition).await? {
+                RowsOfARule::Held => {}
+                RowsOfARule::WaitForAKey => reason = Some(WAITS_FOR_A_KEY),
+                RowsOfARule::NotHeld => reason = reason.or(Some(NOT_HELD)),
             }
         }
-        Ok(false)
+        let Some(reason) = reason else {
+            return Ok(None);
+        };
+        let mut missing = Vec::new();
+        for name in linked {
+            match self.rows_of_a_table(name, &partition).await? {
+                RowsOfARule::Held => {}
+                RowsOfARule::WaitForAKey => missing.push(format!("{name} (no key)")),
+                RowsOfARule::NotHeld => missing.push(name.clone()),
+            }
+        }
+        Ok(Some(format!("{reason}{}", missing.join(", "))))
     }
 }
 
@@ -178,6 +283,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .unchecked_rules
             .never_rechecked
             .store(false, Ordering::Relaxed);
-        inner.recheck_rules_with_every_key().await.unwrap();
+        inner.recheck_skipped_rules().await.unwrap();
+    }
+    pub(crate) async fn rechecks_of_skipped_rules(&self) -> u64 {
+        let inner = self.inner.lock(Class::Background).await;
+        inner.unchecked_rules.rechecks.load(Ordering::Relaxed)
     }
 }

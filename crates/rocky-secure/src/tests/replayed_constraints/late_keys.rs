@@ -224,7 +224,7 @@ pub(super) fn only_linked_by_a_rule(tenant: Option<i64>) -> Constrained {
     Constrained::build(definition, tenant, |_| {})
 }
 
-const WITHOUT_SEATS: &[&str] = &["members", "notes"];
+pub(super) const WITHOUT_SEATS: &[&str] = &["members", "notes"];
 
 pub(super) fn add(c: &Constrained, table: &str, value: &str) -> String {
     let column = if table == "notes" { "body" } else { "name" };
@@ -251,7 +251,7 @@ pub(super) async fn names(device: &Device, c: &Constrained) -> Vec<String> {
     names_in(&device.session(c).await).await
 }
 
-async fn names_in(session: &crate::SecureSql<TypedRows>) -> Vec<String> {
+pub(super) async fn names_in(session: &crate::SecureSql<TypedRows>) -> Vec<String> {
     session
         .run("SELECT name FROM members ORDER BY name", vec![])
         .await
@@ -632,34 +632,65 @@ async fn a_rebuild_that_skips_the_rule_again_keeps_the_note() {
     }
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_table_unreadable_for_good_leaves_no_note_and_no_blocker() {
-    let c = only_linked_by_a_rule(None);
-    let root = rocky_platform::fs::Scratch::new().await;
-    let (device, _, own) = an_own_write_beside_a_sealed_member(&c, root.path()).await;
+pub(super) fn credentials_without(
+    c: &Constrained,
+    device: &Device,
+    table: &str,
+) -> CredentialChain {
     let mut credentials = c.credentials(&device.node);
     let certificate = credentials.certificate().unwrap().clone();
-    let user = crate::tests::identity_of(&device.node);
     let mut narrowed = credentials.0.remove(0).capability;
     narrowed
         .grants
-        .retain(|grant| grant.scope != c.scope("seats"));
-    assert_eq!(narrowed.subject, user.public_key());
-    let narrowed = CredentialChain(vec![
+        .retain(|grant| grant.scope != c.scope(table));
+    CredentialChain(vec![
         SignedCapability::sign(narrowed, &c.publisher).unwrap(),
     ])
-    .with_certificate(certificate);
-    device.replica.renew_credentials(narrowed).await.unwrap();
+    .with_certificate(certificate)
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_table_unreadable_for_good_costs_nothing_lasting() {
+    let c = only_linked_by_a_rule(None);
+    let root = rocky_platform::fs::Scratch::new().await;
+    let (device, _, own) = an_own_write_beside_a_sealed_member(&c, root.path()).await;
+    device
+        .replica
+        .state_owed_outcomes_for_test(crate::now().unwrap())
+        .await;
+    let stated = "SELECT COUNT(*) FROM secure_outcomes";
+    assert_eq!(stored(&device, stated).await, 0);
+    device
+        .replica
+        .renew_credentials(credentials_without(&c, &device, "seats"))
+        .await
+        .unwrap();
     device.replica.settle().await.unwrap();
-    assert_eq!(noted(&device).await, 0);
     assert_nothing_blocks(&device).await;
     assert_eq!(outcome(&c, &device, &own).await, APPLIED);
+    device
+        .replica
+        .state_owed_outcomes_for_test(crate::now().unwrap())
+        .await;
+    assert_eq!(stored(&device, stated).await, 1);
+    device
+        .commit_over(&c, WITHOUT_SEATS, &[&add(&c, "members", "later")])
+        .await
+        .unwrap();
+    let work = (
+        replays(&device).await,
+        device.replica.rechecks_of_skipped_rules().await,
+    );
+    for _ in 0..3 {
+        device.replica.settle().await.unwrap();
+    }
+    assert_eq!(
+        (
+            replays(&device).await,
+            device.replica.rechecks_of_skipped_rules().await
+        ),
+        work
+    );
     let session = device.session_over(&c, WITHOUT_SEATS).await;
-    session.run("BEGIN", vec![]).await.unwrap();
-    let id = Id(session.next_id("members").await.unwrap());
-    let later = add(&c, "members", "later").replace("#id", &id.to_string());
-    session.run(&later, vec![]).await.unwrap();
-    session.run("COMMIT", vec![]).await.unwrap();
-    assert_eq!(noted(&device).await, 0);
     assert_eq!(names_in(&session).await, ["later", "one", "own"]);
 }

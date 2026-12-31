@@ -28,7 +28,7 @@ pub(super) use constraints::{
 pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
-pub(super) use unchecked::UncheckedRules;
+pub(super) use unchecked::{SkippedRules, UncheckedRules};
 
 const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,CHECK(sealed=0 OR deciding_seal IS NOT NULL),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
@@ -1687,6 +1687,7 @@ impl<A: RowApplication> Inner<A> {
         &self,
         domain: rocky_core::Scope,
         suffix: &BTreeSet<i64>,
+        judged_without_the_missing: &BTreeSet<i64>,
     ) -> Result<bool, Error> {
         if self.rederive_marked.load(Ordering::Relaxed)
             && !self
@@ -1718,9 +1719,22 @@ impl<A: RowApplication> Inner<A> {
             let Some(logical) = schema.table(&table.table.sql_name) else {
                 return Ok(false);
             };
-            let Some(linked) = self.linked_tables_held(scope)? else {
-                return Ok(false);
+            let mut linked = match self.linked_tables_held(scope)? {
+                Some(linked) => linked,
+                None if judged_without_the_missing.contains(&id) => {
+                    self.linked_resource_scopes(scope)?
+                }
+                None => return Ok(false),
             };
+            if judged_without_the_missing.contains(&id) {
+                let mut held = Vec::with_capacity(linked.len());
+                for scope in linked {
+                    if self.holds_rows(scope).await? {
+                        held.push(scope);
+                    }
+                }
+                linked = held;
+            }
             if !linked.is_empty() || !logical.foreign_keys.is_empty() {
                 dependencies.insert(scope);
                 dependencies.extend(linked);
@@ -1758,10 +1772,12 @@ impl<A: RowApplication> Inner<A> {
         let mut first = None;
         let mut shared = HashMap::new();
         let mut suffix = BTreeSet::new();
+        let mut notes = BTreeMap::<i64, BTreeSet<String>>::new();
+        let mut judged_without_a_note = BTreeSet::new();
         let path = self.followed_path(domain)?;
         let installed = path.continuations.get(&self.workspace.tip);
         let mut open = self.conn.query(
-            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x''),r.dropped IS NULL AND r.violated IS NOT NULL FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x''),CASE WHEN r.dropped IS NULL THEN COALESCE(r.violated,'') ELSE '' END FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
             (),
         ).await?;
         while let Some(row) = open.next().await? {
@@ -1770,12 +1786,13 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(false);
             };
             let position = row.get::<i64>(8)?;
-            if position == 0
-                || row.get::<i64>(0)? != era - 1
-                || row.get::<i64>(5)? != 0
-                || row.get::<i64>(10)? != 0
-            {
+            if position == 0 || row.get::<i64>(0)? != era - 1 || row.get::<i64>(5)? != 0 {
                 return Ok(false);
+            }
+            let note = row.get::<String>(10)?;
+            let noted = !note.is_empty();
+            if noted {
+                notes.entry(scope).or_default().insert(note);
             }
             let covered = position <= *bound;
             let members = row.get::<i64>(7)?;
@@ -1822,6 +1839,9 @@ impl<A: RowApplication> Inner<A> {
                     return Ok(false);
                 }
                 suffix.insert(scope);
+                if !noted {
+                    judged_without_a_note.insert(scope);
+                }
                 if first.as_ref().is_none_or(|old| stamp < *old) {
                     first = Some(stamp);
                 }
@@ -1834,9 +1854,23 @@ impl<A: RowApplication> Inner<A> {
         if shared.values().any(|(_, remaining)| *remaining != 0) {
             return Ok(false);
         }
+        for (id, notes) in &notes {
+            if !self
+                .were_judged_with_the_tables_held_now(*id, notes)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
         if first.is_some() {
+            let judged_without_the_missing: BTreeSet<_> = notes
+                .into_keys()
+                .filter(|id| !judged_without_a_note.contains(id))
+                .collect();
             if !self.holds_replay_keys(Some(&bounds)).await?
-                || !self.open_answers_settled(domain, &suffix).await?
+                || !self
+                    .open_answers_settled(domain, &suffix, &judged_without_the_missing)
+                    .await?
             {
                 return Ok(false);
             }
@@ -2359,7 +2393,8 @@ impl<A: RowApplication> Inner<A> {
                     .get(index)
                     .is_some_and(|replayed| replayed.rule_unchecked)
                 {
-                    self.note_unchecked_rule(frame).await?;
+                    let skipped = self.skipped_rules_of([frame.scope()?]).await?;
+                    self.note_skipped_rule(frame, &skipped).await?;
                 }
                 let scope = frame.scope()?;
                 self.record_births(frame, births).await?;

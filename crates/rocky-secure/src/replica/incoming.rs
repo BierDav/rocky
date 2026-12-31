@@ -116,7 +116,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 inner.applied_frames,
             );
             if first {
-                inner.recheck_rules_with_every_key().await?;
+                inner.recheck_skipped_rules().await?;
             }
             if first
                 && (!incremental

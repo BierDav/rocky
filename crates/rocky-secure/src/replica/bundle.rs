@@ -141,7 +141,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<EncryptedFrame>, Error> {
         Box::pin(self.author_bundle_resolving(
             (handle, input),
-            (writes, (BTreeMap::new(), false)),
+            (writes, (BTreeMap::new(), Vec::new())),
             dependencies,
             time,
             carried,
@@ -151,7 +151,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn author_sql_bundle(
         &mut self,
         (handle, input): (Commitment, Commitment),
-        intents: (Intents, bool),
+        intents: (Intents, super::replay::SkippedRules),
         time: u64,
     ) -> Result<Vec<EncryptedFrame>, Error> {
         Box::pin(self.author_bundle_resolving(
@@ -166,7 +166,7 @@ impl<A: RowApplication> Inner<A> {
     async fn author_bundle_resolving(
         &mut self,
         (handle, input): (Commitment, Commitment),
-        (writes, (intents, rule_unchecked)): (&[RowWrite], (Intents, bool)),
+        (writes, (intents, skipped)): (&[RowWrite], (Intents, super::replay::SkippedRules)),
         dependencies: &[Hash],
         time: u64,
         carried: &BTreeMap<(ResourceScope, Commitment), moves::Carried>,
@@ -334,9 +334,7 @@ impl<A: RowApplication> Inner<A> {
                         .await?;
                     self.record_replayed(&frame, recorded, None, &undo, None, None)
                         .await?;
-                    if rule_unchecked {
-                        self.note_unchecked_rule(&frame).await?;
-                    }
+                    self.note_skipped_rule(&frame, &skipped).await?;
                     replayed.push(authored.len());
                     authored.push(frame);
                     continue;

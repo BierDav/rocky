@@ -455,14 +455,15 @@ async fn read_and_replay_queries_use_indexes() {
     );
     for sql in [
         crate::replica::replay::unchecked::SCOPES_WITH_NOTES,
-        crate::replica::replay::unchecked::CLEAR_NOTES,
+        crate::replica::replay::unchecked::CLEAR_OUTDATED_NOTES,
     ] {
+        let placeholders = sql.matches('?').count();
         let plan = crate::storage::collect_rows(
             inner
                 .conn
                 .query(
                     format!("EXPLAIN QUERY PLAN {sql}"),
-                    crate::storage::bindings(vec![SqlValue::Integer(1); sql.matches('?').count()]),
+                    crate::storage::bindings(vec![SqlValue::Integer(1); placeholders]),
                 )
                 .await
                 .unwrap(),

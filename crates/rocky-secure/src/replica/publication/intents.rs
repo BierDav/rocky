@@ -22,7 +22,7 @@ const _: () = assert!(
     "a publication chunk must dirty under half the Android writer cache"
 );
 
-const A_RULE_IS_UNCHECKED: i64 = -1;
+const SKIPPED_RULES: i64 = -1;
 
 type Member = (
     ResourceScope,
@@ -60,7 +60,7 @@ impl<A: RowApplication> Inner<A> {
         publication: Commitment,
         intents: super::bundle::Intents,
         births: &BTreeMap<ResourceScope, Vec<checkpoint::IdentityMark>>,
-        rule_unchecked: bool,
+        skipped: &super::replay::SkippedRules,
     ) -> Result<bool, Error> {
         if self.migration_stage(publication).await?.is_none() {
             return Err(denied("replayed writes commit only as a plain transaction"));
@@ -84,13 +84,14 @@ impl<A: RowApplication> Inner<A> {
                 .push((scope, statements, undo, born));
         }
         let total = partitions.len();
-        if rule_unchecked {
+        if !skipped.is_empty() {
             self.conn
                 .execute(
-                    "INSERT INTO secure_publication_intents VALUES(?,?,x'')",
+                    "INSERT INTO secure_publication_intents VALUES(?,?,?)",
                     bindings(vec![
                         SqlValue::Blob(publication.to_vec()),
-                        SqlValue::Integer(A_RULE_IS_UNCHECKED),
+                        SqlValue::Integer(SKIPPED_RULES),
+                        SqlValue::Blob(encode(skipped)?),
                     ]),
                 )
                 .await?;
@@ -193,19 +194,22 @@ impl<A: RowApplication> Inner<A> {
         if self.stage_has_another_writer().await? {
             return Err(self.missing_line_node().await);
         }
-        let rule_unchecked = !collect_rows(
+        let stored = collect_rows(
             self.conn
                 .query(
-                    "SELECT 1 FROM secure_publication_intents WHERE publication=? AND position=?",
+                    "SELECT members FROM secure_publication_intents WHERE publication=? AND position=?",
                     bindings(vec![
                         SqlValue::Blob(publication.to_vec()),
-                        SqlValue::Integer(A_RULE_IS_UNCHECKED),
+                        SqlValue::Integer(SKIPPED_RULES),
                     ]),
                 )
                 .await?,
         )
-        .await?
-        .is_empty();
+        .await?;
+        let skipped: super::replay::SkippedRules = match stored.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(skipped)]) => decode(skipped)?,
+            _ => Vec::new(),
+        };
         for position in start..end {
             let records = collect_rows(
                 self.conn
@@ -256,7 +260,7 @@ impl<A: RowApplication> Inner<A> {
                         .collect::<Result<_, Error>>()?;
                     self.publishing = true;
                     let authored = self
-                        .author_sql_bundle((handle, input), (intents, rule_unchecked), time)
+                        .author_sql_bundle((handle, input), (intents, skipped.clone()), time)
                         .await;
                     self.publishing = false;
                     let frames = authored?;

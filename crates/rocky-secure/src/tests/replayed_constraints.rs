@@ -525,7 +525,15 @@ impl Device {
             .unwrap()
     }
     async fn commit(&self, c: &Constrained, statements: &[&str]) -> Result<Vec<Id>, Error> {
-        let session = self.session(c).await;
+        self.commit_over(c, &c.names(), statements).await
+    }
+    async fn commit_over(
+        &self,
+        c: &Constrained,
+        tables: &[&str],
+        statements: &[&str],
+    ) -> Result<Vec<Id>, Error> {
+        let session = self.session_over(c, tables).await;
         let next_id = async |table: &str| match c.tenant {
             Some(tenant) => {
                 session

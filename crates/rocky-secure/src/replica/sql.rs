@@ -1349,7 +1349,10 @@ impl<A: RowApplication> SecureSql<A> {
                 message: violated,
             }));
         }
-        let rule_unchecked = settled.leaves_a_rule_unchecked();
+        let skipped = match settled.leaves_a_rule_unchecked() {
+            true => inner.skipped_rules_of(intents.keys().copied()).await?,
+            false => Vec::new(),
+        };
         let handle = match target {
             Target::Publication(publication) if intents.is_empty() => {
                 let (frames, replayed) = inner.stage_publication(publication).await?;
@@ -1369,12 +1372,7 @@ impl<A: RowApplication> SecureSql<A> {
                     frames: Vec::new(),
                 };
                 let staged = inner
-                    .stage_intents(
-                        publication,
-                        with_undo(intents, undo),
-                        &births,
-                        rule_unchecked,
-                    )
+                    .stage_intents(publication, with_undo(intents, undo), &births, &skipped)
                     .await?;
                 return Ok(if staged {
                     Sealed::Commit(committed)
@@ -1410,7 +1408,7 @@ impl<A: RowApplication> SecureSql<A> {
             None => {}
         }
         let frames = inner
-            .author_sql_bundle((handle, input), (intents, rule_unchecked), now()?)
+            .author_sql_bundle((handle, input), (intents, skipped), now()?)
             .await?;
         for frame in &frames {
             if let Some(births) = births.get(&frame.scope()?) {

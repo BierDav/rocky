@@ -4,7 +4,6 @@ use std::{collections::BTreeSet, ops::ControlFlow};
 
 const PEER_BATCH: usize = 4;
 const COVERED_PEER_DIAL: Duration = Duration::from_secs(15);
-const CHANGES_OF_A_BROKEN_LINK: std::ops::RangeInclusive<u64> = 1..=2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassKind {
@@ -239,8 +238,7 @@ impl Node {
             report,
             first_attempt_id,
         };
-        let imports = self.replica.observe_imports().await;
-        let imports_at_start = *imports.borrow();
+        let imports_at_start = self.replica.import_steps().await;
         let progress = self
             .reconcile_targets(&pass, targets)
             .await
@@ -264,9 +262,10 @@ impl Node {
         let (progress, catalog_changed, schema_changed) =
             (progress?, catalog_changed?, schema_changed?);
         settled?;
+        let imports = self.replica.import_steps().await;
         Ok(self.settle_attempts(
             progress.attempts,
-            || *imports.borrow() != imports_at_start,
+            |peer| imports.get(&peer) != imports_at_start.get(&peer),
             catalog_changed || schema_changed,
         ))
     }
@@ -808,14 +807,14 @@ impl Node {
     fn settle_attempts(
         &self,
         attempts: Vec<Attempted>,
-        imported_since_start: impl Fn() -> bool,
+        imported_since_start: impl Fn(PublicKey) -> bool,
         schemas_changed: bool,
     ) -> PassOutcome {
         let mut connected = 0;
         let mut first_error = None;
         let mut retry = schemas_changed;
         for Attempted { target, result } in attempts {
-            self.settle_retry(&target, &result, imported_since_start());
+            self.settle_retry(&target, &result, imported_since_start(target.peer));
             match result {
                 Ok(exchanged) => {
                     connected += 1;
@@ -949,8 +948,6 @@ impl Node {
             Err(_) => {
                 state.generation == target.stamp.generation
                     || (imported_since_start
-                        && CHANGES_OF_A_BROKEN_LINK
-                            .contains(&state.generation.wrapping_sub(target.stamp.generation))
                         && state.link
                         && state.link_retry.deadline().is_some()
                         && self

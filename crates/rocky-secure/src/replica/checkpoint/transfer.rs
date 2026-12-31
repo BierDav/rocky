@@ -2190,11 +2190,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
         checkpoint: Commitment,
         peer: PublicKey,
     ) {
+        let mut inner = self.inner.lock(Class::Background).await;
+        inner
+            .import_sources
+            .insert(scope, ImportSource { checkpoint, peer });
+        *inner.import_steps.entry(peer).or_default() += 1;
+    }
+    pub async fn import_steps(&self) -> BTreeMap<PublicKey, u64> {
         self.inner
             .lock(Class::Background)
             .await
-            .import_sources
-            .insert(scope, ImportSource { checkpoint, peer });
+            .import_steps
+            .clone()
     }
     pub async fn rebootstrap_source(
         &self,

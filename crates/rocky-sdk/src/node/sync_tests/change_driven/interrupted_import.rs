@@ -233,8 +233,9 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
                 let mut state = device.peer_retry(peer);
                 state.repair_all();
                 for _ in 0..3 {
-                    state.retry.failed();
+                    state.link_retry.failed();
                 }
+                state.link_retry.wake();
                 device.retries.lock().unwrap().insert(peer, state);
             }
             hub.set_down("device", "other", true);
@@ -273,7 +274,12 @@ async fn an_import_from_another_peer_leaves_the_wait_after(breaks: usize) -> Res
                 _ = &mut pass => return Err("the pass ended before the newer links broke".into()),
                 waiting = newer_links => waiting?,
             };
-            assert!(waiting > Some(tokio::time::Instant::now() + Duration::from_secs(2)));
+            let now = tokio::time::Instant::now();
+            assert!(
+                waiting > Some(now + Duration::from_secs(2)),
+                "earlier failures make the newer break wait: {:?}",
+                waiting.map(|retry| retry.saturating_duration_since(now))
+            );
             while_time_passes(pass).await?;
             assert_eq!(
                 retry_at(&device, peer),

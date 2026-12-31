@@ -18,7 +18,7 @@ pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, NotRebuilt, Rederived, p
 mod references;
 mod restrictions;
 mod sealed;
-mod unchecked;
+pub(crate) mod unchecked;
 pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of, remove_row};
 use bystanders::{Bystanders, plan_table};
 pub(super) use constraints::{

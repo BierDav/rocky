@@ -3,6 +3,8 @@ use super::*;
 
 const WAITS_FOR_A_KEY: &str = "a rule waits for the key of a linked table";
 pub(super) const UNCHECKED: &str = "sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+pub(crate) const SCOPES_WITH_NOTES: &str = "SELECT DISTINCT +scope FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+pub(crate) const CLEAR_NOTES: &str = "UPDATE secure_replayed SET violated=NULL WHERE +scope=? AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
 
 #[derive(Default)]
 pub(in crate::replica) struct UncheckedRules {
@@ -87,15 +89,7 @@ impl<A: RowApplication> Inner<A> {
         }
         transaction!(self, |inner| {
             for id in &ready {
-                let noted = inner
-                    .conn
-                    .execute(
-                        format!(
-                            "UPDATE secure_replayed SET violated=NULL WHERE scope=? AND {UNCHECKED}"
-                        ),
-                        [*id],
-                    )
-                    .await?;
+                let noted = inner.conn.execute(CLEAR_NOTES, [*id]).await?;
                 if noted > 0 {
                     inner.mark_rederive(Some(*id)).await?;
                 }
@@ -113,17 +107,14 @@ impl<A: RowApplication> Inner<A> {
         if let Some(known) = known {
             return Ok(known);
         }
-        let found = rows(
-            &self.conn,
-            &format!("SELECT DISTINCT scope FROM secure_replayed WHERE {UNCHECKED}"),
-        )
-        .await?
-        .iter()
-        .map(|row| match row.as_slice() {
-            [SqlValue::Integer(id)] => Ok(*id),
-            _ => Err(Error::Corrupt("replayed scope".into())),
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
+        let found = rows(&self.conn, SCOPES_WITH_NOTES)
+            .await?
+            .iter()
+            .map(|row| match row.as_slice() {
+                [SqlValue::Integer(id)] => Ok(*id),
+                _ => Err(Error::Corrupt("replayed scope".into())),
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
         *self.unchecked_rules.scopes() = Some(found.clone());
         Ok(found)
     }

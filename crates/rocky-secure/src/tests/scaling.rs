@@ -453,6 +453,28 @@ async fn read_and_replay_queries_use_indexes() {
         plan.contains("secure_replayed_unsealed"),
         "only unsealed members are counted, never every replayed one: {plan}"
     );
+    for sql in [
+        crate::replica::replay::unchecked::SCOPES_WITH_NOTES,
+        crate::replica::replay::unchecked::CLEAR_NOTES,
+    ] {
+        let plan = crate::storage::collect_rows(
+            inner
+                .conn
+                .query(
+                    format!("EXPLAIN QUERY PLAN {sql}"),
+                    crate::storage::bindings(vec![SqlValue::Integer(1); sql.matches('?').count()]),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let plan = format!("{plan:?}");
+        assert!(
+            plan.contains("secure_replayed_unsealed"),
+            "an opening reads the open writes, never every retained one: {plan}"
+        );
+    }
     let position = (
         1,
         crate::replica::Stamp {

@@ -153,13 +153,14 @@ impl Pair {
         }
     }
 
+    fn both_linked(&self) -> bool {
+        [&self.owner, &self.member]
+            .iter()
+            .all(|node| node.current().is_some_and(|link| link.live.len() == 1))
+    }
+
     async fn until_linked(&self) {
-        until(|| {
-            [&self.owner, &self.member]
-                .iter()
-                .all(|node| node.current().is_some_and(|link| link.live.len() == 1))
-        })
-        .await;
+        until(|| self.both_linked()).await;
         settled(&self.owner).await;
         settled(&self.member).await;
     }
@@ -253,8 +254,17 @@ impl Pair {
             let_every_task_run().await;
             tokio::time::advance(Duration::from_secs(60)).await;
         }
-        let_every_task_run().await;
-        self.until_linked().await;
+        for _ in 0..MINUTES {
+            let_every_task_run().await;
+            if self.both_linked() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert!(
+            self.both_linked(),
+            "no link {MINUTES} minutes after the reconnect"
+        );
         self.assert_one_tip("the exchange after the reconnect carries the moved tip")
             .await;
 

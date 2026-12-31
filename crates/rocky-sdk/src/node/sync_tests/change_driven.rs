@@ -526,6 +526,7 @@ async fn going_online_does_not_republish_offline() -> Result<(), Failure> {
         .await
 }
 
+mod interrupted_import;
 mod live_links;
 mod reconnect;
 

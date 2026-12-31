@@ -93,6 +93,7 @@ enum DuringTheHandshake {
     Nothing,
     DialerSeals,
     AcceptorSeals,
+    DialerSwitchesSchema,
 }
 
 struct Pair {
@@ -241,6 +242,7 @@ impl Pair {
             DuringTheHandshake::DialerSeals | DuringTheHandshake::AcceptorSeals => {
                 self.owner.seal_followed(self.owner.domain().scope).await?;
             }
+            DuringTheHandshake::DialerSwitchesSchema => switch_schema(&self.owner).await?,
         }
         assert_ne!(self.owner.replica.followed_tip().await, before);
         Ok(())
@@ -288,6 +290,48 @@ impl Pair {
         self.owner.detach().await;
         self.member.detach().await;
     }
+}
+
+async fn switch_schema(node: &Node) -> Result<(), Failure> {
+    use rocky_credentials::{SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+    let schema = Schema::parse(crate::node::sync_tests::line_nodes::SCHEMA_V2)?;
+    let scope = node.domain().scope;
+    let tip = node.replica.followed_tip().await;
+    let settings = node.settings.lock().await.clone();
+    let engine = rocky_core::EngineIdentity::current();
+    let domain = crate::domain::Domain::at(
+        &schema,
+        *settings.publisher.as_bytes(),
+        settings.mesh,
+        settings.domain,
+        2,
+        engine,
+    )?;
+    let signer = node
+        .hold_chain(node.tip_signer(scope).await?, scope)
+        .await?;
+    let seal = signer.endorse::<SignedSeal>(SealStatement {
+        format: SEAL_FORMAT,
+        scope,
+        tip,
+        advances: node.replica.seal_frontier(scope, false).await?,
+        abandoned: vec![],
+        action: SealAction::Continue {
+            schema: domain.manifest().hash(),
+        },
+    })?;
+    let target = seal.successor()?.ok_or("schema target")?;
+    let movement = Node::bookmark_move(&signer, scope, "main", Some(tip), Some(target))?;
+    drop(signer);
+    node.replica
+        .publish_tip_statements(&[rocky_secure::TipStatement::Seal(seal), movement])
+        .await?;
+    let body = crate::tip_schemas::Record::new(&schema, 2, engine).bytes()?;
+    node.replica
+        .install_tip_schema(target, domain.manifest(), body)
+        .await?;
+    assert!(node.follow_schema().await?);
+    Ok(())
 }
 
 async fn a_later_write_arrives_after(event: DuringTheHandshake) -> Result<(), Failure> {
@@ -340,4 +384,10 @@ async fn a_link_reopened_after_a_tip_move_does_not_wait_for_earlier_failures() -
             Ok(())
         }))
         .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_after_a_schema_the_peer_installs_later_reaches_the_linked_peer()
+-> Result<(), Failure> {
+    a_later_write_arrives_after(DuringTheHandshake::DialerSwitchesSchema).await
 }

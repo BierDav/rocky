@@ -80,6 +80,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         Ok(())
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) async fn make_the_alignment_costly_and_write_for_test(
         &self,
         domain: rocky_core::Scope,

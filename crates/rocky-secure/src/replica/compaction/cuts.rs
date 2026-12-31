@@ -735,7 +735,7 @@ struct Returned {
     changed: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn lose_writes_a_seal_covers_for_test(&self, scope: ResourceScope) {
         let (id, cuts) = {

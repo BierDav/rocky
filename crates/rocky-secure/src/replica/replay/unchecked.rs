@@ -329,6 +329,7 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) async fn never_recheck_rules_for_test(&self) {
         let inner = self.inner.lock(Class::Background).await;
         inner
@@ -336,6 +337,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .never_rechecked
             .store(true, Ordering::Relaxed);
     }
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) async fn only_mark_unchecked_rules_for_test(&self) {
         let mut inner = self.inner.lock(Class::Background).await;
         inner
@@ -352,6 +354,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             undecided_at: None,
         });
     }
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) async fn change_rules_in_place_for_test(
         &self,
         schema: rocky_core::LogicalSchema,

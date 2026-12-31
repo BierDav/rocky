@@ -397,7 +397,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let time = crate::now().unwrap();
         inner.take_owed_outcomes(time).await.unwrap().len()
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) async fn state_owed_outcomes_for_test(&self, time: u64) {
         self.state_owed_outcomes(time).await.unwrap();
     }

@@ -28,7 +28,8 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
     ) -> Result<(), Error> {
         let scope = frame.scope()?;
-        if !self.a_rule_waits_for_a_key(scope).await? {
+        let judged_when_staged = self.publishing;
+        if !judged_when_staged && !self.a_rule_waits_for_a_key(scope).await? {
             return Ok(());
         }
         let id = self.scope_id(scope).await?;

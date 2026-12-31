@@ -428,11 +428,11 @@ impl Registry {
     pub(super) fn readmit_without_tables(
         &self,
         peer: PublicKey,
-        id: Option<u64>,
+        id: u64,
         exchanged: &[ResourceScope],
     ) {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = entries.get(&peer).filter(|entry| Some(entry.id) == id)
+        if let Some(entry) = entries.get(&peer).filter(|entry| entry.id == id)
             && entry.persistent
             && entry.cursors.is_empty()
             && !exchanged.is_empty()

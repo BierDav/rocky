@@ -259,9 +259,6 @@ impl Node {
             service
                 .live
                 .finish_control(peer, control_link, control_generation);
-            service
-                .live
-                .readmit_without_tables(peer, control_link, &transfer.held);
         }
         Ok(Exchanged {
             stamp,

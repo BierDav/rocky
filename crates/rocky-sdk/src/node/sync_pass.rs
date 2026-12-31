@@ -964,7 +964,7 @@ impl Node {
             Ok(Exchanged {
                 work: PeerWork::Done,
                 transfer,
-                ..
+                stamp,
             }) => {
                 state.retry.reset();
                 state.link_retry.reset();
@@ -973,6 +973,13 @@ impl Node {
                         .repair_generation
                         .unwrap_or(target.stamp.work_generation),
                 );
+                if let Some((_, id)) = stamp.persistent
+                    && let Some(service) = self.current()
+                {
+                    service
+                        .live
+                        .readmit_without_tables(target.peer, id, &transfer.held);
+                }
             }
             Ok(Exchanged {
                 work: PeerWork::Owed,

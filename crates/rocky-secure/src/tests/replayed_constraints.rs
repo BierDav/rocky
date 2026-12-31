@@ -405,11 +405,15 @@ impl Constrained {
         ])
     }
     async fn open(&self, path: &Path) -> Device {
-        self.open_holding(path, &PrivateKey::new(), &self.names())
-            .await
+        self.open_holding(path, &self.enroll(), &self.names()).await
     }
-    async fn open_holding(&self, path: &Path, node: &PrivateKey, keyed: &[&str]) -> Device {
-        let node = node.clone();
+    fn enroll(&self) -> Enrolled {
+        let node = PrivateKey::new();
+        let credentials = self.credentials(&node);
+        Enrolled { node, credentials }
+    }
+    async fn open_holding(&self, path: &Path, enrolled: &Enrolled, keyed: &[&str]) -> Device {
+        let Enrolled { node, credentials } = enrolled.clone();
         let replica = EncryptedReplica::open(
             path,
             self.app(),
@@ -418,7 +422,7 @@ impl Constrained {
                 manifest: self.manifest.clone(),
                 revocations: RevocationSet::new(),
                 node: node.clone(),
-                credentials: self.credentials(&node),
+                credentials,
                 keys: if self.tenant.is_some() {
                     Vec::new()
                 } else {
@@ -484,6 +488,12 @@ impl Constrained {
     }
 }
 
+#[derive(Clone)]
+struct Enrolled {
+    node: PrivateKey,
+    credentials: CredentialChain,
+}
+
 struct Device {
     replica: EncryptedReplica<TypedRows>,
     node: PrivateKey,
@@ -492,8 +502,11 @@ struct Device {
 
 impl Device {
     async fn session(&self, c: &Constrained) -> crate::SecureSql<TypedRows> {
+        self.session_over(c, &c.names()).await
+    }
+    async fn session_over(&self, c: &Constrained, tables: &[&str]) -> crate::SecureSql<TypedRows> {
         self.replica
-            .session(c.names().into_iter().map(|name| c.scope(name)).collect())
+            .session(tables.iter().map(|name| c.scope(name)).collect())
             .await
             .unwrap()
             .sql(SqlOptions::default())

@@ -244,9 +244,11 @@ async fn write(c: &Constrained, device: &mut Device, statements: &[String]) -> V
 }
 
 async fn names(device: &Device, c: &Constrained) -> Vec<String> {
-    device
-        .session(c)
-        .await
+    names_in(&device.session(c).await).await
+}
+
+async fn names_in(session: &crate::SecureSql<TypedRows>) -> Vec<String> {
+    session
         .run("SELECT name FROM members ORDER BY name", vec![])
         .await
         .unwrap()
@@ -277,6 +279,17 @@ async fn noted(device: &Device) -> i64 {
         "SELECT COUNT(*) FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL",
     )
     .await
+}
+
+async fn replays(device: &Device) -> u64 {
+    let inner = device
+        .replica
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    inner
+        .replayed_transactions
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 async fn assert_nothing_blocks(device: &Device) {
@@ -316,7 +329,7 @@ async fn a_key_missing_for_long_stops_no_read_no_write_and_no_other_seal() {
     for tenant in UNPARTITIONED_AND_PARTITIONED {
         let c = only_linked_by_a_rule(tenant);
         let root = rocky_platform::fs::Scratch::new().await;
-        let node = PrivateKey::new();
+        let node = c.enroll();
         let mut keyed = c.open(&root.path().join("keyed.db")).await;
         let mut apart = c.open(&root.path().join("apart.db")).await;
         let mut keyless = c
@@ -364,7 +377,7 @@ async fn a_seal_over_a_noted_write_waits_for_a_verdict_of_a_peer_and_not_for_the
     for tenant in UNPARTITIONED_AND_PARTITIONED {
         let c = only_linked_by_a_rule(tenant);
         let root = rocky_platform::fs::Scratch::new().await;
-        let node = PrivateKey::new();
+        let node = c.enroll();
         let mut keyed = c.open(&root.path().join("keyed.db")).await;
         let mut apart = c.open(&root.path().join("apart.db")).await;
         let keyless = c
@@ -506,7 +519,7 @@ async fn the_note_survives_a_restart_between_every_two_steps() {
     for tenant in UNPARTITIONED_AND_PARTITIONED {
         let c = only_linked_by_a_rule(tenant);
         let root = rocky_platform::fs::Scratch::new().await;
-        let (path, node) = (root.path().join("device.db"), PrivateKey::new());
+        let (path, node) = (root.path().join("device.db"), c.enroll());
         let reopen = async |device: Device, keyed: &[&str]| {
             device.replica.close().await;
             c.open_holding(&path, &node, keyed).await
@@ -552,7 +565,7 @@ async fn a_restart_between_the_mark_and_the_rebuild_loses_nothing() {
     for tenant in UNPARTITIONED_AND_PARTITIONED {
         let c = only_linked_by_a_rule(tenant);
         let root = rocky_platform::fs::Scratch::new().await;
-        let (path, node) = (root.path().join("device.db"), PrivateKey::new());
+        let (path, node) = (root.path().join("device.db"), c.enroll());
         let mut keyed = c.open(&root.path().join("keyed.db")).await;
         let mut apart = c.open(&root.path().join("apart.db")).await;
         let first = write(&c, &mut keyed, &[add(&c, "members", "one")]).await;
@@ -574,6 +587,22 @@ async fn a_restart_between_the_mark_and_the_rebuild_loses_nothing() {
         assert_eq!(names(&device, &c).await, ["one"], "{tenant:?}");
         assert_eq!(outcome(&c, &device, &second).await, dropped(false));
         assert_nothing_blocks(&device).await;
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_standing_note_costs_no_rebuild() {
+    for tenant in UNPARTITIONED_AND_PARTITIONED {
+        let c = only_linked_by_a_rule(tenant);
+        let root = rocky_platform::fs::Scratch::new().await;
+        let (device, _, own) = an_own_write_beside_a_sealed_member(&c, root.path()).await;
+        let before = replays(&device).await;
+        for _ in 0..3 {
+            device.replica.settle().await.unwrap();
+        }
+        assert_eq!(replays(&device).await, before, "{tenant:?}");
+        assert_eq!(noted(&device).await, 1, "no rule reads the notes");
+        assert_eq!(outcome(&c, &device, &own).await, APPLIED);
     }
 }
 
@@ -602,10 +631,11 @@ async fn a_rebuild_that_skips_the_rule_again_keeps_the_note() {
 async fn a_table_unreadable_for_good_leaves_no_note_and_no_blocker() {
     let c = only_linked_by_a_rule(None);
     let root = rocky_platform::fs::Scratch::new().await;
-    let (mut device, _, own) = an_own_write_beside_a_sealed_member(&c, root.path()).await;
-    let certificate = c.credentials(&device.node).certificate().unwrap().clone();
+    let (device, _, own) = an_own_write_beside_a_sealed_member(&c, root.path()).await;
+    let mut credentials = c.credentials(&device.node);
+    let certificate = credentials.certificate().unwrap().clone();
     let user = crate::tests::identity_of(&device.node);
-    let mut narrowed = c.credentials(&device.node).0.remove(0).capability;
+    let mut narrowed = credentials.0.remove(0).capability;
     narrowed
         .grants
         .retain(|grant| grant.scope != c.scope("seats"));
@@ -619,7 +649,12 @@ async fn a_table_unreadable_for_good_leaves_no_note_and_no_blocker() {
     assert_eq!(noted(&device).await, 0);
     assert_nothing_blocks(&device).await;
     assert_eq!(outcome(&c, &device, &own).await, APPLIED);
-    write(&c, &mut device, &[add(&c, "members", "later")]).await;
+    let session = device.session_over(&c, WITHOUT_SEATS).await;
+    session.run("BEGIN", vec![]).await.unwrap();
+    let id = Id(session.next_id("members").await.unwrap());
+    let later = add(&c, "members", "later").replace("#id", &id.to_string());
+    session.run(&later, vec![]).await.unwrap();
+    session.run("COMMIT", vec![]).await.unwrap();
     assert_eq!(noted(&device).await, 0);
-    assert_eq!(names(&device, &c).await, ["later", "one", "own"]);
+    assert_eq!(names_in(&session).await, ["later", "one", "own"]);
 }

@@ -268,7 +268,10 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' AND (r.dropped IS NOT NULL OR r.violated IS NULL) ORDER BY r.txn,r.member",
+                    format!(
+                        "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=r.txn AND {}) ORDER BY r.txn,r.member",
+                        super::unchecked::UNCHECKED
+                    ),
                     [node.as_bytes().to_vec()],
                 )
                 .await?,

@@ -2,7 +2,7 @@ use super::constraints::RowsOfARule;
 use super::*;
 
 const WAITS_FOR_A_KEY: &str = "a rule waits for the key of a linked table";
-const UNCHECKED: &str = "sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
+pub(super) const UNCHECKED: &str = "sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
 
 #[derive(Default)]
 pub(in crate::replica) struct UncheckedRules {
@@ -27,7 +27,11 @@ impl<A: RowApplication> Inner<A> {
         &self,
         frame: &EncryptedFrame,
     ) -> Result<(), Error> {
-        let id = self.scope_id(frame.scope()?).await?;
+        let scope = frame.scope()?;
+        if !self.a_rule_waits_for_a_key(scope).await? {
+            return Ok(());
+        }
+        let id = self.scope_id(scope).await?;
         self.conn
             .execute(
                 "UPDATE secure_replayed SET violated=? WHERE hash=? AND sealed=0 AND dropped IS NULL",
@@ -69,7 +73,11 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut ready = BTreeSet::new();
         for id in self.scopes_with_unchecked_rules().await? {
-            if !self.a_rule_waits_for_a_key(id).await? {
+            let waits = match self.stored_scope(id).await? {
+                Some(scope) => self.a_rule_waits_for_a_key(scope).await?,
+                None => false,
+            };
+            if !waits {
                 ready.insert(id);
             }
         }
@@ -119,25 +127,31 @@ impl<A: RowApplication> Inner<A> {
         Ok(found)
     }
 
-    async fn a_rule_waits_for_a_key(&self, id: i64) -> Result<bool, Error> {
-        let Some(typed) = self.workspace.typed.as_ref() else {
-            return Ok(true);
-        };
-        let schema = typed.rows.schema();
+    async fn stored_scope(&self, id: i64) -> Result<Option<ResourceScope>, Error> {
         let stored = collect_rows(
             self.conn
                 .query("SELECT scope FROM secure_scope_state WHERE id=?", [id])
                 .await?,
         )
         .await?;
-        let Some([SqlValue::Blob(scope)]) = stored.first().map(Vec::as_slice) else {
-            return Ok(false);
+        match stored.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(scope)]) => Ok(Some(decode(scope)?)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn a_rule_waits_for_a_key(&self, scope: ResourceScope) -> Result<bool, Error> {
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return Ok(true);
         };
-        let scope: ResourceScope = decode(scope)?;
+        let schema = typed.rows.schema();
         let Some(logical) = typed
             .by_scope(scope)
             .and_then(|projected| schema.table(&projected.table.sql_name))
         else {
+            return Ok(false);
+        };
+        let Some(linked) = typed.linked_tables(&logical.sql_name) else {
             return Ok(false);
         };
         let partition = match self.partitions.get(&scope) {
@@ -146,7 +160,7 @@ impl<A: RowApplication> Inner<A> {
             None => return Ok(true),
         };
         for assertion in &schema.assertions {
-            if assertion.reads_table(&logical.sql_name)
+            if linked.iter().any(|name| assertion.reads_table(name))
                 && self.rows_of_a_rule(assertion.tables(), &partition).await?
                     == RowsOfARule::WaitForAKey
             {

@@ -841,6 +841,12 @@ impl NativeSession {
         let message = self.answered_request().await?;
         self.respond(replica, message, None, None).await
     }
+    async fn announce(&mut self) -> Result<(), Error> {
+        match &mut self.stream {
+            SessionIo::Channel(channel) => channel.announce().await,
+            SessionIo::Native(_) => Ok(()),
+        }
+    }
     fn working(&self) -> impl Future<Output = Result<(), Error>> + use<> {
         let progress = match &self.stream {
             SessionIo::Channel(channel) => Some(channel.progress()),

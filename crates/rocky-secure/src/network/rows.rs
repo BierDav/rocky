@@ -274,6 +274,7 @@ impl NativeSession {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
         let window = self.receive_window().await?;
+        self.announce().await?;
         let work = self.working();
         let report = self.transfer.start().run(async {
             tokio::select! {

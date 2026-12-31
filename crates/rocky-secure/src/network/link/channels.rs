@@ -1279,7 +1279,7 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
-    async fn announce(&mut self) -> Result<(), Error> {
+    pub(in crate::network) async fn announce(&mut self) -> Result<(), Error> {
         if self.lifecycle == Lifecycle::Opening {
             self.handle
                 .send_frame(

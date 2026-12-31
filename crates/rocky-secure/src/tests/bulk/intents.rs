@@ -743,6 +743,39 @@ async fn a_publication_staged_without_a_key_is_checked_once_the_key_is_there() {
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_finished_publication_states_nothing_while_its_note_names_a_table_held_since() {
+    let s = stage_with_peer(Lineage::new(), 1, 1, None).await;
+    let step = async || {
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    };
+    let stated = async || {
+        let inner = s
+            .replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        crate::storage::rows(&inner.conn, "SELECT record FROM secure_outcomes")
+            .await
+            .unwrap()
+            .len()
+    };
+    assert!(step().await);
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    let transaction = s.replica.transaction_of(bundle);
+    s.replica
+        .note_for_test(
+            transaction,
+            "a rule reads tables that are not held here: seats",
+        )
+        .await;
+    assert!(!step().await);
+    assert_eq!(stated().await, 0, "the note is checked before it is stated");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_finished_publication_states_the_drop_its_transaction_already_has() {
     use rocky_core::replay::{DropReason, OutcomeRecord};
     let s = stage_with_peer(Lineage::new(), 1, 1, None).await;

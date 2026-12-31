@@ -5,6 +5,7 @@ const WAITS_FOR_A_KEY: &str = "a rule waits for the key of ";
 const NOT_HELD: &str = "a rule reads tables that are not held here: ";
 pub(super) const WAITING: &str =
     "sealed=0 AND dropped IS NULL AND violated LIKE 'a rule waits for the key of %'";
+const NOTES_OF_A_TRANSACTION: &str = "SELECT scope,violated FROM secure_replayed WHERE txn=? AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
 pub(crate) const SCOPES_WITH_NOTES: &str = "SELECT DISTINCT +scope FROM secure_replayed WHERE sealed=0 AND dropped IS NULL AND violated IS NOT NULL";
 pub(crate) const CLEAR_OUTDATED_NOTES: &str = "UPDATE secure_replayed SET violated=NULL WHERE +scope=?1 AND sealed=0 AND dropped IS NULL AND violated IS NOT NULL AND violated IS NOT ?2";
 
@@ -111,23 +112,32 @@ impl<A: RowApplication> Inner<A> {
         }))
     }
 
-    pub(super) async fn has_a_rule_waiting_for_a_key(
+    pub(super) async fn has_a_rule_to_check_again(
         &self,
         transaction: Commitment,
     ) -> Result<bool, Error> {
         if self.unchecked_rules.surely_none() {
             return Ok(false);
         }
-        Ok(!collect_rows(
+        for row in collect_rows(
             self.conn
-                .query(
-                    format!("SELECT 1 FROM secure_replayed WHERE txn=? AND {WAITING} LIMIT 1"),
-                    [transaction.to_vec()],
-                )
+                .query(NOTES_OF_A_TRANSACTION, [transaction.to_vec()])
                 .await?,
         )
         .await?
-        .is_empty())
+        {
+            let [SqlValue::Integer(id), SqlValue::Text(note)] = row.as_slice() else {
+                return Err(Error::Corrupt("note of a skipped rule".into()));
+            };
+            let notes = BTreeSet::from([note.clone()]);
+            if !self
+                .were_judged_with_the_tables_held_now(*id, &notes)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(in crate::replica) async fn recheck_skipped_rules(&mut self) -> Result<(), Error> {
@@ -284,6 +294,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .never_rechecked
             .store(false, Ordering::Relaxed);
         inner.recheck_skipped_rules().await.unwrap();
+    }
+    pub(crate) async fn note_for_test(&self, transaction: Commitment, note: &str) {
+        let inner = self.inner.lock(Class::Background).await;
+        let noted = "UPDATE secure_replayed SET violated=? WHERE txn=?";
+        let values = vec![
+            SqlValue::Text(note.into()),
+            SqlValue::Blob(transaction.to_vec()),
+        ];
+        let changed = inner.conn.execute(noted, bindings(values)).await.unwrap();
+        assert!(changed > 0);
+        *inner.unchecked_rules.scopes() = None;
     }
     pub(crate) async fn rechecks_of_skipped_rules(&self) -> u64 {
         let inner = self.inner.lock(Class::Background).await;

@@ -739,7 +739,7 @@ async fn compare_resets_across_schemas() {
         .await;
 }
 
-async fn count_linked_seal_replays_by_page(later_seals_known: bool) -> [u64; 2] {
+async fn count_replays_of_linked_seals(later_seals_known: bool, first_page: usize) -> [u64; 4] {
     use std::sync::atomic::Ordering;
     let mut lineage = Lineage::pinned(220);
     lineage.linked = true;
@@ -764,30 +764,44 @@ async fn count_linked_seal_replays_by_page(later_seals_known: bool) -> [u64; 2] 
     )
     .await;
     assert_eq!(frames.len(), 120);
-    let mut replays = [0; 2];
-    for (page, frames) in [&frames[..75], &frames[75..]].into_iter().enumerate() {
-        if page == 1 {
+    let covered_by_the_first_page = match later_seals_known {
+        true => first_page / 30,
+        false => 2,
+    };
+    let work = async || {
+        let inner = reader.inner.lock(crate::replica::Class::Background).await;
+        inner.replayed_transactions.load(Ordering::Relaxed)
+    };
+    let mut replays = [0; 4];
+    let (first, rest) = frames.split_at(first_page);
+    for (page, seals) in [
+        (first, 0..covered_by_the_first_page),
+        (rest, covered_by_the_first_page..4),
+    ] {
+        if seals.end == 4 {
             crate::tests::exchange_graphs(&writer, &reader, lineage.domain).await;
         }
-        for status in reader.receive_all(frames.to_vec()).await {
+        for status in reader.receive_all(page.to_vec()).await {
             status.unwrap();
         }
-        let work = async || {
-            let inner = reader.inner.lock(crate::replica::Class::Background).await;
-            inner.replayed_transactions.load(Ordering::Relaxed)
-        };
-        let before = work().await;
-        reader.finalize_path(lineage.domain).await.unwrap();
-        replays[page] = work().await - before;
+        for seal in seals {
+            let before = work().await;
+            reader.finalize_one_cut_for_test(lineage.domain).await;
+            replays[seal] = work().await - before;
+        }
     }
     let status = reader.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, last);
-    println!("linked seal replays later_seals_known={later_seals_known} by page: {replays:?}");
+    println!("linked seal replays known={later_seals_known} page={first_page}: {replays:?}");
     replays
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn linked_seals_replay_open_writes_only_while_a_later_known_seal_lacks_writes() {
-    assert_eq!(count_linked_seal_replays_by_page(true).await, [60, 0]);
-    assert_eq!(count_linked_seal_replays_by_page(false).await, [0, 0]);
+    assert_eq!(count_replays_of_linked_seals(true, 75).await, [0, 15, 0, 0]);
+    assert_eq!(
+        count_replays_of_linked_seals(true, 105).await,
+        [0, 45, 15, 0]
+    );
+    assert_eq!(count_replays_of_linked_seals(false, 105).await, [0; 4]);
 }

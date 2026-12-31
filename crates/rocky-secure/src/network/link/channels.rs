@@ -11,7 +11,7 @@ const BULK_BACKLOG: usize = 16;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
 pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
 pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
-const ROW_WINDOWS: usize = 2;
+pub(super) const ROW_WINDOWS: usize = 2;
 type Queued = (Vec<u8>, OwnedSemaphorePermit);
 
 #[cfg(any(test, feature = "qualification"))]

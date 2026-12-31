@@ -878,6 +878,19 @@ pub(crate) mod testing {
             .ok_or_else(|| ended(LinkEnded::Link))?;
         Ok((session, answering))
     }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn every_row_window(
+        session: &NativeSession,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>, Error> {
+        let SessionIo::Channel(io) = &session.stream else {
+            return Err(denied("a row window outside a link"));
+        };
+        let mut held = Vec::new();
+        for _ in 0..channels::ROW_WINDOWS {
+            held.push(io.row_window().await?);
+        }
+        Ok(held)
+    }
     pub(crate) async fn harvested_hello(stream: &mut impl SessionStream) -> Result<Vec<u8>, Error> {
         read_frame(stream).await
     }

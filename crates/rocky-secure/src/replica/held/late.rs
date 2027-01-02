@@ -1,7 +1,13 @@
 use super::*;
 use crate::replica::incoming::Outcome;
+use rocky_credentials::SealAction;
 
 const REFRESH_RECORDS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STEPS_OF_THE_CHECK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldFrom {
@@ -15,13 +21,33 @@ enum PendingWrite {
     Ahead,
     Refused,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::replica) struct RefreshGeneration {
+    by_branches: Commitment,
+    by_every_seal: Commitment,
+}
+
+pub(in crate::replica) struct Refreshed {
+    generation: RefreshGeneration,
+    left_waiting: bool,
+}
+impl Refreshed {
+    fn covers(&self, current: RefreshGeneration) -> bool {
+        match self.left_waiting {
+            true => self.generation == current,
+            false => self.generation.by_branches == current.by_branches,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Refresh {
-    generation: Option<Commitment>,
+    generation: Option<RefreshGeneration>,
     signer: Vec<u8>,
     sequence: i64,
     discover: bool,
     ahead: bool,
+    left_waiting: bool,
     records: std::collections::VecDeque<Vec<SqlValue>>,
     version: Option<u64>,
 }
@@ -436,7 +462,11 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    fn closed_held_generation(&self, scope: ResourceScope, time: u64) -> Result<Commitment, Error> {
+    fn closed_held_generation(
+        &self,
+        scope: ResourceScope,
+        time: u64,
+    ) -> Result<RefreshGeneration, Error> {
         let grants = self.local_grants(time)?;
         let graph = self.graph_for(scope.domain)?;
         let keys: Vec<_> = self
@@ -453,32 +483,175 @@ impl<A: RowApplication> Inner<A> {
             && graph.revoked().is_empty()
             && graph.seal(tip).map_err(credential)?.is_none()
             && self.path_at(graph, tip)?.seals.len() == graph.seals().len();
-        let branches = (!all_on_open_line).then_some((
+        let every_seal = (!all_on_open_line).then_some((
             tip,
             graph.seals().len(),
             graph.openings().len(),
             graph.moves().len(),
             graph.revoked(),
         ));
-        let generation = rocky_core::commitment(
-            "rocky.held-refresh.v1",
+        let branches = match all_on_open_line {
+            true => None,
+            false => Some(self.branches_beside_the_line(graph)?),
+        };
+        let reading = (
+            self.manifest,
+            keys,
+            local,
+            self.can_read_key(scope, &grants),
+            self.config.revocations.digest(time).map_err(credential)?,
+        );
+        Ok(RefreshGeneration {
+            by_branches: rocky_core::commitment(
+                "rocky.held-refresh.v2",
+                &encode(&(branches, &reading))?,
+            ),
+            by_every_seal: rocky_core::commitment(
+                "rocky.held-refresh.v1",
+                &encode(&(every_seal, &reading))?,
+            ),
+        })
+    }
+    fn branches_beside_the_line(
+        &self,
+        graph: &rocky_credentials::TipGraph,
+    ) -> Result<Commitment, Error> {
+        let tip = self.workspace.tip;
+        let context = tips::BranchContext {
+            tip,
+            graph: [
+                graph.seals().len(),
+                graph.openings().len(),
+                graph.moves().len(),
+            ],
+            revoked: graph.revoked().clone(),
+        };
+        let cache = || {
+            self.graph_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((known, branches)) = cache().branches.get(&graph.scope)
+            && *known == context
+        {
+            return Ok(*branches);
+        }
+        let path = self.path_at(graph, tip)?;
+        let mut turns = Vec::new();
+        let mut schema = None;
+        for (seal, id) in path.seals.iter().zip(path.ids.iter()) {
+            match seal.statement.action {
+                SealAction::Close => {
+                    turns.push(*id);
+                    schema = None;
+                }
+                SealAction::Continue { schema: next } if schema != Some(next) => {
+                    turns.push(next);
+                    schema = Some(next);
+                }
+                SealAction::Continue { .. } => {}
+            }
+        }
+        let continues_the_line = match graph.seal(tip).map_err(credential)? {
+            Some(seal)
+                if schema.is_some_and(|schema| {
+                    seal.statement.action == SealAction::Continue { schema }
+                }) =>
+            {
+                Some(seal.id().map_err(credential)?)
+            }
+            _ => None,
+        };
+        let mut beside = BTreeSet::new();
+        for seal in graph.seals() {
+            let id = seal.id().map_err(credential)?;
+            if !path.indices.contains_key(&id) && continues_the_line != Some(id) {
+                beside.insert(id);
+            }
+        }
+        let place = |tip: TipId| path.places.get(&tip).map(|place| place.index);
+        let other_moves = graph
+            .moves()
+            .iter()
+            .filter(|movement| {
+                let from = movement.statement.from.and_then(place);
+                let to = movement.statement.to.and_then(place);
+                from.is_none() || to != from.map(|from| from + 1)
+            })
+            .count();
+        let branches = rocky_core::commitment(
+            "rocky.held-branches.v1",
             &encode(&(
-                branches,
-                self.manifest,
-                keys,
-                local,
-                self.can_read_key(scope, &grants),
-                self.config.revocations.digest(time).map_err(credential)?,
+                turns,
+                beside,
+                graph.openings().len(),
+                other_moves,
+                graph.revoked(),
             ))?,
         );
-        Ok(generation)
+        cache().branches.insert(graph.scope, (context, branches));
+        Ok(branches)
     }
-    fn closed_held_refreshed(&self, scope: ResourceScope, generation: Commitment) -> bool {
+    fn closed_held_refreshed(&self, scope: ResourceScope, generation: RefreshGeneration) -> bool {
         self.held_refresh
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&scope)
-            == Some(&generation)
+            .is_some_and(|known| known.covers(generation))
+    }
+    #[cfg(test)]
+    async fn check_that_no_kept_frame_became_held(
+        &self,
+        scope: ResourceScope,
+        generation: RefreshGeneration,
+    ) -> Result<(), Error> {
+        let seen = self
+            .held_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&scope)
+            .is_some_and(|known| known.generation.by_every_seal == generation.by_every_seal);
+        if seen {
+            return Ok(());
+        }
+        let (cost, steps) = (crate::HistoryCost::take(), crate::sqlite::steps());
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT header,body FROM secure_operations WHERE scope=? AND status='applied'",
+                    [encode(&scope)?],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(header), SqlValue::Blob(body)] = row.as_slice() else {
+                return Err(Error::Corrupt("kept frame".into()));
+            };
+            let frame = self.stored_frame(header.clone(), body.clone()).await?;
+            let extension = &frame.operation_ref()?.header.extensions;
+            if self.frame_reach(&frame)? == tips::FrameReach::Held
+                && self
+                    .opening_key(extension.scope, extension.generation)
+                    .is_some()
+                && self.can_read_key(extension.scope, &self.local_grants(now()?)?)
+            {
+                return Err(Error::Corrupt(
+                    "a kept frame became held without another branch".into(),
+                ));
+            }
+        }
+        crate::HistoryCost::count(|counted| *counted = cost);
+        STEPS_OF_THE_CHECK.set(STEPS_OF_THE_CHECK.get() + crate::sqlite::steps() - steps);
+        if let Some(known) = self
+            .held_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&scope)
+        {
+            known.generation.by_every_seal = generation.by_every_seal;
+        }
+        Ok(())
     }
     async fn refresh_closed_held_step(
         &self,
@@ -488,6 +661,9 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let generation = self.closed_held_generation(scope, time)?;
         if self.closed_held_refreshed(scope, generation) {
+            #[cfg(test)]
+            self.check_that_no_kept_frame_became_held(scope, generation)
+                .await?;
             return Ok(false);
         }
         if pass.generation != Some(generation) {
@@ -532,7 +708,13 @@ impl<A: RowApplication> Inner<A> {
                     self.held_refresh
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(scope, generation);
+                        .insert(
+                            scope,
+                            Refreshed {
+                                generation,
+                                left_waiting: pass.left_waiting,
+                            },
+                        );
                     return Ok(false);
                 };
                 let [SqlValue::Blob(signer)] = record.as_slice() else {
@@ -645,7 +827,10 @@ impl<A: RowApplication> Inner<A> {
                             pass.ahead = true;
                             return Ok(true);
                         }
-                        PendingWrite::Waits | PendingWrite::Refused => return Ok(true),
+                        PendingWrite::Waits | PendingWrite::Refused => {
+                            pass.left_waiting = true;
+                            return Ok(true);
+                        }
                     }
                 }
                 let once_applied =
@@ -906,6 +1091,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 let mut inner = self.inner.lock(Class::Background).await;
                 let current = inner.closed_held_generation(scope, now()?)?;
                 if inner.closed_held_refreshed(scope, current) {
+                    #[cfg(test)]
+                    inner
+                        .check_that_no_kept_frame_became_held(scope, current)
+                        .await?;
                     break;
                 }
                 let saved = pass.clone();

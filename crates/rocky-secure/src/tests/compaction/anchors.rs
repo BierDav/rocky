@@ -15,6 +15,18 @@ async fn an_import_that_leaves_own_pruned_frames_uncovered_waits_for_them() {
 async fn guards(replica: &Replica) -> i64 {
     scalar(replica, "SELECT count(*) FROM secure_restoration_guards").await
 }
+async fn saved_endpoint(replica: &Replica, author: PublicKey, held: u64) {
+    assert_eq!(guards(replica).await, 0);
+    assert_eq!(
+        scalar(
+            replica,
+            &format!("SELECT count(*) FROM secure_closed_signers WHERE author=x'{}' AND sequence+1={held} AND length(hash)>0", author.to_hex())
+        )
+        .await,
+        1
+    );
+    assert!(replica.line_node_needed().await);
+}
 async fn coverage_after_import(missing: bool, restoration: bool) {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;
@@ -56,6 +68,8 @@ async fn coverage_after_import(missing: bool, restoration: bool) {
         scalar(&a, "SELECT count(*) FROM secure_operations").await,
         0
     );
+    let author = keys[0].public_key();
+    let held = a.frontier(items).await.unwrap().held(author);
     let (winner, statements) = rival(&lineage, &losing);
     b.receive_tip_statements(&statements).await.unwrap();
     b.compact(lineage.domain, 0).await.unwrap();
@@ -145,11 +159,7 @@ async fn coverage_after_import(missing: bool, restoration: bool) {
     }
     import_checkpoint(&lineage, &b, &a, &keys[0], items).await;
     if restoration {
-        assert_eq!(
-            guards(&a).await,
-            1,
-            "the new base and the obligation for uncovered own frames commit together"
-        );
+        saved_endpoint(&a, author, held).await;
     }
     assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     assert!(
@@ -246,15 +256,17 @@ async fn coverage_after_import(missing: bool, restoration: bool) {
                 .reopen(&dir.path().join("a.db"), &keys[0], 3, 3)
                 .await
                 .unwrap();
-            assert_eq!(
-                guards(&a).await,
-                1,
-                "authoring keeps waiting for own frames across a reopen"
-            );
+            saved_endpoint(&a, author, held).await;
         }
         sync(&lineage, &b, &a, &keys[0]).await;
         if restoration {
+            assert_eq!(a.frontier(items).await.unwrap().held(author), held);
             insert(&a, "restored", "own log is whole").await;
+            assert_eq!(a.frontier(items).await.unwrap().held(author), held + 1);
+            assert_eq!(
+                scalar(&a, "SELECT count(*) FROM secure_closed_signers").await,
+                0
+            );
             assert_eq!(guards(&a).await, 0);
         }
         a.finalize_path(lineage.domain).await.unwrap();

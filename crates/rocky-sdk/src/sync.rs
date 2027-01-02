@@ -8,7 +8,7 @@ use rocky_secure::{
     network::{CatchUp, NativeSession, Pushed, ScopeSync, SealImports, link::channels::Handle},
 };
 
-const QUOTA: usize = MAX_SECURE_FRAME / 2;
+pub(crate) const QUOTA: usize = MAX_SECURE_FRAME / 2;
 const SESSIONS: usize = 16;
 const PARALLEL: usize = rocky_secure::network::link::CHANNELS as usize - 3;
 
@@ -888,9 +888,14 @@ async fn rows_scope(
                 )
                 .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Restored::Done) => {}
+                    Ok(Restored::Unfinished) => {
                         transfer.unfinished(*scope);
+                        transfer.add(*scope, moved);
+                        continue;
+                    }
+                    Ok(Restored::NoBaseOffered) => {
+                        transfer.fail(*scope);
                         transfer.add(*scope, moved);
                         continue;
                     }
@@ -967,6 +972,11 @@ async fn push_own(
     moved.sent += pushed.bytes;
     Ok(pushed)
 }
+enum Restored {
+    Done,
+    Unfinished,
+    NoBaseOffered,
+}
 async fn restore_base(
     replica: &EncryptedReplica<TypedRows>,
     upstream: &Upstream<'_>,
@@ -975,12 +985,12 @@ async fn restore_base(
     pulled: &mut CatchUp,
     moved: &mut Moved,
     progress: &impl Fn(bool),
-) -> Result<bool, Failure> {
+) -> Result<Restored, Failure> {
     if let Some(advice) = pulled.state.take() {
         let failures = replica.import_failures(scope, advice.checkpoint).await?;
         let defer = deferred(replica, upstream, scope, Some(advice.checkpoint)).await?;
         if defer && replica.imports_directly(scope).await {
-            return Ok(false);
+            return Ok(Restored::Unfinished);
         }
         if failures < rocky_secure::IMPORT_ATTEMPTS && !defer {
             progress(true);
@@ -1020,38 +1030,38 @@ async fn restore_base(
                 if !pulled.exhausted && replica.imports_directly(scope).await {
                     replica.drop_unneeded_import(scope).await?;
                 }
-                return Ok(true);
+                return Ok(Restored::Done);
             }
         }
     }
     if pulled.exhausted
         || (!pulled.behind && !pulled.stalled() && !replica.imports_directly(scope).await)
     {
-        return Ok(true);
+        return Ok(Restored::Done);
     }
     if deferred(replica, upstream, scope, None).await? {
-        return Ok(false);
+        return Ok(Restored::Unfinished);
     }
     progress(true);
     match session.bootstrap_scope(replica, scope, QUOTA).await {
-        Ok(None) if !pulled.behind => {
+        Ok(None) => {
             progress(false);
-            return Ok(false);
+            return Ok(match pulled.behind {
+                true => Restored::NoBaseOffered,
+                false => Restored::Unfinished,
+            });
         }
         Err(error) if rocky_secure::network::refuses_candidate(&error) => {
             progress(false);
-            return Ok(false);
+            return Ok(Restored::Unfinished);
         }
-        report => {
-            *pulled = moved.import(
-                report?.ok_or("the peer offers no checkpoint to restore its retained base")?,
-            );
-        }
+        Ok(Some(report)) => *pulled = moved.import(report),
+        Err(error) => return Err(error.into()),
     }
     if !pulled.exhausted {
         progress(false);
     }
-    Ok(true)
+    Ok(Restored::Done)
 }
 
 struct DependencySchedule<T> {

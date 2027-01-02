@@ -698,6 +698,36 @@ async fn a_seal_finalized_while_the_log_is_read_only_is_stated_after_the_switch(
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_moved_bookmark_rejects_no_received_transaction() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let (a_key, b_key) = (PrivateKey::new(), PrivateKey::new());
+    let a = open(&lineage, &dir, "a", &a_key).await;
+    let b = open(&lineage, &dir, "b", &b_key).await;
+    insert_with_tag(&a, "shared").await;
+    let frames = frames_by(&lineage, (&a, &a_key), (&b, &b_key)).await;
+    let stage = close_covering(&lineage, &a, &[]).await;
+    b.receive_tip_statements(&stage.statements).await.unwrap();
+    let refused = super::super::generations::identity_insert(
+        &super::super::generations::session(&b).await,
+        "INSERT INTO items(key,title) VALUES('own','refused')",
+        vec![],
+    )
+    .await;
+    assert!(refused.is_err(), "the device can't write until it switches");
+    for status in b.receive_all(frames).await {
+        assert_ne!(status.unwrap(), ReceiveStatus::Rejected);
+    }
+    let shared = vec![vec![text("shared"), text("from a")]];
+    assert_eq!(items(&b).await, shared);
+    switch_to(&lineage, &b, &b_key, &stage).await;
+    finalizes_without_waiting(&lineage, &b).await;
+    assert_eq!(items(&b).await, shared);
+    let not_applied = "SELECT count(*) FROM secure_operations WHERE status<>'applied'";
+    assert_eq!(scalar(&b, not_applied).await, 0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_covered_frame_built_on_a_left_out_outcome_record_waits_for_the_next_seal() {
     let lineage = Lineage::new();
     let dir = Scratch::new().await;

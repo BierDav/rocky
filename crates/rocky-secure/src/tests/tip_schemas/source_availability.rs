@@ -173,7 +173,7 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .await
         .unwrap();
     source.inner.lock(crate::replica::Class::Background).await.conn.execute(
-        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        "CREATE TEMP TRIGGER damage_release AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'; UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
         (),
     ).await.unwrap();
     assert!(matches!(
@@ -198,7 +198,26 @@ async fn a_write_of_a_version_not_installed_here_is_passed_over_until_its_exact_
         .execute("DROP TRIGGER damage_release", ())
         .await
         .unwrap();
+    source.inner.lock(crate::replica::Class::Background).await.conn.execute(
+        "CREATE TEMP TRIGGER repairable_damage AFTER UPDATE OF state ON secure_staged_schema WHEN NEW.state='released' BEGIN UPDATE secure_tip_statements SET statement=zeroblob(length(statement)); END",
+        (),
+    ).await.unwrap();
+    let proven = source.proven_statements().await;
     source.release_committed_schema(publication).await.unwrap();
+    {
+        let inner = source.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DROP TRIGGER repairable_damage", ())
+            .await
+            .unwrap();
+    }
+    every_stored_statement_is_genuine(&source).await;
+    assert!(source.proven_statements().await > proven);
+    assert_eq!(
+        source.proven_statements().await,
+        source.tip_statements(None, 32).await.unwrap().len()
+    );
     assert_ne!(
         source
             .inner

@@ -105,11 +105,7 @@ impl<A: RowApplication> Inner<A> {
     fn audit_mark_bytes(&self, id: i64, statement: &[u8]) -> Result<Vec<u8>, Error> {
         encode(&(AUDIT_MARK_LABEL, id, serde_bytes::Bytes::new(statement)))
     }
-    pub(in crate::replica) async fn audit_mark(
-        &self,
-        scope: ResourceScope,
-        id: i64,
-    ) -> Result<Option<AuditMark>, Error> {
+    async fn audit_statement(&self, id: i64) -> Result<Option<Statement>, Error> {
         let stored = collect_rows(
             self.conn
                 .query(
@@ -135,7 +131,14 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(None);
         }
-        let Ok(statement) = decode::<Statement>(bytes) else {
+        Ok(decode::<Statement>(bytes).ok())
+    }
+    pub(in crate::replica) async fn audit_mark(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<Option<AuditMark>, Error> {
+        let Some(statement) = self.audit_statement(id).await? else {
             return Ok(None);
         };
         if Some(&statement.basis) != self.audit_basis(scope, id).await?.as_ref()
@@ -174,7 +177,7 @@ impl<A: RowApplication> Inner<A> {
             return self.forget_audit_mark(id).await;
         };
         let (position, applied) = self.applied_through(id, i64::MAX).await?;
-        let statement = encode(&Statement {
+        let statement = Statement {
             basis,
             position,
             applied,
@@ -185,11 +188,8 @@ impl<A: RowApplication> Inner<A> {
                 )
             }),
             ledger: audited.ledger.map(identity::IdentityLedger::into_marks),
-        })?;
-        let signature = self
-            .config
-            .node
-            .sign(&self.audit_mark_bytes(id, &statement)?);
+        };
+        let (statement, signature) = self.signed_audit_mark(id, &statement)?;
         self.forget_audit_mark(id).await?;
         self.conn
             .execute(
@@ -197,12 +197,57 @@ impl<A: RowApplication> Inner<A> {
                 bindings(vec![
                     SqlValue::Integer(id),
                     SqlValue::Integer(position),
-                    SqlValue::Blob(statement),
-                    SqlValue::Blob(signature.to_bytes().to_vec()),
+                    statement,
+                    signature,
                 ]),
             )
             .await?;
         Ok(())
+    }
+    pub(in crate::replica) async fn carry_audit_mark(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        from: TipId,
+    ) -> Result<(), Error> {
+        let Some(mut statement) = self.audit_statement(id).await? else {
+            return Ok(());
+        };
+        let Some(basis) = self.audit_basis(scope, id).await? else {
+            return Ok(());
+        };
+        let marked_on = Basis {
+            tip: from,
+            ..basis.clone()
+        };
+        if statement.basis != marked_on {
+            return Ok(());
+        }
+        statement.basis = basis;
+        statement.tail = None;
+        let (statement, signature) = self.signed_audit_mark(id, &statement)?;
+        self.conn
+            .execute(
+                "UPDATE secure_audit_marks SET mark=?,signature=? WHERE scope=?",
+                bindings(vec![statement, signature, SqlValue::Integer(id)]),
+            )
+            .await?;
+        Ok(())
+    }
+    fn signed_audit_mark(
+        &self,
+        id: i64,
+        statement: &Statement,
+    ) -> Result<(SqlValue, SqlValue), Error> {
+        let statement = encode(statement)?;
+        let signature = self
+            .config
+            .node
+            .sign(&self.audit_mark_bytes(id, &statement)?);
+        Ok((
+            SqlValue::Blob(statement),
+            SqlValue::Blob(signature.to_bytes().to_vec()),
+        ))
     }
     async fn forget_audit_mark(&self, id: i64) -> Result<(), Error> {
         self.conn

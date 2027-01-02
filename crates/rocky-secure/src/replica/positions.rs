@@ -280,16 +280,19 @@ impl LogRuns {
 
 #[derive(Clone)]
 pub(super) struct PositionRange {
-    scope: ResourceScope,
+    pub(super) scope: ResourceScope,
     author: WriterId,
     kind: i64,
     pending: bool,
-    start: u64,
-    end: u64,
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 impl PositionRange {
     pub(super) fn author(&self) -> WriterId {
         self.author
+    }
+    pub(super) fn holds_writes(&self) -> bool {
+        self.kind != 2
     }
     pub(super) fn sequences(&self) -> std::ops::RangeInclusive<u64> {
         self.start..=self.end
@@ -673,7 +676,7 @@ impl<A: RowApplication> Inner<A> {
             };
             let (start, end) = interval(*start, *end)?;
             let (start, end) = (start.max(range.start), end.min(range.end));
-            let path = Self::frame_path(
+            let path = self.path_to(
                 graph,
                 TipId(checkpoint::row_of(tip)?),
                 self.workspace.tip,
@@ -852,7 +855,7 @@ impl<A: RowApplication> Inner<A> {
         let corrupt = || Error::Corrupt("pending log range".into());
         let graph = self.graph_for(scope.domain)?;
         let blob = encode(&scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         for row in collect_rows(self.conn.query("SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=? AND applied=0", [blob.clone()]).await?).await? {
             let [SqlValue::Blob(tip), SqlValue::Blob(author), SqlValue::Integer(start), SqlValue::Integer(end)] = row.as_slice() else { return Err(corrupt()) };
             let (first, end) = interval(*start, *end)?;
@@ -903,7 +906,8 @@ impl<A: RowApplication> Inner<A> {
         self.frontier_queries.fetch_add(1, Ordering::Relaxed);
         let mut positions = BTreeMap::<[u8; 32], LogRuns>::new();
         let graph = self.graph_for(scope.domain)?;
-        let mut paths = tips::SealPaths::indexed::<A>(graph, self.workspace.tip)?;
+        let mut paths =
+            tips::SealPaths::followed(self.followed_path(scope.domain)?, self.workspace.tip);
         for row in collect_rows(self.conn.query("SELECT author,tip,applied,domain_author,delta,start,end FROM secure_log_ranges WHERE scope=?", [encode(&scope)?]).await?).await? {
             let [SqlValue::Blob(author),SqlValue::Blob(tip),SqlValue::Integer(applied),SqlValue::Blob(domain_author),SqlValue::Integer(delta),SqlValue::Integer(start),SqlValue::Integer(end)] = row.as_slice() else { return Err(Error::Corrupt("log range".into())); };
             let author: [u8; 32] = author.as_slice().try_into().map_err(|_| Error::Corrupt("log range signer".into()))?;
@@ -960,6 +964,84 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+pub(super) struct AuthorRange {
+    pub(super) tip: TipId,
+    pub(super) author: WriterId,
+    pub(super) sequences: (u64, u64),
+}
+
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn author_ranges(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<Vec<AuthorRange>, Error> {
+        collect_rows(
+            self.conn
+                .query(
+                    "SELECT DISTINCT tip,domain_author,start+delta,end+delta FROM secure_log_ranges WHERE scope=?",
+                    [encode(&scope)?],
+                )
+                .await?,
+        )
+        .await?
+        .iter()
+        .map(|row| match row.as_slice() {
+            [
+                SqlValue::Blob(tip),
+                SqlValue::Blob(author),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+            ] => Ok(AuthorRange {
+                tip: TipId(checkpoint::row_of(tip)?),
+                author: stored_writer(author)?,
+                sequences: interval(*start, *end)?,
+            }),
+            _ => Err(Error::Corrupt("log range".into())),
+        })
+        .collect()
+    }
+    pub(super) async fn retained_tips(&self, domain: Scope) -> Result<BTreeSet<TipId>, Error> {
+        let mut tips = BTreeSet::new();
+        for row in collect_rows(
+            self.conn
+                .query("SELECT DISTINCT scope,tip FROM secure_log_ranges", ())
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(scope), SqlValue::Blob(tip)] = row.as_slice() else {
+                return Err(Error::Corrupt("log range".into()));
+            };
+            if decode::<ResourceScope>(scope)?.domain == domain {
+                tips.insert(TipId(checkpoint::row_of(tip)?));
+            }
+        }
+        #[cfg(test)]
+        {
+            let _oracle = self.position_oracles.start();
+            let mut scanned = BTreeSet::new();
+            for row in rows(
+                &self.conn,
+                "SELECT header FROM secure_operations UNION ALL SELECT header FROM secure_voids",
+            )
+            .await?
+            {
+                let [SqlValue::Blob(header)] = row.as_slice() else {
+                    return Err(Error::Corrupt("retained header".into()));
+                };
+                let header: p2panda_core::Header<Extensions> = decode(header)?;
+                if header.extensions.scope.domain == domain {
+                    scanned.insert(header.extensions.tip);
+                }
+            }
+            if tips != scanned {
+                return Err(Error::Corrupt("retained tips differ from headers".into()));
+            }
+        }
+        Ok(tips)
+    }
+}
+
 fn interval(start: i64, end: i64) -> Result<(u64, u64), Error> {
     if start < 0 || end < start {
         return Err(Error::Corrupt("position interval".into()));
@@ -972,69 +1054,71 @@ impl<A: RowApplication> Inner<A> {
         check_schema(&self.conn).await?;
         #[cfg(test)]
         let _oracle = self.position_oracles.start();
-        let mut sources = BTreeMap::new();
-        for row in rows(&self.conn,"SELECT hash,header,0,status FROM secure_operations UNION ALL SELECT hash,header,1,'applied' FROM secure_voids UNION ALL SELECT hash,header,2,'placement' FROM secure_placements").await? {
-            let [SqlValue::Blob(hash),SqlValue::Blob(bytes),SqlValue::Integer(kind),SqlValue::Text(status)] = row.as_slice() else { return Err(Error::Corrupt("position source header".into())); };
-            #[cfg(test)]
-            self.position_oracles.decodes.fetch_add(1,Ordering::Relaxed);
-            let header: p2panda_core::Header<Extensions> = decode(bytes)?;
-            if header.hash().as_bytes().as_slice() != hash { return Err(Error::Corrupt("position source hash".into())); }
-            let e=&header.extensions;
-            let author=e.author(&header.public_key).ok_or_else(|| Error::Corrupt("position source author".into()))?;
-            sources.insert((hash.clone(),*kind),vec![
-                SqlValue::Blob(hash.clone()),SqlValue::Integer(*kind),SqlValue::Blob(encode(&e.scope)?),writer_value(author),SqlValue::Integer(i64::try_from(e.author_sequence).map_err(|_| Error::Corrupt("position source sequence".into()))?),SqlValue::Blob(header.public_key.as_bytes().to_vec()),SqlValue::Blob(e.tip.0.to_vec()),SqlValue::Integer(i64::try_from(header.seq_num).map_err(|_| Error::Corrupt("position source log sequence".into()))?),SqlValue::Integer(i64::from(status=="pending")),SqlValue::Integer(i64::from(matches!(status.as_str(),"applied"|"held"|"abandoned"))),
-            ]);
+        let mut expected = ExpectedRanges::default();
+        let (mut retained, mut same) = (0, true);
+        let hash = || ("s.hash", "?", vec![SqlValue::Blob(Vec::new())]);
+        let place = vec![
+            SqlValue::Blob(Vec::new()),
+            SqlValue::Blob(Vec::new()),
+            SqlValue::Integer(-1),
+        ];
+        for (kind, table, status, (key, marks, mut after)) in [
+            (0, "secure_operations", "s.status", hash()),
+            (1, "secure_voids", "'applied'", hash()),
+            (
+                2,
+                "secure_placements",
+                "'placement'",
+                ("s.domain,s.author,s.sequence", "?,?,?", place),
+            ),
+        ] {
+            let page = format!(
+                "SELECT s.hash,s.header,{status},p.*,{key} FROM {table} s LEFT JOIN secure_position_sources p ON p.hash=s.hash AND p.kind={kind} WHERE ({key})>({marks}) ORDER BY {key} LIMIT {AUDITED_POSITIONS}"
+            );
+            loop {
+                let records =
+                    collect_rows(self.conn.query(&page, bindings(after.clone())).await?).await?;
+                for record in &records {
+                    let [
+                        SqlValue::Blob(hash),
+                        SqlValue::Blob(header),
+                        SqlValue::Text(status),
+                        rest @ ..,
+                    ] = record.as_slice()
+                    else {
+                        return Err(Error::Corrupt("position source header".into()));
+                    };
+                    #[cfg(test)]
+                    self.position_oracles
+                        .decodes
+                        .fetch_add(1, Ordering::Relaxed);
+                    let source = position_source(hash, header, kind, status)?;
+                    expected.insert(&source)?;
+                    let (listed, next) = rest
+                        .split_at_checked(source.len())
+                        .ok_or_else(|| Error::Corrupt("position source columns".into()))?;
+                    same &= listed == source.as_slice();
+                    after = next.to_vec();
+                }
+                if kind != 2 {
+                    retained += records.len() as i64;
+                }
+                if records.len() < AUDITED_POSITIONS {
+                    break;
+                }
+            }
         }
-        let actual = rows(
+        let listed = rows(
             &self.conn,
-            "SELECT * FROM secure_position_sources ORDER BY hash,kind",
+            "SELECT (SELECT COUNT(*) FROM secure_position_sources)-(SELECT COUNT(DISTINCT hash) FROM secure_placements)",
         )
         .await?;
-        if actual != sources.values().cloned().collect::<Vec<_>>() {
+        if !same || listed != [[SqlValue::Integer(retained)]] {
             return Err(Error::Corrupt(
                 "position sources differ from headers".into(),
             ));
         }
-        let mut domain = BTreeMap::<Vec<IndexValue>, Runs>::new();
-        let mut logs = BTreeMap::<Vec<IndexValue>, Runs>::new();
-        for source in sources.values() {
-            let [
-                _,
-                SqlValue::Integer(kind),
-                scope,
-                author,
-                SqlValue::Integer(sequence),
-                signer,
-                tip,
-                SqlValue::Integer(log_sequence),
-                SqlValue::Integer(pending),
-                applied,
-            ] = source.as_slice()
-            else {
-                return Err(Error::Corrupt("position source".into()));
-            };
-            domain
-                .entry(index_key(&[
-                    scope.clone(),
-                    author.clone(),
-                    SqlValue::Integer(*kind),
-                    SqlValue::Integer(*pending),
-                ])?)
-                .or_default()
-                .insert(*sequence as u64, *sequence as u64);
-            if *kind != 2 {
-                logs.entry(index_key(&[
-                    scope.clone(),
-                    signer.clone(),
-                    tip.clone(),
-                    applied.clone(),
-                    author.clone(),
-                    SqlValue::Integer(sequence - log_sequence),
-                ])?)
-                .or_default()
-                .insert(*log_sequence as u64, *log_sequence as u64);
-            }
-        }
+        let ExpectedRanges { domain, logs } = expected;
         for (table, width, expected) in [
             ("secure_position_ranges", 4, domain),
             ("secure_log_ranges", 6, logs),
@@ -1056,6 +1140,90 @@ impl<A: RowApplication> Inner<A> {
             if actual != expected {
                 return Err(Error::Corrupt(format!("{table} differs from headers")));
             }
+        }
+        Ok(())
+    }
+}
+
+const AUDITED_POSITIONS: usize = if cfg!(test) { 3 } else { 256 };
+
+fn position_source(
+    hash: &[u8],
+    bytes: &[u8],
+    kind: i64,
+    status: &str,
+) -> Result<[SqlValue; 10], Error> {
+    let number = |value: u64, what: &str| {
+        i64::try_from(value)
+            .map(SqlValue::Integer)
+            .map_err(|_| Error::Corrupt(format!("position source {what}")))
+    };
+    let header: p2panda_core::Header<Extensions> = decode(bytes)?;
+    if header.hash().as_bytes().as_slice() != hash {
+        return Err(Error::Corrupt("position source hash".into()));
+    }
+    let e = &header.extensions;
+    let author = e
+        .author(&header.public_key)
+        .ok_or_else(|| Error::Corrupt("position source author".into()))?;
+    let applied = matches!(status, "applied" | "held" | "abandoned");
+    Ok([
+        SqlValue::Blob(hash.to_vec()),
+        SqlValue::Integer(kind),
+        SqlValue::Blob(encode(&e.scope)?),
+        writer_value(author),
+        number(e.author_sequence, "sequence")?,
+        SqlValue::Blob(header.public_key.as_bytes().to_vec()),
+        SqlValue::Blob(e.tip.0.to_vec()),
+        number(header.seq_num, "log sequence")?,
+        SqlValue::Integer(i64::from(status == "pending")),
+        SqlValue::Integer(i64::from(applied)),
+    ])
+}
+
+#[derive(Default)]
+struct ExpectedRanges {
+    domain: BTreeMap<Vec<IndexValue>, Runs>,
+    logs: BTreeMap<Vec<IndexValue>, Runs>,
+}
+impl ExpectedRanges {
+    fn insert(&mut self, source: &[SqlValue; 10]) -> Result<(), Error> {
+        let [
+            _,
+            SqlValue::Integer(kind),
+            scope,
+            author,
+            SqlValue::Integer(sequence),
+            signer,
+            tip,
+            SqlValue::Integer(log_sequence),
+            pending,
+            applied,
+        ] = source
+        else {
+            return Err(Error::Corrupt("position source".into()));
+        };
+        self.domain
+            .entry(index_key(&[
+                scope.clone(),
+                author.clone(),
+                SqlValue::Integer(*kind),
+                pending.clone(),
+            ])?)
+            .or_default()
+            .insert(*sequence as u64, *sequence as u64);
+        if *kind != 2 {
+            self.logs
+                .entry(index_key(&[
+                    scope.clone(),
+                    signer.clone(),
+                    tip.clone(),
+                    applied.clone(),
+                    author.clone(),
+                    SqlValue::Integer(sequence - log_sequence),
+                ])?)
+                .or_default()
+                .insert(*log_sequence as u64, *log_sequence as u64);
         }
         Ok(())
     }

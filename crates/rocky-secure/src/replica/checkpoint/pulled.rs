@@ -677,7 +677,8 @@ impl<A: RowApplication> Inner<A> {
         let holds = self.holds_anything(scope, id).await?;
         match self.install_gate_at(&signed, holds, false, time).await? {
             crate::replica::compaction::InstallGate::Allowed => {}
-            crate::replica::compaction::InstallGate::HeldBack => {
+            crate::replica::compaction::InstallGate::HeldBack
+            | crate::replica::compaction::InstallGate::LastCopy => {
                 return Ok(PulledInstall::Deferred);
             }
             crate::replica::compaction::InstallGate::NoLongerRepairs => {
@@ -692,6 +693,7 @@ impl<A: RowApplication> Inner<A> {
                 return Ok(PulledInstall::Refused);
             }
         }
+        let point = self.savepoint("install_pulled").await?;
         if let Some(staging) = self.staging(id).await?
             && staging.cursor.is_some()
             && !staging.complete
@@ -703,9 +705,18 @@ impl<A: RowApplication> Inner<A> {
         }
         self.clear_staging(id).await?;
         self.restore_pull(id, slot, &signed).await?;
-        let installed = self
+        let installed = match self
             .switch_to_staged(scope, id, &signed, &sets, false, time)
-            .await?;
+            .await
+        {
+            Err(Error::Application(cause)) if cause.is::<crate::network::LastCopyKept>() => {
+                self.rollback_to(&point).await?;
+                self.conn.execute("RELEASE install_pulled", ()).await?;
+                return Ok(PulledInstall::Deferred);
+            }
+            installed => installed?,
+        };
+        self.conn.execute("RELEASE install_pulled", ()).await?;
         self.drop_pulled(slot).await?;
         if installed.is_none() {
             return Ok(PulledInstall::Refused);

@@ -778,3 +778,31 @@ fn a_recorded_intent_leaves_out_the_rows_its_statement_returns() {
         }
     }
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+fn only_the_complete_key_with_known_values_names_one_row() {
+    let key = ["tenant".to_owned(), "id".to_owned()];
+    let params = [SqlValue::Integer(1), SqlValue::Integer(2)];
+    for (sql, expected) in [
+        ("UPDATE a SET x=1 WHERE tenant=1 AND id=2", true),
+        ("UPDATE a SET x=1 WHERE ID=?2 AND a.tenant=?1 AND x=3", true),
+        ("DELETE FROM a AS b WHERE b.tenant=? AND (b.id=?)", true),
+        ("DELETE FROM a WHERE id=2", false),
+        ("DELETE FROM a WHERE tenant=1 OR id=2", false),
+        ("DELETE FROM a WHERE tenant=1 AND id IN (2,3)", false),
+        ("DELETE FROM a WHERE tenant=1 AND id>2", false),
+        (
+            "DELETE FROM a WHERE tenant=1 AND id=(SELECT max(id) FROM a)",
+            false,
+        ),
+        ("DELETE FROM a WHERE tenant=1 AND id=?3", false),
+        ("DELETE FROM a", false),
+        ("INSERT INTO a(tenant,id) VALUES(1,2)", false),
+    ] {
+        assert_eq!(
+            super::names_one_key(sql, &params, &[], &key),
+            expected,
+            "{sql}"
+        );
+    }
+}

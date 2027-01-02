@@ -1,4 +1,5 @@
 use super::*;
+use crate::replica::compaction::{KeptLog, NotKept};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PruneBlock {
@@ -17,7 +18,16 @@ pub enum PruneBlock {
 pub(in crate::replica) enum Pruning {
     ByPolicy,
     AsOnlyReplica(MembershipRevision, ReliefRequests),
-    ToRelieve { window: Window, bytes: u64 },
+    ToRelieve {
+        window: Window,
+        own_entries: OwnEntries,
+        bytes: u64,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::replica) enum OwnEntries {
+    KeptUntilTheirSealIsSafe,
+    Released,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::replica) enum Window {
@@ -38,6 +48,12 @@ impl Pruning {
             _ => policy.window,
         }
     }
+    fn own_entries(self) -> OwnEntries {
+        match self {
+            Self::ToRelieve { own_entries, .. } => own_entries,
+            Self::ByPolicy | Self::AsOnlyReplica(..) => OwnEntries::KeptUntilTheirSealIsSafe,
+        }
+    }
     fn wanted_bytes(self) -> u64 {
         match self {
             Self::ToRelieve { bytes, .. } => bytes,
@@ -54,6 +70,7 @@ pub(in crate::replica) struct PruneStep {
     pub pruned: u64,
     pub blocked: Option<PruneBlock>,
     pub more: bool,
+    pub through: i64,
 }
 impl PruneStep {
     fn blocked(block: PruneBlock) -> Self {
@@ -61,6 +78,7 @@ impl PruneStep {
             pruned: 0,
             blocked: Some(block),
             more: false,
+            through: 0,
         }
     }
 }
@@ -71,14 +89,21 @@ impl<A: RowApplication> EncryptedReplica<A> {
             pruned: 0,
             blocked: None,
         };
+        let mut after = 0;
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .advance_safe_seal(scope.domain)
+            .await?;
         loop {
             let mut inner = flush_guard(
                 self.inner.lock(crate::replica::Class::Background).await,
                 &self.inner,
             )
             .await?;
-            let step = inner.prune_step(scope, Pruning::ByPolicy).await?;
+            let step = inner.prune_step(scope, Pruning::ByPolicy, after).await?;
             report.pruned += step.pruned;
+            after = step.through;
             report.blocked = step.blocked;
             if !step.more {
                 return Ok(report);
@@ -123,6 +148,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         scope: ResourceScope,
         pruning: Pruning,
+        after: i64,
     ) -> Result<PruneStep, Error> {
         let Some(id) = self.find_scope_id(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoCheckpoint));
@@ -141,6 +167,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(policy) = self.retention_policy(scope).await? else {
             return Ok(PruneStep::blocked(PruneBlock::NoPolicy));
         };
+        let kept = self.kept_by(scope, pruning.own_entries()).await?;
         let alone = pruning.alone_at(self.membership_revision);
         let window = pruning.window(&policy, self.membership_revision);
         let checkpoint_survives_power_loss = self
@@ -176,13 +203,21 @@ impl<A: RowApplication> Inner<A> {
             let mut step = match bound {
                 Some(bound) => {
                     inner
-                        .prune_applied(scope, id, bound, &policy, (alone, pruning.wanted_bytes()))
+                        .prune_applied(
+                            scope,
+                            id,
+                            (after, bound),
+                            &policy,
+                            (alone, pruning.wanted_bytes()),
+                            &kept,
+                        )
                         .await?
                 }
                 None => PruneStep {
                     pruned: 0,
                     blocked: None,
                     more: false,
+                    through: after,
                 },
             };
             if step.pruned > 0 && inner.replayed_scope(scope) {
@@ -200,20 +235,85 @@ impl<A: RowApplication> Inner<A> {
             Ok(step)
         })
     }
+    pub(in crate::replica) async fn kept_by(
+        &self,
+        scope: ResourceScope,
+        own_entries: OwnEntries,
+    ) -> Result<Vec<KeptLog>, Error> {
+        match own_entries {
+            OwnEntries::KeptUntilTheirSealIsSafe => self.own_entries_to_keep(scope).await,
+            OwnEntries::Released => Ok(Vec::new()),
+        }
+    }
+    async fn peers_holding(
+        &self,
+        scope: &[u8],
+        header: &p2panda_core::Header<Extensions>,
+        hash: &[u8],
+    ) -> Result<BTreeSet<rocky_credentials::PeerId>, Error> {
+        let (mut peers, _) = self
+            .covering_peers(scope, header.public_key, header.seq_num)
+            .await?;
+        for peer in collect_rows(
+            self.conn
+                .query("SELECT peer FROM secure_ack WHERE hash=?", [hash.to_vec()])
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(peer)] = peer.as_slice() else {
+                return Err(Error::Corrupt("acknowledgment".into()));
+            };
+            peers.insert(super::super::roles::peer_id(peer)?);
+        }
+        Ok(peers)
+    }
+    pub(in crate::replica) async fn holders(
+        &self,
+        scope: ResourceScope,
+        operation: Hash,
+    ) -> Result<Option<BTreeSet<rocky_credentials::PeerId>>, Error> {
+        let kept = collect_rows(
+            self.conn
+                .query(
+                    "SELECT header FROM secure_operations WHERE hash=?",
+                    [operation.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?;
+        match kept.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(header)]) => Ok(Some(
+                self.peers_holding(&encode(&scope)?, &decode(header)?, operation.as_bytes())
+                    .await?,
+            )),
+            None => Ok(None),
+            Some(_) => Err(Error::Corrupt("kept operation header".into())),
+        }
+    }
     async fn prune_applied(
         &mut self,
         scope: ResourceScope,
         id: i64,
-        bound: i64,
+        (after, bound): (i64, i64),
         policy: &RetentionPolicy,
         (alone, wanted_bytes): (bool, u64),
+        kept: &[KeptLog],
     ) -> Result<PruneStep, Error> {
         let blob = encode(&scope)?;
+        let NotKept { condition, values } = NotKept::among(kept);
+        let mut parameters = vec![
+            SqlValue::Integer(id),
+            SqlValue::Integer(after),
+            SqlValue::Integer(bound),
+        ];
+        parameters.extend(values);
+        parameters.push(SqlValue::Integer(STEP_OPERATIONS as i64));
         let candidates = collect_rows(
             self.conn
                 .query(
-                    "SELECT a.hash,o.header,LENGTH(o.header)+LENGTH(o.body) FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position<=? ORDER BY a.position LIMIT ?",
-                    [id, bound, STEP_OPERATIONS as i64],
+                    format!("SELECT a.hash,o.header,LENGTH(o.header)+LENGTH(o.body),a.position FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE a.scope=? AND a.position>? AND a.position<=?{condition} ORDER BY a.position LIMIT ?"),
+                    bindings(parameters),
                 )
                 .await?,
         )
@@ -226,6 +326,7 @@ impl<A: RowApplication> Inner<A> {
             pruned: 0,
             blocked: None,
             more: candidates.len() == STEP_OPERATIONS,
+            through: after,
         };
         let mut bytes = 0;
         for candidate in candidates {
@@ -236,30 +337,14 @@ impl<A: RowApplication> Inner<A> {
                 SqlValue::Blob(hash),
                 SqlValue::Blob(encoded),
                 SqlValue::Integer(size),
+                SqlValue::Integer(position),
             ] = candidate.as_slice()
             else {
                 return Err(Error::Corrupt("prune candidate".into()));
             };
             let operation = hash_of(hash)?;
             let header: p2panda_core::Header<Extensions> = decode(encoded)?;
-            let (mut peers, _) = self
-                .covering_peers(&blob, header.public_key, header.seq_num)
-                .await?;
-            for peer in collect_rows(
-                self.conn
-                    .query(
-                        "SELECT peer,applied FROM secure_ack WHERE hash=?",
-                        [hash.clone()],
-                    )
-                    .await?,
-            )
-            .await?
-            {
-                let [SqlValue::Blob(peer), SqlValue::Integer(_)] = peer.as_slice() else {
-                    return Err(Error::Corrupt("acknowledgment".into()));
-                };
-                peers.insert(super::super::roles::peer_id(peer)?);
-            }
+            let peers = self.peers_holding(&blob, &header, hash).await?;
             step.blocked = policy
                 .required
                 .difference(&policy.behind)
@@ -299,6 +384,7 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
             bytes += *size;
+            step.through = *position;
             step.pruned += 1;
         }
         if step.pruned > 0 {

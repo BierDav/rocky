@@ -356,6 +356,7 @@ impl NativeSession {
                     imports.exhausted = true;
                     return Ok(imports);
                 }
+                Err(Error::Application(cause)) if cause.is::<super::LastCopyKept>() => {}
                 Err(error) if fails_only_its_table(&error) => imports.failed.push((scope, error)),
                 Err(error) => return Err(error),
             }
@@ -373,7 +374,6 @@ impl NativeSession {
         let scope = need.scope;
         let shared =
             shared.contains(&scope) && self.try_scoped_holding(replica, &[scope], false).await?;
-
         if !need.listed.is_empty()
             && shared
             && let Some(signed) = self.checkpoint_offer(replica, scope).await?
@@ -381,7 +381,9 @@ impl NativeSession {
             && need.listed.contains(&signed.id()?)
             && replica.quarantine_replacement_allowed(&signed).await?
         {
-            if self.defers_offer(replica, &signed).await? {
+            if self.defers_offer(replica, &signed).await?
+                || replica.keeps_its_lost_base(scope, Some(&signed)).await?
+            {
                 return Ok(true);
             }
             return Ok(self
@@ -404,6 +406,9 @@ impl NativeSession {
                 }
                 let tip = replica.followed_tip().await;
                 if !self.can_replay_from_peer(replica, scope).await? {
+                    return self.import_repair(replica, scope, None).await;
+                }
+                if replica.keeps_its_lost_base(scope, None).await? {
                     return self.import_repair(replica, scope, None).await;
                 }
                 replica.replay_at_tip(scope, Some(tip)).await?
@@ -429,6 +434,7 @@ impl NativeSession {
         if replica.import_failures(scope, checkpoint).await? >= crate::IMPORT_ATTEMPTS
             || replica.unlisted_repair(&signed).await? != crate::replica::UnlistedRepair::Allowed
             || self.defers_offer(replica, &signed).await?
+            || replica.keeps_its_lost_base(scope, Some(&signed)).await?
         {
             return Ok(true);
         }
@@ -536,6 +542,9 @@ impl NativeSession {
         if !listed.contains(&signed.id()?)
             || !replica.quarantine_replacement_allowed(&signed).await?
             || self.defers_offer(replica, &signed).await?
+            || replica
+                .keeps_its_lost_base(signed.statement.scope, Some(&signed))
+                .await?
         {
             return Ok(Replacement::Skipped);
         }
@@ -1091,6 +1100,22 @@ impl NativeSession {
         }))
     }
     pub async fn sync_scope<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        quota: usize,
+    ) -> Result<ScopeSync, Error> {
+        self.meet_on_one_tip(replica).await?;
+        match self.sync_scope_on_one_tip(replica, scope, quota).await {
+            Err(error) => {
+                self.meet_again_after(replica, error).await?;
+                self.sync_scope_on_one_tip(replica, scope, quota).await
+            }
+            synced => synced,
+        }
+    }
+
+    async fn sync_scope_on_one_tip<A: RowApplication>(
         &mut self,
         replica: &EncryptedReplica<A>,
         scope: ResourceScope,

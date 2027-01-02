@@ -278,6 +278,7 @@ async fn a_chain_goes_with_the_last_operation_or_placement_that_names_it() {
     )
     .await
     .unwrap();
+    b.let_own_entries_go_with_their_base().await;
     b.inject_stage_fault(Stage::Prune, 1).await;
     assert!(b.prune(f.public).await.is_err());
     assert_eq!(

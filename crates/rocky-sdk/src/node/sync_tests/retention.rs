@@ -6,7 +6,7 @@ fn near_limit(alerts: &[crate::Alert]) -> bool {
         .any(|alert| matches!(alert.kind, crate::AlertKind::HistoryNearLimit { .. }))
 }
 
-async fn limit_to_three_quarters_full(node: &Node) -> Result<(), Failure> {
+pub(super) async fn limit_to_three_quarters_full(node: &Node) -> Result<(), Failure> {
     let usage = node.replica.retention_usage().await?;
     let limits = node.replica.retention_limits().await;
     node.replica
@@ -58,8 +58,8 @@ async fn a_full_member_alerts_and_refuses_writes_until_an_admins_seal_lets_it_pr
                 "the member's health report carries the alert to admin devices"
             );
             assert!(
-                !near_limit(&admin.observed_status().await?.alerts),
-                "an admin device publishes checkpoints itself and raises no history alert"
+                near_limit(&admin.observed_status().await?.alerts),
+                "an admin device seals on its own only in contact with others"
             );
             admin
                 .replica
@@ -107,7 +107,42 @@ async fn a_full_member_alerts_and_refuses_writes_until_an_admins_seal_lets_it_pr
         .await
 }
 
-async fn retain_by_default(node: &Node) -> Result<(), Failure> {
+#[tokio::test]
+async fn an_admin_warns_only_locally_that_its_writes_await_confirmation() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            admin.follow_main().await?;
+            let full = Some((&admin, crate::Access::Full));
+            let member = enrolled(&root.path().join("b"), &hub, "b", full).await?;
+            let transport = change_driven::transport(&member).await?;
+            for handle in 1..=8 {
+                add(&admin, handle).await?;
+            }
+            member.sync(&*transport).await?;
+            admin.seal_for_members(tips::SealMode::AllowEmpty).await?;
+            limit_to_three_quarters_full(&admin).await?;
+            let waits_for = |alerts: &[crate::Alert]| {
+                alerts.iter().find_map(|alert| match &alert.kind {
+                    crate::AlertKind::WritesAwaitConfirmation { nodes } => Some(nodes.clone()),
+                    _ => None,
+                })
+            };
+            let shown = waits_for(&admin.observed_status().await?.alerts);
+            let nodes = shown.ok_or("the admin shows no warning")?;
+            let named: Vec<_> = nodes.iter().map(|(node, _)| node.key()).collect();
+            assert_eq!(named, [member.replica.node_key()]);
+            assert_eq!(waits_for(&admin.health_report().await?.alerts), None);
+            admin.detach().await;
+            member.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+pub(super) async fn retain_by_default(node: &Node) -> Result<(), Failure> {
     let settings = node.settings_snapshot().await;
     crate::database::retain(&node.replica, &settings, &node.domain()).await
 }
@@ -276,7 +311,7 @@ async fn write_then_cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Re
     cap_history(node, cap).await
 }
 
-async fn cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Result<u64, Failure> {
+pub(super) async fn cap_history(node: &Node, cap: impl FnOnce(u64) -> u64) -> Result<u64, Failure> {
     let hard_bytes = cap(node.replica.retention_usage().await?.budgeted_bytes);
     let limits = node.replica.retention_limits().await;
     node.replica
@@ -418,8 +453,16 @@ async fn an_admin_with_a_member_keeps_history_the_member_lacks_until_it_holds_it
             admin.seal_for_members(tips::SealMode::AllowEmpty).await?;
             let usage = admin.replica.retention_usage().await?;
             assert!(
+                usage.budgeted_bytes * 2 > usage.hard_bytes,
+                "the member hasn't followed the seal yet: {usage:?}"
+            );
+            member.sync(&*transport).await?;
+            member.sync(&*transport).await?;
+            admin.seal_for_members(tips::SealMode::AllowEmpty).await?;
+            let usage = admin.replica.retention_usage().await?;
+            assert!(
                 usage.budgeted_bytes * 2 <= usage.hard_bytes,
-                "the member's copy releases the admin's history: {usage:?}"
+                "the member's confirmation releases the admin's history: {usage:?}"
             );
             add_numbered(&admin, key).await?;
             member.sync(&*transport).await?;
@@ -506,6 +549,35 @@ async fn revoking_the_only_invitee_lets_the_admin_relieve_its_history_alone_agai
                 admin.only_device().await?.is_some(),
                 "a revoked invitee's redemption holds no copy the admin waits for"
             );
+            admin.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn an_admin_is_alone_again_once_the_last_other_person_is_removed() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let admin = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            admin.follow_main().await?;
+            let invited = Some((&admin, crate::Access::Full));
+            let member = enrolled(&root.path().join("b"), &hub, "b", invited).await?;
+            listing::joined(&member, &admin).await?;
+            change_driven::targets(&member, std::slice::from_ref(&admin)).await?;
+            member.sync_once().await?;
+            let listed = admin.membership().await?;
+            let device = member.replica.node_key();
+            assert!(listed.all().any(|(_, linked)| linked.node == device));
+            assert!(admin.only_device().await?.is_none());
+            let person = member.settings.lock().await.identity;
+            member.detach().await;
+            admin
+                .revoke(crate::enrollment::Revoke::Identity(person))
+                .await?;
+            assert!(admin.only_device().await?.is_some());
             admin.detach().await;
             Ok(())
         })
@@ -962,7 +1034,7 @@ async fn a_seal_abandons_what_it_leaves_out_of_a_removed_device() -> Result<(), 
         .await
 }
 
-fn schema_with_notes() -> Result<Schema, Failure> {
+pub(super) fn schema_with_notes() -> Result<Schema, Failure> {
     let mut schema: serde_json::Value = serde_json::from_str(SCHEMA)?;
     let mut notes = schema["tables"][0].clone();
     notes["name"] = "notes".into();
@@ -979,6 +1051,15 @@ async fn admin_with_a_gap(
     root: &std::path::Path,
     hub: &Arc<Hub>,
 ) -> Result<(Arc<Node>, Gap), Failure> {
+    let count = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get();
+    admin_with_writes_behind_a_gap(root, hub, count).await
+}
+
+pub(super) async fn admin_with_writes_behind_a_gap(
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    count: u64,
+) -> Result<(Arc<Node>, Gap), Failure> {
     let schema = schema_with_notes()?;
     let admin = enrolled_schema(&root.join("a"), hub, "a", None, &schema).await?;
     admin.follow_main().await?;
@@ -986,7 +1067,6 @@ async fn admin_with_a_gap(
     let member = enrolled_schema(&root.join("b"), hub, "b", invited, &schema).await?;
     member.detach().await;
     let missing = super::status::committed_frames(&member, "notes", "missing").await?;
-    let count = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get();
     for index in 0..count {
         for frame in super::status::committed_frames(&member, "items", &index.to_string()).await? {
             admin.replica.receive(frame).await?;
@@ -998,6 +1078,7 @@ async fn admin_with_a_gap(
     assert!(observed.operations_since_seal >= count);
     assert!(admin.replica.unsealed_replayed_transactions().await? >= count);
     assert_nothing_to_seal(&admin).await?;
+    admin.stays_in_contact.store(true, Ordering::SeqCst);
     Ok((admin, missing))
 }
 
@@ -1044,6 +1125,70 @@ async fn routine_sealing_does_not_repeat_an_empty_seal_at_a_gap() -> Result<(), 
             assert_eq!(admin.replica.followed_tip().await, before);
             fill(&admin, missing).await?;
             assert!(admin.seal_routinely().await.is_none());
+            assert_ne!(admin.replica.followed_tip().await, before);
+            assert_no_seal_failed(&admin);
+            admin.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn transactions_behind_a_gap_do_not_make_every_new_write_seal() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (admin, missing) = admin_with_a_gap(root.path(), &hub).await?;
+            let before = admin.replica.followed_tip().await;
+            let count = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get();
+            for index in 1..count {
+                super::status::committed_frames(&admin, "items", &format!("own {index}")).await?;
+                if index < 4 || index + 1 == count {
+                    assert!(admin.seal_routinely().await.is_none());
+                    assert_eq!(
+                        admin.replica.followed_tip().await,
+                        before,
+                        "{index} coverable transactions moved the tip"
+                    );
+                }
+            }
+            super::status::committed_frames(&admin, "items", "own last").await?;
+            assert!(admin.seal_routinely().await.is_none());
+            let sealed = admin.replica.followed_tip().await;
+            assert_ne!(sealed, before);
+            fill(&admin, missing).await?;
+            assert!(admin.seal_routinely().await.is_none());
+            assert_ne!(admin.replica.followed_tip().await, sealed);
+            assert_no_seal_failed(&admin);
+            admin.detach().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn writes_behind_a_gap_do_not_make_relief_seal_every_new_write() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let (admin, missing) = admin_with_a_gap(root.path(), &hub).await?;
+            limit_to_three_quarters_full(&admin).await?;
+            let before = admin.replica.followed_tip().await;
+            for index in 0..3 {
+                super::status::committed_frames(&admin, "items", &format!("own {index}")).await?;
+                assert!(admin.replica.retention_usage().await?.relief_due());
+                admin.recover_locally().await?;
+                assert_eq!(
+                    admin.replica.followed_tip().await,
+                    before,
+                    "relief sealed for {} coverable writes",
+                    index + 1
+                );
+            }
+            fill(&admin, missing).await?;
+            admin.recover_locally().await?;
             assert_ne!(admin.replica.followed_tip().await, before);
             assert_no_seal_failed(&admin);
             admin.detach().await;
@@ -1101,7 +1246,7 @@ async fn sealing_under_a_replaced_key_does_not_repeat_an_empty_seal_at_a_gap() -
             for _ in 0..2 {
                 assert_eq!(
                     admin.replica.earlier_epoch_writes(scope).await?,
-                    rocky_secure::EarlierEpochWrites::Unsealed
+                    rocky_secure::EarlierEpochWrites::Waiting
                 );
                 assert!(admin.publish_for_members().await.is_none());
             }

@@ -432,7 +432,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .any(|(required, _)| *required == tip))
     }
     pub(crate) async fn missing_migration_publications(&self) -> Result<Vec<TipId>, Error> {
-        self.schema_requirements(true, async |inner, required| {
+        self.schema_requirements(async |inner, required| {
             inner.missing_migration_publications(required).await
         })
         .await

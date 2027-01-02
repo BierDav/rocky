@@ -188,7 +188,7 @@ pub enum SyncMode {
     /// Neither serves peers nor reaches out.
     Off,
     /// Serves peers but reaches out only on `sync_now`, and while opening to renew expired
-    /// credentials or finish a first sync.
+    /// credentials, finish a first sync or meet others before publishing a schema.
     Manual,
     /// The default: serves peers and syncs commits automatically.
     Live,
@@ -267,6 +267,22 @@ impl Database {
         checkpoint: crate::CheckpointId,
     ) -> Result<(), crate::Error> {
         self.send(|reply| Request::ApproveCheckpoint(checkpoint, reply))
+            .await
+    }
+    /// Reads up to 32 sealed differences for a copy from a `RowsSetAside` alert under its original SQL schema.
+    /// Start with `None` and pass the last row's `row` until the page is empty.
+    pub async fn rows_set_aside(
+        &self,
+        copy: &crate::Blocker,
+        after: Option<[u8; 32]>,
+    ) -> Result<Vec<crate::SavedRow>, crate::Error> {
+        self.send(|reply| Request::RowsSetAside(Box::new(copy.clone()), after, reply))
+            .await
+    }
+    /// Permanently discards a local copy from a `RowsSetAside` alert, including linked tables.
+    /// At the storage limit it instead lets the whole linked group take the other base without saving rows.
+    pub async fn give_up_last_copy(&self, kept: &crate::Blocker) -> Result<(), crate::Error> {
+        self.send(|reply| Request::GiveUpLastCopy(Box::new(kept.clone()), reply))
             .await
     }
     /// Changes the sync mode.

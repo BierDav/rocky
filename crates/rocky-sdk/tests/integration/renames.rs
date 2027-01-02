@@ -241,7 +241,9 @@ async fn a_late_write_to_a_renamed_column_lands_in_its_new_name() -> Result<(), 
 async fn a_rename_chain_maps_a_v1_write_to_the_v3_column() -> Result<(), Failure> {
     let mut household = Household::create().await?;
     household.reopen_owner(&labelled()).await?;
+    household.hub.set_down("owner", "member", true);
     household.reopen_owner(&named()).await?;
+    household.hub.set_down("owner", "member", false);
     assert_eq!(schema_version(household.owner()).await?, 3);
     update(
         household.member(),

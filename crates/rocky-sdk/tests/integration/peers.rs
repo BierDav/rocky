@@ -427,7 +427,10 @@ async fn other_identity_and_invitation_versions_are_refused_without_writes() -> 
             }
         };
         errors.push(error);
-        let after = files(&directory)?;
+        let mut after = files(&directory)?;
+        let log = after.remove(&directory.join("rocky.sqlite-wal"));
+        assert!(log.is_none_or(|log| log.is_empty()));
+        after.remove(&directory.join("rocky.sqlite-shm"));
         assert_eq!(
             after.keys().collect::<Vec<_>>(),
             before.keys().collect::<Vec<_>>()

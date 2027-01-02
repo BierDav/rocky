@@ -329,7 +329,7 @@ impl History {
                 true
             }
             EarlierEpochWrites::Unbased => true,
-            EarlierEpochWrites::Covered => {
+            EarlierEpochWrites::Covered | EarlierEpochWrites::Waiting => {
                 self.replicas[i].unserved_bases(domain).await?
                     || !self.replicas[i]
                         .compaction_status(domain)
@@ -1015,6 +1015,7 @@ async fn schedule(seed: u64, events: &mut Vec<Step>, replay: bool) {
 }
 
 fn attempt(seed: u64, events: &mut Vec<Step>, replay: bool) -> Option<String> {
+    crate::replica::COMPARES_LEDGERS.set(true);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1112,6 +1113,129 @@ fn mixed_held_history_sweep() {
         parameter("ROCKY_HELD_SEED", 0),
         parameter("ROCKY_HELD_SEEDS", 500),
     );
+}
+
+const LEDGER: &str =
+    "SELECT scope,author,signer,sequence FROM secure_identity_ledger ORDER BY scope,author";
+const BIRTHS_SET_ASIDE: &str = "SELECT count(*) FROM secure_replayed r WHERE r.births IS NOT NULL AND NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.hash=r.hash)";
+
+impl History {
+    async fn with_one_base_taken_from_the_winner(seed: u64, table: &str) -> (Self, usize) {
+        let (history, loser) = Box::pin(Self::with_a_base_to_take(seed)).await;
+        Box::pin(history.take_base(loser, table)).await;
+        (history, loser)
+    }
+    async fn with_a_base_to_take(seed: u64) -> (Self, usize) {
+        let mut history = Box::pin(Self::new(seed)).await;
+        for i in 0..ADMINS {
+            Box::pin(history.write(i, true)).await;
+        }
+        Box::pin(history.race(true, 0)).await;
+        history.admins_learn_the_tips().await;
+        let loser = match history.awaits_a_base(0).await {
+            true => 0,
+            false => 1,
+        };
+        assert!(history.awaits_a_base(loser).await);
+        compaction::list_checkpoints(&history.lineage, &history.replicas[1 - loser]).await;
+        history.admins_learn_the_tips().await;
+        (history, loser)
+    }
+    async fn take_base(&self, loser: usize, table: &str) {
+        Box::pin(compaction::import_checkpoint_with(
+            self.credentials(loser),
+            &self.replicas[1 - loser],
+            &self.replicas[loser],
+            &self.devices[loser].key,
+            self.lineage.scope(table),
+        ))
+        .await;
+        assert!(scalar(&self.replicas[loser], BIRTHS_SET_ASIDE).await > 0);
+    }
+    async fn admins_learn_the_tips(&self) {
+        let [one, two] = [0, 1].map(|i| &self.replicas[i]);
+        crate::tests::exchange_graphs(one, two, self.lineage.domain).await;
+    }
+    async fn ledger(&self, i: usize) -> Vec<Vec<SqlValue>> {
+        let inner = self.replicas[i]
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        crate::storage::rows(&inner.conn, LEDGER).await.unwrap()
+    }
+    async fn change(&self, i: usize, sql: &str) {
+        let inner = self.replicas[i]
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        assert!(inner.conn.execute(sql, ()).await.unwrap() > 0, "{sql}");
+    }
+    async fn close_and_open_twice(&mut self, i: usize) -> Vec<Result<(), Error>> {
+        let revocations = self.replicas[i].revocations().await;
+        drop(self.replicas.remove(i));
+        let path = self.dir.path().join(format!("{i}.db"));
+        let mut answers = Vec::new();
+        for attempt in 0..2 {
+            let app = self.lineage.app(self.devices[i].version);
+            let mut config = self.config(i);
+            config.revocations = revocations.clone();
+            let opened = EncryptedReplica::open(&path, app, config).await;
+            answers.push(opened.map(|replica| {
+                if attempt == 1 {
+                    self.replicas.insert(i, replica);
+                }
+            }));
+        }
+        answers
+    }
+}
+
+#[tokio::test]
+async fn a_device_opens_again_between_the_bases_of_two_linked_tables() {
+    for table in ["items", "tags"] {
+        let _entropy = repeatable(134);
+        let history = History::with_one_base_taken_from_the_winner(134, table);
+        let (mut history, loser) = Box::pin(history).await;
+        let answers = Box::pin(history.close_and_open_twice(loser)).await;
+        assert!(answers.iter().all(Result::is_ok), "{table}: {answers:?}");
+        Box::pin(history.converge()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_linked_table_replays_no_births_of_a_write_that_waits_to_be_applied_again() {
+    for table in ["items", "tags"] {
+        let _entropy = repeatable(136);
+        let (history, loser) = Box::pin(History::with_a_base_to_take(136)).await;
+        let waits = "UPDATE secure_operations SET status='pending' WHERE status='held' AND hash IN(SELECT hash FROM secure_replayed WHERE births IS NOT NULL)";
+        history.change(loser, waits).await;
+        crate::replica::COMPARES_LEDGERS.set(true);
+        Box::pin(history.take_base(loser, table)).await;
+        crate::replica::COMPARES_LEDGERS.set(false);
+    }
+}
+
+#[tokio::test]
+async fn an_opening_lowers_a_ledger_only_by_births_it_still_holds_set_aside() {
+    let _entropy = repeatable(135);
+    let history = History::with_one_base_taken_from_the_winner(135, "items");
+    let (mut history, loser) = Box::pin(history).await;
+    let standing = history.ledger(loser).await;
+    let counted = "INSERT INTO secure_identity_ledger SELECT m.scope,m.author,m.signer,o.sequence FROM secure_identity_marks m JOIN secure_identity_own o ON o.scope=m.scope AND o.author=m.author WHERE EXISTS(SELECT 1 FROM secure_replayed r JOIN secure_scope_state s ON s.id=r.scope WHERE s.scope=m.scope AND instr(r.births,m.author)>0 AND NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.hash=r.hash)) ON CONFLICT(scope,author) DO UPDATE SET sequence=excluded.sequence";
+    history.change(loser, counted).await;
+    assert_ne!(history.ledger(loser).await, standing);
+    let answers = Box::pin(history.close_and_open_twice(loser)).await;
+    assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+    assert_eq!(history.ledger(loser).await, standing);
+    history.change(loser, counted).await;
+    let forgotten = "UPDATE secure_replayed SET births=NULL WHERE NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.hash=secure_replayed.hash)";
+    history.change(loser, forgotten).await;
+    for answer in Box::pin(history.close_and_open_twice(loser)).await {
+        assert!(
+            matches!(&answer, Err(Error::Application(cause)) if cause.is::<crate::ReplicaDiverged>()),
+            "{answer:?}"
+        );
+    }
 }
 
 #[tokio::test]

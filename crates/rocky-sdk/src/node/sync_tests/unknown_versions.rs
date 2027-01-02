@@ -1,3 +1,5 @@
+mod meets_first;
+
 use super::*;
 use crate::{
     Configuration, Database, IdentityKey, Network, RootKey, SyncMode,
@@ -127,6 +129,7 @@ impl TwoAdmins {
             first.database.sync_now().await?;
         }
 
+        hub.set_down(NAMES[FIRST], NAMES[SECOND], true);
         first.database.close().await?;
         let version_2 = adds.version_2()?;
         let configuration_v2 = configuration(FIRST, &version_2)?;
@@ -147,6 +150,7 @@ impl TwoAdmins {
         if !second_opens_it_too {
             assert!(node_of(&second)?.seal_written().await?);
         }
+        hub.set_down(NAMES[FIRST], NAMES[SECOND], false);
         Ok(Self {
             _root: root,
             first,

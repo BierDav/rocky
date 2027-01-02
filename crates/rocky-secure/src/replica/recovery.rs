@@ -14,7 +14,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let needs = self.seal_rebootstraps(domain).await?;
             for need in &needs {
                 if need.replay == FrameReplay::Local {
-                    keep(self.replay_at_tip(need.scope, None).await);
+                    match self.replay_at_tip(need.scope, None).await {
+                        Err(Error::Application(cause))
+                            if cause.is::<crate::network::LastCopyKept>() => {}
+                        replayed => keep(replayed),
+                    }
                 }
             }
             if !needs.is_empty() || self.compaction_status(domain).await?.rebootstrap.is_some() {
@@ -71,7 +75,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         Ok(false)
     }
-    async fn restoring(&self) -> Result<Vec<ResourceScope>, Error> {
+    pub(super) async fn restoring(&self) -> Result<Vec<ResourceScope>, Error> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         rows(&inner.conn, "SELECT scope FROM secure_restoration_guards")
             .await?

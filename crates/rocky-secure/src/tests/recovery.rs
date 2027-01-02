@@ -66,10 +66,11 @@ async fn frames_whose_key_arrives_later_apply_without_another_frame() {
         ))
         .is_some()
     );
-    target
-        .install_key(KeyMaterial::new(f.private, 1, [22; 32]))
-        .await
-        .unwrap();
+    let key = KeyMaterial::new(f.private, 1, [22; 32]);
+    let awaited = target.awaited_keys().await.unwrap();
+    assert_eq!(awaited, [(f.private, key.generation)].into());
+    target.install_key(key).await.unwrap();
+    assert!(target.awaited_keys().await.unwrap().is_empty());
     for frame in [&first, &second] {
         assert_eq!(
             target.receipt_status(frame.id().unwrap()).await.unwrap(),

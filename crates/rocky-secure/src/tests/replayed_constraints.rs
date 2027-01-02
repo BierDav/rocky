@@ -14,12 +14,16 @@ mod clock;
 mod convergence;
 mod cycles;
 mod import_order;
+mod late_bases;
+mod late_keys;
+mod late_scopes;
 mod orphans;
 mod records;
 mod restrictions;
 mod snapshots;
 #[cfg(not(target_family = "wasm"))]
 mod unheld_child;
+mod waiting_writes;
 
 fn definition() -> serde_json::Value {
     serde_json::json!({
@@ -404,7 +408,25 @@ impl Constrained {
         ])
     }
     async fn open(&self, path: &Path) -> Device {
+        self.open_holding(path, &self.enroll(), &self.names()).await
+    }
+    fn enroll(&self) -> Enrolled {
         let node = PrivateKey::new();
+        let credentials = self.credentials(&node);
+        Enrolled { node, credentials }
+    }
+    async fn open_holding(&self, path: &Path, enrolled: &Enrolled, keyed: &[&str]) -> Device {
+        self.open_registering(path, enrolled, keyed, &self.names())
+            .await
+    }
+    async fn open_registering(
+        &self,
+        path: &Path,
+        enrolled: &Enrolled,
+        keyed: &[&str],
+        registered: &[&str],
+    ) -> Device {
+        let Enrolled { node, credentials } = enrolled.clone();
         let replica = EncryptedReplica::open(
             path,
             self.app(),
@@ -413,12 +435,12 @@ impl Constrained {
                 manifest: self.manifest.clone(),
                 revocations: RevocationSet::new(),
                 node: node.clone(),
-                credentials: self.credentials(&node),
+                credentials,
                 keys: if self.tenant.is_some() {
                     Vec::new()
                 } else {
-                    self.names()
-                        .into_iter()
+                    keyed
+                        .iter()
                         .map(|name| {
                             KeyMaterial::new(self.scope(name), 1, self.key(self.scope(name)))
                         })
@@ -440,7 +462,7 @@ impl Constrained {
             .await
             .unwrap();
         for tenant in self.all_tenants() {
-            for name in self.names() {
+            for name in registered.iter().copied() {
                 let scope = self.partition(name, tenant);
                 replica
                     .register_partition(
@@ -450,10 +472,12 @@ impl Constrained {
                     )
                     .await
                     .unwrap();
-                replica
-                    .install_key(KeyMaterial::new(scope, 1, self.key(scope)))
-                    .await
-                    .unwrap();
+                if keyed.contains(&name) {
+                    replica
+                        .install_key(KeyMaterial::new(scope, 1, self.key(scope)))
+                        .await
+                        .unwrap();
+                }
             }
         }
         Device {
@@ -477,6 +501,12 @@ impl Constrained {
     }
 }
 
+#[derive(Clone)]
+struct Enrolled {
+    node: PrivateKey,
+    credentials: CredentialChain,
+}
+
 struct Device {
     replica: EncryptedReplica<TypedRows>,
     node: PrivateKey,
@@ -485,8 +515,11 @@ struct Device {
 
 impl Device {
     async fn session(&self, c: &Constrained) -> crate::SecureSql<TypedRows> {
+        self.session_over(c, &c.names()).await
+    }
+    async fn session_over(&self, c: &Constrained, tables: &[&str]) -> crate::SecureSql<TypedRows> {
         self.replica
-            .session(c.names().into_iter().map(|name| c.scope(name)).collect())
+            .session(tables.iter().map(|name| c.scope(name)).collect())
             .await
             .unwrap()
             .sql(SqlOptions::default())
@@ -494,7 +527,15 @@ impl Device {
             .unwrap()
     }
     async fn commit(&self, c: &Constrained, statements: &[&str]) -> Result<Vec<Id>, Error> {
-        let session = self.session(c).await;
+        self.commit_over(c, &c.names(), statements).await
+    }
+    async fn commit_over(
+        &self,
+        c: &Constrained,
+        tables: &[&str],
+        statements: &[&str],
+    ) -> Result<Vec<Id>, Error> {
+        let session = self.session_over(c, tables).await;
         let next_id = async |table: &str| match c.tenant {
             Some(tenant) => {
                 session

@@ -10,6 +10,7 @@ mod health;
 #[cfg(any(test, feature = "test-support"))]
 mod held;
 mod invitations;
+mod key_sources;
 mod linking;
 mod listed_grants;
 mod live_links;
@@ -21,11 +22,14 @@ mod partition;
 mod people;
 mod recovery;
 mod registry;
+mod saved_keys;
 mod schema_publication;
 mod schemas;
 mod shared;
 mod status;
 mod sync_pass;
+#[cfg(test)]
+pub(crate) use saved_keys::{Interrupted, Interruption, Step};
 use sync_pass::{PassKind, PassOutcome};
 mod tip_nodes;
 #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +82,9 @@ tokio::task_local! {
 
 type PassRoutes = BTreeMap<rocky_secure::PeerId, Option<Contact>>;
 
+const HEAD_START: Duration = Duration::from_secs(5);
+const HEAD_START_WHILE_OPENING: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 struct SyncGuard {
     node: std::sync::Weak<Node>,
@@ -92,6 +99,12 @@ impl SyncGuard {
         Self {
             dial_limit: Some(limit),
             ..self
+        }
+    }
+    fn head_start(&self) -> Duration {
+        match self.dial_limit {
+            Some(_) => HEAD_START_WHILE_OPENING,
+            None => HEAD_START,
         }
     }
     async fn open_session(
@@ -252,6 +265,7 @@ struct Link {
     live_budget: Arc<Semaphore>,
     live_handshakes: Arc<Semaphore>,
     live: live_links::Registry,
+    incoming_exchanges: std::sync::Mutex<Vec<PublicKey>>,
     served: AtomicU64,
     refused: AtomicU64,
 }
@@ -386,6 +400,7 @@ pub(crate) struct Node {
     pub(crate) background: crate::reactor::Background,
     seals_left: AtomicBool,
     finalizing: Mutex<()>,
+    finalizing_step: Mutex<()>,
     pub replica: EncryptedReplica<TypedRows>,
     domain: std::sync::RwLock<Arc<Domain>>,
     granted: std::sync::Mutex<Vec<ResourceScope>>,
@@ -414,9 +429,16 @@ pub(crate) struct Node {
     relief_pause: std::sync::Mutex<Option<Arc<Pause>>>,
     #[cfg(test)]
     registry_awaits_key: AtomicBool,
+    #[cfg(test)]
+    stays_in_contact: AtomicBool,
+    #[cfg(test)]
+    interruption: std::sync::Mutex<Option<Interruption>>,
+    #[cfg(test)]
+    peers_never_retry: AtomicBool,
     pub(crate) bootstrap_intent: BootstrapIntentFile,
     retry_seed: u64,
     retries: std::sync::Mutex<BTreeMap<PublicKey, PeerRetry>>,
+    key_sources: std::sync::Mutex<key_sources::KeySources>,
     backoff_tip: std::sync::Mutex<Option<rocky_core::TipId>>,
     renewal_retry: std::sync::Mutex<crate::scheduling::Retry>,
     attaches_after_renewal: AtomicBool,
@@ -432,6 +454,7 @@ pub(crate) struct Node {
     automatic: AtomicBool,
     sync_events: watch::Sender<u64>,
     link_events: watch::Sender<()>,
+    incoming_seal_check: tokio::sync::Notify,
     sync_status: watch::Sender<SyncStatus>,
     link_revision: AtomicU64,
     passes_started: AtomicU64,
@@ -540,6 +563,7 @@ impl Node {
             background: Default::default(),
             seals_left: AtomicBool::new(false),
             finalizing: Mutex::new(()),
+            finalizing_step: Mutex::new(()),
             replica,
             granted: std::sync::Mutex::new(settings.granted(&domain)),
             domain: std::sync::RwLock::new(domain),
@@ -565,9 +589,16 @@ impl Node {
             relief_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             registry_awaits_key: AtomicBool::new(false),
+            #[cfg(test)]
+            stays_in_contact: AtomicBool::new(false),
+            #[cfg(test)]
+            interruption: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            peers_never_retry: AtomicBool::new(false),
             bootstrap_intent,
             retry_seed,
             retries: std::sync::Mutex::new(BTreeMap::new()),
+            key_sources: Default::default(),
             backoff_tip: std::sync::Mutex::new(None),
             attaches_after_renewal: AtomicBool::new(false),
             renewal_retry: std::sync::Mutex::new(crate::scheduling::Retry::seeded(
@@ -584,6 +615,7 @@ impl Node {
             automatic: AtomicBool::new(false),
             sync_events: watch::channel(0).0,
             link_events: watch::channel(()).0,
+            incoming_seal_check: Default::default(),
             link_revision: AtomicU64::new(0),
             passes_started: AtomicU64::new(0),
             sync_status: watch::channel(SyncStatus::new(SyncState::Idle)).0,
@@ -768,14 +800,13 @@ impl Node {
             .await?)
     }
 
-    fn install(
+    fn link_over(
         self: &Arc<Self>,
-        slot: &mut Option<Arc<Link>>,
         transport: crate::transport::Connected,
         owned: bool,
-    ) -> Result<(), Failure> {
+    ) -> Arc<Link> {
         let _ = self.owner.set(Arc::downgrade(self));
-        let link = Arc::new(Link {
+        Arc::new(Link {
             id: self.links.fetch_add(1, Ordering::Relaxed),
             owned,
             stage: watch::channel(Stage::Open).0,
@@ -791,9 +822,18 @@ impl Node {
             live_budget: Arc::new(Semaphore::new(live_links::BUDGET)),
             live_handshakes: Arc::new(Semaphore::new(live_links::BUDGET)),
             live: live_links::Registry::default(),
+            incoming_exchanges: Default::default(),
             served: AtomicU64::new(0),
             refused: AtomicU64::new(0),
-        });
+        })
+    }
+    fn install(
+        self: &Arc<Self>,
+        slot: &mut Option<Arc<Link>>,
+        transport: crate::transport::Connected,
+        owned: bool,
+    ) -> Result<(), Failure> {
+        let link = self.link_over(transport, owned);
         let accepts = !link.transport.dial_only();
         if accepts {
             link.transport.listen(Some(self.domain().scope), true)?;
@@ -831,10 +871,17 @@ impl Node {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(discoverer);
         }
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
-        *slot = Some(link);
+        self.occupy(slot, link);
         self.wake_sync();
         Ok(())
+    }
+    fn occupy(&self, slot: &mut Option<Arc<Link>>, link: Arc<Link>) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
+        *slot = Some(link);
+    }
+    pub(crate) async fn link_without_accepting(self: &Arc<Self>, transport: Arc<dyn Transport>) {
+        let link = self.link_over(transport.into(), false);
+        self.occupy(&mut *self.network.write().await, link);
     }
     pub async fn link(
         self: &Arc<Self>,
@@ -936,16 +983,31 @@ impl Node {
                 }
                 continue;
             };
-            link.served.fetch_add(1, Ordering::Relaxed);
+            if protocol != Protocol::Link {
+                link.served.fetch_add(1, Ordering::Relaxed);
+            }
             let node = self.clone();
             let service = link.clone();
             crate::reactor::spawn_in(&mut tasks, "inbound", async move {
                 if let rocky_core::net::Incoming::Stream(Protocol::Link, stream) = incoming {
                     let settings = node.settings.lock().await.clone();
-                    if let Err(error) = node
-                        .admit_link(service, stream, None, settings, Some(permit))
-                        .await
-                    {
+                    use rocky_secure::network::link::AdmissionPhase;
+                    let mut phase = AdmissionPhase::default();
+                    let result = node
+                        .admit_stream(
+                            service.clone(),
+                            stream,
+                            None,
+                            settings,
+                            Some(permit),
+                            &mut phase,
+                        )
+                        .await;
+                    if phase == AdmissionPhase::Provisional {
+                        return;
+                    }
+                    service.served.fetch_add(1, Ordering::Relaxed);
+                    if let Err(error) = result {
                         let _ = node.absorb_revocations(Some(&error)).await;
                         node.activity.record_changed(
                             crate::activity::ActivityKind::LinkAdmissionFailed {
@@ -1399,6 +1461,8 @@ impl Node {
         mut keys: Vec<(String, rocky_core::KeyEpoch, [u8; 32])>,
     ) -> Result<(), Failure> {
         let chain = settings.credentials.clone();
+        #[cfg(test)]
+        self.interrupted_before(Step::Credentials).await?;
         self.replica
             .learn_revocations(&settings.revocations)
             .await?;
@@ -1417,6 +1481,8 @@ impl Node {
                 .find(|(collection, _)| *collection == name)
                 .map(|(_, scope)| scope)
                 .ok_or("unknown collection")?;
+            #[cfg(test)]
+            self.interrupted_before(Step::TableKey).await?;
             self.replica
                 .install_key_epoch(KeyMaterial::at(scope, generation, key))
                 .await?;
@@ -1529,6 +1595,7 @@ impl Node {
                 .verified(&renewed.chain, settings.publisher, &known, time)?
                 .selectors(Settings::node_key(&self.vault)?.public_key(), &known, time)?;
         }
+        let prior_credentials_pending = settings.pending_access().credentials();
         let (keys, adopted) = settings.adopt(&self.replica, &self.vault, &renewed).await?;
         self.learned.store(false, Ordering::SeqCst);
         if let Some(peer) = renewed.contacted {
@@ -1547,39 +1614,20 @@ impl Node {
         };
         let mut changed = !epochs_only || adopted || promoted;
         if changed {
-            let readable = self
-                .granted
-                .lock()
-                .map_err(|_| "scope catalog poisoned")?
-                .len();
             self.apply(&mut settings, keys).await?;
             self.hold_keys(&settings, &settings.partitions(&self.domain())?)
                 .await?;
-            if let Some(partial) =
-                crate::database::align_role(&self.replica, &settings, &self.domain()).await?
-            {
-                self.activity
-                    .record(crate::activity::ActivityKind::RoleChanged { partial });
-            }
-            let grants_widened = settings.granted(&self.domain()).len() > readable;
-            if recovering {
-                crate::enrollment::fault::check(crate::enrollment::fault::Stage::Renewed)?;
-            }
-            if grants_widened || recovering {
-                let domain = self.domain();
-                let mut widened = (**settings).clone();
-                if crate::database::attach(&self.replica, &mut widened, &self.vault, &domain)
-                    .await?
-                {
-                    settings.commit(Shared::new(widened), &self.replica).await?;
-                }
-            }
+            self.align_renewed_access(&mut settings, recovering, prior_credentials_pending)
+                .await?;
         }
         if recovering {
             crate::database::retain(&self.replica, &settings, &self.domain()).await?;
         }
+        let installed = settings.clone();
         if settings.issuer() && !promoted {
             drop(settings);
+            #[cfg(test)]
+            self.interrupted_before(Step::ExposureRotation).await?;
             changed |= self.rotate_exposed_keys().await? == ExposedKeys::Replaced;
             settings = self.settings.lock().await;
         }
@@ -1594,6 +1642,7 @@ impl Node {
             self.attaches_after_renewal.store(false, Ordering::SeqCst);
         }
         self.refresh_importing().await?;
+        self.settings.access_applied(&installed);
         if self.settings.lock().await.issuer() && !promoted {
             Box::pin(self.complete_revocation()).await?;
         }
@@ -1764,44 +1813,47 @@ impl Node {
                             scopes,
                         });
                 }
-                if transfer.scopes.is_empty() {
-                    return;
-                }
-                let scopes = transfer
-                    .scopes
-                    .iter()
-                    .map(|(scope, moved)| crate::activity::ActivityTransfer {
+                self.record_transfers(peer, transfer);
+            }
+        }
+    }
+    fn record_transfers(&self, peer: PublicKey, transfer: &sync::Transfer) {
+        if transfer.scopes.is_empty() {
+            return;
+        }
+        let scopes = transfer
+            .scopes
+            .iter()
+            .map(|(scope, moved)| crate::activity::ActivityTransfer {
+                scope: self.scope_label(scope),
+                pulled: moved.pulled as u64,
+                pushed: moved.pushed as u64,
+                bytes: moved.bytes as u64,
+            })
+            .collect();
+        let (pulled, pushed) = transfer
+            .scopes
+            .iter()
+            .fold((0, 0), |(pulled, pushed), (_, moved)| {
+                (pulled + moved.pulled, pushed + moved.pushed)
+            });
+        if pulled + pushed > 0 {
+            self.activity.record(crate::activity::ActivityKind::Synced {
+                peer: (peer).to_owned(),
+                pulled: (pulled) as u64,
+                pushed: (pushed) as u64,
+                scopes,
+            });
+        }
+        for (scope, moved) in &transfer.scopes {
+            if let Some((checkpoint, superseded)) = moved.checkpoint {
+                self.activity
+                    .record(crate::activity::ActivityKind::CheckpointImported {
                         scope: self.scope_label(scope),
-                        pulled: moved.pulled as u64,
-                        pushed: moved.pushed as u64,
-                        bytes: moved.bytes as u64,
-                    })
-                    .collect();
-                let (pulled, pushed) = transfer
-                    .scopes
-                    .iter()
-                    .fold((0, 0), |(pulled, pushed), (_, moved)| {
-                        (pulled + moved.pulled, pushed + moved.pushed)
+                        peer,
+                        checkpoint,
+                        superseded,
                     });
-                if pulled + pushed > 0 {
-                    self.activity.record(crate::activity::ActivityKind::Synced {
-                        peer: (peer).to_owned(),
-                        pulled: (pulled) as u64,
-                        pushed: (pushed) as u64,
-                        scopes,
-                    });
-                }
-                for (scope, moved) in &transfer.scopes {
-                    if let Some((checkpoint, superseded)) = moved.checkpoint {
-                        self.activity
-                            .record(crate::activity::ActivityKind::CheckpointImported {
-                                scope: self.scope_label(scope),
-                                peer,
-                                checkpoint,
-                                superseded,
-                            });
-                    }
-                }
             }
         }
     }
@@ -1814,6 +1866,15 @@ impl Node {
                 .is_some_and(|(_, own)| own != *scope)
                 .then_some(scope.encryption),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn passes_started(&self) -> u64 {
+        self.passes_started.load(Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    pub(crate) async fn starts_more_passes_than(&self, limit: u64) {
+        let mut status = self.sync_status.subscribe();
+        while self.passes_started() <= limit && status.changed().await.is_ok() {}
     }
     fn wake_sync(&self) {
         self.sync_events
@@ -1858,7 +1919,7 @@ impl Node {
             }
         }
     }
-    fn inbound_sync(&self, peer: PublicKey) {
+    fn mark_met(&self, peer: PublicKey) {
         if let Ok(at) = now() {
             let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
             met.insert(peer, at);
@@ -1868,6 +1929,9 @@ impl Node {
                 met.remove(&oldest);
             }
         }
+    }
+    fn inbound_sync(&self, peer: PublicKey) {
+        self.mark_met(peer);
         let backed_off = self
             .retries
             .lock()
@@ -1886,7 +1950,7 @@ impl Node {
             .unwrap_or_else(PoisonError::into_inner)
             .values_mut()
         {
-            state.repair_all();
+            state.request_comparison();
         }
     }
     fn pending_without_links(&self, service: &Link) {
@@ -1897,7 +1961,7 @@ impl Node {
             .iter_mut()
         {
             if !service.live.contains(*peer) {
-                state.repair_all();
+                state.request_comparison();
             }
         }
     }
@@ -1906,10 +1970,11 @@ impl Node {
         if renewal.is_some() && self.settings.require_current().is_err() {
             return renewal;
         }
-        self.retries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
+        let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        let peers = retries.values();
+        #[cfg(test)]
+        let peers = peers.filter(|_| !self.peers_never_retry.load(Ordering::SeqCst));
+        peers
             .flat_map(|state| {
                 [
                     if state.pending.pending() {
@@ -1926,6 +1991,7 @@ impl Node {
             })
             .flatten()
             .chain(renewal)
+            .chain(self.next_key_request())
             .chain(
                 self.resolution_retries
                     .lock()
@@ -1975,7 +2041,10 @@ impl Node {
                 let result = tokio::select! {
                     biased;
                     _ = stage.wait_for(|stage| *stage != Stage::Open) => break,
-                    _ = control.changed() => continue,
+                    _ = control.changed() => {
+                        self.install_saved_keys().await;
+                        continue;
+                    }
                     result = async {
                         let attached = self.network.read().await;
                         if attached.as_ref().is_none_or(|current| current.id != link.id) {
@@ -1991,6 +2060,7 @@ impl Node {
                     } => result,
                 };
                 drop(running);
+                self.pass_saw_the_ended_pauses();
                 self.topics_changed();
                 let status = match result {
                     Ok(outcome) => outcome.into_status(),

@@ -134,6 +134,185 @@ impl Pair {
     }
 }
 
+impl Pair {
+    async fn tries_again(&self) -> (bool, crate::CompactReport) {
+        let attempts = || self.member.lock_measurements().relief_attempts();
+        let before = attempts();
+        let domain = self.lineage.domain;
+        let expected = self.member.relief_may_free_space(domain).await;
+        let report = self.relieve().await;
+        let tried = attempts() > before;
+        assert!(expected.unwrap() || !tried, "the loop would not have woken");
+        (tried, report)
+    }
+    async fn waits(&self) {
+        let mut last = None;
+        for _ in 0..3 {
+            let (tried, report) = self.tries_again().await;
+            if !tried {
+                return;
+            }
+            last = Some(report);
+        }
+        panic!("relief never waits: {last:?}");
+    }
+    async fn holding_the_only_copy() -> Self {
+        let pair = Self::new().await;
+        pair.write_and_seal("c").await;
+        pair.half_full().await;
+        pair.waits().await;
+        pair
+    }
+    async fn before_its_seal_is_final() -> Self {
+        let pair = Self::new().await;
+        churn(&pair.publisher, RIVAL_CHURN, "c").await;
+        pair.pull().await;
+        pair.publisher_holds_what_it_sent().await;
+        insert(&pair.publisher, "x", "the member lacks it").await;
+        seal(&pair.lineage, &pair.publisher).await;
+        let statements = pair.publisher.tip_statements(None, 32).await.unwrap();
+        pair.member
+            .receive_tip_statements(&statements)
+            .await
+            .unwrap();
+        pair.half_full().await;
+        pair.waits().await;
+        pair
+    }
+    async fn restart_member(self) -> Self {
+        let limits = self.member.retention_limits().await;
+        self.member.close().await;
+        let member = open(&self.lineage, &self._dir, "member", &self.keys[1]).await;
+        member.set_retention_limits(limits).await.unwrap();
+        Self {
+            lineage: self.lineage,
+            _dir: self._dir,
+            keys: self.keys,
+            publisher: self.publisher,
+            member,
+        }
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relief_that_freed_nothing_waits_while_only_writes_arrive() {
+    let pair = Pair::holding_the_only_copy().await;
+    for number in 0..4 {
+        insert(&pair.member, &format!("own {number}"), "write").await;
+        assert!(!pair.tries_again().await.0, "after own write {number}");
+        insert(&pair.publisher, &format!("other {number}"), "write").await;
+        pair.pull().await;
+        let (tried, report) = pair.tries_again().await;
+        assert!(!tried, "after received write {number}");
+        assert_eq!(sole_copies(&report), 1, "{report:?}");
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_acknowledgement_ends_the_wait_of_relief() {
+    let pair = Pair::holding_the_only_copy().await;
+    pair.publisher_holds_what_it_sent().await;
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried && report.pruned > 0, "{report:?}");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_acknowledgement_that_names_nothing_new_leaves_relief_waiting() {
+    let pair = Pair::holding_the_only_copy().await;
+    let two_other_copies = crate::RetentionPolicy {
+        copies: 2,
+        ..Default::default()
+    };
+    pair.member
+        .set_retention_policy(pair.items(), two_other_copies)
+        .await
+        .unwrap();
+    pair.publisher_holds_what_it_sent().await;
+    pair.waits().await;
+    pair.publisher_holds_what_it_sent().await;
+    assert!(!pair.tries_again().await.0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_new_retention_policy_ends_the_wait_of_relief() {
+    let pair = Pair::holding_the_only_copy().await;
+    let no_other_copy = crate::RetentionPolicy {
+        copies: 0,
+        ..Default::default()
+    };
+    pair.member
+        .set_retention_policy(pair.items(), no_other_copy)
+        .await
+        .unwrap();
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried && report.pruned > 0, "{report:?}");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_new_limit_ends_the_wait_of_relief() {
+    let pair = Pair::holding_the_only_copy().await;
+    pair.limit_member_to(pair.budgeted_bytes().await).await;
+    assert!(pair.tries_again().await.0);
+    pair.waits().await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn refused_writes_leave_relief_waiting_until_it_can_free_space() {
+    let pair = Pair::holding_the_only_copy().await;
+    pair.limit_member_to(pair.budgeted_bytes().await).await;
+    pair.waits().await;
+    insert(&pair.publisher, "y", "past the limit").await;
+    for _ in 0..3 {
+        assert!(matches!(pair.try_pull().await, Err(Error::HistoryFull)));
+        assert!(!pair.tries_again().await.0);
+    }
+    pair.publisher_holds_what_it_sent().await;
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried && report.pruned > 0, "{report:?}");
+    pair.try_pull().await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_final_seal_ends_the_wait_of_relief() {
+    let pair = Pair::before_its_seal_is_final().await;
+    pair.pull().await;
+    pair.member
+        .finalize_path(pair.lineage.domain)
+        .await
+        .unwrap();
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried && report.pruned > 0, "{report:?}");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_imported_base_ends_the_wait_of_relief() {
+    let pair = Pair::before_its_seal_is_final().await;
+    pair.publisher
+        .compact(pair.lineage.domain, 0)
+        .await
+        .unwrap();
+    import_checkpoint(
+        &pair.lineage,
+        &pair.publisher,
+        &pair.member,
+        &pair.keys[1],
+        pair.items(),
+    )
+    .await;
+    assert!(pair.tries_again().await.0);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn relief_tries_once_after_a_restart_and_then_waits_again() {
+    let pair = Pair::holding_the_only_copy().await.restart_member().await;
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried, "{report:?}");
+    pair.waits().await;
+    pair.publisher_holds_what_it_sent().await;
+    let (tried, report) = pair.tries_again().await;
+    assert!(tried && report.pruned > 0, "{report:?}");
+}
+
 fn sole_copies(report: &crate::CompactReport) -> usize {
     report
         .blocked

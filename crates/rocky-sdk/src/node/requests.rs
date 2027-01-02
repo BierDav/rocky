@@ -166,6 +166,27 @@ impl Node {
             Request::ApproveCheckpoint(checkpoint, reply) => {
                 let _ = reply.send(self.approve_checkpoint(checkpoint).await);
             }
+            Request::RowsSetAside(copy, after, reply) => {
+                let result = async {
+                    self.admit_sql().await?;
+                    if !self
+                        .app_scopes()
+                        .iter()
+                        .any(|scope| rocky_core::scope_label(scope) == copy.scope)
+                    {
+                        return Err(refused("a saved row must belong to an application table"));
+                    }
+                    Ok(self
+                        .replica
+                        .rows_set_aside(&copy.as_ref().into(), after)
+                        .await?)
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Request::GiveUpLastCopy(kept, reply) => {
+                let _ = reply.send(self.give_up_last_copy(&kept).await);
+            }
         }
     }
 
@@ -175,6 +196,15 @@ impl Node {
     ) -> Result<(), Failure> {
         if !self.replica.approve_checkpoint(checkpoint.into()).await? {
             return Err(refused("no blocker names this checkpoint"));
+        }
+        self.observations.touch();
+        self.wake_sync();
+        Ok(())
+    }
+
+    pub(super) async fn give_up_last_copy(&self, kept: &crate::Blocker) -> Result<(), Failure> {
+        if !self.replica.give_up_last_copy(&kept.into()).await? {
+            return Err(refused("this table keeps no last copy"));
         }
         self.observations.touch();
         self.wake_sync();

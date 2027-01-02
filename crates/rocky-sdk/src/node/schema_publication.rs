@@ -3,6 +3,7 @@ use crate::{
     schema::{MigrationStep, Schema},
     tip_schemas::Record,
 };
+use rocky_core::{Scope, TipId};
 use rocky_credentials::{
     SEAL_FORMAT, SealAction, SealStatement, SignedSeal, SignedTipOpening, TIP_OPENING_FORMAT,
     TipOpeningStatement,
@@ -11,9 +12,43 @@ use rocky_secure::{SchemaStage, TipStatement};
 use std::collections::BTreeSet;
 
 impl Node {
+    async fn publishes_from(
+        &self,
+        settings: &Settings,
+    ) -> Result<Option<(Scope, String, TipId)>, Failure> {
+        let Some((scope, bookmark)) = self.replica.followed_bookmark().await else {
+            return Ok(None);
+        };
+        if settings.application(&self.declared)? != crate::DeclaredSchema::Ahead {
+            return Ok(None);
+        }
+        let source = self.replica.followed_tip().await;
+        let graph = self.replica.shared_tip_graph(scope).await?;
+        if graph.bookmark(&bookmark)? != Some(source) || graph.seal(source)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some((scope, bookmark, source)))
+    }
+    pub(crate) async fn should_meet_before_publishing(&self) -> Result<bool, Failure> {
+        let settings = self.settings_snapshot().await;
+        let knows_a_route =
+            !settings.targets().is_empty() || !settings.unresolved_contacts().is_empty();
+        if !knows_a_route
+            || self.sync_mode() == crate::SyncMode::Off
+            || self.replica.staged_schema().await?.is_some()
+        {
+            return Ok(false);
+        }
+        let Some((scope, ..)) = self.publishes_from(&settings).await? else {
+            return Ok(false);
+        };
+        let migrates = crate::generation::migrates(&self.declared, settings.generation);
+        Ok(self.tip_signer(scope).await.is_ok()
+            && (!migrates || settings.may_migrate(&self.domain())?))
+    }
     pub(crate) async fn publish_schema_at_open(
         &self,
-        confirmation: Option<&str>,
+        confirmation: crate::rollout::Confirmation<'_>,
     ) -> Result<(), Failure> {
         if self.replica.staged_schema().await?.is_some() {
             self.follow_schema().await?;
@@ -21,21 +56,13 @@ impl Node {
             return self.complete_rights_change().await;
         }
         self.complete_rights_change().await?;
-        let Some((scope, bookmark)) = self.replica.followed_bookmark().await else {
+        let settings = self.settings.lock().await.clone();
+        let Some((scope, bookmark, source)) = self.publishes_from(&settings).await? else {
             return Ok(());
         };
-        let settings = self.settings.lock().await.clone();
-        if settings.application(&self.declared)? != crate::DeclaredSchema::Ahead {
-            return Ok(());
-        }
         let Ok(signer) = self.tip_signer(scope).await else {
             return Ok(());
         };
-        let source = self.replica.followed_tip().await;
-        let graph = self.replica.shared_tip_graph(scope).await?;
-        if graph.bookmark(&bookmark)? != Some(source) || graph.seal(source)?.is_some() {
-            return Ok(());
-        }
         let narrowed = self.role_changes(&settings).await?;
         crate::rollout::confirm(&settings, &self.path, &self.declared, confirmation).await?;
         let migrates = crate::generation::migrates(&self.declared, settings.generation);
@@ -51,6 +78,7 @@ impl Node {
             rocky_core::EngineIdentity::current(),
         )?;
         let signer = self.hold_stage_chain(signer, scope).await?;
+        let no_step_in_the_background = self.finalizing_step.lock().await;
         let rocky_secure::SealContents {
             advances,
             abandoned,
@@ -132,7 +160,13 @@ impl Node {
         )
         .await?;
         self.check_fault(crate::database::fault::Stage::RightsChangeRecorded)?;
+        crate::pause::at(
+            self.path.parent().unwrap_or(&self.path),
+            crate::pause::Point::PublishingSchema,
+        )
+        .await;
         self.replica.stage_schema(stage).await?;
+        drop(no_step_in_the_background);
         drop(signer);
         self.replica
             .install_tip_schema(

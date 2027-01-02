@@ -1,7 +1,13 @@
 use super::*;
 
+mod handed_positions;
+mod kept_below_a_base;
+mod last_copy;
 mod own_log;
+mod safe_seal;
 mod split_transaction;
+mod stored_reports;
+mod unknown_verdicts;
 
 const NEVER_COMPACTS: usize = 3;
 const DEVICES: usize = 4;

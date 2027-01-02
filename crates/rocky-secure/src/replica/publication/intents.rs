@@ -1,5 +1,5 @@
 use super::*;
-use rocky_core::replay::IntentStatement;
+use rocky_core::replay::{IntentStatement, TransactionOutcome};
 
 const PUBLICATION_INTENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_publication_intents(publication BLOB NOT NULL,position INTEGER NOT NULL,members BLOB NOT NULL,PRIMARY KEY(publication,position)) WITHOUT ROWID";
 const PUBLICATION_CURSORS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_publication_cursors(publication BLOB PRIMARY KEY,next INTEGER NOT NULL,total INTEGER NOT NULL) WITHOUT ROWID";
@@ -21,6 +21,8 @@ const _: () = assert!(
         < HALF_THE_ANDROID_WRITER_CACHE_PAGES,
     "a publication chunk must dirty under half the Android writer cache"
 );
+
+const SKIPPED_RULES: i64 = -1;
 
 type Member = (
     ResourceScope,
@@ -58,6 +60,7 @@ impl<A: RowApplication> Inner<A> {
         publication: Commitment,
         intents: super::bundle::Intents,
         births: &BTreeMap<ResourceScope, Vec<checkpoint::IdentityMark>>,
+        skipped: &super::replay::SkippedRules,
     ) -> Result<bool, Error> {
         if self.migration_stage(publication).await?.is_none() {
             return Err(denied("replayed writes commit only as a plain transaction"));
@@ -81,6 +84,18 @@ impl<A: RowApplication> Inner<A> {
                 .push((scope, statements, undo, born));
         }
         let total = partitions.len();
+        if !skipped.is_empty() {
+            self.conn
+                .execute(
+                    "INSERT INTO secure_publication_intents VALUES(?,?,?)",
+                    bindings(vec![
+                        SqlValue::Blob(publication.to_vec()),
+                        SqlValue::Integer(SKIPPED_RULES),
+                        SqlValue::Blob(encode(skipped)?),
+                    ]),
+                )
+                .await?;
+        }
         for (position, members) in partitions.into_values().enumerate() {
             if members.len() > MAX_BUNDLE_FRAMES {
                 return Err(Error::Quota {
@@ -179,6 +194,22 @@ impl<A: RowApplication> Inner<A> {
         if self.stage_has_another_writer().await? {
             return Err(self.missing_line_node().await);
         }
+        let stored = collect_rows(
+            self.conn
+                .query(
+                    "SELECT members FROM secure_publication_intents WHERE publication=? AND position=?",
+                    bindings(vec![
+                        SqlValue::Blob(publication.to_vec()),
+                        SqlValue::Integer(SKIPPED_RULES),
+                    ]),
+                )
+                .await?,
+        )
+        .await?;
+        let skipped: super::replay::SkippedRules = match stored.first().map(Vec::as_slice) {
+            Some([SqlValue::Blob(skipped)]) => decode(skipped)?,
+            _ => Vec::new(),
+        };
         for position in start..end {
             let records = collect_rows(
                 self.conn
@@ -228,7 +259,9 @@ impl<A: RowApplication> Inner<A> {
                         })
                         .collect::<Result<_, Error>>()?;
                     self.publishing = true;
-                    let authored = self.author_sql_bundle((handle, input), intents, time).await;
+                    let authored = self
+                        .author_sql_bundle((handle, input), (intents, skipped.clone()), time)
+                        .await;
                     self.publishing = false;
                     let frames = authored?;
                     for frame in &frames {
@@ -283,13 +316,17 @@ impl<A: RowApplication> Inner<A> {
                     .enumerate()
                     .map(|(index, frame)| (frame, index as u16))
                     .collect();
-                self.publish_outcome(
-                    super::bundle::transaction_id(self.config.node.public_key(), &handle),
-                    &held,
-                    None,
-                    time,
-                )
-                .await?;
+                let transaction =
+                    super::bundle::transaction_id(self.config.node.public_key(), &handle);
+                let stated = match self.outcome_of(transaction).await? {
+                    Some((TransactionOutcome::Unknown, _)) => None,
+                    Some((TransactionOutcome::Dropped { reason, .. }, _)) => Some(Some(reason)),
+                    Some((TransactionOutcome::Applied { .. }, _)) | None => Some(None),
+                };
+                if let Some(dropped) = stated {
+                    self.publish_outcome(transaction, &held, dropped, time)
+                        .await?;
+                }
             }
         }
         for table in [

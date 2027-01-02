@@ -186,7 +186,7 @@ impl<A: RowApplication> Inner<A> {
         let rows = collect_rows(
             self.conn
                 .query(
-                    "SELECT txn,author,clock,sequence,dropped,sealed,deciding_seal FROM secure_replayed WHERE hash=? AND scope=? AND author IN (SELECT node FROM secure_author_sequences)",
+                    "SELECT txn,author,clock,sequence,dropped,sealed AND NOT verdict_unknown,deciding_seal FROM secure_replayed WHERE hash=? AND scope=? AND author IN (SELECT node FROM secure_author_sequences)",
                     bindings(vec![
                         SqlValue::Blob(hash.to_vec()),
                         SqlValue::Integer(id),
@@ -238,6 +238,65 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        Ok(())
+    }
+
+    pub(in crate::replica) async fn settle_kept_entries(
+        &self,
+        id: i64,
+        statement: &CheckpointStatement,
+    ) -> Result<(), Error> {
+        let corrupt = || Error::Corrupt("kept entry".into());
+        let Some(seal) = statement.seal else {
+            return Ok(());
+        };
+        for row in collect_rows(
+            self.conn
+                .query(
+                    "SELECT hash,txn,author,clock,sequence,dropped,sealed AND NOT verdict_unknown,deciding_seal FROM secure_replayed WHERE scope=?1 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?1)",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                hash @ SqlValue::Blob(_),
+                SqlValue::Blob(txn),
+                SqlValue::Blob(author),
+                SqlValue::Integer(clock),
+                SqlValue::Integer(sequence),
+                dropped,
+                SqlValue::Integer(sealed),
+                deciding_seal,
+            ] = row.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let transaction: Commitment = txn.as_slice().try_into().map_err(|_| corrupt())?;
+            let stamp = Stamp {
+                clock: stored_clock(*clock)?,
+                author: stored_writer(author)?,
+                sequence: u64::try_from(*sequence).map_err(|_| corrupt())?,
+            };
+            let listed = statement.outcomes.of(&stamp, &transaction);
+            if self.keep_decision(*sealed, deciding_seal, dropped, listed)? {
+                continue;
+            }
+            let (stated, _, violated) = self.based_outcome(listed, transaction);
+            self.conn
+                .execute(
+                    "UPDATE secure_replayed SET dropped=?,violated=?,verdict_unknown=?,sealed=1,undo=NULL,deciding_seal=? WHERE hash=?",
+                    bindings(vec![
+                        stated,
+                        violated,
+                        SqlValue::Integer(i64::from(listed.is_none())),
+                        SqlValue::Blob(seal.to_vec()),
+                        hash.clone(),
+                    ]),
+                )
+                .await?;
+        }
         Ok(())
     }
 

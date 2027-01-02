@@ -13,6 +13,7 @@ pub(super) async fn compact_and_prune(node: &Node, scope: ResourceScope) -> Resu
     node.replica
         .set_retention_policy(scope, NOTHING_REQUIRES_FRAMES)
         .await?;
+    node.replica.let_own_entries_go_with_their_base().await;
     node.compact_tips(0).await?;
     assert!(
         !node

@@ -68,7 +68,7 @@ impl<A: RowApplication> Inner<A> {
         self.ensure_tip_writable(scope.domain)?;
         let mut blocked = self.scope_blockers(scope).await?;
         blocked.extend(self.line_node_blockers().await?);
-        blockers::refuse(blocked)?;
+        self.refuse_write(blocked).await?;
         let partition = self
             .app
             .row_partition(&writes[0].change)
@@ -301,7 +301,7 @@ impl<A: RowApplication> Inner<A> {
         } = self
             .materialize_retaining(&frame, writes, &grants, None)
             .await?;
-        self.check_budget(
+        self.check_budget_for_an_own_write(
             usize::try_from(frame.stored_bytes()?).map_err(|_| denied("stored frame size"))?,
         )
         .await?;

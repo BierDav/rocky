@@ -16,6 +16,7 @@ pub(super) use history_transition::SCHEMA as HISTORY_SCHEMA;
 mod history_transition;
 mod incremental;
 mod indexed;
+mod last_copy;
 pub(super) mod left_out;
 pub(crate) use left_out::LEFT_OUT_OF_BASE;
 mod oracle;
@@ -25,19 +26,29 @@ mod readiness;
 pub(super) use readiness::TableIntroductions;
 pub(super) mod rebootstrap;
 mod relief;
+pub(in crate::replica) use relief::Unrelieved;
+mod safe_seal;
+pub(in crate::replica) use safe_seal::{
+    FollowReports, KeptLog, NotKept, PEERS_WITH_REPORTS, SCHEMA as REPORT_SCHEMA,
+};
+mod settled;
+#[cfg(test)]
+mod settled_tests;
 mod unlisted;
 mod verdicts;
+pub(in crate::replica) use last_copy::LastCopies;
 #[cfg(test)]
 pub(crate) use rebootstrap::LISTING_SCANS;
 pub(crate) use rebootstrap::TableShortOfASeal;
 pub use rebootstrap::{FrameReplay, SealRebootstrap};
 pub(super) use rebootstrap::{ListedOnPath, ListingContext};
+pub use safe_seal::AwaitedDevice;
 pub use unlisted::UnlistedCandidate;
 pub(crate) use unlisted::UnlistedRepair;
 pub(in crate::replica) use unlisted::{InstallGate, UnlistedGate};
 pub(super) use verdicts::SCHEMA as VERDICT_SCHEMA;
 #[cfg(test)]
-pub(crate) use verdicts::VERDICT_WAITS;
+pub(crate) use verdicts::{VERDICT_CONTRADICTED, VERDICT_WAITS};
 
 pub const ARRIVED_SEALS_PER_PASS: usize = 4;
 const MAX_IDLE_BASE_LAG: usize = 8;
@@ -49,6 +60,10 @@ pub(super) const NEXT_DEAD_ROWS: &str = "SELECT row,fields FROM secure_rows INDE
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS secure_seal_anchors(scope INTEGER PRIMARY KEY,frontier BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_closed_signers(author BLOB NOT NULL,scope BLOB NOT NULL,sequence INTEGER,hash BLOB,PRIMARY KEY(author,scope)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS secure_asides(id INTEGER PRIMARY KEY AUTOINCREMENT,state BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS secure_cleared_tables(scope INTEGER PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS secure_aside_rows(aside INTEGER NOT NULL,scope BLOB NOT NULL,row BLOB NOT NULL,image BLOB,lookup BLOB,PRIMARY KEY(aside,scope,row)) WITHOUT ROWID",
     FINALIZED,
     "CREATE INDEX IF NOT EXISTS secure_compacted_era ON secure_finalized(domain,depth) WHERE compacted=1",
     SEAL_BOUNDS,
@@ -142,6 +157,7 @@ pub(super) struct FinalizationProgress {
     pub(super) finalized: usize,
     pub(super) stated: bool,
     pub(super) waiting: Option<String>,
+    yielded: bool,
 }
 impl FinalizationProgress {
     fn waits(self, reason: impl Into<String>) -> Self {
@@ -254,40 +270,7 @@ impl<A: RowApplication> Inner<A> {
         if let Some(path) = cache.paths.get(&key) {
             return Ok(path.clone());
         }
-        let seals = tip_path_seals(graph, tip)?;
-        let ids = seals
-            .iter()
-            .map(|seal| seal.id().map_err(credential))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut continuations = HashMap::new();
-        let mut start = 0;
-        let open = seals
-            .last()
-            .is_none_or(|last| last.statement.tip != tip)
-            .then_some(tip);
-        for (index, current) in seals
-            .iter()
-            .map(|seal| seal.statement.tip)
-            .chain(open)
-            .enumerate()
-        {
-            if index > 0 {
-                let prior = &seals[index - 1].statement;
-                if current != TipId(ids[index - 1])
-                    || !matches!(prior.action,rocky_credentials::SealAction::Continue { schema }
-                        if graph.schema_any(prior.tip).ok() == Some(schema))
-                {
-                    start = index;
-                }
-            }
-            continuations.insert(current, (index, start));
-        }
-        let path = super::tips::FollowedPath {
-            seals: seals.into(),
-            continuations: Arc::new(continuations),
-            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
-            ids: ids.into(),
-        };
+        let path = super::tips::FollowedPath::of(graph, tip)?;
         cache.paths.insert(key, path.clone());
         Ok(path)
     }
@@ -320,32 +303,6 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(None)
     }
-    async fn finalized(&self, domain: Scope) -> Result<Vec<Finalized>, Error> {
-        let records = collect_rows(
-            self.conn
-                .query(
-                    "SELECT depth,seal,compacted FROM secure_finalized WHERE domain=? ORDER BY depth",
-                    [encode(&domain)?],
-                )
-                .await?,
-        )
-        .await?;
-        records
-            .into_iter()
-            .map(|record| match record.as_slice() {
-                [
-                    SqlValue::Integer(depth),
-                    SqlValue::Blob(seal),
-                    SqlValue::Integer(compacted),
-                ] => Ok(Finalized {
-                    depth: *depth,
-                    seal: checkpoint::row_of(seal)?,
-                    compacted: *compacted != 0,
-                }),
-                _ => Err(Error::Corrupt("finalized seal".into())),
-            })
-            .collect()
-    }
     pub(in crate::replica) async fn finalized_through(
         &self,
         domain: Scope,
@@ -367,18 +324,6 @@ impl<A: RowApplication> Inner<A> {
             && self.compaction_lost(domain).await?.is_none())
     }
 
-    pub(super) async fn finalized_depth(
-        &self,
-        domain: Scope,
-        seal: Commitment,
-    ) -> Result<Option<i64>, Error> {
-        Ok(self
-            .finalized(domain)
-            .await?
-            .into_iter()
-            .find(|known| known.seal == seal)
-            .map(|known| known.depth))
-    }
     async fn finalized_row(
         &self,
         sql: &str,
@@ -395,30 +340,6 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(None),
             _ => Err(Error::Corrupt("finalized seal".into())),
         }
-    }
-    pub(super) async fn finalized_seals(
-        &self,
-        domain: Scope,
-    ) -> Result<Vec<(i64, Commitment)>, Error> {
-        let finalized = self.finalized(domain).await?;
-        let mut seals = Vec::with_capacity(finalized.len());
-        if let Some(oldest) = finalized.first()
-            && let Some(at) = self.path_index(domain, oldest.seal)?
-        {
-            for (index, seal) in self.path_ids(domain)?[..at].iter().enumerate() {
-                let behind = i64::try_from(at - index)
-                    .map_err(|_| Error::Corrupt("seal path depth".into()))?;
-                let depth = oldest.depth - behind;
-                if depth >= 1 {
-                    seals.push((depth, *seal));
-                }
-            }
-        }
-        seals.extend(finalized.iter().map(|known| (known.depth, known.seal)));
-        #[cfg(test)]
-        self.finalized_expansions
-            .fetch_add(seals.len() as u64, Ordering::Relaxed);
-        Ok(seals)
     }
     pub(super) async fn seal_bounds(&self, id: i64) -> Result<Vec<SealCut>, Error> {
         self.read_cuts(
@@ -900,7 +821,7 @@ impl<A: RowApplication> Inner<A> {
         indexed: bool,
     ) -> Result<Vec<SealChange>, Error> {
         let graph = self.graph_for(domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut changes = Vec::new();
         for (scope, id) in scopes {
             let bound = self.last_bound(*id).await?;
@@ -994,9 +915,14 @@ struct SealChange {
 fn offset(path: &[SignedSeal], finalized: &[Finalized]) -> Option<usize> {
     match finalized.first() {
         None => Some(0),
-        Some(first) => path
-            .iter()
-            .position(|seal| seal.id().is_ok_and(|id| id == first.seal)),
+        Some(first) => {
+            let at = path
+                .iter()
+                .position(|seal| seal.id().is_ok_and(|id| id == first.seal));
+            #[cfg(any(test, feature = "test-support"))]
+            crate::HistoryCost::count(|cost| cost.path_visits += at.unwrap_or(path.len()));
+            at
+        }
     }
 }
 
@@ -1093,85 +1019,56 @@ fn highest_missing(positions: Option<&positions::Runs>, from: u64, to: u64) -> O
 }
 
 impl<A: RowApplication> Inner<A> {
-    async fn seal_depth(&self, domain: Scope, seal: &SignedSeal) -> Result<i64, Error> {
-        let id = seal.id().map_err(credential)?;
-        if let Some(depth) = self.finalized_depth(domain, id).await? {
-            return Ok(depth);
+    async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
+        for (position, hash) in &change.excluded {
+            self.append_position(change.id, *position, hash).await?;
         }
-        if let Some((depth, _)) = self
-            .finalized_seals(domain)
-            .await?
-            .into_iter()
-            .find(|(_, known)| *known == id)
-        {
-            return Ok(depth);
-        }
-        match collect_rows(
+        Ok(())
+    }
+    async fn append_position(&self, id: i64, position: i64, hash: &[u8]) -> Result<(), Error> {
+        #[cfg(test)]
+        crate::HistoryCost::count(|c| c.reset_moves += 1);
+        let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [id, position]).await?).await?;
+        let touched = collect_rows(
             self.conn
                 .query(
-                    "SELECT COALESCE(MAX(depth),0)+1 FROM secure_finalized WHERE domain=?",
-                    [encode(&domain)?],
+                    "SELECT row FROM secure_row_positions WHERE position=?",
+                    [position],
                 )
                 .await?,
         )
-        .await?
-        .first()
-        .map(Vec::as_slice)
-        {
-            Some([SqlValue::Integer(depth)]) => Ok(*depth),
-            _ => Err(Error::Corrupt("finalized depth".into())),
-        }
-    }
-    async fn move_excluded(&self, change: &SealChange) -> Result<(), Error> {
-        for (position, hash) in &change.excluded {
-            let births = collect_rows(self.conn.query("SELECT author,signer,sequence FROM secure_birth_positions WHERE scope=? AND position=?", [change.id, *position]).await?).await?;
-            let touched = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT row FROM secure_row_positions WHERE position=?",
-                        [*position],
-                    )
-                    .await?,
-            )
-            .await?;
-            for row in &touched {
-                let [SqlValue::Blob(row)] = row.as_slice() else {
-                    return Err(Error::Corrupt("row position".into()));
-                };
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
-                        bindings(vec![
-                            SqlValue::Integer(change.id),
-                            SqlValue::Blob(row.clone()),
-                        ]),
-                    )
-                    .await?;
-            }
-            self.conn
-                .execute("DELETE FROM secure_applied WHERE position=?", [*position])
-                .await?;
+        .await?;
+        for row in &touched {
+            let [SqlValue::Blob(row)] = row.as_slice() else {
+                return Err(Error::Corrupt("row position".into()));
+            };
             self.conn
                 .execute(
-                    "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
-                    bindings(vec![
-                        SqlValue::Integer(change.id),
-                        SqlValue::Blob(hash.clone()),
-                    ]),
+                    "INSERT OR IGNORE INTO secure_finalization_rows VALUES(?,?)",
+                    bindings(vec![SqlValue::Integer(id), SqlValue::Blob(row.clone())]),
                 )
                 .await?;
-            for birth in births {
-                let [author, signer, sequence] = birth.as_slice() else {
-                    return Err(Error::Corrupt("birth position".into()));
-                };
-                self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.clone())])).await?;
-            }
-            for row in touched {
-                let [SqlValue::Blob(row)] = row.as_slice() else {
-                    return Err(Error::Corrupt("row position".into()));
-                };
-                self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(change.id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.clone())])).await?;
-            }
+        }
+        self.conn
+            .execute("DELETE FROM secure_applied WHERE position=?", [position])
+            .await?;
+        self.conn
+            .execute(
+                "INSERT INTO secure_applied(scope,hash) VALUES(?,?)",
+                bindings(vec![SqlValue::Integer(id), SqlValue::Blob(hash.to_vec())]),
+            )
+            .await?;
+        for birth in births {
+            let [author, signer, sequence] = birth.as_slice() else {
+                return Err(Error::Corrupt("birth position".into()));
+            };
+            self.conn.execute("INSERT INTO secure_birth_positions SELECT ?,position,?,?,? FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(id), author.clone(), signer.clone(), sequence.clone(), SqlValue::Blob(hash.to_vec())])).await?;
+        }
+        for row in touched {
+            let [SqlValue::Blob(row)] = row.as_slice() else {
+                return Err(Error::Corrupt("row position".into()));
+            };
+            self.conn.execute("INSERT INTO secure_row_positions SELECT ?,?,position FROM secure_applied WHERE hash=?", bindings(vec![SqlValue::Integer(id), SqlValue::Blob(row.clone()), SqlValue::Blob(hash.to_vec())])).await?;
         }
         Ok(())
     }
@@ -1293,9 +1190,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let before_known_seals = self
-            .finalized(domain)
+            .oldest_finalized(domain)
             .await?
-            .first()
             .is_some_and(|oldest| depth < oldest.depth);
         if !before_known_seals {
             self.conn
@@ -1315,8 +1211,15 @@ impl<A: RowApplication> Inner<A> {
             .map(|change| (change.id, change.through))
             .collect();
         let seal_id = seal.id().map_err(credential)?;
-        self.order_behind_seal(&cuts, depth, &settlement.stated, credential_time)
-            .await?;
+        if !incremental
+            || finalizing == Finalizing::Rehearsal
+            || !self
+                .advance_ordered_era(seal, &cuts, depth, &settlement.stated)
+                .await?
+        {
+            self.order_behind_seal(&cuts, depth, &settlement.stated, credential_time)
+                .await?;
+        }
         for change in &changes {
             self.conn
                 .execute(
@@ -1440,6 +1343,7 @@ impl<A: RowApplication> Inner<A> {
         limit: usize,
         credential_time: u64,
     ) -> Result<FinalizationProgress, Error> {
+        let started = web_time::Instant::now();
         let mut progress = FinalizationProgress::default();
         if self.schema_switching().await? {
             return Ok(progress.waits("the schema switch is unfinished"));
@@ -1465,6 +1369,11 @@ impl<A: RowApplication> Inner<A> {
         }
         loop {
             if progress.finalized >= limit {
+                return Ok(progress);
+            }
+            if progress.finalized > 0 && started.elapsed() >= std::time::Duration::from_millis(150)
+            {
+                progress.yielded = true;
                 return Ok(progress);
             }
             if let Some(reason) = self
@@ -1504,11 +1413,9 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             let path = self.path_seals(domain)?;
-            let finalized = self.finalized(domain).await?;
-            let Some(start) = offset(&path, &finalized) else {
+            let Some(next) = self.next_unsettled(domain).await? else {
                 return Ok(progress.waits("the finalized seals left the path"));
             };
-            let next = start + finalized.len();
             let Some(seal) = path.get(next).cloned() else {
                 let proof = self
                     .prove_at_last_finalized(domain, &held_back, &mut progress, credential_time)
@@ -1610,8 +1517,8 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Proof, Error> {
         let mut unverified = self.unverified_scopes_at(domain, credential_time).await?;
         unverified.retain(|(scope, _)| !held_back.contains(scope));
-        let finalized = self.finalized(domain).await?;
-        let (false, Some(last)) = (unverified.is_empty(), finalized.last()) else {
+        let newest = self.newest_finalized(domain).await?;
+        let (false, Some(last)) = (unverified.is_empty(), newest) else {
             return Ok(Proof::Unchanged);
         };
         let seal = self
@@ -1694,22 +1601,26 @@ impl<A: RowApplication> Inner<A> {
         if behind.is_empty() {
             return Ok(None);
         }
-        let seals = self.finalized_seals(domain).await?;
-        let graph = self.graph_for(domain)?;
-        let mut first: Option<(i64, SkippedCut)> = None;
+        let mut open = Vec::new();
         for (scope, id) in behind {
             let uncovered = self.uncovered_marks(id).await?;
             if uncovered.is_empty() {
                 continue;
             }
-            let base = self.base_seal(id).await?;
-            let covered = seals
-                .iter()
-                .filter(|(_, seal)| Some(*seal) == base)
-                .map(|(depth, _)| *depth)
-                .chain(self.latest_cut(id).await?.map(|cut| cut.depth))
-                .max()
-                .unwrap_or(0);
+            let based = match self.base_seal(id).await? {
+                Some(base) => self.known_seal_depth(domain, base).await?,
+                None => None,
+            };
+            let cut = self.latest_cut(id).await?.map(|cut| cut.depth);
+            open.push((scope, id, uncovered, based.max(cut).unwrap_or(0)));
+        }
+        let Some(covered_everywhere) = open.iter().map(|(.., covered)| *covered).min() else {
+            return Ok(None);
+        };
+        let seals = self.settled_seals_after(domain, covered_everywhere).await?;
+        let graph = self.graph_for(domain)?;
+        let mut first: Option<(i64, SkippedCut)> = None;
+        for (scope, id, uncovered, covered) in open {
             for (depth, seal) in seals.iter().filter(|(depth, _)| *depth > covered) {
                 if first.as_ref().is_some_and(|(first, _)| first < depth) {
                     break;
@@ -1802,9 +1713,8 @@ impl<A: RowApplication> Inner<A> {
                 .finalization_wait(domain, &seal, None, &behind, now()?)
                 .await;
         }
-        let finalized = self.finalized(domain).await?;
         let path = self.path_seals(domain)?;
-        let next = offset(&path, &finalized).map(|start| start + finalized.len());
+        let next = self.next_unsettled(domain).await?;
         Ok(match next.and_then(|next| path.get(next)) {
             Some(seal) => {
                 let previous = next
@@ -1817,7 +1727,7 @@ impl<A: RowApplication> Inner<A> {
             }
             None => {
                 let unverified = self.unverified_scopes(domain).await?;
-                match (unverified.first(), finalized.last()) {
+                match (unverified.first(), self.newest_finalized(domain).await?) {
                     (Some(_), Some(last)) => {
                         let seal = self
                             .graph_for(domain)?
@@ -2244,6 +2154,7 @@ impl<A: RowApplication> Inner<A> {
         } else {
             self.store_base(id, &rows, Some(target.depth)).await?;
         }
+        self.reduce_reset_copies(id, &signed.statement).await?;
         for mark in &signed.statement.identities {
             self.put_identity_mark(
                 scope,
@@ -2343,11 +2254,34 @@ impl<A: RowApplication> Inner<A> {
             (Some(from), Some(to)) if to.saturating_sub(from) >= MAX_IDLE_BASE_LAG),
         )
     }
+    async fn bound_at(&self, id: i64, target: &Finalized) -> Result<Option<i64>, Error> {
+        let cut = self.cut_at(id, target.depth).await?;
+        Ok(cut
+            .filter(|cut| cut.seal == target.seal)
+            .map(|cut| cut.position))
+    }
+    async fn reaches_seal(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+        (target, seal, readiness_time): (&Finalized, &SignedSeal, u64),
+    ) -> Result<bool, Error> {
+        if self.bound_at(id, target).await?.is_none()
+            && self.base_seal(id).await? != Some(target.seal)
+        {
+            return Ok(false);
+        }
+        let held = [(scope, Some(id))];
+        let waits = self
+            .seal_waits(scope.domain, seal, Some(seal), &held, readiness_time)
+            .await?;
+        Ok(waits.is_none())
+    }
     async fn compact_scope(
         &mut self,
         scope: ResourceScope,
         id: i64,
-        (target, seal, readiness_time): (&Finalized, &SignedSeal, u64),
+        (target, seal): (&Finalized, &SignedSeal),
         history: Option<&history_transition::PreparedHistory>,
     ) -> Result<bool, Error> {
         let previous = self
@@ -2358,29 +2292,7 @@ impl<A: RowApplication> Inner<A> {
             .as_ref()
             .filter(|(_, signed)| signed.statement.seal.is_some());
         let mut cursor = base.map_or(0, |(position, _)| *position);
-        let bound = self
-            .cut_at(id, target.depth)
-            .await?
-            .filter(|cut| cut.seal == target.seal)
-            .map(|cut| cut.position);
-        if bound.is_none()
-            && base.is_none_or(|(_, signed)| signed.statement.seal != Some(target.seal))
-        {
-            return Ok(false);
-        }
-        if self
-            .seal_waits(
-                scope.domain,
-                seal,
-                Some(seal),
-                &[(scope, Some(id))],
-                readiness_time,
-            )
-            .await?
-            .is_some()
-        {
-            return Ok(false);
-        }
+        let bound = self.bound_at(id, target).await?;
         #[cfg(test)]
         match self.scope_compaction_hook.take() {
             Some((0, keyed)) => keyed(),
@@ -2575,6 +2487,7 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        self.reduce_reset_copies(id, &signed.statement).await?;
         for table in ["secure_seal_bounds", "secure_seal_drops"] {
             self.conn
                 .execute(
@@ -2795,11 +2708,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 undisturbed &= inner.changes_while_unlocked()? == before;
                 if inner.authority != authority
                     || inner.path_index(domain, target.seal)? != at
-                    || !inner
-                        .finalized(domain)
-                        .await?
-                        .iter()
-                        .any(|known| known.seal == target.seal)
+                    || inner.finalized_depth(domain, target.seal).await?.is_none()
                 {
                     return Err(Error::Conflict);
                 }
@@ -2826,11 +2735,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     undisturbed &= inner.changes_while_unlocked()? == before;
                     if inner.authority != authority
                         || inner.path_index(domain, target.seal)? != at
-                        || !inner
-                            .finalized(domain)
-                            .await?
-                            .iter()
-                            .any(|known| known.seal == target.seal)
+                        || inner.finalized_depth(domain, target.seal).await?.is_none()
                     {
                         return Err(Error::Conflict);
                     }
@@ -2901,6 +2806,26 @@ impl<A: RowApplication> EncryptedReplica<A> {
             ..CompactReport::default()
         })
     }
+    async fn finalize_in_slices<'a>(
+        &'a self,
+        mut inner: Guard<tokio::sync::MutexGuard<'a, Inner<A>>>,
+        domain: Scope,
+        credential_time: u64,
+    ) -> Result<(Guard<tokio::sync::MutexGuard<'a, Inner<A>>>, Option<String>), Error> {
+        loop {
+            let progress = inner.finalize_ready(domain, credential_time).await?;
+            if !progress.yielded {
+                return Ok((inner, progress.waiting));
+            }
+            inner.publish_revision().await?;
+            drop(inner);
+            rocky_platform::task::yield_now().await;
+            inner = self.inner.lock(Class::Background).await;
+            inner.graph_for(domain)?;
+            inner.require_device_credential(credential_time)?;
+        }
+    }
+
     async fn compact_inner(
         &self,
         domain: Scope,
@@ -2912,12 +2837,17 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.graph_for(domain)?;
         let credential_time = now()?;
         inner.require_device_credential(credential_time)?;
-        let waiting = inner.finalize_ready(domain, credential_time).await?.waiting;
+        let waiting;
+        (inner, waiting) = self
+            .finalize_in_slices(inner, domain, credential_time)
+            .await?;
         if !inner.device_credential_valid(now()?) {
             return self
                 .deferred_compaction(inner, domain, DEVICE_CREDENTIAL_EXPIRED.into())
                 .await;
         }
+        inner = flush_guard(inner, &self.inner).await?;
+        inner.advance_safe_seal(domain).await?;
         let rederiving = inner
             .rederive_marked
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2971,12 +2901,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             waiting,
             ..CompactReport::default()
         };
-        inner = flush_guard(inner, &self.inner).await?;
         for (scope, _) in inner.domain_scopes_at(domain, credential_time).await? {
+            let mut after = 0;
             loop {
                 inner = flush_guard(inner, &self.inner).await?;
-                let step = inner.prune_step(scope, pruning).await?;
+                let step = inner.prune_step(scope, pruning, after).await?;
                 report.pruned += step.pruned;
+                after = step.through;
                 if step.more {
                     continue;
                 }
@@ -3022,7 +2953,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         inner.graph_for(domain)?;
         inner.require_device_credential(credential_time)?;
-        inner.finalize_ready(domain, credential_time).await?;
+        (inner, _) = self
+            .finalize_in_slices(inner, domain, credential_time)
+            .await?;
+        inner.refresh_asides(true).await?;
         inner = flush_guard(inner, &self.inner).await?;
         inner.publish_revision().await?;
         drop(inner);
@@ -3037,6 +2971,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .finalize_at_most(domain, ARRIVED_SEALS_PER_PASS, credential_time)
             .await?;
         if progress.finalized > 0 || progress.stated {
+            inner.refresh_asides(true).await?;
             inner = flush_guard(inner, &self.inner).await?;
             inner.publish_revision().await?;
         }
@@ -3106,7 +3041,7 @@ impl<A: RowApplication> Inner<A> {
     async fn realign_trailing_links(
         &mut self,
         scopes: &[(ResourceScope, i64)],
-        target: (&Finalized, &SignedSeal, u64),
+        target: (&Finalized, &SignedSeal),
     ) -> Result<(), Error> {
         let mut trailing: Vec<(ResourceScope, i64)> = scopes
             .iter()
@@ -3139,19 +3074,26 @@ impl<A: RowApplication> Inner<A> {
         history: &BTreeMap<i64, history_transition::PreparedHistory>,
     ) -> Result<(), Error> {
         if scopes.iter().any(|(scope, _)| self.replayed_scope(*scope)) {
-            let ordered = self.cascade_targets_first(scopes)?;
             self.cut_wal().await;
             transaction!(self, |inner| {
-                for &(scope, id) in &ordered {
+                let mut ready = Vec::with_capacity(scopes.len());
+                for &(scope, id) in scopes {
                     if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
+                    if inner.reaches_seal(scope, id, target).await? {
+                        ready.push((scope, id));
+                    }
+                }
+                let ordered = inner.cascade_targets_first(&ready)?;
+                let seal = (target.0, target.1);
+                for &(scope, id) in &ordered {
                     inner
-                        .compact_scope(scope, id, target, history.get(&id))
+                        .compact_scope(scope, id, seal, history.get(&id))
                         .await?;
                     inner.fault(checkpoint::Stage::Compact)?;
                 }
-                inner.realign_trailing_links(&ordered, target).await?;
+                inner.realign_trailing_links(&ordered, seal).await?;
                 inner.mark_compacted(domain, target.0.depth).await
             })?;
             for &(_, id) in scopes {
@@ -3164,9 +3106,11 @@ impl<A: RowApplication> Inner<A> {
                     if inner.import_incomplete(scope).await? {
                         return Err(Error::Conflict);
                     }
-                    inner
-                        .compact_scope(scope, id, target, history.get(&id))
-                        .await?;
+                    if inner.reaches_seal(scope, id, target).await? {
+                        inner
+                            .compact_scope(scope, id, (target.0, target.1), history.get(&id))
+                            .await?;
+                    }
                     inner.fault(checkpoint::Stage::Compact)?;
                     if index + 1 == scopes.len() {
                         inner.mark_compacted(domain, target.0.depth).await?;
@@ -3187,6 +3131,14 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn finalize_one_cut_for_test(&self, domain: Scope) {
+        let mut inner = self.inner.lock(Class::Background).await;
+        let progress = inner
+            .finalize_at_most(domain, 1, now().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(progress.finalized, 1, "{:?}", progress.waiting);
+    }
     pub(crate) async fn path_position(&self, domain: Scope, seal: Commitment) -> Option<usize> {
         let inner = self.inner.lock(Class::Background).await;
         inner.path_index(domain, seal).unwrap()
@@ -3224,6 +3176,66 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub(crate) async fn walk_path_seals(&self, domain: Scope) -> Vec<SignedSeal> {
         let inner = self.inner.lock(Class::Background).await;
         tip_path_seals(inner.graph_for(domain).unwrap(), inner.workspace.tip).unwrap()
+    }
+}
+
+impl super::tips::FollowedPath {
+    pub(super) fn of(graph: &rocky_credentials::TipGraph, tip: TipId) -> Result<Self, Error> {
+        let seals = tip_path_seals(graph, tip)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::HistoryCost::count(|cost| cost.path_visits += seals.len());
+        let ids = seals
+            .iter()
+            .map(|seal| seal.id().map_err(credential))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut places = HashMap::new();
+        let mut opened = Vec::new();
+        let mut continued_from = 0;
+        let mut winning_from = 0;
+        let open = seals
+            .last()
+            .is_none_or(|last| last.statement.tip != tip)
+            .then_some(tip);
+        for (index, current) in seals
+            .iter()
+            .map(|seal| seal.statement.tip)
+            .chain(open)
+            .enumerate()
+        {
+            if index > 0 {
+                let prior = &seals[index - 1];
+                let opening = current != TipId(ids[index - 1]);
+                if opening {
+                    opened.push((index, current));
+                }
+                if opening
+                    || !matches!(prior.statement.action,rocky_credentials::SealAction::Continue { schema }
+                        if graph.schema_any(prior.statement.tip).ok() == Some(schema))
+                {
+                    continued_from = index;
+                }
+                if continued_from == index
+                    || graph.seal(prior.statement.tip).map_err(credential)? != Some(prior)
+                {
+                    winning_from = index;
+                }
+            }
+            places.insert(
+                current,
+                super::tips::PathPlace {
+                    index,
+                    continued_from,
+                    winning_from,
+                },
+            );
+        }
+        Ok(Self {
+            seals: seals.into(),
+            places: Arc::new(places),
+            opened: opened.into(),
+            indices: Arc::new(ids.iter().enumerate().map(|(at, id)| (*id, at)).collect()),
+            ids: ids.into(),
+        })
     }
 }
 

@@ -107,7 +107,7 @@ async fn behind_pruned_sync_restores_the_base_and_preserves_unsent_work() -> Res
     leave_only_the_pruned_issuer_to_serve_c(&hub);
     c.add(99, "unsent").await;
     for handle in 2..=12 {
-        a.add(handle, &format!("row {handle}")).await;
+        b.add(handle, &format!("row {handle}")).await;
     }
     b.sync().await.expect("custody sync");
     a.seal_and_compact().await;
@@ -296,7 +296,7 @@ struct Gate {
     attempts: tokio::sync::watch::Sender<u64>,
     refuse: Arc<std::sync::atomic::AtomicBool>,
     max_attempts: Arc<std::sync::atomic::AtomicU64>,
-    pause_on_attempt: Arc<std::sync::atomic::AtomicU64>,
+    observe_reconcile: bool,
 }
 impl rocky_sdk::transport::Transport for Gate {
     fn request<'a>(
@@ -377,7 +377,7 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
         attempts: tokio::sync::watch::channel(0).0,
         refuse: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         max_attempts: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
-        pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        observe_reconcile: true,
     });
     let mut attempts = gate.attempts.subscribe();
     let path = root.path().join("member");
@@ -393,17 +393,15 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
     assert_eq!(ready["data"]["bootstrap_pending"], false);
     gate.allowed.send_replace(false);
     let previous = *attempts.borrow_and_update();
-    let sync = member.sync();
-    let observe = async {
-        attempts.wait_for(|count| *count > previous).await?;
-        let status = snap::ok(member.database.status()).await;
-        assert_eq!(status["network"]["reconciling"], true);
-        gate.allowed.send_replace(true);
-        Ok::<_, Failure>(())
-    };
-    let (synced, observed) = tokio::join!(sync, observe);
-    synced.expect("ordinary sync");
-    observed?;
+    let mut sync = Box::pin(member.sync());
+    tokio::select! {
+        result = &mut sync => panic!("ordinary sync finished before the status gate: {result:?}"),
+        changed = attempts.wait_for(|count| *count > previous) => { changed?; }
+    }
+    let status = snap::ok(member.database.status()).await;
+    assert_eq!(status["network"]["reconciling"], true);
+    gate.allowed.send_replace(true);
+    sync.await.expect("ordinary sync");
     member.close().await;
     gate.close().await;
 
@@ -417,7 +415,7 @@ async fn status_separates_bootstrap_progress_and_reconciliation_and_resumes_a_fa
         attempts: tokio::sync::watch::channel(0).0,
         refuse: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         max_attempts: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
-        pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        observe_reconcile: false,
     });
     let path = root.path().join("retry");
     let failure = Device::join(&path, &a.invite().await, Network::Borrowed(gate.clone()))
@@ -482,7 +480,7 @@ async fn a_join_stays_pending_until_it_meets_its_inviter() -> Result<(), Failure
         attempts: tokio::sync::watch::channel(0).0,
         refuse: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         max_attempts: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
-        pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        observe_reconcile: false,
     });
     let c_path = root.path().join("c");
     let c = Device::start_join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
@@ -545,7 +543,7 @@ async fn a_join_that_learns_a_revocation_before_meeting_its_inviter_still_waits_
         attempts: tokio::sync::watch::channel(0).0,
         refuse: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         max_attempts: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
-        pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        observe_reconcile: false,
     });
     let c_path = root.path().join("c");
     let c = Device::start_join(&c_path, &a.invite().await, Network::Borrowed(gate.clone())).await?;
@@ -702,7 +700,7 @@ async fn interrupted_parallel_join_preserves_pending_scopes_after_reopen() -> Re
         attempts: tokio::sync::watch::channel(0).0,
         refuse: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         max_attempts: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        pause_on_attempt: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        observe_reconcile: false,
     });
     let mut attempts = gate.attempts.subscribe();
     let path = root.path().join("member");

@@ -18,6 +18,7 @@ pub struct Analyzed {
     pub sql: String,
     pub kind: Kind,
     pub tables: BTreeSet<String>,
+    pub reads: BTreeSet<String>,
     pub target: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +139,9 @@ struct Resolver<'r, F> {
     physical: F,
     ctes: BTreeSet<String>,
     tables: BTreeSet<String>,
+    reads: BTreeSet<String>,
     target: Option<String>,
+    target_at: Option<Span>,
     edits: Vec<(std::ops::Range<usize>, String)>,
     failure: Option<Rejection>,
     migration: bool,
@@ -226,6 +229,7 @@ impl<F: Fn(&str) -> Option<String>> Resolver<'_, F> {
             return denied("a migration parent is read-only");
         };
         self.target = Some(target.value.to_ascii_lowercase());
+        self.target_at = Some(target.span);
         self.table(name, aliased)?;
         let (Some(ident), Some(returning), false) = (single(name), returning, aliased) else {
             return Ok(());
@@ -311,7 +315,14 @@ impl<F: Fn(&str) -> Option<String>> Visitor for Resolver<'_, F> {
                         _ => denied(format!("table-valued function {name}")),
                     }
                 }
-                None => self.table(name, alias.is_some()),
+                None => {
+                    let read = single(name)
+                        .filter(|ident| Some(ident.span) != self.target_at)
+                        .map(|ident| ident.value.to_ascii_lowercase());
+                    self.reads
+                        .extend(read.filter(|read| !self.ctes.contains(read)));
+                    self.table(name, alias.is_some())
+                }
             },
             TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => Ok(()),
             other => unsupported(format!("table source {other}")),
@@ -473,7 +484,9 @@ fn analyze_with(
         physical,
         ctes: ctes.0,
         tables: BTreeSet::new(),
+        reads: BTreeSet::new(),
         target: None,
+        target_at: None,
         edits: Vec::new(),
         failure: None,
         migration,
@@ -500,6 +513,7 @@ fn analyze_with(
         sql: rewritten,
         kind,
         tables: resolver.tables,
+        reads: resolver.reads,
         target: resolver.target,
     })
 }
@@ -507,6 +521,25 @@ fn analyze_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
+    fn a_write_reads_its_sources_beside_its_own_target() {
+        for (sql, expected) in [
+            ("INSERT INTO a(x) VALUES(1)", &[][..]),
+            ("INSERT INTO a(x) SELECT x FROM b", &["b"][..]),
+            (
+                "INSERT INTO a(x) VALUES((SELECT max(x) FROM B))",
+                &["b"][..],
+            ),
+            ("UPDATE a SET x=1", &[][..]),
+            ("UPDATE a SET x=(SELECT max(x) FROM a)", &["a"][..]),
+            ("DELETE FROM a WHERE x IN (SELECT x FROM b)", &["b"][..]),
+            ("WITH c AS (SELECT x FROM b) SELECT x FROM c", &["b"][..]),
+        ] {
+            let reads = analyze(sql, |_| None).unwrap().reads;
+            assert!(reads.iter().eq(expected), "{sql}: {reads:?}");
+        }
+    }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = test)]
     fn an_update_names_the_columns_it_assigns() {

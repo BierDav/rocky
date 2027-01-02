@@ -1005,7 +1005,7 @@ mod slow_pages {
         let outbound = rocky_platform::task::spawn(near.drive(tokio::sync::mpsc::channel(1).0));
         let inbound = rocky_platform::task::spawn(far.drive(served));
         let mut open = async || {
-            let client = handle.open().await.unwrap();
+            let client = handle.open_announced().await.unwrap();
             let server = incoming.recv().await.unwrap();
             (client, server)
         };

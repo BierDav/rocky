@@ -413,6 +413,20 @@ impl RebuiltLog {
         assert!(rebuilt.held_by(&rebuilt.device).await < rebuilt.held_by(&rebuilt.peer).await);
         rebuilt
     }
+    async fn needs_a_new_signer(&self) {
+        let before = self.held_by(&self.device).await;
+        assert!(before < self.held_by(&self.peer).await);
+        let refusal = refused(insert_tag(&self.device, "early").await);
+        assert_named(
+            &refusal,
+            &crate::scope_label(&self.tags()),
+            |kind| matches!(kind, crate::BlockerKind::LineNode { .. }),
+            crate::ClearsBy::LocalWork,
+        );
+        assert!(self.device.line_node_needed().await);
+        assert_eq!(self.held_by(&self.device).await, before);
+        assert!(self.retired().await.is_empty());
+    }
     async fn receives_its_writes_back(&self) {
         let domain = self.lineage.domain;
         for scope in [self.lineage.scope("items"), self.tags()] {
@@ -448,7 +462,7 @@ impl RebuiltLog {
 async fn a_report_while_the_log_of_a_second_key_is_rebuilt_does_not_retire_the_device() {
     let rebuilt = RebuiltLog::before_its_writes_return().await;
     rebuilt.hears_of(rebuilt.held_by(&rebuilt.peer).await).await;
-    rebuilt.needs_its_log_to_write().await;
+    rebuilt.needs_a_new_signer().await;
     rebuilt.receives_its_writes_back().await;
     rebuilt.writes_at_a_new_position().await;
 }
@@ -502,15 +516,61 @@ async fn a_second_key_with_a_later_write_signs_no_position_twice_while_its_log_i
         if a_peer_reports {
             rebuilt.hears_of(used).await;
         }
-        rebuilt.needs_its_log_to_write().await;
+        rebuilt.needs_a_new_signer().await;
         rebuilt.receives_its_writes_back().await;
         rebuilt.writes_at_a_new_position().await;
     }
 }
 
+#[tokio::test]
+async fn a_restart_after_a_lost_compaction_signs_no_unreported_position_again() {
+    let (rebuilt, losing) = RebuiltLog::pruned_on_a_losing_seal().await;
+    insert_tag(&rebuilt.device, "later").await.unwrap();
+    let (items, tags) = (rebuilt.lineage.scope("items"), rebuilt.tags());
+    let [first, second] = rebuilt.keys.clone();
+    sync_scope(
+        &rebuilt.lineage,
+        &rebuilt.device,
+        &rebuilt.peer,
+        &second,
+        tags,
+    )
+    .await;
+    let key = PrivateKey::new();
+    let third = open(&rebuilt.lineage, &rebuilt.dir, "third", &key).await;
+    crate::tests::exchange_graphs(&rebuilt.peer, &third, rebuilt.lineage.domain).await;
+    let followed = third.follow_bookmark(rebuilt.lineage.domain, "main").await;
+    followed.unwrap();
+    for scope in [items, tags] {
+        sync_scope(&rebuilt.lineage, &rebuilt.peer, &third, &key, scope).await;
+    }
+    rebuilt.takes_the_winning_base(&losing).await;
+    let RebuiltLog { second, peer } = rebuilt;
+    second.device.close().await;
+    let device = open(&second.lineage, &second.dir, "device", &first).await;
+    device.restore_line_node(second.node.clone()).await.unwrap();
+    let rebuilt = RebuiltLog {
+        second: SecondKey { device, ..second },
+        peer,
+    };
+    rebuilt.needs_a_new_signer().await;
+    crate::tests::exchange_graphs(&rebuilt.device, &third, rebuilt.lineage.domain).await;
+    for scope in [items, tags] {
+        sync_scope(&rebuilt.lineage, &third, &rebuilt.device, &first, scope).await;
+    }
+    rebuilt.hears_of(rebuilt.held_by(&third).await).await;
+    rebuilt.receives_its_writes_back().await;
+    rebuilt.writes_at_a_new_position().await;
+}
+
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_forgotten_log_waits_for_every_write_a_peer_reported() {
-    for (reported, later, retired) in [(3, 3, vec![]), (2, 2, vec![]), (3, 4, vec![(0, 4)])] {
+    for (reported, later, retired) in [
+        (3, 3, vec![]),
+        (2, 2, vec![]),
+        (2, 3, vec![]),
+        (3, 4, vec![(0, 4)]),
+    ] {
         let second = SecondKey::new().await;
         for key in ["one", "two", "three"] {
             insert_tag(&second.device, key).await.unwrap();
@@ -529,7 +589,7 @@ async fn a_forgotten_log_waits_for_every_write_a_peer_reported() {
 }
 
 #[tokio::test]
-async fn a_key_writes_again_after_its_unsent_writes_were_cleared_and_then_deleted() {
+async fn a_device_writes_on_after_its_unsent_writes_were_cleared_and_then_deleted() {
     let second = SecondKey::new().await;
     for key in ["one", "two", "three"] {
         insert_tag(&second.device, key).await.unwrap();
@@ -539,8 +599,18 @@ async fn a_key_writes_again_after_its_unsent_writes_were_cleared_and_then_delete
         .replay_from_peers_for_test(second.tags())
         .await;
     assert_eq!(second.held_by(&second.device).await, 3);
+    assert!(!second.device.line_node_needed().await);
     second.device.forget_scope_for_test(second.tags()).await;
     assert_eq!(second.held_by(&second.device).await, 0);
+    second.needs_its_log_to_write().await;
+    assert!(!second.device.line_node_needed().await);
+    second.hears_of(0).await;
+    assert!(second.device.line_node_needed().await);
+    let node = second.lineage.next_line_node(3, &second.keys[0]);
+    second.device.register_line_node(node).await.unwrap();
     insert_tag(&second.device, "four").await.unwrap();
-    assert_eq!(second.held_by(&second.device).await, 1);
+    assert_eq!(
+        select(&second.device, "SELECT key FROM tags").await,
+        [[text("four")]]
+    );
 }

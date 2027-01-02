@@ -1263,3 +1263,62 @@ async fn invited_redemptions_run_one_at_a_time_and_neither_a_retry_nor_a_failed_
     assert_eq!(redemptions(), 1, "a retry records no second redemption");
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_unclassified_streams_leave_unfinished_rotation_alone() -> Result<(), Failure> {
+    use crate::transport::{Connector, memory::Hub};
+    use tokio::io::AsyncWriteExt;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir()?;
+            let node = Arc::new(issuer(directory.path(), Arc::new(Keys::default())).await?);
+            node.start_in(crate::SyncMode::Manual);
+            let hub = Arc::new(Hub::default());
+            node.attach(Network::Owned(hub.connector("issuer"))).await?;
+            let service = node.current().ok_or("service")?;
+            let dialer = hub.connector("caller").start(false, [7; 32]).await?;
+            let removal = revocation_of(&node, PrivateKey::new().public_key()).await?;
+            node.replica.learn_revocations(&removal).await?;
+            fault::STOP.with(|at| at.set(Some((fault::Stage::Signed, 0))));
+            assert!(node.absorb_revocations(None).await.is_err());
+            let saved = Settings::load(&node.path)?;
+            assert!(saved.rotation_unfinished());
+            let events = node.activity.after(0).events.len();
+            let wake = node.sync_events.subscribe();
+            let links = node.link_events.subscribe();
+            let mut revision = node.replica.observe_revision();
+            revision.borrow_and_update();
+            for input in [None, Some(&[0, 0, 0, 1, 255][..]), Some(&[0][..])] {
+                let mut stream = dialer
+                    .connect("memory:issuer", Protocol::Link, None)
+                    .await?;
+                while service.live_handshakes.available_permits() == live_links::BUDGET {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(bytes) = input {
+                    stream.write_all(bytes).await?;
+                    stream.flush().await?;
+                    if bytes.len() == 1 {
+                        tokio::time::advance(Duration::from_secs(121)).await;
+                    }
+                }
+                drop(stream);
+                let all = service
+                    .live_handshakes
+                    .clone()
+                    .acquire_many_owned(live_links::BUDGET as u32)
+                    .await?;
+                drop(all);
+            }
+            assert_eq!(service.served.load(Ordering::Relaxed), 0);
+            assert!(saved.persisted_eq(&Settings::load(&node.path)?));
+            assert!(node.settings.lock().await.rotation_unfinished());
+            assert_eq!(node.activity.after(0).events.len(), events);
+            assert!(!wake.has_changed()? && !links.has_changed()? && !revision.has_changed()?);
+            assert!(node.retries.lock().unwrap().is_empty());
+            dialer.close().await;
+            node.detach().await;
+            Ok(())
+        })
+        .await
+}

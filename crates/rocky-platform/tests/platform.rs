@@ -153,6 +153,32 @@ async fn a_database_renames_to_a_free_name_and_only_natively_over_a_taken_one() 
 }
 
 #[wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_file_is_only_called_the_same_where_the_platform_can_tell() {
+    let directory = fs::Scratch::new().await;
+    let (path, other) = (
+        directory.path().join("file"),
+        directory.path().join("other"),
+    );
+    fs::write_database(&path, b"first").unwrap();
+    fs::write_database(&other, b"other").unwrap();
+    #[cfg(unix)]
+    {
+        let opened = fs::identity(&path).unwrap();
+        assert_eq!(fs::identity(&path).unwrap(), opened);
+        assert_ne!(fs::identity(&other).unwrap(), opened);
+        fs::rename(&other, &path).unwrap();
+        assert_ne!(fs::identity(&path).unwrap(), opened);
+    }
+    #[cfg(not(unix))]
+    for path in [&path, &other] {
+        assert_eq!(
+            fs::identity(path).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
 async fn files_differing_only_in_extension_have_separate_owners() {
     let scratch = fs::Scratch::new().await;
     let database = scratch.path().join("owned.db");

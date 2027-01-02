@@ -47,6 +47,9 @@ pub(super) struct Lanes {
     settled: BTreeSet<(ResourceScope, PublicKey)>,
     taken: BTreeSet<(ResourceScope, PublicKey)>,
     ready: BTreeSet<PublicKey>,
+    closed: BTreeMap<PublicKey, bool>,
+    reported_since_cleared: BTreeSet<ResourceScope>,
+    pulled_since_cleared: BTreeSet<ResourceScope>,
 }
 
 impl Lanes {
@@ -54,6 +57,7 @@ impl Lanes {
         self.settled.clear();
         self.taken.clear();
         self.ready.clear();
+        self.closed.clear();
     }
 }
 
@@ -69,12 +73,6 @@ pub(super) enum OwnRecords {
     Now,
     Later,
     Never,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WritesOfClearedLog {
-    Kept,
-    Deleted,
 }
 
 struct OwnLog {
@@ -94,13 +92,10 @@ struct OwnPositions {
     applied: u64,
 }
 
-const ONLY_MARKS_THE_FIRST_WRITE: u64 = 1;
-
-fn certainly_held(authored: u64) -> u64 {
-    match authored {
-        ONLY_MARKS_THE_FIRST_WRITE => 0,
-        held => held,
-    }
+struct LostEntries {
+    scope: ResourceScope,
+    held: u64,
+    used: u64,
 }
 
 fn lane_blocker(scope: &ResourceScope, kind: BlockerKind, clears_by: ClearsBy) -> Blocker {
@@ -214,6 +209,64 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(())
     }
+    pub(super) async fn log_closed(&self, author: PublicKey) -> Result<bool, Error> {
+        if !self.last_copies.closed {
+            return Ok(false);
+        }
+        if let Some(closed) = self.lanes().closed.get(&author) {
+            return Ok(*closed);
+        }
+        let closed = self
+            .conn
+            .query(
+                "SELECT 1 FROM secure_closed_signers WHERE author=?",
+                [author.as_bytes().to_vec()],
+            )
+            .await?
+            .next()
+            .await?
+            .is_some();
+        self.lanes().closed.insert(author, closed);
+        Ok(closed)
+    }
+    pub(super) async fn resume_restored_logs(&self) -> Result<(), Error> {
+        if self.last_copies.closed && self.conn.execute(
+            "DELETE FROM secure_closed_signers AS c WHERE EXISTS (SELECT 1 FROM secure_scope_state s JOIN secure_logs l ON l.scope=s.id JOIN secure_own_logs o ON o.scope=s.scope AND o.author=l.author WHERE s.scope=c.scope AND l.author=c.author AND l.sequence+1>=o.authored AND (c.sequence IS NULL OR l.sequence>c.sequence OR (l.sequence=c.sequence AND l.hash=c.hash)))",
+            (),
+        ).await? > 0 {
+            self.lanes().closed.clear();
+        }
+        Ok(())
+    }
+    pub(super) async fn end_own_logs(
+        &mut self,
+        scope: ResourceScope,
+        given_up: &BTreeSet<PublicKey>,
+    ) -> Result<(), Error> {
+        let blob = encode(&scope)?;
+        for author in given_up {
+            if self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO secure_closed_signers SELECT l.author,l.scope,g.sequence,g.hash FROM secure_own_logs l LEFT JOIN secure_restoration_guards g ON g.scope=l.scope AND l.author=?3 WHERE l.scope=?1 AND l.author=?2 AND l.authored>0",
+                    [blob.clone(), author.as_bytes().to_vec(), self.config.node.public_key().as_bytes().to_vec()],
+                )
+                .await? > 0 {
+                self.last_copies.closed = true;
+                let mut lanes = self.lanes();
+                lanes.ready.remove(author);
+                lanes.closed.insert(*author, true);
+            }
+            if *author == self.config.node.public_key() {
+                self.conn
+                    .execute(
+                        "DELETE FROM secure_restoration_guards WHERE scope=?",
+                        [blob.clone()],
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
     async fn own_log(
         &self,
         scope: ResourceScope,
@@ -297,23 +350,160 @@ impl<A: RowApplication> Inner<A> {
             applied: count(*applied)?,
         })
     }
+    async fn next_position(&self, scope: ResourceScope, author: PublicKey) -> Result<u64, Error> {
+        match self.find_scope_id(scope).await? {
+            Some(id) => self
+                .author_tip(scope, id, author)
+                .await?
+                .map_or(Ok(0), |log| count(log.sequence).map(|last| last + 1)),
+            None => Ok(0),
+        }
+    }
+    async fn entries_perhaps_lost_for_good(
+        &self,
+        author: PublicKey,
+    ) -> Result<Vec<LostEntries>, Error> {
+        let mut lost = Vec::new();
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT l.scope,l.authored FROM secure_own_logs l WHERE l.author=?1 AND l.authored>COALESCE(l.reported,0) AND l.authored>COALESCE((SELECT MAX(o.sequence)+1 FROM secure_operations o WHERE o.scope=l.scope AND o.author=?1),0) ORDER BY l.scope",
+                    [author.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(scope), SqlValue::Integer(used)] = record.as_slice() else {
+                return Err(Error::Corrupt("own log".into()));
+            };
+            let (scope, used) = (decode(scope)?, count(*used)?);
+            if !self.has_scope_key(scope) {
+                continue;
+            }
+            let held = self.next_position(scope, author).await?;
+            if held < used {
+                lost.push(LostEntries { scope, held, used });
+            }
+        }
+        Ok(lost)
+    }
+    pub(super) async fn misses_own_entries(&self, author: PublicKey) -> Result<bool, Error> {
+        Ok(self.log_closed(author).await?
+            || !self.entries_perhaps_lost_for_good(author).await?.is_empty())
+    }
+    pub(super) async fn needs_a_new_log(&self, author: PublicKey) -> Result<bool, Error> {
+        if self.log_closed(author).await? {
+            return Ok(true);
+        }
+        let lost = self.entries_perhaps_lost_for_good(author).await?;
+        let lanes = self.lanes();
+        Ok(lost
+            .iter()
+            .any(|log| lanes.reported_since_cleared.contains(&log.scope)))
+    }
+    pub(super) async fn peers_may_hold_entries_deleted_here(
+        &self,
+        author: PublicKey,
+    ) -> Result<bool, Error> {
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT scope,MAX(authored,COALESCE(reported,0)) FROM secure_own_logs WHERE author=?",
+                    [author.as_bytes().to_vec()],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(scope), SqlValue::Integer(used)] = record.as_slice() else {
+                return Err(Error::Corrupt("own log".into()));
+            };
+            let (scope, used) = (decode(scope)?, count(*used)?);
+            let applied = self.next_position(scope, author).await?;
+            if applied < used && self.stored_between(scope, author, applied..used).await? < used - applied {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn stored_between(
+        &self,
+        scope: ResourceScope,
+        author: PublicKey,
+        positions: std::ops::Range<u64>,
+    ) -> Result<u64, Error> {
+        let records = collect_rows(
+            self.conn
+                .query(
+                    "SELECT COUNT(DISTINCT sequence) FROM secure_operations WHERE scope=? AND author=? AND sequence>=? AND sequence<?",
+                    bindings(vec![
+                        SqlValue::Blob(encode(&scope)?),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
+                        position(positions.start),
+                        position(positions.end),
+                    ]),
+                )
+                .await?,
+        )
+        .await?;
+        match records.first().map(Vec::as_slice) {
+            Some([SqlValue::Integer(stored)]) => count(*stored),
+            _ => Err(Error::Corrupt("stored own entries".into())),
+        }
+    }
+    async fn authors_of_own_entries(&self, scope: ResourceScope) -> Result<Vec<PublicKey>, Error> {
+        let mut authors = Vec::new();
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT author FROM secure_own_logs WHERE scope=? AND authored>0",
+                    [encode(&scope)?],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(author)] = record.as_slice() else {
+                return Err(Error::Corrupt("own log".into()));
+            };
+            authors.push(checkpoint::key_of(author)?);
+        }
+        Ok(authors)
+    }
+    pub(super) async fn restores_without_the_lost_entries_of_the_device_key(
+        &self,
+        scope: ResourceScope,
+    ) -> Result<bool, Error> {
+        let device = self.config.node.public_key();
+        let signs_with_another_key = self
+            .node_author
+            .as_ref()
+            .is_some_and(|author| author.key.public_key() != device);
+        let asked_a_peer = {
+            let lanes = self.lanes();
+            lanes.reported_since_cleared.contains(&scope)
+                && lanes.pulled_since_cleared.contains(&scope)
+        };
+        Ok(signs_with_another_key
+            && asked_a_peer
+            && self
+                .entries_perhaps_lost_for_good(device)
+                .await?
+                .iter()
+                .any(|lost| lost.scope == scope))
+    }
     async fn unusable_position(
         &self,
         scope: ResourceScope,
         author: PublicKey,
         positions: &OwnPositions,
     ) -> Result<Option<Blocker>, Error> {
-        let used = positions.retained.max(certainly_held(positions.authored));
+        let used = positions.retained.max(positions.authored);
         if positions.applied >= used {
             return Ok(None);
         }
-        let next = match self.find_scope_id(scope).await? {
-            Some(id) => self
-                .author_tip(scope, id, author)
-                .await?
-                .map_or(Ok(0), |log| count(log.sequence).map(|last| last + 1))?,
-            None => 0,
-        };
+        let next = self.next_position(scope, author).await?;
         Ok((next < used).then(|| {
             lane_blocker(
                 &scope,
@@ -506,7 +696,7 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         author: PublicKey,
     ) -> Result<OwnRecords, Error> {
-        if self.retired(author).await?.is_some() {
+        if self.log_closed(author).await? || self.retired(author).await?.is_some() {
             return Ok(OwnRecords::Never);
         }
         if self.own_pending(scope, author).await? {
@@ -543,23 +733,28 @@ impl<A: RowApplication> Inner<A> {
         scope: ResourceScope,
         author: PublicKey,
     ) -> Result<(), Error> {
+        if self.log_closed(author).await? {
+            return Err(Error::Blocked(vec![lane_blocker(
+                &scope,
+                BlockerKind::LineNode {
+                    failure: self.line_node_failure.clone(),
+                },
+                ClearsBy::LocalWork,
+            )]));
+        }
         if !self.lanes().ready.contains(&author) {
             if let Some(superseded) = self.retired(author).await? {
                 return Err(Error::Application(Box::new(superseded)));
             }
             let blockers = self.lanes_blocking(scope, author).await?;
-            blockers::refuse(blockers)?;
+            self.refuse_write(blockers).await?;
             if !self.unconfirmed().await? {
                 self.lanes().ready.insert(author);
             }
         }
         let positions = self.own_positions(scope, author).await?;
-        blockers::refuse(
-            self.unusable_position(scope, author, &positions)
-                .await?
-                .into_iter()
-                .collect(),
-        )?;
+        let behind = self.unusable_position(scope, author, &positions).await?;
+        self.refuse_write(behind.into_iter().collect()).await?;
         self.take_lane(scope, author, &positions).await
     }
     async fn take_lane(
@@ -595,55 +790,27 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(()),
         }
     }
-    pub(super) async fn remember_own_logs(
-        &self,
-        scope: ResourceScope,
-        writes: WritesOfClearedLog,
-    ) -> Result<(), Error> {
-        let blob = encode(&scope)?;
-        for record in collect_rows(
-            self.conn
-                .query(
-                    "SELECT author,COALESCE(reported,0),authored FROM secure_own_logs WHERE scope=? AND authored>0",
-                    [blob.clone()],
-                )
-                .await?,
-        )
-        .await?
+    pub(super) async fn remember_own_logs(&self, scope: ResourceScope) -> Result<(), Error> {
         {
-            let [
-                SqlValue::Blob(key),
-                SqlValue::Integer(reported),
-                SqlValue::Integer(authored),
-            ] = record.as_slice()
-            else {
-                return Err(Error::Corrupt("own log".into()));
-            };
-            let author = key
-                .as_slice()
-                .try_into()
-                .ok()
-                .and_then(|bytes| PublicKey::from_bytes(bytes).ok())
-                .ok_or_else(|| Error::Corrupt("own log signer".into()))?;
+            let mut lanes = self.lanes();
+            lanes.reported_since_cleared.remove(&scope);
+            lanes.pulled_since_cleared.remove(&scope);
+        }
+        let blob = encode(&scope)?;
+        for author in self.authors_of_own_entries(scope).await? {
             {
                 let mut lanes = self.lanes();
                 lanes.settled.remove(&(scope, author));
                 lanes.ready.remove(&author);
             }
             let held = self.local_next(scope, author).await?;
-            let known = match writes {
-                WritesOfClearedLog::Deleted if count(*reported)? < held => {
-                    count(*reported)?.max(ONLY_MARKS_THE_FIRST_WRITE)
-                }
-                _ => held.max(count(*authored)?),
-            };
             self.conn
                 .execute(
-                    "UPDATE secure_own_logs SET authored=? WHERE scope=? AND author=?",
+                    "UPDATE secure_own_logs SET authored=MAX(authored,?) WHERE scope=? AND author=?",
                     bindings(vec![
-                        position(known),
+                        position(held),
                         SqlValue::Blob(blob.clone()),
-                        SqlValue::Blob(key.clone()),
+                        SqlValue::Blob(author.as_bytes().to_vec()),
                     ]),
                 )
                 .await?;
@@ -656,9 +823,10 @@ impl<A: RowApplication> Inner<A> {
         author: PublicKey,
         first: u64,
     ) -> Result<(), Error> {
+        self.lanes().taken.remove(&(scope, author));
         self.conn
             .execute(
-                "UPDATE secure_own_logs SET authored=MIN(authored,MAX(1,?)) WHERE scope=? AND author=? AND authored>0",
+                "UPDATE secure_own_logs SET authored=MIN(authored,?) WHERE scope=? AND author=? AND authored>0",
                 bindings(vec![
                     position(first),
                     SqlValue::Blob(encode(&scope)?),
@@ -686,11 +854,14 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(super) async fn record_own_reports(&self, frontier: &ScopeFrontier) -> Result<(), Error> {
         let scope = frontier.scope;
-        for author in self.own_authors() {
+        self.lanes().reported_since_cleared.insert(scope);
+        let mut authors = self.own_authors();
+        authors.extend(self.authors_of_own_entries(scope).await?);
+        for author in authors {
             let reported = frontier.log(author).map_or(0, |log| log.held);
             self.conn
                 .execute(
-                    "INSERT INTO secure_own_logs VALUES(?,?,?,0) ON CONFLICT(scope,author) DO UPDATE SET reported=MAX(COALESCE(reported,0),excluded.reported)",
+                    "INSERT INTO secure_own_logs VALUES(?,?,?,0) ON CONFLICT(scope,author) DO UPDATE SET reported=excluded.reported WHERE reported IS NULL OR excluded.reported>reported",
                     bindings(vec![
                         SqlValue::Blob(encode(&scope)?),
                         SqlValue::Blob(author.as_bytes().to_vec()),
@@ -815,6 +986,9 @@ impl<A: RowApplication> Inner<A> {
                 .map(|author| author.key.public_key()),
         );
         for author in authors {
+            if self.log_closed(author).await? {
+                continue;
+            }
             if let Some(retired) = self.retired(author).await? {
                 blockers.push(lane_blocker(
                     &retired.scope,
@@ -825,6 +999,18 @@ impl<A: RowApplication> Inner<A> {
                     ClearsBy::Application,
                 ));
                 continue;
+            }
+            for LostEntries { scope, held, used } in
+                self.entries_perhaps_lost_for_good(author).await?
+            {
+                blockers.push(lane_blocker(
+                    &scope,
+                    BlockerKind::OwnLogBehind {
+                        held,
+                        reported: used,
+                    },
+                    ClearsBy::AnyPeer,
+                ));
             }
             for (scope, lane) in self.unsettled_lanes(author).await? {
                 let (kind, clears_by) = match lane {
@@ -888,6 +1074,15 @@ impl<A: RowApplication> Inner<A> {
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn pulled(&self, scope: ResourceScope) -> Result<(), Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .lanes()
+            .pulled_since_cleared
+            .insert(scope);
+        self.restored(scope).await
+    }
     pub(crate) async fn peer_holds_none_of(&self, scopes: &[ResourceScope]) -> Result<(), Error> {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         transaction!(@keeping_frontier_cache inner, |inner| {

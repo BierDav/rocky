@@ -32,6 +32,8 @@ macro_rules! transaction {
                             $name.finish_sync_roots().await?;
                         }
                         $name.finish_admission_revision().await?;
+                        #[cfg(test)]
+                        $name.compare_ledgers().await?;
                         Ok(value)
                     }
                     .await;
@@ -64,6 +66,7 @@ impl<A: RowApplication> Inner<A> {
         self.signal_commit(result.is_ok());
         self.update_direct_if_committed(result.is_ok());
         if result.is_err() {
+            self.untrack_seeded_ledgers();
             self.invalidate_context();
             self.invalidate_held_refresh();
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::replica::compaction::KeptLog;
 use crate::replica::{
     compaction::{author_mark, names},
     identity::receipts::semantic_refusal,
@@ -980,8 +981,7 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
     ) -> Result<(), Error> {
         self.clear_seal_anchor(id).await?;
-        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
-            .await?;
+        self.remember_own_logs(scope).await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(
@@ -2190,11 +2190,18 @@ impl<A: RowApplication> EncryptedReplica<A> {
         checkpoint: Commitment,
         peer: PublicKey,
     ) {
+        let mut inner = self.inner.lock(Class::Background).await;
+        inner
+            .import_sources
+            .insert(scope, ImportSource { checkpoint, peer });
+        *inner.import_steps.entry(peer).or_default() += 1;
+    }
+    pub async fn import_steps(&self) -> BTreeMap<PublicKey, u64> {
         self.inner
             .lock(Class::Background)
             .await
-            .import_sources
-            .insert(scope, ImportSource { checkpoint, peer });
+            .import_steps
+            .clone()
     }
     pub async fn rebootstrap_source(
         &self,
@@ -2751,7 +2758,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
             inner.install_gate_at(&signed, holds, surface, time).await?
         };
         if let Some(refused) = gate.refusal() {
-            if !direct && matches!(gate, crate::replica::compaction::InstallGate::HeldBack) {
+            if !direct
+                && matches!(
+                    gate,
+                    crate::replica::compaction::InstallGate::HeldBack
+                        | crate::replica::compaction::InstallGate::LastCopy
+                )
+            {
                 return Err(refused);
             }
             transaction!(inner, |inner| match direct {
@@ -2894,11 +2907,14 @@ impl<A: RowApplication> Inner<A> {
             identity::check_node_chain(&signed.credentials)?;
         }
         self.check_frontier(id, signed).await?;
-        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
-            .await?;
+        self.remember_own_logs(scope).await?;
         if off_path {
             self.keep_uncovered_own_endpoint(scope, id, &statement.frontier)
                 .await?;
+            let given_up = self
+                .set_aside_losing_base(scope, id, Some(signed), time)
+                .await?;
+            self.end_own_logs(scope, &given_up).await?;
         }
         let mut report = RebootstrapReport {
             checkpoint: signed.id()?,
@@ -2952,9 +2968,13 @@ impl<A: RowApplication> Inner<A> {
             true => Some(self.rewind_linked_replay(id).await?),
             false => None,
         };
-        let reapply = self.supersede(scope, &statement, &mut report).await?;
+        let kept = self.own_entries_to_keep(scope).await?;
+        let reapply = self
+            .supersede(scope, &statement, &kept, &mut report)
+            .await?;
         if let Some(linked) = linked {
             Box::pin(self.replace_replayed_with_staged(scope, statement.tip, id)).await?;
+            self.settle_kept_entries(id, &statement).await?;
             Box::pin(self.redo_linked_replay(linked, time)).await?;
             self.mark_rederive_if_orphaned(scope, id, statement.seal)
                 .await?;
@@ -3033,16 +3053,19 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(sql, [id]).await?;
         }
         for log in &statement.frontier {
+            let covered = log.sequence as i64;
+            let first_kept = kept.iter().find(|own| own.author == log.author);
+            let pruned_prefix = first_kept.map_or(covered, |own| covered.min(own.from - 1));
             self.conn
                 .execute(
                     "INSERT INTO secure_logs VALUES(?,?,?,?,?,?)",
                     bindings(vec![
                         SqlValue::Integer(id),
                         SqlValue::Blob(log.author.as_bytes().to_vec()),
-                        SqlValue::Integer(log.sequence as i64),
+                        SqlValue::Integer(covered),
                         SqlValue::Blob(log.hash.as_bytes().to_vec()),
                         clock_value(log.clock)?,
-                        SqlValue::Integer(log.sequence as i64),
+                        SqlValue::Integer(pruned_prefix),
                     ]),
                 )
                 .await?;
@@ -3089,6 +3112,7 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        self.reduce_reset_copies(id, &statement).await?;
         if let Some(seal) = statement.seal {
             self.conn.execute(
                 "UPDATE secure_seal_bounds SET position=(SELECT position FROM secure_checkpoints WHERE scope=?1) WHERE scope=?1 AND seal=?2",
@@ -3116,7 +3140,7 @@ impl<A: RowApplication> Inner<A> {
             if self.receipt_of(hash).await?.is_none() && !self.birth_marks(&frame)?.is_empty() {
                 return Err(Error::Corrupt(UNJOURNALED_BIRTH.into()));
             }
-            match self.apply_frame(&frame, time).await? {
+            match self.apply_frame(&frame, time, None).await? {
                 incoming::Outcome::Applied => match self.consumed(hash).await? {
                     Some(reason) => report.rejected.push((hash, reason)),
                     None if self.stored_status(hash).await?.as_deref() == Some("applied") => {
@@ -3156,6 +3180,10 @@ impl<A: RowApplication> Inner<A> {
                 (),
             )
             .await?;
+        if off_path {
+            self.replace_stranded_signers().await?;
+        }
+        self.resume_restored_logs().await?;
         self.fault(Stage::Switch)?;
         Ok(Some(report))
     }
@@ -3283,10 +3311,26 @@ impl<A: RowApplication> Inner<A> {
             None => Ok(Arc::default()),
         }
     }
+    async fn count_as_applied(&self, id: i64, hash: Vec<u8>) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO secure_applied(scope,hash) VALUES(?,?)",
+                bindings(vec![SqlValue::Integer(id), SqlValue::Blob(hash.clone())]),
+            )
+            .await?;
+        self.conn
+            .execute(
+                "UPDATE secure_operations SET status='applied' WHERE hash=?",
+                [hash],
+            )
+            .await?;
+        Ok(())
+    }
     async fn supersede(
         &self,
         scope: ResourceScope,
         statement: &CheckpointStatement,
+        kept: &[KeptLog],
         report: &mut RebootstrapReport,
     ) -> Result<Vec<Hash>, Error> {
         let id = self.scope_id(scope).await?;
@@ -3296,6 +3340,7 @@ impl<A: RowApplication> Inner<A> {
         let mut bytes = 0;
         let mut covered = BTreeMap::new();
         let mut named = BTreeSet::new();
+        let mut waited = BTreeSet::new();
         let mut base = self.paths_to_the_base(statement);
         let abandoned = self.abandoned_by_the_base(statement)?;
         loop {
@@ -3340,6 +3385,15 @@ impl<A: RowApplication> Inner<A> {
                     }
                     None => true,
                 };
+                let stays = kept.iter().any(|own| {
+                    own.author == header.public_key && own.from <= header.seq_num as i64
+                });
+                if covering.is_some() && decided_by_the_base && stays {
+                    if status != "applied" {
+                        waited.insert((super::super::replay::stamp(&header), hash.clone()));
+                    }
+                    continue;
+                }
                 if covering.is_some() && decided_by_the_base {
                     covered.insert(hash_of(hash)?, header.timestamp);
                     self.place_superseded(&header, encoded).await?;
@@ -3393,6 +3447,9 @@ impl<A: RowApplication> Inner<A> {
                         .await?;
                 }
             }
+        }
+        for (_, hash) in waited {
+            self.count_as_applied(id, hash).await?;
         }
         self.clear_applied_cache();
         self.conn

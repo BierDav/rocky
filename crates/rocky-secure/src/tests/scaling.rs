@@ -453,6 +453,29 @@ async fn read_and_replay_queries_use_indexes() {
         plan.contains("secure_replayed_unsealed"),
         "only unsealed members are counted, never every replayed one: {plan}"
     );
+    for sql in [
+        crate::replica::replay::unchecked::SCOPES_WITH_NOTES,
+        crate::replica::replay::unchecked::CLEAR_OUTDATED_NOTES,
+    ] {
+        let placeholders = sql.matches('?').count();
+        let plan = crate::storage::collect_rows(
+            inner
+                .conn
+                .query(
+                    format!("EXPLAIN QUERY PLAN {sql}"),
+                    crate::storage::bindings(vec![SqlValue::Integer(1); placeholders]),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let plan = format!("{plan:?}");
+        assert!(
+            plan.contains("secure_replayed_unsealed"),
+            "an opening reads the open writes, never every retained one: {plan}"
+        );
+    }
     let position = (
         1,
         crate::replica::Stamp {
@@ -525,7 +548,7 @@ async fn an_analyzed_replay_table_reads_a_prefix_from_the_author_index() {
             db.execute_batch(sql).unwrap();
         }
         let mut insert = db
-            .prepare("INSERT INTO secure_replayed VALUES(?,?,?,?,?,randomblob(32),randomblob(32),0,1,NULL,?,?,NULL,NULL,CASE WHEN ?6 THEN zeroblob(32) END)")
+            .prepare("INSERT INTO secure_replayed VALUES(?,?,?,?,?,randomblob(32),randomblob(32),0,1,NULL,?,?,NULL,NULL,CASE WHEN ?6 THEN zeroblob(32) END,0)")
             .unwrap();
         let mut clock = 1_000;
         let mut sequences = [0i64; AUTHORS as usize];
@@ -1302,7 +1325,7 @@ async fn replayed_prefix_cost() {
         .conn
         .execute(
             &format!(
-                "INSERT INTO secure_replayed WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<{last}) SELECT 1,0,1000+i/{AUTHORS},CAST(printf('%032d',i%{AUTHORS}) AS BLOB),i/{AUTHORS},randomblob(32),randomblob(32),0,1,NULL,0,randomblob({undo}),NULL,NULL,NULL FROM n",
+                "INSERT INTO secure_replayed WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<{last}) SELECT 1,0,1000+i/{AUTHORS},CAST(printf('%032d',i%{AUTHORS}) AS BLOB),i/{AUTHORS},randomblob(32),randomblob(32),0,1,NULL,0,randomblob({undo}),NULL,NULL,NULL,0 FROM n",
                 last = members - 1
             ),
             (),

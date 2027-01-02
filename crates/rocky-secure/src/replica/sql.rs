@@ -718,23 +718,52 @@ impl<A: RowApplication> SecureSql<A> {
             }
         }
         if implicit {
-            let copies = self.intent_copies(lease, original).await?;
-            let rows = self.statement(lease, sql, params, true, copies)?;
+            let rows = self
+                .run_in_transaction(lease, (sql, params), original, true)
+                .await?;
             self.finish(lease, target, Some(rows)).await
         } else if active {
-            let copies = match self.intent_copies(lease, original).await {
-                Ok(copies) => copies,
-                Err(error) => {
-                    lease.held = None;
-                    lease.aborted = Some(AbortReason::Poisoned(error.to_string()));
-                    return Err(error);
-                }
-            };
-            self.statement(lease, sql, params, false, copies)
+            self.run_in_transaction(lease, (sql, params), original, false)
+                .await
         } else {
             self.autocommit(lease, (sql, params), original, target)
                 .await
         }
+    }
+    async fn run_in_transaction(
+        &self,
+        lease: &mut Lease<A>,
+        (sql, params): (&str, Vec<SqlValue>),
+        original: (&str, Vec<SqlValue>),
+        single: bool,
+    ) -> Result<SecureRows, Error> {
+        let held = lease.held.as_ref().ok_or(Error::Closed)?;
+        let reads = held.inner.reads_of_a_write(sql, &params);
+        let status = &self.session.status;
+        held.inner
+            .available_to_a_write(&reads.always, status)
+            .await?;
+        let copies = match self.intent_copies(lease, original).await {
+            Err(error) if !single => {
+                lease.held = None;
+                lease.aborted = Some(AbortReason::Poisoned(error.to_string()));
+                return Err(error);
+            }
+            copies => copies?,
+        };
+        let recorded = lease.intents.len();
+        let rows = self.statement(lease, sql, params, single, copies)?;
+        if rows.changes == 0
+            && let Some(held) = &lease.held
+            && let Err(refused) = held
+                .inner
+                .available_to_a_write(&reads.unless_found, status)
+                .await
+        {
+            lease.intents.truncate(recorded);
+            return Err(refused);
+        }
+        Ok(rows)
     }
     async fn autocommit(
         &self,
@@ -756,10 +785,9 @@ impl<A: RowApplication> SecureSql<A> {
             }
         }
         self.begin(lease, "BEGIN IMMEDIATE").await?;
-        let rows = match self.intent_copies(lease, original).await {
-            Ok(copies) => self.statement(lease, sql, params, true, copies),
-            Err(error) => Err(error),
-        };
+        let rows = self
+            .run_in_transaction(lease, (sql, params), original, true)
+            .await;
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
@@ -1339,8 +1367,9 @@ impl<A: RowApplication> SecureSql<A> {
         }
         intents.retain(|scope, _| undo.contains_key(scope));
         let undone: Vec<&[super::replay::Undo]> = undo.values().map(Vec::as_slice).collect();
+        let mut settled = super::replay::SettledScopes::default();
         if let Some(violated) = inner
-            .replayed_violation(&written, &undone, false, &mut Default::default())
+            .replayed_violation(&written, &undone, false, &mut settled)
             .await?
         {
             return Err(Error::Sql(SqlError::Statement {
@@ -1348,6 +1377,10 @@ impl<A: RowApplication> SecureSql<A> {
                 message: violated,
             }));
         }
+        let skipped = match settled.leaves_a_rule_unchecked() {
+            true => inner.skipped_rules_of(intents.keys().copied()).await?,
+            false => Vec::new(),
+        };
         let handle = match target {
             Target::Publication(publication) if intents.is_empty() => {
                 let (frames, replayed) = inner.stage_publication(publication).await?;
@@ -1367,7 +1400,7 @@ impl<A: RowApplication> SecureSql<A> {
                     frames: Vec::new(),
                 };
                 let staged = inner
-                    .stage_intents(publication, with_undo(intents, undo), &births)
+                    .stage_intents(publication, with_undo(intents, undo), &births, &skipped)
                     .await?;
                 return Ok(if staged {
                     Sealed::Commit(committed)
@@ -1403,7 +1436,7 @@ impl<A: RowApplication> SecureSql<A> {
             None => {}
         }
         let frames = inner
-            .author_sql_bundle((handle, input), intents, now()?)
+            .author_sql_bundle((handle, input), (intents, skipped), now()?)
             .await?;
         for frame in &frames {
             if let Some(births) = births.get(&frame.scope()?) {

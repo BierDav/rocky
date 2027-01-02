@@ -11,12 +11,19 @@ const BULK_BACKLOG: usize = 16;
 const QUEUE_BYTES: usize = 4 * MAX_SECURE_FRAME;
 pub(crate) const ROW_WINDOW_BYTES: usize = QUEUE_BYTES - 4096;
 pub(crate) const ROW_WINDOW_MESSAGES: usize = QUEUE - 2;
-const ROW_WINDOWS: usize = 2;
+pub(super) const ROW_WINDOWS: usize = 2;
 type Queued = (Vec<u8>, OwnedSemaphorePermit);
 
 #[cfg(any(test, feature = "qualification"))]
 #[derive(Clone, Debug, Default)]
 pub struct Traffic {
+    pub reconciliations: u64,
+    pub admitted_scopes: usize,
+    pub queried_scopes: usize,
+    pub trades: usize,
+    pub ranges: usize,
+    pub row_frames: usize,
+    pub published_frames: usize,
     pub sessions: usize,
     pub signed_bytes: usize,
     pub data_frames: usize,
@@ -87,6 +94,7 @@ struct Admission {
 }
 struct Slot {
     generation: u64,
+    first_trade: bool,
     publication: Option<(usize, rocky_platform::time::Instant)>,
     receive: Option<mpsc::Sender<Queued>>,
     queued: Arc<Semaphore>,
@@ -107,6 +115,7 @@ impl Slot {
     ) -> Self {
         Self {
             generation,
+            first_trade: false,
             publication,
             receive: Some(receive),
             queued: Arc::new(Semaphore::new(QUEUE_BYTES)),
@@ -121,6 +130,11 @@ impl Slot {
         }
     }
 }
+struct FirstTrade {
+    scope: ResourceScope,
+    report: Option<ScopeFrontier>,
+}
+
 #[derive(Default)]
 struct State {
     #[cfg(any(test, feature = "qualification"))]
@@ -132,6 +146,7 @@ struct State {
     reconciling: BTreeMap<bool, u64>,
     next_reconcile: u64,
     remote_reconcile: u64,
+    first_trade: Option<FirstTrade>,
     flushed_reconcile: Option<u64>,
     slots: BTreeMap<(bool, u16), Slot>,
     ended_before_the_link: BTreeMap<(bool, u16), u64>,
@@ -254,6 +269,9 @@ impl Channels {
             return Err(ended(LinkEnded::Link));
         }
         if started {
+            if generation != 0 {
+                state.first_trade = None;
+            }
             if state.reconciling.contains_key(&direction) || generation < state.remote_reconcile {
                 return Err(denied("link reconcile lifecycle"));
             }
@@ -313,9 +331,11 @@ impl Channels {
                     .ok_or_else(|| denied("link channel generation exhausted"))?,
             );
             let (send, receive) = mpsc::channel(QUEUE);
-            state
-                .slots
-                .insert(key, Slot::new(generation, publication, send));
+            let mut slot = Slot::new(generation, publication, send);
+            slot.first_trade = state.first_trade.is_some()
+                && publication.is_none()
+                && state.reconciling.get(&frame.direction) == Some(&0);
+            state.slots.insert(key, slot);
             #[cfg(any(test, feature = "qualification"))]
             {
                 state.traffic.sessions = state.traffic.sessions.saturating_add(1);
@@ -520,11 +540,16 @@ impl Handle {
     }
     #[cfg(any(test, feature = "qualification"))]
     pub fn traffic(&self) -> Traffic {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .traffic
-            .clone()
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Traffic {
+            reconciliations: state.next_reconcile,
+            admitted_scopes: self
+                .admission
+                .proved
+                .intersection(&self.admission.offered)
+                .count(),
+            ..state.traffic.clone()
+        }
     }
     fn queue_locked(&self, state: &mut State, frame: Frame) {
         if state.closed || self.send.is_closed() {
@@ -712,6 +737,43 @@ impl Handle {
     pub async fn readmission_requested(&self) {
         self.readmit.notified().await;
     }
+    pub fn same_link(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+    pub(super) fn watch_first_trade(&self, scope: ResourceScope) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.first_trade = Some(FirstTrade {
+            scope,
+            report: None,
+        });
+    }
+    pub(super) async fn first_peer_report(&self) -> Option<ScopeFrontier> {
+        let mut events = self.events.subscribe();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                events.borrow_and_update();
+                {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.closed || state.remote_reconcile > 1 || state.first_trade.is_none() {
+                        return None;
+                    }
+                    if state.remote_reconcile == 1
+                        && !state.reconciling.contains_key(&!self.direction)
+                        && state
+                            .slots
+                            .values()
+                            .all(|slot| !slot.first_trade || slot.closed)
+                    {
+                        return state.first_trade.take()?.report;
+                    }
+                }
+                events.changed().await.ok()?;
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
     pub fn is_closed(&self) -> bool {
         self.send.is_closed()
             || self
@@ -830,6 +892,14 @@ impl Handle {
     pub async fn open(&self) -> Result<NativeSession, Error> {
         self.open_mode(None).await
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_announced(&self) -> Result<NativeSession, Error> {
+        let mut session = self.open().await?;
+        if let SessionIo::Channel(io) = &mut session.stream {
+            io.announce().await?;
+        }
+        Ok(session)
+    }
     pub(crate) async fn open_publication(&self, bytes: usize) -> Result<NativeSession, Error> {
         self.open_mode(Some(bytes)).await
     }
@@ -888,12 +958,11 @@ impl Handle {
         .await
         .map_err(|_| timed_out("link channel quota timeout"))??;
         let mut session = self.session(key, generation, receive, incoming)?;
-        let packet = match publication {
-            Some(bytes) => Packet::Publication { generation, bytes },
-            None => Packet::Open { generation },
-        };
-        self.send_frame(key, packet, false).await?;
-        if let SessionIo::Channel(io) = &mut session.stream {
+        if let Some(bytes) = publication
+            && let SessionIo::Channel(io) = &mut session.stream
+        {
+            self.send_frame(key, Packet::Publication { generation, bytes }, false)
+                .await?;
             io.lifecycle = Lifecycle::Open;
         }
         #[cfg(any(test, feature = "qualification"))]
@@ -1068,13 +1137,44 @@ impl Io {
         }
     }
 
+    pub(in crate::network) fn note_peer_report(&self, frontier: &ScopeFrontier) {
+        if self.key.0 == self.handle.direction {
+            return;
+        }
+        let mut state = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.remote_reconcile == 1
+            && !state.closed
+            && state.slots.get(&self.key).is_some_and(|slot| {
+                slot.first_trade && !slot.closed && slot.generation == self.generation
+            })
+            && let Some(trade) = &mut state.first_trade
+            && trade.scope == frontier.scope
+        {
+            trade.report = Some(frontier.clone());
+        }
+    }
+
     pub(crate) fn require_readmission(&self) {
         self.handle.close();
         self.handle.readmit.notify_one();
     }
     #[cfg(any(test, feature = "qualification"))]
-    pub(crate) fn record_sent(
+    pub(crate) fn record_trade(&self) {
+        let mut state = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.traffic.trades += 1;
+    }
+    #[cfg(any(test, feature = "qualification"))]
+    pub(in crate::network) fn record_sent(
         &self,
+        message: &crate::network::Message,
         family: &'static str,
         part: Option<&'static str>,
         bytes: usize,
@@ -1085,7 +1185,21 @@ impl Io {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        use crate::network::{FrontierMessage, Message as Request, PublicationMessage, RowMessage};
         let traffic = &mut state.traffic;
+        match message {
+            Request::Frontiers(FrontierMessage::FrontiersQuery { frontiers, .. }) => {
+                traffic.queried_scopes += frontiers.len()
+            }
+            Request::Rows(RowMessage::Range { .. }) => traffic.ranges += 1,
+            Request::Rows(
+                RowMessage::RangeFrames { frames, .. } | RowMessage::Push { frames, .. },
+            ) => traffic.row_frames += frames.len(),
+            Request::Publication(PublicationMessage::Page { frames, .. }) => {
+                traffic.published_frames += frames.len()
+            }
+            _ => {}
+        }
         traffic.signed_bytes = traffic.signed_bytes.saturating_add(bytes);
         *traffic.families.entry(family).or_default() += 1;
         if let Some(part) = part {
@@ -1165,18 +1279,32 @@ impl Io {
     pub(crate) fn channel(&self) -> u16 {
         self.key.1
     }
+    pub(in crate::network) async fn announce(&mut self) -> Result<(), Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.handle
+                .send_frame(
+                    self.key,
+                    Packet::Open {
+                        generation: self.generation,
+                    },
+                    false,
+                )
+                .await?;
+            self.lifecycle = Lifecycle::Open;
+        }
+        self.require_open()
+    }
+
     pub(in crate::network) async fn send(
         &mut self,
         bytes: Vec<u8>,
         class: QueueClass,
         transfer: &deadline::Transfer,
     ) -> Result<(), Error> {
-        if self.lifecycle != Lifecycle::Open {
-            return Err(Error::Io(super::closed_by_peer()));
-        }
         if bytes.is_empty() || bytes.len() > MAX_SECURE_FRAME {
             return Err(denied("link channel message quota"));
         }
+        self.announce().await?;
         let count = bytes.len().div_ceil(FRAGMENT);
         for (index, bytes) in bytes.chunks(FRAGMENT).enumerate() {
             #[cfg(all(test, not(target_family = "wasm")))]
@@ -1227,6 +1355,9 @@ impl Io {
         idle: bool,
         transfer: &deadline::Transfer,
     ) -> Result<Vec<u8>, Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.announce().await?;
+        }
         let mut events = self.handle.events.subscribe();
         let received = || {
             self.handle
@@ -1278,6 +1409,14 @@ impl Io {
         }
     }
     pub async fn close(&mut self) -> Result<(), Error> {
+        if self.lifecycle == Lifecycle::Opening {
+            self.retire();
+            return if self.handle.is_closed() {
+                Err(ended(LinkEnded::Link))
+            } else {
+                Ok(())
+            };
+        }
         if self.lifecycle == Lifecycle::Open {
             if self.handle.is_closed() {
                 let ended_by_peer = self
@@ -1880,12 +2019,71 @@ pub(crate) mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_skips_both_frames_for_an_unused_channel() {
+        let mut channels = channels();
+        let session = channels.handle.open().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        session.close().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+        let next = channels.handle.open().await.unwrap();
+        drop(next);
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_orders_two_channels_by_first_request() {
+        let mut channels = channels();
+        let mut first = channels.handle.open().await.unwrap();
+        let mut second = channels.handle.open().await.unwrap();
+        assert!(drain(&mut channels).is_empty());
+        for (session, channel, expected) in [(&mut second, 3, 1), (&mut first, 2, 0)] {
+            session
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .unwrap();
+            session
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .unwrap();
+            let frames = drain(&mut channels);
+            assert_eq!(frames.len(), 3);
+            assert!(frames.iter().all(|frame| frame.channel == channel));
+            assert!(
+                matches!(frames[0].message, Message::Channel(Packet::Open {generation}) if generation == expected)
+            );
+            assert!(frames[1..].iter().all(|frame| matches!(frame.message, Message::Channel(Packet::Data {generation,..}) if generation == expected)));
+        }
+        drop((first, second));
+        assert_eq!(ends(&drain(&mut channels)), [(false, 2, 0), (false, 3, 1)]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn deferred_open_detects_link_loss_before_the_first_request() {
+        let mut channels = channels();
+        let mut request = channels.handle.open().await.unwrap();
+        let unused = channels.handle.open().await.unwrap();
+        channels.handle.close();
+        assert!(
+            request
+                .send(crate::network::Message::Acknowledged)
+                .await
+                .is_err()
+        );
+        assert!(unused.close().await.is_err());
+        drop(request);
+        assert!(drain(&mut channels).is_empty());
+        assert!(channels.handle.is_idle());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn only_a_publication_waits_for_the_peer_to_end_its_side_too() {
         for publication in [false, true] {
             let mut channels = channels();
             let mut session = match publication {
                 true => channels.handle.open_publication(8).await.unwrap(),
-                false => channels.handle.open().await.unwrap(),
+                false => channels.handle.open_announced().await.unwrap(),
             };
             let SessionIo::Channel(io) = &mut session.stream else {
                 panic!("channel");
@@ -1957,7 +2155,13 @@ pub(crate) mod tests {
                 let mut channels = channels();
                 let handle = channels.handle.clone();
                 fill(&channels);
-                let mut opening = Box::pin(handle.open_mode(publication));
+                let open = || async {
+                    match publication {
+                        Some(bytes) => handle.open_publication(bytes).await,
+                        None => handle.open_announced().await,
+                    }
+                };
+                let mut opening = Box::pin(open());
                 assert!(futures_now(&mut opening).is_none());
                 assert!(!handle.is_idle());
                 if cancel {
@@ -1970,7 +2174,7 @@ pub(crate) mod tests {
                 let written = drain(&mut channels);
                 assert!(ends(&written).is_empty());
                 assert!(handle.is_idle());
-                let session = handle.open_mode(publication).await.unwrap();
+                let session = open().await.unwrap();
                 assert_eq!(session.channel(), 2);
                 drop(session);
                 assert_eq!(ends(&drain(&mut channels)), [(false, 2, 1)]);
@@ -2142,6 +2346,61 @@ pub(crate) mod tests {
             outgoing,
         }
     }
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_a_missing_first_trade_falls_back_before_the_session_timeout() {
+        let channels = channels();
+        channels
+            .handle
+            .watch_first_trade(crate::tests::Fixture::new().public);
+        let mut waiting = Box::pin(channels.handle.first_peer_report());
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a trade may still arrive"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::select! {
+            biased;
+            report = &mut waiting => assert!(report.is_none()),
+            () = tokio::task::yield_now() => panic!("still waiting for an optional report"),
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+    async fn only_channels_opened_in_the_first_reconcile_can_supply_its_report() {
+        let frontier = ScopeFrontier {
+            scope: crate::tests::Fixture::new().public,
+            logs: Vec::new(),
+        };
+        for during in [true, false] {
+            let channels = channels();
+            channels.handle.watch_first_trade(frontier.scope);
+            channels.reconcile(true, 0, true).unwrap();
+            if !during {
+                channels.reconcile(true, 0, false).unwrap();
+            }
+            let session = channels
+                .accept(frame(2, Packet::Open { generation: 0 }))
+                .unwrap()
+                .unwrap();
+            if during {
+                channels.reconcile(true, 0, false).unwrap();
+            }
+            let SessionIo::Channel(io) = &session.stream else {
+                panic!("channel");
+            };
+            io.note_peer_report(&frontier);
+            drop(session);
+            assert_eq!(
+                channels.handle.first_peer_report().await.as_ref(),
+                during.then_some(&frontier),
+                "a later channel cannot complete an earlier comparison"
+            );
+            assert!(channels.handle.first_peer_report().await.is_none());
+        }
+    }
+
     #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn row_data_leaves_room_for_a_short_answer_on_another_channel() {
         let mut channels = channels();

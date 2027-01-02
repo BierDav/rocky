@@ -3,7 +3,7 @@ use futures_util::{FutureExt, stream::FuturesUnordered};
 use rocky_platform::time::{Instant, timeout_at};
 use std::collections::BTreeSet;
 
-const LONGEST_RENEWAL: Duration = Duration::from_secs(15);
+const LONGEST_WAIT: Duration = Duration::from_secs(15);
 const TURN_OF_ONE_ADMIN: Duration = Duration::from_secs(5);
 
 impl Node {
@@ -17,7 +17,7 @@ impl Node {
         if self.sync_mode() == crate::SyncMode::Off || self.ensure_not_revoked().await.is_err() {
             return Ok(());
         }
-        let deadline = Instant::now() + LONGEST_RENEWAL;
+        let deadline = Instant::now() + LONGEST_WAIT;
         let saved = self.settings_snapshot().await;
         let admins = self.known_admin_contacts(&saved).await.unwrap_or_default();
         let admin_ids: BTreeSet<_> = admins
@@ -60,6 +60,19 @@ impl Node {
         }
         self.renewed_before(deadline, transport, None).await?;
         Ok(())
+    }
+    pub(crate) async fn meet_while_opening(self: &Arc<Self>, transport: Arc<dyn Transport>) {
+        let deadline = Instant::now() + LONGEST_WAIT;
+        self.link_without_accepting(transport.clone()).await;
+        let pass = self.sync_pass(&*transport, PassKind::Opening);
+        match timeout_at(deadline, Box::pin(pass)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "nobody met before publishing a schema"),
+            Err(_) => tracing::debug!("stopped waiting for others before publishing a schema"),
+        }
+        self.detach().await;
+        self.install_saved_keys().await;
+        self.try_failed_routes_again();
     }
     async fn renewed_before(
         &self,

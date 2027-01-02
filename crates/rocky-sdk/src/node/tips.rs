@@ -493,7 +493,16 @@ impl Node {
                     if closed {
                         break;
                     }
-                    match node.finalize_next_seals().await {
+                    let step = {
+                        let _nobody_publishes = node.finalizing_step.lock().await;
+                        crate::pause::at(
+                            node.path.parent().unwrap_or(&node.path),
+                            crate::pause::Point::CheckingMissedSeals,
+                        )
+                        .await;
+                        node.finalize_next_seals().await
+                    };
+                    match step {
                         SealStep::Finished => break,
                         SealStep::MoreMayFollow => conflicts_in_a_row = 0,
                         SealStep::Conflicted => conflicts_in_a_row += 1,

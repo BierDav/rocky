@@ -1,4 +1,5 @@
 use super::*;
+mod plan;
 use crate::replica::tips::TargetFramePath;
 use rocky_credentials::AuthorMark;
 
@@ -9,10 +10,12 @@ impl<A: RowApplication> Inner<A> {
         seal: &SignedSeal,
         changes: &mut [SealChange],
     ) -> Result<(), Error> {
-        let skipped = self.finalized_row("SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",vec![SqlValue::Blob(encode(&seal.statement.scope)?)]).await?.is_some_and(|(last,_)|depth<=last);
+        let skipped = self.previously_finalized(seal, depth).await?;
         loop {
             let split = self
-                .split_transactions(seal, depth, skipped, changes)
+                .split_transactions(seal, depth, skipped, changes, |change, position| {
+                    Some(change.holds(position))
+                })
                 .await?;
             if split.is_empty() {
                 return Ok(());
@@ -49,16 +52,23 @@ impl<A: RowApplication> Inner<A> {
             }
         }
     }
+    async fn previously_finalized(&self, seal: &SignedSeal, depth: i64) -> Result<bool, Error> {
+        Ok(self.finalized_row(
+            "SELECT depth,seal FROM secure_finalized WHERE domain=? ORDER BY depth DESC LIMIT 1",
+            vec![SqlValue::Blob(encode(&seal.statement.scope)?)],
+        ).await?.is_some_and(|(last,_)|depth<=last))
+    }
     async fn split_transactions(
         &self,
         seal: &SignedSeal,
         depth: i64,
         skipped: bool,
         changes: &[SealChange],
+        membership: impl Fn(&SealChange, i64) -> Option<bool>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let corrupt = || Error::Corrupt("seal transaction position".into());
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut held = BTreeSet::new();
         let mut moved = self.left_out_by_statement(seal, depth, changes).await?;
         for change in changes.iter().filter(|change| change.replayed) {
@@ -79,7 +89,10 @@ impl<A: RowApplication> Inner<A> {
                         return Err(corrupt());
                     };
                     after = *position;
-                    if !change.holds(*position) {
+                    let Some(included) = membership(change, *position) else {
+                        continue;
+                    };
+                    if !included {
                         moved.insert(txn.clone());
                         continue;
                     }
@@ -185,7 +198,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<HashMap<Hash, SuffixFrame>, Error> {
         let corrupt = || Error::Corrupt("left out position".into());
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let scope = self.scope_of_id(id).await?;
         let mut left_out = HashMap::new();
@@ -255,7 +268,7 @@ impl<A: RowApplication> Inner<A> {
         (heads, naming): (HashMap<Hash, SuffixFrame>, &HashSet<Hash>),
     ) -> Result<Suffix, Error> {
         let graph = self.graph_for(seal.statement.scope)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let abandoned = graph.abandoned_writes(seal).map_err(credential)?;
         let mut suffix = Suffix {
             order: Vec::new(),
@@ -281,6 +294,8 @@ impl<A: RowApplication> Inner<A> {
                         "an applied operation after the last finalized seal is not retained".into(),
                     ));
                 };
+                #[cfg(test)]
+                crate::HistoryCost::count(|c| c.reset_headers += 1);
                 let header: p2panda_core::Header<Extensions> = decode(header)?;
                 let hash = checkpoint::hash_of(hash)?;
                 let standing = match excluded.contains_key(position) {
@@ -431,6 +446,7 @@ impl Suffix {
     }
 }
 
+#[derive(Clone)]
 struct SuffixFrame {
     standing: Standing,
     dependencies: Vec<Hash>,

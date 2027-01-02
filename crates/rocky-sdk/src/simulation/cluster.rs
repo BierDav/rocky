@@ -70,6 +70,24 @@ impl Member {
         copy.identity = self.identity.clone();
         Ok(copy)
     }
+    pub(super) fn secrets(&self) -> Vec<(String, Vec<u8>)> {
+        self.keys.secrets().into_iter().collect()
+    }
+    pub(super) fn keep_secrets(&self, secrets: &[(String, Vec<u8>)]) -> Result<(), Failure> {
+        use rocky_credentials::KeyProvider;
+        for (name, secret) in secrets {
+            self.keys.store(name, secret)?;
+        }
+        Ok(())
+    }
+    pub(super) fn forget_proven_history(&self) -> Result<usize, Failure> {
+        assert!(self.running.is_none());
+        let file = self.directory.join(crate::enrollment::REPLICA_FILE);
+        Ok(rusqlite::Connection::open(file)?.execute(
+            "DELETE FROM secure_authority_state WHERE key LIKE 'proven-history/%'",
+            [],
+        )?)
+    }
     pub(super) async fn start(&mut self, hub: &Arc<Hub>, install: Install) -> Result<(), Failure> {
         self.start_with(Some(Network::Owned(hub.connector(&self.name))), install)
             .await

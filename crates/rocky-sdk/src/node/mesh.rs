@@ -234,6 +234,72 @@ impl Node {
             let _ = rocky_platform::time::timeout(AN_APPROVAL_WAITS_FOR_ISSUERS, resolving).await;
         }
     }
+    async fn resolve_saved_contact(
+        &self,
+        transport: &dyn Transport,
+        (id, contact): &(rocky_secure::PeerId, Contact),
+        by: ResolveBy,
+        mut guard: SyncGuard,
+    ) -> Option<live_links::HeldLink> {
+        let target = live_links::DialTarget::Saved(*id, contact);
+        if target.already_resolved(&*self.settings.lock().await) {
+            return None;
+        }
+        let mut attempt = self.observations.begin(
+            HEXLOWER.encode(id.as_bytes()),
+            crate::AttemptOperation::ResolveContact,
+            crate::AttemptStage::ResolveRoute,
+        );
+        if let Err(error) = self.revalidate_retry(&mut guard, target).await {
+            let failure = crate::status::failure(&error, &attempt.current_stage());
+            attempt.finish(Some(failure));
+            return None;
+        }
+        if by == ResolveBy::Link {
+            match self
+                .link_saved_contact(transport, *id, contact, &guard, &mut attempt)
+                .await
+            {
+                Ok(Some(link)) => {
+                    attempt.finish(None);
+                    return Some(link);
+                }
+                Ok(None) => attempt.stage(crate::AttemptStage::ResolveRoute),
+                Err(error) => {
+                    let failure = crate::status::failure(&error, &attempt.current_stage());
+                    attempt.finish(Some(failure));
+                    return None;
+                }
+            }
+        }
+        let saved = match self.revalidate_retry(&mut guard, target).await {
+            Ok(saved) => saved,
+            Err(error) => {
+                let failure = crate::status::failure(&error, &attempt.current_stage());
+                attempt.finish(Some(failure));
+                return None;
+            }
+        };
+        match saved.resolve_saved_route(transport, *id).await {
+            Ok(Some(node)) => {
+                let mut settings = self.settings.lock().await;
+                if guard.check(self, target, &settings).is_ok() {
+                    settings.bind_saved_contact(node);
+                    attempt.finish(None);
+                } else {
+                    attempt.finish_empty();
+                }
+            }
+            Ok(None) => {
+                attempt.finish_empty();
+            }
+            Err(error) => {
+                let failure = crate::status::failure(&error, &crate::AttemptStage::ResolveRoute);
+                attempt.finish(Some(failure));
+            }
+        }
+        None
+    }
     pub(super) async fn resolve_saved_contacts(
         &self,
         transport: &dyn Transport,
@@ -263,71 +329,22 @@ impl Node {
             crate::pause::Point::ResolvingSavedContacts,
         )
         .await;
-        for (id, contact) in &ready {
-            let target = live_links::DialTarget::Saved(*id, contact);
-            if target.already_resolved(&*self.settings.lock().await) {
-                continue;
-            }
-            let mut attempt = self.observations.begin(
-                HEXLOWER.encode(id.as_bytes()),
-                crate::AttemptOperation::ResolveContact,
-                crate::AttemptStage::ResolveRoute,
-            );
-            if by == ResolveBy::Link {
-                match self
-                    .link_saved_contact(transport, *id, contact, &guard, &mut attempt)
-                    .await
-                {
-                    Ok(Some(link)) => {
-                        linked.push(link);
-                        attempt.finish(None);
-                        continue;
-                    }
-                    Ok(None) => attempt.stage(crate::AttemptStage::ResolveRoute),
-                    Err(error) => {
-                        let failure = crate::status::failure(&error, &attempt.current_stage());
-                        attempt.finish(Some(failure));
-                        continue;
-                    }
-                }
-            }
-            let saved = match self.revalidate_retry(&mut guard, target).await {
-                Ok(saved) => saved,
-                Err(error) => {
-                    let failure = crate::status::failure(&error, &attempt.current_stage());
-                    attempt.finish(Some(failure));
-                    continue;
-                }
-            };
-            match saved.resolve_saved_route(transport, *id).await {
-                Ok(Some(node)) => {
-                    let mut settings = self.settings.lock().await;
-                    if guard.check(self, target, &settings).is_ok() {
-                        settings.bind_saved_contact(node);
-                        attempt.finish(None);
-                    } else {
-                        attempt.finish_empty();
-                    }
-                }
-                Ok(None) => {
-                    attempt.finish_empty();
-                }
-                Err(error) => {
-                    attempt.finish(Some(crate::status::failure(
-                        &error,
-                        &crate::AttemptStage::ResolveRoute,
-                    )));
-                }
-            }
+        let mut resolving = stream::FuturesUnordered::new();
+        for saved in &ready {
+            resolving.push(self.resolve_saved_contact(transport, saved, by, guard.clone()));
+            let one_ended =
+                rocky_platform::time::timeout(guard.head_start(), resolving.next()).await;
+            linked.extend(one_ended.ok().flatten().flatten());
         }
+        while let Some(link) = resolving.next().await {
+            linked.extend(link);
+        }
+        drop(resolving);
         for (id, contact) in ready.iter().filter(|(_, contact)| {
             contact.routes.is_empty() && self.settings.require_current().is_ok()
         }) {
-            let saved = self.settings.lock().await.clone();
-            if guard
-                .check(self, live_links::DialTarget::Saved(*id, contact), &saved)
-                .is_err()
-            {
+            let target = live_links::DialTarget::Saved(*id, contact);
+            if self.revalidate_retry(&mut guard, target).await.is_err() {
                 continue;
             }
             let mut bytes = [0; 16];
@@ -356,6 +373,7 @@ impl Node {
                 }
             }
         }
+        guard.authority.borrow_and_update();
         let current = self.settings.lock().await.clone();
         let mut retries = self
             .resolution_retries

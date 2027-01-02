@@ -84,17 +84,23 @@ impl<A: RowApplication> Inner<A> {
                     .map(|certificate| PeerId::of(certificate.capability.subject)),
             )
             .collect();
-        for record in rows(&self.conn, PEERS_WITH_FRONTIERS).await? {
-            let [SqlValue::Blob(peer)] = record.as_slice() else {
-                return Err(Error::Corrupt("peer key".into()));
-            };
-            candidates.insert(super::roles::peer_id(peer)?);
+        for stored in [PEERS_WITH_FRONTIERS, compaction::PEERS_WITH_REPORTS] {
+            for record in rows(&self.conn, stored).await? {
+                let [SqlValue::Blob(peer)] = record.as_slice() else {
+                    return Err(Error::Corrupt("peer key".into()));
+                };
+                candidates.insert(super::roles::peer_id(peer)?);
+            }
         }
         for peer in candidates
             .iter()
             .filter(|peer| revocations.revokes_reference(peer))
         {
-            for table in ["secure_peer_frontiers", "secure_ack"] {
+            for table in [
+                "secure_peer_frontiers",
+                "secure_ack",
+                "secure_follow_reports",
+            ] {
                 self.conn
                     .execute(
                         format!("DELETE FROM {table} WHERE peer=?"),
@@ -190,7 +196,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.allow_tip_graph(presented, chain).await?;
         inner.admit_chain(node, chain, now()?)?;
         inner.known_peers.admit(PeerId::of(node), tip);
+        inner.hear_followed_tip(PeerId::of(node), tip).await?;
         Ok(inner.workspace.tip)
+    }
+    pub async fn shares_its_tip_with(&self, peers: impl IntoIterator<Item = PublicKey>) -> bool {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let tip = Some(inner.workspace.tip);
+        peers.into_iter().any(|peer| inner.peer_tip(peer) == tip)
     }
     pub async fn configure_peers(&self, peers: impl IntoIterator<Item = PublicKey>) {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;

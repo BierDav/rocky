@@ -1,6 +1,9 @@
 use super::*;
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::time::Duration;
 use tokio::sync::oneshot::{self, error::TryRecvError};
+use web_time::Instant;
 
 pub(super) const GROUP_REQUESTS: usize = 64;
 pub(super) const GROUP_BYTES: usize = 4 * 1024 * 1024;
@@ -54,15 +57,26 @@ type Reply = Result<(Done, u64), Error>;
 pub(super) struct Request {
     work: Work,
     weight: usize,
+    call_len: usize,
     exposed: bool,
     reply: oneshot::Sender<Reply>,
 }
 pub(super) type Queue = std::sync::Mutex<VecDeque<Request>>;
 
+type OrderedFrames<'a> = BTreeMap<(Stamp, Hash), (Cow<'a, EncryptedFrame>, Option<incoming::Head>)>;
+
+#[derive(Default)]
+struct Arrivals<'a> {
+    ordered: OrderedFrames<'a>,
+    received: HashMap<Hash, &'a EncryptedFrame>,
+}
+
 #[derive(Default)]
 struct Outcome {
     results: Vec<Result<Staged, Error>>,
     more: bool,
+    rediscover: bool,
+    rolled_back: bool,
     revision: u64,
     pass: Option<Error>,
 }
@@ -82,6 +96,8 @@ pub(crate) enum GroupFault {
     ExitAfterCommit,
     FailBeforeCommit,
     FailAfterCommits(usize),
+    RefuseTail,
+    SliceAfter(usize),
 }
 
 impl<A: RowApplication> EncryptedReplica<A> {
@@ -118,11 +134,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut pending = Vec::with_capacity(work.len());
         {
             let mut queue = self.queue();
+            let mut call_len = work.len();
             for (work, weight) in work {
                 let (reply, done) = oneshot::channel();
                 queue.push_back(Request {
                     work,
                     weight,
+                    call_len: std::mem::take(&mut call_len),
                     exposed,
                     reply,
                 });
@@ -153,7 +171,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 rocky_platform::task::yield_now().await;
                 inner = self.inner.lock(class).await;
             }
-            let mut cohort: VecDeque<_> = self.drain().into();
+            let mut cohort: VecDeque<_> = self.drain(&inner).into();
             if cohort.is_empty() {
                 break;
             }
@@ -184,7 +202,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                             inner.applied_frames,
                         )
                     });
-                let (answers, written, settling) = inner.commit_group(group).await;
+                let (answers, written, settling) = inner.commit_group(group, &mut cohort).await;
                 #[cfg(any(test, feature = "qualification"))]
                 if let Some(before) = received_work {
                     let rows = inner.rows_written.load(Ordering::Relaxed) - before.1;
@@ -254,7 +272,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    fn drain(&self) -> Vec<Request> {
+    fn drain(&self, inner: &Inner<A>) -> Vec<Request> {
         let mut queue = self.queue();
         let mut group = Vec::new();
         let mut bytes = 0usize;
@@ -263,6 +281,19 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 queue.pop_front();
                 continue;
             }
+            let count = request.call_len;
+            let replayed = |request: &Request| match &request.work {
+                Work::Receive(frame) => {
+                    frame.scope().is_ok_and(|scope| inner.replayed_scope(scope))
+                }
+                _ => false,
+            };
+            if count > 1 && count <= queue.len() && queue.iter().take(count).all(replayed) {
+                if group.is_empty() {
+                    return queue.drain(..count).collect();
+                }
+                break;
+            }
             if !group.is_empty()
                 && (group.len() == GROUP_REQUESTS
                     || bytes.saturating_add(request.weight) > GROUP_BYTES)
@@ -270,7 +301,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 break;
             }
             bytes = bytes.saturating_add(request.weight);
-            if let Some(request) = queue.pop_front() {
+            if let Some(mut request) = queue.pop_front() {
+                request.call_len = 0;
                 group.push(request);
             }
         }
@@ -291,6 +323,9 @@ fn step<A: RowApplication>(
     inner: &Inner<A>,
     receive_limit: usize,
 ) -> Vec<Request> {
+    if cohort.front().is_some_and(|request| request.call_len > 1) {
+        return cohort.drain(..).collect();
+    }
     let receiving = cohort
         .front()
         .is_some_and(|r| matches!(r.work, Work::Receive(_)));
@@ -387,7 +422,9 @@ impl<A: RowApplication> Inner<A> {
     async fn commit_group(
         &mut self,
         group: Vec<Request>,
+        cohort: &mut VecDeque<Request>,
     ) -> (Option<Exposed>, BTreeSet<ResourceScope>, Settling) {
+        let batch = group.first().is_some_and(|request| request.call_len > 1);
         let mut works = Vec::with_capacity(group.len());
         let mut replies = Vec::with_capacity(group.len());
         let mut scopes = BTreeSet::new();
@@ -406,7 +443,7 @@ impl<A: RowApplication> Inner<A> {
         let receiving = works.iter().any(|work| matches!(work, Work::Receive(_)));
         let epoch = self.context_epoch.load(Ordering::Relaxed);
         let outcome = match now() {
-            Ok(time) => transaction!(@without_wal_checkpoint self, |inner| inner.run_group(&works, time).await)
+            Ok(time) => transaction!(@without_wal_checkpoint self, |inner| inner.run_group(&works, time, batch).await)
                 .map(|outcome| (outcome, time)),
             Err(error) => Err(error),
         };
@@ -419,10 +456,36 @@ impl<A: RowApplication> Inner<A> {
                 return (None, BTreeSet::new(), Vec::new());
             }
         };
+        let handled = outcome.results.len();
+        if handled < works.len() {
+            let remaining = works.len() - handled;
+            for (work, (reply, exposed)) in works
+                .into_iter()
+                .skip(handled)
+                .zip(replies.drain(handled..))
+                .rev()
+            {
+                let weight = match &work {
+                    Work::Receive(frame) => frame.weight(),
+                    _ => 0,
+                };
+                cohort.push_front(Request {
+                    work,
+                    weight,
+                    call_len: 0,
+                    exposed,
+                    reply,
+                });
+            }
+            if let Some(first) = cohort.front_mut() {
+                first.call_len = remaining;
+            }
+        }
         if kept && !receiving {
             self.keep_pending_pass();
         } else if kept
             && outcome.pass.is_none()
+            && !outcome.rediscover
             && epoch == self.context_epoch.load(Ordering::Relaxed)
         {
             self.keep_received_pass();
@@ -456,7 +519,8 @@ impl<A: RowApplication> Inner<A> {
             *current = revision;
             changed
         });
-        let more = outcome.more && outcome.pass.is_none();
+        let more =
+            (outcome.more || (receiving && self.last_copies.saved)) && outcome.pass.is_none();
         let mut exposed = Vec::new();
         let mut settling = Vec::new();
         for ((reply, flush), result) in replies.into_iter().zip(outcome.results) {
@@ -534,8 +598,15 @@ impl<A: RowApplication> Inner<A> {
             commit: self.locked_commit(),
         })
     }
-    async fn run_group(&mut self, works: &[Work], time: u64) -> Result<Outcome, Error> {
+    async fn run_group(
+        &mut self,
+        works: &[Work],
+        time: u64,
+        batch: bool,
+    ) -> Result<Outcome, Error> {
+        let started = Instant::now();
         let mut outcome = Outcome::default();
+        let mut arrivals = Vec::new();
         let mut unapplied = false;
         for work in works {
             let request_point = self.savepoint("request").await?;
@@ -599,29 +670,12 @@ impl<A: RowApplication> Inner<A> {
                         && matches!(staged, Staged::Stored(_) | Staged::Duplicate)
                         && let Work::Receive(frame) = work
                     {
-                        let received_application_point =
-                            self.savepoint("received_application").await?;
-                        #[cfg(test)]
-                        let before = self.applied_frames;
-                        let applied = self.apply_received(frame, time).await;
-                        #[cfg(test)]
-                        let applied = if self.applied_frames != before && !crate::apply_allowed() {
-                            Err(Error::InjectedFailure)
+                        if batch {
+                            arrivals.push(frame);
                         } else {
-                            applied
-                        };
-                        if let Err(error) = applied {
-                            self.rollback_to(&received_application_point).await?;
-                            self.invalidate_context();
-                            self.invalidate_held_refresh();
-                            if retryable(&error) {
-                                return Err(error);
-                            }
-                            outcome.pass = Some(error);
+                            self.apply_received_step(frame, time, None, &mut outcome)
+                                .await?;
                         }
-                        self.conn
-                            .execute("RELEASE received_application", ())
-                            .await?;
                     }
                     outcome.results.push(Ok(staged));
                 }
@@ -632,6 +686,14 @@ impl<A: RowApplication> Inner<A> {
             {
                 std::process::exit(77);
             }
+            if batch && self.slice_due(started, Duration::ZERO, outcome.results.len()) {
+                break;
+            }
+        }
+        if !arrivals.is_empty() {
+            let mut queue = self.replay_heads(&arrivals).await?;
+            self.apply_arrival_slice(&mut queue, time, started, &mut outcome)
+                .await?;
         }
         outcome.more = unapplied;
         #[cfg(any(test, feature = "qualification"))]
@@ -647,6 +709,205 @@ impl<A: RowApplication> Inner<A> {
         }
         outcome.revision = self.stored_revision().await?;
         Ok(outcome)
+    }
+    fn slice_due(&self, started: Instant, tail: Duration, _frames: usize) -> bool {
+        #[cfg(test)]
+        if let Some(GroupFault::SliceAfter(count)) = self.group_fault {
+            return _frames >= count;
+        }
+        started.elapsed() >= Duration::from_millis(100).max(tail)
+    }
+
+    async fn replay_heads<'a>(
+        &self,
+        arrivals: &[&'a EncryptedFrame],
+    ) -> Result<Arrivals<'a>, Error> {
+        let mut queue = Arrivals::default();
+        for &frame in arrivals {
+            let operation = frame.operation_ref()?;
+            queue.ordered.insert(
+                (replay::stamp(&operation.header), operation.hash),
+                (Cow::Borrowed(frame), None),
+            );
+            queue.received.insert(operation.hash, frame);
+        }
+        let mut records = rows(&self.conn, incoming::FIRST_WAITING_AUTHOR).await?;
+        while let Some(row) = records.pop() {
+            let head = incoming::head(row)?;
+            let scope = decode(&head.2)?;
+            if self.replayed_scope(scope)
+                && let Some(item) = self.first_not_set_apart(head.clone()).await?
+            {
+                self.queue_head(&mut queue, item).await?;
+            }
+            records = collect_rows(
+                self.conn
+                    .query(incoming::NEXT_WAITING_AUTHOR, [head.2, head.3])
+                    .await?,
+            )
+            .await?;
+        }
+        Ok(queue)
+    }
+
+    async fn queue_head(
+        &self,
+        queue: &mut Arrivals<'_>,
+        head: incoming::Head,
+    ) -> Result<(), Error> {
+        let id = checkpoint::hash_of(&head.1)?;
+        let frame = match queue.received.get(&id) {
+            Some(&frame) => Cow::Borrowed(frame),
+            None => Cow::Owned(
+                self.frame(id)
+                    .await?
+                    .ok_or_else(|| denied("missing pending operation"))?,
+            ),
+        };
+        let stamp = replay::stamp(&frame.operation_ref()?.header);
+        queue.ordered.insert((stamp, id), (frame, Some(head)));
+        Ok(())
+    }
+
+    pub(super) async fn merge_pending(&mut self, time: u64) -> Result<bool, Error> {
+        if self.workspace.typed.is_none() {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let heads = self.replay_heads(&[]).await?;
+        if heads.ordered.is_empty() {
+            return Ok(false);
+        }
+        let mut queue = Some(heads);
+        let before = self.applied_frames;
+        let outcome = transaction!(@without_wal_checkpoint self, |inner| {
+            inner.cause(crate::observe::Cause::Sync);
+            let mut outcome = Outcome::default();
+            let mut heads = match queue.take() {
+                Some(queue) => queue,
+                None => inner.replay_heads(&[]).await?,
+            };
+            inner.apply_arrival_slice(&mut heads, time, started, &mut outcome).await?;
+            Ok(outcome)
+        })?;
+        self.publish_revision().await?;
+        if let Some(error) = outcome.pass {
+            return Err(error);
+        }
+        Ok(outcome.rediscover && !outcome.rolled_back && self.applied_frames > before)
+    }
+
+    async fn apply_arrival_slice(
+        &mut self,
+        arrivals: &mut Arrivals<'_>,
+        time: u64,
+        started: Instant,
+        outcome: &mut Outcome,
+    ) -> Result<(), Error> {
+        let point = self.savepoint("arrivals").await?;
+        let deferring = self.is_deferring_foreign_keys().await?;
+        if !deferring {
+            self.conn
+                .execute("PRAGMA defer_foreign_keys=ON", ())
+                .await?;
+        }
+        let result = self.apply_arrivals(arrivals, time, started, outcome).await;
+        if result.is_err() {
+            self.rollback_to(&point).await?;
+            self.invalidate_context();
+            self.invalidate_held_refresh();
+        }
+        if !deferring {
+            self.conn
+                .execute("PRAGMA defer_foreign_keys=OFF", ())
+                .await?;
+        }
+        self.conn.execute("RELEASE arrivals", ()).await?;
+        if let Err(error) = result {
+            if retryable(&error) {
+                return Err(error);
+            }
+            if quarantine::local_failure(&error) {
+                outcome.pass = Some(error);
+            } else {
+                outcome.rediscover = true;
+                outcome.rolled_back = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_arrivals(
+        &mut self,
+        arrivals: &mut Arrivals<'_>,
+        time: u64,
+        started: Instant,
+        outcome: &mut Outcome,
+    ) -> Result<(), Error> {
+        let mut tail = replay::ArrivalTail::default();
+        let mut count = 0;
+        while let Some(((_, id), (frame, head))) = arrivals.ordered.pop_first() {
+            if outcome.pass.is_some() {
+                break;
+            }
+            if count > 0 && self.slice_due(started, tail.cost, count) {
+                outcome.rediscover = true;
+                break;
+            }
+            count += 1;
+            self.advance_arrivals(&mut tail, Some(&frame), time).await?;
+            self.apply_received_step(&frame, time, Some(&mut tail), outcome)
+                .await?;
+            if let Some(head) = head
+                && (self.stored_status(id).await?.as_deref() != Some("pending")
+                    || self.left_out_by_the_followed_path(&frame.operation_ref()?.header)?)
+                && let Some(next) = self.pending_after(&head, head.0).await?
+                && let Some(next) = self.first_not_set_apart(next).await?
+            {
+                self.queue_head(arrivals, next).await?;
+            }
+        }
+        self.advance_arrivals(&mut tail, None, time).await?;
+        if tail.projected {
+            self.withhold_and_mark_rederive().await?;
+        }
+        Ok(())
+    }
+    async fn apply_received_step(
+        &mut self,
+        frame: &EncryptedFrame,
+        time: u64,
+        tail: Option<&mut replay::ArrivalTail>,
+        outcome: &mut Outcome,
+    ) -> Result<(), Error> {
+        let received_application_point = self.savepoint("received_application").await?;
+        #[cfg(test)]
+        let before = self.applied_frames;
+        let mut added = replay::ArrivalTail::default();
+        let applied = self
+            .apply_received(frame, time, tail.as_ref().map(|_| &mut added))
+            .await;
+        #[cfg(test)]
+        let applied = if self.applied_frames != before && !crate::apply_allowed() {
+            Err(Error::InjectedFailure)
+        } else {
+            applied
+        };
+        if let Err(error) = applied {
+            self.rollback_to(&received_application_point).await?;
+            self.invalidate_context();
+            self.invalidate_held_refresh();
+            if retryable(&error) {
+                return Err(error);
+            }
+            outcome.pass = Some(error);
+        } else if let Some(tail) = tail {
+            tail.extend(added);
+        }
+        self.conn
+            .execute("RELEASE received_application", ())
+            .await?;
+        Ok(())
     }
     async fn receive_step(&mut self, frame: &EncryptedFrame, time: u64) -> Result<Staged, Error> {
         let bytes =

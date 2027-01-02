@@ -139,9 +139,20 @@ impl std::fmt::Display for CheckpointNoLongerRepairs {
 }
 impl std::error::Error for CheckpointNoLongerRepairs {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastCopyKept;
+impl std::fmt::Display for LastCopyKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this device keeps the only known copy of some writes")
+    }
+}
+impl std::error::Error for LastCopyKept {}
+
 pub fn refuses_candidate(error: &Error) -> bool {
     matches!(error, Error::Application(cause)
-        if cause.is::<CheckpointHeldBack>() || cause.is::<CheckpointNoLongerRepairs>())
+        if cause.is::<CheckpointHeldBack>()
+            || cause.is::<CheckpointNoLongerRepairs>()
+            || cause.is::<LastCopyKept>())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,6 +420,7 @@ impl NativeSession {
         (side, expected): (Side, Option<rocky_credentials::PeerId>),
         byte_budget: usize,
         version: u32,
+        phase: &mut link::AdmissionPhase,
     ) -> Result<(Self, i64), Error> {
         if replica.private_schema().await? {
             return Err(denied("schema publication is private"));
@@ -442,6 +454,7 @@ impl NativeSession {
         if peer.version != version {
             return Err(denied(AUTHENTICATION_FAILED));
         }
+        *phase = link::AdmissionPhase::Full;
         if peer.node == own
             || expected.is_some_and(|expected| expected != rocky_credentials::PeerId::of(peer.node))
         {
@@ -663,7 +676,7 @@ impl NativeSession {
                 Message::Publication(PublicationMessage::Receipt(receipt)) => Some(receipt),
                 _ => None,
             };
-            io.record_sent(family, part, length, receipt);
+            io.record_sent(&message, family, part, length, receipt);
         }
         self.sent = self
             .sent
@@ -838,6 +851,12 @@ impl NativeSession {
     ) -> Result<(), Error> {
         let message = self.answered_request().await?;
         self.respond(replica, message, None, None).await
+    }
+    async fn announce(&mut self) -> Result<(), Error> {
+        match &mut self.stream {
+            SessionIo::Channel(channel) => channel.announce().await,
+            SessionIo::Native(_) => Ok(()),
+        }
     }
     fn working(&self) -> impl Future<Output = Result<(), Error>> + use<> {
         let progress = match &self.stream {

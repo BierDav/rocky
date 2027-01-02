@@ -3,7 +3,13 @@ mod candidate;
 pub(super) use candidate::PreparedCandidate;
 pub use candidate::TipCandidate;
 mod opening;
+#[cfg(test)]
+pub(crate) use opening::STORED_IDS;
 pub(super) use opening::{OpeningTips, verify_history};
+mod proven;
+pub(crate) use proven::HistoryProver;
+#[cfg(test)]
+pub(crate) use proven::{CHECKED_AGAIN_PER_OPENING, RULES, STATEMENTS_PER_BLOCK, blocks_signed_by};
 pub(super) mod refresh;
 #[cfg(test)]
 mod seal_paths_tests;
@@ -49,17 +55,28 @@ pub(crate) fn ids_digest(ids: &[Commitment]) -> Result<Commitment, Error> {
     Ok(rocky_core::commitment("rocky.tip-graph.v1", &encode(&ids)?))
 }
 
-pub(crate) struct StatementPage(Vec<Vec<SqlValue>>);
+fn is_genuine(id: Commitment, statement: &TipStatement) -> bool {
+    statement.record().id().is_ok_and(|own| own == id)
+}
+
+fn genuine(id: Commitment, bytes: &[u8]) -> Option<TipStatement> {
+    decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)
+        .ok()
+        .filter(|statement| is_genuine(id, statement))
+}
+
+pub(crate) struct StatementPage(Vec<(Commitment, SqlValue)>);
 
 impl StatementPage {
-    pub(crate) fn decode(self) -> Result<Vec<TipStatement>, Error> {
-        self.0
+    fn from_rows(records: Vec<Vec<SqlValue>>) -> Result<Self, Error> {
+        records
             .into_iter()
-            .map(|record| match record.as_slice() {
-                [SqlValue::Blob(bytes)] => decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES),
-                _ => Err(Error::Corrupt("tip statement".into())),
+            .map(|record| match <[SqlValue; 2]>::try_from(record) {
+                Ok([SqlValue::Blob(id), stored]) => Ok((super::checkpoint::row_of(&id)?, stored)),
+                _ => Err(Error::Corrupt("tip statement id".into())),
             })
-            .collect()
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 }
 
@@ -299,6 +316,7 @@ pub struct LineNode {
 
 #[derive(Default)]
 pub(super) struct GraphCache {
+    pub(super) branches: HashMap<Scope, (BranchContext, Commitment)>,
     tokens: HashMap<Scope, Commitment>,
     writable: Option<WritableContext>,
     manifests: HashMap<TipId, Commitment>,
@@ -310,12 +328,27 @@ pub(super) struct GraphCache {
         HashMap<super::compaction::ListingContext, Arc<super::compaction::ListedOnPath>>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct BranchContext {
+    pub(super) tip: TipId,
+    pub(super) graph: [usize; 3],
+    pub(super) revoked: BTreeSet<Commitment>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct FollowedPath {
     pub(super) seals: Arc<[SignedSeal]>,
     pub(super) ids: Arc<[Commitment]>,
     pub(super) indices: Arc<HashMap<Commitment, usize>>,
-    pub(super) continuations: Arc<HashMap<TipId, (usize, usize)>>,
+    pub(super) places: Arc<HashMap<TipId, PathPlace>>,
+    pub(super) opened: Arc<[(usize, TipId)]>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PathPlace {
+    pub(super) index: usize,
+    pub(super) continued_from: usize,
+    pub(super) winning_from: usize,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -333,6 +366,8 @@ struct WritableContext {
     tip: TipId,
     followed: Option<(Scope, String)>,
 }
+
+pub(crate) const PEER_ON_ANOTHER_TIP: &str = "peer follows another tip";
 
 impl<A: RowApplication> Inner<A> {
     pub(super) fn keep_listed_tips(
@@ -394,7 +429,7 @@ impl<A: RowApplication> Inner<A> {
         }
         let parameters = vec!["?"; ids.len()].join(",");
         let query = format!(
-            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters}) ORDER BY digest"
+            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest IN ({parameters}) ORDER BY digest"
         );
         let keys = ids.iter().map(|id| SqlValue::Blob(id.to_vec())).collect();
         let records = collect_rows(self.conn.query(query, bindings(keys)).await?).await?;
@@ -403,11 +438,45 @@ impl<A: RowApplication> Inner<A> {
         }
         #[cfg(test)]
         for record in &records {
-            if let [SqlValue::Blob(bytes)] = record.as_slice() {
+            if let [_, SqlValue::Blob(bytes)] = record.as_slice() {
                 LISTED_BYTES.update(|total| total + bytes.len());
             }
         }
-        Ok(StatementPage(records))
+        StatementPage::from_rows(records)
+    }
+    fn genuine_copies(
+        &self,
+        damaged: &[Commitment],
+    ) -> Result<BTreeMap<Commitment, TipStatement>, Error> {
+        let mut copies = BTreeMap::new();
+        for record in self.graphs.values().flat_map(|graph| TipRecord::all(graph)) {
+            let id = record.id()?;
+            if damaged.contains(&id)
+                && let Some(copy) = genuine(id, &encode(&record.statement())?)
+            {
+                copies.insert(id, copy);
+            }
+        }
+        Ok(copies)
+    }
+    async fn write_genuine_statements(&self, genuine: Vec<&TipStatement>) -> Result<(), Error> {
+        for statement in genuine {
+            let id = statement.id()?;
+            let replaced = self
+                .conn
+                .execute(
+                    "UPDATE secure_tip_statements SET statement=? WHERE digest=? AND staged=0",
+                    [encode(statement)?, id.to_vec()],
+                )
+                .await?;
+            if replaced != 0 {
+                tracing::warn!(
+                    id = %super::blockers::hex(&id),
+                    "a damaged stored statement is replaced by its genuine copy"
+                );
+            }
+        }
+        Ok(())
     }
     pub(super) fn resolved_frontier(&self, seal: &SignedSeal) -> Result<SealFrontier, Error> {
         self.graph_for(seal.statement.scope)?
@@ -455,7 +524,7 @@ impl<A: RowApplication> Inner<A> {
     }
     pub(crate) fn same_tip_peer(&self, peer: PublicKey) -> Result<(), Error> {
         if self.peer_tip(peer) != Some(self.workspace.tip) {
-            return Err(denied("peer follows another tip"));
+            return Err(denied(PEER_ON_ANOTHER_TIP));
         }
         Ok(())
     }
@@ -603,7 +672,7 @@ impl<A: RowApplication> Inner<A> {
         context: &mut Option<&mut refresh::RefreshGraphContext<'_>>,
     ) -> Result<bool, Error> {
         match context.as_mut() {
-            Some(context) => context.visible::<A>(scope, source, author, sequence),
+            Some(context) => context.visible(Some(self), scope, source, author, sequence),
             None => self.visible_frame(graph, source, author, sequence, self.workspace.tip),
         }
     }
@@ -617,10 +686,10 @@ impl<A: RowApplication> Inner<A> {
         context: &mut Option<&mut refresh::RefreshGraphContext<'_>>,
     ) -> Result<bool, Error> {
         match context.as_mut() {
-            Some(context) => context.settled::<A>(scope, source, author, sequence),
-            None => {
-                Ok(Self::frame_path(graph, source, self.workspace.tip)?.settles(author, sequence))
-            }
+            Some(context) => context.settled(Some(self), scope, source, author, sequence),
+            None => Ok(self
+                .path_to(graph, source, self.workspace.tip)?
+                .settles(author, sequence)),
         }
     }
     fn abandoned_bounds(
@@ -672,7 +741,31 @@ impl<A: RowApplication> Inner<A> {
         sequence: u64,
         target: TipId,
     ) -> Result<bool, Error> {
-        Self::frame_path(graph, source, target)?.admits(author, sequence)
+        self.path_to(graph, source, target)?
+            .admits(author, sequence)
+    }
+    pub(super) fn path_to(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<FramePath, Error> {
+        let followed = source != target
+            && target == self.workspace.tip
+            && self
+                .graphs
+                .get(&graph.scope)
+                .is_some_and(|own| std::ptr::eq(own.as_ref(), graph));
+        if followed
+            && let Some(path) = self
+                .followed_path(graph.scope)?
+                .frame_path::<A>(graph, source, target)?
+        {
+            #[cfg(test)]
+            path.compare_with_walk::<A>(graph, source, target)?;
+            return Ok(path);
+        }
+        Self::frame_path(graph, source, target)
     }
     pub(super) fn frame_path(
         graph: &TipGraph,
@@ -716,15 +809,15 @@ impl<A: RowApplication> Inner<A> {
         let domain = seal.statement.scope;
         let graph = self.graph_for(domain)?;
         let path = self.followed_path(domain)?;
-        if let Some(&(from, source_start)) = path.continuations.get(&source)
-            && let Some(&(to, target_start)) = path.continuations.get(&seal.statement.tip)
-            && source_start == target_start
-            && path.ids.get(to) == Some(&seal.id().map_err(credential)?)
+        if let Some(from) = path.places.get(&source)
+            && let Some(to) = path.places.get(&seal.statement.tip)
+            && from.continued_from == to.continued_from
+            && path.ids.get(to.index) == Some(&seal.id().map_err(credential)?)
             && graph.schema(source).is_ok()
         {
             #[cfg(test)]
             VISITED_TIPS.with(|tips| tips.set(tips.get() + 1));
-            if from > to {
+            if from.index > to.index {
                 return Ok(false);
             }
             return TargetFramePath {
@@ -735,6 +828,9 @@ impl<A: RowApplication> Inner<A> {
             .admits(author, sequence);
         }
         Self::covers_exact(graph, source, author, sequence, seal)
+    }
+    pub(super) fn sealed_paths(&self, seal: &SignedSeal) -> Result<SealPaths, Error> {
+        SealPaths::sealed_on(self.followed_path(seal.statement.scope)?, seal)
     }
     pub(super) fn covers_exact(
         graph: &TipGraph,
@@ -804,26 +900,6 @@ impl<A: RowApplication> Inner<A> {
             });
         }
         Ok(covered)
-    }
-    pub(super) fn ledger_view(
-        graph: &TipGraph,
-        tip: TipId,
-        followed: bool,
-    ) -> Result<LedgerView, Error> {
-        let bounds = Self::bound_of(graph, Self::closing_seal(graph, tip)?)?;
-        let mut tips = Vec::new();
-        let walk = Self::walk_back(graph, tip, bounds, false, |cursor, bounds| {
-            tips.push((cursor, bounds.len()));
-            false
-        })?;
-        Ok(LedgerView {
-            tips,
-            walk,
-            seals: match followed {
-                true => super::compaction::tip_path_seals(graph, tip)?,
-                false => Vec::new(),
-            },
-        })
     }
     fn walk_back(
         graph: &TipGraph,
@@ -1028,7 +1104,9 @@ impl<A: RowApplication> Inner<A> {
         Ok(ScopeFrontier { scope, logs })
     }
     pub(super) async fn load_tip_graphs(&mut self) -> Result<(), Error> {
-        self.load_opening_tips(&mut OpeningTips::default()).await
+        let mut opening = OpeningTips::default();
+        self.load_opening_tips(&mut opening).await?;
+        opening.write_restored(self).await
     }
     pub(super) async fn load_opening_tips(
         &mut self,
@@ -1060,7 +1138,7 @@ impl<A: RowApplication> Inner<A> {
             self.known(schema)?;
             roots.insert(scope, schema);
         }
-        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES)?;
+        opening.read(&self.conn, MAX_TIP_STATEMENT_BYTES, self.history_prover()?)?;
         opening.check_store(&roots)?;
         let mut graphs = BTreeMap::new();
         for (scope, root) in roots {
@@ -1831,11 +1909,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let old_followed = inner.workspace.followed.clone();
         let result = transaction!(inner, |inner| {
             inner.invalidate_context();
-            inner.track_seeded_ledgers(
-                &old_graphs,
-                old_tip,
-                old_followed.as_ref().map(|(scope, _)| *scope),
-            );
+            inner.track_seeded_ledgers(&old_graphs, old_tip);
             inner.graphs = graphs.clone();
             inner.workspace.tip = old_tip;
             inner.node_author = old_author.clone();
@@ -1863,8 +1937,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     )
                     .await?;
             }
-            if let Some(stage) = stage {
-                inner.record_schema_stage(stage).await?;
+            match stage {
+                Some(stage) => inner.record_schema_stage(stage).await?,
+                None => {
+                    let verified = new.iter().map(|(_, statement)| *statement).collect();
+                    inner.record_verified_history(verified).await?;
+                }
             }
             if let Some((scope, name)) = old_followed.clone() {
                 inner.follow_resolved(scope, &name).await?;
@@ -1934,11 +2012,61 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner = flush_guard(inner, &self.inner).await?;
         let cursor = after.map(|id| id.to_vec()).unwrap_or_default();
         let records = collect_rows(inner.conn.query(
-            "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",
+            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest>? ORDER BY digest LIMIT ?",
             bindings(vec![SqlValue::Blob(cursor), SqlValue::Integer(limit as i64)]),
         ).await?).await?;
         drop(inner);
-        StatementPage(records).decode()
+        self.genuine_statements(StatementPage::from_rows(records)?)
+            .await
+    }
+    pub(crate) async fn genuine_statements(
+        &self,
+        page: StatementPage,
+    ) -> Result<Vec<TipStatement>, Error> {
+        let read: Vec<_> = page
+            .0
+            .into_iter()
+            .map(|(id, stored)| match stored {
+                SqlValue::Blob(bytes) => (id, genuine(id, &bytes)),
+                _ => (id, None),
+            })
+            .collect();
+        let damaged: Vec<_> = read
+            .iter()
+            .filter(|(_, statement)| statement.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let copies = match damaged.is_empty() {
+            true => BTreeMap::new(),
+            false => self.restore_statements(&damaged).await?,
+        };
+        read.into_iter()
+            .map(|(id, statement)| {
+                statement
+                    .or_else(|| copies.get(&id).cloned())
+                    .ok_or_else(|| Error::Corrupt("tip statement".into()))
+            })
+            .collect()
+    }
+    async fn restore_statements(
+        &self,
+        damaged: &[Commitment],
+    ) -> Result<BTreeMap<Commitment, TipStatement>, Error> {
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        let mut inner = flushed(inner, &self.inner).await?;
+        let copies = inner.genuine_copies(damaged)?;
+        if copies.is_empty() {
+            return Ok(copies);
+        }
+        let written = transaction!(inner, |inner| {
+            inner
+                .write_genuine_statements(copies.values().collect())
+                .await
+        });
+        if let Err(error) = written {
+            tracing::warn!(%error, "a damaged stored statement stays damaged");
+        }
+        Ok(copies)
     }
     pub(crate) async fn listed_tip_ids(
         &self,
@@ -1984,7 +2112,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .await
             .listed_tip_page(ids)
             .await?;
-        page.decode()
+        self.genuine_statements(page).await
     }
     pub(crate) async fn allowed_followed_tip(
         &self,
@@ -2018,28 +2146,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
             return Err(denied("schema publication is private"));
         }
         inner = flush_guard(inner, &self.inner).await?;
-        let mut statements = Vec::new();
+        let mut records = Vec::new();
         for id in ids {
-            let records = collect_rows(
-                inner
-                    .conn
-                    .query(
-                        "SELECT statement FROM secure_tip_statements WHERE staged=0 AND digest=?",
-                        bindings(vec![SqlValue::Blob(id.to_vec())]),
-                    )
-                    .await?,
-            )
-            .await?;
-            for record in records {
-                match record.as_slice() {
-                    [SqlValue::Blob(bytes)] => {
-                        statements.push(decode_bounded(bytes, MAX_TIP_STATEMENT_BYTES)?)
-                    }
-                    _ => return Err(Error::Corrupt("tip statement".into())),
-                }
-            }
+            records.extend(
+                collect_rows(
+                    inner
+                        .conn
+                        .query(
+                            "SELECT digest,statement FROM secure_tip_statements WHERE staged=0 AND digest=?",
+                            bindings(vec![SqlValue::Blob(id.to_vec())]),
+                        )
+                        .await?,
+                )
+                .await?,
+            );
         }
-        Ok(statements)
+        drop(inner);
+        self.genuine_statements(StatementPage::from_rows(records)?)
+            .await
     }
     pub async fn missing_bookmark_start(
         &self,
@@ -2198,6 +2322,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 "a node author log cannot cross a fork; enroll another node",
             ));
         }
+        if inner.misses_own_entries(node.key.public_key()).await? {
+            return Err(denied(
+                "entries of this log may be held only by an absent peer; enroll another node",
+            ));
+        }
         let roots = inner
             .graph_for(*scope)?
             .author_line_roots(inner.workspace.tip)
@@ -2275,7 +2404,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.line_nodes.insert(bound_root, selected.clone());
         inner.node_author = Some(selected);
         inner.line_node_failure = None;
-        flush_guard(inner, &self.inner).await.map(|_| ())
+        flush_guard(inner, &self.inner).await?;
+        for scope in self.restoring().await? {
+            self.restored(scope).await?;
+        }
+        Ok(())
     }
     pub async fn own_chain(
         &self,
@@ -2461,6 +2594,7 @@ pub(super) struct SealPaths {
     settled: HashMap<TipId, Option<Vec<SealFrontier>>>,
     cursor: TipId,
     seal: Option<SignedSeal>,
+    places: Arc<HashMap<TipId, PathPlace>>,
     positions: HashMap<TipId, usize>,
     bounds: Vec<SealFrontier>,
     end: Option<PathEnd>,
@@ -2475,6 +2609,7 @@ impl SealPaths {
             settled: HashMap::new(),
             cursor: target,
             seal: None,
+            places: Arc::default(),
             positions: HashMap::new(),
             bounds: Vec::new(),
             end: None,
@@ -2495,6 +2630,23 @@ impl SealPaths {
         })?;
         paths.bounds = walk.bounds;
         paths.end = Some(walk.end);
+        Ok(paths)
+    }
+
+    pub(super) fn followed(path: FollowedPath, tip: TipId) -> Self {
+        Self {
+            places: path.places,
+            ..Self::new(tip)
+        }
+    }
+
+    pub(super) fn sealed_on(followed: FollowedPath, seal: &SignedSeal) -> Result<Self, Error> {
+        let mut paths = Self::sealed(seal);
+        if let Some(place) = followed.places.get(&seal.statement.tip)
+            && followed.ids.get(place.index) == Some(&seal.id().map_err(credential)?)
+        {
+            paths.places = followed.places;
+        }
         Ok(paths)
     }
 
@@ -2531,6 +2683,15 @@ impl SealPaths {
             self.positions.insert(self.cursor, self.bounds.len());
         }
         let anchor = graph.late_anchor(source).map_err(credential)?;
+        if let Some(end) = self.placed_end(graph, source) {
+            #[cfg(test)]
+            self.check_placed_end::<A>(graph, source, end)?;
+            return Ok(TargetFramePath {
+                bounds: self.closing_bounds(),
+                end,
+                settled: None,
+            });
+        }
         loop {
             let len = self
                 .positions
@@ -2569,6 +2730,48 @@ impl SealPaths {
         }
     }
 
+    fn closing_bounds(&self) -> &[SealFrontier] {
+        self.bounds
+            .get(..usize::from(self.closed))
+            .unwrap_or_default()
+    }
+
+    fn placed_end(&self, graph: &TipGraph, source: TipId) -> Option<PathEnd> {
+        let source_place = self.places.get(&source)?;
+        let target = self.places.get(&self.target)?;
+        if (target.winning_from..=target.index).contains(&source_place.index) {
+            return Some(PathEnd::Visible);
+        }
+        (source_place.index > target.index && graph.schema(source).is_ok())
+            .then_some(PathEnd::Hidden)
+    }
+
+    #[cfg(test)]
+    fn check_placed_end<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        end: PathEnd,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), VISITED_TIPS.get());
+        let walked = match &self.seal {
+            Some(seal) => {
+                Inner::<A>::walk_frame_path(graph, source, self.target, Some(seal), self.canonical)?
+            }
+            None => Inner::<A>::frame_path(graph, source, self.target)?,
+        };
+        HistoryCost::count(|counted| *counted = cost);
+        VISITED_TIPS.set(visited);
+        let same_bounds =
+            end == PathEnd::Hidden || self.closing_bounds() == walked.walk.bounds.as_slice();
+        if walked.walk.end != end || walked.settled.is_some() || !same_bounds {
+            return Err(Error::Corrupt(
+                "a remembered place differs from the walked path".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn settle<A: RowApplication>(&mut self, graph: &TipGraph, source: TipId) -> Result<(), Error> {
         if self.end != Some(PathEnd::Hidden) || self.settled.contains_key(&source) {
             return Ok(());
@@ -2590,6 +2793,7 @@ impl SealPaths {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct FramePath {
     walk: Walk,
     settled: Option<Vec<SealFrontier>>,
@@ -2598,12 +2802,6 @@ pub(super) struct TargetFramePath<'a> {
     bounds: &'a [SealFrontier],
     end: PathEnd,
     settled: Option<&'a [SealFrontier]>,
-}
-#[derive(PartialEq)]
-pub(super) struct LedgerView {
-    tips: Vec<(TipId, usize)>,
-    walk: Walk,
-    seals: Vec<rocky_credentials::SignedSeal>,
 }
 fn frontier_bytes(bounds: &[SealFrontier]) -> usize {
     std::mem::size_of_val(bounds)
@@ -2620,7 +2818,78 @@ fn reach_of(bounds: &[SealFrontier], author: WriterId) -> Option<u64> {
         Some(reach.min(frontier[at].sequence))
     })
 }
+impl FollowedPath {
+    fn frame_path<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<Option<FramePath>, Error> {
+        let Some(end) = self.places.get(&target) else {
+            return Ok(None);
+        };
+        if self.places.len() != end.index + 1 {
+            return Ok(None);
+        }
+        let closing = Inner::<A>::closing_seal(graph, target)?;
+        let bounds_back_to = |index: usize| {
+            let mut bounds = Inner::<A>::bound_of(graph, closing)?;
+            for (_, tip) in self.opened.iter().rev().take_while(|(at, _)| *at > index) {
+                Inner::<A>::frame_parent(graph, *tip, &mut bounds, false)?;
+            }
+            Ok::<_, Error>(bounds)
+        };
+        let place = |tip: TipId| self.places.get(&tip).map(|place| place.index);
+        let anchor = graph.late_anchor(source).map_err(credential)?;
+        if let Some(reached) = place(source).max(place(anchor)) {
+            return Ok(Some(FramePath {
+                walk: Walk {
+                    bounds: bounds_back_to(reached)?,
+                    end: PathEnd::Visible,
+                },
+                settled: None,
+            }));
+        }
+        let anchor = graph
+            .late_anchor_before_removals(source)
+            .map_err(credential)?;
+        let settled = match place(anchor).filter(|_| anchor != source) {
+            Some(reached) => Some(Inner::<A>::covered_by_a_seal(
+                graph,
+                (anchor, target),
+                &bounds_back_to(reached)?,
+                closing.is_some(),
+            )?),
+            None => None,
+        };
+        Ok(Some(FramePath {
+            walk: Walk {
+                bounds: bounds_back_to(0)?,
+                end: PathEnd::Hidden,
+            },
+            settled,
+        }))
+    }
+}
 impl FramePath {
+    #[cfg(test)]
+    fn compare_with_walk<A: RowApplication>(
+        &self,
+        graph: &TipGraph,
+        source: TipId,
+        target: TipId,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), VISITED_TIPS.get());
+        let walked = Inner::<A>::frame_path(graph, source, target)?;
+        HistoryCost::count(|counted| *counted = cost);
+        VISITED_TIPS.set(visited);
+        match *self == walked {
+            true => Ok(()),
+            false => Err(Error::Corrupt(
+                "a remembered path differs from the walked one".into(),
+            )),
+        }
+    }
     fn view(&self) -> TargetFramePath<'_> {
         TargetFramePath {
             bounds: &self.walk.bounds,

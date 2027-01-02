@@ -17,6 +17,7 @@ const READERS: [usize; 4] = [SEALER, ACTIVE, PLAIN, IMPORTER];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LateDevice {
     FinalizesLate,
+    LearnsAYearLater,
     ImportsTheBase,
 }
 

@@ -505,7 +505,7 @@ impl Node {
             None
         };
         let transfer = match result {
-            Ok(super::Exchanged { work, transfer }) => {
+            Ok(super::Exchanged { work, transfer, .. }) => {
                 report.retry_pending = *work != super::PeerWork::Done;
                 Some(transfer)
             }
@@ -577,6 +577,10 @@ impl Node {
                 outcome = tracing::field::Empty
             );
             let guard = self.sync_guard().await;
+            let guard = match kind.dial_limit() {
+                Some(limit) => guard.dialing_within(limit),
+                None => guard,
+            };
             let result = tracing::Instrument::instrument(
                 SYNC_PASS.scope(guard, async {
                     let before = self.replica.followed_tip().await;

@@ -237,7 +237,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             encode(&domain)?,
             encode(&readers)?,
         ];
-        let planned = transaction!(inner, |inner| {
+        let (planned, grew) = transaction!(inner, |inner| {
             let stored = rows(
                 &inner.conn,
                 "SELECT descriptor,domain,readers FROM secure_typed WHERE id=1",
@@ -248,9 +248,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 Some(row) if *row == expected => {
                     if inner.projection_grew(&typed).await? {
                         inner.record_growth().await?;
-                        return Ok(true);
+                        return Ok((true, true));
                     }
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 Some(_) => {
                     inner
@@ -261,7 +261,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                             super::migrate::PlanCause::Install,
                         )
                         .await?;
-                    return Ok(true);
+                    return Ok((true, false));
                 }
                 None => {}
             }
@@ -275,11 +275,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     bindings(expected),
                 )
                 .await?;
-            Ok(false)
+            Ok((false, false))
         })?;
         if planned {
             drop(inner);
-            return self.run_plan().await;
+            self.run_plan().await?;
+            if grew {
+                self.settle().await?;
+            }
+            return Ok(());
         }
         inner.workspace.typed = Some(Arc::new(typed));
         inner.start_events();
@@ -464,6 +468,11 @@ impl<A: RowApplication> Inner<A> {
             self.conn.execute(sql, ()).await?;
         }
         Ok(())
+    }
+    pub(super) fn waits_for_projection(&self, scope: ResourceScope) -> bool {
+        self.workspace.typed.as_ref().is_some_and(|typed| {
+            typed.declared_by_scope(scope).is_some() && typed.by_scope(scope).is_none()
+        })
     }
     pub(super) async fn reproject(&self, scope: ResourceScope) -> Result<(), Error> {
         if self.replayed_scope(scope) {

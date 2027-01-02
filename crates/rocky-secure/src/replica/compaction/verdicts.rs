@@ -117,9 +117,8 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let already_finalized = self
-            .finalized(seal.statement.scope)
+            .newest_finalized(seal.statement.scope)
             .await?
-            .last()
             .is_some_and(|last| depth <= last.depth);
         let mut decided = BTreeSet::new();
         'scopes: for change in changes.iter().filter(|change| placed.contains(&change.id)) {
@@ -371,7 +370,9 @@ impl<A: RowApplication> Inner<A> {
         let operation = frame.operation_ref()?;
         let publisher = operation.header.public_key;
         let known = self.statements_at(record.seal).await?;
-        let sealed_here = self.outcomes_sealed_at(record).await?;
+        let sealed_here = self
+            .outcomes_sealed_at(operation.header.extensions.scope.domain, record)
+            .await?;
         for (transaction, verdict) in &record.verdicts {
             self.conn
                 .execute(
@@ -402,27 +403,19 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn outcomes_sealed_at(
         &self,
+        domain: Scope,
         record: &SealVerdicts,
     ) -> Result<BTreeMap<Commitment, SealVerdict>, Error> {
         let corrupt = || Error::Corrupt("sealed outcome".into());
         let mut sealed = BTreeMap::new();
-        let finalized = collect_rows(
-            self.conn
-                .query(
-                    "SELECT depth FROM secure_finalized WHERE seal=?",
-                    [record.seal.to_vec()],
-                )
-                .await?,
-        )
-        .await?;
-        let Some([SqlValue::Integer(depth)]) = finalized.first().map(Vec::as_slice) else {
+        let Some(depth) = self.finalized_depth(domain, record.seal).await? else {
             return Ok(sealed);
         };
         for transaction in record.verdicts.keys() {
             if let Some(row) = collect_rows(
                 self.conn
                     .query(
-                        "SELECT dropped FROM secure_replayed WHERE txn=? AND sealed=1 AND era=? LIMIT 1",
+                        "SELECT dropped FROM secure_replayed WHERE txn=? AND sealed=1 AND verdict_unknown=0 AND era=? LIMIT 1",
                         bindings(vec![
                             SqlValue::Blob(transaction.to_vec()),
                             SqlValue::Integer(depth - 1),
@@ -455,7 +448,7 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT r.dropped,v.publisher,v.engine FROM secure_replayed r JOIN secure_seal_verdicts v ON v.txn=r.txn AND v.seal=? WHERE r.txn=? AND r.sealed=1 LIMIT 1",
+                        "SELECT r.dropped,v.publisher,v.engine FROM secure_replayed r JOIN secure_seal_verdicts v ON v.txn=r.txn AND v.seal=? WHERE r.txn=? AND r.sealed=1 AND r.verdict_unknown=0 LIMIT 1",
                         [seal.to_vec(), transaction.to_vec()],
                     )
                     .await?,
@@ -515,7 +508,7 @@ impl<A: RowApplication> Inner<A> {
             .as_ref()
             .map(|author| author.key.public_key());
         let graph = self.graph_for(domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let seal_id = seal.id().map_err(credential)?;
         for (scope, id) in self.domain_scopes_at(domain, time).await? {
             if !self.replayed_scope(scope) {
@@ -540,7 +533,7 @@ impl<A: RowApplication> Inner<A> {
             for row in collect_rows(
                 self.conn
                     .query(
-                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND deciding_seal=?3 AND (?4=1 OR members>1)",
+                        "SELECT txn,dropped FROM secure_replayed WHERE scope=?1 AND era=?2 AND sealed=1 AND verdict_unknown=0 AND deciding_seal=?3 AND (?4=1 OR members>1)",
                         bindings(vec![
                             SqlValue::Integer(id),
                             SqlValue::Integer(depth - 1),
@@ -749,9 +742,8 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<bool, Error> {
         let still_final = self.follows_decision(seal)?
             && self
-                .finalized(domain)
+                .newest_finalized(domain)
                 .await?
-                .last()
                 .is_some_and(|last| last.depth >= depth);
         let owed = if still_final {
             let signed = self
@@ -882,7 +874,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<Commitment>, Error> {
         let corrupt = || Error::Corrupt("left out transaction".into());
         let graph = self.graph_for(change.scope.domain)?;
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let mut left_out = Vec::new();
         for hash in change.excluded.values() {
             for row in collect_rows(

@@ -123,6 +123,7 @@ pub(super) struct Lineage {
     pub(super) note_references_from: Option<u32>,
     pub(super) unlinked_at: Option<u32>,
     pub(super) only_reads: Option<(PublicKey, &'static str)>,
+    pub(super) counted_by_tags: bool,
 }
 impl Lineage {
     pub(super) async fn root(&self, replica: &EncryptedReplica<TypedRows>) -> Result<u32, Error> {
@@ -285,6 +286,7 @@ impl Lineage {
             note_references_from: None,
             unlinked_at: None,
             only_reads: None,
+            counted_by_tags: false,
         }
     }
     fn schema(&self, generation: u32) -> LogicalSchema {
@@ -413,7 +415,14 @@ impl Lineage {
             },
             tables,
             views: Vec::new(),
-            assertions: Vec::new(),
+            assertions: if self.counted_by_tags && matches!(generation, 2 | 3) {
+                vec![rocky_core::LogicalAssertion::new(
+                    "one_item_more_than_tags",
+                    "SELECT i.id FROM items i WHERE (SELECT COUNT(*) FROM items o) > 1 + (SELECT COUNT(*) FROM tags t)",
+                )]
+            } else {
+                Vec::new()
+            },
             restrictions: Vec::new(),
             roles: Vec::new(),
         }

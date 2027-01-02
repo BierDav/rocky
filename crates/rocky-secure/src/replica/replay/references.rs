@@ -5,6 +5,7 @@ pub(in crate::replica) struct SettledScopes {
     known: BTreeMap<ResourceScope, bool>,
     a_seal_covers_every_table: bool,
     leaves_a_link_open: bool,
+    leaves_a_rule_unchecked: bool,
 }
 
 impl SettledScopes {
@@ -16,6 +17,12 @@ impl SettledScopes {
     }
     pub(in crate::replica) fn leaves_a_link_open(&self) -> bool {
         self.leaves_a_link_open
+    }
+    pub(in crate::replica) fn leaves_a_rule_unchecked(&self) -> bool {
+        self.leaves_a_rule_unchecked
+    }
+    pub(super) fn leave_a_rule_unchecked(&mut self) {
+        self.leaves_a_rule_unchecked = true;
     }
 }
 
@@ -95,17 +102,25 @@ impl<A: RowApplication> Inner<A> {
         if let Some(settled) = settled.known.get(&scope) {
             return Ok(*settled);
         }
-        let held_and_settled = self.has_scope_key(scope)
-            && self.holds(scope).await?
-            && !self.restoring(scope).await?
-            && (settled.a_seal_covers_every_table
-                || Box::pin(self.readable_blockers(scope)).await?.is_empty());
+        let held_and_settled = self
+            .reference_is_settled(scope, settled.a_seal_covers_every_table)
+            .await?;
         settled.leaves_a_link_open |= !held_and_settled && self.settles_later(scope).await?;
         settled.known.insert(scope, held_and_settled);
         Ok(held_and_settled)
     }
 
-    async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {
+    pub(super) async fn reference_is_settled(
+        &self,
+        scope: ResourceScope,
+        covered: bool,
+    ) -> Result<bool, Error> {
+        Ok(self.holds_rows(scope).await?
+            && !self.restoring(scope).await?
+            && (covered || Box::pin(self.readable_blockers(scope)).await?.is_empty()))
+    }
+
+    pub(super) async fn settles_later(&self, scope: ResourceScope) -> Result<bool, Error> {
         let readable = self.proven_readable_scopes();
         Ok(readable.is_none_or(|readable| readable.contains(&scope)) && self.holds(scope).await?)
     }

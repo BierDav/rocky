@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum RepairWork {
     #[default]
     Empty,
+    Compare,
     Scopes(std::collections::BTreeSet<ResourceScope>),
     All,
 }
@@ -29,7 +30,8 @@ impl PeerRetry {
             .last_immediate_authority_redial
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
         {
-            self.link_retry.failed();
+            self.link_retry
+                .failed_for(crate::scheduling::RetryCause::LinkEnded);
             self.retry.wait_at_least_as_long_as(&self.link_retry);
         } else {
             self.last_immediate_authority_redial = Some(now);
@@ -49,6 +51,14 @@ impl PeerRetry {
         self.differs && self.pending.pending()
     }
 
+    pub(super) fn request_comparison(&mut self) {
+        self.pending = match self.pending {
+            RepairWork::Empty | RepairWork::Compare => RepairWork::Compare,
+            _ => RepairWork::All,
+        };
+        self.work_generation = self.work_generation.wrapping_add(1);
+    }
+
     pub(super) fn repair_all(&mut self) {
         self.pending = RepairWork::All;
         self.work_generation = self.work_generation.wrapping_add(1);
@@ -57,8 +67,10 @@ impl PeerRetry {
         if scopes.is_empty() {
             return;
         }
-        if matches!(self.pending, RepairWork::Empty) {
-            self.pending = RepairWork::Scopes(Default::default());
+        match self.pending {
+            RepairWork::Empty => self.pending = RepairWork::Scopes(Default::default()),
+            RepairWork::Compare => self.pending = RepairWork::All,
+            _ => {}
         }
         if let RepairWork::Scopes(pending) = &mut self.pending {
             pending.extend(scopes);

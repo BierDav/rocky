@@ -5,15 +5,28 @@ use crate::{Access, Invite, Removal, transport::memory::Draws};
 use rocky_platform::entropy::simulation;
 use std::time::Instant;
 
+mod growth;
+
 const SEED: u64 = 80617;
 const DEPARTING: usize = 1;
 const RETURNING: usize = 7;
 const LATE: usize = 8;
 const YEAR: usize = 365_000;
 const BATCH: usize = 128;
+const ROUTINE: Pace = Pace {
+    batch: BATCH,
+    seals_each_batch: false,
+};
+const FIRST_SIZE_REPORT: usize = 128;
 const SMOKE: usize = 10;
 const ADMINS: [usize; 3] = [0, 1, 2];
 const ISLANDS: [(usize, usize); 2] = [(1, 4), (2, 5)];
+
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    batch: usize,
+    seals_each_batch: bool,
+}
 
 impl Simulation {
     async fn enroll(&mut self, device: usize) -> Result<(), Failure> {
@@ -240,6 +253,28 @@ impl Simulation {
         Ok(node.replica.tip_graph(node.domain().scope).await?)
     }
 
+    fn owner_file(&self) -> std::path::PathBuf {
+        self.members[0]
+            .directory
+            .join(crate::enrollment::REPLICA_FILE)
+    }
+
+    async fn trusted_by_the_owner(
+        &self,
+        graph: &rocky_credentials::TipGraph,
+    ) -> Result<growth::Trusted, Failure> {
+        let node = self.members[0]
+            .running
+            .as_ref()
+            .and_then(|r| r.node.upgrade())
+            .ok_or("owner stopped")?;
+        Ok(growth::Trusted {
+            publisher: node.settings_snapshot().await.publisher,
+            removals: node.replica.revocations().await,
+            genesis_schema: graph.genesis_schema,
+        })
+    }
+
     async fn mixed_writes(&mut self, draws: &mut Draws, target: usize) -> Result<(), Failure> {
         let live: Vec<_> = self
             .live()
@@ -402,6 +437,27 @@ impl Simulation {
         Ok(())
     }
 
+    async fn owner_clears_what_everyone_follows(&mut self) -> Result<(), Failure> {
+        const KEPT_PER_TABLE: u64 = 256;
+        self.owner_routes_only(false);
+        self.sync(0).await?;
+        self.owner_routes_only(true);
+        let running = self.members[0].running.as_ref();
+        let node = running
+            .and_then(|running| running.node.upgrade())
+            .ok_or("owner stopped")?;
+        for scope in node.app_scopes() {
+            let kept = node.replica.checkpoint_status(scope).await?.covered;
+            assert!(
+                kept <= KEPT_PER_TABLE,
+                "{} keeps {kept} covered entries after {} transactions",
+                rocky_core::scope_label(&scope),
+                self.authored.len()
+            );
+        }
+        Ok(())
+    }
+
     async fn checkpoint(&mut self, code: u8) -> Result<(), Failure> {
         self.exchange_with_owner().await?;
         let list = LISTS[0].to_owned();
@@ -411,14 +467,17 @@ impl Simulation {
         assert!(owner.seal().await?);
         let sealing = started.elapsed();
         self.settled().await?;
+        self.owner_clears_what_everyone_follows().await?;
         let graph = self.owner_graph().await?;
         let seals = graph.seals().len();
         let path = graph.bookmark_path("main")?.len();
         let statements = owner.history_usage().await?.tip_statements;
+        growth::print_kinds(&graph, self.authored.len())?;
+        let trusted = self.trusted_by_the_owner(&graph).await?;
         self.members[0].close().await?;
-        let file = self.members[0]
-            .directory
-            .join(crate::enrollment::REPLICA_FILE);
+        let file = self.owner_file();
+        growth::print_tables(&file, self.authored.len())?;
+        let split = growth::OpeningSplit::measure(&file, &trusted)?;
         let (size, count) = {
             let connection = rusqlite::Connection::open_with_flags(
                 file,
@@ -431,6 +490,20 @@ impl Simulation {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )?
         };
+        let twins = self.same_answers_of(&self.members[0]).await?;
+        for (twin, name) in twins.iter().zip(["with", "without"]) {
+            println!(
+                "fleet-twin tx={} blocks={name} open_us={} scans={} decodes={} checks={} blocks_read={} block_bytes={}",
+                self.authored.len(),
+                twin.micros,
+                twin.cost.raw_scans,
+                twin.cost.stored_decodes,
+                twin.cost.historic_checks,
+                twin.cost.blocks_read,
+                twin.cost.block_bytes
+            );
+        }
+        rocky_secure::HistoryCost::take();
         let started = Instant::now();
         self.reopen(0).await?;
         self.database(0)?
@@ -439,6 +512,8 @@ impl Simulation {
             .collect()
             .await?;
         let opening = started.elapsed();
+        let cost = rocky_secure::HistoryCost::take();
+        split.print(self.authored.len(), opening, &cost);
         self.owner_routes_only(false);
         self.sync(0).await?;
         let live = self.live();
@@ -643,6 +718,7 @@ impl Simulation {
         &mut self,
         seed: u64,
         transactions: usize,
+        pace: Pace,
         next: usize,
     ) -> Result<(), Failure> {
         let mut draws = Draws::new(seed);
@@ -666,6 +742,7 @@ impl Simulation {
         self.members[RETURNING].close().await?;
         let mut changed = false;
         let mut year = 1;
+        let mut size_report = FIRST_SIZE_REPORT;
         loop {
             let end = transactions.min(year * YEAR);
             while self.authored.len() + 1 < end {
@@ -682,7 +759,7 @@ impl Simulation {
                 } else {
                     (transactions / 2).min(YEAR / 2)
                 };
-                let batch = (self.authored.len() + BATCH).min(stop);
+                let batch = (self.authored.len() + pace.batch).min(stop);
                 let offline = draws.chance(200).then(|| 4 + draws.below(3) as usize);
                 if let Some(device) = offline {
                     self.members[device].close().await?;
@@ -692,11 +769,19 @@ impl Simulation {
                 self.exchange_with_owner().await?;
                 self.trace_bases("after exchange").await?;
                 self.sync(0).await?;
+                if pace.seals_each_batch {
+                    self.database(0)?.seal().await?;
+                    self.settled().await?;
+                }
                 self.trace_bases("after own sync").await?;
                 if let Some(device) = offline {
                     self.reopen(device).await?;
                 }
                 self.harvest().await?;
+                if self.authored.len() >= size_report {
+                    growth::print_tables(&self.owner_file(), self.authored.len())?;
+                    size_report *= 2;
+                }
             }
             self.reopen(RETURNING).await?;
             self.checkpoint(100 + year as u8).await?;
@@ -713,13 +798,14 @@ impl Simulation {
     }
 }
 
-async fn run(seed: u64, transactions: usize, next: usize) -> Result<(), Failure> {
+async fn run(seed: u64, transactions: usize, pace: Pace, next: usize) -> Result<(), Failure> {
     assert!(transactions == SMOKE || (32..=5 * YEAR).contains(&transactions));
-    println!("fleet seed={seed} transactions={transactions}");
+    assert!(pace.batch > 0);
+    println!("fleet seed={seed} transactions={transactions} {pace:?}");
     let _seeded = simulation::seed(seed);
     let root = tempfile::tempdir()?;
     let mut fleet = Simulation::new(root.path(), seed, Fixture::Relational, LATE + 1);
-    let result = fleet.exercise(seed, transactions, next).await;
+    let result = fleet.exercise(seed, transactions, pace, next).await;
     fleet.stop().await;
     result
 }
@@ -727,7 +813,7 @@ async fn run(seed: u64, transactions: usize, next: usize) -> Result<(), Failure>
 #[tokio::test(start_paused = true)]
 async fn eight_devices_recover_and_agree_after_rival_seals() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
-        .run_until(run(SEED, SMOKE, LATE))
+        .run_until(run(SEED, SMOKE, ROUTINE, LATE))
         .await
 }
 
@@ -764,7 +850,7 @@ async fn long_islands() -> Result<(), Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "nightly, ROCKY_SIM_SEED and ROCKY_LONG_TRANSACTIONS select the replay"]
+#[ignore = "nightly, ROCKY_SIM_SEED, ROCKY_LONG_TRANSACTIONS, ROCKY_LONG_BATCH and ROCKY_LONG_SEALS select the replay"]
 async fn long_run() -> Result<(), Failure> {
     let seed = std::env::var("ROCKY_SIM_SEED")
         .ok()
@@ -776,8 +862,16 @@ async fn long_run() -> Result<(), Failure> {
         .map(|count| count.parse())
         .transpose()?
         .unwrap_or(5 * YEAR);
+    let pace = Pace {
+        batch: std::env::var("ROCKY_LONG_BATCH")
+            .ok()
+            .map(|size| size.parse())
+            .transpose()?
+            .unwrap_or(BATCH),
+        seals_each_batch: std::env::var_os("ROCKY_LONG_SEALS").is_some(),
+    };
     tokio::task::LocalSet::new()
-        .run_until(run(seed, count, LATE))
+        .run_until(run(seed, count, pace, LATE))
         .await
 }
 
@@ -868,7 +962,7 @@ async fn rival_pairs() -> Result<(), Failure> {
 #[ignore = "diagnose an unsealed write by the incoming admin"]
 async fn earlier_author_promoted() -> Result<(), Failure> {
     tokio::task::LocalSet::new()
-        .run_until(run(SEED, 32, 3))
+        .run_until(run(SEED, 32, ROUTINE, 3))
         .await
 }
 

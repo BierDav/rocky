@@ -690,6 +690,13 @@ impl std::fmt::Display for SealSkip {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AlertKind {
+    /// This device kept local differences after a rival seal. A final drop may require review even after all entries return.
+    RowsSetAside {
+        /// The affected table or its scope label when unavailable.
+        table: String,
+        /// Pass the exact copy to `give_up_last_copy` to dismiss its entire linked group.
+        copies: Vec<Blocker>,
+    },
     /// An admin signed two conflicting membership changes at the same position.
     MembershipFork {
         /// The admin.
@@ -697,13 +704,19 @@ pub enum AlertKind {
         /// The position.
         sequence: u64,
     },
-    /// This member device's retained history reached three quarters of its limit, and the alert
-    /// holds until the history falls below half while the database stays open, with no state kept
-    /// across a reopen. The device frees space on its own once an admin device sealed the history
-    /// and a sync showed that another device holds it.
+    /// This device's retained history reached three quarters of its limit, and the alert holds
+    /// until it falls below half or the database closes; an only device never raises it. Space
+    /// frees on its own once an admin device sealed the history and another device holds it.
     HistoryNearLimit {
         /// The limit in bytes, `RetentionLimits::hard_bytes`; writes fail with `HistoryFull` past it.
         hard_bytes: u64,
+    },
+    /// History is at least half full and these devices haven't confirmed the seal covering local writes.
+    /// When writes would stop, this device may prune the oldest operations anyway.
+    WritesAwaitConfirmation {
+        /// Each device and when its changed tip or membership was last accepted.
+        /// The time is absent if this device has never accepted a report from that peer.
+        nodes: Vec<(crate::DeviceId, Option<Timestamp>)>,
     },
     /// This device's clock runs ahead of a peer's.
     ClockAheadOfPeer {

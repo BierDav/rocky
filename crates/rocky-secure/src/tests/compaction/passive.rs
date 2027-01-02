@@ -1986,7 +1986,7 @@ async fn paced_checkpoint(seconds_per_fragment: u64) {
         .await
         .unwrap();
     let (mut near, mut far) = (near.channels, far.channels);
-    let mut client = near.handle.open().await.unwrap();
+    let mut client = near.handle.open_announced().await.unwrap();
     let opening = near.outgoing.recv().await.unwrap().into_frame();
     let mut server = far.accept(opening).unwrap().unwrap();
     let forward = async {

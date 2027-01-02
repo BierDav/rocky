@@ -568,8 +568,8 @@ async fn row_streams_fill_both_directions_on_one_stream_and_on_lanes() {
         let from_right = ba.channels.handle.clone();
         let driving_left = rocky_platform::task::spawn(ab.drive(tx_left));
         let driving_right = rocky_platform::task::spawn(ba.drive(tx_right));
-        let take_left = from_left.open().await.unwrap();
-        let take_right = from_right.open().await.unwrap();
+        let take_left = from_left.open_announced().await.unwrap();
+        let take_right = from_right.open_announced().await.unwrap();
         let mut give_left = on_left.recv().await.unwrap();
         let mut give_right = on_right.recv().await.unwrap();
         let (left_page, release_left) = left.gate_next_receive().await;
@@ -606,4 +606,521 @@ async fn row_streams_fill_both_directions_on_one_stream_and_on_lanes() {
             right.blockers().await.unwrap()
         );
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InterleavedRecord {
+    Verdict,
+    Outcome,
+}
+
+async fn replay_work(count: usize, two_tables: bool, record: Option<InterleavedRecord>) -> u64 {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let open = |name: &'static str| {
+        let (t, dir) = (&t, &dir);
+        async move {
+            t.open(&dir.path().join(name), &PrivateKey::new(), t.full(), &both)
+                .await
+        }
+    };
+    let earlier = open("first.db").await;
+    let later = open("last.db").await;
+    let writer = sql(&earlier, &both).await;
+    let competing = sql(&later, &both).await;
+    for key in 1..=count {
+        let saved = crate::CLOCK_SKEW.with(|skew| skew.replace(2 * key as u64));
+        let value = text(&format!("k{key}"));
+        writer.run("BEGIN", vec![]).await.unwrap();
+        writer
+            .run("INSERT INTO items VALUES(?,'first',1)", vec![value.clone()])
+            .await
+            .unwrap();
+        if two_tables {
+            writer
+                .run("INSERT INTO salaries VALUES(?,1)", vec![value.clone()])
+                .await
+                .unwrap();
+        }
+        writer.run("COMMIT", vec![]).await.unwrap();
+        crate::CLOCK_SKEW.with(|skew| skew.set(2 * key as u64 + 1));
+        let row = if record.is_some() {
+            text(&format!("other{key}"))
+        } else {
+            value
+        };
+        let inserted = insert(
+            &competing,
+            "INSERT INTO items VALUES(?,'later',0)",
+            vec![row],
+        )
+        .await
+        .unwrap();
+        if let Some(record) = record {
+            use crate::wire::RowPayload;
+            use rocky_core::replay::{OutcomeRecord, SealVerdict, SealVerdicts};
+            let transaction = later.transaction_of(inserted.committed.unwrap().handle);
+            let engine = "test".to_string();
+            let encoded = match record {
+                InterleavedRecord::Verdict => RowPayload::seal_verdicts(SealVerdicts {
+                    seal: [key as u8; 32],
+                    engine,
+                    verdicts: [(transaction, SealVerdict::Applied)].into(),
+                }),
+                InterleavedRecord::Outcome => RowPayload::outcome_record(OutcomeRecord {
+                    transaction,
+                    engine,
+                    after_seal: None,
+                    replayed: vec![(0, Vec::new())],
+                    linked: None,
+                    dropped: None,
+                }),
+            }
+            .unwrap();
+            earlier
+                .append_record_for_test(t.items, encoded)
+                .await
+                .unwrap();
+        }
+        crate::CLOCK_SKEW.with(|skew| skew.set(saved));
+    }
+    let by_position = "SELECT o.header,o.body FROM secure_operations o JOIN secure_applied a ON a.hash=o.hash ORDER BY a.position";
+    let incoming = crate::tests::stored_frames(&earlier, by_position).await;
+    let tail = crate::tests::stored_frames(&later, by_position).await;
+    let reference = open("reference.db").await;
+    let batched = open("batched.db").await;
+    for frame in &tail {
+        for replica in [&reference, &batched] {
+            replica.receive(frame.clone()).await.unwrap();
+        }
+    }
+    for frame in &incoming {
+        reference.receive(frame.clone()).await.unwrap();
+    }
+    let work = async || {
+        batched
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .replayed_transactions
+            .load(Ordering::Relaxed)
+    };
+    batched
+        .inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(
+            usize::MAX,
+        )))
+        .await;
+    let before = work().await;
+    for receipt in batched.receive_all(incoming).await {
+        receipt.unwrap();
+    }
+    let executed = work().await - before;
+    for query in [
+        "SELECT * FROM items ORDER BY key",
+        "SELECT * FROM salaries ORDER BY key",
+        "SELECT hash,txn,era,dropped,sealed,violated,deciding_seal,undo FROM secure_replayed ORDER BY hash",
+        "SELECT scope,rows,tombstones,digest FROM secure_scope_state ORDER BY scope",
+    ] {
+        assert_eq!(
+            rows_of(&batched, query).await,
+            rows_of(&reference, query).await,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        rows_of(&batched, "SELECT sum(done) FROM items").await,
+        vec![vec![SqlValue::Integer(count as i64)]]
+    );
+    if let Some(record) = record {
+        let table = match record {
+            InterleavedRecord::Verdict => "secure_seal_verdicts",
+            InterleavedRecord::Outcome => "secure_outcomes",
+        };
+        let records = format!("SELECT * FROM {table} ORDER BY 1,2");
+        let actual = rows_of(&batched, &records).await;
+        assert!(actual.len() >= count);
+        assert_eq!(actual, rows_of(&reference, &records).await);
+    }
+    executed
+}
+
+#[tokio::test]
+async fn one_receive_call_replays_the_interleaved_tail_once() {
+    for two_tables in [false, true] {
+        let small = replay_work(8, two_tables, None).await;
+        let large = replay_work(16, two_tables, None).await;
+        assert_eq!((small, large), (16, 32), "two tables: {two_tables}");
+    }
+}
+
+#[tokio::test]
+async fn verdicts_and_outcomes_do_not_replay_the_rest_of_the_tail() {
+    for record in [InterleavedRecord::Verdict, InterleavedRecord::Outcome] {
+        let small = replay_work(8, false, Some(record)).await;
+        let large = replay_work(16, false, Some(record)).await;
+        println!("interleaved {record:?} replayed {small} and {large}");
+        assert_eq!((small, large), (16, 32), "{record:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_crash_in_a_receive_batch_never_commits_a_rewound_tail() {
+    use crate::CrashPoint;
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let earlier = t
+        .open(
+            &dir.path().join("source.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    create(&earlier, &scopes, 3).await;
+    let incoming = crate::tests::stored_frames(
+        &earlier,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    for point in [
+        CrashPoint::Rewind,
+        CrashPoint::Apply,
+        CrashPoint::Redo,
+        CrashPoint::GroupBeforeCommit,
+        CrashPoint::GroupAfterCommit,
+    ] {
+        let path = dir.path().join(format!("{point:?}.db"));
+        let node = PrivateKey::new();
+        let target = t.open(&path, &node, t.full(), &scopes).await;
+        create(&target, &scopes, 4).await;
+        target.arm_crash(Some(point)).await;
+        let receipts = target.receive_all(incoming.clone()).await;
+        assert!(receipts.iter().any(Result::is_err), "{point:?}");
+        assert_eq!(target.crashed().await, Some(point));
+        target.close().await;
+        let target = t.open(&path, &node, t.full(), &scopes).await;
+        assert_eq!(
+            rows_of(&target, "SELECT count(*) FROM items").await,
+            vec![vec![SqlValue::Integer(4)]]
+        );
+        for receipt in target.receive_all(incoming.clone()).await {
+            receipt.unwrap();
+        }
+        assert_eq!(target.unsealed_replayed_transactions().await.unwrap(), 7);
+        assert_eq!(
+            rows_of(
+                &target,
+                "SELECT count(*) FROM secure_replayed WHERE dropped='constraint'"
+            )
+            .await,
+            vec![vec![SqlValue::Integer(3)]]
+        );
+        target.audit(t.items).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_quarantined_frame_does_not_split_the_ready_stream() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let open = |name: &'static str| {
+        let (t, dir) = (&t, &dir);
+        async move {
+            t.open(
+                &dir.path().join(name),
+                &PrivateKey::new(),
+                t.full(),
+                &scopes,
+            )
+            .await
+        }
+    };
+    let (source, bad, target) = (
+        open("source.db").await,
+        open("bad.db").await,
+        open("target.db").await,
+    );
+    let writer = sql(&source, &scopes).await;
+    let other = sql(&bad, &scopes).await;
+    let mut frames = Vec::new();
+    for index in 0..1000 {
+        let session = if index == 500 { &other } else { &writer };
+        let committed = insert(
+            session,
+            "INSERT INTO items VALUES(?,'ok',0)",
+            vec![text(&index.to_string())],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        frames.extend(committed.frames);
+    }
+    target
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await
+        .poisoned
+        .insert(frames[500].id().unwrap());
+    create(&target, &scopes, 2).await;
+    target
+        .inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(
+            usize::MAX,
+        )))
+        .await;
+    for status in target.receive_all(frames).await {
+        status.unwrap();
+    }
+    assert_eq!(
+        rows_of(&target, "SELECT count(*) FROM secure_quarantine").await,
+        vec![vec![SqlValue::Integer(1)]]
+    );
+    assert_eq!(
+        rows_of(&target, "SELECT count(*) FROM items").await,
+        vec![vec![SqlValue::Integer(1001)]]
+    );
+    let inner = target.inner.lock(crate::replica::Class::Background).await;
+    assert_eq!(inner.replayed_transactions.load(Ordering::Relaxed), 1001);
+}
+
+#[tokio::test]
+async fn one_batch_checks_for_orphans_only_after_its_tail_is_back() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let source = t
+        .open(
+            &dir.path().join("source.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    let target = t
+        .open(
+            &dir.path().join("target.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    create(&source, &scopes, 8).await;
+    create(&target, &scopes, 2).await;
+    let frames = crate::tests::stored_frames(
+        &source,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    target
+        .inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(
+            usize::MAX,
+        )))
+        .await;
+    crate::sqlite::trace_statements(true);
+    let replies = target.receive_all(frames).await;
+    let statements = crate::sqlite::trace_statements(false);
+    for status in replies {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    let checks = statements
+        .iter()
+        .filter(|sql| sql.contains("FROM pragma_foreign_key_check"))
+        .count();
+    assert_eq!(checks, 1);
+}
+
+#[tokio::test]
+async fn a_refused_merged_redo_retries_in_the_receiving_call() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let source = t
+        .open(
+            &dir.path().join("source.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    let target = t
+        .open(
+            &dir.path().join("target.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    create(&source, &scopes, 3).await;
+    create(&target, &scopes, 2).await;
+    let frames = crate::tests::stored_frames(
+        &source,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    target
+        .inject_group_fault(Some(crate::replica::group::GroupFault::RefuseTail))
+        .await;
+    for status in target.receive_all(frames).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    assert_eq!(target.unsealed_replayed_transactions().await.unwrap(), 5);
+    assert!(target.blockers().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_receive_yields_between_complete_slices() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let source = t
+        .open(
+            &dir.path().join("source.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    let target = t
+        .open(
+            &dir.path().join("target.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &scopes,
+        )
+        .await;
+    create(&source, &scopes, 7).await;
+    let frames = crate::tests::stored_frames(
+        &source,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    target
+        .inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(3)))
+        .await;
+    let before = target.group_commits().await;
+    for status in target.receive_all(frames).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    assert_eq!(target.group_commits().await - before, 3);
+    assert_eq!(target.unsealed_replayed_transactions().await.unwrap(), 7);
+}
+
+async fn connected_writers(count: usize, restart: bool) -> u64 {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let scopes = [t.items];
+    let open = |name: &'static str| {
+        let (t, dir) = (&t, &dir);
+        async move {
+            t.open(
+                &dir.path().join(name),
+                &PrivateKey::new(),
+                t.full(),
+                &scopes,
+            )
+            .await
+        }
+    };
+    let (b, c, d) = (open("b.db").await, open("c.db").await, open("d.db").await);
+    let writers = [sql(&b, &scopes).await, sql(&c, &scopes).await];
+    let mut logs = [Vec::new(), Vec::new()];
+    for index in 0..count {
+        let author = index % 2;
+        let key = if index % 10 == 0 {
+            format!("k{}", index + 1)
+        } else {
+            format!("seen{index}")
+        };
+        let mut commit = insert(
+            &writers[author],
+            "INSERT INTO items VALUES(?,'seen',1)",
+            vec![text(&key)],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        let frame = commit.frames.remove(0);
+        let peer = [&c, &b][author];
+        assert_eq!(
+            peer.receive(frame.clone()).await.unwrap(),
+            ReceiveStatus::Applied
+        );
+        logs[author].push(frame);
+    }
+    create(&d, &scopes, count).await;
+    let own = crate::tests::stored_frames(
+        &d,
+        "SELECT header,body FROM secure_operations ORDER BY sequence",
+    )
+    .await;
+    for frame in own {
+        assert_eq!(b.receive(frame).await.unwrap(), ReceiveStatus::Applied);
+    }
+    d.inject_group_fault(Some(crate::replica::group::GroupFault::SliceAfter(
+        usize::MAX,
+    )))
+    .await;
+    let work = async || {
+        d.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .replayed_transactions
+            .load(Ordering::Relaxed)
+    };
+    let before = work().await;
+    if restart {
+        for log in logs {
+            d.stage_bundle_before_apply_for_test(&log).await.unwrap();
+        }
+        d.settle().await.unwrap();
+    } else {
+        for log in logs {
+            for page in log.chunks(32) {
+                for status in d.receive_all(page.to_vec()).await {
+                    assert_ne!(status.unwrap(), ReceiveStatus::Rejected);
+                }
+            }
+        }
+    }
+    let executed = work().await - before;
+    for query in [
+        "SELECT * FROM items ORDER BY key",
+        "SELECT hash,txn,era,dropped,sealed,violated,deciding_seal,undo FROM secure_replayed ORDER BY hash",
+        "SELECT scope,rows,tombstones,digest,applied FROM secure_scope_state ORDER BY scope",
+    ] {
+        assert_eq!(
+            rows_of(&d, query).await,
+            rows_of(&b, query).await,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        d.frontier(t.items).await.unwrap(),
+        b.frontier(t.items).await.unwrap()
+    );
+    assert!(d.blockers().await.unwrap().is_empty());
+    executed
+}
+
+#[tokio::test]
+async fn connected_authors_share_the_rewind_of_each_page() {
+    let small = connected_writers(300, false).await;
+    let large = connected_writers(600, false).await;
+    println!("connected authors at 300 and 600: {small} and {large}");
+    for (count, work) in [(300_u64, small), (600, large)] {
+        let pages = (count / 2).div_ceil(32);
+        assert!(
+            work <= count * (pages + 2),
+            "{count} arrivals replayed {work} transactions"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settling_stored_connected_authors_uses_a_single_rewind() {
+    assert_eq!(connected_writers(32, true).await, 64);
 }

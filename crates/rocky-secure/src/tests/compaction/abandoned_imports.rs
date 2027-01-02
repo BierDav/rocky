@@ -402,19 +402,16 @@ async fn cleanup_recognizes_an_ancestor_removed_from_the_finalized_rows() {
     assert_eq!(titles(device).await, titles(&started.source).await);
 }
 
-#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_delayed_install_cannot_overwrite_a_newer_pruned_local_write() {
-    let started = Started::over_rows(&everything).await;
-    started.store_a_page().await;
+async fn a_newer_local_write_goes_into_a_base_during_an_import(started: &Started) {
     let device = &started.device;
-    let items = started.lineage.scope("items");
     let domain = started.lineage.domain;
+    started.store_a_page().await;
     device.finalize_path(domain).await.unwrap();
     insert(device, "mine", "new").await;
     seal(&started.lineage, device).await;
     device
         .set_retention_policy(
-            items,
+            started.lineage.scope("items"),
             crate::RetentionPolicy {
                 copies: 0,
                 window: 0,
@@ -424,12 +421,36 @@ async fn a_delayed_install_cannot_overwrite_a_newer_pruned_local_write() {
         .await
         .unwrap();
     assert!(device.compact(domain, 0).await.unwrap().pruned > 0);
+    assert!(
+        titles(device)
+            .await
+            .contains(&vec![text("mine"), text("new")])
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_delayed_install_cannot_overwrite_a_newer_pruned_local_write() {
+    let started = Started::over_rows(&everything).await;
+    let device = &started.device;
+    device.let_own_entries_go_with_their_base().await;
+    a_newer_local_write_goes_into_a_base_during_an_import(&started).await;
     let before = titles(device).await;
-    assert!(before.contains(&vec![text("mine"), text("new")]));
-    let refused = device.finish_rebootstrap(items).await.unwrap_err();
+    let refused = device.finish_rebootstrap(started.lineage.scope("items"));
+    let refused = refused.await.unwrap_err();
     assert!(refused.to_string().contains("pruned_prefix"), "{refused}");
     assert_eq!(titles(device).await, before);
     assert!(started.drops_it().await);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_delayed_install_replays_a_newer_local_write_that_its_author_kept() {
+    let started = Started::over_rows(&everything).await;
+    let device = &started.device;
+    a_newer_local_write_goes_into_a_base_during_an_import(&started).await;
+    let before = titles(device).await;
+    let installed = device.finish_rebootstrap(started.lineage.scope("items"));
+    assert_eq!(installed.await.unwrap().reapplied.len(), 1);
+    assert_eq!(titles(device).await, before);
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

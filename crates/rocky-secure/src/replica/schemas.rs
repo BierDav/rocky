@@ -36,11 +36,12 @@ pub async fn installed_tip_schema(
     path: &Path,
     scope: Scope,
     publisher: PublicKey,
+    device: PublicKey,
     from: Option<TipId>,
 ) -> Result<Option<InstalledTipSchema>, Error> {
     ReplicaFile::check(path)
         .await?
-        .installed_tip_schema(scope, publisher, from)
+        .installed_tip_schema(scope, publisher, device, from)
         .await
 }
 
@@ -98,6 +99,7 @@ pub(super) async fn installed_tip_schema_of(
     opening: &mut tips::OpeningTips,
     scope: Scope,
     publisher: PublicKey,
+    device: PublicKey,
     from: Option<TipId>,
 ) -> Result<Option<InstalledTipSchema>, Error> {
     let has_table = !rows(
@@ -130,7 +132,16 @@ pub(super) async fn installed_tip_schema_of(
         return Err(Error::Corrupt("installed tip root".into()));
     };
     let root = checkpoint::row_of(root)?;
-    opening.read(conn, MAX_SECURE_FRAME)?;
+    opening.read(
+        conn,
+        MAX_SECURE_FRAME,
+        tips::HistoryProver {
+            device,
+            publisher,
+            database: scope,
+            genesis: root,
+        },
+    )?;
     let verified = opening.verify(scope, root, publisher)?;
     let manifest = verified.graph.schema_any(tip).map_err(credential)?;
     let record = schema_record(conn, manifest).await?;
@@ -413,7 +424,6 @@ impl<A: RowApplication> Inner<A> {
             graph: Arc::clone(graph),
             path,
             members,
-            retained: BTreeSet::new(),
             required: BTreeSet::new(),
         }))
     }
@@ -422,7 +432,6 @@ impl<A: RowApplication> Inner<A> {
             return Ok(BTreeSet::new());
         };
         let domain = requirements.domain;
-        requirements.visit(HeaderSource::Retained, self.domain_headers(domain).await?)?;
         let mut frames = Vec::new();
         for row in rows(&self.conn, "SELECT frame FROM secure_held_frames").await? {
             let [SqlValue::Blob(bytes)] = row.as_slice() else {
@@ -434,7 +443,7 @@ impl<A: RowApplication> Inner<A> {
                 frames.push(headers::ScannedHeader::new(header.clone()));
             }
         }
-        requirements.visit(HeaderSource::HeldFrame, frames)?;
+        requirements.visit(frames)?;
         self.finish_requirements(requirements).await
     }
     async fn finish_requirements(
@@ -446,9 +455,20 @@ impl<A: RowApplication> Inner<A> {
             graph,
             path,
             members,
-            mut retained,
             mut required,
         } = requirements;
+        let mut retained = BTreeSet::new();
+        for tip in self.retained_tips(domain).await? {
+            let on_the_path = members.contains(&tip);
+            #[cfg(any(test, feature = "test-support"))]
+            HistoryCost::count(|c| {
+                c.path_probes += 1;
+                c.off_path += usize::from(!on_the_path);
+            });
+            if on_the_path {
+                retained.insert(tip);
+            }
+        }
         let scopes = self.domain_scopes(domain).await?;
         if !scopes.is_empty() && members.contains(&self.workspace.tip) {
             retained.insert(self.workspace.tip);
@@ -482,17 +502,16 @@ impl<A: RowApplication> Inner<A> {
         self.schema_requirements().await
     }
     pub(super) async fn missing_live_schemas(&self) -> Result<BTreeSet<Commitment>, Error> {
-        let Some(mut requirements) = self.requirement_start()? else {
+        let Some(requirements) = self.requirement_start()? else {
             return Ok(BTreeSet::new());
         };
-        if requirements.path.iter().any(|tip| {
+        if requirements.path.iter().all(|tip| {
             requirements
                 .graph
                 .schema_any(*tip)
-                .map_or(true, |manifest| !self.catalog.contains_key(&manifest))
+                .is_ok_and(|manifest| self.catalog.contains_key(&manifest))
         }) {
-            let headers = self.domain_headers(requirements.domain).await?;
-            requirements.visit(HeaderSource::Retained, headers)?;
+            return Ok(BTreeSet::new());
         }
         Ok(self.missing_of(self.finish_requirements(requirements).await?))
     }
@@ -537,35 +556,13 @@ struct Requirements {
     graph: Arc<TipGraph>,
     path: Vec<TipId>,
     members: HashSet<TipId>,
-    retained: BTreeSet<TipId>,
     required: BTreeSet<(TipId, Commitment)>,
 }
 impl Requirements {
-    fn visit(
-        &mut self,
-        source: HeaderSource,
-        headers: Vec<headers::ScannedHeader>,
-    ) -> Result<(), Error> {
-        for header in headers {
-            match source {
-                HeaderSource::Retained => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    HistoryCost::count(|c| {
-                        c.schema_headers += 1;
-                        c.path_probes += 1;
-                    });
-                    if self.members.contains(&header.tip) {
-                        self.retained.insert(header.tip);
-                    } else {
-                        #[cfg(any(test, feature = "test-support"))]
-                        HistoryCost::count(|c| c.off_path += 1);
-                    }
-                }
-                HeaderSource::HeldFrame => {
-                    let schema = self.graph.schema_any(header.tip).map_err(credential)?;
-                    self.required.insert((header.tip, schema));
-                }
-            }
+    fn visit(&mut self, held: Vec<headers::ScannedHeader>) -> Result<(), Error> {
+        for header in held {
+            let schema = self.graph.schema_any(header.tip).map_err(credential)?;
+            self.required.insert((header.tip, schema));
         }
         Ok(())
     }
@@ -574,7 +571,6 @@ impl Requirements {
 impl<A: RowApplication> EncryptedReplica<A> {
     pub(super) async fn schema_requirements<T>(
         &self,
-        historical: bool,
         act: impl AsyncFnOnce(&mut Inner<A>, BTreeSet<(TipId, Commitment)>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let domain = {
@@ -590,14 +586,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
         };
         self.fold_scan(
             domain,
-            historical,
-            |inner| match inner.requirement_start()? {
-                Some(requirements) if requirements.domain == domain => Ok(Some(requirements)),
-                Some(_) => Err(Error::RetryExhausted),
-                None => Ok(None),
+            async |inner| match inner.requirement_start()? {
+                Some(requirements) if requirements.domain != domain => Err(Error::RetryExhausted),
+                requirements => Ok((requirements, HeaderSource::held_frames())),
             },
-            async |_, requirements, source, headers| match requirements {
-                Some(requirements) => requirements.visit(source, headers),
+            async |_, requirements, headers| match requirements {
+                Some(requirements) => requirements.visit(headers),
                 None => Ok(()),
             },
             async |inner, requirements| {
@@ -621,15 +615,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
         inner.load_schemas().await
     }
     pub async fn required_schemas(&self) -> Result<BTreeSet<(TipId, Commitment)>, Error> {
-        self.schema_requirements(true, async |_, required| Ok(required))
+        self.schema_requirements(async |_, required| Ok(required))
             .await
     }
     pub async fn missing_live_schemas(&self) -> Result<BTreeSet<Commitment>, Error> {
-        self.schema_requirements(
-            false,
-            async |inner, required| Ok(inner.missing_of(required)),
-        )
-        .await
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .missing_live_schemas()
+            .await
     }
     pub async fn install_tip_schema(
         &self,
@@ -637,7 +631,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         definition: ApplicationManifest,
         record: Vec<u8>,
     ) -> Result<(), Error> {
-        self.schema_requirements(true, async |inner, required| {
+        self.schema_requirements(async |inner, required| {
             if !required.contains(&(tip, definition.hash())) {
                 return Err(denied("tip schema is not required"));
             }
@@ -1612,7 +1606,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             .withdrawal_reload_fault = true;
     }
     pub async fn drop_unrequired_schemas(&self) -> Result<Vec<Commitment>, Error> {
-        self.schema_requirements(true, async |inner, required| {
+        self.schema_requirements(async |inner, required| {
             inner.drop_unrequired_schemas(required).await
         })
         .await

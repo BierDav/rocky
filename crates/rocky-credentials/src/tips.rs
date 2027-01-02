@@ -14,9 +14,12 @@ use std::{
 
 mod advances;
 mod frontier;
+mod packed;
 mod schema;
+pub use packed::{Packed, Signatory};
 use schema::Schemas;
 
+pub const HISTORY_RULES: u32 = 1;
 pub const SEAL_FORMAT: u32 = 7;
 pub const TIP_OPENING_FORMAT: u32 = 5;
 pub const BOOKMARK_MOVE_FORMAT: u32 = 3;
@@ -347,6 +350,30 @@ macro_rules! signed_statement {
             }
             pub fn endorsement(&self) -> &Endorsement {
                 &self.endorsement
+            }
+            pub fn pack(
+                &self,
+                signatories: &mut Vec<$crate::tips::Signatory>,
+            ) -> Result<$crate::tips::Packed<$statement>, Error> {
+                $crate::tips::Packed::of(
+                    self.id()?,
+                    self.statement.clone(),
+                    self.link,
+                    &self.endorsement,
+                    signatories,
+                )
+            }
+            pub fn unpack(
+                packed: $crate::tips::Packed<$statement>,
+                signatories: &[$crate::tips::Signatory],
+            ) -> Result<Self, Error> {
+                let (id, statement, link, endorsement) = packed.open(signatories)?;
+                Ok(Self(std::sync::Arc::new($crate::tips::SignedBody {
+                    statement,
+                    link,
+                    endorsement,
+                    cached_id: id.into(),
+                })))
             }
             pub fn id(&self) -> Result<Commitment, Error> {
                 if let Some(id) = self.cached_id.get() {
@@ -1069,6 +1096,9 @@ impl TipGraph {
             effective = Cow::Owned(effective.without(&waiting));
         }
         Ok(GraphCuts { effective, missing })
+    }
+    pub fn misses_a_statement_named_by(&self, revocations: &RevocationSet) -> Result<bool, Error> {
+        Ok(!self.graph_cuts(revocations)?.missing.is_empty())
     }
     pub fn effective_revocations<'a>(
         &self,

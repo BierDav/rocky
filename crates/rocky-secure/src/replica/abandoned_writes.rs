@@ -10,6 +10,7 @@ fn left_out(unsealed: &BTreeSet<u64>, covered: Option<u64>) -> impl Iterator<Ite
     unsealed.range(after_the_cover..).copied()
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct SeenAuthors {
     sealed: BTreeMap<WriterId, u64>,
     pub(super) marks: BTreeMap<WriterId, u64>,

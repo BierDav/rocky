@@ -257,6 +257,13 @@ impl Check<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowsOfARule {
+    Held,
+    WaitForAKey,
+    NotHeld,
+}
+
 enum Evaluated {
     Rows(Vec<Vec<SqlValue>>),
     Overflow,
@@ -378,8 +385,9 @@ impl<A: RowApplication> Inner<A> {
             if let Check::Assertion {
                 tables, partition, ..
             } = check
-                && !self.holds_rows_of(tables, partition).await?
+                && self.rows_of_a_rule(tables, partition).await? != RowsOfARule::Held
             {
+                settled.leave_a_rule_unchecked();
                 continue;
             }
             match self.evaluate(check, settled).await? {
@@ -416,37 +424,53 @@ impl<A: RowApplication> Inner<A> {
             .map(|((check, _), _)| check.failure()))
     }
 
-    async fn holds_rows_of(
+    pub(super) async fn rows_of_a_rule(
         &self,
         tables: &[String],
         partition: &[SqlValue],
-    ) -> Result<bool, Error> {
+    ) -> Result<RowsOfARule, Error> {
+        let mut found = RowsOfARule::Held;
+        for name in tables {
+            match self.rows_of_a_table(name, partition).await? {
+                RowsOfARule::Held => {}
+                RowsOfARule::WaitForAKey => found = RowsOfARule::WaitForAKey,
+                RowsOfARule::NotHeld => return Ok(RowsOfARule::NotHeld),
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) async fn rows_of_a_table(
+        &self,
+        name: &str,
+        partition: &[SqlValue],
+    ) -> Result<RowsOfARule, Error> {
         let corrupt = || Error::Corrupt("assertion table".into());
         let typed = self.workspace.typed.as_ref().ok_or_else(corrupt)?;
         let schema = typed.rows.schema();
-        for name in tables {
-            let projected = typed.by_name(name).ok_or_else(corrupt)?;
-            let logical = schema.table(name).ok_or_else(corrupt)?;
-            let scope = if logical.partition_by.is_empty() {
-                Some(projected.scope)
-            } else {
-                let mut registered = None;
-                for (scope, tuple) in &self.partitions {
-                    if scope.table == projected.scope.table
-                        && super::super::partition::partition_values(schema, logical, tuple)?
-                            == partition
-                    {
-                        registered = Some(*scope);
-                    }
+        let Some(projected) = typed.by_name(name) else {
+            return Ok(RowsOfARule::NotHeld);
+        };
+        let logical = schema.table(name).ok_or_else(corrupt)?;
+        let scope = if logical.partition_by.is_empty() {
+            Some(projected.scope)
+        } else {
+            let mut registered = None;
+            for (scope, tuple) in &self.partitions {
+                if scope.table == projected.scope.table
+                    && super::super::partition::partition_values(schema, logical, tuple)?
+                        == partition
+                {
+                    registered = Some(*scope);
                 }
-                registered
-            };
-            match scope {
-                Some(scope) if self.holds_rows(scope).await? => {}
-                _ => return Ok(false),
             }
-        }
-        Ok(true)
+            registered
+        };
+        Ok(match scope {
+            Some(scope) if self.holds_rows(scope).await? => RowsOfARule::Held,
+            Some(scope) if self.settles_later(scope).await? => RowsOfARule::WaitForAKey,
+            _ => RowsOfARule::NotHeld,
+        })
     }
 
     async fn before_the_transaction<T>(

@@ -247,7 +247,27 @@ impl NativeSession {
         scope: ResourceScope,
         quota: usize,
     ) -> Result<CatchUp, Error> {
+        self.meet_on_one_tip(replica).await?;
+        match self.trade_on_one_tip(replica, scope, quota).await {
+            Err(error) => {
+                self.meet_again_after(replica, error).await?;
+                self.trade_on_one_tip(replica, scope, quota).await
+            }
+            traded => traded,
+        }
+    }
+
+    async fn trade_on_one_tip<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scope: ResourceScope,
+        quota: usize,
+    ) -> Result<CatchUp, Error> {
         self.ensure_holding(replica, &[scope]).await?;
+        #[cfg(any(test, feature = "qualification"))]
+        if let SessionIo::Channel(io) = &self.stream {
+            io.record_trade();
+        }
         let lacked = match replica.recorded_frontier(self.peer, scope).await? {
             Some(recorded) => Some(
                 replica
@@ -270,6 +290,7 @@ impl NativeSession {
         self.ensure_holding(replica, &[scope]).await?;
         self.acquire_required_migrations(replica).await?;
         let window = self.receive_window().await?;
+        self.announce().await?;
         let work = self.working();
         let report = self.transfer.start().run(async {
             tokio::select! {
@@ -282,7 +303,7 @@ impl NativeSession {
         if !report.exhausted && !report.behind && report.state.is_none() {
             self.resolve_revoked_heads(replica, scope).await?;
             if !report.stalled() {
-                replica.restored(scope).await?;
+                replica.pulled(scope).await?;
                 replica.release_unlisted(scope).await?;
             }
         }
@@ -407,6 +428,7 @@ impl NativeSession {
             #[cfg(test)]
             self.cut_at(RowCut::Page(report.pages))?;
             if page.behind {
+                replica.peer_deleted(self.peer, page.frontier).await;
                 report.behind = true;
                 break;
             }
@@ -491,6 +513,9 @@ impl NativeSession {
         replica
             .acknowledge_frontier(self.peer, &self.credentials, &lower)
             .await?;
+        if let SessionIo::Channel(io) = &self.stream {
+            io.note_peer_report(&lower);
+        }
         let mut offered = Offered::new(&lower);
         let mut export = RangeExport::start(replica, lower).await?;
         let mut grant = Grant::new(self, budget);
@@ -590,6 +615,7 @@ impl NativeSession {
             .acknowledge_frontier(self.peer, &self.credentials, &frontier)
             .await?;
         if let SessionIo::Channel(io) = &self.stream {
+            io.note_peer_report(&frontier);
             io.record_peer_window_progress();
         }
         Ok(())

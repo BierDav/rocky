@@ -33,15 +33,32 @@ impl<T: Clone> DerefMut for Shared<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingAccess {
+    None,
+    Lists,
+    Credentials,
+}
+impl PendingAccess {
+    pub(super) fn any(self) -> bool {
+        self != Self::None
+    }
+    pub(super) fn credentials(self) -> bool {
+        self == Self::Credentials
+    }
+}
+
 struct Published {
     settings: Shared<Settings>,
     authority: LocalAuthority,
+    access_pending: PendingAccess,
 }
 impl Published {
     fn new(settings: &Shared<Settings>) -> Self {
         Self {
             settings: settings.clone(),
             authority: settings.local_authority(),
+            access_pending: PendingAccess::None,
         }
     }
 }
@@ -71,6 +88,17 @@ impl SettingsCell {
             published: &self.published,
         })
     }
+    pub(super) fn access_applied(&self, installed: &Shared<Settings>) {
+        let mut current = self
+            .published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.settings.credentials == installed.credentials
+            && current.settings.groups == installed.groups
+        {
+            current.access_pending = PendingAccess::None;
+        }
+    }
     pub fn published(&self) -> Shared<Settings> {
         self.published
             .read()
@@ -93,10 +121,25 @@ pub struct SettingsGuard<'a> {
 }
 impl SettingsGuard<'_> {
     fn publish(&self) {
-        *self
+        let mut current = self
             .published
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Published::new(&self.held);
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = Published::new(&self.held);
+        let credentials_changed = current.settings.credentials != self.held.credentials;
+        let groups_changed = current.settings.groups != self.held.groups;
+        next.access_pending = match (current.access_pending, credentials_changed, groups_changed) {
+            (PendingAccess::Credentials, _, _) | (_, true, _) => PendingAccess::Credentials,
+            (PendingAccess::Lists, false, _) | (_, false, true) => PendingAccess::Lists,
+            (PendingAccess::None, false, false) => PendingAccess::None,
+        };
+        *current = next;
+    }
+    pub(super) fn pending_access(&self) -> PendingAccess {
+        self.published
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .access_pending
     }
     async fn relist(&self, replica: &EncryptedReplica<TypedRows>) {
         replica.configure_peers(self.held.kept()).await;

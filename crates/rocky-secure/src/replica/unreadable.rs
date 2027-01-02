@@ -73,10 +73,10 @@ impl<A: RowApplication> Inner<A> {
             .await
     }
     async fn forget_scope_data(&mut self, scope: ResourceScope) -> Result<Option<i64>, Error> {
+        self.forget_held_asides(scope).await?;
         let blob = encode(&scope)?;
         let id = self.find_scope_id(scope).await?;
-        self.remember_own_logs(scope, WritesOfClearedLog::Deleted)
-            .await?;
+        self.remember_own_logs(scope).await?;
         if let Some(id) = id
             && self.log(id, self.config.node.public_key()).await?.is_some()
         {
@@ -385,8 +385,13 @@ impl<A: RowApplication> Inner<A> {
 const SCRUB_CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl<A: RowApplication> EncryptedReplica<A> {
-    #[cfg(test)]
-    pub(crate) async fn forget_scope_for_test(&self, scope: ResourceScope) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn fail_to_settle_once_for_test(&self) {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        inner.fails_to_settle_once = true;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn forget_scope_for_test(&self, scope: ResourceScope) {
         let mut inner = self.inner.lock(crate::replica::Class::Background).await;
         transaction!(inner, |inner| inner.forget_scope_data(scope).await).unwrap();
         inner.publish_revision().await.unwrap();

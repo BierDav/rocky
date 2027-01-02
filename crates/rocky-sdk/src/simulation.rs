@@ -8,6 +8,8 @@ mod regressions;
 mod relational;
 mod relational_tests;
 mod renewal;
+mod replaced_keys;
 mod round_trips;
 mod schedule;
+mod set_aside;
 mod tests;

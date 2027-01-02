@@ -110,6 +110,16 @@ impl ReadState {
         Ok(())
     }
 }
+enum Since {
+    Anytime,
+    ItsTransactionBegan,
+}
+#[derive(Default)]
+pub(super) struct ReadsOfAWrite {
+    pub always: BTreeSet<String>,
+    pub unless_found: BTreeSet<String>,
+}
+
 impl<A: RowApplication> Inner<A> {
     async fn read_state(&self, status: &SessionStatus) -> Result<Arc<ReadState>, Error> {
         let mut unavailable = BTreeMap::new();
@@ -119,7 +129,7 @@ impl<A: RowApplication> Inner<A> {
                 for table in &typed.tables {
                     let available = match &readiness {
                         Ok(readiness) => {
-                            self.table_availability(typed, readiness, table, status)
+                            self.table_availability(typed, readiness, table, status, false)
                                 .await
                         }
                         Err(error) => Err(group::shared(error)),
@@ -327,6 +337,47 @@ impl<A: RowApplication> Inner<A> {
         tables: &BTreeSet<String>,
         status: &SessionStatus,
     ) -> Result<(), Error> {
+        self.available(tables, status, Since::Anytime).await
+    }
+    pub(super) async fn available_to_a_write(
+        &self,
+        tables: &BTreeSet<String>,
+        status: &SessionStatus,
+    ) -> Result<(), Error> {
+        self.available(tables, status, Since::ItsTransactionBegan)
+            .await
+    }
+    pub(super) fn reads_of_a_write(&self, sql: &str, params: &[SqlValue]) -> ReadsOfAWrite {
+        let mut reads = ReadsOfAWrite::default();
+        let analyzed = match crate::statement::analyze(sql, |_| None) {
+            Ok(analyzed) if analyzed.kind != crate::statement::Kind::Read => analyzed,
+            _ => return reads,
+        };
+        reads.always = analyzed.reads;
+        let (Some(typed), Some(target), true) = (
+            &self.workspace.typed,
+            analyzed.target,
+            analyzed.kind != crate::statement::Kind::Insert,
+        ) else {
+            return reads;
+        };
+        let schema = typed.rows.schema();
+        let by_its_key = schema.table(&target).is_some_and(|table| {
+            let key = &table.primary_key;
+            rocky_storage::partition_sql::names_one_key(sql, params, &schema.views, key)
+        });
+        match by_its_key {
+            true => reads.unless_found.insert(target),
+            false => reads.always.insert(target),
+        };
+        reads
+    }
+    async fn available(
+        &self,
+        tables: &BTreeSet<String>,
+        status: &SessionStatus,
+        since: Since,
+    ) -> Result<(), Error> {
         let Some(typed) = &self.workspace.typed else {
             return Ok(());
         };
@@ -343,8 +394,10 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         let readiness = self.readiness(typed.domain).await?;
+        let nothing_waits =
+            matches!(since, Since::ItsTransactionBegan) && readiness.nothing_waits();
         for projected in projected {
-            self.table_availability(typed, &readiness, projected, status)
+            self.table_availability(typed, &readiness, projected, status, nothing_waits)
                 .await?;
         }
         Ok(())
@@ -355,6 +408,7 @@ impl<A: RowApplication> Inner<A> {
         readiness: &blockers::DomainReadiness,
         projected: &typed::Projected,
         status: &SessionStatus,
+        nothing_waits: bool,
     ) -> Result<(), Error> {
         let scope = projected.scope;
         blockers::refuse(self.readable_in(readiness, scope).await?)?;
@@ -368,6 +422,8 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         } else if !self.holds(scope).await? {
             Unavailable::NotHeld
+        } else if nothing_waits {
+            return Ok(());
         } else if self.restoring(scope).await?
             || (self.engine_matches() && self.pending_leaves_incomplete(scope).await?)
         {

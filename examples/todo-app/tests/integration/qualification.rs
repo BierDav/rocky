@@ -166,6 +166,7 @@ async fn three_devices_editing_one_list_converge_at_the_next_seal() -> Result<()
 async fn offline_edits_across_a_routine_seal_replay_in_the_successor_tip() -> Result<(), Failure> {
     let mut world = World::new().await?;
     let phone = world.join("phone", Role::Full).await?;
+    let tablet = world.join("tablet", Role::Full).await?;
     world.sync().await?;
     let laptop = world.admin().clone();
     let list = laptop.create_list("Errands").await?.id;
@@ -173,7 +174,9 @@ async fn offline_edits_across_a_routine_seal_replay_in_the_successor_tip() -> Re
     world.sync().await?;
     let opened = laptop.database().tip_status().await?.tip;
 
-    phone.database().set_sync(rocky_sdk::SyncMode::Off).await?;
+    for away in [&phone, &tablet] {
+        away.database().set_sync(rocky_sdk::SyncMode::Off).await?;
+    }
     let late = [
         phone.add(list, "Milk").await?.token,
         phone.raise_priority(list, post).await?,
@@ -185,16 +188,27 @@ async fn offline_edits_across_a_routine_seal_replay_in_the_successor_tip() -> Re
         tokens.push(laptop.add(list, &format!("Item {index}")).await?.token);
     }
     tokens.push(laptop.add(list, "Bread").await?.token);
+    let nobody_reached = laptop.database().sync_now().await.err();
+    assert!(
+        nobody_reached.is_some_and(|error| matches!(
+            error.kind(),
+            rocky_sdk::ErrorKind::Service(rocky_sdk::ServiceError::NoPeerReached(_))
+        )),
+        "a pass that reaches no peer says so while the others are off"
+    );
+    assert_eq!(
+        laptop.database().tip_status().await?.tip,
+        opened,
+        "an admin device alone seals nothing on its own"
+    );
+    tablet
+        .database()
+        .set_sync(rocky_sdk::SyncMode::Manual)
+        .await?;
     let sealed = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let offline_phone = laptop.database().sync_now().await.err();
-            assert!(
-                offline_phone.is_some_and(|error| matches!(
-                    error.kind(),
-                    rocky_sdk::ErrorKind::Service(rocky_sdk::ServiceError::NoPeerReached(_))
-                )),
-                "a pass that reaches no peer says so while the phone is off"
-            );
+            tablet.database().sync_now().await?;
+            laptop.database().sync_now().await?;
             let tip = laptop.database().tip_status().await?.tip;
             if tip != opened {
                 return Ok::<_, Failure>(tip);
@@ -212,7 +226,7 @@ async fn offline_edits_across_a_routine_seal_replay_in_the_successor_tip() -> Re
         .await?;
     world.sync().await?;
     tokens.extend(late);
-    let devices = [&laptop, &phone];
+    let devices = [&laptop, &phone, &tablet];
     let (todos, outcomes) = converged(&devices, &tokens).await?;
     assert!(
         todos.iter().any(|todo| todo.title == "Milk"),

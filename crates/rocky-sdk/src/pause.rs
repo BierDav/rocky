@@ -5,6 +5,8 @@ pub(crate) enum Point {
     Bootstrap,
     #[cfg(test)]
     ResolvingSavedContacts,
+    PublishingSchema,
+    CheckingMissedSeals,
     Teardown,
     Succeeding,
     BootstrapIntentLoaded,

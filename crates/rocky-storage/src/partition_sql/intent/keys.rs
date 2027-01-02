@@ -1,4 +1,6 @@
-use super::{Bindings, Checked, IntentRefusal, SplitError, prepare, target, value};
+use super::{
+    Bindings, Checked, IntentRefusal, Proof, SplitError, prepare, proof, propagate, target, value,
+};
 use rocky_core::SqlValue;
 use sqlparser::ast::*;
 use std::{collections::BTreeMap, ops::ControlFlow};
@@ -54,6 +56,46 @@ pub fn check_key_writes(
         }
     }
     Ok(())
+}
+
+pub fn names_one_key(
+    sql: &str,
+    params: &[SqlValue],
+    views: &[rocky_core::LogicalView],
+    key: &[String],
+) -> bool {
+    let Ok(prepared) = prepare(sql, views) else {
+        return false;
+    };
+    let selection = match &prepared.statement {
+        Statement::Update(update) => update.selection.as_ref(),
+        Statement::Delete(delete) => delete.selection.as_ref(),
+        _ => None,
+    };
+    let (Some(selection), Ok((table, alias))) = (selection, target(&prepared.statement)) else {
+        return false;
+    };
+    let mut bindings = Bindings {
+        params,
+        placeholders: BTreeMap::new(),
+        values: BTreeMap::new(),
+        numbers: BTreeMap::new(),
+    };
+    if prepared.statement.visit(&mut bindings).is_break() || bindings.bind().is_err() {
+        return false;
+    }
+    let alias = alias.unwrap_or_else(|| table.clone());
+    let mut found = Proof::default();
+    proof(selection, &[(table, alias.clone())], &bindings, &mut found);
+    propagate(&mut found);
+    !key.is_empty()
+        && key.iter().all(|column| {
+            let column = (alias.clone(), column.to_ascii_lowercase());
+            found
+                .values
+                .get(&column)
+                .is_some_and(|values| values.len() == 1)
+        })
 }
 
 pub fn fill_generated_ids<E>(

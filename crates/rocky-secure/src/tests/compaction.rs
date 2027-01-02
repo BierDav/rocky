@@ -100,6 +100,27 @@ pub(super) async fn seal(lineage: &Lineage, replica: &Replica) -> SignedSeal {
     let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
     publish_seal(lineage, replica, sign_seal(lineage, tip, frontier)).await
 }
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn seal_matching(
+    lineage: &Lineage,
+    replica: &Replica,
+    accepts: impl Fn(Commitment) -> bool,
+) -> SignedSeal {
+    for attempt in 0..256 {
+        let tip = replica.followed_tip().await;
+        let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
+        let seal = sign_seal(lineage, tip, frontier);
+        if accepts(seal.id().unwrap()) {
+            return publish_seal(lineage, replica, seal).await;
+        }
+        insert(replica, &format!("n{attempt}"), "more").await;
+    }
+    panic!("no winning sibling")
+}
+
 pub(super) async fn publish_seal(
     lineage: &Lineage,
     replica: &Replica,
@@ -627,6 +648,14 @@ pub(super) async fn import_checkpoint_with(
     let report = target.finish_rebootstrap(scope).await.unwrap();
     assert_eq!(report.checkpoint, checkpoint);
     report
+}
+pub(super) async fn meets_a_third_device(
+    lineage: &Lineage,
+    replica: &Replica,
+    third: &Replica,
+    _scopes: &[ResourceScope],
+) {
+    crate::tests::exchange_graphs(replica, third, lineage.domain).await;
 }
 async fn stage_checkpoint_with(
     credentials: rocky_credentials::CredentialChain,
@@ -1184,7 +1213,8 @@ async fn pruning_at_seals_bounds_replayed_rows_and_keeps_own_outcomes() {
         let pruned = a.pruned_sealed_positions(lineage.domain).await.unwrap();
         for (transaction, position) in &pruned {
             assert_eq!(
-                position, &placed[transaction].0,
+                position,
+                &crate::PrunedPosition::At(placed[transaction].0.clone()),
                 "a pruned write reports the place its seal gave it"
             );
         }
@@ -1422,6 +1452,7 @@ pub(in crate::tests) mod audit;
 #[cfg(not(target_family = "wasm"))]
 mod author_history;
 mod bounded;
+mod carried_ledgers;
 mod cascades;
 mod deferred;
 mod eligibility;
@@ -1429,6 +1460,7 @@ mod identities;
 mod lost_bases;
 #[cfg(not(target_family = "wasm"))]
 mod measurement;
+mod moving_tips;
 mod open_members;
 mod outdated_bases;
 mod own;
@@ -1441,6 +1473,7 @@ mod receipts;
 mod relief;
 pub(super) mod revoked_signers;
 mod scope_local;
+mod settled_visits;
 mod staged_batches;
 mod staged_switches;
 mod wanted;

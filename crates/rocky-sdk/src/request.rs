@@ -98,6 +98,12 @@ pub(crate) enum Request {
     DeviceCredential(Reply<crate::extension::DeviceCredential>),
     SignExtension(Vec<u8>, Reply<rocky_credentials::Signature>),
     ApproveCheckpoint(crate::CheckpointId, Reply<()>),
+    RowsSetAside(
+        Box<crate::Blocker>,
+        Option<[u8; 32]>,
+        Reply<Vec<crate::SavedRow>>,
+    ),
+    GiveUpLastCopy(Box<crate::Blocker>, Reply<()>),
 }
 impl Request {
     pub(crate) fn allowed_during_renewal(&self) -> bool {
@@ -242,6 +248,12 @@ impl Request {
                 let _ = reply.send(Err(error));
             }
             Self::SignExtension(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::RowsSetAside(_, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::GiveUpLastCopy(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::ApproveCheckpoint(_, reply) => {

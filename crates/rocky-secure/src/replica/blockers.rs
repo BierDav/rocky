@@ -131,8 +131,12 @@ const STATE_TABLES: &[&str] = &[
 pub(super) struct DomainReadiness {
     domain: Vec<Blocker>,
     scopes: BTreeMap<ResourceScope, Vec<Blocker>>,
+    nothing_waits: bool,
 }
 impl DomainReadiness {
+    pub(super) fn nothing_waits(&self) -> bool {
+        self.nothing_waits
+    }
     fn add(&mut self, scope: ResourceScope, blocker: Blocker) {
         self.scopes.entry(scope).or_default().push(blocker);
     }
@@ -140,6 +144,12 @@ impl DomainReadiness {
         let mut blockers = self.domain.clone();
         blockers.extend(self.scopes.get(&scope).into_iter().flatten().cloned());
         blockers
+    }
+    pub(super) fn keeps_a_last_copy(&self) -> bool {
+        self.scopes
+            .values()
+            .flatten()
+            .any(|blocker| matches!(blocker.kind, BlockerKind::LastCopy { .. }))
     }
     fn all(&self) -> Vec<Blocker> {
         let mut blockers = self.domain.clone();
@@ -224,7 +234,7 @@ struct ReadinessCache {
     domains: BTreeMap<Scope, (u64, u64, ReadinessContext, Arc<DomainReadiness>)>,
 }
 #[derive(PartialEq, Eq)]
-struct ReadinessContext {
+pub(super) struct ReadinessContext {
     authority: u64,
     manifest: Commitment,
     tip: TipId,
@@ -366,8 +376,9 @@ impl<A: RowApplication> Inner<A> {
         self.readiness.cache().rederived = None;
     }
     pub(super) fn postponed_repeat(&self) -> Result<Option<std::time::Duration>, Error> {
-        let marked = self.rederive_marked.load(Ordering::Relaxed);
-        let Some(typed) = self.workspace.typed.as_ref().filter(|_| marked) else {
+        let wanted = self.rederive_marked.load(Ordering::Relaxed)
+            || self.unchecked_rules.wait_for_a_rebuild();
+        let Some(typed) = self.workspace.typed.as_ref().filter(|_| wanted) else {
             return Ok(None);
         };
         let stamp = self.alignment_stamp(typed.domain)?;
@@ -423,7 +434,7 @@ impl<A: RowApplication> Inner<A> {
         });
     }
 
-    fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
+    pub(super) fn readiness_context(&self, domain: Scope) -> Result<ReadinessContext, Error> {
         let time = now()?;
         let custody = if self.device_credential_valid(time) {
             self.custody_scopes(time)?
@@ -508,6 +519,13 @@ impl<A: RowApplication> Inner<A> {
                 unaligned.insert(need.scope);
                 unaligned.extend(self.linked_resource_scopes(need.scope)?);
             }
+            if let Some(kind) = self.last_copy(need.scope).await? {
+                readiness.add(
+                    need.scope,
+                    blocker(scope_label(&need.scope), kind, ClearsBy::AnyPeer),
+                );
+                continue;
+            }
             readiness.add(
                 need.scope,
                 blocker(
@@ -559,12 +577,17 @@ impl<A: RowApplication> Inner<A> {
         }
         let mut rederiving = BTreeSet::new();
         let mut followed = None;
+        readiness.nothing_waits = true;
         for record in rows(
             &self.conn,
-            &format!("SELECT s.scope,MAX(r.marked) FROM (SELECT scope AS id,1 AS marked FROM secure_replayed_rederive UNION ALL SELECT id,0 FROM ({})) r CROSS JOIN secure_scope_state s ON s.id=r.id GROUP BY s.id", super::compaction::TABLES_WITH_UNPROVEN_CUTS),
+            &format!("SELECT s.scope,MAX(r.marked) FROM (SELECT scope AS id,1 AS marked FROM secure_replayed_rederive UNION ALL SELECT id,0 FROM ({})) r CROSS JOIN secure_scope_state s ON s.id=r.id GROUP BY s.id UNION ALL SELECT NULL,0 WHERE EXISTS(SELECT 1 FROM secure_operations INDEXED BY secure_operations_pending WHERE status='pending') OR EXISTS(SELECT 1 FROM secure_restoration_guards)", super::compaction::TABLES_WITH_UNPROVEN_CUTS),
         )
         .await?
         {
+            if matches!(record.as_slice(), [SqlValue::Null, _]) {
+                readiness.nothing_waits = false;
+                continue;
+            }
             let [SqlValue::Blob(bytes), SqlValue::Integer(marked)] = record.as_slice() else {
                 return Err(Error::Corrupt("rederived scope".into()));
             };
@@ -720,6 +743,21 @@ impl<A: RowApplication> Inner<A> {
         {
             blockers.retain(|blocker| !matches!(blocker.kind, BlockerKind::SealRebootstrap { .. }));
         }
+        if readiness.keeps_a_last_copy() {
+            blockers.retain(|blocker| !matches!(blocker.kind, BlockerKind::LostCompaction));
+        }
+        if blockers
+            .iter()
+            .any(|blocker| matches!(blocker.kind, BlockerKind::LastCopy { .. }))
+            && !self.table_was_cleared(scope).await?
+        {
+            blockers.retain(|blocker| {
+                !matches!(
+                    blocker.kind,
+                    BlockerKind::LastCopy { .. } | BlockerKind::Rederiving { .. }
+                )
+            });
+        }
         Ok(blockers)
     }
     pub(super) async fn line_node_blockers(&self) -> Result<Vec<Blocker>, Error> {
@@ -756,6 +794,29 @@ impl<A: RowApplication> Inner<A> {
             BlockerKind::LineNode { failure },
             clears_by,
         )])
+    }
+    pub(super) async fn new_log_blocker(&self) -> Result<Option<Blocker>, Error> {
+        let Some((domain, _)) = &self.workspace.followed else {
+            return Ok(None);
+        };
+        if !self.author_needs_a_new_log().await? {
+            return Ok(None);
+        }
+        let failure = self.line_node_failure.clone();
+        let clears_by = failure
+            .as_ref()
+            .map_or(ClearsBy::LocalWork, LineNodeFailure::clears_by);
+        Ok(Some(blocker(
+            domain_label(domain),
+            BlockerKind::LineNode { failure },
+            clears_by,
+        )))
+    }
+    pub(super) async fn refuse_write(&self, mut blockers: Vec<Blocker>) -> Result<(), Error> {
+        if !blockers.is_empty() {
+            blockers.extend(self.new_log_blocker().await?);
+        }
+        refuse(blockers)
     }
     pub(super) async fn signing_author(&self) -> Result<&identity::NodeAuthor, Error> {
         match &self.node_author {
@@ -1139,6 +1200,23 @@ fn blocker_domains<A: RowApplication>(inner: &Inner<A>) -> BTreeSet<Scope> {
 }
 fn listed(mut blockers: Vec<Blocker>, pending: PendingCounts) -> Vec<Blocker> {
     blockers.extend(pending.blockers());
+    let awaits_a_base: BTreeSet<_> = blockers
+        .iter()
+        .filter(|blocker| {
+            matches!(
+                blocker.kind,
+                BlockerKind::Importing
+                    | BlockerKind::StagedImport { .. }
+                    | BlockerKind::SealRebootstrap { .. }
+                    | BlockerKind::UnlistedCheckpoint { .. }
+            )
+        })
+        .map(|blocker| blocker.scope.clone())
+        .collect();
+    blockers.retain(|blocker| {
+        !matches!(blocker.kind, BlockerKind::OnlyInPeersBase { .. })
+            || !awaits_a_base.contains(&blocker.scope)
+    });
     blockers.sort();
     blockers.dedup();
     blockers
@@ -1153,8 +1231,10 @@ impl<A: RowApplication> Inner<A> {
     }
     async fn state_listing(&self) -> Result<Vec<Blocker>, Error> {
         let mut blockers = self.line_node_blockers().await?;
+        blockers.extend(self.new_log_blocker().await?);
         blockers.extend(self.scope_state_blockers().await?);
         blockers.extend(self.lane_blockers().await?);
+        blockers.extend(self.writes_only_in_peers_bases().await?);
         Ok(blockers)
     }
 }

@@ -1308,6 +1308,11 @@ async fn a_late_write_a_removal_no_longer_applies_is_dropped_loudly() -> Result<
         reason: rocky_sdk::DropReason::Schema,
     };
     while !late.events.next().await?.dropped.contains(&dropped) {}
+    late.owner.database.seal_status().await?;
+    for _ in ["the seal", "what follows from it"] {
+        sync(&late.bob).await;
+        sync(&late.owner).await;
+    }
     assert_eq!(
         late.bob.database.transaction_outcome(tea).await?,
         Some(rocky_sdk::TransactionOutcome::Dropped {
@@ -1491,7 +1496,9 @@ async fn an_admin_sees_the_schema_version_each_device_last_reported() -> Result<
     });
     owner.close().await;
 
+    hub.set_down("owner", "bob", true);
     let owner = reopen(&dirs("owner"), &memoed(), network("owner")).await?;
+    hub.set_down("owner", "bob", false);
     let reported = reported_schemas(&owner).await?;
     assert!(
         reported.contains(&(own.clone(), Some(2))) && reported.contains(&(bobs.clone(), None)),

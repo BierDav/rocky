@@ -31,6 +31,7 @@ impl Traffic {
 struct Queue {
     free: [Instant; 2],
     traffic: Traffic,
+    frames: Option<[Vec<usize>; 2]>,
 }
 
 struct Stamp {
@@ -101,12 +102,18 @@ impl Path {
             queue: Arc::new(Mutex::new(Queue {
                 free: [Instant::now(); 2],
                 traffic: Traffic::default(),
+                frames: std::env::var_os("ROCKY_LINK_FRAMES").map(|_| Default::default()),
             })),
         }
     }
 
     pub(crate) fn take(&self) -> Traffic {
-        std::mem::take(&mut self.queue.lock().unwrap().traffic)
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(frames) = &mut queue.frames {
+            println!("frame bytes from {} and back {:?}", self.origin, frames);
+            frames.iter_mut().for_each(Vec::clear);
+        }
+        std::mem::take(&mut queue.traffic)
     }
 
     fn next_hop(&self, from: usize) -> usize {
@@ -178,6 +185,7 @@ impl Path {
         let (depart, mut under_way) = mpsc::unbounded_channel();
         let room = Arc::new(Semaphore::new(BYTES_IN_FLIGHT));
         let departures = async move {
+            let mut messages = super::MessageCounter::default();
             let mut chunk = vec![0; CHUNK];
             loop {
                 let read = from.read(&mut chunk).await.unwrap_or(0);
@@ -192,6 +200,9 @@ impl Path {
                         last.0 = forward;
                         last.1 += 1;
                     }
+                }
+                if let Some(frames) = &mut self.queue.lock().unwrap().frames {
+                    messages.record(&chunk[..read], |size| frames[direction].push(size));
                 }
                 let bytes = chunk[..read].to_vec();
                 let arrives = self.depart(direction, read);

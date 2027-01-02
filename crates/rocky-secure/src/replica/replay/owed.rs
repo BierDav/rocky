@@ -157,15 +157,22 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         let unproven = self.unproven_tables(&decided).await?;
+        let mut unchecked = BTreeSet::new();
+        for transaction in owed.keys() {
+            if self.has_a_rule_to_check_again(*transaction).await? {
+                unchecked.insert(*transaction);
+            }
+        }
         owed.retain(|transaction, stated_except_in| {
             let proven = decided
                 .get(transaction)
                 .is_none_or(|known| !known.after_a_seal || known.logs.is_disjoint(&unproven));
-            if !proven {
+            let settled = proven && !unchecked.contains(transaction);
+            if !settled {
                 ready.retain(|log| !stated_except_in.contains(log));
                 waits = true;
             }
-            proven
+            settled
         });
         self.owed_outcomes.stop_looking(ready, waits);
         Ok(owed
@@ -268,7 +275,10 @@ impl<A: RowApplication> Inner<A> {
         for row in collect_rows(
             self.conn
                 .query(
-                    "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' ORDER BY r.txn,r.member",
+                    format!(
+                        "SELECT r.txn,r.member,r.scope,r.era,r.clock,r.dropped,o.record FROM secure_replayed r LEFT JOIN secure_outcomes o ON o.txn=r.txn AND o.publisher=? WHERE r.sealed=0 AND r.members>1 AND r.dropped IS NOT 'admission' AND NOT EXISTS(SELECT 1 FROM secure_replayed WHERE txn=r.txn AND {}) ORDER BY r.txn,r.member",
+                        super::unchecked::WAITING
+                    ),
                     [node.as_bytes().to_vec()],
                 )
                 .await?,
@@ -386,6 +396,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         let time = crate::now().unwrap();
         inner.take_owed_outcomes(time).await.unwrap().len()
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) async fn state_owed_outcomes_for_test(&self, time: u64) {
+        self.state_owed_outcomes(time).await.unwrap();
     }
     pub(in crate::replica) async fn state_owed_outcomes(&self, time: u64) -> Result<(), Error> {
         let (owed, unfinished) = {

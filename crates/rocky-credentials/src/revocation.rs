@@ -436,6 +436,30 @@ impl TryFrom<Vec<SignedRevocation>> for RevocationSet {
         Ok(set)
     }
 }
+struct Linked {
+    people: BTreeSet<PublicKey>,
+    devices: BTreeSet<crate::PeerId>,
+}
+impl Linked {
+    fn in_certificates<'a>(certificates: impl Iterator<Item = &'a SignedCapability>) -> Self {
+        let (people, devices) = certificates
+            .map(|certificate| {
+                let device = crate::PeerId::of(certificate.capability.subject);
+                (certificate.issuer, device)
+            })
+            .unzip();
+        Self { people, devices }
+    }
+    fn ended_by(&self, signed: &SignedRevocation) -> bool {
+        let statement = &signed.statement;
+        statement.subjects().any(|key| self.people.contains(key))
+            || statement
+                .nodes
+                .iter()
+                .any(|node| self.devices.contains(node))
+    }
+}
+
 impl RevocationSet {
     pub fn new() -> Self {
         Self::default()
@@ -745,24 +769,26 @@ impl RevocationSet {
         other.verify(publisher, app)?;
         let mut next = self.clone();
         next.bind(other.database.as_deref().copied())?;
+        for (id, certificate) in &other.certificates {
+            if !next.certificates.contains_key(id) {
+                next.hold_checked(*id, certificate.clone())?;
+            }
+        }
+        let linked = Linked::in_certificates(next.certificates.values());
         let mut added = Vec::new();
         for (id, signed) in &other.statements {
             if self.statements.contains_key(id) {
                 continue;
             }
             signed.verify_historic(publisher, app)?;
-            if signed.live(time) && next.insert(signed.clone())? {
+            if (signed.live(time) || linked.ended_by(signed)) && next.insert(signed.clone())? {
                 added.push(signed.clone());
             }
         }
-        for (id, certificate) in &other.certificates {
-            if !next.certificates.contains_key(id) {
-                next.hold_checked(*id, certificate.clone())?;
-            }
-        }
         let live = next.pruned(time);
-        next = next
-            .retain_statements(|id, signed| signed.live(time) || expired_but_needed.contains(id));
+        next = next.retain_statements(|id, signed| {
+            signed.live(time) || expired_but_needed.contains(id) || linked.ended_by(signed)
+        });
         if next.check_size().is_err() {
             live.check_size()?;
             next = live;
@@ -918,9 +944,11 @@ impl RevocationSet {
             .peekable();
         known.peek().is_some()
             && known.all(|certificate| {
-                self.subjects.contains(&certificate.issuer)
-                    || self.ends_node_of(certificate.issuer, certificate.capability.subject, false)
+                self.ends_device_of(certificate.issuer, certificate.capability.subject)
             })
+    }
+    pub fn ends_device_of(&self, identity: PublicKey, node: PublicKey) -> bool {
+        self.subjects.contains(&identity) || self.ends_node_of(identity, node, false)
     }
     pub fn revokes(&self, key: &PublicKey) -> bool {
         self.subjects.contains(key) || self.revokes_reference(&crate::PeerId::of(*key))

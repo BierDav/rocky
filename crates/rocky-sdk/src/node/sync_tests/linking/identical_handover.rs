@@ -8,25 +8,7 @@ async fn an_identical_handover_keeps_the_second_saved_contact_in_the_same_pass()
             let root = tempfile::tempdir()?;
             let hub = Arc::new(Hub::default());
             let owner = Owner::create(root.path(), &hub).await?;
-            let joined = async |name: &str| -> Result<(Configuration, Hosted), Failure> {
-                let config = configuration(&root.path().join(name), &hub, name)?
-                    .identity(Arc::new(crate::IdentityKey::generate()));
-                let invitation = owner
-                    .hosted
-                    .database
-                    .invite(crate::Invite::new(crate::Access::Full))
-                    .await?;
-                let device = Database::host(
-                    &config,
-                    Install::Invited {
-                        code: invitation.code.clone(),
-                    },
-                    Arc::default(),
-                )
-                .await?;
-                device.database.first_pull_result().await?;
-                Ok((config, device))
-            };
+            let joined = |name| joined_fully(&owner, root.path(), &hub, name);
             let (_, writer) = joined("writer").await?;
             let (config, reader) = joined("reader").await?;
             let mut contacts = Vec::new();

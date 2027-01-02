@@ -9,7 +9,7 @@ struct Reader {
     conn: ScopedConnection,
     opening: tokio::sync::Mutex<tips::OpeningTips>,
     format_checked: bool,
-    found_sidecars: bool,
+    opened: Option<rocky_platform::fs::FileIdentity>,
 }
 
 impl ReplicaFile {
@@ -51,6 +51,7 @@ impl ReplicaFile {
         &self,
         scope: rocky_core::Scope,
         publisher: PublicKey,
+        device: PublicKey,
         from: Option<TipId>,
     ) -> Result<Option<InstalledTipSchema>, Error> {
         let Some(reader) = self.reader()? else {
@@ -60,7 +61,8 @@ impl ReplicaFile {
             check_replica_format_of(&reader.conn).await?;
         }
         let mut opening = reader.opening.lock().await;
-        schemas::installed_tip_schema_of(&reader.conn, &mut opening, scope, publisher, from).await
+        schemas::installed_tip_schema_of(&reader.conn, &mut opening, scope, publisher, device, from)
+            .await
     }
     pub(super) fn connection(&self) -> Result<Option<&crate::sqlite::Connection>, Error> {
         Ok(self.reader()?.map(|reader| reader.conn.connection()))
@@ -68,11 +70,15 @@ impl ReplicaFile {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
-    pub(super) fn hand_over(mut self) -> tips::OpeningTips {
-        self.reader
-            .take()
-            .map(|reader| reader.opening.into_inner())
-            .unwrap_or_default()
+    pub(super) fn hand_over(self, owner: &ScopedConnection) -> Result<tips::OpeningTips, Error> {
+        let Some(reader) = self.reader.into_inner() else {
+            return Ok(tips::OpeningTips::default());
+        };
+        let mut opening = reader.opening.into_inner();
+        let same_file = reader.opened.is_some()
+            && rocky_platform::fs::identity(&self.path).ok() == reader.opened;
+        opening.hand_over(same_file.then_some(&reader.conn), owner)?;
+        Ok(opening)
     }
     fn reader(&self) -> Result<Option<&Reader>, Error> {
         if let Some(reader) = self.reader.get() {
@@ -86,39 +92,18 @@ impl ReplicaFile {
         if !rocky_platform::fs::len(&self.path).is_ok_and(|len| len > 0) {
             return Ok(None);
         }
-        let [wal, shm] = self.sidecars();
-        let found_sidecars = rocky_platform::fs::exists(&wal) || rocky_platform::fs::exists(&shm);
+        let before = rocky_platform::fs::identity(&self.path).ok();
+        let conn = ScopedConnection::new(
+            crate::sqlite::Connection::open_read_only(&self.path)?,
+            None,
+            SCHEMA,
+        );
+        let after = rocky_platform::fs::identity(&self.path).ok();
         Ok(Some(Reader {
-            conn: ScopedConnection::new(
-                crate::sqlite::Connection::open_read_only(&self.path)?,
-                None,
-                SCHEMA,
-            ),
+            conn,
+            opened: before.filter(|_| before == after),
             opening: Default::default(),
             format_checked: false,
-            found_sidecars,
         }))
-    }
-    fn sidecars(&self) -> [PathBuf; 2] {
-        ["-wal", "-shm"].map(|suffix| {
-            let mut path = self.path.as_os_str().to_os_string();
-            path.push(suffix);
-            PathBuf::from(path)
-        })
-    }
-}
-
-impl Drop for ReplicaFile {
-    fn drop(&mut self) {
-        let Some(reader) = self.reader.take() else {
-            return;
-        };
-        let created_sidecars = !reader.found_sidecars;
-        drop(reader);
-        let [wal, shm] = self.sidecars();
-        if created_sidecars && rocky_platform::fs::len(&wal).is_ok_and(|len| len == 0) {
-            let _ = rocky_platform::fs::remove_file(&wal);
-            let _ = rocky_platform::fs::remove_file(&shm);
-        }
     }
 }

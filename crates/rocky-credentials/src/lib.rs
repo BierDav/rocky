@@ -86,9 +86,9 @@ pub use signed::{
 
 pub use tips::{
     AuthorMark, BOOKMARK_MOVE_FORMAT, BookmarkMoveStatement, ChainLink, Equivocation,
-    MAX_BOOKMARK_NAME, OpensStage, PastCut, SEAL_FORMAT, SealAction, SealStatement,
-    SignedBookmarkMove, SignedSeal, SignedTipOpening, TIP_OPENING_FORMAT, TipAuthority, TipGraph,
-    TipOpeningStatement, genesis_tip,
+    HISTORY_RULES, MAX_BOOKMARK_NAME, OpensStage, Packed, PastCut, SEAL_FORMAT, SealAction,
+    SealStatement, Signatory, SignedBookmarkMove, SignedSeal, SignedTipOpening, TIP_OPENING_FORMAT,
+    TipAuthority, TipGraph, TipOpeningStatement, genesis_tip,
 };
 
 use serde::{Serialize, de::DeserializeOwned};

@@ -14,31 +14,32 @@ mod wire;
 mod writer;
 #[cfg(feature = "qualification")]
 pub use replica::CHUNK_PAGES;
-#[cfg(any(test, feature = "qualification"))]
-pub use replica::CrashPoint;
 #[cfg(any(test, feature = "test-support"))]
 pub use replica::ManualLeaseClock;
 pub use replica::{
-    AuditReport, Buffered, CheckpointPage, CheckpointState, CheckpointStatement, CheckpointStatus,
-    CiphertextPage, CompactReport, CompactionStatus, Companion, CoveredMark, CurrentValue,
-    CustodySummary, DependencyNode, EarlierEpochWrites, EncryptedReplica, EngineStatus,
-    FrameReplay, FrontierLog, GenerationStatus, HeldChange, HeldField, HeldIntent, HeldKind,
-    HeldRow, HeldSeal, HistoryUsage, InstalledTipSchema, KeyMaterial, LaneAlerts, LeftOutLog,
-    LineNode, LogPosition, MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS, MAX_PLACEMENTS,
-    MAX_SEALED_OUTCOMES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, MAX_UNCONFIGURED_PEERS,
-    MembershipRevision, MigrationMembership, MigrationPending, MigrationStorage, OpenConfig,
-    OutcomeDivergence, PUBLICATION_CHUNK_BUNDLES, PageCache, PeerRegression, PeerScopeFrontier,
-    PendingSchema, Placement, PlacementPage, PlacementRequest, ProjectionPlan, PruneBlock,
-    PruneReport, PrunedPage, Publication, ROWS_PER_FRAME, RangePage, RebootstrapReport,
-    ReceiveStatus, ReliefRequests, ReplicaDiverged, ReplicaFile, ReplicaRole, RetentionLimits,
-    RetentionPolicy, RetentionUsage, RoleConfig, SchemaConfig, SchemaDrop, SchemaStage,
-    ScopeFrontier, SealContents, SealRebootstrap, SealedOutcome, SealedOutcomes, SealedTransaction,
-    SecureCommit, SecureConfig, SecurePage, SecureRows, SecureSession, SecureSnapshot, SecureSql,
-    SecureTransaction, SessionStatus, SetSummary, SignedCheckpoint, SignedVoid, StateAdvice,
-    StoreSuperseded, TipCandidate, TipDevice, TipNodeObservation, TipObservation, TipStatement,
-    UnlistedCandidate, UpdateMode, created_name, installed_tip_schema, read_authority_entry,
-    remove_authority_entry, write_authority_entry,
+    AuditReport, AwaitedDevice, Buffered, CheckpointPage, CheckpointState, CheckpointStatement,
+    CheckpointStatus, CiphertextPage, CompactReport, CompactionStatus, Companion, CoveredMark,
+    CurrentValue, CustodySummary, DependencyNode, EarlierEpochWrites, EncryptedReplica,
+    EngineStatus, FrameReplay, FrontierLog, GenerationStatus, HeldChange, HeldField, HeldIntent,
+    HeldKind, HeldRow, HeldSeal, HistoryUsage, InstalledTipSchema, KeyMaterial, LaneAlerts,
+    LeftOutLog, LineNode, LogPosition, MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMES, MAX_BUNDLE_ROWS,
+    MAX_PLACEMENTS, MAX_SEALED_OUTCOMES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
+    MAX_UNCONFIGURED_PEERS, MembershipRevision, MigrationMembership, MigrationPending,
+    MigrationStorage, NewlySealed, OpenConfig, OutcomeDivergence, PUBLICATION_CHUNK_BUNDLES,
+    PageCache, PeerRegression, PeerScopeFrontier, PendingSchema, Placement, PlacementPage,
+    PlacementRequest, ProjectionPlan, PruneBlock, PruneReport, PrunedPage, Publication,
+    ROWS_PER_FRAME, RangePage, RebootstrapReport, ReceiveStatus, ReliefRequests, ReplicaDiverged,
+    ReplicaFile, ReplicaRole, RetentionLimits, RetentionPolicy, RetentionUsage, RoleConfig,
+    SavedRow, SchemaConfig, SchemaDrop, SchemaStage, ScopeFrontier, SealContents, SealRebootstrap,
+    SealedOutcome, SealedOutcomes, SealedTransaction, SecureCommit, SecureConfig, SecurePage,
+    SecureRows, SecureSession, SecureSnapshot, SecureSql, SecureTransaction, SessionStatus,
+    SetSummary, SignedCheckpoint, SignedVoid, StateAdvice, StoreSuperseded, TipCandidate,
+    TipDevice, TipNodeObservation, TipObservation, TipStatement, UnlistedCandidate, UpdateMode,
+    created_name, installed_tip_schema, read_authority_entry, remove_authority_entry,
+    write_authority_entry,
 };
+#[cfg(any(test, feature = "qualification"))]
+pub use replica::{CrashPoint, PrunedPosition};
 pub use rocky_core::{Blocker, BlockerKind, ClearsBy, WaitReason, domain_label, scope_label};
 pub use rocky_credentials as credentials;
 pub use rocky_credentials::{

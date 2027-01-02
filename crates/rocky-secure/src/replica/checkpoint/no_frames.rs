@@ -182,6 +182,7 @@ impl<A: RowApplication> Inner<A> {
                 ]),
             )
             .await?;
+        self.reduce_reset_copies(id, &signed.statement).await?;
         for table in ["secure_seal_bounds", "secure_seal_drops"] {
             self.conn
                 .execute(

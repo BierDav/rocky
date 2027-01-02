@@ -416,7 +416,7 @@ async fn a_rewind_waits_for_its_partition_keys_and_records_only_changed_outcomes
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
-async fn a_disagreeing_outcome_record_is_refused_as_divergence_naming_both_engines() {
+async fn a_disagreeing_outcome_record_is_reported_as_divergence_naming_both_engines() {
     let root = rocky_platform::fs::Scratch::new().await;
     let f = Fixture::build_class(false, PrivateKey::new(), "replayed");
     let (w, x, r) = (PrivateKey::new(), PrivateKey::new(), PrivateKey::new());
@@ -466,7 +466,8 @@ async fn a_disagreeing_outcome_record_is_refused_as_divergence_naming_both_engin
     }
     assert_eq!(
         reader.receive(forged).await.unwrap(),
-        ReceiveStatus::Rejected
+        ReceiveStatus::Applied,
+        "an outcome record changes no rows, so it holds back no later write of its log"
     );
     let [divergence] = reader
         .outcome_divergences()
@@ -484,7 +485,7 @@ async fn a_disagreeing_outcome_record_is_refused_as_divergence_naming_both_engin
     assert_eq!(
         reader.transaction_outcome(txn).await.unwrap(),
         Some(TransactionOutcome::Applied { sealed: false }),
-        "a refused forged record changes nothing"
+        "a divergent record changes nothing"
     );
     assert_eq!(keys(&f, &reader, &["A", "B"]).await.len(), 2);
 }
@@ -608,4 +609,48 @@ async fn a_transaction_after_more_authors_than_a_record_has_members_still_commit
         assert_eq!(status.unwrap(), ReceiveStatus::Applied);
     }
     assert_eq!(keys(&f, &reader, &["A", "B"]).await.len(), authors + 2);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_old_missing_key_holds_only_arrivals_that_rewind_past_it() {
+    let dir = Scratch::new().await;
+    let f = Fixture::new();
+    let reader = PrivateKey::new();
+    let open = |name: &'static str, node: PrivateKey| {
+        let (f, dir) = (&f, &dir);
+        async move {
+            let replica = f
+                .open(&dir.path().join(name), node, f.grant(None, &all()))
+                .await;
+            f.key(&replica, "A", [1; 32]).await;
+            replica
+        }
+    };
+    let writer = open("writer.sqlite", PrivateKey::new()).await;
+    let first = open("early.sqlite", PrivateKey::new()).await;
+    let last = open("late.sqlite", PrivateKey::new()).await;
+    let target = open("reader.sqlite", reader.clone()).await;
+    for replica in [&writer, &target] {
+        f.key(replica, "B", [2; 32]).await;
+    }
+    let mut incoming = insert(&f, &first, &["A"], &[("A", "early", 1)], 1).await;
+    let both = insert(&f, &writer, &["A", "B"], &[("A", "a", 1), ("B", "b", 1)], 2).await;
+    for status in target.receive_all(both).await {
+        assert_eq!(status.unwrap(), ReceiveStatus::Applied);
+    }
+    target.close().await;
+    let target = open("reader.sqlite", reader).await;
+    incoming.extend(insert(&f, &last, &["A"], &[("A", "late", 2)], 3).await);
+    let status = target
+        .receive_all(incoming)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        status,
+        vec![ReceiveStatus::PendingDependencies, ReceiveStatus::Applied]
+    );
+    f.key(&target, "B", [2; 32]).await;
+    assert_eq!(keys(&f, &target, &["A", "B"]).await.len(), 4);
 }

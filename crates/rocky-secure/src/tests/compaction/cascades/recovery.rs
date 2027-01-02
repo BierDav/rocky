@@ -6,23 +6,6 @@ async fn seal_that_beats(lineage: &Lineage, replica: &Replica, losing: Commitmen
     seal_matching(lineage, replica, |id| id < losing).await
 }
 
-async fn seal_matching(
-    lineage: &Lineage,
-    replica: &Replica,
-    accepts: impl Fn(Commitment) -> bool,
-) -> SignedSeal {
-    for attempt in 0..256 {
-        let tip = replica.followed_tip().await;
-        let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
-        let seal = sign_seal(lineage, tip, frontier);
-        if accepts(seal.id().unwrap()) {
-            return publish_seal(lineage, replica, seal).await;
-        }
-        insert(replica, &format!("n{attempt}"), "more").await;
-    }
-    panic!("no winning sibling")
-}
-
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn the_base_of_a_winning_seal_may_drop_a_write_the_lost_seal_had_applied() {
     let mut lineage = Lineage::pinned(146);
@@ -198,6 +181,9 @@ async fn beyond_horizon(earlier: EarlierDecision) {
     let (items, tag_scope) = (lineage.scope("items"), lineage.scope("tags"));
     for replica in [&a, &b, &c] {
         follow_main(&lineage, replica).await;
+    }
+    if !retained {
+        a.let_own_entries_go_with_their_base().await;
     }
     insert(&a, "p", "parent").await;
     insert(&a, "q", "other").await;
@@ -507,6 +493,7 @@ async fn a_lost_drop_on_an_unreadable_table_cannot_override_the_winning_applicat
     assert_eq!(c.transaction_outcome(token).await.unwrap(), applied);
     list_checkpoints(&lineage, &c).await;
     crate::tests::exchange_graphs(&c, &b, lineage.domain).await;
+    meets_a_third_device(&lineage, &b, &a, &[items]).await;
     import_checkpoint_with(credentials, &c, &b, &keys[1], items).await;
     assert!(b.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     b.finalize_path(lineage.domain).await.unwrap();
@@ -578,6 +565,9 @@ async fn a_second_winner_can_reverse_an_imported_decision_before_finalization() 
     c.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(c.transaction_outcome(token).await.unwrap(), sealed_drop());
     list_checkpoints(&lineage, &c).await;
+    crate::tests::exchange_graphs(&c, &a, lineage.domain).await;
+    let both = [items, lineage.scope("tags")];
+    meets_a_third_device(&lineage, &a, &b, &both).await;
     import_both(&lineage, &c, &a, &keys[0]).await;
     assert!(a.finish_seal_rebootstrap(lineage.domain).await.unwrap());
     a.finalize_path(lineage.domain).await.unwrap();

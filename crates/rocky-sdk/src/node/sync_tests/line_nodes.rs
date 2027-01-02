@@ -1108,11 +1108,12 @@ async fn higher_admin_waits_for_the_live_lower_one(a: &Node, b: &Node) -> Result
             .is_some_and(|link| link.live.contains(lower_key)),
         "the detached lower admin leaves the live set"
     );
+    higher.stays_in_contact.store(true, Ordering::SeqCst);
     assert!(higher.seal_routinely().await.is_none());
     assert_ne!(
         higher.replica.followed_tip().await,
         start_tip,
-        "once the lower admin disconnects, the remaining admin must seal immediately at the base threshold"
+        "once the lower admin disconnects, an admin linked to others must seal at the base threshold"
     );
     higher.detach().await;
     Ok(())

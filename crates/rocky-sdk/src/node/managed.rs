@@ -60,8 +60,9 @@ impl Slot {
     }
 }
 
-fn sealed(outcome: crate::TransactionOutcome) -> bool {
+fn states_a_sealed_verdict(outcome: crate::TransactionOutcome) -> bool {
     match outcome {
+        crate::TransactionOutcome::Unknown => false,
         crate::TransactionOutcome::Applied { sealed }
         | crate::TransactionOutcome::Dropped { sealed, .. } => sealed,
     }
@@ -551,14 +552,14 @@ impl Node {
         let Some(outcome) = self.replica.writer_outcome(node, transaction).await? else {
             return Err(conflict());
         };
-        if !sealed(outcome) {
+        if !states_a_sealed_verdict(outcome) {
             self.prepare_recovery_base().await?;
         }
         self.replica.flush().await?;
         self.replica
             .writer_outcome(node, transaction)
             .await?
-            .filter(|outcome| sealed(*outcome))
+            .filter(|outcome| states_a_sealed_verdict(*outcome))
             .ok_or_else(conflict)
     }
 
@@ -801,7 +802,7 @@ impl Node {
             })
             .await?;
         let outcome = rocky_credentials::decode_bounded(&bytes, 128)?;
-        if !sealed(outcome) {
+        if !states_a_sealed_verdict(outcome) {
             return Err(conflict());
         }
         Ok(outcome)

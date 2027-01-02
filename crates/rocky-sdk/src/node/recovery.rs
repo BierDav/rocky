@@ -1,12 +1,23 @@
 use super::tips::SealMode;
 use super::*;
 use rocky_core::{Blocker, ClearsBy, Scope};
-use rocky_secure::EarlierEpochWrites;
+use rocky_secure::{EarlierEpochWrites, NewlySealed, RetentionUsage};
 
 const TICK: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_secs(1);
 const ROUTINE_SEAL_STAGGER_TRANSACTIONS: u64 = 32;
 const OPERATIONS_WORTH_A_RELIEF_SEAL: u64 = 64;
+const MAX_RELIEF_SEAL_THRESHOLD_BYTES: u64 = 512 * 1024;
+
+fn worth_a_relief_seal(usage: RetentionUsage, sealed: NewlySealed) -> bool {
+    sealed.operations >= OPERATIONS_WORTH_A_RELIEF_SEAL
+        || (usage.relief_requested
+            && sealed.bytes
+                >= usage
+                    .hard_bytes
+                    .div_ceil(16)
+                    .min(MAX_RELIEF_SEAL_THRESHOLD_BYTES))
+}
 
 fn routine_seal_thresholds(base: std::num::NonZeroU64, rank: u64, hard_bytes: u64) -> (u64, u64) {
     let transactions = base
@@ -56,7 +67,7 @@ impl Node {
         self.relieve_history().await?;
         self.blockers().await
     }
-    async fn relieve_history(&self) -> Result<(), Failure> {
+    pub(super) async fn relieve_history(&self) -> Result<(), Failure> {
         let relieving = self.replica.relief_requests().await;
         let usage = self.replica.retention_usage().await?;
         if !usage.relief_due() {
@@ -64,7 +75,7 @@ impl Node {
         }
         let relieved = match self.only_device().await? {
             Some(_) => self.relieve_history_alone(relieving).await?,
-            None => self.relieve_shared_history(relieving).await?,
+            None => self.relieve_shared_history(relieving, usage).await?,
         };
         if relieved && usage.relief_requested {
             self.reset_retry(None);
@@ -95,6 +106,7 @@ impl Node {
     async fn relieve_shared_history(
         &self,
         relieving: rocky_secure::ReliefRequests,
+        usage: RetentionUsage,
     ) -> Result<bool, Failure> {
         if self.replica.followed_bookmark().await.is_none()
             || !self.replica.device_credential_valid().await
@@ -102,9 +114,69 @@ impl Node {
             return Ok(false);
         }
         let scope = self.domain().scope;
-        if let Some(tip) = self.relief_seal_due(scope).await?
+        self.seal_for_relief(usage, &[]).await?;
+        self.finalize_seals().await;
+        let relieved = pruned(self.replica.relieve_history(scope, relieving).await)?;
+        self.list_checkpoints(scope).await?;
+        Ok(relieved)
+    }
+    pub(super) fn finished_incoming_exchange(&self, service: &Link, peer: PublicKey) {
+        if self.routine_sealing == crate::RoutineSealing::Manual {
+            return;
+        }
+        let mut met = service
+            .incoming_exchanges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if met.len() < MET && !met.contains(&peer) {
+            met.push(peer);
+            self.incoming_seal_check.notify_one();
+        }
+    }
+    async fn seal_after_incoming_exchanges(&self) {
+        let Some(service) = self.current() else {
+            return;
+        };
+        let met = std::mem::take(
+            &mut *service
+                .incoming_exchanges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !met.is_empty()
+            && *service.stage.borrow() == Stage::Open
+            && self.online.load(Ordering::SeqCst)
+            && self.settings.require_current().is_ok()
+        {
+            self.seal_after_exchange(&met).await;
+        }
+    }
+    pub(super) async fn seal_after_exchange(&self, met: &[PublicKey]) {
+        if let Some(skipped) = self.seal_routinely_after(met).await {
+            self.seal_skipped(Some(skipped));
+        }
+        if met.is_empty() || self.routine_sealing == crate::RoutineSealing::Manual {
+            return;
+        }
+        let result = match self.replica.retention_usage().await {
+            Ok(usage) => self.seal_for_relief(usage, met).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            self.activity
+                .record_changed(crate::activity::ActivityKind::RoutineSealFailed {
+                    error: error.to_string(),
+                });
+        }
+    }
+    async fn seal_for_relief(
+        &self,
+        usage: RetentionUsage,
+        met: &[PublicKey],
+    ) -> Result<(), Failure> {
+        if let Some(tip) = self.relief_seal_due(usage, met).await?
             && let Err(error) = self
-                .seal_observed(scope, tip, SealMode::RequireProgress)
+                .seal_observed(self.domain().scope, tip, SealMode::RequireProgress)
                 .await
         {
             self.activity
@@ -112,23 +184,44 @@ impl Node {
                     error: error.to_string(),
                 });
         }
-        self.finalize_seals().await;
-        let relieved = pruned(self.replica.relieve_history(scope, relieving).await)?;
-        self.list_checkpoints(scope).await?;
-        Ok(relieved)
+        Ok(())
     }
-    async fn relief_seal_due(&self, scope: Scope) -> Result<Option<rocky_core::TipId>, Failure> {
-        if self.routine_sealing == crate::RoutineSealing::Manual
+    async fn relief_seal_due(
+        &self,
+        usage: RetentionUsage,
+        met: &[PublicKey],
+    ) -> Result<Option<rocky_core::TipId>, Failure> {
+        if !usage.relief_due()
+            || self.routine_sealing == crate::RoutineSealing::Manual
             || self.settings.lock().await.admin_links().is_none()
         {
             return Ok(None);
         }
-        let observed = self.replica.tip_observation(scope).await?;
-        if observed.operations_since_seal < OPERATIONS_WORTH_A_RELIEF_SEAL {
+        let scope = self.domain().scope;
+        let enough = |sealed| worth_a_relief_seal(usage, sealed);
+        if !enough(self.replica.newly_sealed_at_most(scope).await?) {
             return Ok(None);
         }
-        let own = Settings::node_key(&self.vault)?.public_key();
-        Ok((self.live_lower_admins(own).await == 0).then_some(observed.tip))
+        let tip = self.replica.followed_tip().await;
+        if !self.meets_a_peer_on_its_tip(met).await
+            || self.lower_admins(self.replica.node_key(), &[]).await > 0
+            || !self.signs_for_members().await
+        {
+            return Ok(None);
+        }
+        let due = self.next_seal_covers(scope, enough).await?;
+        Ok(due.then_some(tip))
+    }
+    async fn next_seal_covers(
+        &self,
+        scope: Scope,
+        enough: impl Fn(NewlySealed) -> bool,
+    ) -> Result<bool, Failure> {
+        match self.replica.newly_sealed(scope).await {
+            Ok(sealed) => Ok(enough(sealed)),
+            Err(rocky_secure::Error::Conflict) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
     #[cfg(not(test))]
     async fn before_relief_prunes(&self) -> Result<(), Failure> {
@@ -148,6 +241,16 @@ impl Node {
     }
     async fn history_needs_relief(&self) -> Result<bool, Failure> {
         Ok(self.replica.retention_usage().await?.relief_due())
+    }
+    pub(super) async fn relief_is_worth_a_pass(&self) -> Result<bool, Failure> {
+        let usage = self.replica.retention_usage().await?;
+        if !usage.relief_due() {
+            return Ok(false);
+        }
+        let scope = self.domain().scope;
+        Ok(self.replica.relief_may_free_space(scope).await?
+            || self.relief_seal_due(usage, &[]).await?.is_some()
+            || self.only_device().await?.is_some())
     }
     async fn relief_waits_on_redemption(&self, live_at: u64) -> Result<Option<Duration>, Failure> {
         if !self.history_needs_relief().await? {
@@ -186,11 +289,10 @@ impl Node {
             return Ok(None);
         }
         let own = Settings::node_key(&self.vault)?.public_key();
-        let alone = self
-            .membership()
-            .await?
-            .all()
-            .all(|(_, linked)| linked.node == own || linked.line_signer);
+        let revocations = self.replica.revocations().await;
+        let alone = self.membership().await?.all().all(|(_, linked)| {
+            linked.node == own || linked.line_signer || revocations.revokes(&linked.node)
+        });
         Ok(alone.then_some(alone_since))
     }
     pub(super) async fn compact_for_members(&self, scope: Scope) -> Result<(), Failure> {
@@ -214,7 +316,7 @@ impl Node {
                 EarlierEpochWrites::Unbased => {
                     self.compact_for_members(scope).await?;
                 }
-                EarlierEpochWrites::Covered => {
+                EarlierEpochWrites::Covered | EarlierEpochWrites::Waiting => {
                     if self.replica.unserved_bases(scope).await?
                         || !self
                             .replica
@@ -252,7 +354,7 @@ impl Node {
         }
         None
     }
-    async fn live_lower_admins(&self, own: PublicKey) -> u64 {
+    async fn lower_admins(&self, own: PublicKey, met: &[PublicKey]) -> u64 {
         let Some(link) = self.current() else {
             return 0;
         };
@@ -266,7 +368,7 @@ impl Node {
             .iter()
             .copied()
             .chain(admin_devices)
-            .filter(|peer| *peer < own && link.live.contains(*peer))
+            .filter(|peer| *peer < own && (link.live.contains(*peer) || met.contains(peer)))
             .collect();
         lower.len() as u64
     }
@@ -286,14 +388,42 @@ impl Node {
             .flat_map(|identity| membership.devices(identity).map(|linked| linked.node))
             .collect())
     }
+    async fn meets_a_peer_on_its_tip(&self, met_in_this_pass: &[PublicKey]) -> bool {
+        #[cfg(test)]
+        if self.stays_in_contact.load(Ordering::SeqCst) {
+            return true;
+        }
+        let linked = match self.current() {
+            Some(link) => link.live.persistent_peers(),
+            None => Vec::new(),
+        };
+        let met = linked.iter().chain(met_in_this_pass).copied();
+        self.replica.shares_its_tip_with(met).await
+    }
+    async fn no_rival_seal_can_be_waiting(
+        &self,
+        met_in_this_pass: &[PublicKey],
+    ) -> Result<bool, Failure> {
+        Ok(self.meets_a_peer_on_its_tip(met_in_this_pass).await
+            || self.only_device().await?.is_some())
+    }
     pub(super) async fn seal_routinely(&self) -> Option<crate::SealSkip> {
+        self.seal_routinely_after(&[]).await
+    }
+    async fn seal_routinely_after(
+        &self,
+        met_in_this_pass: &[PublicKey],
+    ) -> Option<crate::SealSkip> {
         self.settings.lock().await.admin_links()?;
         let scope = self.domain().scope;
         let sealed = async {
             let observed = self.replica.followed_tip().await;
             let routine_due = match self.routine_sealing {
                 crate::RoutineSealing::Manual => false,
-                crate::RoutineSealing::After(base) => self.routine_seal_due(base).await?,
+                crate::RoutineSealing::After(base) => {
+                    self.routine_seal_due(base, met_in_this_pass).await?
+                        && self.no_rival_seal_can_be_waiting(met_in_this_pass).await?
+                }
             };
             let due = routine_due || self.replica.earlier_epoch_due().await;
             if self.replica.followed_bookmark().await.is_none() {
@@ -317,34 +447,29 @@ impl Node {
             Some(crate::SealSkip::Failed(error.to_string()))
         })
     }
-    async fn routine_seal_due(&self, base: std::num::NonZeroU64) -> Result<bool, Failure> {
+    async fn routine_seal_due(
+        &self,
+        base: std::num::NonZeroU64,
+        met: &[PublicKey],
+    ) -> Result<bool, Failure> {
         let scope = self.domain().scope;
         let own = Settings::node_key(&self.vault)?.public_key();
         let hard_bytes = self.replica.retention_limits().await.hard_bytes as u64;
-        let transactions = self.replica.unsealed_replayed_transactions().await?;
-        let retained = self.replica.retained_bytes().await?;
-        let crosses = |rank| {
+        let crosses = |rank, sealed: NewlySealed| {
             let (tx_threshold, byte_threshold) = routine_seal_thresholds(base, rank, hard_bytes);
-            (
-                transactions >= tx_threshold,
-                byte_threshold > 0 && retained >= byte_threshold,
-            )
+            sealed.transactions >= tx_threshold
+                || (byte_threshold > 0 && sealed.bytes >= byte_threshold)
         };
-        Ok(match crosses(0) {
-            (false, false) => false,
-            _ => match crosses(self.live_lower_admins(own).await) {
-                (true, _) => true,
-                (false, bytes) => {
-                    bytes
-                        && self
-                            .replica
-                            .tip_observation(scope)
-                            .await?
-                            .operations_since_seal
-                            > 0
-                }
-            },
-        })
+        let estimate = self.replica.newly_sealed_at_most(scope).await?;
+        if !crosses(0, estimate) {
+            return Ok(false);
+        }
+        let rank = self.lower_admins(own, met).await;
+        if !crosses(rank, estimate) {
+            return Ok(false);
+        }
+        self.next_seal_covers(scope, |sealed| crosses(rank, sealed))
+            .await
     }
     pub(super) fn seal_skipped(&self, reason: Option<crate::SealSkip>) {
         let mut skipped = self
@@ -436,6 +561,7 @@ impl Node {
             tokio::pin!(due);
             loop {
                 tokio::select! {
+                    () = self.incoming_seal_check.notified() => self.seal_after_incoming_exchanges().await,
                     changed = context.changed() => match changed {
                         Ok(()) => break,
                         Err(_) => return,
@@ -444,14 +570,11 @@ impl Node {
                     changed = frames.changed() => if changed.is_err() { return },
                     changed = passes.changed() => if changed.is_err() { return },
                     changed = wakes.changed() => if changed.is_err() { return },
-                    changed = relief.changed() => match changed {
-                        Ok(()) => break,
-                        Err(_) => return,
-                    },
+                    changed = relief.changed() => if changed.is_err() { return },
                     () = &mut tick, if local => break,
                     () = &mut due, if clock.is_some() => break,
                 }
-                if self.history_needs_relief().await.unwrap_or(false)
+                if self.relief_is_worth_a_pass().await.unwrap_or(true)
                     || (redemption_wake.is_none()
                         && self
                             .relief_waits_on_redemption(now().unwrap_or(u64::MAX))
@@ -469,7 +592,32 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use super::routine_seal_thresholds;
+    use super::{NewlySealed, RetentionUsage, routine_seal_thresholds, worth_a_relief_seal};
+
+    #[test]
+    fn only_a_refusal_lowers_the_relief_threshold_for_large_operations() {
+        for (hard_bytes, threshold) in [(1_601, 101), (64 << 20, 512 << 10), (1 << 30, 512 << 10)] {
+            let enough = |relief_requested, operations, bytes| {
+                worth_a_relief_seal(
+                    RetentionUsage {
+                        hard_bytes,
+                        budgeted_bytes: hard_bytes,
+                        relief_requested,
+                    },
+                    NewlySealed {
+                        operations,
+                        bytes,
+                        transactions: 4,
+                    },
+                )
+            };
+            assert!(!enough(false, 63, threshold));
+            assert!(enough(false, 64, threshold - 1));
+            assert!(!enough(true, 63, threshold - 1));
+            assert!(enough(true, 4, threshold));
+            assert!(!enough(true, 0, 0));
+        }
+    }
 
     #[test]
     fn every_live_admin_rank_seals_at_its_own_transaction_and_byte_threshold() {

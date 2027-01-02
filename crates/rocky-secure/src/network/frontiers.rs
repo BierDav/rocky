@@ -27,6 +27,21 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
         scopes: &[ResourceScope],
     ) -> Result<FrontierExchange, Error> {
+        self.meet_on_one_tip(replica).await?;
+        match self.compare_scopes(replica, scopes).await {
+            Err(error) => {
+                self.meet_again_after(replica, error).await?;
+                self.compare_scopes(replica, scopes).await
+            }
+            compared => compared,
+        }
+    }
+
+    async fn compare_scopes<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        scopes: &[ResourceScope],
+    ) -> Result<FrontierExchange, Error> {
         let mut changed = Vec::new();
         let mut refused = Vec::new();
         let mut importing = Vec::new();
@@ -114,7 +129,7 @@ impl NativeSession {
                     } else if needs_rows {
                         changed.push(local.scope);
                     } else {
-                        replica.restored(local.scope).await?;
+                        replica.pulled(local.scope).await?;
                     }
                 }
             }

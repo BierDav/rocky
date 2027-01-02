@@ -177,7 +177,7 @@ async fn a_write_nobody_named_within_a_year_holds_nothing_back_after_a_restart()
     world.the_removed_write_is_gone_everywhere().await;
 }
 
-async fn a_device_that_never_learns_of_the_removal_agrees(late: LateDevice) {
+async fn a_device_that_missed_the_removal_agrees(late: LateDevice) {
     let (mut world, gone) = World::with_a_write_only_its_author_continues().await;
     let removal = world.removal_by_an_admins_device();
     let informed = [SEALER, ACTIVE, PLAIN];
@@ -208,18 +208,26 @@ async fn a_device_that_never_learns_of_the_removal_agrees(late: LateDevice) {
         return;
     }
     let _later = world.a_year_passes().await;
-    let learned = world.replica(IMPORTER).learn_revocations(&removal).await;
-    assert_eq!(learned.unwrap(), [], "the removal is too old to be learned");
+    if late == LateDevice::LearnsAYearLater {
+        let learned = world.replica(IMPORTER).learn_revocations(&removal).await;
+        let removals: Vec<_> = removal.statements().cloned().collect();
+        assert_eq!(learned.unwrap(), removals);
+    }
     world.readers_receive_a_seal_with(contents).await;
     world.the_removed_write_is_gone_everywhere().await;
 }
 
 #[tokio::test]
 async fn a_seal_drops_a_named_write_on_a_device_that_never_learns_of_the_removal() {
-    a_device_that_never_learns_of_the_removal_agrees(LateDevice::FinalizesLate).await;
+    a_device_that_missed_the_removal_agrees(LateDevice::FinalizesLate).await;
+}
+
+#[tokio::test]
+async fn a_seal_drops_a_named_write_on_a_device_that_learns_of_the_removal_a_year_later() {
+    a_device_that_missed_the_removal_agrees(LateDevice::LearnsAYearLater).await;
 }
 
 #[tokio::test]
 async fn a_base_drops_a_named_write_on_a_device_that_never_learns_of_the_removal() {
-    a_device_that_never_learns_of_the_removal_agrees(LateDevice::ImportsTheBase).await;
+    a_device_that_missed_the_removal_agrees(LateDevice::ImportsTheBase).await;
 }

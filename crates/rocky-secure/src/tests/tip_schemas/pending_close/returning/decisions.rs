@@ -121,6 +121,61 @@ async fn return_in_order(order: [usize; 2], conflict: bool, on_path: bool) {
 }
 
 #[tokio::test]
+async fn an_open_insert_stays_when_an_earlier_write_arrives_beside_a_later_insert_set_aside() {
+    let lineage = Lineage::pinned(82);
+    let dir = Scratch::new().await;
+    let one = open_at_the_sealed_schema(&lineage, &dir, "a", &key(83)).await;
+    let two = open_at_the_sealed_schema(&lineage, &dir, "b", &key(84)).await;
+    let reader = open_at_the_sealed_schema(&lineage, &dir, "reader", &key(85)).await;
+    let mut writes = Vec::new();
+    for (replica, name, skew) in [(&two, "earlier", 0), (&one, "open", 2), (&one, "aside", 3)] {
+        crate::CLOCK_SKEW.with(|clock| clock.set(skew));
+        let commit = identity_insert(
+            &session(replica).await,
+            "INSERT INTO tags(key,label) VALUES(?,'t')",
+            vec![text(name)],
+        )
+        .await
+        .unwrap()
+        .committed
+        .unwrap();
+        writes.push((replica.transaction_of(commit.handle), only(commit.frames)));
+    }
+    let [(_, earlier), (open, its_frame), (_, aside)] = writes.try_into().unwrap();
+    for frame in [its_frame, aside.clone()] {
+        reader.receive(frame).await.unwrap();
+    }
+    {
+        let inner = reader.inner.lock(crate::replica::Class::Background).await;
+        inner
+            .conn
+            .execute("DELETE FROM tags WHERE key='aside'", ())
+            .await
+            .unwrap();
+        for set_aside in [
+            "UPDATE secure_replayed SET sealed=1,deciding_seal=zeroblob(32),undo=NULL WHERE hash=?",
+            "DELETE FROM secure_applied WHERE hash=?",
+            "UPDATE secure_operations SET status='held' WHERE hash=?",
+        ] {
+            inner
+                .conn
+                .execute(set_aside, [hash(&aside).as_bytes().to_vec()])
+                .await
+                .unwrap();
+        }
+    }
+    reader.receive(earlier).await.unwrap();
+    assert_eq!(
+        reader.transaction_outcome(open).await.unwrap(),
+        Some(TransactionOutcome::Applied { sealed: false })
+    );
+    assert_eq!(
+        select(&reader, "SELECT key FROM tags ORDER BY key").await,
+        [[text("earlier")], [text("open")]]
+    );
+}
+
+#[tokio::test]
 async fn returning_sealed_updates_of_one_row_keep_replay_order() {
     let lineage = Lineage::pinned(82);
     let dir = Scratch::new().await;

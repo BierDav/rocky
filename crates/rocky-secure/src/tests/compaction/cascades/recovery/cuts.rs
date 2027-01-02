@@ -24,7 +24,9 @@ async fn restart(
     seal: Commitment,
 ) -> Replica {
     decided_by(&replica, token, seal).await;
+    replica.compare_remembered_lookups().await;
     let replica = reopen(lineage, dir, replica, key).await;
+    replica.compare_remembered_lookups().await;
     decided_by(&replica, token, seal).await;
     replica
 }
@@ -183,6 +185,7 @@ async fn resetting_a_pruned_table_preserves_another_tables_cut_at_every_restart(
     b.receive_tip_statements(&statements).await.unwrap();
     b.finalize_path(lineage.domain).await.unwrap();
     a.receive_tip_statements(&statements).await.unwrap();
+    assert!(a.compare_remembered_lookups().await.off_path > 0);
     let a = restart(&lineage, &dir, &keys[0], a, token, shared).await;
     let needs = a.seal_rebootstraps(lineage.domain).await.unwrap();
     for (scope, replay) in [
@@ -606,6 +609,7 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         let a = reopen(&lineage, &dir, a, &keys[0]).await;
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
+        assert!(a.compare_remembered_lookups().await.unproven > 0);
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
         receive(&a, &earlier_era).await;
         assert_eq!(a.transaction_outcome(token).await.unwrap(), FINAL);
@@ -644,6 +648,7 @@ async fn pruned_write_returns(from: RestoresFrom, writes: Writes) {
         expected,
         "the rows are the same as before the recovery"
     );
+    a.compare_remembered_lookups().await;
     a.finalize_path(lineage.domain).await.unwrap();
     assert_eq!(
         a.compaction_status(lineage.domain).await.unwrap().finalized,
@@ -822,6 +827,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
             receive(&a, returned).await;
         }
         a.finalize_path(lineage.domain).await.unwrap();
+        assert!(a.compare_remembered_lookups().await.unproven > 0);
         let status = a.compaction_status(lineage.domain).await.unwrap();
         assert_ne!(status.finalized, Some(winner));
         assert!(status.waiting.is_some(), "{status:?}");
@@ -875,6 +881,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
         assert!(scalar(&a, UNPROVEN_CUTS).await > 0);
         a.finalize_path(lineage.domain).await.unwrap();
         let status = a.compaction_status(lineage.domain).await.unwrap();
+        assert!(status.finalized.is_some(), "{status:?}");
         assert_ne!(status.finalized, before, "{status:?}");
         assert!(status.waiting.is_none(), "{status:?}");
         assert_eq!(scalar(&a, marks).await, 0);
@@ -911,6 +918,7 @@ async fn older_base_lacks_pruned_writes(meanwhile: Meanwhile) {
     let status = a.compaction_status(lineage.domain).await.unwrap();
     assert_eq!(status.finalized, Some(winner));
     assert_eq!(scalar(&a, UNPROVEN_CUTS).await, 0);
+    assert_eq!(a.compare_remembered_lookups().await.unproven, 0);
     assert_eq!(select(&a, labels).await, expected);
     for scope in [items, tags] {
         a.audit(scope).await.unwrap();
@@ -1006,6 +1014,66 @@ async fn a_skipped_table_keeps_the_rebuild_that_another_left_behind() {
     for scope in scopes {
         a.audit(scope).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_skipped_table_keeps_the_rebuild_that_a_removed_one_left_behind() {
+    let lineage = Lineage::pinned(229);
+    let dir = Scratch::new().await;
+    let keys = [230, 231, 232].map(|seed| PrivateKey::from_bytes(&[seed; 32]));
+    let a = open(&lineage, &dir, "a", &keys[0]).await;
+    let b = open(&lineage, &dir, "b", &keys[1]).await;
+    let c = open(&lineage, &dir, "c", &keys[2]).await;
+    let scopes = ["items", "tags"].map(|name| lineage.scope(name));
+    let [items, tags] = scopes;
+    for replica in [&a, &b, &c] {
+        follow_main(&lineage, replica).await;
+    }
+    insert(&a, "x", "first").await;
+    label(&a, "first").await;
+    share_a_base(&lineage, &a, [(&b, &keys[1]), (&c, &keys[2])], &scopes).await;
+    let retitled = retitle(&b, "pruned").await;
+    let relabelled = relabel_first(&b, "kept").await;
+    for write in [&retitled, &relabelled] {
+        receive(&a, write).await;
+    }
+    seal(&lineage, &a).await;
+    a.finalize_path(lineage.domain).await.unwrap();
+    churn(&a, RIVAL_CHURN, "lost").await;
+    let lost = rivalled_seal(&lineage, &a).await;
+    for scope in scopes {
+        sync_scope(&lineage, &a, &b, &keys[1], scope).await;
+        copies(&a, scope, if scope == items { 0 } else { 64 }).await;
+    }
+    let report = a.compact(lineage.domain, 0).await.unwrap();
+    assert_eq!(report.compacted, Some(lost.id().unwrap()));
+    let (_, statements) = rival(&lineage, &lost);
+    a.receive_tip_statements(&statements).await.unwrap();
+    crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
+    for scope in scopes {
+        import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
+    }
+    a.finish_seal_rebootstrap(lineage.domain).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    let lacks = |scope| {
+        format!(
+            "SELECT COUNT(*) FROM secure_seal_bounds b JOIN secure_scope_state s ON s.id=b.scope WHERE b.position IS NULL AND s.scope=X'{}'",
+            hex(&encode(&scope).unwrap())
+        )
+    };
+    assert!(scalar(&a, &lacks(items)).await > 0, "its write is missing");
+    assert_eq!(scalar(&a, &lacks(tags)).await, 0, "this table is complete");
+    assert!(!owes_a_rebuild(&a, items).await);
+    assert!(!owes_a_rebuild(&a, tags).await);
+
+    let statements = lineage.publish(&b, 5).await.unwrap();
+    let config = lineage.config(5, &keys[0]);
+    assert!(lineage.follow(&a, config, 5, &statements).await.unwrap());
+    assert!(!owes_a_rebuild(&a, items).await);
+    a.mark_rederive_for_test(tags).await.unwrap();
+    a.finalize_path(lineage.domain).await.unwrap();
+    assert!(!owes_a_rebuild(&a, tags).await, "the table is gone");
+    assert!(owes_a_rebuild(&a, items).await, "it was left out");
 }
 
 async fn commit(replica: &Replica, sql: &str, values: Vec<SqlValue>) -> crate::SecureCommit {
@@ -1121,6 +1189,7 @@ async fn transaction_outlives_its_missing_rival(bases: [&str; 2], stops_followin
     assert_eq!(select(&a, title).await, expected);
 
     let winner = lose_a_compacted_seal(&lineage, &a, &b).await;
+    meets_a_third_device(&lineage, &a, &c, &scopes).await;
     for name in bases {
         import_checkpoint(&lineage, &b, &a, &keys[0], lineage.scope(name)).await;
     }
@@ -1175,9 +1244,11 @@ async fn an_answer_from_a_lost_seal_does_not_hide_the_current_one() {
     let later = labelled(&a, "taken").await;
     let token = a.transaction_of(later.handle);
     receive(&a, &earlier).await;
+    receive(&c, &later).await;
     copies(&a, scopes[0], 64).await;
     copies(&a, scopes[1], 0).await;
     lose_a_compacted_seal(&lineage, &a, &b).await;
+    meets_a_third_device(&lineage, &a, &c, &scopes).await;
     for scope in scopes {
         import_checkpoint(&lineage, &b, &a, &keys[0], scope).await;
     }
@@ -1357,4 +1428,37 @@ async fn returning_to_a_released_snapshot_rebuilds_it_before_compaction() {
     assert_eq!(base.statement.seal, Some(shared));
     assert_eq!(base.statement.rows.count, 1);
     a.audit(lineage.scope("items")).await.unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn remembered_lookups_answer_like_full_reads_while_cuts_move_vanish_and_return() {
+    let lineage = Lineage::pinned(241);
+    let dir = Scratch::new().await;
+    let a = open(&lineage, &dir, "a", &PrivateKey::from_bytes(&[242; 32])).await;
+    follow_main(&lineage, &a).await;
+    for key in ["first", "second", "third", "fourth", "fifth"] {
+        insert(&a, key, "sealed").await;
+        label(&a, key).await;
+        seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+    }
+    insert(&a, "open", "unsealed").await;
+    let settled = a.compare_lookups_while_cuts_change().await;
+    assert!(settled.cuts >= 10, "{settled:?}");
+    assert!(settled.unproven > 1, "{settled:?}");
+    assert!(settled.skipped > 0, "{settled:?}");
+    assert!(settled.released > 0, "{settled:?}");
+    assert_eq!(a.path_visits_of_a_write_on_the_followed_tip().await, 0);
+    a.compact(lineage.domain, 0).await.unwrap();
+    for key in ["sixth", "seventh"] {
+        insert(&a, key, "sealed after compaction").await;
+        label(&a, key).await;
+        seal(&lineage, &a).await;
+        a.finalize_path(lineage.domain).await.unwrap();
+    }
+    let compacted = a.compare_lookups_while_cuts_change().await;
+    assert!(compacted.unproven > 0, "{compacted:?}");
+    for scope in ["items", "tags"] {
+        a.audit(lineage.scope(scope)).await.unwrap();
+    }
 }

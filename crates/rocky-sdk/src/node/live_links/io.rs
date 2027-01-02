@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) enum Incoming {
     Request(Box<NativeSession>),
+    Reconciled,
     Signal(Frame),
     Closed(CloseReason),
 }
@@ -151,7 +152,10 @@ impl Io {
                             opened
                                 .channels
                                 .reconcile(frame.direction, generation, started)?;
-                            continue;
+                            if started {
+                                continue;
+                            }
+                            Incoming::Reconciled
                         }
                         _ => Incoming::Signal(frame),
                     };

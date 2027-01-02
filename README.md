@@ -19,8 +19,8 @@ Depend on Rocky by git tag. `rocky-sdk` has no networking of its own; add
 
 ```toml
 [dependencies]
-rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.46" }
-rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.46" }
+rocky-sdk = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.47" }
+rocky-tcp = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.47" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -638,7 +638,11 @@ constraint, such as a unique index, a foreign key or a `CHECK`, is dropped
 whole, on every device; `observe` reports it in `TableChange::dropped`,
 `transaction_outcome(token)` says what happened to it, and once the drop is
 sealed the writer's device and every admin device raise a `WriteDropped` alert
-until `acknowledge_drop(token)`. `DropReason::Admission` means the writer's
+until `acknowledge_drop(token)`. `TransactionOutcome::Unknown` means the
+transaction was decided but this device can't learn how: it took over the
+decision from another device, whose checkpoint lists only the 512 newest drops
+of each table or partition. Read the rows to see what stands.
+`DropReason::Admission` means the writer's
 access narrowed between its commit and the replay; a write its access never
 allowed is refused at the statement instead.
 
@@ -693,15 +697,39 @@ already finalized and prunes the oldest operations that seal covers and another
 device holds, until a quarter of the limit remains. It first spares the newest
 seal, which a rival may still replace, and the last 256 operations of each
 table or partition; it gives those up only when sparing them leaves the history
-at or above half. An admin that was offline can still bring an older seal that wins
-over one the other devices already pruned behind. Writes only the losing seal
-covered are then lost, and their author's table stays blocked by a
-`RestorationGuard`, so let every admin device sync before the others write half
-their limit. A member seals nothing itself, so relief needs an admin that
+at or above half. A member seals nothing itself, so relief needs an admin that
 seals and a sync that brings the seal and reports what the peers hold. An admin
 that seals routinely also seals for relief, even while a long sync runs. A
 member offline for longer than its limit lasts fails its writes until it syncs
 again.
+
+A device prunes the operations of others before its own. An admin that was
+offline can bring a rival seal that wins over one the others pruned behind, and
+the writes only the losing seal covered must then come back from their authors.
+Each device therefore keeps its own operations until every other device, except
+removed ones, has confirmed the seal that covers them. A device confirms by
+syncing with the author while it follows that seal, or through anything it signs
+on top of it that reaches the author, such as the outcome of a transaction over
+several tables. From half the limit on,
+`AlertKind::WritesAwaitConfirmation { nodes }` names the devices that haven't
+confirmed to this one. Each time shown is when this device last accepted a
+changed tip or membership digest. Sync with the listed devices, or remove
+those that are gone for good. Confirmations are stored, so the devices may be
+met one after the other, with restarts in between. One that comes back with an
+older state no longer counts as confirmed until it has caught up. A
+device gives up its own unconfirmed operations, oldest first, only when its
+writes would otherwise stop, and a rival seal can then lose them. Its own writes
+fill at most seven eighths of the limit, which leaves room to receive.
+
+When a seal loses, the device takes over the winning state and keeps the rows
+that differ in a local copy for as long as writes behind them are missing.
+`AlertKind::RowsSetAside { table, copies }` names them. Once the missing writes
+are back from their authors, the copy usually disappears by itself; it stays for
+review if a final decision may keep rows out. Read it with
+`Database::rows_set_aside(&copy, None)` and discard it, together with its linked
+tables, with `Database::give_up_last_copy(&copy)`. The copies may take 256 MiB.
+Past that, a group of linked tables stays on the losing state until space frees
+or `give_up_last_copy` lets it switch without a copy.
 
 A device that lacks pruned history needs a checkpoint, and a checkpoint carries
 each row whole. Keep a row below 240 KiB across all its columns; a larger one
@@ -714,10 +742,10 @@ member pruned, its reads are blocked by an `UnlistedCheckpoint` until it syncs
 with another admin device, which needs no approval, or the application calls
 `approve_checkpoint`.
 
-A member device that still reaches three quarters of the limit raises
-`AlertKind::HistoryNearLimit` in `status().alerts()`, which also reaches admin
-devices in its health report, and the alert clears once the history falls below
-half. The device tracks this only while the database stays open; a reopen
+A device that still reaches three quarters of the limit raises
+`AlertKind::HistoryNearLimit` in `status().alerts()`, unless it is the database's
+only device. The alert also reaches admin devices in its health report, and it
+clears once the history falls below half. The device tracks this only while the database stays open; a reopen
 starts over and raises the alert again at three quarters.
 
 Past three quarters, a write that starts while a sync runs first waits for the
@@ -755,8 +783,11 @@ SQLite files also contain indexes and reusable pages.
 
 An admin device seals on its own once 128 replayed transactions wait unsealed
 or its history reaches a quarter of the limit. Each live-linked admin with a
-lower node key adds 32 transactions to that count, so linked admins take turns;
-admins that cannot reach each other seal at once and fork the history.
+lower node key adds 32 transactions to that count, so linked admins take turns.
+A device that knows others seals on its own only while it is in contact with one
+that follows its tip, because the others may have sealed that tip meanwhile. The
+database's only device needs no contact. Admins split into groups that each
+keep contact among themselves still fork the history.
 `Configuration::routine_sealing` sets the count with `RoutineSealing::After`,
 or turns routine seals off with `RoutineSealing::Manual` so the application
 seals with `Database::seal`, for example only on the device holding its leader
@@ -767,6 +798,9 @@ from an earlier key epoch and to close a schema migration. Manual admins still
 count toward the turns of the others, so give every admin the same setting.
 `Database::seal` seals only when something was written since the last seal and
 returns whether it did; offline, the seal is published on the next sync.
+Call it while connected. Without contact it may compete with a seal the others
+made of the same tip, as may the seal of a member removed while offline. One of
+the two then loses and its writes are replayed on the other.
 
 Design schemas and write loops accordingly:
 
@@ -869,7 +903,7 @@ changes it:
 | `SyncMode` | Serves peers | Reaches out |
 | --- | --- | --- |
 | `Live` (default) | Yes | Automatically sends commits and catches up with peers |
-| `Manual` | Yes | On `sync_now`, and while opening to renew expired credentials or finish a first sync |
+| `Manual` | Yes | On `sync_now`, and while opening to renew expired credentials, finish a first sync or publish a schema |
 | `Off` | No | Never |
 
 When a peer drops or closes its live link, for example because it restarts, a
@@ -1107,10 +1141,18 @@ either, which fails with `RefusedChange::FilledReference`, since rows written
 under the earlier version would arrive holding a parent nobody checked: keep a
 required field with a default unreferenced and check its parent in the write.
 
-An admin device publishes a new version when it opens with it. A version that
-drops tables or fields or narrows a role fails to open with
+An admin device publishes a new version when it opens with it. With sync enabled,
+a network and a known route, it tries to sync for up to 15 seconds first.
+That lets it publish on top of a seal it missed while offline. If nobody
+answers, the admin can still publish. An offline version can lose to a rival
+seal. Rocky then sets aside writes made under the losing version, so they
+won't appear in the table. A device in `Manual` mode that hears of a new version
+from another device's sync refuses writes until its own next sync follows it.
+
+A version that drops tables or fields or narrows a role fails to open with
 `ErrorKind::RolloutConfirmation`, whose `RolloutImpact` lists what goes; open
-it with `Configuration::open_confirmed(&impact.digest)`. A version that drops a
+it with `Configuration::open_confirmed(&impact.digest)`. Rows that arrive while
+it then opens go too. A version that drops a
 role someone holds fails with `RoleInUse`.
 
 An application that declares an older version than the database runs
@@ -1225,10 +1267,10 @@ Rocky's encryption and authorization apply on top of every transport.
 
 ```toml
 [dependencies]
-rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.46" }
+rocky-coordinator = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.47" }
 
 [dev-dependencies]
-rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.46", default-features = false }
+rocky-voter = { git = "https://github.com/BierDav/rocky", tag = "v0.1.0-beta.47", default-features = false }
 ```
 
 `rocky-coordinator` adds gap-free counters and admit-once claims to a

@@ -662,3 +662,70 @@ async fn a_commit_by_another_connection_during_a_reread_scans_the_table_again() 
         "a version changed during the reread scans the table again"
     );
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn the_position_audit_finds_one_altered_entry_on_any_page() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let node = PrivateKey::new();
+    let replica = EncryptedReplica::open(
+        dir.path().join("pages.db"),
+        f.app(),
+        f.config(&node, f.full(), &[f.public]),
+    )
+    .await
+    .unwrap();
+    for row in 1..=8 {
+        replica
+            .author(
+                [row; 32],
+                vec![change(f.public, row, None, Some(f.app().name("row")))],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    const DIFFER: &str = "position sources differ from headers";
+    const HASH: &str = "position source hash";
+    let extra = "INSERT INTO secure_position_sources SELECT zeroblob(32),kind,scope,author,sequence+1,signer,tip,log_sequence+1,pending,applied FROM secure_position_sources ORDER BY sequence DESC LIMIT 1";
+    let swapped = "UPDATE secure_operations SET header=(SELECT header FROM secure_operations ORDER BY hash LIMIT 1) WHERE hash=(SELECT max(hash) FROM secure_operations)";
+    let mut changes = vec![
+        (vec![extra.to_owned()], DIFFER),
+        (vec![swapped.to_owned()], HASH),
+        (
+            vec![
+                "DELETE FROM secure_position_sources WHERE hash=(SELECT min(hash) FROM secure_operations)".to_owned(),
+                swapped.to_owned(),
+            ],
+            HASH,
+        ),
+    ];
+    for at in 0..8 {
+        let entry =
+            format!("hash=(SELECT hash FROM secure_operations ORDER BY hash LIMIT 1 OFFSET {at})");
+        changes.push((
+            vec![format!("DELETE FROM secure_position_sources WHERE {entry}")],
+            DIFFER,
+        ));
+        changes.push((
+            vec![format!(
+                "UPDATE secure_position_sources SET tip=zeroblob(32) WHERE {entry}"
+            )],
+            DIFFER,
+        ));
+    }
+    let mut inner = replica.inner.lock(crate::replica::Class::Background).await;
+    for (statements, expected) in changes {
+        let result: Result<(), Error> = transaction!(inner, |inner| {
+            for statement in &statements {
+                inner.conn.execute(statement.as_str(), ()).await?;
+            }
+            inner.audit_positions_for_test().await
+        });
+        assert!(
+            matches!(&result, Err(Error::Corrupt(reason)) if reason == expected),
+            "{statements:?}: {result:?}"
+        );
+    }
+    inner.audit_positions_for_test().await.unwrap();
+}

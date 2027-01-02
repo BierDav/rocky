@@ -141,7 +141,7 @@ impl<A: RowApplication> Inner<A> {
     ) -> Result<Vec<EncryptedFrame>, Error> {
         Box::pin(self.author_bundle_resolving(
             (handle, input),
-            (writes, BTreeMap::new()),
+            (writes, (BTreeMap::new(), Vec::new())),
             dependencies,
             time,
             carried,
@@ -151,7 +151,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn author_sql_bundle(
         &mut self,
         (handle, input): (Commitment, Commitment),
-        intents: Intents,
+        intents: (Intents, super::replay::SkippedRules),
         time: u64,
     ) -> Result<Vec<EncryptedFrame>, Error> {
         Box::pin(self.author_bundle_resolving(
@@ -166,7 +166,7 @@ impl<A: RowApplication> Inner<A> {
     async fn author_bundle_resolving(
         &mut self,
         (handle, input): (Commitment, Commitment),
-        (writes, intents): (&[RowWrite], Intents),
+        (writes, (intents, skipped)): (&[RowWrite], (Intents, super::replay::SkippedRules)),
         dependencies: &[Hash],
         time: u64,
         carried: &BTreeMap<(ResourceScope, Commitment), moves::Carried>,
@@ -334,6 +334,7 @@ impl<A: RowApplication> Inner<A> {
                         .await?;
                     self.record_replayed(&frame, recorded, None, &undo, None, None)
                         .await?;
+                    self.note_skipped_rule(&frame, &skipped).await?;
                     replayed.push(authored.len());
                     authored.push(frame);
                     continue;
@@ -507,6 +508,7 @@ impl<A: RowApplication> Inner<A> {
         trigger: &p2panda_core::Operation<Extensions>,
         membership: &Membership,
         time: u64,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<Outcome, Error> {
         let author = trigger.header.public_key;
         let scope = trigger.header.extensions.scope;
@@ -606,6 +608,7 @@ impl<A: RowApplication> Inner<A> {
                 membership,
                 time,
                 once_applied.then_some(trigger.hash),
+                tail,
             ))
             .await?;
             #[cfg(test)]
@@ -670,6 +673,7 @@ impl<A: RowApplication> Inner<A> {
         membership: &Membership,
         time: u64,
         returning: Option<Hash>,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<(), Error> {
         let mut intents = Vec::new();
         for (frame, payload, grants) in members {
@@ -685,7 +689,7 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         let transaction = (membership.transaction, membership.members.len() as u16);
-        Box::pin(self.replay_arrival(transaction, &intents, time, returning)).await?;
+        Box::pin(self.replay_arrival(transaction, &intents, time, returning, tail)).await?;
         for (frame, payload, _) in members
             .iter()
             .filter(|(_, payload, _)| payload.intent().is_some())
@@ -883,8 +887,12 @@ impl<A: RowApplication> Inner<A> {
         expected: &Membership,
         bundle: &BTreeSet<Hash>,
     ) -> Result<Result<BundleMember, WaitReason>, Error> {
-        if self.waits_for_direct_import(frame.operation_ref()?.header.extensions.scope) {
+        let scope = frame.operation_ref()?.header.extensions.scope;
+        if self.waits_for_direct_import(scope) {
             return Ok(Err(WaitReason::DirectImport));
+        }
+        if self.waits_for_projection(scope) {
+            return Ok(Err(WaitReason::ReadGrant));
         }
         if !self.frame_schema_ready(frame)? {
             return Ok(Err(WaitReason::Schema));

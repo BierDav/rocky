@@ -94,6 +94,7 @@ pub enum TransactionOutcome {
         #[serde(rename = "final")]
         sealed: bool,
     },
+    Unknown,
 }
 
 pub const MAX_OUTCOME_MEMBERS: usize = 64;
@@ -217,6 +218,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&TransactionOutcome::Applied { sealed: false }).unwrap(),
             r#"{"applied":{"final":false}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&TransactionOutcome::Unknown).unwrap(),
+            r#""unknown""#
         );
     }
 }

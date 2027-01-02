@@ -1,4 +1,5 @@
 mod longevity;
+mod twins;
 
 use super::{
     cluster::Member,
@@ -10,6 +11,7 @@ use rocky_core::{
     Blocker, BlockerKind, WaitReason,
     replay::{DropReason, TransactionOutcome},
 };
+use rocky_secure::PrunedPosition;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,6 +73,7 @@ struct Simulation {
     authored: Vec<Authored>,
     may_vanish: BTreeSet<TransactionToken>,
     positions: BTreeMap<TransactionToken, (Position, bool)>,
+    pruned_once_sealed: BTreeSet<TransactionToken>,
     coverage: BTreeMap<String, usize>,
     watches: BTreeMap<usize, tokio::task::JoinHandle<Result<Vec<crate::Alert>, Failure>>>,
     mesh_watches: BTreeMap<usize, tokio::task::JoinHandle<Result<MeshView, Failure>>>,
@@ -172,6 +175,9 @@ pub(super) async fn run_steps(
     report.coverage = std::mem::take(&mut simulation.coverage);
     report.states = simulation.states().await;
     simulation.stop().await;
+    if let Err(difference) = simulation.same_answers_without_proven_history().await {
+        report.safety = Some(format!("without its proven history: {difference}"));
+    }
     Ok(report)
 }
 
@@ -204,6 +210,7 @@ impl Simulation {
             authored: Vec::new(),
             may_vanish: BTreeSet::new(),
             positions: BTreeMap::new(),
+            pruned_once_sealed: BTreeSet::new(),
             coverage: BTreeMap::new(),
             members: (0..nodes)
                 .map(|node| Member::new(root, &node_name(node), fixture.schema()))
@@ -654,12 +661,19 @@ impl Simulation {
                 crate::AlertKind::AdminDeviceUnlinked { node, .. } => {
                     format!("{} unlinked", name(node))
                 }
+                crate::AlertKind::RowsSetAside { table, copies } => {
+                    format!("{} saved copies in {table}", copies.len())
+                }
                 crate::AlertKind::WriteDropped { node, reason, .. } => {
                     format!("{} write dropped ({reason:?})", name(node))
                 }
                 crate::AlertKind::HistoryNearLimit { hard_bytes } => {
                     format!("history near {hard_bytes} bytes")
                 }
+                crate::AlertKind::WritesAwaitConfirmation { nodes } => format!(
+                    "own writes wait for {:?}",
+                    nodes.iter().map(|(node, _)| name(node)).collect::<Vec<_>>()
+                ),
                 crate::AlertKind::AdminStale { identity, .. } => format!(
                     "{} stale",
                     self.identities.get(identity).map_or("?", String::as_str)
@@ -1110,6 +1124,7 @@ impl Simulation {
             .collect())
     }
     async fn harvest(&mut self) -> Result<(), String> {
+        let mut latest_eras = Vec::new();
         for node in 0..self.members.len() {
             let Some(running) = self.members[node]
                 .running
@@ -1137,10 +1152,16 @@ impl Simulation {
                 .await
                 .map_err(|error| error.to_string())?;
             drop(running);
-            let pruned = pruned
-                .into_iter()
-                .map(|(txn, position)| (txn, (position, true)));
-            for (txn, (position, sealed)) in retained.into_iter().chain(pruned) {
+            let mut placed: Vec<_> = retained.into_iter().collect();
+            for (txn, pruned) in pruned {
+                match pruned {
+                    PrunedPosition::At(position) => placed.push((txn, (position, true))),
+                    PrunedPosition::NoLaterThan((era, _)) => {
+                        latest_eras.push((node, TransactionToken::new(txn), era));
+                    }
+                }
+            }
+            for (txn, (position, sealed)) in placed {
                 let token = TransactionToken::new(txn);
                 match self.positions.get_mut(&token) {
                     Some((known, true)) if sealed && known.0 != position.0 => {
@@ -1161,6 +1182,17 @@ impl Simulation {
                         self.positions.insert(token, (position, sealed));
                     }
                 }
+            }
+        }
+        for (node, token, latest) in latest_eras {
+            self.pruned_once_sealed.insert(token);
+            if let Some(((era, _), true)) = self.positions.get(&token)
+                && *era > latest
+            {
+                return Err(format!(
+                    "{} places a pruned transaction in era {latest} at the latest, another in era {era}",
+                    node_name(node)
+                ));
             }
         }
         Ok(())
@@ -1241,7 +1273,8 @@ impl Simulation {
             let observed_sealed = self
                 .positions
                 .get(&authored.token)
-                .is_some_and(|(_, sealed)| *sealed);
+                .is_some_and(|(_, sealed)| *sealed)
+                || self.pruned_once_sealed.contains(&authored.token);
             let known = live.iter().any(|node| {
                 outcome_survived(
                     &outcomes[&(*node, authored.token)],
@@ -1315,6 +1348,10 @@ impl Simulation {
                         "{name} lost the outcome of its step {} after restarting",
                         authored.step
                     ));
+                }
+                if matches!(outcome, Some(TransactionOutcome::Unknown)) {
+                    self.count("outcome no longer listed");
+                    continue;
                 }
                 if outcome.is_none()
                     && authored.node != *node

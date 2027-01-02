@@ -238,6 +238,7 @@ fn waits_for_download(kind: &crate::BlockerKind) -> bool {
         | BlockerKind::Importing
         | BlockerKind::StagedImport { .. }
         | BlockerKind::SealRebootstrap { .. }
+        | BlockerKind::LastCopy { .. }
         | BlockerKind::RestorationGuard
         | BlockerKind::LostCompaction
         | BlockerKind::Rederiving { .. }

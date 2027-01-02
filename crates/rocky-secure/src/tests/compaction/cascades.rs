@@ -673,10 +673,6 @@ async fn an_applied_outcome_a_base_covers_is_final() {
         ]]
     );
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn replicas_at_one_seal_report_identical_outcomes() {
     let lineage = linked();
@@ -1766,6 +1762,7 @@ async fn a_rival_that_takes_a_parent_off_its_base_waits_for_the_parent_and_recov
     assert!(status.waiting.is_some(), "{status:?}");
 
     crate::tests::exchange_graphs(&b, c, lineage.domain).await;
+    meets_a_third_device(&lineage, &b, &a, &[items]).await;
     import_checkpoint(&lineage, c, &b, &keys[1], items).await;
     assert!(
         b.seal_rebootstraps(lineage.domain)
@@ -2249,6 +2246,40 @@ async fn card(replica: &Replica, key: &str, board: &str) {
     )
     .await
     .unwrap();
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn linked_tables_compact_together_after_another_admin_listed_the_same_seal() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let keys = [PrivateKey::new(), PrivateKey::new()];
+    let listing = open(&lineage, &dir, "listing", &keys[0]).await;
+    let away = open(&lineage, &dir, "away", &keys[1]).await;
+    follow_main(&lineage, &listing).await;
+    let scopes = ["items", "tags"].map(|table| lineage.scope(table));
+    let mut expected = Vec::new();
+    for round in ["a", "b"] {
+        insert(&listing, round, "title").await;
+        tag(&listing, round, round).await;
+        expected.push((round, round));
+        for scope in scopes {
+            sync_scope(&lineage, &listing, &away, &keys[1], scope).await;
+        }
+        let sealed = seal(&lineage, &listing).await.id().unwrap();
+        listing.compact(lineage.domain, 0).await.unwrap();
+        list_checkpoints(&lineage, &listing).await;
+        crate::tests::exchange_graphs(&listing, &away, lineage.domain).await;
+
+        away.compact(lineage.domain, 0).await.unwrap();
+        assert_eq!(away.blockers().await.unwrap(), [], "round {round}");
+        for scope in scopes {
+            assert_eq!(away.scope_base_seal(scope).await, Some(sealed));
+            away.audit(scope).await.unwrap();
+        }
+        assert_eq!(tags(&away).await, tagged(&expected));
+    }
+    insert(&away, "offline", "title").await;
+    tag(&away, "offline", "offline").await;
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
@@ -2738,6 +2769,15 @@ async fn a_seal_waits_for_a_key_when_only_its_order_lets_the_referencing_row_win
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_repaired_link_replayed_while_its_table_is_incomplete_is_judged_again() {
+    link_while_a_later_parent_is_missing(true).await;
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn an_unrepaired_link_is_reconsidered_before_the_parent_table_catches_up() {
+    link_while_a_later_parent_is_missing(false).await;
+}
+
+async fn link_while_a_later_parent_is_missing(repaired: bool) {
     let lineage = linked();
     let dir = Scratch::new().await;
     let keys: [PrivateKey; 3] = std::array::from_fn(|_| PrivateKey::new());
@@ -2756,16 +2796,18 @@ async fn a_repaired_link_replayed_while_its_table_is_incomplete_is_judged_again(
     delete(&a, "deleted").await;
     churn(&b, 3, "written after the deletion").await;
     let link = tag(&b, "t", "deleted").await;
-    let kept = "(SELECT id FROM items WHERE key='kept')";
-    let repair = format!("UPDATE tags SET item={kept},also={kept}");
-    super::super::generations::write(&b, &repair).await;
+    if repaired {
+        let kept = "(SELECT id FROM items WHERE key='kept')";
+        let repair = format!("UPDATE tags SET item={kept},also={kept}");
+        super::super::generations::write(&b, &repair).await;
+    }
     sync_scope(&lineage, &a, &b, &keys[1], both[0]).await;
     for table in both {
         sync_scope(&lineage, &b, &late, &keys[2], table).await;
     }
     let dropped = late.transaction_outcome(link).await.unwrap();
     assert!(matches!(dropped, Some(TransactionOutcome::Dropped { .. })));
-    seal(&lineage, &a).await;
+    let intermediate = seal(&lineage, &a).await.id().unwrap();
     crate::tests::exchange_graphs(&a, &b, lineage.domain).await;
     for table in both {
         sync_scope(&lineage, &b, &a, &keys[0], table).await;
@@ -2774,6 +2816,8 @@ async fn a_repaired_link_replayed_while_its_table_is_incomplete_is_judged_again(
     let covers_the_link = seal(&lineage, &a).await.id().ok();
     crate::tests::exchange_graphs(&a, &late, lineage.domain).await;
     late.finalize_path(lineage.domain).await.unwrap();
+    let partial = late.compaction_status(lineage.domain).await.unwrap();
+    assert_eq!(partial.finalized, Some(intermediate), "{partial:?}");
     for table in both {
         sync_scope(&lineage, &a, &late, &keys[2], table).await;
     }
@@ -2785,6 +2829,43 @@ async fn a_repaired_link_replayed_while_its_table_is_incomplete_is_judged_again(
     assert_eq!(tags(&late).await, tags(&a).await);
     let judged = a.transaction_outcome(link).await.unwrap();
     assert_eq!(late.transaction_outcome(link).await.unwrap(), judged);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_complete_parent_and_an_ordered_open_link_need_no_replay() {
+    use std::sync::atomic::Ordering;
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let replica = open(&lineage, &dir, "healthy", &PrivateKey::new()).await;
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "parent", "visible").await;
+    let tip = replica.followed_tip().await;
+    let frontier = replica.seal_frontier(lineage.domain, false).await.unwrap();
+    let link = tag(&replica, "child", "parent").await;
+    let work = async || {
+        let inner = replica.inner.lock(crate::replica::Class::Background).await;
+        (
+            inner.reference_seal_replays,
+            inner.replayed_transactions.load(Ordering::Relaxed),
+        )
+    };
+    let before = work().await;
+    let first = publish_seal(&lineage, &replica, sign_seal(&lineage, tip, frontier)).await;
+    replica.finalize_path(lineage.domain).await.unwrap();
+    let after = work().await;
+    assert!(
+        replica
+            .finalized_through(lineage.domain, first.id().unwrap())
+            .await
+            .unwrap()
+    );
+    assert!(after.0 > before.0);
+    assert_eq!(after.1, before.1);
+    assert_eq!(
+        replica.transaction_outcome(link).await.unwrap(),
+        Some(TransactionOutcome::Applied { sealed: false })
+    );
+    assert_eq!(tags(&replica).await, tagged(&[("child", "parent")]));
 }
 
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]

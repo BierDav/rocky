@@ -366,7 +366,7 @@ impl<A: RowApplication> Inner<A> {
         self.verify_frame(&frame, time)?;
         let operation = frame.operation_ref()?;
         if !opened_payload.is_record() {
-            self.check_budget(
+            self.check_budget_for_an_own_write(
                 usize::try_from(frame.stored_bytes()?).map_err(|_| denied("stored frame size"))?,
             )
             .await?;
@@ -436,7 +436,7 @@ impl<A: RowApplication> Inner<A> {
     pub(super) async fn refuse_intent_blockers(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut blocked = self.scope_blockers(scope).await?;
         blocked.extend(self.line_node_blockers().await?);
-        blockers::refuse(blocked)
+        self.refuse_write(blocked).await
     }
 
     pub(super) fn note_applied_head(

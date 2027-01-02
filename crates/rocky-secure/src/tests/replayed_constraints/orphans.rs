@@ -627,3 +627,56 @@ async fn a_new_reference_to_a_missing_row_of_a_held_and_settled_parent_scope_dro
     );
     assert_eq!(memberships(&devices[1].replica).await, 0);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_child_then_its_missing_parent_converge_in_one_call_or_separately() {
+    let c = graph();
+    let dir = Scratch::new().await;
+    let (mut replicas, _, _) = devices(&c, dir.path(), 3, &[]).await;
+    let team = replicas[0]
+        .commit(
+            &c,
+            &["INSERT INTO teams(tenant,name,id) VALUES(1,'ten',#id)"],
+        )
+        .await
+        .unwrap()[0];
+    let parents = replicas[0].fresh().await;
+    replicas[0].commit(&c, &[
+        &format!("INSERT INTO memberships(tenant,team,person,role,active,seats,id) VALUES(1,{team},#next(people),'member',1,1,#id)"),
+        "INSERT INTO people(tenant,nickname,id) VALUES(1,'alpha',#id)",
+    ]).await.unwrap();
+    let joined = replicas[0].fresh().await;
+    for replica in &replicas[1..] {
+        execute(
+            &replica.replica,
+            &format!(
+                "INSERT INTO secure_restoration_guards VALUES(?,7,X'{}')",
+                "11".repeat(32)
+            ),
+            Some(c.scope("teams")),
+        )
+        .await;
+    }
+    replicas[1].receive(&joined).await;
+    assert_eq!(memberships(&replicas[1].replica).await, 0);
+    replicas[1].receive(&parents).await;
+    let mut batch = joined.clone();
+    batch.extend(parents);
+    replicas[2].receive(&batch).await;
+    for replica in &replicas[1..] {
+        execute(
+            &replica.replica,
+            "DELETE FROM secure_restoration_guards",
+            None,
+        )
+        .await;
+        replica.replica.rederive().await.unwrap();
+        assert_eq!(memberships(&replica.replica).await, 1);
+        assert_eq!(foreign_key_violations(&replica.replica).await, 0);
+        assert_eq!(
+            outcome(replica, c.transaction(&joined)).await,
+            Some(TransactionOutcome::Applied { sealed: false })
+        );
+    }
+    assert_eq!(replicas[1].rows(&c).await, replicas[2].rows(&c).await);
+}

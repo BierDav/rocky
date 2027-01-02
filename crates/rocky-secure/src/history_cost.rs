@@ -2,7 +2,6 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HistoryCost {
-    pub schema_headers: usize,
     pub path_probes: usize,
     pub schema_reads: usize,
     pub off_path: usize,
@@ -11,10 +10,19 @@ pub struct HistoryCost {
     pub raw_scans: usize,
     pub stored_decodes: usize,
     pub historic_checks: usize,
+    pub blocks_read: usize,
+    pub block_bytes: usize,
+    pub block_signatures: usize,
     pub current_checks: usize,
     pub cut_headers: usize,
+    #[cfg(test)]
+    pub(crate) reset_moves: usize,
+    #[cfg(test)]
+    pub(crate) reset_headers: usize,
     pub cut_hops: usize,
     pub frame_hops: usize,
+    pub settled_visits: usize,
+    pub path_visits: usize,
 }
 
 thread_local! {

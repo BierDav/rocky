@@ -1,13 +1,18 @@
 use rocky_credentials::testing::MemoryKeys;
 mod bootstrap_intent;
+mod full_admin;
+mod full_history;
 mod history_cost;
+mod late_linked_table;
 mod line_nodes;
 mod linking;
 mod listing;
 mod missed_seals;
 mod registry_heads;
+mod replaced_key_cost;
 mod replaced_line_keys;
 mod retention;
+mod sealing_contact;
 mod started_import;
 mod state_advice;
 mod status;
@@ -52,7 +57,7 @@ async fn link_sessions_with_limit(
     let (served, mut incoming) = tokio::sync::mpsc::channel(1);
     tokio::task::spawn_local(dialed.drive(tokio::sync::mpsc::channel(1).0));
     tokio::task::spawn_local(accepted.drive(served));
-    let session = handle.open().await?;
+    let session = handle.open_announced().await?;
     let answering = incoming.recv().await.ok_or("link ended")?;
     Ok((session, answering))
 }
@@ -1075,6 +1080,7 @@ async fn a_joiner_resumes_a_replaced_replayed_checkpoint_on_a_new_session() -> R
                     },
                 )
                 .await?;
+            a.replica.let_own_entries_go_with_their_base().await;
             a.compact_tips(0).await?;
             let latest = a.replica.checkpoint(scope).await?.id()?;
             assert_ne!(latest, checkpoint);

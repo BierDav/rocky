@@ -1,4 +1,7 @@
 pub(super) mod late;
+pub(super) use late::Refreshed;
+#[cfg(test)]
+pub(crate) use late::STEPS_OF_THE_CHECK;
 mod listing;
 use super::checkpoint::hash_of;
 use super::*;

@@ -286,6 +286,7 @@ async fn a_quiet_table_waits_for_a_base_an_admin_listed() -> Result<(), Failure>
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut away = Away::after_a_first_seal(false).await?;
+            away.host.replica.let_own_entries_go_with_their_base().await;
             let before = away.final_seal(&away.device).await?;
             let base = away.device_base(away.notes).await?;
             for number in 0..ENOUGH_TO_PRUNE_POSITIONS {
@@ -324,6 +325,7 @@ async fn a_quiet_table_whose_new_base_was_cut_off_gets_it_on_the_next_pass() -> 
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut away = Away::after_a_first_seal(false).await?;
+            away.host.replica.let_own_entries_go_with_their_base().await;
             away.host_makes_seals(ENOUGH_TO_PRUNE_POSITIONS).await?;
             let before = away.final_seal(&away.device).await?;
             let listed = away
@@ -403,6 +405,7 @@ async fn a_started_listed_base_is_not_replaced_by_one_nobody_listed() -> Result<
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut away = Away::after_a_first_seal(false).await?;
+            away.host.replica.let_own_entries_go_with_their_base().await;
             let relay = enrolled_schema(
                 &away.root.path().join("relay"),
                 &away.hub,

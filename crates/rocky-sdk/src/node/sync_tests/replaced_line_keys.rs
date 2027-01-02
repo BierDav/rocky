@@ -325,3 +325,93 @@ async fn a_line_signed_import_keeps_the_peer_that_served_its_pages() -> Result<(
         })
         .await
 }
+
+#[tokio::test]
+async fn a_device_whose_deleted_writes_no_peer_has_writes_on_after_one_pass() -> Result<(), Failure>
+{
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let key = crate::RootKey::generate();
+            let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(key.identity());
+            let schema = Schema::parse(SCHEMA)?;
+            let host = owned(&root.path().join("host"), &hub, "host", &schema, &key).await?;
+            host.follow_main().await?;
+            let peer = enrolled(
+                &root.path().join("peer"),
+                &hub,
+                "peer",
+                Some((&host, crate::Access::Full)),
+            )
+            .await?;
+            joined(&peer, &host).await?;
+            super::mesh::contact(&host, &peer).await?;
+            add(&host, 1).await?;
+            host.replica
+                .forget_scope_for_test(host.app_scopes()[0])
+                .await;
+            assert!(!host.replica.line_node_needed().await);
+            assert!(add(&host, 2).await.is_err());
+
+            let passed =
+                crate::identities::supplying(Some(identity.clone()), super::mesh::pass(&host))
+                    .await;
+            passed?;
+            assert!(!host.replica.line_node_needed().await);
+            add(&host, 3).await?;
+            crate::identities::supplying(Some(identity), super::mesh::pass(&host)).await?;
+            for node in [&host, &peer] {
+                assert_eq!(count(node, "items").await?, [[SqlValue::Integer(1)]]);
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_device_that_needs_a_new_key_says_that_it_needs_the_identity() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let key = crate::RootKey::generate();
+            let identity: Arc<dyn rocky_credentials::IdentityProvider> = Arc::new(key.identity());
+            let schema = Schema::parse(SCHEMA)?;
+            let host = owned(&root.path().join("host"), &hub, "host", &schema, &key).await?;
+            host.follow_main().await?;
+            let issuer = Some((&host, crate::Access::Full));
+            let peer = enrolled(&root.path().join("peer"), &hub, "peer", issuer).await?;
+            joined(&peer, &host).await?;
+            super::mesh::contact(&host, &peer).await?;
+            add(&host, 1).await?;
+            let scope = host.app_scopes()[0];
+            host.replica.forget_scope_for_test(scope).await;
+            super::mesh::pass(&host).await?;
+
+            let asks_for_the_identity = |blockers: &[rocky_core::Blocker]| {
+                blockers
+                    .iter()
+                    .any(|blocker| blocker.to_string().contains("Configuration::identity"))
+            };
+            let status = host.blockers().await?;
+            assert!(asks_for_the_identity(&status), "{status:?}");
+            let refused = add(&host, 2).await.expect_err("no key may sign");
+            match refused.downcast_ref::<rocky_secure::Error>() {
+                Some(rocky_secure::Error::Blocked(blockers)) => {
+                    assert!(asks_for_the_identity(blockers), "{refused}");
+                }
+                _ => panic!("refused without naming the blocker: {refused}"),
+            }
+
+            crate::identities::supplying(Some(identity), super::mesh::pass(&host)).await?;
+            assert!(!asks_for_the_identity(&host.blockers().await?));
+            add(&host, 3).await?;
+            for node in [&host, &peer] {
+                node.detach().await;
+            }
+            Ok(())
+        })
+        .await
+}

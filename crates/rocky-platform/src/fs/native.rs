@@ -109,6 +109,23 @@ pub fn len(path: impl AsRef<Path>) -> io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+pub fn identity(path: impl AsRef<Path>) -> io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
 pub fn sync(path: impl AsRef<Path>) -> io::Result<bool> {
     let path = path.as_ref();
     match OpenOptions::new().read(true).write(true).open(path) {

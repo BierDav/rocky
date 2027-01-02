@@ -127,7 +127,10 @@ impl NativeSession {
         };
         let graphs = inner.graphs.clone();
         drop(inner);
-        let selected = page.map(|page| page.decode()).transpose()?;
+        let selected = match page {
+            Some(page) => Some(replica.genuine_statements(page).await?),
+            None => None,
+        };
         let mut ordered = if let Some(selected) = &selected {
             let records = selected.iter().filter_map(|statement| {
                 let graph = graphs.get(&statement.scope())?;

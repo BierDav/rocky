@@ -4,11 +4,13 @@ use std::{collections::BTreeSet, ops::ControlFlow};
 
 const PEER_BATCH: usize = 4;
 const COVERED_PEER_DIAL: Duration = Duration::from_secs(15);
+const DIAL_WHILE_OPENING: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassKind {
     Requested,
     Internal,
+    Opening,
     Background,
     Retry,
 }
@@ -24,6 +26,9 @@ impl PassKind {
             Self::Requested => Self::Internal,
             repeated => repeated,
         }
+    }
+    pub(super) fn dial_limit(self) -> Option<Duration> {
+        (self == Self::Opening).then_some(DIAL_WHILE_OPENING)
     }
     fn asks_a_covered_peer(self) -> bool {
         self == Self::Requested
@@ -91,6 +96,13 @@ struct PassProgress {
 impl PassProgress {
     fn covers(&self, needed: &[ResourceScope]) -> bool {
         !needed.is_empty() && needed.iter().all(|scope| self.covered.contains(scope))
+    }
+    fn met(&self) -> Vec<PublicKey> {
+        self.attempts
+            .iter()
+            .filter(|attempted| attempted.result.is_ok())
+            .map(|attempted| attempted.target.peer)
+            .collect()
     }
     fn record(&mut self, attempted: Attempted) {
         if let Ok(exchanged) = &attempted.result {
@@ -181,13 +193,11 @@ impl Node {
         let (automatic, retry_only) = (kind.automatic(), kind.retry_only());
         self.passes_started.fetch_add(1, Ordering::SeqCst);
         self.ensure_not_revoked().await?;
+        self.install_saved_keys().await;
         let before = self.settings.published();
         if !before.issuer() && self.settings.require_current().is_err() {
             if !automatic {
-                self.resolution_retries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear();
+                self.try_failed_routes_again();
             }
             self.renew_when_due(transport, &before, automatic).await?;
             if let Err(locked) = self.settings.require_current() {
@@ -198,7 +208,11 @@ impl Node {
         if let ControlFlow::Break(outcome) = self.pass_blocked().await? {
             return Ok(outcome);
         }
-        if automatic && retry_only && self.no_retry_is_due().await {
+        if automatic
+            && retry_only
+            && self.no_retry_is_due().await
+            && !self.may_ask_for_a_key().await?
+        {
             self.follow_and_settle().await?;
             return Ok(self.unchanged_outcome());
         }
@@ -213,7 +227,8 @@ impl Node {
         self.regard_admins_as_issuers().await?;
         let settings = self.settings.lock().await.clone();
         self.renew_when_due(transport, &settings, automatic).await?;
-        self.renew_for_rotated_keys(transport, &settings).await?;
+        self.renew_for_rotated_keys(transport, &settings, automatic)
+            .await?;
         self.reset_backoff_on_another_tip().await;
         if !automatic {
             self.pending_sync();
@@ -238,8 +253,7 @@ impl Node {
             report,
             first_attempt_id,
         };
-        let imports = self.replica.observe_imports().await;
-        let imports_at_start = *imports.borrow();
+        let imports_at_start = self.replica.import_steps().await;
         let progress = self
             .reconcile_targets(&pass, targets)
             .await
@@ -263,11 +277,19 @@ impl Node {
         let (progress, catalog_changed, schema_changed) =
             (progress?, catalog_changed?, schema_changed?);
         settled?;
+        self.seal_after_exchange(&progress.met()).await;
+        let imports = self.replica.import_steps().await;
         Ok(self.settle_attempts(
             progress.attempts,
-            || *imports.borrow() != imports_at_start,
+            |peer| imports.get(&peer) != imports_at_start.get(&peer),
             catalog_changed || schema_changed,
         ))
+    }
+    pub(super) fn try_failed_routes_again(&self) {
+        self.resolution_retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
     async fn pass_blocked(&self) -> Result<ControlFlow<PassOutcome>, Failure> {
         if !self.online.load(Ordering::SeqCst) {
@@ -295,6 +317,10 @@ impl Node {
         let every_peer_waits = {
             let targets = self.dialed(&*self.settings.lock().await, true);
             let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            if self.peers_never_retry.load(Ordering::SeqCst) {
+                return true;
+            }
             targets.iter().all(|(peer, _)| retries.contains_key(peer))
                 && !retries
                     .values()
@@ -408,17 +434,6 @@ impl Node {
         }
         Ok(())
     }
-    async fn renew_for_rotated_keys(
-        &self,
-        transport: &dyn Transport,
-        settings: &Settings,
-    ) -> Result<(), Failure> {
-        if settings.renews_from_issuer() && self.awaits_rotated_keys().await {
-            let _ = self.renew(Some(transport), true, None, true).await;
-            self.ensure_not_revoked().await?;
-        }
-        Ok(())
-    }
     async fn reset_backoff_on_another_tip(&self) {
         let tip = self.replica.followed_tip().await;
         let follows_another_tip = self
@@ -441,7 +456,7 @@ impl Node {
             dialed.iter().any(|(peer, _)| !retries.contains_key(peer))
         };
         if meets_a_new_peer && self.holds_frames(settings).await? {
-            Ok(RepairWork::All)
+            Ok(RepairWork::Compare)
         } else {
             Ok(RepairWork::Empty)
         }
@@ -783,6 +798,22 @@ impl Node {
         }
         Self::add_peer_report(pass.report, report);
         let mut reached = self.reached()?;
+        let current = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            retries
+                .get(&peer)
+                .is_some_and(|state| match &attempted.result {
+                    Ok(exchanged) => exchanged.stamp.current(self, peer, state),
+                    Err(_) => state.generation == attempted.target.stamp.generation,
+                })
+        };
+        if !current {
+            drop(reached);
+            if let Ok(exchanged) = &attempted.result {
+                self.record_transfers(peer, &exchanged.transfer);
+            }
+            return Ok(());
+        }
         let before = reached.insert(peer, Reached::after(&attempted.result, now()?));
         drop(reached);
         self.record_reach(peer, before, &attempted.result);
@@ -791,14 +822,14 @@ impl Node {
     fn settle_attempts(
         &self,
         attempts: Vec<Attempted>,
-        imported_since_start: impl Fn() -> bool,
+        imported_since_start: impl Fn(PublicKey) -> bool,
         schemas_changed: bool,
     ) -> PassOutcome {
         let mut connected = 0;
         let mut first_error = None;
         let mut retry = schemas_changed;
         for Attempted { target, result } in attempts {
-            self.settle_retry(&target, &result, imported_since_start());
+            self.settle_retry(&target, &result, imported_since_start(target.peer));
             match result {
                 Ok(exchanged) => {
                     connected += 1;
@@ -823,6 +854,103 @@ impl Node {
             ),
         }
     }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    async fn pending_target(&self, peer: PublicKey) -> Result<Target, Failure> {
+        let contact = self
+            .settings
+            .lock()
+            .await
+            .peers
+            .get(&peer)
+            .ok_or("contact")?
+            .clone();
+        let retries = self.retries.lock().unwrap();
+        let state = retries.get(&peer).ok_or("retry state")?;
+        let stamp = RetryStamp {
+            generation: state.generation,
+            work_generation: state.work_generation,
+        };
+        Ok(Target {
+            peer,
+            contact,
+            stamp,
+            covered: false,
+        })
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn delayed_success(
+        &self,
+        peer: PublicKey,
+    ) -> Result<impl FnOnce() + '_, Failure> {
+        let target = self.pending_target(peer).await?;
+        let service = self.current().ok_or("service")?;
+        let winner = service.live.id(peer).ok_or("winner")?;
+        Ok(move || {
+            self.settle_retry(
+                &target,
+                &Ok(Exchanged {
+                    stamp: exchange::ExchangeStamp {
+                        generation: target.stamp.generation,
+                        persistent: Some((service.id, winner)),
+                    },
+                    work: PeerWork::Done,
+                    transfer: sync::Transfer::default(),
+                }),
+                false,
+            )
+        })
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn check_due_redial(&self, peer: PublicKey) -> Result<(), Failure> {
+        let service = self.current().ok_or("service")?;
+        let settings = self.settings.lock().await.clone();
+        let report = Default::default();
+        let pass = Pass {
+            kind: PassKind::Retry,
+            transport: &*service.transport,
+            settings: &settings,
+            needed: self.unpartitioned_scopes(),
+            report: &report,
+            first_attempt_id: self.observations.next_id(),
+        };
+        let target = self
+            .select_targets(
+                vec![(peer, settings.peers[&peer].clone())],
+                &RepairWork::Empty,
+                true,
+                true,
+                &report,
+            )
+            .pop()
+            .ok_or("due retry skipped")?;
+        let exchanged = self
+            .reconcile(pass.transport, peer, &target.contact, true)
+            .await?;
+        let attempted = Attempted {
+            target,
+            result: Ok(exchanged),
+        };
+        self.record_attempt(&pass, &attempted)?;
+        assert!(
+            self.reached()?
+                .get(&peer)
+                .is_some_and(|result| !result.held.is_empty()),
+            "the successful due redial must record the peer's held scopes"
+        );
+        self.settle_retry(&attempted.target, &attempted.result, false);
+        let retries = self.retries.lock().unwrap();
+        assert!(!retries[&peer].link_retry.failing());
+        assert!(!retries[&peer].pending.pending());
+        Ok(())
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) async fn interrupted_import(
+        &self,
+        peer: PublicKey,
+    ) -> Result<impl FnOnce() + '_, Failure> {
+        let target = self.pending_target(peer).await?;
+        Ok(move || self.settle_retry(&target, &Err("interrupted".into()), true))
+    }
     fn settle_retry(
         &self,
         target: &Target,
@@ -830,16 +958,25 @@ impl Node {
         imported_since_start: bool,
     ) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(state) = retries
-            .get_mut(&target.peer)
-            .filter(|state| state.generation == target.stamp.generation)
-        else {
+        let Some(state) = retries.get_mut(&target.peer).filter(|state| match result {
+            Ok(exchanged) => exchanged.stamp.current(self, target.peer, state),
+            Err(_) => {
+                state.generation == target.stamp.generation
+                    || (imported_since_start
+                        && state.link
+                        && state.link_retry.deadline().is_some()
+                        && self
+                            .current()
+                            .is_some_and(|service| !service.live.registered(target.peer)))
+            }
+        }) else {
             return;
         };
         match result {
             Ok(Exchanged {
                 work: PeerWork::Done,
                 transfer,
+                stamp,
             }) => {
                 state.retry.reset();
                 state.link_retry.reset();
@@ -848,6 +985,13 @@ impl Node {
                         .repair_generation
                         .unwrap_or(target.stamp.work_generation),
                 );
+                if let Some((_, id)) = stamp.persistent
+                    && let Some(service) = self.current()
+                {
+                    service
+                        .live
+                        .readmit_without_tables(target.peer, id, &transfer.held);
+                }
             }
             Ok(Exchanged {
                 work: PeerWork::Owed,
@@ -856,7 +1000,9 @@ impl Node {
                 if !state.pending.pending() {
                     state.repair_all();
                 }
-                state.retry.failed();
+                state
+                    .retry
+                    .failed_for(crate::scheduling::RetryCause::Repair);
             }
             Ok(Exchanged {
                 work: PeerWork::Continues,
@@ -871,7 +1017,18 @@ impl Node {
                 state.repair_all();
                 state.retry.soon();
             }
-            Err(_) => state.retry.failed(),
+            Err(_) => {
+                if self
+                    .current()
+                    .is_some_and(|service| service.live.contains(target.peer))
+                {
+                    state
+                        .retry
+                        .failed_for(crate::scheduling::RetryCause::Exchange);
+                } else {
+                    state.retry.failed();
+                }
+            }
         }
     }
 }
@@ -882,6 +1039,7 @@ mod tests {
 
     fn exchanged() -> Result<Exchanged, Failure> {
         Ok(Exchanged {
+            stamp: Default::default(),
             work: PeerWork::Done,
             transfer: sync::Transfer::default(),
         })

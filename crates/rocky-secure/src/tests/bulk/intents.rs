@@ -16,12 +16,12 @@ pub(super) async fn staged(n: usize) -> Staged {
 }
 
 pub(super) async fn staged_tags(n: usize, labels: usize) -> Staged {
-    stage_with_peer(n, labels, None).await
-}
-
-async fn stage_with_peer(n: usize, labels: usize, peer: Option<&PrivateKey>) -> Staged {
     let mut l = Lineage::new();
     l.partitioned = labels > 0;
+    stage_with_peer(l, n, labels, None).await
+}
+
+async fn stage_with_peer(l: Lineage, n: usize, labels: usize, peer: Option<&PrivateKey>) -> Staged {
     let dir = Scratch::new().await;
     let key = PrivateKey::new();
     let replica = l
@@ -111,11 +111,18 @@ async fn stage_with_peer(n: usize, labels: usize, peer: Option<&PrivateKey>) -> 
         })
         .await
         .unwrap();
+    if l.counted_by_tags {
+        replica.forget_key(l.scope("tags")).await;
+    }
     let mut scopes: std::collections::BTreeSet<_> = [l.scope("items")].into();
     if labels == 0 {
         scopes.insert(l.scope("tags"));
     }
-    scopes.extend(hold_tags(&l, &replica, labels).await);
+    if l.partitioned {
+        scopes.extend(hold_tags(&l, &replica, labels).await);
+    } else if labels > 0 {
+        scopes.insert(l.scope("tags"));
+    }
     let sql = replica
         .session(scopes)
         .await
@@ -338,7 +345,9 @@ async fn link_withholds(
 #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
 async fn a_staged_publication_is_neither_offered_nor_served_before_its_record() {
     let member_key = PrivateKey::new();
-    let s = stage_with_peer(3, LABELS, Some(&member_key)).await;
+    let mut l = Lineage::new();
+    l.partitioned = true;
+    let s = stage_with_peer(l, 3, LABELS, Some(&member_key)).await;
     let member =
         s.l.open(&s.dir.path().join("member.db"), &member_key, 2, None)
             .await
@@ -693,4 +702,149 @@ async fn each_authoring_transaction_writes_at_most_one_chunk() {
         frames.len()
     );
     assert_eq!(s.replica.publications().await.unwrap()[0].bundles, 17);
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_publication_staged_without_a_key_is_checked_once_the_key_is_there() {
+    use rocky_core::replay::{DropReason, TransactionOutcome};
+    for key_before_authoring in [true, false] {
+        let mut l = Lineage::new();
+        l.counted_by_tags = true;
+        let s = stage_with_peer(l, 2, 0, None).await;
+        let tags = KeyMaterial::new(s.l.scope("tags"), 1, [41; 32]);
+        if key_before_authoring {
+            s.replica.install_key_epoch(tags.clone()).await.unwrap();
+        }
+        s.replica
+            .author_staged_publication(s.publication)
+            .await
+            .unwrap();
+        if !key_before_authoring {
+            s.replica.install_key_epoch(tags).await.unwrap();
+        }
+        s.replica.settle().await.unwrap();
+        let bundle = crate::replica::publication::handle(&s.publication, 0);
+        assert_eq!(
+            s.replica
+                .transaction_outcome(s.replica.transaction_of(bundle))
+                .await
+                .unwrap(),
+            Some(TransactionOutcome::Dropped {
+                reason: DropReason::Constraint,
+                sealed: false,
+            }),
+            "key before authoring: {key_before_authoring}"
+        );
+        assert_eq!(
+            select(&s.replica, "SELECT count(*) FROM items").await,
+            vec![vec![SqlValue::Integer(0)]]
+        );
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_publication_staged_without_a_key_is_checked_after_another_write_was() {
+    use rocky_core::replay::{DropReason, TransactionOutcome};
+    let mut l = Lineage::new();
+    l.counted_by_tags = true;
+    let s = stage_with_peer(l, 2, 0, None).await;
+    let tags = KeyMaterial::new(s.l.scope("tags"), 1, [41; 32]);
+    s.replica.install_key_epoch(tags).await.unwrap();
+    s.replica.another_write_was_checked_for_test().await;
+    s.replica
+        .author_staged_publication(s.publication)
+        .await
+        .unwrap();
+    s.replica.settle().await.unwrap();
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    assert_eq!(
+        s.replica
+            .transaction_outcome(s.replica.transaction_of(bundle))
+            .await
+            .unwrap(),
+        Some(TransactionOutcome::Dropped {
+            reason: DropReason::Constraint,
+            sealed: false,
+        })
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_finished_publication_states_nothing_while_its_note_names_a_table_held_since() {
+    let s = stage_with_peer(Lineage::new(), 1, 1, None).await;
+    let step = async || {
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    };
+    let stated = async || {
+        let inner = s
+            .replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        crate::storage::rows(&inner.conn, "SELECT record FROM secure_outcomes")
+            .await
+            .unwrap()
+            .len()
+    };
+    assert!(step().await);
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    let transaction = s.replica.transaction_of(bundle);
+    s.replica
+        .note_for_test(
+            transaction,
+            "a rule reads tables that are not held here: seats",
+        )
+        .await;
+    assert!(!step().await);
+    assert_eq!(stated().await, 0, "the note is checked before it is stated");
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_finished_publication_states_the_drop_its_transaction_already_has() {
+    use rocky_core::replay::{DropReason, OutcomeRecord};
+    let s = stage_with_peer(Lineage::new(), 1, 1, None).await;
+    let step = async || {
+        s.replica
+            .author_publication_step(s.publication)
+            .await
+            .unwrap()
+    };
+    assert!(step().await);
+    let bundle = crate::replica::publication::handle(&s.publication, 0);
+    let transaction = s.replica.transaction_of(bundle);
+    {
+        let inner = s
+            .replica
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await;
+        let dropped = inner
+            .conn
+            .execute(
+                "UPDATE secure_replayed SET dropped='constraint' WHERE txn=?",
+                [transaction.to_vec()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dropped, 2);
+    }
+    assert!(!step().await);
+    let inner = s
+        .replica
+        .inner
+        .lock(crate::replica::Class::Background)
+        .await;
+    let stated: Vec<_> = crate::storage::rows(&inner.conn, "SELECT record FROM secure_outcomes")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Blob(record)] => crate::decode::<OutcomeRecord>(record).unwrap().dropped,
+            other => panic!("an outcome record: {other:?}"),
+        })
+        .collect();
+    assert_eq!(stated, [Some(DropReason::Constraint)]);
 }

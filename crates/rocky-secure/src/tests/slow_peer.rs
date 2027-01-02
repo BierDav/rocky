@@ -171,3 +171,111 @@ async fn a_backlog_reaches_a_peer_whose_storage_stays_busy_past_each_read_deadli
         assert!(own.logs.iter().all(|log| log.applied == u64::from(BACKLOG)));
     }
 }
+
+const PAST_THE_HEARTBEAT: Duration = Duration::from_secs(5);
+
+struct Ends {
+    device: Replica,
+    peer: Replica,
+    handle: crate::network::link::channels::Handle,
+    incoming: tokio::sync::mpsc::Receiver<crate::network::NativeSession>,
+}
+
+async fn linked(f: &Fixture, dir: &Scratch) -> Ends {
+    let (near, far) = (PrivateKey::new(), PrivateKey::new());
+    let device = open(f, dir, &near).await;
+    let peer = open(f, dir, &far).await;
+    let (link, failures) = admitted((&device, &near), (&peer, &far), f, 1).await;
+    let Some((dialed, accepted)) = link else {
+        panic!("two idle devices never admitted the link: {failures:?}");
+    };
+    let (dialed, accepted) = testing::greeted((dialed, &device), (accepted, &peer))
+        .await
+        .unwrap();
+    let handle = dialed.channels.handle.clone();
+    let (served, incoming) = tokio::sync::mpsc::channel(4);
+    rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));
+    rocky_platform::task::spawn(accepted.drive(served));
+    Ends {
+        device,
+        peer,
+        handle,
+        incoming,
+    }
+}
+
+impl Ends {
+    async fn trade(&mut self, scope: ResourceScope) {
+        let mut session = self.handle.open().await.unwrap();
+        let exchange = async {
+            session.trade(&self.device, scope, QUOTA).await.unwrap();
+            session.close().await.unwrap();
+        };
+        let serve = async {
+            let mut serving = self.incoming.recv().await.unwrap();
+            serving.serve_to_end(&self.peer).await.unwrap();
+        };
+        tokio::join!(exchange, serve);
+    }
+
+    async fn trade_while_own_storage_is_busy(&mut self, scope: ResourceScope) {
+        let Self {
+            device,
+            peer,
+            handle,
+            incoming,
+        } = self;
+        let mut session = handle.open().await.unwrap();
+        let windows = testing::every_row_window(&session).await.unwrap();
+        let trading = session.trade(device, scope, QUOTA);
+        let waiting_for_storage = async {
+            until_every_task_waits().await;
+            let busy = device.inner.lock(Class::Background).await;
+            drop(windows);
+            rocky_platform::time::sleep(PAST_THE_HEARTBEAT).await;
+            assert!(
+                !handle.is_closed(),
+                "a heartbeat ahead of its channel made the peer end the whole link"
+            );
+            let mut serving = incoming
+                .try_recv()
+                .expect("the peer learns of the channel while the request still waits for storage");
+            let peer = peer.clone();
+            rocky_platform::task::spawn(async move {
+                let _ended_by_the_requester = serving.serve_to_end(&peer).await;
+            });
+            drop(busy);
+        };
+        let (traded, ()) = tokio::join!(trading, waiting_for_storage);
+        assert!(!traded.unwrap().exhausted);
+        session.close().await.unwrap();
+        assert!(!handle.is_closed());
+    }
+}
+
+async fn until_every_task_waits() {
+    rocky_platform::time::sleep(Duration::from_millis(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_new_devices_keep_their_link_while_the_first_request_waits_for_storage() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let mut ends = linked(&f, &dir).await;
+    author(&ends.peer, &f, f.public, 0).await;
+    ends.trade_while_own_storage_is_busy(f.public).await;
+    assert_eq!(held(&ends.device, f.public).await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_devices_keep_their_link_while_a_later_request_waits_for_storage() {
+    let f = Fixture::new();
+    let dir = Scratch::new().await;
+    let mut ends = linked(&f, &dir).await;
+    author(&ends.peer, &f, f.public, 0).await;
+    ends.trade(f.public).await;
+    assert_eq!(held(&ends.device, f.public).await, 1);
+    author(&ends.peer, &f, f.public, 1).await;
+    ends.trade_while_own_storage_is_busy(f.public).await;
+    assert_eq!(held(&ends.device, f.public).await, 2);
+}

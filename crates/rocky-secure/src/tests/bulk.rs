@@ -609,6 +609,7 @@ async fn seal_pruning_and_interrupted_checkpoint_import_debit_and_preserve_proof
         )
         .await
         .unwrap();
+    source.let_own_entries_go_with_their_base().await;
     let report = source.prune(l.scope("items")).await.unwrap();
     assert!(report.pruned > 0, "{report:?}");
     let remaining = source.migration_storage().await.unwrap();

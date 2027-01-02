@@ -108,6 +108,12 @@ fn history_near_limit(usage: rocky_secure::RetentionUsage, raised: bool) -> bool
     u128::from(usage.budgeted_bytes) * 4 >= u128::from(usage.hard_bytes) * quarters
 }
 fn reported_alerts(mut alerts: Vec<Alert>) -> Vec<Alert> {
+    alerts.retain(|alert| {
+        !matches!(
+            alert.kind,
+            AlertKind::WritesAwaitConfirmation { .. } | AlertKind::RowsSetAside { .. }
+        )
+    });
     alerts.sort();
     alerts.truncate(MAX_ITEMS);
     alerts
@@ -174,21 +180,56 @@ impl Node {
                 .chain(regressed)
                 .map(|kind| Alert { kind, since: None }),
         );
+        let saved = self.replica.copies_set_aside().await?;
+        if !saved.is_empty() {
+            let names = crate::status::table_names(&self.domain(), &self.scopes());
+            let mut by_table = BTreeMap::<String, Vec<crate::Blocker>>::new();
+            for copy in &saved {
+                let table = names.get(&copy.scope).unwrap_or(&copy.scope);
+                by_table.entry(table.clone()).or_default().push(copy.into());
+            }
+            for (table, copies) in by_table {
+                alerts.push(Alert {
+                    since: copies.iter().filter_map(|copy| copy.since).min(),
+                    kind: AlertKind::RowsSetAside { table, copies },
+                });
+            }
+        }
         alerts.extend(self.write_dropped_alerts().await?);
         alerts.extend(self.history_alert().await?);
+        alerts.extend(self.confirmation_alert().await?);
         Ok(alerts)
     }
+    async fn confirmation_alert(&self) -> Result<Option<Alert>, Failure> {
+        let waits_for = self.replica.devices_holding_back_relief().await?;
+        if waits_for.is_empty() {
+            return Ok(None);
+        }
+        let nodes = waits_for
+            .into_iter()
+            .map(|device| {
+                let last_report = device.last_report.map(crate::Timestamp::from_unix_seconds);
+                (crate::DeviceId::new(device.node), last_report)
+            })
+            .collect();
+        Ok(Some(Alert {
+            kind: AlertKind::WritesAwaitConfirmation { nodes },
+            since: None,
+        }))
+    }
     async fn history_alert(&self) -> Result<Option<Alert>, Failure> {
-        let usage = if self.settings.lock().await.issuer() {
-            None
-        } else {
-            Some(self.replica.retention_usage().await?)
-        };
+        let usage = self.replica.retention_usage().await?;
+        let raised = self
+            .history_near_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let near = history_near_limit(usage, raised) && self.only_device().await?.is_none();
         let mut held = self
             .history_near_limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match usage.filter(|usage| history_near_limit(*usage, held.is_some())) {
+        match near.then_some(usage) {
             Some(usage) => {
                 let kind = AlertKind::HistoryNearLimit {
                     hard_bytes: usage.hard_bytes,
@@ -199,7 +240,7 @@ impl Node {
                         tracing::warn!(
                             retained = usage.budgeted_bytes,
                             limit = usage.hard_bytes,
-                            "retained history nears its limit: this device prunes it once an admin device seals it and a peer holds it"
+                            "retained history nears its limit: this device prunes it once it is sealed and a peer holds it"
                         );
                         self.status_time()
                             .ok()

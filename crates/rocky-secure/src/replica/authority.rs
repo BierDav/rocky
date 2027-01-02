@@ -14,7 +14,10 @@ async fn table_exists(conn: &ScopedConnection) -> Result<bool, Error> {
     Ok(!found.is_empty())
 }
 
-async fn read_entry(conn: &ScopedConnection, key: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
+pub(super) async fn read_entry(
+    conn: &ScopedConnection,
+    key: &str,
+) -> Result<Option<(Vec<u8>, u64)>, Error> {
     if !table_exists(conn).await? {
         return Ok(None);
     }

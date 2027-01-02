@@ -146,6 +146,8 @@ impl Node {
                 if !settings.reads_partition(&domain, member) {
                     continue;
                 }
+                #[cfg(test)]
+                self.interrupted_before(Step::ListKey).await?;
                 self.replica
                     .register_partition(member.scope, member.tuple.clone(), partition.record.name)
                     .await?;

@@ -784,7 +784,9 @@ async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bou
                 .set_retention_policy(scope, policy.clone())
                 .await?;
             worker.replica.set_retention_policy(scope, policy).await?;
+            admin.stays_in_contact.store(true, Ordering::SeqCst);
             let batch = crate::RoutineSealing::DEFAULT_TRANSACTIONS.get() as i64;
+            change_driven::targets(&worker, std::slice::from_ref(&admin)).await?;
             let rounds = 3_i64;
             let mut peak_before_compaction = 0_u64;
             for round in 0..rounds {
@@ -809,6 +811,9 @@ async fn routine_sealing_and_compaction_keep_admin_and_member_retained_bytes_bou
                 exchange(&worker, (peer, &contact)).await?;
                 worker.finalize_seals().await;
                 worker.compact_tips(0).await?;
+                let (peer, contact) = contact_of(&worker, &admin).await?;
+                exchange(&worker, (peer, &contact)).await?;
+                admin.compact_tips(0).await?;
             }
             let admin_status = admin.replica.compaction_status(domain).await?;
             assert!(admin_status.compacted.is_some());
@@ -855,6 +860,7 @@ async fn member_compaction_defers_listing_when_the_device_expires_after_commit()
             }
             let (peer, contact) = contact_of(&admin, &a).await?;
             exchange(&admin, (peer, &contact)).await?;
+            admin.stays_in_contact.store(true, Ordering::SeqCst);
             assert!(admin.seal_routinely().await.is_none());
             admin.finalize_seals().await;
             let before = admin.replica.compaction_status(domain).await?;

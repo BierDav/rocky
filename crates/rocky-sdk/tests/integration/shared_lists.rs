@@ -687,6 +687,9 @@ async fn compacting_releases_a_shared_lists_history_under_its_collections_policy
         [json!("Flour"), json!("Milk")]
     );
     snap::value(issuer.database.seal_status()).await?;
+    for _ in ["follow the seal", "confirm it"] {
+        writer.sync_now().await?;
+    }
     let compacted = snap::value(issuer.database.compact(0)).await?;
     assert!(
         compacted["pruned"].as_u64() >= Some(4),

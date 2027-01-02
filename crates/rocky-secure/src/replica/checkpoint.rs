@@ -43,8 +43,8 @@ pub(super) struct ReplayRequest {
 }
 pub use audit::{AuditReport, ReplicaDiverged};
 use p2panda_core::Signature;
+pub(super) use prune::{OwnEntries, Pruning, Window};
 pub use prune::{PruneBlock, PruneReport};
-pub(super) use prune::{Pruning, Window};
 use rocky_credentials::DAY;
 use std::borrow::Cow;
 pub(super) use transfer::ExportLeases;
@@ -738,6 +738,9 @@ pub struct RetentionUsage {
 }
 pub(in crate::replica) fn relief_due_at(hard_bytes: u64) -> u64 {
     hard_bytes / 2
+}
+pub(in crate::replica) fn own_writes_stop_at(hard_bytes: u64) -> u64 {
+    hard_bytes - hard_bytes / 8
 }
 impl RetentionUsage {
     pub fn relief_due(&self) -> bool {

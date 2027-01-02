@@ -110,6 +110,10 @@ pub struct ScopeState {
     importing: bool,
 }
 impl ScopeState {
+    pub fn settled(&self) -> bool {
+        !self.importing && self.applied_all()
+    }
+
     fn applied_all(&self) -> bool {
         self.frontier.logs.iter().all(|log| log.held == log.applied)
     }
@@ -202,7 +206,33 @@ pub(super) fn refusal(reason: CloseReason) -> Error {
 pub(super) fn timed_out(message: &'static str) -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
 }
+#[derive(Default, PartialEq, Eq)]
+pub enum AdmissionPhase {
+    #[default]
+    Provisional,
+    Full,
+}
+
 impl Link {
+    pub async fn accept<A: RowApplication>(
+        stream: impl SessionStream + 'static,
+        replica: &EncryptedReplica<A>,
+        local: PrivateKey,
+        credentials: CredentialChain,
+        budget: usize,
+        phase: &mut AdmissionPhase,
+    ) -> Result<Admitted, Error> {
+        Box::pin(Self::open_as(
+            stream,
+            replica,
+            (local, credentials),
+            None,
+            HANDSHAKE_VERSION,
+            budget,
+            phase,
+        ))
+        .await
+    }
     pub async fn open<A: RowApplication>(
         stream: impl SessionStream + 'static,
         replica: &EncryptedReplica<A>,
@@ -217,6 +247,7 @@ impl Link {
             expected,
             HANDSHAKE_VERSION,
             MAX_SECURE_BYTES,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -236,6 +267,7 @@ impl Link {
             expected,
             HANDSHAKE_VERSION,
             budget,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -254,6 +286,7 @@ impl Link {
             expected,
             version,
             MAX_SECURE_BYTES,
+            &mut AdmissionPhase::default(),
         ))
         .await
     }
@@ -264,6 +297,7 @@ impl Link {
         expected: Option<PeerId>,
         version: u32,
         budget: usize,
+        phase: &mut AdmissionPhase,
     ) -> Result<Admitted, Error> {
         let span = tracing::debug_span!(
             "admission",
@@ -277,7 +311,7 @@ impl Link {
             async {
                 timeout(
                     ADMISSION_LIMIT,
-                    Self::admit(stream, replica, local, expected, version, budget),
+                    Self::admit(stream, replica, local, expected, version, budget, phase),
                 )
                 .await
                 .map_err(|_| timed_out("link admission timeout"))?
@@ -345,17 +379,25 @@ impl Link {
         }
     }
 }
+pub async fn scope_state<A: RowApplication>(
+    replica: &EncryptedReplica<A>,
+    scope: ResourceScope,
+) -> Result<ScopeState, Error> {
+    scope_states(replica, &[scope])
+        .await?
+        .pop()
+        .map(|(_, state)| state)
+        .ok_or_else(|| Error::Corrupt("missing scope state".into()))
+}
+
 pub async fn scope_token<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scope: ResourceScope,
 ) -> Result<Commitment, Error> {
-    let mut tokens = scope_tokens(replica, &[scope]).await?;
-    tokens
-        .pop()
-        .map(|(_, token)| token)
-        .ok_or_else(|| Error::Corrupt("missing scope token".into()))
+    Ok(scope_state(replica, scope).await?.token)
 }
 
+#[cfg(test)]
 pub(crate) async fn scope_tokens<A: RowApplication>(
     replica: &EncryptedReplica<A>,
     scopes: &[ResourceScope],
@@ -780,6 +822,8 @@ pub(crate) mod testing {
     ) -> (Result<Admitted, Error>, Result<Admitted, Error>) {
         let (near, far) = tokio::io::duplex(MAX_SECURE_FRAME * 2);
         let expected = PeerId::of(server_key.public_key());
+        let mut dialed = AdmissionPhase::default();
+        let mut accepted = AdmissionPhase::default();
         tokio::join!(
             Link::admit(
                 near,
@@ -787,7 +831,8 @@ pub(crate) mod testing {
                 (client_key, client_chain),
                 Some(expected),
                 HANDSHAKE_VERSION,
-                budget
+                budget,
+                &mut dialed
             ),
             Link::admit(
                 far,
@@ -795,7 +840,8 @@ pub(crate) mod testing {
                 (server_key, server_chain),
                 None,
                 HANDSHAKE_VERSION,
-                budget
+                budget,
+                &mut accepted
             ),
         )
     }
@@ -825,12 +871,25 @@ pub(crate) mod testing {
         let (served, mut incoming) = tokio::sync::mpsc::channel(4);
         rocky_platform::task::spawn(dialed.drive(tokio::sync::mpsc::channel(1).0));
         rocky_platform::task::spawn(accepted.drive(served));
-        let session = handle.open().await?;
+        let session = handle.open_announced().await?;
         let answering = incoming
             .recv()
             .await
             .ok_or_else(|| ended(LinkEnded::Link))?;
         Ok((session, answering))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn every_row_window(
+        session: &NativeSession,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>, Error> {
+        let SessionIo::Channel(io) = &session.stream else {
+            return Err(denied("a row window outside a link"));
+        };
+        let mut held = Vec::new();
+        for _ in 0..channels::ROW_WINDOWS {
+            held.push(io.row_window().await?);
+        }
+        Ok(held)
     }
     pub(crate) async fn harvested_hello(stream: &mut impl SessionStream) -> Result<Vec<u8>, Error> {
         read_frame(stream).await

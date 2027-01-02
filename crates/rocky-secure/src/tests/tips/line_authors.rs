@@ -64,7 +64,7 @@ async fn an_expired_device_names_the_application(pending_seal: bool) {
 
 const PAST_DEVICE_EXPIRY_SECONDS: u64 = 302 * rocky_credentials::DAY;
 
-fn issuer_endorsed(f: &Fixture, statement: SealStatement) -> SignedSeal {
+pub(super) fn issuer_endorsed(f: &Fixture, statement: SealStatement) -> SignedSeal {
     let issuer = PrivateKey::new();
     let chain = CredentialChain(vec![
         Authority::owner_in(
@@ -86,7 +86,7 @@ fn issuer_endorsed(f: &Fixture, statement: SealStatement) -> SignedSeal {
     .unwrap()
 }
 
-fn moved_to(f: &Fixture, signed: &SignedSeal) -> Vec<TipStatement> {
+pub(super) fn moved_to(f: &Fixture, signed: &SignedSeal) -> Vec<TipStatement> {
     vec![
         TipStatement::Seal(signed.clone()),
         bookmark(

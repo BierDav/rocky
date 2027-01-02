@@ -295,6 +295,34 @@ async fn a_readded_field_never_receives_a_value_written_before_its_removal() -> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_removal_opens_although_rows_arrive_meanwhile() -> Result<(), Failure> {
+    let root = crate::support::small_directory()?;
+    let hub = Arc::new(Hub::default());
+    let network = |name: &str| Some(Network::Owned(hub.connector(name)));
+    let (a_dir, b_dir) = (root.path().join("a"), root.path().join("b"));
+    let a = Device::new(open(&a_dir, &shelved(), network("a")).create().await?)?;
+    let b = Device::new(
+        open(&b_dir, &shelved(), network("b"))
+            .fixture_person()
+            .join(&a.invite_as(rocky_sdk::Access::Full).await)
+            .await?,
+    )?;
+    introduce(&a, &b).await;
+    let item = |title: &str| json!({"title": title, "completed": false});
+    create(&a, 1, "items", item("apples")).await;
+    b.sync().await.expect("sync");
+    a.close().await;
+    create(&b, 2, "items", item("bread")).await;
+
+    let a = Device::new(common::confirmed(open(&a_dir, &unshelved(2), network("a"))).await?)?;
+    assert_eq!(generation(&a).await["current"]["schema"], 2);
+    assert_eq!(a.titles().await, ["apples", "bread"]);
+    a.close().await;
+    b.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unsent_change_naming_a_removed_table_drops_whole_in_the_successor()
 -> Result<(), Failure> {
     let root = crate::support::small_directory()?;
@@ -341,7 +369,9 @@ async fn an_unsent_change_naming_a_removed_table_drops_whole_in_the_successor()
     assert_eq!(b.titles().await, ["bread", "green apples"]);
 
     a.close().await;
+    hub.set_down("a", "b", true);
     let a = Device::new(common::confirmed(open(&a_dir, &unshelved(2), network("a"))).await?)?;
+    hub.set_down("a", "b", false);
     b.close().await;
     let b = Device::new(open(&b_dir, &unshelved(2), network("b")).open().await?)?;
     b.sync().await.expect("sync");

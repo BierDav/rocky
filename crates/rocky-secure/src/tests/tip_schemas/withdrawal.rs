@@ -590,3 +590,24 @@ async fn a_failure_after_a_withdrawal_commits_leaves_the_replica_on_the_source()
     assert_eq!(replica.followed_tip().await, source);
     assert_eq!(titles(&replica).await.len(), 2);
 }
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_withdrawn_stage_never_enters_the_proven_history() {
+    let lineage = linked();
+    let dir = Scratch::new().await;
+    let key = PrivateKey::new();
+    let replica = opened(&lineage, NARROWING, &dir, &key).await;
+    let listed =
+        |staged: u8| format!("SELECT digest FROM secure_tip_statements WHERE staged={staged}");
+    let public = stored(&replica, &listed(0)).await.len();
+    assert!(public > 0);
+    assert_eq!(replica.proven_statements().await, public);
+    let publication = switched_to_stage(&lineage, NARROWING, &replica, &key).await;
+    assert_eq!(stored(&replica, &listed(1)).await.len(), 2);
+    assert_eq!(replica.proven_statements().await, public);
+    withdraw(&lineage, NARROWING, &replica, &key, publication)
+        .await
+        .unwrap();
+    assert!(stored(&replica, &listed(1)).await.is_empty());
+    assert_eq!(replica.proven_statements().await, public);
+}

@@ -82,10 +82,15 @@ impl NativeSession {
         else {
             return Err(denied("unexpected revocation digest"));
         };
-        if theirs == digest {
-            return Ok(None);
+        let sent = if theirs == digest {
+            None
+        } else {
+            self.reconcile_revocations(replica, own, initiator).await?
+        };
+        if sent.is_none() {
+            replica.knows_all_members_of(self.peer).await?;
         }
-        self.reconcile_revocations(replica, own, initiator).await
+        Ok(sent)
     }
 
     pub(super) async fn reconcile_revocations<A: RowApplication>(

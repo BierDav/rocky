@@ -2,6 +2,7 @@ mod admission_latency;
 mod admission_off;
 mod grant_progress;
 mod identical_handover;
+mod removal_from_the_first;
 
 use super::*;
 use crate::{
@@ -72,6 +73,25 @@ impl Owner {
             .await?;
         Ok(pending)
     }
+}
+
+async fn joined_fully(
+    owner: &Owner,
+    root: &std::path::Path,
+    hub: &Arc<Hub>,
+    name: &str,
+) -> Result<(Configuration, Hosted), Failure> {
+    let config = configuration(&root.join(name), hub, name)?
+        .identity(Arc::new(crate::IdentityKey::generate()));
+    let invitation = owner
+        .hosted
+        .database
+        .invite(crate::Invite::new(crate::Access::Full))
+        .await?;
+    let code = invitation.code.clone();
+    let device = Database::host(&config, Install::Invited { code }, Arc::default()).await?;
+    device.database.first_pull_result().await?;
+    Ok((config, device))
 }
 
 async fn write_items(

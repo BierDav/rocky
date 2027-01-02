@@ -1,4 +1,4 @@
-use super::compaction::{follow_main, insert};
+use super::compaction::{follow_main, insert, scalar, seal};
 use super::generations::Lineage;
 use super::*;
 use crate::replica::Class;
@@ -108,9 +108,11 @@ async fn seal_paths_span_pages_and_restart_when_a_graph_of_the_same_size_replace
     let domain = lineage.domain;
     for key in 0..8 {
         insert(&replica, &key.to_string(), "sealed").await;
-        super::compaction::seal(&lineage, &replica).await;
+        seal(&lineage, &replica).await;
     }
-    insert(&replica, "last", "unsealed").await;
+    for key in ["third last", "second last", "last"] {
+        insert(&replica, key, "unsealed").await;
+    }
     let tip = replica.followed_tip().await;
     HistoryCost::take();
     let cut = replica.seal_contents(domain, tip, false).await.unwrap();
@@ -119,8 +121,8 @@ async fn seal_paths_span_pages_and_restart_when_a_graph_of_the_same_size_replace
         "history-r2 paged headers={} hops={}",
         cost.cut_headers, cost.cut_hops
     );
-    assert_eq!(cost.cut_headers, 9);
-    assert_eq!(cost.cut_hops, 8);
+    assert_eq!(cost.cut_headers, 3, "the eight sealed writes are not read");
+    assert_eq!(cost.cut_hops, 0);
     let (reached, waiting) = tokio::sync::oneshot::channel();
     let (resume, paused) = tokio::sync::oneshot::channel();
     replica.pause_header_scan_for_test(reached, paused).await;
@@ -142,4 +144,99 @@ async fn seal_paths_span_pages_and_restart_when_a_graph_of_the_same_size_replace
         retried.cut_headers,
         cost.cut_headers + crate::replica::headers::HEADER_ROWS
     );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_and_its_observation_read_nothing_the_last_seal_covers() {
+    use crate::replica::lock::WorkUnit::DomainHeader;
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = lineage
+        .open(&dir.path().join("covered.db"), &PrivateKey::new(), 3, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &replica).await;
+    let domain = lineage.domain;
+    let measurements = replica.lock_measurements();
+    let headers = || measurements.work_snapshot()[DomainHeader as usize];
+    for round in 0..3 {
+        for key in 0..4 {
+            insert(&replica, &format!("{round} {key}"), "kept").await;
+        }
+        seal(&lineage, &replica).await;
+        let before = headers();
+        let seen = replica.tip_observation(domain).await.unwrap();
+        assert_eq!(seen.operations_since_seal, 0);
+        replica.seal_frontier(domain, false).await.unwrap();
+        assert_eq!(headers(), before, "round {round}");
+        insert(&replica, &format!("{round} new"), "open").await;
+        let seen = replica.tip_observation(domain).await.unwrap();
+        assert!(seen.operations_since_seal > 0);
+        assert!((1..=4).contains(&(headers() - before)), "only the new ones");
+    }
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn writes_of_an_earlier_key_between_the_base_and_the_last_seal_are_still_found() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = lineage
+        .open(&dir.path().join("epochs.db"), &PrivateKey::new(), 3, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &replica).await;
+    for key in ["in the base", "after the base"] {
+        insert(&replica, key, "first key").await;
+        seal(&lineage, &replica).await;
+    }
+    let key = KeyMaterial::new(lineage.scope("items"), 2, [60; 32]);
+    replica.install_key_epoch(key).await.unwrap();
+    let report = replica.compact(lineage.domain, 1).await.unwrap();
+    assert!(report.compacted.is_some(), "{report:?}");
+    assert_eq!(
+        replica.earlier_epoch_writes(lineage.domain).await.unwrap(),
+        crate::EarlierEpochWrites::Unbased
+    );
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_seal_refuses_an_index_that_differs_from_the_headers() {
+    let lineage = Lineage::new();
+    let dir = Scratch::new().await;
+    let replica = lineage
+        .open(&dir.path().join("index.db"), &PrivateKey::new(), 3, None)
+        .await
+        .unwrap();
+    follow_main(&lineage, &replica).await;
+    insert(&replica, "only", "open").await;
+    let next = scalar(
+        &replica,
+        "SELECT max(sequence)+1 FROM secure_position_sources",
+    )
+    .await;
+    for (change, expected) in [
+        (
+            format!("UPDATE secure_position_sources SET sequence={next} WHERE sequence={next}-1"),
+            "a listed write differs from its header",
+        ),
+        (
+            format!(
+                "INSERT INTO secure_position_sources SELECT zeroblob(32),kind,scope,author,{next},signer,tip,log_sequence+1,pending,applied FROM secure_position_sources WHERE sequence={next}-1"
+            ),
+            "a listed write has no header",
+        ),
+    ] {
+        let mut inner = replica.inner.lock(Class::Background).await;
+        let result: Result<(), Error> = transaction!(inner, |inner| {
+            inner.conn.execute(change.as_str(), ()).await?;
+            let refused = inner.seal_frontier(lineage.domain, false).await;
+            assert!(
+                matches!(&refused, Err(Error::Corrupt(reason)) if reason == expected),
+                "{refused:?}"
+            );
+            Err(Error::InjectedFailure)
+        });
+        assert!(matches!(result, Err(Error::InjectedFailure)), "{result:?}");
+    }
+    replica.seal_frontier(lineage.domain, false).await.unwrap();
 }

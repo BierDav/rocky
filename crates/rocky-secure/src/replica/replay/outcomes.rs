@@ -7,6 +7,11 @@ const OUTCOME_DIVERGENCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_outcom
 pub(crate) const REPLAYED_PREFIX: &str = "SELECT author,MAX(sequence) FROM secure_replayed WHERE scope=?1 AND era=?2 AND (era,clock,author,sequence)<(?2,?3,?4,?5) GROUP BY author ORDER BY author";
 pub(in crate::replica) const SCHEMA: &[&str] = &[OUTCOMES_TABLE, OUTCOME_DIVERGENCE_TABLE];
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OUTCOMES_TO_REFUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeDivergence {
     pub transaction: Commitment,
@@ -38,6 +43,10 @@ pub(super) fn knew_more(record: &OutcomeRecord, held: &[u16]) -> bool {
         .replayed
         .iter()
         .any(|(member, _)| !held.contains(member))
+}
+
+fn refuses_only_the_own_record(error: &Error) -> bool {
+    !quarantine::local_failure(error) && !matches!(error, Error::Corrupt(_))
 }
 
 impl<A: RowApplication> Inner<A> {
@@ -263,9 +272,16 @@ impl<A: RowApplication> Inner<A> {
         lacking: &BTreeSet<i64>,
         time: u64,
     ) -> Result<(), Error> {
-        let settled = self
+        let published = self
             .publish_unless_it_waits(transaction, held, dropped, lacking, time)
-            .await?;
+            .await;
+        let settled = match published {
+            Err(error) if refuses_only_the_own_record(&error) => {
+                tracing::debug!(%error, "an outcome waits until this device can state it");
+                false
+            }
+            published => published?,
+        };
         if !settled {
             self.owed_outcomes.owe(lacking);
         }
@@ -284,7 +300,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(node) = self.signing_node() else {
             return Ok(WAITS);
         };
-        if self.rederives_later().await? {
+        if self.rederives_later().await? || self.has_a_rule_to_check_again(transaction).await? {
             return Ok(WAITS);
         }
         let grants = self.local_grants(time)?;
@@ -425,6 +441,22 @@ impl<A: RowApplication> Inner<A> {
         time: u64,
     ) -> Result<(), Error> {
         record.check().map_err(denied)?;
+        let before_the_record = self.savepoint("own_outcome").await?;
+        let signed = self.sign_in_every_log(record, logs, node, time).await;
+        if signed.is_err() {
+            self.rollback_to(&before_the_record).await?;
+            self.invalidate_context();
+        }
+        self.conn.execute("RELEASE own_outcome", ()).await?;
+        signed
+    }
+    async fn sign_in_every_log(
+        &self,
+        record: &OutcomeRecord,
+        logs: &[(ResourceScope, i64)],
+        node: PublicKey,
+        time: u64,
+    ) -> Result<(), Error> {
         let mut sequence = 0;
         for (scope, id) in logs {
             let tip = self.author_tip(*scope, *id, node).await?;
@@ -436,6 +468,11 @@ impl<A: RowApplication> Inner<A> {
                 )
                 .await?;
             sequence = frame.operation_ref()?.header.extensions.author_sequence;
+        }
+        #[cfg(test)]
+        if let Some(left) = OUTCOMES_TO_REFUSE.get().checked_sub(1) {
+            OUTCOMES_TO_REFUSE.set(left);
+            return Err(denied("this device may not sign now"));
         }
         self.store_outcome(node.as_bytes(), sequence, record).await
     }
@@ -466,7 +503,7 @@ impl<A: RowApplication> Inner<A> {
         frame: &EncryptedFrame,
         record: &OutcomeRecord,
         time: u64,
-    ) -> Result<Result<(), String>, Error> {
+    ) -> Result<(), Error> {
         let header = &frame.operation_ref()?.header;
         let publisher = header.public_key;
         let sequence = header.extensions.author_sequence;
@@ -474,7 +511,7 @@ impl<A: RowApplication> Inner<A> {
         if stored.iter().any(|(stored, at, _)| {
             stored.as_slice() == publisher.as_bytes() && *at as u64 >= sequence
         }) {
-            return Ok(Ok(()));
+            return Ok(());
         }
         if let Some((.., other)) = stored.iter().find(|(stored, _, other)| {
             stored.as_slice() != publisher.as_bytes()
@@ -488,17 +525,14 @@ impl<A: RowApplication> Inner<A> {
                 refused = %record.engine,
                 "divergent outcome records"
             );
-            self.note_outcome_divergence(
-                record.transaction,
-                publisher,
-                &other.engine,
-                &record.engine,
-            )
-            .await?;
-            return Ok(Err(format!(
-                "divergent outcome records for one transaction: {} and {}",
-                other.engine, record.engine
-            )));
+            return self
+                .note_outcome_divergence(
+                    record.transaction,
+                    publisher,
+                    &other.engine,
+                    &record.engine,
+                )
+                .await;
         }
         self.store_outcome(publisher.as_bytes(), sequence, record)
             .await?;
@@ -535,15 +569,14 @@ impl<A: RowApplication> Inner<A> {
                 .is_some()
                 == dropped
         {
-            return Ok(Ok(()));
+            return Ok(());
         }
         self.deferring_foreign_keys(async || {
             let redo = self.rewind(starts).await?;
             Box::pin(self.redo(redo, time)).await?;
             self.withhold_and_mark_rederive().await
         })
-        .await?;
-        Ok(Ok(()))
+        .await
     }
 }
 

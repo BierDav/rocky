@@ -5,6 +5,7 @@ use crate::{
     enrollment::{DEFAULT_TTL, Settings, now},
     node::{self, Node},
     pause,
+    rollout::{Confirmation, RolloutImpact},
     schema::Schema,
     secrets::{FileSecretStore, SecretStore},
     service::{Network, ServiceError},
@@ -527,7 +528,8 @@ impl Database {
             .await
             .unwrap_or_else(|| Err(ServiceError::Closed("database").into()))
     }
-    /// Whether a committed transaction applied or was dropped on replay, or `None` while unknown.
+    /// Whether a committed transaction applied or was dropped on replay, or `None` while undecided.
+    /// `TransactionOutcome::Unknown` is final: it was decided, but this device can't learn how.
     pub async fn transaction_outcome(
         &self,
         token: crate::TransactionToken,
@@ -1061,6 +1063,7 @@ async fn install_group_keys(
     domain: &crate::domain::Domain,
 ) -> Result<(), Failure> {
     let granted = settings.granted(domain);
+    let mut keys = Vec::new();
     for partition in settings.partitions(domain)? {
         for member in &partition.members {
             if granted.contains(&member.scope) {
@@ -1071,13 +1074,12 @@ async fn install_group_keys(
             if settings.reads_partition(domain, member) {
                 let newest_first = partition.record.epochs.iter().rev();
                 for epoch in newest_first {
-                    replica
-                        .install_key_epoch(partition.key(vault, member, *epoch)?)
-                        .await?;
+                    keys.push(partition.key(vault, member, *epoch)?);
                 }
             }
         }
     }
+    replica.install_key_epochs(keys).await?;
     Ok(())
 }
 
@@ -1153,19 +1155,22 @@ async fn confirm_removals(
     setup: &Setup,
     file: &rocky_secure::ReplicaFile,
     path: &Path,
-) -> Result<(), Failure> {
+) -> Result<Option<RolloutImpact>, Failure> {
     let Some(schema) = &setup.schema else {
-        return Ok(());
+        return Ok(None);
     };
     let settings = Settings::load_from(file)?;
+    let device = rocky_credentials::Endorsement::claimed_signer_of(&settings.credentials)
+        .ok_or("the installed credentials name no device")?;
     let has_tip_schema = file
-        .installed_tip_schema(settings.domain()?.scope, settings.publisher, None)
+        .installed_tip_schema(settings.domain()?.scope, settings.publisher, device, None)
         .await?
         .is_some();
-    if has_tip_schema {
-        crate::rollout::confirm(&settings, path, schema, setup.confirmation.as_deref()).await?;
+    if !has_tip_schema {
+        return Ok(None);
     }
-    Ok(())
+    let confirmation = Confirmation::Given(setup.confirmation.as_deref());
+    crate::rollout::confirm(&settings, path, schema, confirmation).await
 }
 
 async fn adopt_committed_pending_schema(
@@ -1288,9 +1293,11 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
     if setup.install.bootstraps_from_checkpoint() && !Settings::exists_in(&file)? {
         bootstrap_intent.request_checkpoint_import().await?;
     }
-    if opens_installed {
-        confirm_removals(&setup, &file, &path).await?;
-    }
+    let confirmed = if opens_installed {
+        confirm_removals(&setup, &file, &path).await?
+    } else {
+        None
+    };
     let installing = !Settings::exists_in(&file)?;
     let fresh = setup.install.unwinds_on_failure() && installing;
     let (mut settings, link, signer) = match identity(&path, &file, &setup, network).await {
@@ -1435,8 +1442,18 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             node.try_ensure_tip_node().await;
             if opens_installed {
                 node.refuse_removed_declarations().await?;
-                node.publish_schema_at_open(setup.confirmation.as_deref())
-                    .await?;
+                if node.should_meet_before_publishing().await?
+                    && let Some((transport, _)) = &link
+                {
+                    node.meet_while_opening(transport.transport.clone()).await;
+                    node.purge_if_removed().await?;
+                    node.refuse_removed_declarations().await?;
+                }
+                let confirmation = match &confirmed {
+                    Some(impact) => Confirmation::Matched(impact),
+                    None => Confirmation::Given(setup.confirmation.as_deref()),
+                };
+                node.publish_schema_at_open(confirmation).await?;
             }
             Ok::<_, Failure>(())
         })
@@ -1543,6 +1560,7 @@ async fn run_inner(serving: Serving, hello: &Hello) -> Result<(), Failure> {
             Command::Detach(reply) => {
                 crate::reactor::spawn_in(&mut tasks, "detach", async move {
                     node.detach().await;
+                    node.install_saved_keys().await;
                     let _ = reply.send(());
                 });
             }

@@ -18,6 +18,7 @@ pub(super) use rebuild::{NO_COMMON_SEAL, NOT_TRIED_YET, NotRebuilt, Rederived, p
 mod references;
 mod restrictions;
 mod sealed;
+pub(crate) mod unchecked;
 pub(super) use base::{SCHEMA as BASE_SCHEMA, add_row, add_rows, base_sets, fields_of, remove_row};
 use bystanders::{Bystanders, plan_table};
 pub(super) use constraints::{
@@ -27,8 +28,9 @@ pub(super) use constraints::{
 pub(super) use deferral::PragmaFreeDeferral;
 pub(super) use references::SettledScopes;
 pub(super) use restrictions::restricted;
+pub(super) use unchecked::{SkippedRules, UncheckedRules};
 
-const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,CHECK(sealed=0 OR deciding_seal IS NOT NULL),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
+const REPLAYED_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_replayed(scope INTEGER NOT NULL,era INTEGER NOT NULL,clock INTEGER NOT NULL,author BLOB NOT NULL,sequence INTEGER NOT NULL,hash BLOB NOT NULL UNIQUE,txn BLOB NOT NULL,member INTEGER NOT NULL,members INTEGER NOT NULL,dropped TEXT,sealed INTEGER NOT NULL,undo BLOB,violated TEXT,births BLOB,deciding_seal BLOB,verdict_unknown INTEGER NOT NULL,CHECK(sealed=0 OR deciding_seal IS NOT NULL),CHECK(verdict_unknown=0 OR (sealed=1 AND dropped IS NULL)),PRIMARY KEY(scope,era,clock,author,sequence)) WITHOUT ROWID";
 const REPLAYED_UNSEALED_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS secure_replayed_unsealed ON secure_replayed(txn) WHERE sealed=0";
 const REPLAYED_CLOCK_INDEX: &str =
@@ -55,7 +57,7 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 const MIGRATION_CAPTURE: (usize, usize) = (usize::MAX, usize::MAX);
-const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed,violated,0,deciding_seal,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash) FROM secure_kept_outcomes k WHERE k.txn=?1";
+const OUTCOME_MEMBERS: &str = "SELECT dropped,sealed AND NOT verdict_unknown,violated,verdict_unknown,deciding_seal,0 FROM secure_replayed WHERE txn=?1 UNION ALL SELECT k.dropped,k.sealed,k.violated,k.based,k.deciding_seal,EXISTS(SELECT 1 FROM secure_replayed r WHERE r.hash=k.hash) FROM secure_kept_outcomes k WHERE k.txn=?1";
 
 #[derive(Clone)]
 pub(super) struct Undo {
@@ -68,6 +70,7 @@ pub(super) struct Replayed {
     undo: Vec<Undo>,
     births: Vec<checkpoint::IdentityMark>,
     written: Vec<Written>,
+    rule_unchecked: bool,
 }
 
 #[derive(Clone)]
@@ -106,6 +109,7 @@ struct Rules<'a> {
     stated: Option<&'a StatedOutcomes>,
     seal_decides_before_era: i64,
     publishes: bool,
+    arriving: &'a [Hash],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +125,7 @@ impl Rules<'_> {
         stated: None,
         seal_decides_before_era: i64::MIN,
         publishes: true,
+        arriving: &[],
     };
     const UNPUBLISHED: Self = Self {
         publishes: false,
@@ -139,6 +144,135 @@ struct Redo {
     order: Order,
 }
 
+#[derive(Default)]
+pub(super) struct ArrivalTail {
+    pub(super) cost: std::time::Duration,
+    pub(super) projected: bool,
+    later: BTreeMap<(Order, Commitment), Redo>,
+    transactions: BTreeSet<Commitment>,
+}
+
+impl ArrivalTail {
+    pub(super) fn extend(&mut self, added: Self) {
+        if !added.later.is_empty() {
+            self.cost += added.cost;
+        }
+        self.projected |= added.projected;
+        self.later.extend(added.later);
+        self.transactions.extend(added.transactions);
+    }
+}
+
+impl<A: RowApplication> Inner<A> {
+    pub(super) async fn advance_arrivals(
+        &self,
+        tail: &mut ArrivalTail,
+        next: Option<&EncryptedFrame>,
+        time: u64,
+    ) -> Result<(), Error> {
+        if tail.later.is_empty() {
+            return Ok(());
+        }
+        let mut through = None;
+        let before = match next {
+            Some(frame) if !self.applied_before(frame.id()?).await? => {
+                let header = &frame.operation_ref()?.header;
+                let Ok(payload) = self.row_payload(frame) else {
+                    return Ok(());
+                };
+                if payload.verdicts().is_some() {
+                    return Ok(());
+                }
+                if let Some(record) = payload.outcome() {
+                    if !tail.transactions.contains(&record.transaction) {
+                        return Ok(());
+                    }
+                    through = Some(record.transaction);
+                }
+                match payload.membership() {
+                    Some(membership) if !tail.transactions.contains(&membership.transaction) => {
+                        Some((
+                            self.open_era(header.extensions.scope.domain).await?,
+                            stamp(header),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut due = Vec::new();
+        while let Some(entry) = tail.later.first_entry() {
+            if before
+                .as_ref()
+                .is_some_and(|stop| entry.get().order >= *stop)
+            {
+                break;
+            }
+            let redo = entry.remove();
+            tail.transactions.remove(&redo.transaction);
+            let stop = through == Some(redo.transaction);
+            due.push(redo);
+            if stop {
+                break;
+            }
+        }
+        if tail.later.is_empty() {
+            tail.cost = std::time::Duration::ZERO;
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if matches!(self.group_fault, Some(group::GroupFault::RefuseTail)) {
+            return Err(denied("merged redo refused"));
+        }
+        Box::pin(self.redo(due, time)).await
+    }
+
+    async fn finish_arrival(
+        &self,
+        redo: Vec<Redo>,
+        time: u64,
+        tail: Option<&mut ArrivalTail>,
+    ) -> Result<(), Error> {
+        if let Some(tail) = tail {
+            tail.projected = true;
+            let started = web_time::Instant::now();
+            for transaction in &redo {
+                for member in &transaction.members {
+                    let frame = self
+                        .frame(member.hash)
+                        .await?
+                        .ok_or_else(|| Error::Corrupt("rewound frame is missing".into()))?;
+                    let extension = &frame.operation_ref()?.header.extensions;
+                    if self
+                        .opening_key(extension.scope, extension.generation)
+                        .is_none()
+                    {
+                        return Err(Error::Rejected(KEY_WAITS.into()));
+                    }
+                }
+            }
+            if !redo.is_empty() {
+                tail.cost += started.elapsed();
+                tail.cost = tail.cost.saturating_mul(2);
+            }
+            for transaction in redo {
+                tail.transactions.insert(transaction.transaction);
+                tail.later.insert(
+                    (transaction.order.clone(), transaction.transaction),
+                    transaction,
+                );
+            }
+            Ok(())
+        } else {
+            Box::pin(self.redo(redo, time)).await?;
+            self.withhold_and_mark_rederive().await
+        }
+    }
+}
+
 pub(super) type Replaying<'a> = (
     &'a EncryptedFrame,
     &'a Intent,
@@ -146,7 +280,7 @@ pub(super) type Replaying<'a> = (
     u16,
 );
 
-fn values_blob(values: &[SqlValue]) -> Vec<u8> {
+pub(super) fn values_blob(values: &[SqlValue]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in values {
         value.encode(&mut bytes);
@@ -154,7 +288,7 @@ fn values_blob(values: &[SqlValue]) -> Vec<u8> {
     bytes
 }
 
-fn blob_values(mut bytes: &[u8]) -> Result<Vec<SqlValue>, Error> {
+pub(super) fn blob_values(mut bytes: &[u8]) -> Result<Vec<SqlValue>, Error> {
     let mut values = Vec::new();
     while !bytes.is_empty() {
         values
@@ -485,7 +619,7 @@ impl<A: RowApplication> Inner<A> {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => {
                 let signed = graph.seal_by_id(seal).map_err(credential)?;
-                unknown.insert(tips::SealPaths::sealed(signed))
+                unknown.insert(self.sealed_paths(signed)?)
             }
         };
         let extension = &header.extensions;
@@ -503,7 +637,7 @@ impl<A: RowApplication> Inner<A> {
         }
     }
 
-    async fn outcome_of(
+    pub(super) async fn outcome_of(
         &self,
         transaction: Commitment,
     ) -> Result<Option<(TransactionOutcome, Option<String>)>, Error> {
@@ -544,7 +678,7 @@ impl<A: RowApplication> Inner<A> {
             let (rank, outcome) = match (reason, *sealed != 0 && on_path, *based != 0 && on_path) {
                 (Some(reason), true, _) => (0, drop(reason, true)),
                 (None, true, _) => (1, Some(TransactionOutcome::Applied { sealed: true })),
-                (None, false, true) => (2, None),
+                (None, false, true) => (2, Some(TransactionOutcome::Unknown)),
                 (Some(reason), false, _) => (3, drop(reason, false)),
                 (None, false, false) => (4, Some(TransactionOutcome::Applied { sealed: false })),
             };
@@ -566,6 +700,13 @@ impl<A: RowApplication> Inner<A> {
         }
         Ok(outcome.map(|outcome| (outcome, violated)))
     }
+}
+
+#[cfg(any(test, feature = "qualification"))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrunedPosition {
+    At((i64, rocky_core::SecureStamp)),
+    NoLaterThan((i64, rocky_core::SecureStamp)),
 }
 
 #[cfg(any(test, feature = "qualification"))]
@@ -609,11 +750,22 @@ impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn pruned_sealed_positions(
         &self,
         domain: rocky_core::Scope,
-    ) -> Result<BTreeMap<Commitment, (i64, rocky_core::SecureStamp)>, Error> {
+    ) -> Result<BTreeMap<Commitment, PrunedPosition>, Error> {
         let corrupt = || Error::Corrupt("pruned position".into());
         let inner = self.inner.lock(Class::Background).await;
-        let path = inner.followed_path(domain)?.indices;
-        let mut positions: BTreeMap<Commitment, Order> = BTreeMap::new();
+        let path = inner.followed_path(domain)?;
+        let covered_before = |era: usize, author: WriterId, sequence: u64| {
+            let Some(earlier) = era.checked_sub(1).and_then(|at| path.seals.get(at)) else {
+                return Ok(false);
+            };
+            let covered = inner.resolved_frontier(earlier)?;
+            Ok::<_, Error>(
+                covered
+                    .iter()
+                    .any(|mark| mark.author == author && mark.sequence >= sequence),
+            )
+        };
+        let mut positions: BTreeMap<Commitment, PrunedPosition> = BTreeMap::new();
         for row in collect_rows(
             inner
                 .conn
@@ -636,9 +788,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 return Err(corrupt());
             };
             let seal = checkpoint::row_of(seal)?;
-            let Some(era) = path.get(&seal) else {
+            let Some(era) = path.indices.get(&seal) else {
                 continue;
             };
+            let a_base_may_have_named_a_later_seal =
+                covered_before(*era, stored_writer(author)?, *sequence as u64)?;
             let order = (
                 *era as i64,
                 Stamp {
@@ -648,10 +802,15 @@ impl<A: RowApplication> EncryptedReplica<A> {
                 },
             );
             let txn = Commitment::try_from(txn.as_slice()).map_err(|_| corrupt())?;
+            let position = if a_base_may_have_named_a_later_seal {
+                PrunedPosition::NoLaterThan(order)
+            } else {
+                PrunedPosition::At(order)
+            };
             positions
                 .entry(txn)
-                .and_modify(|least| *least = least.clone().min(order.clone()))
-                .or_insert(order);
+                .and_modify(|least| *least = least.clone().min(position.clone()))
+                .or_insert(position);
         }
         Ok(positions)
     }
@@ -694,6 +853,24 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn append_record_for_test(
+        &self,
+        scope: ResourceScope,
+        record: Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock(Class::Background).await;
+        transaction!(inner, |inner| {
+            let id = inner.scope_id(scope).await?;
+            let tip = inner
+                .author_tip(scope, id, inner.config.node.public_key())
+                .await?;
+            inner
+                .author_record_frame((scope, tip), now()?, record.clone())
+                .await?;
+            Ok(())
+        })
+    }
+
     pub(crate) async fn seal_replayed_for_test(&self, scope: ResourceScope) -> Result<(), Error> {
         let mut inner = self.inner.lock(Class::Background).await;
         let id = inner.find_scope_id(scope).await?.ok_or(Error::Closed)?;
@@ -849,29 +1026,31 @@ impl<A: RowApplication> Inner<A> {
 
     async fn rewinding(&self, starts: Vec<(i64, Order)>) -> Result<Rewinding, Error> {
         let corrupt = || Error::Corrupt("replayed member".into());
-        let mut work = starts;
+        let mut work: BTreeSet<_> = starts
+            .into_iter()
+            .map(|(scope, from)| (from, scope))
+            .collect();
         let mut rewound = Rewinding::new();
-        let mut visited = BTreeSet::new();
+        let mut visited = BTreeMap::<i64, Order>::new();
+        let mut companions = BTreeSet::new();
         let mut links: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-        while let Some((scope, from)) = work.pop() {
-            if !visited.insert((scope, from.clone())) {
+        while let Some((from, scope)) = work.pop_first() {
+            if visited.get(&scope).is_some_and(|seen| *seen <= from) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = links.entry(scope) {
                 entry.insert(self.linked_scopes(scope).await?);
             }
             for linked in links.get(&scope).into_iter().flatten() {
-                work.push((*linked, from.clone()));
+                work.insert((from.clone(), *linked));
             }
-            let later = collect_rows(
-                self.conn
-                    .query(
-                        "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)",
-                        bindings(order_bindings(scope, &from)?),
-                    )
-                    .await?,
-            )
-            .await?;
+            let mut query = "SELECT era,clock,author,sequence,hash,txn,member,undo,dropped FROM secure_replayed WHERE scope=? AND sealed=0 AND (era,clock,author,sequence)>=(?,?,?,?)".to_owned();
+            let mut params = order_bindings(scope, &from)?;
+            if let Some(before) = visited.insert(scope, from) {
+                query.push_str(" AND (era,clock,author,sequence)<(?,?,?,?)");
+                params.extend(order_bindings(scope, &before)?.into_iter().skip(1));
+            }
+            let later = collect_rows(self.conn.query(query, bindings(params)).await?).await?;
             for row in later {
                 let order = order_of(&row)?;
                 let [
@@ -892,21 +1071,19 @@ impl<A: RowApplication> Inner<A> {
                     SqlValue::Blob(undo) => undo_of(undo)?,
                     _ => return Err(corrupt()),
                 };
-                if rewound
-                    .insert(
-                        (order, scope),
-                        Rewound {
-                            transaction,
-                            member: RedoMember {
-                                hash,
-                                member: *member as u16,
-                                admitted: admitted_before(dropped),
-                            },
-                            undo,
+                rewound.insert(
+                    (order, scope),
+                    Rewound {
+                        transaction,
+                        member: RedoMember {
+                            hash,
+                            member: *member as u16,
+                            admitted: admitted_before(dropped),
                         },
-                    )
-                    .is_some()
-                {
+                        undo,
+                    },
+                );
+                if !companions.insert(transaction) {
                     continue;
                 }
                 for other in collect_rows(
@@ -924,7 +1101,7 @@ impl<A: RowApplication> Inner<A> {
                     };
                     let order = order_of(&other)?;
                     if !rewound.contains_key(&(order.clone(), *other_scope)) {
-                        work.push((*other_scope, order));
+                        work.insert((order, *other_scope));
                     }
                 }
             }
@@ -984,6 +1161,7 @@ impl<A: RowApplication> Inner<A> {
             self.reset_replay_ledger(id, &based).await?;
         }
         let mut redo: Vec<Redo> = Vec::new();
+        let mut indices = HashMap::new();
         for (
             (order, _),
             Rewound {
@@ -993,17 +1171,14 @@ impl<A: RowApplication> Inner<A> {
             },
         ) in rewound
         {
-            let index = match redo.iter().position(|redo| redo.transaction == transaction) {
-                Some(index) => index,
-                None => {
-                    redo.push(Redo {
-                        transaction,
-                        members: Vec::new(),
-                        order,
-                    });
-                    redo.len() - 1
-                }
-            };
+            let index = *indices.entry(transaction).or_insert_with(|| {
+                redo.push(Redo {
+                    transaction,
+                    members: Vec::new(),
+                    order,
+                });
+                redo.len() - 1
+            });
             redo[index].members.push(member);
         }
         Ok(redo)
@@ -1444,7 +1619,7 @@ impl<A: RowApplication> Inner<A> {
         Ok(())
     }
 
-    pub(super) fn replayed_scope(&self, scope: ResourceScope) -> bool {
+    pub(crate) fn replayed_scope(&self, scope: ResourceScope) -> bool {
         self.workspace.typed.as_ref().is_some_and(|typed| {
             typed.by_scope(scope).is_some_and(|projected| {
                 typed
@@ -1506,6 +1681,236 @@ impl<A: RowApplication> Inner<A> {
         Ok(true)
     }
 
+    async fn revoked_open_author(&self) -> Result<bool, Error> {
+        if !self.config.revocations.has_revocations() {
+            return Ok(false);
+        }
+        let mut chains = self.conn.query(
+            "SELECT DISTINCT COALESCE(o.chain,x'') FROM secure_replayed r LEFT JOIN secure_operations o ON o.hash=r.hash WHERE r.sealed=0",
+            (),
+        ).await?;
+        while let Some(row) = chains.next().await? {
+            let digest = row.get::<Vec<u8>>(0)?;
+            if digest.is_empty() {
+                return Ok(true);
+            }
+            let chain = self.stored_chain(checkpoint::row_of(&digest)?).await?;
+            if self.revoked_chain(&chain)?
+                || self.chain_revoked_for_good(&chain)?
+                || self
+                    .config
+                    .revocations
+                    .revoking(chain.credentials())
+                    .map_err(credential)?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn open_answers_settled(
+        &self,
+        domain: rocky_core::Scope,
+        suffix: &BTreeSet<i64>,
+        judged_without_the_missing: &BTreeSet<i64>,
+    ) -> Result<bool, Error> {
+        if self.rederive_marked.load(Ordering::Relaxed)
+            && !self
+                .waiting_to_rederive(domain)
+                .await?
+                .scopes
+                .is_disjoint(suffix)
+        {
+            return Ok(false);
+        }
+        let Some(typed) = self.workspace.typed.as_ref() else {
+            return Ok(false);
+        };
+        let schema = typed.rows.schema();
+        if !typed.has_linked_tables()
+            && !schema
+                .tables
+                .iter()
+                .any(|table| !table.foreign_keys.is_empty())
+        {
+            return Ok(true);
+        }
+        let mut dependencies = BTreeSet::new();
+        for &id in suffix {
+            let scope = self.scope_of_id(id).await?;
+            let Some(table) = typed.by_scope(scope) else {
+                return Ok(false);
+            };
+            let Some(logical) = schema.table(&table.table.sql_name) else {
+                return Ok(false);
+            };
+            let mut linked = match self.linked_tables_held(scope)? {
+                Some(linked) => linked,
+                None if judged_without_the_missing.contains(&id) => {
+                    self.linked_resource_scopes(scope)?
+                }
+                None => return Ok(false),
+            };
+            if judged_without_the_missing.contains(&id) {
+                let mut held = Vec::with_capacity(linked.len());
+                for scope in linked {
+                    if self.holds_rows(scope).await? {
+                        held.push(scope);
+                    }
+                }
+                linked = held;
+            }
+            if !linked.is_empty() || !logical.foreign_keys.is_empty() {
+                dependencies.insert(scope);
+                dependencies.extend(linked);
+            }
+        }
+        for scope in dependencies {
+            if !self.reference_is_settled(scope, false).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn advance_ordered_era(
+        &self,
+        seal: &rocky_credentials::SignedSeal,
+        cuts: &[(i64, i64)],
+        era: i64,
+        stated: &StatedOutcomes,
+    ) -> Result<bool, Error> {
+        let domain = seal.statement.scope;
+        if cuts.is_empty()
+            || !stated.is_empty()
+            || self.open_era(domain).await? != era - 1
+            || self.revoked_open_author().await?
+        {
+            return Ok(false);
+        }
+        let abandoned = self
+            .graph_for(domain)?
+            .abandoned_writes(seal)
+            .map_err(credential)?;
+        let bounds: BTreeMap<_, _> = cuts.iter().copied().collect();
+        let mut last = None;
+        let mut first = None;
+        let mut shared = HashMap::new();
+        let mut suffix = BTreeSet::new();
+        let mut notes = BTreeMap::<i64, BTreeSet<String>>::new();
+        let mut judged_without_a_note = BTreeSet::new();
+        let path = self.followed_path(domain)?;
+        let installed = path.places.get(&self.workspace.tip);
+        let mut open = self.conn.query(
+            "SELECT r.era,r.clock,r.author,r.sequence,r.scope,r.dropped IS 'admission',r.txn,r.members,COALESCE(a.position,0),COALESCE(p.tip,x''),CASE WHEN r.dropped IS NULL THEN COALESCE(r.violated,'') ELSE '' END FROM secure_replayed r LEFT JOIN secure_applied a ON a.hash=r.hash AND a.scope=r.scope LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.sealed=0",
+            (),
+        ).await?;
+        while let Some(row) = open.next().await? {
+            let scope = row.get::<i64>(4)?;
+            let Some(bound) = bounds.get(&scope) else {
+                return Ok(false);
+            };
+            let position = row.get::<i64>(8)?;
+            if position == 0 || row.get::<i64>(0)? != era - 1 || row.get::<i64>(5)? != 0 {
+                return Ok(false);
+            }
+            let note = row.get::<String>(10)?;
+            let noted = !note.is_empty();
+            if noted {
+                notes.entry(scope).or_default().insert(note);
+            }
+            let covered = position <= *bound;
+            let members = row.get::<i64>(7)?;
+            if members > 1 {
+                let (side, remaining) = shared
+                    .entry(row.get::<Vec<u8>>(6)?)
+                    .or_insert((covered, members));
+                if *side != covered {
+                    return Ok(false);
+                }
+                *remaining -= 1;
+            }
+            let stamp = (
+                row.get::<i64>(1)?,
+                row.get::<Vec<u8>>(2)?,
+                row.get::<i64>(3)?,
+            );
+            if !covered
+                && !abandoned.is_empty()
+                && compaction::names(
+                    &abandoned,
+                    rocky_credentials::AuthorMark {
+                        author: stored_writer(&stamp.1)?,
+                        sequence: u64::try_from(stamp.2)
+                            .map_err(|_| Error::Corrupt("replayed sequence".into()))?,
+                    },
+                )
+            {
+                return Ok(false);
+            }
+            if covered {
+                last = last.max(Some(stamp));
+            } else {
+                let source = row.get::<Vec<u8>>(9)?;
+                let Some(installed) = installed else {
+                    return Ok(false);
+                };
+                if source.is_empty()
+                    || path
+                        .places
+                        .get(&TipId(checkpoint::row_of(&source)?))
+                        .is_none_or(|place| place.continued_from != installed.continued_from)
+                {
+                    return Ok(false);
+                }
+                suffix.insert(scope);
+                if !noted {
+                    judged_without_a_note.insert(scope);
+                }
+                if first.as_ref().is_none_or(|old| stamp < *old) {
+                    first = Some(stamp);
+                }
+            }
+            if first.is_some() && last >= first {
+                return Ok(false);
+            }
+        }
+        drop(open);
+        if shared.values().any(|(_, remaining)| *remaining != 0) {
+            return Ok(false);
+        }
+        for (id, notes) in &notes {
+            if !self
+                .were_judged_with_the_tables_held_now(*id, notes)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        if first.is_some() {
+            let judged_without_the_missing: BTreeSet<_> = notes
+                .into_keys()
+                .filter(|id| !judged_without_a_note.contains(id))
+                .collect();
+            if !self.holds_replay_keys(Some(&bounds)).await?
+                || !self
+                    .open_answers_settled(domain, &suffix, &judged_without_the_missing)
+                    .await?
+            {
+                return Ok(false);
+            }
+            for (scope, through) in cuts {
+                self.conn.execute(
+                    "UPDATE secure_replayed SET era=?1 WHERE scope=?2 AND era=?1-1 AND sealed=0 AND hash IN (SELECT hash FROM secure_applied WHERE scope=?2 AND position>?3)",
+                    [era,*scope,*through],
+                ).await?;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn order_behind_seal(
         &self,
         cuts: &[(i64, i64)],
@@ -1544,6 +1949,7 @@ impl<A: RowApplication> Inner<A> {
                 stated: Some(stated),
                 seal_decides_before_era: era,
                 publishes: false,
+                arriving: &[],
             };
             Box::pin(self.redo_under(redo, time, rules)).await?;
             let withheld = self.withhold_all_orphans().await?;
@@ -1567,6 +1973,9 @@ impl<A: RowApplication> Inner<A> {
         era: i64,
         stated: &StatedOutcomes,
     ) -> Result<bool, Error> {
+        if self.holds_replay_keys(None).await? {
+            return Ok(false);
+        }
         let order = self.seal_order(cuts, left_out, era, stated).await?;
         self.lacks_a_key(&self.rewinding(order.starts).await?).await
     }
@@ -1747,7 +2156,7 @@ impl<A: RowApplication> Inner<A> {
         self.conn
             .execute(
                 format!(
-                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4 WHERE {SEALING}"
+                    "UPDATE secure_replayed SET sealed=1,undo=NULL,deciding_seal=?4,violated=CASE WHEN dropped IS NOT NULL THEN violated END WHERE {SEALING}"
                 ),
                 bindings(vec![
                     SqlValue::Integer(scope),
@@ -1795,6 +2204,9 @@ impl<A: RowApplication> Inner<A> {
                 reason: DropReason::Constraint,
                 violated: Some(violated),
             });
+        for replayed in &mut replayed {
+            replayed.rule_unchecked = settled.leaves_a_rule_unchecked();
+        }
         if dropped.is_none() && settled.leaves_a_link_open() {
             for (frame, ..) in intents {
                 let id = self.scope_id(frame.scope()?).await?;
@@ -1888,6 +2300,8 @@ impl<A: RowApplication> Inner<A> {
         rules: Rules<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            self.replayed_transactions.fetch_add(1, Ordering::Relaxed);
             let deciding_seal = rules.returning.map(|prior| prior.seal);
             let stated = rules
                 .returning
@@ -2003,8 +2417,20 @@ impl<A: RowApplication> Inner<A> {
                     deciding_seal,
                 )
                 .await?;
+                if replayed
+                    .get(index)
+                    .is_some_and(|replayed| replayed.rule_unchecked)
+                {
+                    let skipped = self.skipped_rules_of([frame.scope()?]).await?;
+                    self.note_skipped_rule(frame, &skipped).await?;
+                }
                 let scope = frame.scope()?;
-                self.record_births(frame, births).await?;
+                self.store_births(frame, births).await?;
+                if !births.is_empty()
+                    && (rules.arriving.contains(&frame.id()?) || self.births_count(frame).await?)
+                {
+                    self.raise_ledger(scope, births).await?;
+                }
                 for birth in births {
                     self.put_identity_mark(scope, birth, identity::Raise::Own)
                         .await?;
@@ -2075,7 +2501,7 @@ impl<A: RowApplication> Inner<A> {
     }
 
     async fn take_replay_decision(&self, hash: Hash) -> Result<Option<ReturningDecision>, Error> {
-        let sql = "DELETE FROM secure_replayed WHERE hash=? RETURNING era,sealed,deciding_seal,dropped,violated";
+        let sql = "DELETE FROM secure_replayed WHERE hash=? RETURNING era,sealed AND NOT verdict_unknown,deciding_seal,dropped,violated";
         let records = collect_rows(self.conn.query(sql, [hash.as_bytes().to_vec()]).await?).await?;
         let Some(record) = records.first() else {
             return Ok(None);
@@ -2128,6 +2554,7 @@ impl<A: RowApplication> Inner<A> {
         intents: &[Replaying<'_>],
         time: u64,
         returning: Option<Hash>,
+        mut tail: Option<&mut ArrivalTail>,
     ) -> Result<(), Error> {
         let decision = match returning {
             Some(hash) => self.take_replay_decision(hash).await?,
@@ -2181,7 +2608,13 @@ impl<A: RowApplication> Inner<A> {
             .min()
             .ok_or_else(|| Error::Corrupt("an arriving transaction has no member".into()))?;
         self.deferring_foreign_keys_without_schema_changes(async || {
+            let started = web_time::Instant::now();
             let mut redo = self.rewind(starts).await?;
+            if !redo.is_empty()
+                && let Some(tail) = tail.as_deref_mut()
+            {
+                tail.cost += started.elapsed();
+            }
             let own = redo
                 .iter()
                 .position(|redo| redo.transaction == transaction.0)
@@ -2244,8 +2677,7 @@ impl<A: RowApplication> Inner<A> {
                     )
                     .await?;
                 }
-                Box::pin(self.redo(redo, time)).await?;
-                return self.withhold_and_mark_rederive().await;
+                return self.finish_arrival(redo, time, tail).await;
             }
             joined.sort_by_key(|(frame, ..)| {
                 frame
@@ -2253,14 +2685,18 @@ impl<A: RowApplication> Inner<A> {
                     .map(|operation| stamp(&operation.header))
                     .ok()
             });
+            let arriving = intents
+                .iter()
+                .map(|(frame, ..)| frame.id())
+                .collect::<Result<Vec<_>, _>>()?;
             let rules = Rules {
                 returning: decision.as_ref(),
                 publishes: decision.is_none(),
+                arriving: &arriving,
                 ..Rules::ARRIVAL
             };
             Box::pin(self.replay_transaction(transaction, &joined, era, time, rules)).await?;
-            Box::pin(self.redo(redo, time)).await?;
-            self.withhold_and_mark_rederive().await
+            self.finish_arrival(redo, time, tail).await
         })
         .await
     }
@@ -2284,7 +2720,7 @@ impl<A: RowApplication> Inner<A> {
         {
             return Ok(LeftOut::No);
         }
-        let mut paths = tips::SealPaths::sealed(seal);
+        let mut paths = self.sealed_paths(seal)?;
         let path = paths.path::<A>(graph, extension.tip)?;
         if !path.reaches_source() {
             return Ok(LeftOut::No);
@@ -2552,7 +2988,7 @@ impl<A: RowApplication> Inner<A> {
         }
         self.conn
             .execute(
-                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,?,?,?,NULL,?)"),
+                format!("INSERT INTO secure_replayed VALUES(?,COALESCE(?,{OPEN_ERA}),?,?,?,?,?,?,?,?,?,?,?,NULL,?,0)"),
                 bindings(vec![
                     SqlValue::Integer(id),
                     era.map_or(SqlValue::Null, SqlValue::Integer),
@@ -2594,13 +3030,24 @@ impl<A: RowApplication> Inner<A> {
         if births.is_empty() {
             return Ok(());
         }
+        self.store_births(frame, births).await?;
+        self.raise_ledger(frame.scope()?, births).await
+    }
+    async fn store_births(
+        &self,
+        frame: &EncryptedFrame,
+        births: &[checkpoint::IdentityMark],
+    ) -> Result<(), Error> {
+        if births.is_empty() {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE secure_replayed SET births=? WHERE hash=?",
                 [encode(&births)?, frame.id()?.as_bytes().to_vec()],
             )
             .await?;
-        self.raise_ledger(frame.scope()?, births).await
+        Ok(())
     }
     fn replay_intent(
         &self,
@@ -2806,6 +3253,7 @@ impl<A: RowApplication> Inner<A> {
             undo,
             births,
             written,
+            rule_unchecked: false,
         }))
     }
 

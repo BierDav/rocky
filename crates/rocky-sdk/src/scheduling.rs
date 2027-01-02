@@ -1,6 +1,15 @@
 use rocky_platform::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RetryCause {
+    Dial,
+    LinkEnded,
+    Exchange,
+    Repair,
+}
+
 pub(crate) struct Retry {
+    cause: Option<RetryCause>,
     random: u64,
     failures: u32,
     deadline: Option<Instant>,
@@ -19,13 +28,22 @@ impl Retry {
         let mut initial = [0; 8];
         initial.copy_from_slice(&hash[..8]);
         Self {
+            cause: None,
             random: u64::from_le_bytes(initial),
             failures: 0,
             deadline: None,
             epoch_millis: None,
         }
     }
+    pub fn needs_exchange(&self) -> bool {
+        self.cause
+            .is_some_and(|cause| cause >= RetryCause::Exchange)
+    }
     pub fn failed(&mut self) {
+        self.failed_for(RetryCause::Dial);
+    }
+    pub fn failed_for(&mut self, cause: RetryCause) {
+        self.cause = self.cause.max(Some(cause));
         let seconds = (1_u64 << self.failures.min(6)).min(60);
         self.failures = self.failures.saturating_add(1);
         self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
@@ -38,10 +56,12 @@ impl Retry {
         self.epoch_millis = crate::status::epoch_millis().map(|time| time.saturating_add(millis));
     }
     pub fn soon(&mut self) {
+        self.cause = Some(RetryCause::Repair);
         self.deadline = Some(Instant::now() + Duration::from_secs(1));
         self.epoch_millis = crate::status::epoch_millis().map(|time| time.saturating_add(1000));
     }
     pub fn wait_at_least_as_long_as(&mut self, other: &Self) {
+        self.cause = self.cause.max(other.cause);
         if self.deadline < other.deadline {
             self.deadline = other.deadline;
             self.epoch_millis = other.epoch_millis;
@@ -57,6 +77,7 @@ impl Retry {
         }
     }
     pub fn wake(&mut self) {
+        self.cause = None;
         self.deadline = None;
         self.epoch_millis = None;
     }
@@ -85,6 +106,24 @@ impl Retry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_an_ended_link_cannot_hide_owed_work() {
+        let mut retry = Retry::default();
+        let mut link = Retry::default();
+        retry.failed_for(RetryCause::Exchange);
+        link.failed_for(RetryCause::LinkEnded);
+        retry.wait_at_least_as_long_as(&link);
+        retry.failed();
+        assert!(retry.needs_exchange());
+        retry.wake();
+        assert!(retry.failing() && !retry.needs_exchange());
+        retry.soon();
+        retry.failed_for(RetryCause::LinkEnded);
+        assert!(retry.needs_exchange());
+        retry.reset();
+        assert!(!retry.failing() && !retry.needs_exchange());
+    }
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test(start_paused = true)]
     async fn jitter_spreads_nodes_with_the_same_seed_and_preserves_failure_history() {

@@ -50,10 +50,48 @@ pub(super) enum TipMessage {
     Progress(usize),
 }
 
+fn tips_differed(error: &Error) -> bool {
+    match error {
+        Error::Application(cause) => {
+            cause.downcast_ref::<RequestRefusal>() == Some(&RequestRefusal::WrongTip)
+        }
+        Error::Rejected(reason) => reason == crate::replica::tips::PEER_ON_ANOTHER_TIP,
+        _ => false,
+    }
+}
+
 impl NativeSession {
     pub async fn follows_same_tip<A: RowApplication>(&self, replica: &EncryptedReplica<A>) -> bool {
         let inner = replica.inner.lock(crate::replica::Class::Background).await;
         inner.peer_tip(self.peer) == Some(inner.workspace.tip)
+    }
+
+    pub(super) async fn meet_on_one_tip<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+    ) -> Result<(), Error> {
+        if self.follows_same_tip(replica).await {
+            return Ok(());
+        }
+        self.sync_tip_graph(replica).await
+    }
+
+    pub(super) async fn meet_again_after<A: RowApplication>(
+        &mut self,
+        replica: &EncryptedReplica<A>,
+        error: Error,
+    ) -> Result<(), Error> {
+        if !tips_differed(&error) {
+            return Err(error);
+        }
+        while self.oldest_request().is_some() {
+            match self.answered().await {
+                Err(refused) if tips_differed(&refused) => {}
+                Err(failed) => return Err(failed),
+                Ok(_) => return Err(error),
+            }
+        }
+        self.sync_tip_graph(replica).await
     }
 
     pub async fn sync_tip_graph<A: RowApplication>(
@@ -61,7 +99,11 @@ impl NativeSession {
         replica: &EncryptedReplica<A>,
     ) -> Result<(), Error> {
         let result = self.refresh_tips(replica).await;
-        self.finish_tip_request(result)
+        self.finish_tip_request(result)?;
+        if replica.may_lack_members_of(self.peer).await? {
+            self.refresh_revocations(replica).await?;
+        }
+        Ok(())
     }
 
     pub(super) fn finish_tip_request(&self, result: Result<(), Error>) -> Result<(), Error> {

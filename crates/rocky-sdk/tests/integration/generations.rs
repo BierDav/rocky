@@ -189,7 +189,9 @@ async fn a_member_ahead_waits_for_the_issuer_and_its_unsent_writes_cross_the_sea
     b.add(2, unsent_when_issuer_publishes).await;
     a.close().await;
 
+    hub.set_down("a", "b", true);
     let a = reopen(&a_dir, &second(), network("a")).await?;
+    hub.set_down("a", "b", false);
     let status = generation(&a).await;
     assert_eq!(status["current"], json!({"schema": 2}));
     assert_eq!(status["application"], "current");
@@ -686,7 +688,9 @@ async fn an_older_application_follows_two_published_schemas_and_keeps_its_unsent
     b.sync().await.expect("sync");
     a.close().await;
     reopen(&a_dir, &second(), None).await?.close().await;
+    hub.set_down("a", "b", true);
     let a = reopen(&a_dir, &third(), network("a")).await?;
+    hub.set_down("a", "b", false);
     assert_eq!(generation(&a).await["current"]["schema"], 3);
     a.set(2, &apples, "rank", json!(7)).await;
     let written_offline_before_both_seals = "bread";

@@ -44,6 +44,7 @@ impl UnlistedGate {
 pub(in crate::replica) enum InstallGate {
     Allowed,
     HeldBack,
+    LastCopy,
     NoLongerRepairs,
 }
 impl InstallGate {
@@ -53,6 +54,7 @@ impl InstallGate {
             Self::HeldBack => Some(Error::Application(Box::new(
                 crate::network::CheckpointHeldBack,
             ))),
+            Self::LastCopy => Some(Error::Application(Box::new(crate::network::LastCopyKept))),
             Self::NoLongerRepairs => Some(Error::Application(Box::new(
                 crate::network::CheckpointNoLongerRepairs,
             ))),
@@ -159,6 +161,22 @@ impl<A: RowApplication> Inner<A> {
         self.install_gate_at(signed, holds, surface, now()?).await
     }
     pub(in crate::replica) async fn install_gate_at(
+        &mut self,
+        signed: &SignedCheckpoint,
+        holds: bool,
+        surface: bool,
+        time: u64,
+    ) -> Result<InstallGate, Error> {
+        let gate = self.repair_gate_at(signed, holds, surface, time).await?;
+        let scope = signed.statement.scope;
+        if matches!(gate, InstallGate::Allowed)
+            && self.would_drop_a_last_copy(scope, Some(signed)).await?
+        {
+            return Ok(InstallGate::LastCopy);
+        }
+        Ok(gate)
+    }
+    async fn repair_gate_at(
         &mut self,
         signed: &SignedCheckpoint,
         holds: bool,
@@ -277,7 +295,7 @@ impl<A: RowApplication> Inner<A> {
         let Some(at) = self.path_index(domain, seal)? else {
             return Ok(false);
         };
-        if let Some(last) = self.finalized(domain).await?.last()
+        if let Some(last) = self.newest_finalized(domain).await?
             && self
                 .path_index(domain, last.seal)?
                 .is_some_and(|last| at < last)

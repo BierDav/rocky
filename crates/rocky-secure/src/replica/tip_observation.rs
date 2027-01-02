@@ -1,5 +1,5 @@
 use super::abandoned_writes::SeenAuthors;
-use super::headers::HeaderPaths;
+use super::headers::{HeaderPaths, HeaderScan, HeaderSource, Settled};
 use super::*;
 use rocky_core::Scope;
 use rocky_credentials::{AuthorMark, PeerId, TipGraph};
@@ -38,6 +38,7 @@ pub enum EarlierEpochWrites {
     Covered,
     Unsealed,
     Unbased,
+    Waiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +50,12 @@ pub struct SealContents {
 impl SealContents {
     const MARKS_BEFORE_ABANDONED_ONES_WAIT_FOR_THE_NEXT_SEAL: usize = 2048;
 
-    fn within_a_signed_seal(advances: Vec<AuthorMark>, mut abandoned: Vec<AuthorMark>) -> Self {
+    fn within_a_signed_seal(
+        inherited: &BTreeMap<WriterId, u64>,
+        mut advances: Vec<AuthorMark>,
+        mut abandoned: Vec<AuthorMark>,
+    ) -> Self {
+        advances.retain(|mark| inherited.get(&mark.author) != Some(&mark.sequence));
         abandoned.truncate(
             Self::MARKS_BEFORE_ABANDONED_ONES_WAIT_FOR_THE_NEXT_SEAL.saturating_sub(advances.len()),
         );
@@ -60,6 +66,27 @@ impl SealContents {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewlySealed {
+    pub transactions: u64,
+    pub operations: u64,
+    pub bytes: u64,
+}
+
+impl NewlySealed {
+    fn with_given_up(mut self, (operations, bytes): (u64, u64)) -> Self {
+        self.transactions = self.transactions.saturating_add(operations);
+        self.operations = self.operations.saturating_add(operations);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self
+    }
+}
+
+pub(super) struct GivenUp {
+    basis: EpochsWaiting,
+    counted: (u64, u64),
+}
+
 struct SealCut {
     tip: TipId,
     inherited: BTreeMap<WriterId, u64>,
@@ -68,13 +95,8 @@ struct SealCut {
 }
 
 impl<A: RowApplication> Inner<A> {
-    pub(super) async fn domain_headers(
-        &self,
-        scope: Scope,
-    ) -> Result<Vec<headers::ScannedHeader>, Error> {
-        self.domain_headers_from(scope, true).await
-    }
-    async fn domain_headers_from(
+    #[cfg(test)]
+    async fn every_header(
         &self,
         scope: Scope,
         pending: bool,
@@ -90,10 +112,6 @@ impl<A: RowApplication> Inner<A> {
         )
         .await?
         {
-            #[cfg(any(test, feature = "qualification"))]
-            self.flusher
-                .measurements
-                .work(lock::WorkUnit::DomainHeader, 1);
             let [SqlValue::Blob(bytes)] = row.as_slice() else {
                 return Err(Error::Corrupt("tip observation header".into()));
             };
@@ -103,6 +121,27 @@ impl<A: RowApplication> Inner<A> {
             }
         }
         Ok(headers)
+    }
+    #[cfg(test)]
+    async fn compare_seen_authors(
+        &self,
+        scope: Scope,
+        inherited: &BTreeMap<WriterId, u64>,
+        seen: &SeenAuthors,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), tips::VISITED_TIPS.get());
+        let mut paths = HeaderPaths::new(self, scope)?;
+        let mut every = SeenAuthors::after(inherited);
+        let headers = self.every_header(scope, self.engine_matches()).await?;
+        self.fold_authors(&mut every, &mut paths, headers)?;
+        HistoryCost::count(|counted| *counted = cost);
+        tips::VISITED_TIPS.set(visited);
+        match every == *seen {
+            true => Ok(()),
+            false => Err(Error::Corrupt(
+                "the writes after the last seal differ from the headers".into(),
+            )),
+        }
     }
     pub(crate) async fn seal_frontier(
         &self,
@@ -118,10 +157,17 @@ impl<A: RowApplication> Inner<A> {
         let mut paths = HeaderPaths::new(self, scope)?;
         let inherited = self.inherited_marks(&paths.graph)?;
         let mut seen = SeenAuthors::after(&inherited);
-        let headers = self
-            .domain_headers_from(scope, self.engine_matches())
+        let settled = Settled {
+            everywhere: inherited.clone(),
+            ..Default::default()
+        };
+        let open = self
+            .open_writes(scope, &settled, self.engine_matches())
             .await?;
-        self.fold_authors(&mut seen, &mut paths, headers)?;
+        let mut scan = HeaderScan::start(self, scope, HeaderSource::Open(open))?;
+        while let Some(headers) = scan.page(self).await? {
+            self.fold_authors(&mut seen, &mut paths, headers)?;
+        }
         self.gap_free_cut(&paths.graph, scope, seen, inherited, close)
             .await
     }
@@ -133,6 +179,8 @@ impl<A: RowApplication> Inner<A> {
         inherited: BTreeMap<WriterId, u64>,
         close: bool,
     ) -> Result<SealCut, Error> {
+        #[cfg(test)]
+        self.compare_seen_authors(scope, &inherited, &seen).await?;
         let accounted = self.accounted_positions(scope, close).await?;
         let open = OpenMembers {
             replayed: self.continued_transactions().await?,
@@ -477,14 +525,71 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let SealCut {
             tip: observed,
             inherited,
-            mut frontier,
+            frontier,
             abandoned,
         } = self.seal_cut(scope, close).await?;
         if observed != tip {
             return Err(Error::Conflict);
         }
-        frontier.retain(|mark| inherited.get(&mark.author) != Some(&mark.sequence));
-        Ok(SealContents::within_a_signed_seal(frontier, abandoned))
+        Ok(SealContents::within_a_signed_seal(
+            &inherited, frontier, abandoned,
+        ))
+    }
+    pub async fn newly_sealed_at_most(&self, scope: Scope) -> Result<NewlySealed, Error> {
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .newly_sealed_at_most(scope)
+            .await
+    }
+    pub async fn newly_sealed(&self, scope: Scope) -> Result<NewlySealed, Error> {
+        let before_the_scan = self
+            .inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .what_epochs_wait_for()?;
+        let SealCut {
+            tip,
+            inherited,
+            frontier,
+            abandoned,
+        } = self.seal_cut(scope, false).await?;
+        let inner = self.inner.lock(crate::replica::Class::Background).await;
+        if inner.workspace.tip != tip {
+            return Err(Error::Conflict);
+        }
+        let SealContents {
+            advances: frontier,
+            abandoned,
+        } = SealContents::within_a_signed_seal(&inherited, frontier, abandoned);
+        let named = inner.named_as_abandoned(scope)?;
+        let mut given_up = NewMarks::new();
+        for mark in abandoned {
+            let covered = frontier
+                .binary_search_by_key(&mark.author, |known| known.author)
+                .ok()
+                .map(|at| frontier[at].sequence)
+                .or(inherited.get(&mark.author).copied());
+            let after = covered.max(named.get(&mark.author).copied());
+            given_up.insert(mark.author, (after, mark.sequence));
+        }
+        let given_up = inner
+            .writes_within(scope, &given_up, Counted::Every)
+            .await?;
+        let mut covered = NewMarks::new();
+        for mark in frontier {
+            let before = inherited.get(&mark.author).copied();
+            covered.insert(mark.author, (before, mark.sequence));
+        }
+        let sealed = inner.sealed_within(scope, &covered).await?;
+        *inner
+            .given_up
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(GivenUp {
+            basis: before_the_scan,
+            counted: given_up,
+        });
+        Ok(sealed.with_given_up(given_up))
     }
     async fn seal_cut(&self, scope: Scope, close: bool) -> Result<SealCut, Error> {
         {
@@ -495,9 +600,13 @@ impl<A: RowApplication> EncryptedReplica<A> {
         }
         self.fold_headers(
             scope,
-            |inner, graph| {
+            async |inner, graph| {
                 let inherited = inner.inherited_marks(graph)?;
-                Ok((SeenAuthors::after(&inherited), inherited))
+                let settled = Settled {
+                    everywhere: inherited.clone(),
+                    ..Default::default()
+                };
+                Ok(((SeenAuthors::after(&inherited), inherited), settled))
             },
             async |inner, (seen, _), paths, headers| inner.fold_authors(seen, paths, headers),
             async |inner, (seen, inherited), graph| {
@@ -512,35 +621,59 @@ impl<A: RowApplication> EncryptedReplica<A> {
         .await
     }
     pub async fn earlier_epoch_writes(&self, scope: Scope) -> Result<EarlierEpochWrites, Error> {
-        if !self.earlier_epoch_due().await {
-            return Ok(EarlierEpochWrites::Covered);
-        }
-        let found = self
+        let observed = {
+            let inner = self.inner.lock(crate::replica::Class::Background).await;
+            if inner.epochs_waiting()? {
+                return Ok(EarlierEpochWrites::Waiting);
+            }
+            if !inner.earlier_epoch_due() {
+                return Ok(EarlierEpochWrites::Covered);
+            }
+            inner.what_epochs_wait_for()?
+        };
+        let (found, unsealed) = self
             .fold_headers(
                 scope,
-                |inner, graph| {
-                    Ok(EpochScan {
-                        sealed: inner.sealed_baseline(graph)?,
-                        bases: BTreeMap::new(),
-                        found: EarlierEpochWrites::Covered,
-                    })
+                async |inner, graph| {
+                    let sealed = inner.sealed_baseline(graph)?;
+                    let settled = inner.settled_epochs(scope, graph, &sealed).await?;
+                    Ok((EpochScan::after(sealed), settled))
                 },
                 async |inner, scan, paths, headers| {
-                    if scan.found != EarlierEpochWrites::Unsealed {
-                        inner.scan_earlier_epochs(scan, paths, headers).await?;
-                    }
-                    Ok(())
+                    inner.scan_earlier_epochs(scan, paths, headers).await
                 },
                 async |inner, scan, _| {
-                    inner
-                        .earlier_epoch
-                        .store(scan.found != EarlierEpochWrites::Covered, Ordering::Relaxed);
+                    #[cfg(test)]
+                    inner.compare_earlier_epochs(scope, &scan).await?;
+                    let covered =
+                        scan.found == EarlierEpochWrites::Covered && scan.unsealed.is_empty();
+                    inner.earlier_epoch.store(!covered, Ordering::Relaxed);
                     inner.epochs_scanned = Some(inner.workspace.tip);
-                    Ok(scan.found)
+                    Ok((scan.found, scan.unsealed))
                 },
             )
             .await?;
-        Ok(found)
+        if unsealed.is_empty() {
+            return Ok(found);
+        }
+        let cut = self.seal_cut(scope, false).await?;
+        let a_seal_helps = !cut.abandoned.is_empty()
+            || cut.frontier.iter().any(|mark| {
+                unsealed
+                    .get(&mark.author)
+                    .is_some_and(|first| *first <= mark.sequence)
+            });
+        if a_seal_helps {
+            return Ok(EarlierEpochWrites::Unsealed);
+        }
+        if found == EarlierEpochWrites::Unbased {
+            return Ok(found);
+        }
+        self.inner
+            .lock(crate::replica::Class::Background)
+            .await
+            .epochs_waiting = Some(observed);
+        Ok(EarlierEpochWrites::Waiting)
     }
     pub async fn earlier_epoch_due(&self) -> bool {
         self.inner
@@ -561,18 +694,297 @@ impl<A: RowApplication> EncryptedReplica<A> {
 
 impl<A: RowApplication> Inner<A> {
     fn earlier_epoch_due(&self) -> bool {
-        self.earlier_epoch.load(Ordering::Relaxed)
-            || self.epochs_scanned != Some(self.workspace.tip)
+        (self.earlier_epoch.load(Ordering::Relaxed)
+            || self.epochs_scanned != Some(self.workspace.tip))
+            && !self.epochs_waiting().unwrap_or(false)
+    }
+    fn epochs_waiting(&self) -> Result<bool, Error> {
+        match &self.epochs_waiting {
+            Some(waiting) => Ok(*waiting == self.what_epochs_wait_for()?),
+            None => Ok(false),
+        }
+    }
+    fn what_epochs_wait_for(&self) -> Result<EpochsWaiting, Error> {
+        Ok(EpochsWaiting {
+            tip: self.workspace.tip,
+            authority: self.authority,
+            keys: self
+                .config
+                .keys
+                .iter()
+                .map(|key| (key.scope, key.generation))
+                .collect(),
+            writes: self.writes_to(&EPOCH_TABLES)?,
+        })
     }
 }
 
+type NewMarks = BTreeMap<WriterId, (Option<u64>, u64)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    Writes,
+    Every,
+}
+
+const NEW_POSITIONS: &str = "secure_position_sources p WHERE p.scope=?1 AND p.author=?2 AND p.sequence>?3 AND p.sequence<=?4 AND p.kind=0";
+
+impl<A: RowApplication> Inner<A> {
+    async fn newly_sealed_at_most(&self, scope: Scope) -> Result<NewlySealed, Error> {
+        let inherited = self.inherited_marks(self.graph_for(scope)?)?;
+        let mut new = NewMarks::new();
+        for (author, runs) in self.accounted_positions(scope, false).await? {
+            let sealed = inherited.get(&author).copied();
+            let first_unsealed = sealed.map_or(0, |sealed| sealed.saturating_add(1));
+            let first_unaccounted = runs.through(first_unsealed);
+            if first_unaccounted > first_unsealed {
+                new.insert(author, (sealed, first_unaccounted - 1));
+            }
+        }
+        let given_up = self.given_up_at_most(scope, &inherited).await?;
+        Ok(self
+            .sealed_within(scope, &new)
+            .await?
+            .with_given_up(given_up))
+    }
+    async fn given_up_at_most(
+        &self,
+        scope: Scope,
+        inherited: &BTreeMap<WriterId, u64>,
+    ) -> Result<(u64, u64), Error> {
+        if !self.config.revocations.has_revocations() {
+            return Ok((0, 0));
+        }
+        let basis = self.what_epochs_wait_for()?;
+        let known = self
+            .given_up
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|known| known.basis == basis)
+            .map(|known| known.counted);
+        if let Some(counted) = known {
+            return Ok(counted);
+        }
+        let named = self.named_as_abandoned(scope)?;
+        let mut unsealed = NewMarks::new();
+        for range in self.position_ranges(scope).await?.iter() {
+            let author = range.author();
+            let before = inherited.get(&author).max(named.get(&author)).copied();
+            if before < Some(range.end) {
+                let (_, last) = unsealed.entry(author).or_insert((before, range.end));
+                *last = range.end.max(*last);
+            }
+        }
+        let mut of_revoked_chains = NewMarks::new();
+        for (author, marks) in unsealed {
+            if self
+                .names_a_revoked_chain(scope, &NewMarks::from([(author, marks)]))
+                .await?
+            {
+                of_revoked_chains.insert(author, marks);
+            }
+        }
+        self.writes_within(scope, &of_revoked_chains, Counted::Every)
+            .await
+    }
+    async fn names_a_revoked_chain(&self, domain: Scope, new: &NewMarks) -> Result<bool, Error> {
+        for span in self.new_positions(domain, new).await? {
+            let sql = format!(
+                "SELECT DISTINCT o.chain FROM (SELECT p.hash FROM {NEW_POSITIONS}) n CROSS JOIN secure_operations o ON o.hash=n.hash"
+            );
+            for row in collect_rows(self.conn.query(sql, bindings(span)).await?).await? {
+                let [SqlValue::Blob(digest)] = row.as_slice() else {
+                    return Err(Error::Corrupt("unsealed credential chain".into()));
+                };
+                if let Some(chain) = self.find_chain(checkpoint::row_of(digest)?).await?
+                    && self.chain_revoked_for_good(&chain)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    fn named_as_abandoned(&self, scope: Scope) -> Result<BTreeMap<WriterId, u64>, Error> {
+        let graph = self.graph_for(scope)?;
+        let Some(parent) = graph.parent_seal(self.workspace.tip).map_err(credential)? else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(graph
+            .abandoned_writes(parent)
+            .map_err(credential)?
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect())
+    }
+    async fn new_positions(
+        &self,
+        domain: Scope,
+        new: &NewMarks,
+    ) -> Result<Vec<Vec<SqlValue>>, Error> {
+        let mut spans = BTreeSet::new();
+        for range in self.position_ranges(domain).await?.iter() {
+            let Some(&(before, last)) = new.get(&range.author()) else {
+                continue;
+            };
+            let first = before.map_or(0, |before| before.saturating_add(1));
+            if first <= last && range.end >= first && range.start <= last {
+                spans.insert((range.scope, range.author(), first, last));
+            }
+        }
+        spans
+            .into_iter()
+            .map(|(scope, author, first, last)| {
+                let stored = |sequence: u64| i64::try_from(sequence).unwrap_or(i64::MAX);
+                Ok(vec![
+                    SqlValue::Blob(encode(&scope)?),
+                    crate::writer::writer_value(author),
+                    SqlValue::Integer(stored(first) - 1),
+                    SqlValue::Integer(stored(last)),
+                ])
+            })
+            .collect()
+    }
+    async fn sealed_within(&self, domain: Scope, new: &NewMarks) -> Result<NewlySealed, Error> {
+        let mut transactions = BTreeSet::new();
+        for span in self.new_positions(domain, new).await? {
+            let sql = format!(
+                "SELECT DISTINCT r.txn FROM (SELECT p.hash FROM {NEW_POSITIONS}) n CROSS JOIN secure_replayed r ON r.hash=n.hash WHERE r.sealed=0"
+            );
+            for row in collect_rows(self.conn.query(sql, bindings(span)).await?).await? {
+                let [SqlValue::Blob(transaction)] = row.as_slice() else {
+                    return Err(Error::Corrupt("unsealed transaction".into()));
+                };
+                transactions.insert(transaction.clone());
+            }
+        }
+        let (operations, bytes) = self.writes_within(domain, new, Counted::Writes).await?;
+        Ok(NewlySealed {
+            transactions: transactions.len() as u64,
+            operations,
+            bytes,
+        })
+    }
+    async fn writes_within(
+        &self,
+        domain: Scope,
+        new: &NewMarks,
+        counted: Counted,
+    ) -> Result<(u64, u64), Error> {
+        let only = match counted {
+            Counted::Every => "",
+            Counted::Writes => {
+                " AND o.status IN ('applied','pending') AND NOT EXISTS(SELECT 1 FROM secure_seal_verdicts v WHERE v.hash=o.hash)"
+            }
+        };
+        let (mut operations, mut bytes) = (0u64, 0u64);
+        for span in self.new_positions(domain, new).await? {
+            let sql = format!(
+                "SELECT COUNT(*),COALESCE(SUM(LENGTH(o.header)+LENGTH(o.body)),0) FROM (SELECT p.hash FROM {NEW_POSITIONS}) n CROSS JOIN secure_operations o ON o.hash=n.hash WHERE 1{only}"
+            );
+            let found = collect_rows(self.conn.query(sql, bindings(span)).await?).await?;
+            let Some([SqlValue::Integer(count), SqlValue::Integer(size)]) =
+                found.first().map(Vec::as_slice)
+            else {
+                return Err(Error::Corrupt("unsealed writes".into()));
+            };
+            operations = operations.saturating_add(*count as u64);
+            bytes = bytes.saturating_add(*size as u64);
+        }
+        Ok((operations, bytes))
+    }
+}
+
+const EPOCH_TABLES: [(&str, bool); 5] = [
+    ("secure_operations", true),
+    ("secure_position_sources", true),
+    ("secure_replayed", true),
+    ("secure_checkpoints", true),
+    ("secure_revoked_heads", true),
+];
+
+#[derive(PartialEq, Eq)]
+pub(super) struct EpochsWaiting {
+    tip: TipId,
+    authority: u64,
+    keys: Vec<(ResourceScope, rocky_core::KeyEpoch)>,
+    writes: u64,
+}
+
 struct EpochScan {
+    unsealed: BTreeMap<WriterId, u64>,
     sealed: Arc<[AuthorMark]>,
     bases: BTreeMap<ResourceScope, Option<Arc<[AuthorMark]>>>,
     found: EarlierEpochWrites,
 }
+impl EpochScan {
+    fn after(sealed: Arc<[AuthorMark]>) -> Self {
+        Self {
+            unsealed: BTreeMap::new(),
+            sealed,
+            bases: BTreeMap::new(),
+            found: EarlierEpochWrites::Covered,
+        }
+    }
+}
+fn marks_by_author(frontier: &[AuthorMark]) -> BTreeMap<WriterId, u64> {
+    frontier
+        .iter()
+        .map(|mark| (mark.author, mark.sequence))
+        .collect()
+}
 
 impl<A: RowApplication> Inner<A> {
+    async fn settled_epochs(
+        &self,
+        domain: Scope,
+        graph: &TipGraph,
+        sealed: &[AuthorMark],
+    ) -> Result<Settled, Error> {
+        let mut only_up_to = BTreeMap::new();
+        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
+                return Err(Error::Corrupt("scope".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if scope.domain == domain
+                && let Some(base) = self.base_seal(*id).await?
+            {
+                let covered = graph
+                    .seal_by_id(base)
+                    .and_then(|seal| graph.seal_frontier(seal))
+                    .map(|frontier| marks_by_author(&frontier))
+                    .unwrap_or_default();
+                only_up_to.insert(scope, covered);
+            }
+        }
+        Ok(Settled {
+            everywhere: marks_by_author(sealed),
+            only_up_to,
+        })
+    }
+    #[cfg(test)]
+    async fn compare_earlier_epochs(
+        &mut self,
+        scope: Scope,
+        scan: &EpochScan,
+    ) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), tips::VISITED_TIPS.get());
+        let mut paths = HeaderPaths::new(self, scope)?;
+        let mut every = EpochScan::after(scan.sealed.clone());
+        let headers = self.every_header(scope, true).await?;
+        self.scan_earlier_epochs(&mut every, &mut paths, headers)
+            .await?;
+        HistoryCost::count(|counted| *counted = cost);
+        tips::VISITED_TIPS.set(visited);
+        match every.found == scan.found && every.unsealed == scan.unsealed {
+            true => Ok(()),
+            false => Err(Error::Corrupt(
+                "the open writes of earlier epochs differ from the headers".into(),
+            )),
+        }
+    }
     async fn scan_earlier_epochs(
         &mut self,
         scan: &mut EpochScan,
@@ -595,8 +1007,12 @@ impl<A: RowApplication> Inner<A> {
                 continue;
             }
             if !covers(&scan.sealed, &header, author) {
-                scan.found = EarlierEpochWrites::Unsealed;
-                return Ok(());
+                let first = scan
+                    .unsealed
+                    .entry(author)
+                    .or_insert(header.author_sequence);
+                *first = (*first).min(header.author_sequence);
+                continue;
             }
             let base = match scan.bases.entry(header.scope) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -628,29 +1044,76 @@ impl<A: RowApplication> Inner<A> {
     }
 }
 
+struct SinceSeal {
+    baseline: Arc<[AuthorMark]>,
+    verdict_frames: BTreeSet<(WriterId, u64)>,
+    operations: u64,
+}
+
+impl<A: RowApplication> Inner<A> {
+    fn count_since_the_seal(
+        since: &mut SinceSeal,
+        paths: &mut HeaderPaths,
+        headers: Vec<headers::ScannedHeader>,
+    ) -> Result<(), Error> {
+        for header in headers {
+            let author = header.author.ok_or_else(|| denied("node author missing"))?;
+            if !since
+                .verdict_frames
+                .contains(&(author, header.author_sequence))
+                && !covers(&since.baseline, &header, author)
+                && paths.visible::<A>(&header, author)?
+            {
+                since.operations += 1;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn compare_since_the_seal(&self, scope: Scope, since: &SinceSeal) -> Result<(), Error> {
+        let (cost, visited) = (HistoryCost::take(), tips::VISITED_TIPS.get());
+        let mut paths = HeaderPaths::new(self, scope)?;
+        let mut every = SinceSeal {
+            baseline: since.baseline.clone(),
+            verdict_frames: since.verdict_frames.clone(),
+            operations: 0,
+        };
+        let headers = self.every_header(scope, true).await?;
+        Self::count_since_the_seal(&mut every, &mut paths, headers)?;
+        HistoryCost::count(|counted| *counted = cost);
+        tips::VISITED_TIPS.set(visited);
+        match every.operations == since.operations {
+            true => Ok(()),
+            false => Err(Error::Corrupt(
+                "the writes since the last seal differ from the headers".into(),
+            )),
+        }
+    }
+}
+
 impl<A: RowApplication> EncryptedReplica<A> {
     pub async fn tip_observation(&self, scope: Scope) -> Result<TipObservation, Error> {
         self.fold_headers(
             scope,
-            |inner, graph| Ok((inner.sealed_baseline(graph)?, None, 0)),
-            async |inner, (baseline, verdict_frames, operations), paths, headers| {
-                let verdict_frames = match verdict_frames {
-                    Some(known) => known,
-                    None => verdict_frames.insert(inner.verdict_frames().await?),
+            async |inner, graph| {
+                let baseline = inner.sealed_baseline(graph)?;
+                let settled = Settled {
+                    everywhere: marks_by_author(&baseline),
+                    ..Default::default()
                 };
-                for header in headers {
-                    let author = header.author.ok_or_else(|| denied("node author missing"))?;
-                    let writes = !verdict_frames.contains(&(author, header.author_sequence));
-                    if writes
-                        && !covers(baseline, &header, author)
-                        && paths.visible::<A>(&header, author)?
-                    {
-                        *operations += 1;
-                    }
-                }
-                Ok(())
+                let since = SinceSeal {
+                    baseline,
+                    verdict_frames: inner.verdict_frames().await?,
+                    operations: 0,
+                };
+                Ok((since, settled))
             },
-            async |inner, (_, _, operations_since_seal), _| {
+            async |_, since, paths, headers| {
+                Inner::<A>::count_since_the_seal(since, paths, headers)
+            },
+            async |inner, since, _| {
+                #[cfg(test)]
+                inner.compare_since_the_seal(scope, &since).await?;
                 Ok(TipObservation {
                     bookmark: inner
                         .workspace
@@ -659,7 +1122,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         .filter(|(domain, _)| *domain == scope)
                         .map(|(_, name)| name.clone()),
                     tip: inner.workspace.tip,
-                    operations_since_seal,
+                    operations_since_seal: since.operations,
                     devices: inner.observed_devices(scope).await?,
                 })
             },
@@ -686,7 +1149,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
     }
     pub async fn line_node_needed(&self) -> bool {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
-        now().is_ok_and(|time| inner.needs_line_node(time))
+        (now().is_ok_and(|time| inner.needs_line_node(time))
+            || inner.author_needs_a_new_log().await.unwrap_or(false))
             && inner
                 .publication_in_flight()
                 .await
@@ -720,6 +1184,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let mut retirable = Vec::new();
         for node in nodes {
             if !inner.node_continues(scope, target, node).await?
+                && !inner.peers_may_hold_entries_deleted_here(node).await?
                 && !inner.authored_unsealed_on_line(node).await?
             {
                 retirable.push(node);
@@ -760,6 +1225,16 @@ impl<A: RowApplication> Inner<A> {
         self.workspace.followed.is_some()
             && self.device_credential_valid(time)
             && !self.node_author_valid(time)
+    }
+    pub(super) async fn author_needs_a_new_log(&self) -> Result<bool, Error> {
+        match &self.node_author {
+            Some(author)
+                if self.workspace.followed.is_some() && self.device_credential_valid(now()?) =>
+            {
+                self.needs_a_new_log(author.key.public_key()).await
+            }
+            _ => Ok(false),
+        }
     }
     pub(super) fn signs_with_a_retired_key(&self, time: u64) -> bool {
         self.node_author.is_some() && !self.node_author_valid(time)
@@ -838,6 +1313,7 @@ impl<A: RowApplication> Inner<A> {
 mod tests {
     use super::{Membership, SealContents, open_transaction_start};
     use rocky_credentials::{AuthorMark, SEAL_FORMAT, SealAction, SealStatement, SignedSeal};
+    use std::collections::BTreeMap;
 
     fn marks(authors: std::ops::Range<u32>) -> Vec<AuthorMark> {
         authors
@@ -873,6 +1349,7 @@ mod tests {
         let mut waiting = marks(0..5000);
         for listed in [2048, 2048, 904] {
             let sealed = sign(SealContents::within_a_signed_seal(
+                &BTreeMap::new(),
                 Vec::new(),
                 waiting.clone(),
             ));
@@ -881,6 +1358,7 @@ mod tests {
         }
         assert!(waiting.is_empty(), "later seals list the rest");
         let full = sign(SealContents::within_a_signed_seal(
+            &BTreeMap::new(),
             marks(0..3000),
             marks(3000..6000),
         ));
@@ -915,5 +1393,17 @@ mod tests {
     fn a_mark_on_a_non_last_member_steps_back_before_its_first() {
         let second_of_three = Membership::Member { index: 1, count: 3 };
         assert_eq!(open_transaction_start(11, &[second_of_three]), Some(10));
+    }
+
+    #[test]
+    fn unchanged_marks_take_no_room_from_abandoned_ones() {
+        let unchanged = marks(0..2048);
+        let inherited = unchanged
+            .iter()
+            .map(|mark| (mark.author, mark.sequence))
+            .collect();
+        let sealed = SealContents::within_a_signed_seal(&inherited, unchanged, marks(3000..3001));
+        assert_eq!(sealed.advances, []);
+        assert_eq!(sealed.abandoned, marks(3000..3001));
     }
 }

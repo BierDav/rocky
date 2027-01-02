@@ -459,6 +459,7 @@ async fn an_applied_half_leaves_the_lost_line_although_the_other_was_pruned() {
     let (domain, items) = (line.lineage.domain, line.lineage.scope("items"));
     let policy = crate::RetentionPolicy::default();
     loses.set_retention_policy(items, policy).await.unwrap();
+    loses.let_own_entries_go_with_their_base().await;
     loses.finalize_path(domain).await.unwrap();
     let compacted = loses.compact(domain, 0).await.unwrap();
     assert!(compacted.pruned > 0, "{compacted:?}");

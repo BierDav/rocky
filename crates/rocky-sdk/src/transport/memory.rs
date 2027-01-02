@@ -553,7 +553,7 @@ struct MessageCounter {
     remaining: usize,
 }
 impl MessageCounter {
-    fn record(&mut self, mut bytes: &[u8]) -> usize {
+    fn record(&mut self, mut bytes: &[u8], mut frame: impl FnMut(usize)) -> usize {
         let mut complete = 0;
         while !bytes.is_empty() {
             if self.remaining > 0 {
@@ -562,6 +562,7 @@ impl MessageCounter {
                 bytes = &bytes[count..];
                 if self.remaining == 0 {
                     complete += 1;
+                    frame(4 + u32::from_be_bytes(self.header) as usize);
                 }
             } else {
                 let count = (4 - self.filled).min(bytes.len());
@@ -572,6 +573,7 @@ impl MessageCounter {
                     self.remaining = u32::from_be_bytes(self.header) as usize;
                     self.filled = 0;
                     if self.remaining == 0 {
+                        frame(4);
                         complete += 1;
                     }
                 }
@@ -672,7 +674,7 @@ impl AsyncWrite for Pipe {
             }
             self.hub.spend(*written);
             if self.protocol == Protocol::Link {
-                let complete = self.messages.record(&buf[..*written]);
+                let complete = self.messages.record(&buf[..*written], |_| {});
                 *self
                     .hub
                     .link_messages

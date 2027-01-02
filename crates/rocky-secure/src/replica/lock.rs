@@ -227,7 +227,7 @@ pub(crate) struct Guard<G> {
     guard: G,
     _recorded_after_release: Hold,
     #[cfg(any(test, feature = "qualification"))]
-    work_start: [u64; 26],
+    work_start: [u64; 27],
 }
 struct Hold {
     #[cfg(test)]
@@ -366,7 +366,7 @@ mod qualification {
     #[derive(Default)]
     struct Recording {
         data: std::sync::Mutex<Option<Measurements>>,
-        work: [std::sync::atomic::AtomicU64; 26],
+        work: [std::sync::atomic::AtomicU64; 27],
     }
     pub(crate) enum WorkUnit {
         #[cfg(feature = "qualification")]
@@ -397,6 +397,7 @@ mod qualification {
         TransitionLedgerRecord = 23,
         TransitionOutcomeRecord = 24,
         LeftOutPosition = 25,
+        ReliefAttempt = 26,
     }
 
     #[derive(Default, Debug)]
@@ -435,7 +436,10 @@ mod qualification {
                 measurements.interactive_steps.push(steps);
             }
         }
-        pub(crate) fn work_snapshot(&self) -> [u64; 26] {
+        pub fn relief_attempts(&self) -> u64 {
+            self.work_snapshot()[WorkUnit::ReliefAttempt as usize]
+        }
+        pub(crate) fn work_snapshot(&self) -> [u64; 27] {
             std::array::from_fn(|index| {
                 self.0.work[index].load(std::sync::atomic::Ordering::Relaxed)
             })

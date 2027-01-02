@@ -239,12 +239,13 @@ impl RangeExport {
                     Some(&self.upper),
                 )
                 .await?;
+            if self.after.is_some() && page.behind && !inner.lost_its_base(self.lower.scope).await?
+            {
+                return Err(Error::Conflict);
+            }
             (page, inner.locked_commit(), inner.flusher.clone())
         };
         flusher.run(commit).await?;
-        if self.after.is_some() && page.behind {
-            return Err(Error::Conflict);
-        }
         self.after = page.next;
         Ok(page)
     }
@@ -302,13 +303,27 @@ impl<A: RowApplication> Inner<A> {
         &self,
         scope: ResourceScope,
     ) -> Result<Option<(i64, Option<Hash>)>, Error> {
-        let mut result = self
-            .conn
-            .query(
-                "SELECT sequence,hash FROM secure_restoration_guards WHERE scope=?",
-                [encode(&scope)?],
-            )
-            .await?;
+        self.own_endpoint(scope, false).await
+    }
+    async fn own_endpoint(
+        &self,
+        scope: ResourceScope,
+        include_closed: bool,
+    ) -> Result<Option<(i64, Option<Hash>)>, Error> {
+        let scope = encode(&scope)?;
+        let mut result = if include_closed && self.last_copies.closed {
+            self.conn.query(
+                "SELECT sequence,hash FROM secure_restoration_guards WHERE scope=?1 UNION ALL SELECT sequence,hash FROM secure_closed_signers WHERE scope=?1 AND author=?2 AND sequence>=0 ORDER BY sequence DESC LIMIT 1",
+                [scope, self.config.node.public_key().as_bytes().to_vec()],
+            ).await?
+        } else {
+            self.conn
+                .query(
+                    "SELECT sequence,hash FROM secure_restoration_guards WHERE scope=?",
+                    [scope],
+                )
+                .await?
+        };
         let Some(row) = result.next().await? else {
             return Ok(None);
         };
@@ -331,7 +346,7 @@ impl<A: RowApplication> Inner<A> {
             return Err(denied("scope is not held by this replica"));
         }
         if header.public_key == self.config.node.public_key() {
-            let adoptable = match self.restoration_guard(scope).await? {
+            let adoptable = match self.own_endpoint(scope, true).await? {
                 Some((sequence, hash)) => {
                     let at = header.seq_num as i64;
                     at < sequence || (at == sequence && hash == Some(header.hash()))
@@ -406,6 +421,7 @@ impl<A: RowApplication> Inner<A> {
         }
         if let Some(guard) = self.restoration_guard(scope).await? {
             if !self.restoration_complete(scope, guard).await? {
+                blockers::refuse(self.new_log_blocker().await?.into_iter().collect())?;
                 return Err(denied(
                     "catch up the resubscribed scope before authoring in it",
                 ));
@@ -501,7 +517,9 @@ impl<A: RowApplication> Inner<A> {
             return self.record_lane_reports(&grants, frontiers).await;
         }
         let grants = self.verify_chain_scopes(credentials, peer, now()?, &scopes)?;
-        self.store_frontiers(peer, &grants, frontiers).await
+        self.store_frontiers(peer, &grants, frontiers).await?;
+        self.hear_what_a_peer_holds(peer, frontiers);
+        Ok(())
     }
     fn scopes_held_whole(
         &self,
@@ -547,7 +565,7 @@ impl<A: RowApplication> Inner<A> {
                 let regressed = inner.forget_regressed_peer(peer, frontier).await?;
                 for log in &frontier.logs {
                     inner.conn.execute(
-                        "INSERT INTO secure_peer_frontiers VALUES(?,?,?,?,?) ON CONFLICT(peer,scope,author) DO UPDATE SET held=MAX(held,excluded.held),applied=MAX(applied,excluded.applied)",
+                        "INSERT INTO secure_peer_frontiers VALUES(?,?,?,?,?) ON CONFLICT(peer,scope,author) DO UPDATE SET held=MAX(held,excluded.held),applied=MAX(applied,excluded.applied) WHERE excluded.held>held OR excluded.applied>applied",
                         bindings(vec![
                             SqlValue::Blob(PeerId::of(peer).as_bytes().to_vec()),
                             SqlValue::Blob(scope.clone()),
@@ -803,12 +821,16 @@ impl<A: RowApplication> Inner<A> {
             frontier: own.clone(),
             voids: vec![],
         };
+        let mut only_in_the_base = BTreeSet::new();
         if let Some(id) = self.find_scope_id(scope).await? {
             for (author, pruned_prefix) in self.pruned_logs(id).await? {
                 if request.held(author) <= pruned_prefix {
-                    page.behind = true;
-                    return Ok(page);
+                    only_in_the_base.insert(author);
                 }
+            }
+            if !only_in_the_base.is_empty() && !self.base_off_path(scope, id).await? {
+                page.behind = true;
+                return Ok(page);
             }
         }
         let blob = encode(&scope)?;
@@ -817,6 +839,9 @@ impl<A: RowApplication> Inner<A> {
         let mut used = 0;
         let staged = self.unsent().await?;
         for log in &own.logs {
+            if only_in_the_base.contains(&log.author) {
+                continue;
+            }
             let mut start = request.held(log.author);
             if let Some((author, sequence)) = after {
                 if log.author < author {
@@ -918,6 +943,10 @@ impl<A: RowApplication> Inner<A> {
                 page.frames.push(frame);
             }
         }
+        if !only_in_the_base.is_empty() && !page.is_empty() {
+            return Ok(page);
+        }
+        page.behind = !only_in_the_base.is_empty();
         page.next = None;
         Ok(page)
     }
@@ -1108,7 +1137,11 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let Some(guard) = inner.restoration_guard(scope).await? else {
                 return Ok(false);
             };
-            if !inner.restoration_complete(scope, guard).await?
+            let complete = inner.restoration_complete(scope, guard).await?
+                || inner
+                    .restores_without_the_lost_entries_of_the_device_key(scope)
+                    .await?;
+            if !complete
                 || (inner.compaction_lost(scope.domain).await?.is_some()
                     && inner.seal_need(scope).await?.is_some())
             {

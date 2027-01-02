@@ -105,15 +105,29 @@ impl<A: RowApplication> EncryptedReplica<A> {
         self.settle_pass(true).await
     }
     async fn settle_pass(&self, incremental: bool) -> Result<(), Error> {
+        let mut first = true;
         loop {
             rocky_platform::task::yield_now().await;
             let mut inner = self.inner.lock(Class::Background).await;
+            #[cfg(any(test, feature = "test-support"))]
+            if std::mem::take(&mut inner.fails_to_settle_once) {
+                return Err(Error::InjectedFailure);
+            }
             #[cfg(feature = "qualification")]
             let work = (
                 inner.frames_written.load(Ordering::Relaxed),
                 inner.rows_written.load(Ordering::Relaxed),
                 inner.applied_frames,
             );
+            if first
+                && (!incremental
+                    || !inner.waits.is_empty()
+                    || !inner.pending_pass_current(inner.commit))
+                && inner.merge_pending(now()?).await?
+            {
+                continue;
+            }
+            first = false;
             let result = inner.apply_step(now()?, incremental).await;
             #[cfg(feature = "qualification")]
             {
@@ -133,8 +147,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     continue;
                 }
                 if let Some(domain) = inner.workspace.typed.as_ref().map(|typed| typed.domain) {
+                    inner.recheck_skipped_rules(domain).await?;
                     inner.retry_rederive(domain).await?;
                 }
+                inner.refresh_asides(false).await?;
                 if !incremental {
                     inner.released_direct = false;
                 }
@@ -486,7 +502,7 @@ impl<A: RowApplication> Inner<A> {
             .await?
             .ok_or_else(|| denied("missing pending operation"))?;
         pass.examined.insert(id);
-        match self.pending_frame(pass, &frame, time).await {
+        match self.pending_frame(pass, &frame, time, None).await {
             Ok(false) if !self.left_out_by_the_followed_path(&frame.operation_ref()?.header)? => {
                 return Ok(());
             }
@@ -509,6 +525,7 @@ impl<A: RowApplication> Inner<A> {
         &mut self,
         frame: &EncryptedFrame,
         time: u64,
+        tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<(), Error> {
         let id = frame.operation_ref()?.hash;
         if self.stored_status(id).await?.as_deref() != Some("pending") {
@@ -518,7 +535,7 @@ impl<A: RowApplication> Inner<A> {
             context: self.quarantine_context(),
             ..PendingPass::default()
         };
-        self.pending_frame(&mut pass, frame, time).await?;
+        self.pending_frame(&mut pass, frame, time, tail).await?;
         Ok(())
     }
     async fn pending_frame(
@@ -526,6 +543,7 @@ impl<A: RowApplication> Inner<A> {
         pass: &mut PendingPass,
         frame: &EncryptedFrame,
         time: u64,
+        mut tail: Option<&mut replay::ArrivalTail>,
     ) -> Result<bool, Error> {
         let id = frame.operation_ref()?.hash;
         #[cfg(test)]
@@ -539,7 +557,12 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         let quarantine_point = self.savepoint("quarantine").await?;
-        let outcome = Box::pin(self.apply_frame(frame, time)).await;
+        let outcome = Box::pin(self.apply_frame(frame, time, tail.as_deref_mut())).await;
+        if !matches!(outcome, Ok(Outcome::Applied))
+            && let Some(tail) = tail
+        {
+            *tail = replay::ArrivalTail::default();
+        }
         let ahead = match &outcome {
             Ok(Outcome::Ahead(stamp)) => Some((frame.operation_ref()?.header.public_key, *stamp)),
             _ => None,
@@ -605,6 +628,7 @@ impl<A: RowApplication> Inner<A> {
         &'a self,
         frame: &'a EncryptedFrame,
         time: u64,
+        tail: Option<&'a mut replay::ArrivalTail>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome, Error>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -716,7 +740,7 @@ impl<A: RowApplication> Inner<A> {
             if let Ok(payload) = &payload
                 && let Some(membership) = payload.membership()
             {
-                return Box::pin(self.apply_bundle(operation, membership, time)).await;
+                return Box::pin(self.apply_bundle(operation, membership, time, tail)).await;
             }
             let pending_point = self.savepoint("pending").await?;
             let materialized = match &payload {
@@ -730,11 +754,8 @@ impl<A: RowApplication> Inner<A> {
             let result = match materialized {
                 Ok((rows, admission)) => {
                     let applied = async {
-                        if let Some(record) = payload.as_ref().ok().and_then(RowPayload::outcome)
-                            && let Err(divergence) = self.apply_outcome(frame, record, time).await?
-                        {
-                            self.reject(operation.hash).await?;
-                            return Ok(Outcome::Rejected(divergence));
+                        if let Some(record) = payload.as_ref().ok().and_then(RowPayload::outcome) {
+                            self.apply_outcome(frame, record, time).await?;
                         }
                         if let Some(record) = payload.as_ref().ok().and_then(RowPayload::verdicts) {
                             self.keep_verdicts(frame, record).await?;

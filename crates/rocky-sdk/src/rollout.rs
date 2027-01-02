@@ -162,14 +162,32 @@ pub(crate) fn removed_roles(current: &LogicalSchema, target: &LogicalSchema) -> 
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Confirmation<'a> {
+    Given(Option<&'a str>),
+    Matched(&'a RolloutImpact),
+}
+impl Confirmation<'_> {
+    fn covers(self, report: &RolloutImpact) -> bool {
+        match self {
+            Self::Given(digest) => digest == Some(report.digest.as_str()),
+            Self::Matched(earlier) => {
+                earlier.domain == report.domain
+                    && earlier.installed_manifest == report.installed_manifest
+                    && earlier.target_schema == report.target_schema
+            }
+        }
+    }
+}
+
 pub(crate) async fn confirm(
     settings: &Settings,
     path: &Path,
     schema: &Schema,
-    digest: Option<&str>,
-) -> Result<(), Failure> {
+    confirmation: Confirmation<'_>,
+) -> Result<Option<RolloutImpact>, Failure> {
     if !settings.issuer() || settings.application(schema)? != crate::DeclaredSchema::Ahead {
-        return Ok(());
+        return Ok(None);
     }
     let (current, target) = (
         settings.domain()?.logical().clone(),
@@ -180,7 +198,7 @@ pub(crate) async fn confirm(
     let removed = rocky_core::removed(&current, &target);
     let narrowed_roles = narrowed_roles(&current, &target);
     if removed.is_empty() && narrowed_roles.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let names: Vec<&str> = current
         .typed()
@@ -228,13 +246,9 @@ pub(crate) async fn confirm(
         "rocky.sdk.rollout-impact.v2",
         &serde_json::to_vec(&report)?,
     ));
-    if digest == Some(report.digest.as_str()) {
-        Ok(())
-    } else {
-        Err(RolloutConfirmationRequired {
-            report,
-            mismatch: digest.is_some(),
-        }
-        .into())
+    if confirmation.covers(&report) {
+        return Ok(Some(report));
     }
+    let mismatch = !matches!(confirmation, Confirmation::Given(None));
+    Err(RolloutConfirmationRequired { report, mismatch }.into())
 }

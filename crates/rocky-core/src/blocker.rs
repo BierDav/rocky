@@ -112,6 +112,19 @@ pub enum BlockerKind {
         pages_complete: bool,
     },
     LostCompaction,
+    LastCopy {
+        id: String,
+        waiting: u64,
+        review: bool,
+        saved: bool,
+        entries: u64,
+        writers: Vec<String>,
+    },
+    OnlyInPeersBase {
+        peer: String,
+        entries: u64,
+        writers: Vec<String>,
+    },
     SealRebootstrap {
         replay: FrameReplay,
         listed: u64,
@@ -306,6 +319,13 @@ pub fn scope_label(scope: &ResourceScope) -> String {
 pub fn domain_label(domain: &Scope) -> String {
     label("rocky.blocker.domain.v1", serde_json::to_vec(domain))
 }
+fn shortened(nodes: &[String]) -> String {
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|node| node.get(..12).unwrap_or(node))
+        .collect();
+    nodes.join(", ")
+}
 fn label(prefix: &str, bytes: Result<Vec<u8>, serde_json::Error>) -> String {
     let hash = commitment(prefix, &bytes.unwrap_or_default());
     hash[..6].iter().map(|byte| format!("{byte:02x}")).collect()
@@ -326,6 +346,38 @@ impl fmt::Display for Blocker {
                 pages_complete,
             } => format!("staged import (sealed={sealed}, pages complete={pages_complete})"),
             BlockerKind::LostCompaction => "lost compaction".into(),
+            BlockerKind::LastCopy {
+                entries,
+                writers,
+                waiting,
+                review,
+                saved,
+                ..
+            } => {
+                let state = if *saved {
+                    "rows set aside"
+                } else {
+                    "no space to set rows aside"
+                };
+                let warning = if *review {
+                    ". A sealed decision may keep rows out permanently. Review and dismiss this copy"
+                } else {
+                    ""
+                };
+                format!(
+                    "{state}, {entries} missing writes by {}, {waiting} entries waiting{warning}",
+                    shortened(writers)
+                )
+            }
+            BlockerKind::OnlyInPeersBase {
+                peer,
+                entries,
+                writers,
+            } => format!(
+                "lacks {entries} writes of {} that peer {} keeps only in its own base: a device that still has them clears this",
+                shortened(writers),
+                peer.get(..12).unwrap_or(peer)
+            ),
             BlockerKind::SealRebootstrap {
                 replay: FrameReplay::Never,
                 ..

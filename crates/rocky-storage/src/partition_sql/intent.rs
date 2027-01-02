@@ -11,7 +11,7 @@ use std::{
 };
 
 mod keys;
-pub use keys::{GeneratedTable, check_key_writes, fill_generated_ids};
+pub use keys::{GeneratedTable, check_key_writes, fill_generated_ids, names_one_key};
 
 pub const MAX_INTENT_PARTITIONS: usize = 64;
 

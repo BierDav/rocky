@@ -15,8 +15,65 @@ const LEDGER_SOURCES: [(&str, bool); 8] = [
     ("secure_rebuild_scopes", false),
     ("secure_scope_state", false),
 ];
-type LedgerBasis = (Option<tips::LedgerView>, u64);
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMPARES_LEDGERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub(super) type SeededLedgers = BTreeMap<rocky_core::Scope, LedgerBasis>;
+
+#[derive(Clone)]
+pub(super) struct LedgerBasis {
+    graph: Arc<rocky_credentials::TipGraph>,
+    tip: TipId,
+    sources: u64,
+}
+impl LedgerBasis {
+    fn same_path(&self, now: &Self) -> bool {
+        Arc::ptr_eq(&self.graph, &now.graph) && self.tip == now.tip && self.sources == now.sources
+    }
+}
+
+struct AdmittedOn {
+    graph: Arc<rocky_credentials::TipGraph>,
+    tip: TipId,
+    paths: tips::SealPaths,
+}
+impl AdmittedOn {
+    fn path_of(basis: &LedgerBasis) -> Self {
+        Self {
+            graph: basis.graph.clone(),
+            tip: basis.tip,
+            paths: tips::SealPaths::new(basis.tip),
+        }
+    }
+    fn through<A: RowApplication>(
+        &mut self,
+        range: &positions::AuthorRange,
+    ) -> Result<Option<u64>, Error> {
+        self.paths
+            .path::<A>(&self.graph, range.tip)?
+            .admitted_through(range.author, range.sequences)
+    }
+}
+
+struct CarriedLedgers {
+    before: AdmittedOn,
+    now: AdmittedOn,
+}
+impl CarriedLedgers {
+    fn between(before: &LedgerBasis, now: &LedgerBasis) -> Option<Self> {
+        (before.sources == now.sources).then(|| Self {
+            before: AdmittedOn::path_of(before),
+            now: AdmittedOn::path_of(now),
+        })
+    }
+    fn admits_as_before<A: RowApplication>(
+        &mut self,
+        range: &positions::AuthorRange,
+    ) -> Result<bool, Error> {
+        Ok(self.before.through::<A>(range)? == self.now.through::<A>(range)?)
+    }
+}
 
 const ROW_KEYS_TABLE: &str = "CREATE TABLE IF NOT EXISTS secure_row_keys(scope INTEGER NOT NULL,row BLOB NOT NULL,key BLOB NOT NULL,PRIMARY KEY(scope,row)) WITHOUT ROWID";
 pub(super) const SCHEMA: &[&str] = &[
@@ -148,22 +205,154 @@ impl<A: RowApplication> Inner<A> {
             return Ok(false);
         }
         let e = &operation.header.extensions;
-        let Some(graph) = self.graphs.get(&e.scope.domain) else {
+        if !self.graphs.contains_key(&e.scope.domain) {
             return Ok(status != "held");
-        };
+        }
         if !workspace && status != "held" {
             return Ok(true);
         }
         let Some(paths) = paths else {
             return self.visible_in_workspace(operation);
         };
-        paths.admits::<A>(
-            graph,
-            e.tip,
-            e.author(&operation.header.public_key)
-                .ok_or_else(|| denied("node author missing"))?,
-            e.author_sequence,
+        let author = e
+            .author(&operation.header.public_key)
+            .ok_or_else(|| denied("node author missing"))?;
+        let place = (e.tip, author, e.author_sequence);
+        self.counts_in_ledger(status, e.scope.domain, place, paths)
+    }
+    fn counts_in_ledger(
+        &self,
+        status: &str,
+        domain: rocky_core::Scope,
+        (tip, author, sequence): (TipId, WriterId, u64),
+        paths: &mut tips::SealPaths,
+    ) -> Result<bool, Error> {
+        if status == "abandoned" {
+            return Ok(false);
+        }
+        match self.graphs.get(&domain) {
+            Some(graph) => paths.admits::<A>(graph, tip, author, sequence),
+            None => Ok(status != "held"),
+        }
+    }
+    pub(super) async fn births_count(&self, frame: &EncryptedFrame) -> Result<bool, Error> {
+        let applied = collect_rows(
+            self.conn
+                .query(
+                    "SELECT o.status FROM secure_applied a JOIN secure_operations o ON o.hash=a.hash WHERE a.hash=?",
+                    [frame.id()?.as_bytes().to_vec()],
+                )
+                .await?,
         )
+        .await?;
+        match applied.first().map(Vec::as_slice) {
+            None => Ok(false),
+            Some([SqlValue::Text(status)]) => {
+                self.replay_eligible_on(status, frame.operation_ref()?, true, None)
+            }
+            _ => Err(Error::Corrupt("replayed births".into())),
+        }
+    }
+    pub(super) async fn applied_births(
+        &self,
+        scope: ResourceScope,
+        id: i64,
+    ) -> Result<Vec<checkpoint::IdentityMark>, Error> {
+        let corrupt = || Error::Corrupt("replayed births".into());
+        let mut paths = tips::SealPaths::new(self.workspace.tip);
+        let mut marks = Vec::new();
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT r.births,o.status,p.tip,p.author,p.sequence FROM secure_replayed r JOIN secure_applied a ON a.hash=r.hash LEFT JOIN secure_operations o ON o.hash=r.hash LEFT JOIN secure_position_sources p ON p.hash=r.hash AND p.kind=0 WHERE r.scope=? AND r.births IS NOT NULL",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [
+                SqlValue::Blob(births),
+                SqlValue::Text(status),
+                SqlValue::Blob(tip),
+                SqlValue::Blob(author),
+                SqlValue::Integer(sequence),
+            ] = record.as_slice()
+            else {
+                return Err(corrupt());
+            };
+            let place = (
+                TipId(checkpoint::row_of(tip)?),
+                stored_writer(author)?,
+                u64::try_from(*sequence).map_err(|_| corrupt())?,
+            );
+            if self.counts_in_ledger(status, scope.domain, place, &mut paths)? {
+                marks.extend(decode::<Vec<checkpoint::IdentityMark>>(births)?);
+            }
+        }
+        Ok(marks)
+    }
+    async fn births_set_aside(&self, id: i64) -> Result<Vec<checkpoint::IdentityMark>, Error> {
+        let mut marks = Vec::new();
+        for record in collect_rows(
+            self.conn
+                .query(
+                    "SELECT r.births FROM secure_replayed r JOIN secure_operations o ON o.hash=r.hash WHERE r.scope=? AND r.births IS NOT NULL AND o.status IN ('held','pending') AND NOT EXISTS(SELECT 1 FROM secure_applied a WHERE a.hash=r.hash)",
+                    [id],
+                )
+                .await?,
+        )
+        .await?
+        {
+            let [SqlValue::Blob(births)] = record.as_slice() else {
+                return Err(Error::Corrupt("replayed births".into()));
+            };
+            marks.extend(decode::<Vec<checkpoint::IdentityMark>>(births)?);
+        }
+        Ok(marks)
+    }
+    #[cfg(test)]
+    pub(crate) async fn compare_ledgers(&self) -> Result<(), Error> {
+        if !COMPARES_LEDGERS.get() || self.schema_switch_intent().await?.is_some() {
+            return Ok(());
+        }
+        for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
+            let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
+                return Err(Error::Corrupt("identity ledger scope".into()));
+            };
+            let scope: ResourceScope = decode(scope)?;
+            if self.ledger_readable(scope) {
+                Box::pin(self.compare_ledger(scope, *id)).await?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    async fn compare_ledger(&self, scope: ResourceScope, id: i64) -> Result<(), Error> {
+        use lock::WorkUnit::TransitionLedgerRecord as Reread;
+        let measurements = &self.flusher.measurements;
+        let (cost, visited) = (crate::HistoryCost::take(), tips::VISITED_TIPS.get());
+        let before = measurements.work_snapshot()[Reread as usize];
+        let recomputed = self.recomputed_ledger(scope, id).await;
+        let reread = measurements.work_snapshot()[Reread as usize] - before;
+        measurements.work(Reread, reread.wrapping_neg());
+        crate::HistoryCost::count(|counted| *counted = cost);
+        tips::VISITED_TIPS.set(visited);
+        let recomputed = match recomputed {
+            Err(error) if crypto::waits_for_a_key(&error) => return Ok(()),
+            recomputed => recomputed?.into_marks(),
+        };
+        let stored = self.ledger_marks(scope).await?;
+        match differing_author(&stored, &recomputed) {
+            Some(author) => Err(diverged(
+                scope,
+                author,
+                mark_label(held_mark(&stored, author)),
+                "compared with",
+                mark_label(held_mark(&recomputed, author)),
+            )),
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn reserve_author_sequence(&self, node: PublicKey) -> Result<u64, Error> {
@@ -685,81 +874,107 @@ impl<A: RowApplication> Inner<A> {
         .await?
         .is_empty())
     }
-    pub(super) async fn reseed_domain_ledgers(
+    pub(crate) async fn reseed_domain_ledgers(
         &self,
         domain: rocky_core::Scope,
     ) -> Result<(), Error> {
-        let tracked = self.seeded_ledgers().is_some();
-        let basis = match tracked {
-            true => self.ledger_basis(
-                &self.graphs,
-                self.workspace.tip,
-                self.workspace.followed.as_ref().map(|(scope, _)| *scope),
-                domain,
+        let (seeded, now) = match self.seeded_ledgers().as_ref() {
+            Some(seeded) => (
+                seeded.get(&domain).cloned(),
+                self.ledger_basis(self.graphs.get(&domain), self.workspace.tip)
+                    .ok(),
             ),
-            false => None,
+            None => (None, None),
         };
-        if basis.is_some()
-            && self
-                .seeded_ledgers()
-                .as_ref()
-                .and_then(|seeded| seeded.get(&domain))
-                == basis.as_ref()
-        {
-            return Ok(());
+        let mut carried = match (&seeded, &now) {
+            (Some(seeded), Some(now)) if seeded.same_path(now) => return Ok(()),
+            (Some(seeded), Some(now)) => CarriedLedgers::between(seeded, now),
+            _ => None,
+        };
+        if !matches!(self.schema_switch_intent().await, Ok(None)) {
+            carried = None;
         }
         for record in rows(&self.conn, "SELECT id,scope FROM secure_scope_state").await? {
             let [SqlValue::Integer(id), SqlValue::Blob(scope)] = record.as_slice() else {
                 return Err(Error::Corrupt("identity ledger scope".into()));
             };
             let scope: ResourceScope = decode(scope)?;
-            if scope.domain == domain {
-                self.reseed_ledger(scope, *id).await?;
+            if scope.domain != domain {
+                continue;
             }
+            if let Some(carried) = carried.as_mut()
+                && self
+                    .ledger_carries_over(scope, carried)
+                    .await
+                    .is_ok_and(|same| same)
+            {
+                if carried.before.tip != self.workspace.tip {
+                    self.carry_audit_mark(scope, *id, carried.before.tip)
+                        .await?;
+                }
+                #[cfg(test)]
+                Box::pin(self.compare_ledger(scope, *id)).await?;
+                continue;
+            }
+            self.reseed_ledger(scope, *id).await?;
         }
-        if let Some((view, _)) = basis
-            && let Ok(version) = self.ledger_sources()
+        if now.is_some()
+            && let Ok(now) = self.ledger_basis(self.graphs.get(&domain), self.workspace.tip)
             && let Some(seeded) = self.seeded_ledgers().as_mut()
         {
-            seeded.insert(domain, (view, version));
+            seeded.insert(domain, now);
         }
         Ok(())
+    }
+    async fn ledger_carries_over(
+        &self,
+        scope: ResourceScope,
+        carried: &mut CarriedLedgers,
+    ) -> Result<bool, Error> {
+        if !self.ledger_readable(scope) && !self.rebuild_queued(scope).await? {
+            return Ok(false);
+        }
+        for range in self.author_ranges(scope).await? {
+            if !carried.admits_as_before::<A>(&range)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     fn seeded_ledgers(&self) -> std::sync::MutexGuard<'_, Option<SeededLedgers>> {
         self.seeded_ledgers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    pub(super) fn track_seeded_ledgers(
+    pub(crate) fn track_seeded_ledgers(
         &self,
         graphs: &BTreeMap<rocky_core::Scope, Arc<rocky_credentials::TipGraph>>,
         tip: TipId,
-        followed: Option<rocky_core::Scope>,
     ) {
         let seeded = graphs
-            .keys()
-            .filter_map(|domain| {
-                self.ledger_basis(graphs, tip, followed, *domain)
-                    .map(|basis| (*domain, basis))
+            .iter()
+            .filter_map(|(domain, graph)| {
+                let basis = self.ledger_basis(Some(graph), tip).ok()?;
+                Some((*domain, basis))
             })
             .collect();
         *self.seeded_ledgers() = Some(seeded);
     }
-    pub(super) fn untrack_seeded_ledgers(&self) {
+    pub(crate) fn untrack_seeded_ledgers(&self) {
         *self.seeded_ledgers() = None;
     }
     fn ledger_basis(
         &self,
-        graphs: &BTreeMap<rocky_core::Scope, Arc<rocky_credentials::TipGraph>>,
+        graph: Option<&Arc<rocky_credentials::TipGraph>>,
         tip: TipId,
-        followed: Option<rocky_core::Scope>,
-        domain: rocky_core::Scope,
-    ) -> Option<LedgerBasis> {
-        let view = match graphs.get(&domain) {
-            Some(graph) => Some(Self::ledger_view(graph, tip, followed == Some(domain)).ok()?),
-            None => None,
-        };
-        Some((view, self.ledger_sources().ok()?))
+    ) -> Result<LedgerBasis, Error> {
+        Ok(LedgerBasis {
+            graph: graph
+                .ok_or_else(|| denied("domain has no installed tip graph"))?
+                .clone(),
+            tip,
+            sources: self.ledger_sources()?,
+        })
     }
     fn ledger_sources(&self) -> Result<u64, Error> {
         let names = self.conn.names();
@@ -795,14 +1010,27 @@ impl<A: RowApplication> Inner<A> {
             let stored = self.ledger_marks(scope).await?;
             let recomputed = self.verified_ledger(scope, *id, &stored, marks).await?;
             let history = recomputed.clone().into_marks();
-            if stored != history && covered_by(&stored, &history) {
-                tracing::warn!(
-                    scope = id,
-                    stored = stored.len(),
-                    recomputed = history.len(),
-                    "open raised an identity ledger that fell behind its history"
-                );
-                self.replace_ledger(scope, recomputed.clone()).await?;
+            if stored != history {
+                let message = if covered_by(&stored, &history) {
+                    Some("open raised an identity ledger that fell behind its history")
+                } else if counts_writes_set_aside(
+                    &stored,
+                    &history,
+                    &self.births_set_aside(*id).await?,
+                ) {
+                    Some("open lowered an identity ledger that still counted writes set aside")
+                } else {
+                    None
+                };
+                if let Some(message) = message {
+                    tracing::warn!(
+                        scope = id,
+                        stored = stored.len(),
+                        recomputed = history.len(),
+                        "{message}"
+                    );
+                    self.replace_ledger(scope, recomputed.clone()).await?;
+                }
             }
             rebuilt.insert(*id, recomputed);
         }
@@ -1163,6 +1391,15 @@ fn covered_by(marks: &[checkpoint::IdentityMark], bound: &[checkpoint::IdentityM
         held_mark(bound, mark.author)
             .is_some_and(|held| held.signer == mark.signer && held.sequence >= mark.sequence)
     })
+}
+fn counts_writes_set_aside(
+    stored: &[checkpoint::IdentityMark],
+    history: &[checkpoint::IdentityMark],
+    set_aside: &[checkpoint::IdentityMark],
+) -> bool {
+    stored
+        .iter()
+        .all(|mark| set_aside.contains(mark) || covered_by(std::slice::from_ref(mark), history))
 }
 fn differing_author(
     stored: &[checkpoint::IdentityMark],

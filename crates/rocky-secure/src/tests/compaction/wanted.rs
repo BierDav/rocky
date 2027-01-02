@@ -179,6 +179,7 @@ async fn startup_refuses_a_pulled_checkpoint_behind_the_pruned_prefix_that_a_lin
         .await
         .unwrap();
     }
+    a.let_own_entries_go_with_their_base().await;
     let report = a.compact(lineage.domain, 0).await.unwrap();
     assert_eq!(report.compacted, Some(second));
     assert!(report.pruned > 0);

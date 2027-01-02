@@ -611,6 +611,17 @@ pub(crate) fn hex32(text: &str) -> Result<[u8; 32], Failure> {
         .try_into()
         .map_err(|_| "expected 32 bytes".into())
 }
+pub(crate) fn saved_key(
+    vault: &Vault,
+    collection: &str,
+    epoch: rocky_core::KeyEpoch,
+) -> Result<[u8; 32], Failure> {
+    let key = vault.get(&key_role(collection, epoch))?;
+    if rocky_core::KeyEpoch::new(epoch.generation, &key) != epoch {
+        return Err("reader key epoch identity mismatch".into());
+    }
+    Ok(key)
+}
 pub(crate) fn key_role(collection: &str, epoch: rocky_core::KeyEpoch) -> String {
     format!(
         "reader.{collection}.{}.{}",
@@ -1134,11 +1145,11 @@ impl Settings {
         let mut keys = Vec::new();
         for (name, scope) in domain.scopes() {
             for epoch in self.keys.get(name).into_iter().flatten() {
-                let key = vault.get(&key_role(name, *epoch))?;
-                if rocky_core::KeyEpoch::new(epoch.generation, &key) != *epoch {
-                    return Err("reader key epoch identity mismatch".into());
-                }
-                keys.push(KeyMaterial::at(scope, *epoch, key));
+                keys.push(KeyMaterial::at(
+                    scope,
+                    *epoch,
+                    saved_key(vault, name, *epoch)?,
+                ));
             }
         }
         let mut revocations = self.revocations.clone();

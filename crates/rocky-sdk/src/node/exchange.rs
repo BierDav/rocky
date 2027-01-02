@@ -8,7 +8,24 @@ pub(super) enum PeerWork {
     Continues,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ExchangeStamp {
+    pub(super) generation: u64,
+    pub(super) persistent: Option<(u64, u64)>,
+}
+
+impl ExchangeStamp {
+    pub(super) fn current(self, node: &Node, peer: PublicKey, state: &PeerRetry) -> bool {
+        state.generation == self.generation
+            && self.persistent.is_none_or(|(service, id)| {
+                node.current()
+                    .is_some_and(|link| link.id == service && link.live.is_winner(peer, id))
+            })
+    }
+}
+
 pub(super) struct Exchanged {
+    pub(super) stamp: ExchangeStamp,
     pub(super) work: PeerWork,
     pub(super) transfer: sync::Transfer,
 }
@@ -101,12 +118,6 @@ impl Node {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        let repair_generation = self
-            .retries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&peer)
-            .map(|state| state.work_generation);
         attempt.stage(crate::AttemptStage::Reconciliation);
         let _short = service.live.short(peer);
         let renew_from = self
@@ -117,16 +128,30 @@ impl Node {
             .then_some(revocations);
         let keep = |scope, peer, cursor| self.keeps_import_source(scope, peer, cursor);
         let control_generation = *self.sync_control.borrow();
-        let (control_link, refresh_control) = service.live.begin_control(
-            peer,
-            control_generation,
-            self.selected_repair(peer).is_some(),
-        );
-        let just_admitted = service.live.take_admission(
-            peer,
-            control_link,
-            self.passes_started.load(Ordering::SeqCst),
-        );
+        let (control_link, refresh_control, repair_generation, stamp) = {
+            let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            let retry = retries.get(&peer);
+            let scoped = retry.is_some_and(|state| state.pending.selected().is_some());
+            let (id, persistent, refresh) = service
+                .live
+                .begin_control(peer, &link, control_generation, scoped)
+                .ok_or_else(|| {
+                    Box::new(rocky_secure::Error::Application(Box::new(LinkEnded::Link))) as Failure
+                })?;
+            let stamp = ExchangeStamp {
+                generation: retry.map_or(0, |state| state.generation),
+                persistent: persistent.then_some((service.id, id)),
+            };
+            (
+                Some(id),
+                refresh,
+                retry.map(|state| state.work_generation),
+                stamp,
+            )
+        };
+        let just_admitted = self
+            .take_admission(&service.live, peer, control_link, &link, automatic)
+            .await?;
         let renew_from = renew_from.map(|digest| {
             just_admitted
                 .as_ref()
@@ -235,7 +260,11 @@ impl Node {
                 .live
                 .finish_control(peer, control_link, control_generation);
         }
-        Ok(Exchanged { work, transfer })
+        Ok(Exchanged {
+            stamp,
+            work,
+            transfer,
+        })
     }
     fn selected_repair(
         &self,

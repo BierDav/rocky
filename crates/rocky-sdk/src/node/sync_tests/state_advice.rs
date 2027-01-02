@@ -481,6 +481,39 @@ async fn approving_a_checkpoint_that_no_blocker_names_is_refused() -> Result<(),
         .await
 }
 
+#[tokio::test]
+async fn a_table_that_keeps_no_last_copy_gives_nothing_up() -> Result<(), Failure> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir()?;
+            let hub = Arc::new(Hub::default());
+            let a = enrolled(&root.path().join("a"), &hub, "a", None).await?;
+            let named = crate::Blocker {
+                scope: "items".into(),
+                kind: crate::BlockerKind::LastCopy {
+                    id: "00".repeat(32),
+                    waiting: 0,
+                    saved: true,
+                    review: false,
+                    entries: 1,
+                    writers: Vec::new(),
+                },
+                clears_by: crate::ClearsBy::AnyPeer,
+                since: None,
+            };
+            let refused = a.give_up_last_copy(&named).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("keeps no last copy")),
+                "{refused:?}"
+            );
+            a.detach().await;
+            Ok(())
+        })
+        .await
+}
+
 async fn slow_tables(
     root: &std::path::Path,
     hub: &Arc<Hub>,

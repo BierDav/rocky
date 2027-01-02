@@ -2157,6 +2157,41 @@ async fn identity_descriptor_installs_shared_columns_and_reopens() {
     }
 }
 
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn a_local_table_keeps_no_answer_about_a_table_that_is_not_held() {
+    let fixture = Typed::new();
+    let directory = rocky_platform::fs::Scratch::new().await;
+    let replica = fixture
+        .open(
+            &directory.path().join("partial.sqlite"),
+            &PrivateKey::new(),
+            fixture.full(),
+            &[fixture.items, fixture.salaries],
+        )
+        .await;
+    let role = crate::ReplicaRole::Partial;
+    let role = crate::RoleConfig { role };
+    replica.set_role(role).await.unwrap();
+    let scopes = [fixture.items, fixture.salaries];
+    let session = sql(&replica, &scopes).await;
+    let of_its_own = "INSERT INTO drafts(body) VALUES('own')";
+    assert_eq!(session.run(of_its_own, vec![]).await.unwrap().changes, 1);
+    for about_the_items in [
+        "INSERT INTO drafts(body) SELECT count(*) FROM items",
+        "UPDATE drafts SET body=(SELECT count(*) FROM items)",
+        "DELETE FROM drafts WHERE body NOT IN (SELECT key FROM items)",
+    ] {
+        let refused = session.run(about_the_items, vec![]).await;
+        let refused = refused.map(|ran| ran.changes);
+        assert!(
+            matches!(refused, Err(Error::Sql(SqlError::Unavailable { .. }))),
+            "{about_the_items}: {refused:?}"
+        );
+    }
+    let kept = select(&session, "SELECT body FROM drafts").await;
+    assert_eq!(kept, vec![vec![text("own")]]);
+}
+
 fn identity_fixture() -> Typed {
     let publisher = PrivateKey::new();
     let definition = r#"{
@@ -3186,4 +3221,125 @@ async fn a_narrowing_projection_ends_the_old_authority_before_its_readers_see_th
             .await,
         Err(Error::Sql(crate::sql::SqlError::AuthorityChanged))
     ));
+}
+
+#[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
+async fn frames_of_a_widened_table_wait_across_bundles_and_reopen_until_attached() {
+    let t = Typed::new();
+    let dir = Scratch::new().await;
+    let both = [t.items, t.salaries];
+    let readers: std::collections::BTreeMap<String, Commitment> = [
+        ("items".to_string(), t.items.encryption),
+        ("salaries".to_string(), t.salaries.encryption),
+    ]
+    .into();
+    let alice = t
+        .open(
+            &dir.path().join("a.db"),
+            &PrivateKey::new(),
+            t.full(),
+            &both,
+        )
+        .await;
+    let alice_sql = sql(&alice, &both).await;
+    insert(&alice_sql, "INSERT INTO salaries VALUES('s1', 100)", vec![])
+        .await
+        .unwrap();
+    let first_salary = transfer(&alice, &alice, t.salaries).await.frames;
+    assert_eq!(first_salary.len(), 1);
+    alice_sql.run("BEGIN", vec![]).await.unwrap();
+    alice_sql
+        .run("INSERT INTO items VALUES('i1', 'linked', 0)", vec![])
+        .await
+        .unwrap();
+    alice_sql
+        .run("INSERT INTO salaries VALUES('s2', 200)", vec![])
+        .await
+        .unwrap();
+    alice_sql.commit([1; 32]).await.unwrap();
+
+    let bob_key = PrivateKey::new();
+    let bob_path = dir.path().join("b.db");
+    let bob = EncryptedReplica::open(
+        &bob_path,
+        t.app(),
+        t.config(
+            &bob_key,
+            vec![
+                t.writer(t.items, "items"),
+                grant(t.salaries, &[Right::Custody], &[]),
+            ],
+            &[t.items],
+        ),
+    )
+    .await
+    .unwrap();
+    bob.install_readable_tables(t.schema.clone(), t.domain, readers.clone())
+        .await
+        .unwrap();
+
+    bob.receive(first_salary[0].clone()).await.unwrap();
+    bob.renew_credentials(t.credentials(&bob_key, t.full()))
+        .await
+        .unwrap();
+    bob.install_key_epoch(t.key(t.salaries)).await.unwrap();
+
+    let salary_frames = transfer(&alice, &bob, t.salaries).await.frames;
+    let item_frames = transfer(&alice, &bob, t.items).await.frames;
+    let received = first_salary[0].id().unwrap();
+    for frame in salary_frames.into_iter().chain(item_frames) {
+        if frame.id().unwrap() != received {
+            bob.receive(frame).await.unwrap();
+        }
+    }
+    assert!(bob.awaited_keys().await.unwrap().is_empty());
+    assert!(bob.schema_drops().await.unwrap().is_empty());
+    let blockers = bob.blockers().await.unwrap();
+    assert!(!blockers.is_empty());
+    assert!(blockers.iter().all(|blocker| {
+        matches!(
+            blocker.kind,
+            rocky_core::BlockerKind::PendingFrames {
+                reason: rocky_core::WaitReason::ReadGrant,
+                ..
+            }
+        ) && blocker.clears_by == rocky_core::ClearsBy::Application
+    }));
+    drop(bob);
+
+    let bob = EncryptedReplica::open(&bob_path, t.app(), t.config(&bob_key, t.full(), &both))
+        .await
+        .unwrap();
+    assert!(bob.awaited_keys().await.unwrap().is_empty());
+    assert!(bob.schema_drops().await.unwrap().is_empty());
+    let reopened_blockers = bob.blockers().await.unwrap();
+    assert!(!reopened_blockers.is_empty());
+    assert!(reopened_blockers.iter().all(|blocker| {
+        matches!(
+            blocker.kind,
+            rocky_core::BlockerKind::PendingFrames {
+                reason: rocky_core::WaitReason::ReadGrant,
+                ..
+            }
+        ) && blocker.clears_by == rocky_core::ClearsBy::Application
+    }));
+
+    bob.install_readable_tables(t.schema.clone(), t.domain, readers)
+        .await
+        .unwrap();
+
+    let bob_sql = sql(&bob, &both).await;
+    assert_eq!(
+        select(&bob_sql, "SELECT key, title FROM items ORDER BY key").await,
+        vec![vec![text("i1"), text("linked")]]
+    );
+    assert_eq!(
+        select(&bob_sql, "SELECT key, amount FROM salaries ORDER BY key").await,
+        vec![
+            vec![text("s1"), SqlValue::Integer(100)],
+            vec![text("s2"), SqlValue::Integer(200)],
+        ]
+    );
+    assert!(bob.blockers().await.unwrap().is_empty());
+    assert!(bob.schema_drops().await.unwrap().is_empty());
 }

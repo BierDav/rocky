@@ -296,6 +296,7 @@ async fn range_sync_pages_by_frontier_and_rebootstraps_behind_a_pruned_gap() {
         .set_retention_policy(scope, keep_one_copy())
         .await
         .unwrap();
+    full.replica.let_own_entries_go_with_their_base().await;
     let report = full.replica.prune(scope).await.unwrap();
     assert_eq!(
         (report.pruned, report.blocked),
@@ -861,6 +862,7 @@ async fn a_sync_larger_than_a_session_continues_on_the_next() {
         .set_retention_policy(scope, keep_one_copy())
         .await
         .unwrap();
+    full.replica.let_own_entries_go_with_their_base().await;
     assert_eq!(
         full.replica.prune(scope).await.unwrap().pruned,
         500,
@@ -972,6 +974,7 @@ async fn range_export_fences_appends_and_stops_when_the_base_changes() {
         .acknowledge_frontier(peer, &reader.credentials, &held)
         .await
         .unwrap();
+    source.replica.let_own_entries_go_with_their_base().await;
     assert_eq!(source.replica.prune(scope).await.unwrap().pruned, 66);
     assert!(matches!(
         export

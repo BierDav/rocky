@@ -75,6 +75,9 @@ impl<A: RowApplication> Inner<A> {
         let path = self.path_seals(domain)?;
         let seal = path.last().ok_or_else(unavailable)?;
         let frontier = self.resolved_frontier(seal)?;
+        if !self.holds(scope).await? || self.private_schema().await? {
+            return Err(unavailable());
+        }
         if !self.can_send_prefixes(scope, &frontier).await? {
             return Err(unavailable());
         }
@@ -135,10 +138,7 @@ impl<A: RowApplication> Inner<A> {
             }
         })
     }
-    pub(in crate::replica) async fn lost_its_base(
-        &self,
-        scope: ResourceScope,
-    ) -> Result<bool, Error> {
+    pub(crate) async fn lost_its_base(&self, scope: ResourceScope) -> Result<bool, Error> {
         match self.find_scope_id(scope).await? {
             Some(id) => self.base_off_path(scope, id).await,
             None => Ok(false),
@@ -938,6 +938,7 @@ impl<A: RowApplication> Inner<A> {
         reset: bool,
     ) -> Result<(), Error> {
         let reached = self.newest_reached_seal(scope, id).await?;
+        let given_up = self.set_aside_losing_base(scope, id, None, now()?).await?;
         if reset {
             self.clear_seal_anchor(id).await?;
         } else {
@@ -948,8 +949,8 @@ impl<A: RowApplication> Inner<A> {
             return Ok(());
         }
         self.save_restoration_guard(scope).await?;
-        self.remember_own_logs(scope, WritesOfClearedLog::Kept)
-            .await?;
+        self.remember_own_logs(scope).await?;
+        self.end_own_logs(scope, &given_up).await?;
         let blob = encode(&scope)?;
         self.conn
             .execute(
@@ -1142,6 +1143,13 @@ impl<A: RowApplication> Inner<A> {
 
 #[cfg(test)]
 impl<A: RowApplication> EncryptedReplica<A> {
+    pub(crate) async fn restart_scope_for_test(&self, scope: ResourceScope) {
+        let mut inner = self.inner.lock(crate::replica::Class::Background).await;
+        let id = inner.scope_id(scope).await.unwrap();
+        let restarted = transaction!(inner, |inner| inner.replay_scope(scope, id, true).await);
+        restarted.unwrap();
+        flush_guard(inner, &self.inner).await.unwrap();
+    }
     pub(crate) async fn replay_from_peers_for_test(&self, scope: ResourceScope) {
         let inner = self.inner.lock(crate::replica::Class::Background).await;
         self.replay_again(inner, scope, true).await.unwrap();
@@ -1227,6 +1235,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
             }
             FrameReplay::Local | FrameReplay::Peers => {}
         }
+        let mut inner = inner;
+        if inner.would_drop_a_last_copy(scope, None).await? {
+            return Err(Error::Application(Box::new(crate::network::LastCopyKept)));
+        }
         self.replay_again(inner, scope, reset).await
     }
     async fn replay_again<'a>(
@@ -1238,6 +1250,10 @@ impl<A: RowApplication> EncryptedReplica<A> {
         let id = inner.scope_id(scope).await?;
         transaction!(inner, |inner| {
             inner.replay_scope(scope, id, reset).await?;
+            inner.replace_stranded_signers().await?;
+            if reset {
+                inner.merge_restoration_guard(scope, (-1, None)).await?;
+            }
             inner.settle_seal_rebootstrap(scope.domain).await?;
             Ok(())
         })?;

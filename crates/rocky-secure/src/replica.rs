@@ -33,13 +33,13 @@ pub(crate) use compaction::DEVICE_CREDENTIAL_EXPIRED;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) use compaction::LEFT_OUT_OF_BASE;
 pub(crate) use compaction::UnlistedRepair;
-#[cfg(test)]
-pub(crate) use compaction::VERDICT_WAITS;
 pub use compaction::{
-    CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
+    AwaitedDevice, CompactReport, CompactionStatus, FrameReplay, SealRebootstrap, UnlistedCandidate,
 };
 #[cfg(test)]
 pub(crate) use compaction::{LISTING_SCANS, TABLES_WITH_UNPROVEN_CUTS};
+#[cfg(test)]
+pub(crate) use compaction::{VERDICT_CONTRADICTED, VERDICT_WAITS};
 #[cfg(test)]
 pub(crate) use replay::KEY_WAITS;
 #[cfg(any(test, feature = "qualification"))]
@@ -65,11 +65,15 @@ pub use schemas::{
 pub(super) mod group;
 pub(crate) mod headers;
 mod held;
+#[cfg(test)]
+pub(crate) use held::STEPS_OF_THE_CHECK;
 mod held_seals;
 pub use held_seals::HeldSeal;
 mod author_sets;
 mod holdings;
 mod identity;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use identity::COMPARES_LEDGERS;
 mod incoming;
 mod intents;
 #[cfg(test)]
@@ -101,9 +105,10 @@ mod rebuild;
 mod recovery;
 mod removal;
 pub(crate) mod replay;
-use lanes::WritesOfClearedLog;
 pub use removal::{local_row_counts, local_table_digests};
 pub use replay::DependencyNode;
+#[cfg(any(test, feature = "qualification"))]
+pub use replay::PrunedPosition;
 use replay::Rebuilding;
 pub use replay::SchemaDrop;
 pub use replay::outcomes::OutcomeDivergence;
@@ -114,8 +119,8 @@ mod session;
 mod sql;
 mod tip_observation;
 pub use tip_observation::{
-    EarlierEpochWrites, PeerScopeFrontier, SealContents, TipDevice, TipNodeObservation,
-    TipObservation,
+    EarlierEpochWrites, NewlySealed, PeerScopeFrontier, SealContents, TipDevice,
+    TipNodeObservation, TipObservation,
 };
 pub(crate) mod tips;
 pub use tips::{LineNode, MigrationPending, TipCandidate, TipStatement};
@@ -325,6 +330,13 @@ pub enum Companion {
     Deleted,
 }
 #[derive(Clone, Debug)]
+pub struct SavedRow {
+    pub row: Commitment,
+    pub key: BTreeMap<String, SqlValue>,
+    pub values: Option<BTreeMap<String, SqlValue>>,
+    pub present: bool,
+}
+#[derive(Clone, Debug)]
 pub struct SecureSnapshot {
     pub revision: u64,
     pub rows: BTreeMap<Commitment, RowFields>,
@@ -458,13 +470,17 @@ pub(super) struct Inner<A> {
     pub(crate) readiness: blockers::Readiness,
     position_ranges: positions::PositionRangeCache,
     metadata: metadata::Metadata,
-    held_refresh: std::sync::Mutex<BTreeMap<ResourceScope, Commitment>>,
+    held_refresh: std::sync::Mutex<BTreeMap<ResourceScope, held::Refreshed>>,
+    given_up: std::sync::Mutex<Option<tip_observation::GivenUp>>,
+    unrelieved: Option<compaction::Unrelieved>,
     author_sets: std::sync::Mutex<author_sets::Cache>,
     record_dictionary: std::sync::Mutex<records::Dictionary>,
     seeded_ledgers: std::sync::Mutex<Option<identity::SeededLedgers>>,
     #[cfg(test)]
     frontier_headers: std::sync::Mutex<tips::StoredHeaders>,
     migration_syntax: std::sync::Mutex<bulk::syntax::StoredDescriptorSyntax>,
+    #[cfg(test)]
+    pub(crate) replayed_transactions: AtomicU64,
     #[cfg(test)]
     pub(crate) alignment_visits: AtomicU64,
     pub(crate) alignment_rows: AtomicU64,
@@ -483,12 +499,15 @@ pub(super) struct Inner<A> {
     #[cfg(test)]
     pub(crate) compare_finalization: bool,
     #[cfg(test)]
+    pub(crate) reference_seal_replays: u64,
+    #[cfg(test)]
     pub(crate) finalization_oracle_time: std::time::Duration,
     #[cfg(test)]
     pub(crate) finalization_time: std::time::Duration,
     node_author: Option<identity::NodeAuthor>,
     pub(crate) credential_signer: Option<PrivateKey>,
     unlisted: compaction::UnlistedGate,
+    last_copies: compaction::LastCopies,
     quarantine_checkpoint_misses: std::collections::VecDeque<(Commitment, Hash)>,
     partitions: BTreeMap<ResourceScope, rocky_core::PartitionTuple>,
     pub(crate) partition_names: BTreeMap<ResourceScope, rocky_core::PartitionName>,
@@ -542,6 +561,7 @@ pub(super) struct Inner<A> {
     earlier_epoch: AtomicBool,
     owed_outcomes: Arc<replay::owed::OwedOutcomes>,
     epochs_scanned: Option<TipId>,
+    epochs_waiting: Option<tip_observation::EpochsWaiting>,
     rows_written: AtomicU64,
     frames_written: AtomicU64,
     applied_frames: u64,
@@ -551,8 +571,12 @@ pub(super) struct Inner<A> {
     direct: BTreeSet<ResourceScope>,
     direct_on_commit: BTreeMap<ResourceScope, bool>,
     released_direct: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    fails_to_settle_once: bool,
     import_sources: BTreeMap<ResourceScope, ImportSource>,
+    import_steps: BTreeMap<PublicKey, u64>,
     rederive_marked: std::sync::atomic::AtomicBool,
+    unchecked_rules: replay::UncheckedRules,
     rebuilds_waiting_at: Option<(u64, u64)>,
     pragma_free_deferral: replay::PragmaFreeDeferral,
     recompacted: Option<compaction::Recompaction>,
@@ -571,6 +595,9 @@ pub(super) struct Inner<A> {
     maintenance_backoff: Option<(u64, u32)>,
     verified_at: BTreeMap<i64, u64>,
     pub(super) known_peers: admission::KnownPeers,
+    follow_reports: compaction::FollowReports,
+    #[cfg(any(test, feature = "test-support"))]
+    own_entries_go_with_their_base: bool,
     finalization_observation: blockers::FinalizationObservation,
     verdict_waits: BTreeMap<rocky_core::Scope, BTreeMap<ResourceScope, Commitment>>,
     checkpoint_exports: checkpoint::ExportLeases,
@@ -887,6 +914,7 @@ fn protocol_schema() -> impl Iterator<Item = String> {
         compaction::TRANSITION_SCHEMA,
         compaction::HISTORY_SCHEMA,
         compaction::VERDICT_SCHEMA,
+        compaction::REPORT_SCHEMA,
         roles::SCHEMA,
         applied_before::SCHEMA,
         left_out_heads::SCHEMA,
@@ -1202,9 +1230,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
         config.keys = current;
         let wal_index = rocky_storage::database::WalIndex::hold(path.as_path())?;
         let opened = DatabaseOwner::open_read_through(path.as_path(), file.connection()?).await;
-        let mut opening = file.hand_over();
         let (owner, raw) = opened?;
         let conn = Arc::new(ScopedConnection::new(raw, None, SCHEMA));
+        let mut opening = file.hand_over(&conn)?;
         if rocky_platform::fs::len(path.as_path()).is_ok_and(|len| len > 0) {
             check_replica_format_of(&conn).await?;
         }
@@ -1255,12 +1283,16 @@ impl<A: RowApplication> EncryptedReplica<A> {
             position_ranges,
             metadata,
             held_refresh: Default::default(),
+            given_up: Default::default(),
+            unrelieved: None,
             record_dictionary: Default::default(),
             seeded_ledgers: Default::default(),
             author_sets: Default::default(),
             #[cfg(test)]
             frontier_headers: Default::default(),
             migration_syntax: Default::default(),
+            #[cfg(test)]
+            replayed_transactions: AtomicU64::new(0),
             #[cfg(test)]
             alignment_visits: AtomicU64::new(0),
             alignment_rows: AtomicU64::new(0),
@@ -1279,6 +1311,8 @@ impl<A: RowApplication> EncryptedReplica<A> {
             #[cfg(test)]
             compare_finalization: true,
             #[cfg(test)]
+            reference_seal_replays: 0,
+            #[cfg(test)]
             finalization_oracle_time: Default::default(),
             #[cfg(test)]
             finalization_time: Default::default(),
@@ -1288,6 +1322,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             credential_signer: None,
             unlisted,
             quarantine_checkpoint_misses: Default::default(),
+            last_copies: Default::default(),
             partitions: BTreeMap::new(),
             partition_names: BTreeMap::new(),
             history,
@@ -1340,6 +1375,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             earlier_epoch: AtomicBool::new(false),
             owed_outcomes: Arc::new(replay::owed::OwedOutcomes::unknown_since_the_start()),
             epochs_scanned: None,
+            epochs_waiting: None,
             rows_written: AtomicU64::new(0),
             frames_written: AtomicU64::new(0),
             applied_frames: 0,
@@ -1349,8 +1385,12 @@ impl<A: RowApplication> EncryptedReplica<A> {
             direct: BTreeSet::new(),
             direct_on_commit: BTreeMap::new(),
             released_direct: false,
+            #[cfg(any(test, feature = "test-support"))]
+            fails_to_settle_once: false,
             import_sources: BTreeMap::new(),
+            import_steps: BTreeMap::new(),
             rederive_marked: std::sync::atomic::AtomicBool::new(true),
+            unchecked_rules: Default::default(),
             rebuilds_waiting_at: None,
             pragma_free_deferral: Default::default(),
             recompacted: None,
@@ -1369,6 +1409,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
             maintenance_backoff: None,
             verified_at: BTreeMap::new(),
             known_peers: Default::default(),
+            follow_reports: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            own_entries_go_with_their_base: false,
             finalization_observation: Default::default(),
             verdict_waits: BTreeMap::new(),
             checkpoint_exports: Default::default(),
@@ -1480,6 +1523,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     .await?;
                 inner.create_admission_context().await?;
             }
+            inner.last_copies.closed = !fresh
+                && !rows(&inner.conn, "SELECT 1 FROM secure_closed_signers LIMIT 1")
+                    .await?
+                    .is_empty();
+            inner.last_copies.saved = !fresh
+                && !rows(&inner.conn, "SELECT 1 FROM secure_asides LIMIT 1")
+                    .await?
+                    .is_empty();
             for statement in sync_roots::capture_schema() {
                 inner.conn.execute(statement, ()).await?;
             }
@@ -1543,7 +1594,9 @@ impl<A: RowApplication> EncryptedReplica<A> {
                         return Err(denied("enrollment genesis mismatch"));
                     }
                     let statements = tips::graph_statements(graph);
-                    tips::verify_history(graph, inner.config.publisher, statements.iter())?;
+                    tips::verify_history(graph, inner.config.publisher, statements.iter(), |_| {
+                        false
+                    })?;
                     let mut graph = graph.clone();
                     graph
                         .exclude_revoked(&inner.config.revocations)
@@ -1558,9 +1611,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
                     if graph.schema(target).map_err(credential)? != inner.manifest {
                         return Err(denied("enrollment schema mismatch"));
                     }
-                    for statement in statements {
-                        inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [statement.id()?.to_vec(), encode(&statement)?]).await?;
+                    let mut verified = Vec::with_capacity(statements.len());
+                    for statement in &statements {
+                        let id = statement.id()?;
+                        if inner.conn.execute("INSERT OR IGNORE INTO secure_tip_statements(digest,statement) VALUES(?,?)", [id.to_vec(), encode(statement)?]).await? != 0 {
+                            verified.push(statement);
+                        }
                     }
+                    inner.record_verified_history(verified).await?;
                     if let Some(name) = bookmark {
                         inner.invalidate_context();
                         inner.workspace.tip = target;
@@ -1572,6 +1630,7 @@ impl<A: RowApplication> EncryptedReplica<A> {
             } else {
                 inner.load_schemas().await?;
                 inner.load_opening_tips(&mut opening).await?;
+                opening.record_proven(inner).await?;
                 let database = inner
                     .config
                     .credentials
@@ -2085,10 +2144,14 @@ impl<A: RowApplication> EncryptedReplica<A> {
             let inner = self.inner.lock(crate::replica::Class::Background).await;
             (inner.config.publisher, inner.definition.app)
         };
+        let time = now()?;
         let mut revoking = None;
         let mut others = Vec::new();
         for signed in statements {
             signed.verify_historic(publisher, app).map_err(credential)?;
+            if !signed.live(time) {
+                continue;
+            }
             let single = RevocationSet::try_from(vec![signed.clone()]).map_err(credential)?;
             single
                 .verify_in(own.database_context(publisher).map_err(credential)?)
@@ -2656,11 +2719,19 @@ impl<A: RowApplication> Inner<A> {
             .checked_sub(self.migration_bytes().await?)
             .ok_or_else(|| Error::Corrupt("migration accounting exceeds history".into()))
     }
+    async fn check_budget_for_an_own_write(&self, bytes: usize) -> Result<(), Error> {
+        let stop = checkpoint::own_writes_stop_at(self.limits.hard_bytes as u64);
+        self.check_budget_within(bytes, stop).await
+    }
     async fn check_budget(&self, incoming: usize) -> Result<(), Error> {
+        self.check_budget_within(incoming, self.limits.hard_bytes as u64)
+            .await
+    }
+    async fn check_budget_within(&self, incoming: usize, hard_bytes: u64) -> Result<(), Error> {
         if self.publishing {
             return Ok(());
         }
-        let (incoming, hard_bytes) = (incoming as u64, self.limits.hard_bytes as u64);
+        let incoming = incoming as u64;
         if self
             .budgeted_bytes()
             .await?

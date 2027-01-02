@@ -31,7 +31,8 @@ pub(crate) fn outcome<T>(span: &Span, result: &Result<T, Error>) {
 pub(crate) fn reason(error: &Error) -> &'static str {
     use super::{
         CheckpointHeldBack, CheckpointNoLongerRepairs, CheckpointPageUnavailable,
-        CheckpointSourceChanged, CheckpointSuperseded, MissingOperation, RequestRefusal, Revoked,
+        CheckpointSourceChanged, CheckpointSuperseded, LastCopyKept, MissingOperation,
+        RequestRefusal, Revoked,
         link::{AuthorityChanged, Busy},
     };
     let Error::Application(cause) = error else {
@@ -44,7 +45,7 @@ pub(crate) fn reason(error: &Error) -> &'static str {
     if let Some(refusal) = cause.downcast_ref::<RequestRefusal>() {
         return refusal.code();
     }
-    let known: [(bool, &'static str); 9] = [
+    let known: [(bool, &'static str); 10] = [
         (
             cause.is::<CheckpointSourceChanged>(),
             "checkpoint_source_changed",
@@ -55,6 +56,7 @@ pub(crate) fn reason(error: &Error) -> &'static str {
         ),
         (cause.is::<CheckpointSuperseded>(), "checkpoint_superseded"),
         (cause.is::<CheckpointHeldBack>(), "checkpoint_held_back"),
+        (cause.is::<LastCopyKept>(), "last_copy_kept"),
         (
             cause.is::<CheckpointNoLongerRepairs>(),
             "checkpoint_no_longer_repairs",

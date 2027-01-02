@@ -694,21 +694,37 @@ impl<A: RowApplication> Inner<A> {
         id: i64,
         depth: i64,
     ) -> Result<(), Error> {
-        for table in [
-            "secure_replayed_seals",
-            "secure_replayed_snapshots",
-            "secure_replayed_seal_rows",
-        ] {
-            self.conn
-                .execute(
-                    format!("DELETE FROM {table} WHERE scope=?1 AND seal IN(SELECT seal FROM secure_finalized WHERE domain=?2 AND compacted=0 AND depth<=?3) AND seal NOT IN(SELECT seal FROM secure_replayed_base_source WHERE scope=?1) AND seal NOT IN(SELECT seal FROM secure_base_transition WHERE scope=?1)"),
-                    bindings(vec![
-                        SqlValue::Integer(id),
-                        SqlValue::Blob(encode(&domain)?),
-                        SqlValue::Integer(depth - super::SEAL_SNAPSHOTS),
-                    ]),
+        let kept = collect_rows(self.conn.query(
+            "SELECT DISTINCT seal FROM secure_replayed_snapshots WHERE scope=?1 AND seal NOT IN(SELECT seal FROM secure_replayed_base_source WHERE scope=?1) AND seal NOT IN(SELECT seal FROM secure_base_transition WHERE scope=?1)",
+            [id],
+        ).await?)
+        .await?;
+        for row in kept {
+            let [SqlValue::Blob(seal)] = row.as_slice() else {
+                return Err(Error::Corrupt("replayed snapshot seal".into()));
+            };
+            if !self
+                .settled_without_a_base(
+                    domain,
+                    checkpoint::row_of(seal)?,
+                    depth - super::SEAL_SNAPSHOTS,
                 )
-                .await?;
+                .await?
+            {
+                continue;
+            }
+            for table in [
+                "secure_replayed_seals",
+                "secure_replayed_snapshots",
+                "secure_replayed_seal_rows",
+            ] {
+                self.conn
+                    .execute(
+                        format!("DELETE FROM {table} WHERE scope=? AND seal=?"),
+                        bindings(vec![SqlValue::Integer(id), SqlValue::Blob(seal.clone())]),
+                    )
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -834,6 +850,9 @@ impl<A: RowApplication> Inner<A> {
             .execute("DELETE FROM secure_base_transition WHERE scope=?", [id])
             .await?;
         self.conn
+            .execute("DELETE FROM secure_cleared_tables WHERE scope=?", [id])
+            .await?;
+        self.conn
             .execute("DELETE FROM secure_replayed_base_rows WHERE scope=?", [id])
             .await?;
         let fields = fields_of(rows.iter().map(|(_, image)| image.as_slice()))?;
@@ -856,6 +875,7 @@ impl<A: RowApplication> Inner<A> {
         for sql in [
             "DELETE FROM secure_replayed_base_source WHERE scope=?",
             "DELETE FROM secure_base_transition WHERE scope=?",
+            "DELETE FROM secure_cleared_tables WHERE scope=?",
             "DELETE FROM secure_replayed_base_rows WHERE scope=?",
             "INSERT INTO secure_replayed_base_rows SELECT scope,row,image FROM secure_replayed_staged WHERE scope=?",
         ] {

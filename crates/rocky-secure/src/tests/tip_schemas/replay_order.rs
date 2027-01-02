@@ -5,6 +5,7 @@ use super::super::generations::{identity_insert, text, write};
 use super::pending_close::*;
 use super::*;
 use rocky_core::SqlValue;
+use rocky_core::replay::{DropReason, TransactionOutcome};
 use rocky_credentials::AuthorMark;
 
 mod covered_moves;
@@ -56,7 +57,16 @@ impl<const N: usize> Devices<N> {
     pub(super) async fn contents(&self, replica: usize) -> crate::SealContents {
         let replica = &self.replicas[replica];
         let tip = replica.followed_tip().await;
-        let contents = replica.seal_contents(self.lineage.domain, tip, false).await;
+        let domain = self.lineage.domain;
+        let at_most = replica.newly_sealed_at_most(domain).await.unwrap();
+        let exactly = replica.newly_sealed(domain).await.unwrap();
+        assert!(
+            at_most.transactions >= exactly.transactions
+                && at_most.operations >= exactly.operations
+                && at_most.bytes >= exactly.bytes,
+            "the estimate {at_most:?} is below the count {exactly:?}"
+        );
+        let contents = replica.seal_contents(domain, tip, false).await;
         contents.unwrap()
     }
     pub(super) async fn publish_contents(
@@ -261,6 +271,71 @@ async fn a_checkpoint_older_than_a_finalized_seal_keeps_the_edits_that_seal_left
     let edited = vec![text("shared"), text("edited")];
     assert!(devices.titles(c).await.contains(&edited));
     assert_eq!(devices.titles(c).await, devices.titles(imports).await);
+}
+
+#[tokio::test]
+async fn an_answer_on_a_write_an_earlier_seal_left_out_is_open_again_once_its_own_seal_lost() {
+    const SIGNED_PAIRS: usize = 64;
+    let (inserts, renames, seals, rival) = (0, 1, 2, 3);
+    for _ in 0..SIGNED_PAIRS {
+        let devices = Devices::<4>::following_main().await;
+        let lineage = &devices.lineage;
+        insert(&devices.replicas[rival], "taken", "written first").await;
+        insert(&devices.replicas[inserts], "shared", "inserted").await;
+        for target in [renames, seals, rival] {
+            devices.send(inserts, target).await;
+        }
+        let rename = "UPDATE items SET key='taken' WHERE key='shared'";
+        write(&devices.replicas[renames], rename).await;
+        for target in [seals, rival] {
+            devices.send(renames, target).await;
+        }
+        let placed = devices.replicas[renames].replayed_positions().await;
+        let placed = placed.unwrap().into_iter();
+        let (renamed, _) = placed.max_by(|a, b| a.1.cmp(&b.1)).unwrap();
+        let answer = async |device: usize| {
+            let answer = devices.replicas[device].transaction_outcome(renamed).await;
+            answer.unwrap()
+        };
+        let covers_the_rename_alone = devices.without(&devices.frontier(seals).await, inserts);
+        let tip = devices.replicas[seals].followed_tip().await;
+        let tip = devices.publish(tip, covers_the_rename_alone).await;
+        for device in [inserts, renames, seals, rival] {
+            devices.finalize(device, &[]).await;
+        }
+        let open = Some(TransactionOutcome::Applied { sealed: false });
+        assert_eq!(answer(seals).await, open, "the seal left the rename out");
+
+        insert(&devices.replicas[seals], "unseen", "needs a base").await;
+        devices.send(seals, rival).await;
+        let loser = sign_seal(lineage, tip, devices.frontier(seals).await);
+        let winner = sign_seal(lineage, tip, devices.frontier(rival).await);
+        if winner.id().unwrap() > loser.id().unwrap() {
+            continue;
+        }
+        let followed = |seal: &SignedSeal| {
+            let next = seal.successor().unwrap().unwrap();
+            let moved = bookmark(lineage, Some(tip), next);
+            [TipStatement::Seal(seal.clone()), moved]
+        };
+        devices.finalize(seals, &followed(&loser)).await;
+        devices.import_base(seals, renames).await;
+        let applied = Some(TransactionOutcome::Applied { sealed: true });
+        assert_eq!(answer(renames).await, applied);
+        devices.finalize(rival, &followed(&winner)).await;
+        let dropped = Some(TransactionOutcome::Dropped {
+            reason: DropReason::Constraint,
+            sealed: true,
+        });
+        assert_eq!(answer(rival).await, dropped);
+        devices.finalize(renames, &followed(&winner)).await;
+        assert_ne!(answer(renames).await, applied, "its seal lost");
+        devices.import_base(rival, renames).await;
+        assert_eq!(answer(renames).await, dropped);
+        assert_eq!(devices.titles(renames).await, devices.titles(rival).await);
+        return;
+    }
+    unreachable!("half of all signed pairs rank the rival first");
 }
 
 #[tokio::test]
@@ -1969,45 +2044,18 @@ enum BehindTheGap {
     ARecord,
 }
 
-async fn a_record_is_refused_as_divergent(
-    replica: &Replica,
-    record: EncryptedFrame,
-    accepted_by: &Replica,
-) {
-    let publisher = record.operation_ref().unwrap().header.public_key;
-    let publisher = publisher.as_bytes().to_vec();
-    let source = accepted_by
-        .inner
-        .lock(crate::replica::Class::Background)
-        .await;
-    let accepted = "SELECT record FROM secure_outcomes WHERE publisher=?";
-    let accepted = source.conn.query(accepted, [publisher]).await.unwrap();
-    let accepted = crate::storage::collect_rows(accepted).await.unwrap();
-    drop(source);
-    let [SqlValue::Blob(accepted)] = accepted[0].as_slice() else {
-        panic!("{accepted:?}")
-    };
-    let mut another: rocky_core::replay::OutcomeRecord = crate::decode(accepted).unwrap();
-    another.dropped = match another.dropped {
-        Some(_) => None,
-        None => Some(rocky_core::replay::DropReason::Engine),
-    };
-    let another = vec![
-        SqlValue::Blob(another.transaction.to_vec()),
-        SqlValue::Blob(vec![9; 32]),
-        SqlValue::Integer(0),
-        SqlValue::Blob(crate::encode(&another).unwrap()),
-    ];
-    let run = async |statement: &str, values| {
-        let inner = replica.inner.lock(crate::replica::Class::Background).await;
-        let values = crate::storage::bindings(values);
-        inner.conn.execute(statement, values).await.unwrap();
-    };
-    run("INSERT INTO secure_outcomes VALUES(?,?,?,?)", another).await;
-    let refused = replica.receive_all(vec![record]).await.remove(0).unwrap();
-    assert_eq!(refused, ReceiveStatus::Rejected);
-    let forget = "DELETE FROM secure_outcomes WHERE publisher=?";
-    run(forget, vec![SqlValue::Blob(vec![9; 32])]).await;
+async fn a_record_is_rejected(replica: &Replica, record: EncryptedFrame) {
+    let hash = record.id().unwrap();
+    let received = replica.receive_all(vec![record]);
+    let received = crate::replica::DEFER_FRAME.scope(hash, received).await;
+    assert_eq!(
+        received.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+        [ReceiveStatus::PendingDependencies]
+    );
+    let inner = replica.inner.lock(crate::replica::Class::Background).await;
+    let reject = "UPDATE secure_operations SET status='rejected' WHERE hash=?";
+    let rejected = inner.conn.execute(reject, [hash.as_bytes().to_vec()]).await;
+    assert_eq!(rejected.unwrap(), 1);
 }
 
 async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTheGap) {
@@ -2056,8 +2104,7 @@ async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTh
     }
     if behind == BehindTheGap::ARecord {
         let record = frames_of_items(&devices, phone, late).await.remove(0);
-        let [refuses, accepts] = [late, plain].map(|device| &devices.replicas[device]);
-        a_record_is_refused_as_divergent(refuses, record, accepts).await;
+        a_record_is_rejected(&devices.replicas[late], record).await;
     }
     let exchange = async || {
         devices.send(plain, sealer).await;
@@ -2102,7 +2149,7 @@ async fn a_lost_phones_gap_holds_edits_back_until_it_is_removed(behind: BehindTh
             devices.send(author, late).await;
         }
         devices.finalize(late, &[]).await;
-        let when = format!("{context}, on a device that refused the record");
+        let when = format!("{context}, on a device that rejected the record");
         assert_same_order(&devices, &[sealer, plain, late], &when).await;
     }
     write(&devices.replicas[plain], EDITED_BY_THE_PLAIN).await;
